@@ -10,10 +10,8 @@
 //! through [`Spawner`], exactly as the runtime runs it.
 //!
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
-//! different program): files inside `/pkg/<name>`, the log as files (`/src` and the like, and
-//! `/dev/chronolog`), `cas_get`/`cas_put`, `deflate_raw`/`inflate_raw`,
-//! sockets, `map_shared`, `poll_oneoff`, spawning a CAS program by reference, and JSON numbers that are
-//! not safe integers.
+//! different program): the log as files (`/src` and the like), `deflate_raw`/`inflate_raw`, and JSON numbers that are not
+//! safe integers.
 
 use crate::content::{Content, Hash};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
@@ -252,6 +250,8 @@ pub enum FdKind {
     File,
     Dir,
     Device,
+    /// `/dev/chronolog`: `data` is the answer that it gives, `request` what was written of the next request.
+    Chronolog,
 }
 
 /// The descriptor by which a program's libc reaches every absolute path.
@@ -279,11 +279,12 @@ pub struct OpenFd {
     file: usize,
     /// The file was removed or replaced: what is written now shows in no path.
     detached: bool,
+    request: Vec<u8>,
 }
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: data.into(), base: false, package_dir: None, file: 0, detached: false }
+        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: data.into(), base: false, package_dir: None, file: 0, detached: false, request: Vec::new() }
     }
     /// The root directory, which a program has open at 3 when it starts.
     fn root() -> OpenFd {
@@ -1112,8 +1113,20 @@ impl Shared {
         self.staged.iter().any(|(t, _)| t == topic)
     }
 
+    /// What was written to `/dev/chronolog` of a request that isn't whole yet.
+    pub(crate) fn device_request(&mut self, desc: usize) -> &mut Vec<u8> {
+        &mut self.descs[desc].request
+    }
+    /// What `/dev/chronolog` gives from now on.
+    pub(crate) fn device_answers(&mut self, desc: usize, answer: Vec<u8>) {
+        if self.posix_processes {
+            self.vfs.held += answer.len() as u64;
+        }
+        (self.descs[desc].data, self.descs[desc].offset) = (answer.into(), 0);
+    }
+
     /// `askTopic(topic, query)`.
-    fn ask_topic(&mut self, topic: &str, query: Json) -> Result<Json, Stop> {
+    pub(crate) fn ask_topic(&mut self, topic: &str, query: Json) -> Result<Json, Stop> {
         let error = |e: &str| Json::Object(alloc::vec![(String::from("error"), Json::Str(String::from(e)))]);
         if !self.queries_log {
             return Ok(error("PROC_LOG_QUERY_DISABLED"));
@@ -1129,7 +1142,12 @@ impl Shared {
             if self.log_seen.len() > PROVEN_QUERIES {
                 return unsupported("more than 255 questions to the log");
             }
-            let digest = vfs::digest_str(&ans.canonical_string());
+            // The program gets the answer as it is written and the statement names it in canonical order: they are to be one
+            let said = ans.canonical_string();
+            if ans.stringify_string() != said {
+                return Err(Stop::Fault(alloc::format!("WITNESS_FORGED: an answer of {topic} in another order")));
+            }
+            let digest = vfs::digest_str(&said);
             self.log_reads.push(Json::Object(alloc::vec![
                 (String::from("topic"), Json::Str(String::from(topic))),
                 (String::from("query"), query),
@@ -1170,7 +1188,7 @@ impl Shared {
         self.posix_processes && self.vfs.held + (24 << 20) > self.max_memory_bytes + (1 << 30)
     }
 
-    fn stage(&mut self, topic: &str, entry: Json) {
+    pub(crate) fn stage(&mut self, topic: &str, entry: Json) {
         if self.posix_processes {
             self.vfs.held += json_bytes(&entry) + 2 * topic.len() as u64;
         }
@@ -1207,7 +1225,7 @@ fn canonical_limits(text: &str) -> Result<(), Stop> {
 }
 
 /// `guestJson(text)`: text that is no JSON is refused.
-fn parse_json(text: &str) -> Result<Json, Stop> {
+pub(crate) fn parse_json(text: &str) -> Result<Json, Stop> {
     if json_depth(text) > PROVEN_JSON_DEPTH {
         return unsupported("deeply nested JSON");
     }
@@ -1257,7 +1275,7 @@ fn json_depth(text: &str) -> usize {
 }
 
 /// `String(v)` for the JSON values this profile reproduces.
-fn js_string(v: &Json) -> Result<String, Stop> {
+pub(crate) fn js_string(v: &Json) -> Result<String, Stop> {
     Ok(match v {
         Json::Null => String::from("null"),
         Json::Bool(b) => String::from(if *b { "true" } else { "false" }),
@@ -1883,7 +1901,7 @@ impl Process {
                 }
                 let Some(e) = self.entry(sh, s(0)) else { return Ok(ERRNO_BADF) };
                 let ft = match e.kind {
-                    FdKind::Device | FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => FILETYPE_CHARACTER_DEVICE,
+                    FdKind::Device | FdKind::Chronolog | FdKind::Stdin | FdKind::Stdout | FdKind::Stderr => FILETYPE_CHARACTER_DEVICE,
                     FdKind::Preopen | FdKind::Dir => FILETYPE_DIRECTORY,
                     FdKind::File => FILETYPE_REGULAR_FILE,
                 };
@@ -2329,22 +2347,7 @@ impl Process {
                 let text = read_str(inst.memory(), u(2), u(3))?;
                 let req = if sql { parse_object(&text)? } else { parse_json(&text)? };
                 sh.charge_host(inst, u64::from(u(1)) + u64::from(u(3)))?;
-                let query = if sql {
-                    let text = match req.get("sql") {
-                        None | Some(Json::Null) => String::new(),
-                        Some(v) => js_string(v)?,
-                    };
-                    let params = match req.get("params") {
-                        Some(Json::Array(p)) => Json::Array(p.clone()),
-                        _ => Json::Array(Vec::new()),
-                    };
-                    Json::Object(alloc::vec![
-                        (String::from("query"), Json::Str(String::from("sql"))),
-                        (String::from("arguments"), Json::Object(alloc::vec![(String::from("sql"), Json::Str(text)), (String::from("params"), params)])),
-                    ])
-                } else {
-                    req
-                };
+                let query = if sql { sql_topic_query(&req)? } else { req };
                 let ans = sh.ask_topic(&topic, query)?;
                 self.write_out(inst, answer_bytes(&ans), u(4), u(5))
             }
@@ -2788,7 +2791,7 @@ impl Process {
     fn fd_read(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, iovs: u32, iovs_len: u32, nread: u32, at: Option<i64>) -> HostResult {
         let Some(&i) = self.table.files.get(&fd) else { return Ok(ERRNO_BADF) };
         let kind = sh.descs[i].kind;
-        if !matches!(kind, FdKind::Stdin | FdKind::File | FdKind::Device) {
+        if !matches!(kind, FdKind::Stdin | FdKind::File | FdKind::Device | FdKind::Chronolog) {
             return Ok(if at.is_none() && kind == FdKind::Dir { vfs::ERRNO_ISDIR } else { ERRNO_BADF });
         }
         if sh.descs[i].write_only {
@@ -2888,6 +2891,9 @@ impl Process {
                 for part in parts {
                     if matches!(kind, FdKind::Stdout | FdKind::Stderr) {
                         sh.output(self.sink, kind == FdKind::Stdout, &inst.memory()[part]);
+                    } else if kind == FdKind::Chronolog {
+                        let chunk = inst.memory()[part].to_vec();
+                        crate::device::write(sh, inst, i, &chunk)?;
                     }
                 }
             }
@@ -3029,11 +3035,13 @@ impl Process {
                 "/dev/stdin" => Some(0),
                 "/dev/stdout" => Some(1),
                 "/dev/stderr" => Some(2),
-                "/dev/chronolog" => return unsupported("/dev/chronolog"),
                 _ => None,
             };
             match target {
-                None => self.install(sh, fd, OpenFd::new(FdKind::Device, &full, true, false, Vec::new())),
+                None => {
+                    let kind = if full == "/dev/chronolog" { FdKind::Chronolog } else { FdKind::Device };
+                    self.install(sh, fd, OpenFd::new(kind, &full, true, false, Vec::new()));
+                }
                 Some(t) => {
                     let Some(&desc) = self.table.files.get(&t) else { return Ok(ERRNO_BADF) };
                     sh.descs[desc].refs += 1;
@@ -4671,7 +4679,23 @@ fn package_command(path: &str) -> Option<&str> {
     (ok && name != "." && name != "..").then_some(name)
 }
 
-fn topic_ok(topic: &str, base: &str) -> bool {
+/// `sqlTopicQuery`.
+pub(crate) fn sql_topic_query(request: &Json) -> Result<Json, Stop> {
+    let text = match request.get("sql") {
+        None | Some(Json::Null) => String::new(),
+        Some(v) => js_string(v)?,
+    };
+    let params = match request.get("params") {
+        Some(Json::Array(p)) => Json::Array(p.clone()),
+        _ => Json::Array(Vec::new()),
+    };
+    Ok(Json::Object(alloc::vec![
+        (String::from("query"), Json::Str(String::from("sql"))),
+        (String::from("arguments"), Json::Object(alloc::vec![(String::from("sql"), Json::Str(text)), (String::from("params"), params)])),
+    ]))
+}
+
+pub(crate) fn topic_ok(topic: &str, base: &str) -> bool {
     match topic.strip_prefix(base) {
         Some("") => true,
         Some(rest) => rest.strip_prefix('/').is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))),
@@ -4679,7 +4703,7 @@ fn topic_ok(topic: &str, base: &str) -> bool {
     }
 }
 
-fn write_entry(command: &str, arguments: Json) -> Json {
+pub(crate) fn write_entry(command: &str, arguments: Json) -> Json {
     Json::Object(alloc::vec![(String::from("command"), Json::Str(String::from(command))), (String::from("arguments"), arguments)])
 }
 
