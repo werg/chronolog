@@ -54,7 +54,7 @@ import { DueWork } from './due-work.js'
 import { readOrWrite } from './log-head-start.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, type Rush, rushed, voteDueAt, type VotePace } from './vote-due.js'
 import type { OrderedRules } from './ordered-rules.js'
-import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
+import type { CertificatePage, DomainFinality, DomainReached, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF } from './program-registry.js'
 import { programRef } from './program-bodies.js'
@@ -2609,10 +2609,11 @@ export class LogSession {
   }
 
   /** Pull the authority domain's new entries and fold them; returns how many were new. One pull at a time. */
-  #pullAuthority(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }): Promise<number> {
+  #pullAuthority(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }, told = false): Promise<number> {
+    const asks = !told || !this.#at.atEnd.has(AUTHORITY_DOMAIN)
     // Folded again after the pull has ended: a fold may have to wait for the next one
-    return this.#pullAuthorityFacts(reply).then(async ({ added, withdrew }) => {
-      await this.#pullCertificates(AUTHORITY_DOMAIN)
+    return this.#pullAuthorityFacts(reply, told).then(async ({ added, withdrew }) => {
+      if (asks) await this.#pullCertificates(AUTHORITY_DOMAIN)
       if (withdrew) await foldWithoutWithdrawn(this.#authorityAccess)
       // Boxes a link or the join's answer brought before the epoch they key was here
       await this.#openHeldPeerLockboxes()
@@ -2622,13 +2623,13 @@ export class LogSession {
     })
   }
 
-  #pullAuthorityFacts(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }): ReturnType<typeof pullAuthorityNow> {
+  #pullAuthorityFacts(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }, told = false): ReturnType<typeof pullAuthorityNow> {
     const run = this.#authorityPull.then(() => {
       const current = this.#authorityPosition()
       // A pull that ran while the request was in flight may have advanced either cursor.
       const page = reply !== undefined && reply.from.entries === current.entries && reply.from.votes === current.votes
         ? reply.page : undefined
-      return pullAuthorityNow(this.#authorityAccess, page)
+      return pullAuthorityNow(this.#authorityAccess, page, told)
     })
     this.#authorityPull = run.then(() => undefined, () => undefined)
     return run
@@ -6255,9 +6256,9 @@ export class LogSession {
   takeStanding(standing: LogStanding | null): void { this.#outside = standing === null || standing.reads ? null : standing }
 
   /** The newest authority the service shows this device: all of it, or, where it is shut out, what the log holds of it. Whether it reads. */
-  async #refreshAuthority(): Promise<boolean> {
+  async #refreshAuthority(told = false): Promise<boolean> {
     try {
-      await this.#pullAuthority()
+      await this.#pullAuthority(undefined, told)
       this.#outside = null
     } catch (err) {
       if (!this.#shutOut(err)) throw err
@@ -6893,12 +6894,14 @@ export class LogSession {
    *     `EPOCH_ROTATION_REQUIRED`!).
    *  2. Pull sequenced catch-up entries via `pullAfter`, decrypt, and converge local fold state.
    * Pass `afterBoot` only when continuing the same sync immediately after `bootFromHost`.
+   * `told`: whoever calls says by `mayLack` where the service may have something new, by its notices (`LogChangeNotice`) or because it can't tell.
+   * Only there it is asked for entries; the rest of a sync is done for every domain.
    */
-  async syncWithHost(afterBoot?: BootResponse): Promise<SessionSyncResult> {
+  async syncWithHost(afterBoot?: BootResponse, { told = false }: { readonly told?: boolean } = {}): Promise<SessionSyncResult> {
     this.#assertOpen()
     if (afterBoot === undefined) this.#boxless.clear()
     return this.#requested(async () => {
-      const first = await this.#syncWithHostOnce(afterBoot === this.#at.lastBoot ? afterBoot : undefined)
+      const first = await this.#syncWithHostOnce(afterBoot === this.#at.lastBoot ? afterBoot : undefined, told)
       for (const domain of this.#ownUndecided.keys()) this.#tellDeadlines(domain)
       this.#lookAtAsks()
       // Steps left pending past `deferUnclaimedMs` run here now
@@ -7146,10 +7149,11 @@ export class LogSession {
     }
   }
 
-  async #syncWithHostOnce(afterBoot?: BootResponse): Promise<SessionSyncResult> {
+  async #syncWithHostOnce(afterBoot: BootResponse | undefined, told: boolean): Promise<SessionSyncResult> {
     const caughtUp = this.pendingCount === 0 ? afterBoot : undefined
     const published = await this.publishPending()
-    return syncWithHostOnce(this.#syncAccess, published, caughtUp)
+    if (told && caughtUp === undefined) await this.#askNews()
+    return syncWithHostOnce(this.#syncAccess, published, caughtUp, told)
   }
 
   readonly #pseudonymIds = new WeakMap<Uint8Array, Uint8Array>()
@@ -7876,16 +7880,51 @@ export class LogSession {
     return filled
   }
 
-  /** Pull one domain's new entries and votes from the service, then fold. */
-  async #pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number> {
+  /** The service may have something of these domains that this device hasn't; without `domains`, of any. */
+  mayLack(domains?: Iterable<string>): void {
+    if (domains === undefined) { this.#at.atEnd.clear(); this.#at.unsure = true }
+    else for (const domain of domains) this.#at.atEnd.delete(domain)
+  }
+
+  /** Where nothing says which domains have something new at the service (`mayLack`), ask it, in one request for all that this device read there before and hasn't just asked for. */
+  async #askNews(): Promise<void> {
+    const at = this.#at, host = this.host
+    // Again where it can't tell once more by the time of the answer, as when its stream has just opened. Whether a service still has the log only
+    // from a copy each pull says
+    while (at.unsure && host !== null && at.restored === null) {
+      at.unsure = false
+      const reached: Record<string, DomainReached> = {}
+      let reader: LogReader = {}
+      for (const [domain, entries] of at.cursors) {
+        const tip = at.tips.get(domain)
+        if (at.atEnd.has(domain) || this.#heldForCheckpoint.has(domain) || (tip === undefined && this.#laneSegments(domain) !== null)) continue
+        reached[domain] = { entries, votes: at.voteCursors.get(domain) ?? '', ...(tip == null ? {} : { head: tip.head }) }
+        if (reader.reader === undefined) reader = this.#reader(domain)
+        // What is said of it from here on counts, the answer may be older
+        at.atEnd.add(domain)
+      }
+      if (Object.keys(reached).length === 0) return
+      // Without an answer each domain is asked, and says why
+      try { for (const domain of await this.#withHostClock(() => host.newsSince(this.logId, reached, reader))) at.atEnd.delete(domain) } catch (error) {
+        throwHostFault(error)
+        at.atEnd.clear()
+      }
+    }
+  }
+
+  /** Pull one domain's new entries and votes from the service, then fold. `told`: it is asked only if it may have any (`syncWithHost`). */
+  async #pullDomain(domain: string, initialPage?: PullAfterResponse, told = false): Promise<number> {
     // Held for its checkpoint: the next boot reads it, from the checkpoint (`holdForCheckpoint`)
     if (this.#heldForCheckpoint.has(domain)) return 0
     // An entry here waits for the group's key: ask for it, in case somebody sealed it to this device since
     if (this.#entries.unread(domain) !== undefined) await this.#lookAgain(true)
     let cursor: string = this.#at.cursors.get(domain) ?? ''
     let votesAfter = this.#at.voteCursors.get(domain) ?? ''
-    let added = 0
-    for (;;) {
+    let added = 0, atEnd = false
+    const asks = !told || !this.#at.atEnd.has(domain)
+    // What is said of it from here on counts, the answer may be older
+    this.#at.atEnd.add(domain)
+    if (asks) try { for (;;) {
       const response = initialPage ?? await this.#pull(domain, { entries: cursor, votes: votesAfter })
       initialPage = undefined
       checkPullProgress(response, cursor, votesAfter)
@@ -7904,14 +7943,14 @@ export class LogSession {
       this.#at.cursors.set(domain, cursor)
       this.#store?.putServiceCursor(domain, { entries: cursor, votes: votesAfter, ...this.#otherHost })
       if (response.wants !== undefined) await this.#giveWanted(domain, response.wants)
-      if (!response.more) break
+      if (!response.more) { atEnd = true; break }
       if (this.#piece !== null) {
         // The own reading goes on from here next time
         await this.#rebuildDomainEngine(domain)
         await this.#saveFoldsWhole()
         if (this.#store !== null && --this.#piece.pages <= 0) return added
       }
-    }
+    } } finally { if (!atEnd) this.#at.atEnd.delete(domain) }
     await this.#askListed(domain)
     // Any change of the rules can name the last votes of a domain; votes that came can only name more of their own
     await this.#askNamed(domain === AUTHORITY_DOMAIN ? this.#allDomains() : [domain])
@@ -7921,7 +7960,7 @@ export class LogSession {
     await this.#keysComing
     if (domain !== AUTHORITY_DOMAIN) {
       await this.#rebuildDomainEngine(domain, 'others')
-      await this.#pullCertificates(domain)
+      if (asks) await this.#pullCertificates(domain)
     }
     return added
   }
@@ -14030,7 +14069,7 @@ export class LogSession {
     return this.#syncAccessView = {
       ingestEntries: (domain, entries, keys = []) => this.#takeEntries(domain, entries, 'service', { keys }),
       submitEntries: (domain, items, content) => this.#submitEntries(domain, items, content === undefined ? {} : { content }),
-      pullDomain: domain => this.#pullDomain(domain),
+      pullDomain: (domain, told) => this.#pullDomain(domain, undefined, told),
       publishVotes: () => this.publishVotes(),
       pullCertificates: () => this.pullCertificates(),
       publishBatches: () => this.publishBatches(),
@@ -14063,7 +14102,7 @@ export class LogSession {
       noteHostHolds: hashes => { for (const h of hashes) this.#at.holds.add(h) },
       clearHostHolds: () => { this.#at.holds.clear() },
       obtainGroupKey: (...args) => this.#obtainGroupKey(...args),
-      refreshAuthority: () => this.#refreshAuthority(),
+      refreshAuthority: told => this.#refreshAuthority(told),
       get outside() { return session.outside },
       get authorityView() { return session.#authorityView },
       authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
@@ -14083,7 +14122,8 @@ export class LogSession {
       genesis: this.#genesis,
       ingestEntries: (domain, entries, keys = []) => this.#takeEntries(domain, entries, 'service', { keys }),
       passKeys: keys => this.passKeys(keys),
-      pullDomain: (domain, initialPage) => this.#pullDomain(domain, initialPage),
+      pullDomain: (...args) => this.#pullDomain(...args),
+      askNews: () => this.#askNews(),
       // One held for its checkpoint takes it after the install (`catchUpFromBoot`)
       takeBootDelta: async (domain, response, from) => { if (!this.#heldForCheckpoint.has(domain)) await this.#takeBootDelta(domain, response, from) },
       repairServiceVotes: (domain, given) => this.#entries.again(votesDomain(domain), given),

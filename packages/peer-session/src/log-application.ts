@@ -905,6 +905,8 @@ const CHANGE_LINK_GRACE_MS = 400
 /** One that votes waits less: everybody waits for its votes. */
 const CHANGE_VOTER_GRACE_MS = 100
 const CHANGE_SYNC_LINKED_MS = 10 * 60_000
+/** The service tells everybody of a write, its author too. Where that takes longer, the stream is dead and doesn't show it. */
+const OWN_NOTICE_MS = 10_000
 
 const isRecordLike = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const NOTICE_TAG = new RegExp(`^[0-9a-f]{${NOTICE_TAG_HEX}}$`, 'u')
@@ -930,6 +932,10 @@ function noticeTags(notice: unknown): [string | null, string][] | null {
   }
   return count > NOTICE_MAX_ENTRIES ? null : out
 }
+
+/** The domains a change notice is about, or null where it doesn't say. */
+const noticeDomains = (notice: unknown): readonly string[] | null =>
+  isRecordLike(notice) && Array.isArray(notice.domains) && notice.domains.every(domain => typeof domain === 'string') ? notice.domains : null
 
 interface StoredOperation {
   readonly domain: string
@@ -1544,9 +1550,9 @@ export class LogApplicationSession {
   readonly #operations = new Map<string, StoredOperation>()
   #revision = 0
   readonly #statusListeners = new Set<(status: LogApplicationStatus) => void>()
-  readonly #settleWaiters = new Set<() => void>()
+  readonly #settleWaiters = new Map<() => void, string>()
   /** Callers awaiting a write's local outcome (`materialized`): woken by every change, never a sync. */
-  readonly #foldWaiters = new Set<() => void>()
+  readonly #foldWaiters = new Map<() => void, string>()
   readonly #due = new DueWork()
   #syncing: Promise<void> | null = null
   #syncAgain = false
@@ -1835,8 +1841,8 @@ export class LogApplicationSession {
           // A listener's failure is its own
         }
       }
-      for (const w of [...this.#settleWaiters]) w()
-      for (const w of [...this.#foldWaiters]) w()
+      for (const w of [...this.#settleWaiters.keys()]) w()
+      for (const w of [...this.#foldWaiters.keys()]) w()
       // A write of this device the change refused (or accepted after all) is rebased or reported
       this.#own.schedule()
       // What became final of the authority may refuse a member this device already gave a key
@@ -2989,7 +2995,7 @@ export class LogApplicationSession {
           : this.#askedInVain(synced) ? this.#stoppedAt(d) : null
         if (error !== null) { this.#settleWaiters.delete(check); reject(error) }
       }
-      this.#settleWaiters.add(check)
+      this.#settleWaiters.set(check, d)
       options.signal?.addEventListener('abort', check, { once: true })
       if (this.#hostGone) check()
       else this.#kick(0)
@@ -3193,7 +3199,7 @@ export class LogApplicationSession {
   #whenOutcome(
     operationId: string,
     first: StoredOperation,
-    waiters: Set<() => void>,
+    waiters: Map<() => void, string>,
     outcome: (record: StoredOperation) => LogMaterialized | null,
     signal?: AbortSignal,
   ): Promise<LogMaterialized> {
@@ -3244,7 +3250,7 @@ export class LogApplicationSession {
             : stopped !== null ? Object.assign(new Error(stopped.message), { code: 'FOLD_INTERRUPTED', interruption: stopped }) : new Error('ABORTED'))
         }
       }
-      waiters.add(check)
+      waiters.set(check, first.domain)
       signal?.addEventListener('abort', check, { once: true })
       if (gone() || rests() !== null) check()
       else if (waiters === this.#settleWaiters) this.#kick(0)
@@ -5333,6 +5339,7 @@ export class LogApplicationSession {
 
   /** Somebody asks for the log now, whatever the last answers were. */
   async #askAnew(): Promise<void> {
+    this.session.mayLack()
     this.#sharedKeys = null
     await this.session.flushDeferredFolds()
     this.#hostGone = false
@@ -5701,7 +5708,7 @@ export class LogApplicationSession {
   #emitStatus(): void {
     const status = this.status
     for (const l of this.#statusListeners) l(status)
-    for (const w of [...this.#foldWaiters]) w()
+    for (const w of [...this.#foldWaiters.keys()]) w()
     // Who may signal and who is a reader follow the authority this sync may have advanced
     const authority = (this.session.authority?.size ?? 0) + this.session.signedInGuestsVersion
     if (authority !== this.#authoritySeen) {
@@ -5898,6 +5905,7 @@ export class LogApplicationSession {
         // must not hold up who waits. Share one timer
         // across callers and stop when the last one settles.
         const delay = Math.min(5_000, this.#quietMs()! + 50)
+        this.session.mayLack(this.#settleWaiters.values())
         this.#kick(this.#intervalMs > 0 && !this.#pushed ? Math.min(delay, this.#intervalMs) : delay)
       } else if (this.#intervalMs > 0 && !this.#pushed) {
         this.#kick(this.#fallbackDelay())
@@ -6075,6 +6083,11 @@ export class LogApplicationSession {
 
   readonly #clock: () => number
 
+  /** When this device last asked the service for all domains. */
+  #lookedAt = Number.NEGATIVE_INFINITY
+  /** When its stream last brought something. */
+  #heardAt = Number.NEGATIVE_INFINITY
+
   /** The service said the log is gone (`LogApplicationStatus.hostGone`): nothing is asked until someone asks. */
   #hostGone = false
 
@@ -6185,6 +6198,7 @@ export class LogApplicationSession {
   /** The page or its user asks for the service: also one that said the log is gone is asked again. */
   #asked(): void {
     this.#hostGone = false
+    this.session.mayLack()
     this.#moved()
   }
 
@@ -6195,7 +6209,7 @@ export class LogApplicationSession {
     this.#hostGone = true
     this.#due.drop('sync')
     this.#signalWatchStop?.abort()
-    for (const w of [...this.#settleWaiters]) w()
+    for (const w of [...this.#settleWaiters.keys()]) w()
   }
 
   /** What a wait for the service ends with once the log is gone: the service's own words. */
@@ -6211,7 +6225,7 @@ export class LogApplicationSession {
   }
 
   readonly #visibilityChanged = (): void => {
-    if (this.#visibilityDocument?.visibilityState === 'visible') { this.#moved(); this.#signalRetryNow?.() }
+    if (this.#visibilityDocument?.visibilityState === 'visible') { this.session.mayLack(); this.#moved(); this.#signalRetryNow?.() }
     else {
       // A hidden page may be ended at any moment
       void this.session.showVotes().catch(() => undefined)
@@ -6235,7 +6249,11 @@ export class LogApplicationSession {
    * cycle for catch-up, key changes and settlement. Only new writes wake a
    * second batch, so a failed submission cannot spin on its own. */
   #publicationDue(): void {
-    this.#asked()
+    this.#hostGone = false
+    this.#moved()
+    const from = Date.now(), stream = this.#signalWatchStop
+    // Another stream finds out what this one kept back. A voter mustn't close a time over it
+    if (this.#pushed) this.#due.in('own notice', OWN_NOTICE_MS, () => { if (this.#heardAt < from && this.session.pendingCount === 0) stream?.abort() })
     if (this.#syncing === null || this.#closed || this.#paused || !this.#wantOnline || this.#needsBoot || this.#retryAt > Date.now()) return
     if (this.#foregroundPush !== null) {
       this.#pushAgain = true
@@ -6334,14 +6352,16 @@ export class LogApplicationSession {
       }
       const waited = this.#waitingFor()
       await this.#hearFirst()
-      let res = await this.session.syncWithHost(afterBoot)
+      // The stream tells of every change. But a connection can be dead without anybody noticing: now and then all is looked at
+      if (asked || !this.#pushed || Date.now() - this.#lookedAt >= CHANGE_SYNC_LINKED_MS) { this.session.mayLack(); this.#lookedAt = Date.now() }
+      let res = await this.session.syncWithHost(afterBoot, { told: true })
       if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there. So with those that lack content
       const behind = [...new Set([...this.session.prunedBehind(), ...this.session.domains.flatMap(({ domain }) => this.session.lacksContent(domain) ? [domain] : [])])]
       if (behind.length > 0 && this.#checkpointTrust !== 'none') {
         const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set(behind)) })
-        res = await this.session.syncWithHost(response)
+        res = await this.session.syncWithHost(response, { told: true })
       }
       this.session.settlingOnly(new Set(behind))
       this.#reading?.end()
@@ -6408,7 +6428,7 @@ export class LogApplicationSession {
       // What this pass brought and left for a later turn (what failed keeps the timer, `#waiting`)
       if (inTurnOnly) this.#lookLater(lookedMs)
       if (answered) this.#heardAll()
-      for (const w of [...this.#settleWaiters]) w()
+      for (const w of [...this.#settleWaiters.keys()]) w()
       this.#hearSoon()
       this.#emitStatus()
     }
@@ -7105,12 +7125,14 @@ export class LogApplicationSession {
     this.#pushed = pushed
     if (!this.#closed) this.#emitStatus()
     // Connected: catch up on what settled before the stream opened. Dropped: resume the timer.
-    if (pushed) this.#kick(0)
+    if (pushed) { this.session.mayLack(); this.#kick(0) }
     else if (this.#intervalMs > 0 && this.#syncing === null && !this.#due.has('sync')) this.#kick(this.#fallbackDelay())
   }
 
   /** What the notices heard since then name (`null`: one could not name them all). */
   #changeNamed: [string | null, string][] | null = []
+  /** The domains they are about (`null`: one didn't say). */
+  #changeAbout: Set<string> | null = new Set()
   /** A notice since the grace began said the service stored votes, and how many this session held then. */
   #changeVotes: number | null = null
   /** When the last (or next planned) change sync of a member with links is due (opening syncs). */
@@ -7125,7 +7147,7 @@ export class LogApplicationSession {
       // It may say nothing else
       if (noticeTags(notice)?.length === 0 && notice.votes !== true && notice.lockboxes === undefined) return
     }
-    const named = noticeTags(notice)
+    const named = noticeTags(notice), about = noticeDomains(notice)
     if (isRecordLike(notice) && Array.isArray(notice.asked)) for (const one of notice.asked as unknown[]) {
       if (Array.isArray(one) && typeof one[0] === 'string' && Number.isSafeInteger(one[1])) this.session.heardAsk(one[0], one[1] as number, null)
     }
@@ -7133,25 +7155,29 @@ export class LogApplicationSession {
       if (this.#stored.size > KEYS_STORED_MAX) this.#stored.clear()
       for (const tag of notice.lockboxes) this.#stored.add(tag)
     }
-    if ((this.#mesh?.list().length ?? 0) === 0) { this.#heardUnlinked(notice, named); return }
+    if ((this.#mesh?.list().length ?? 0) === 0) { this.#heardUnlinked(notice, named, about); return }
     // Lockboxes are on the service alone: a member that lacks a key fetches them now
-    if (this.#bringsKeys(notice)) { this.#moved(); return }
+    if (this.#bringsKeys(notice)) { this.session.mayLack(about ?? undefined); this.#moved(); return }
+    if (about === null) this.#changeAbout = null
+    else for (const domain of about) this.#changeAbout?.add(domain)
     if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
     else this.#changeNamed.push(...named)
     if (isRecordLike(notice) && notice.votes === true && this.#changeVotes === null) this.#changeVotes = this.session.votesTaken
     if (this.#due.has('change')) return
     this.#due.in('change', this.session.signsFinality ? CHANGE_VOTER_GRACE_MS : CHANGE_LINK_GRACE_MS, () => {
-      const entries = this.#changeNamed
+      const entries = this.#changeNamed, domains = this.#changeAbout ?? undefined
       this.#changeNamed = []
+      this.#changeAbout = new Set()
       const votesBefore = this.#changeVotes
       this.#changeVotes = null
       if (this.#closed) return
       // The service stored votes and no link brought one since: links carry only votes a
       // member pulled, so with every linked member waiting none would come (finality would stall)
-      if (votesBefore !== null && this.session.votesTaken === votesBefore) { this.#moved(); return }
+      const lacks = entries === null ? null : entries.filter(([, tag]) => !this.session.holdsTag(tag)), votes = votesBefore !== null && this.session.votesTaken === votesBefore
+      if (votes || lacks?.length !== 0) this.session.mayLack(domains)
       // Anything named that no link brought (or a notice that could not say) is fetched now
       // (a domain this member cannot read is not fetched by a sync either)
-      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))) { this.#moved(); return }
+      if (votes || (lacks?.some(([domain]) => domain === null || this.#takes(domain)) ?? true)) { this.#moved(); return }
       this.#movedLater()
     })
   }
@@ -7186,10 +7212,14 @@ export class LogApplicationSession {
    * while this member lacks a key still syncs at once; one that names an entry this member does
    * not hold once its own submissions under way have ended syncs then.
    */
-  #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null): void {
+  #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null, about: readonly string[] | null): void {
     const flagged = isRecordLike(notice) && (notice.votes === true || this.#bringsKeys(notice))
-    if (flagged || named === null) { this.#moved(); return }
-    const lacking = () => named.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))
+    if (flagged || named === null) { this.session.mayLack(about ?? undefined); this.#moved(); return }
+    const lacking = (): boolean => {
+      const lacks = named.filter(([, tag]) => !this.session.holdsTag(tag))
+      if (lacks.length > 0) this.session.mayLack(about ?? undefined)
+      return lacks.some(([domain]) => domain === null || this.#takes(domain))
+    }
     void Promise.all([this.#syncing, this.session.ownWritesSettled()]).catch(() => undefined).then(() => {
       if (this.#closed) return
       if (lacking()) { this.#moved(); return }
@@ -7248,7 +7278,7 @@ export class LogApplicationSession {
     let delivering: Promise<void> = Promise.resolve()
     const deliver = (signals: readonly RelayedSignal[]) => {
       delivering = delivering.then(async () => {
-        for (const relayed of signals) {
+        for (const relayed of signals) try {
           // The service's notice that the log settled new facts (no participant can send a `$` topic)
           if (relayed.topic === LOG_CHANGED_SIGNAL) {
             const batch = relayed.publicBatch
@@ -7276,6 +7306,11 @@ export class LogApplicationSession {
           }
           // A signed frame: verified whoever relayed it (`relayed.from` is not trusted)
           await this.#signalEngine?.receiveRelayed(relayed.payload)
+        } catch (error) {
+          throwHostFault(error)
+          // One that can't be taken doesn't end the hearing of those after it
+          this.session.mayLack()
+          if (!this.#closed) this.#moved()
         }
       })
     }
@@ -7302,6 +7337,7 @@ export class LogApplicationSession {
           }
           ring = batch.ring
           after = batch.cursor
+          this.#heardAt = Date.now()
           // The first batch answers the stream's signed request: it is open. Back after a drop,
           // this device announces itself again (the others may have let its presence lapse)
           if (!this.#pushed && reached) this.#signalEngine?.presence.announce()
@@ -7480,8 +7516,8 @@ export class LogApplicationSession {
     await this.#checkpointRun
     this.#unsubscribe()
     await this.#own.settled()
-    for (const w of [...this.#settleWaiters]) w()
-    for (const w of [...this.#foldWaiters]) w()
+    for (const w of [...this.#settleWaiters.keys()]) w()
+    for (const w of [...this.#foldWaiters.keys()]) w()
     // The log session ends with the page: its writes made durable, its foreign subscriptions ended
     // at their services, and every later call on it refused (`LogSession.close`)
     await this.session.close()

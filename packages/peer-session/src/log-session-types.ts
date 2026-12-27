@@ -1274,6 +1274,13 @@ export interface DomainFinality {
   readonly sequence?: DomainSequence
 }
 
+/** What a device has of a domain from a service (`LogService.newsSince`): its cursors there, and the head of the last certificate it saw there. */
+export interface DomainReached {
+  readonly entries: string
+  readonly votes: string
+  readonly head?: string
+}
+
 /** A page of a domain's certificates a service holds (`LogService.certificatesAfter`). */
 export interface CertificatePage {
   /** By height, those above the height asked for. */

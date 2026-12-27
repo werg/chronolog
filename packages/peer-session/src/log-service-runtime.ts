@@ -70,7 +70,7 @@ import { contentFrom, contentInStore, type ContentHost } from './content-host.js
 import { isLogHost, type LogHost } from './log-hosts.js'
 import { NegentropyIndex } from './negentropy-index.js'
 import { NAMED_PARTS } from './log-session-checkpoint-format.js'
-import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, CopyCompared, CopiesCompared, CopyMessages, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable, AuthorityRefusal, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry } from './log-session-types.js'
+import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, CopyCompared, CopiesCompared, CopyMessages, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, DomainReached, ContentUnavailable, AuthorityRefusal, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -995,7 +995,7 @@ export class LogService {
 
   #announce(logId: string): Announced {
     let a = this.#announced.get(logId)
-    if (a === undefined) this.#announced.set(logId, a = { entries: [], sealed: new Map(), sealedCount: 0, lockboxes: [], votes: false, asked: [] })
+    if (a === undefined) this.#announced.set(logId, a = { domains: new Set(), entries: [], sealed: new Map(), sealedCount: 0, lockboxes: [], votes: false, asked: [] })
     return a
   }
 
@@ -1029,6 +1029,7 @@ export class LogService {
         ...(announced === undefined || (announced.sealed !== null && announced.sealed.size === 0) ? {} : { sealed: announced.sealed === null ? null : [...announced.sealed] }),
         ...(announced === undefined || announced.lockboxes?.length === 0 ? {} : { lockboxes: announced.lockboxes }),
         ...(announced?.votes === true ? { votes: true } : {}),
+        ...(announced?.domains === null ? {} : { domains: [...announced?.domains ?? []] }),
         ...(announced?.voters === true ? { voters: true } : {}),
         ...(announced === undefined || announced.asked.length === 0 ? {} : { asked: announced.asked }),
       }
@@ -1630,6 +1631,7 @@ export class LogService {
     }
     this.#appended.add(logId)
     const announced = this.#announce(logId)
+    announced.domains?.add(votedOn(domain) ?? domain)
     const tag = noticeTag(logId, domain, copy)
     const began = this.#logs.get(logId)?.authority.began
     const spec = began === undefined ? undefined : domainRecordOf(began, entry.domain)
@@ -3181,6 +3183,31 @@ export class LogService {
     })
   }
 
+  /**
+   * Of the domains in `reached`, those where a pull would bring something, or where it can't be said: one request, where asking each domain
+   * takes one for each.
+   */
+  newsSince(logId: string, reached: Readonly<Record<string, DomainReached>>, options?: LogReader): Promise<readonly string[]> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId), domains = Object.entries(reached)
+      if (domains.length > PULL_PAGE_ENTRIES) throw new Error(`NEWS_DOMAINS_INVALID: at most ${PULL_PAGE_ENTRIES} domains`)
+      if (domains.some(([, at]: [string, Partial<DomainReached> | null]) => typeof at?.entries !== 'string' || typeof at.votes !== 'string')) throw new Error('PULL_CURSOR_INVALID')
+      // Whoever pulls learns that too
+      if (log.restored) return domains.map(([domain]) => domain)
+      const reads = options?.reader !== undefined && (await this.#checkRequest(log, options.reader, 'read', 'read')).ok
+      const news = await Promise.all(domains.map(async ([domain, { entries, votes, head }]) => {
+        if (domainRecordOf(log.authority.began, domain) === undefined || (!reads && !isOpen(log.authority.began, domain))) return true
+        if ((await this.#entryPage(log, domain, entries, 1)).entries.length > 0 || (await this.#votePage(log, domain, votes, 1, false)).entries.length > 0) return true
+        if (this.#laneSegmentsOf(log, domain) !== null) {
+          if ((await this.#get<CertificateTip>(EntryKeys.certificateTip(logId, domain)))?.head !== head) return true
+          if ((await this.#scan(EntryKeys.contested(logId, domain))).length > 0) return true
+        } else if (!this.#hasPrograms(log, domain)) return false
+        return (await this.#wanted(logId, domain)).wants.length > 0
+      }))
+      return domains.flatMap(([domain], i) => news[i] ? [domain] : [])
+    })
+  }
+
   // --- Certificates of the `settled-sequence` lane (docs/SOVEREIGN_DOMAINS.md §3): stored and relayed ---
 
   /**
@@ -3256,7 +3283,9 @@ export class LogService {
     if (later) this.#put(tipKey, { height, head: digest, step } satisfies CertificateTip)
     if (rules !== undefined) await this.#addAuthority(log, [], c)
     this.#appended.add(logId)
-    this.#announce(logId).votes = true
+    const announced = this.#announce(logId)
+    announced.votes = true
+    announced.domains?.add(domain)
     await this.#forgetHidden(log, domain, c.batch.height)
     return null
   }
@@ -3857,6 +3886,7 @@ export class LogService {
         const opened = this.#announce(logId)
         opened.entries = null
         opened.sealed = null
+        opened.domains = null
         // While it was filled it wasn't found, for those it goes by either
         this.#follow(logId, null, log.authority)
         this.#oweNews(logId)
@@ -5013,6 +5043,8 @@ interface Announced {
   /** `bytes`: of the entries and of `keyed`, the authors whose keys are beside the first of theirs. */
   publicBatch?: { domain: string; entries: GivenEntry[]; said: LogEntry[]; bytes: number } | null
   inlineNodes?: Map<string, Uint8Array>
+  /** Null: not told which. */
+  domains: Set<string> | null
   entries: string[] | null
   sealed: Map<string, string[]> | null
   sealedCount: number

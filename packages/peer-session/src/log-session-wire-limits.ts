@@ -179,6 +179,8 @@ const TAG_BLOCK_LOGS = 1024
  *    could deliver the same keys knows without asking that they are there; absent when there are none, `null`
  *    past `NOTICE_MAX_ENTRIES`;
  *  - `votes`: when it stored certificates, which aren't named: a linked member that took no new vote since the notice syncs for them;
+ *  - `domains`: for readers only, the domains of all it reports, entries, votes and certificates: whoever lacks something of it asks there
+ *    alone. Absent after a restore, and for a guest, who asks everywhere;
  *  - `asked`: for readers only, the times somebody waits for to be closed, by domain (`askClosing`): who votes there votes soon.
  * A listener that may not read the log (a guest of a public signal domain) gets `noticeForGuest`
  * of it: public tags only, so it learns neither the log's private domains, nor their entry ids,
@@ -191,12 +193,13 @@ export interface LogChangeNotice {
   readonly sealed?: readonly (readonly [string, readonly string[]])[] | null
   readonly lockboxes?: readonly string[] | null
   readonly votes?: true
+  readonly domains?: readonly string[]
   /** Somebody listens again who judges entries of keys without a right (`LogService.takeOffers`). */
   readonly voters?: true
   readonly asked?: readonly (readonly [domain: string, throughMs: number])[]
 }
 
-/** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`, nothing `asked`. */
+/** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`, no `domains`, nothing `asked`. */
 export function noticeForGuest(notice: LogChangeNotice): LogChangeNotice {
   return { mark: notice.mark, entries: notice.entries, ...(notice.votes === true ? { votes: true } : {}), ...(notice.voters === true ? { voters: true } : {}) }
 }
@@ -221,6 +224,7 @@ export const LOG_SERVICE_METHODS = [
   'publishCheckpoint',
   'askClosing',
   'pullAfter',
+  'newsSince',
   'certificatesAfter',
   'putCertificates',
   'takeOffers',

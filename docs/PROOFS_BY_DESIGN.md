@@ -141,7 +141,7 @@ The slots of the other half. Each is one hash step under a use of its own (`BLAK
 | Method | Answer |
 |---|---|
 | `boot` | Genesis and own standing; the authority for readers |
-| `pullAfter`, `entriesNamed`, `compareCopies`, `getLatestCheckpoint` | For readers |
+| `pullAfter`, `newsSince`, `entriesNamed`, `compareCopies`, `getLatestCheckpoint` | For readers |
 | Refusals, notices, signals | A code or a tag, never an id |
 | Copies at the edge | Only of answers that everybody may have |
 
