@@ -1,6 +1,6 @@
 # Wasm-native proofs: the argument, its error, what is open
 
-A review of `proofs/wasm-native` as of main `ab86c0fb2` (format 2). How it works is in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
+A review of `proofs/wasm-native` as of main `ab86c0fb2` (format 2), and its floats as of `b0af4dbfa`. How it works is in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
 
 **Claim.** If `stated::verify` (or `verify_hidden` with `verify_translation`) accepts, then the program has a run, by the reference's rules, whose name is the one shown, and such a run can be
 extracted from the prover. A proof with a secret shows only the statement, its size class and its number of shards.
@@ -23,6 +23,7 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 | Claims on bits become one point. | `opening.rs` | Sumchecks and ring switching. A table's weight is cut at its true length. |
 | Every row satisfies its chip. | `arith.rs` | m4 (A3) |
 | Tagged tuples balance, as multisets, over all shards and the boundary. | `bus.rs` `verify`, `balanced` | The product of `β + on·tag·γ0 + Σγj·wj` over GF(2^128): products, because sums would count mod 2. This needs selectors that are bits (`every_selector_is_a_bit`, and `the_check_of_selectors_sees_one_that_is_free` shows the check isn't empty) and one length per tag (`every_tag_has_one_length`). |
+| A float row says the reference's bits. | `float.rs` `sum`, `product` | Each word that the prover finds is fixed by a constraint: the shifts by "nothing lost" and "first bit at 62, or the exponent is 0"; a quotient by `q·y = x·2^64 + r` with `r < y`; a root by `q² = x·2^64 + r` with `r < 2q`; the exponent, rounding, specials and sign by single bits. A NaN is always the canonical one, and the width comes from the line's constant. "The exponent is not below 0" is needed: without it, the sum of the two least subnormals can say infinity (`tests/float_attacks.rs`). A root's bound lets an exact root also be given as one more with a rest; that rounds the same, because an exact root has at most 27 significant bits. |
 | The tuples are one run. | `machine.rs` | **Control:** one path from the start to the one `END`. A cycle would need the time to wrap, which takes 2^60 rows, and at most 2^52 are possible. **Memory:** `specs/lean/WasmNativeMemory.lean` (Lean 4, no `sorry`) proves that a balanced bus where each access reads an earlier time is a consistent history, and each cell is opened once by the rising chain. **Program and fuel:** the read counts and the fuel chain can't wrap (high word 0, no carry). |
 | The name is computed from the run. | `seal/seal/src/lib.rs` | A4 |
 
