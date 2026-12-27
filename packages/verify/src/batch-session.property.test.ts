@@ -48,11 +48,16 @@ const bindingOf = async (people: readonly string[]) => ({
 /** A device's store that counts the parts of states it is asked for, and doesn't give the one that `lose` says: once, or until `found`. */
 class Shelf extends MemoryBytesStore {
   asked = 0
+  /** Which ones, each once. */
+  readonly seen = new Set<string>()
   lose = -1
   found = true
   #lost = ''
   override async get(key: string): Promise<Uint8Array | null> {
-    if (key.startsWith('state-parts/') && this.asked++ === this.lose) { this.#lost = key; return null }
+    if (key.startsWith('state-parts/')) {
+      this.seen.add(key)
+      if (this.asked++ === this.lose) { this.#lost = key; return null }
+    }
     if (key === this.#lost && !this.found) return null
     return super.get(key)
   }
@@ -273,6 +278,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
       expect(stateRootOf(s.getEngine(DOMAIN))).toBe(was)
       const opening = store.asked
       store.asked = 0
+      store.seen.clear()
       store.lose = lose
       return { s, store, opening }
     }
@@ -280,10 +286,13 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     clock.t = at + 1
     const whole = await states(-1)
     const first = await send(whole.s, input, at)
-    const { asked } = whole.store, one = stateRootOf(whole.s.getEngine(DOMAIN))
+    const { asked, seen: { size: parts } } = whole.store, one = stateRootOf(whole.s.getEngine(DOMAIN))
     const second = await send(whole.s, put('n', 'x'), at + 1), two = stateRootOf(whole.s.getEngine(DOMAIN))
     // 3,000 rows lie in some hundred parts
-    expect([whole.opening, asked].every(n => n > 0 && n < 12)).toBe(true)
+    for (const n of [whole.opening, asked]) {
+      expect(n, `${whole.opening} to open, ${asked} for the payment, ${parts} of them different`).toBeGreaterThan(0)
+      expect(n, `${whole.opening} to open, ${asked} for the payment, ${parts} of them different`).toBeLessThan(12)
+    }
     expect(await balance(whole.s, 'p200')).toBe(1_009)
     for (let lose = 0; lose < asked; lose++) for (const once of [true, false]) {
       const { s, store } = await states(lose)
@@ -363,7 +372,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
         // Whoever reads the row learns where its file lies
         const topic = (await app.session.boundOf('t0', set(row, utf8('x'))))!.topics[0]!.name
         const named = await app.session.query('t0', { name: READ, ask: row, topics: [topic] }) as Uint8Array
-        expect(bytesToHex(named.subarray(1))).toBe(file)
+        expect(new TextDecoder().decode(named)).toBe(`cas:sha256-${file}`)
         await app.session.fetchContent([file])
         expect(await readBlobDag(app.cas, file)).toEqual(text)
       }
@@ -417,7 +426,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     expect(check(one.topicsRoot, ['t9', 'x'], none.witness)).toEqual({ found: false })
     expect([none.root, none.cut]).toEqual([one.topicsRoot, one.cut])
     // So has every topic of the program, down to its rows
-    const paid = ['t0', utf8('p1')], row = await a.prove(DOMAIN, paid, one.state, { neighbours: sealed })
+    const paid = [(await a.boundOf('t0', get(utf8('p1'))))!.topics[0]!.name, utf8('p1')], row = await a.prove(DOMAIN, paid, one.state, { neighbours: sealed })
     expect(check(one.topicsRoot, paid, row.witness)).toMatchObject({ found: 'value', value: 970 })
     if (sealed) await expect(a.prove(DOMAIN, ['t0', 'x'], one.state)).rejects.toThrow('STATE_TREE_NEIGHBOUR')
     expect(check(one.topicsRoot, ['t0', 'x'], (await a.prove(DOMAIN, ['t0', 'x'], one.state, { neighbours: sealed })).witness)).toEqual({ found: false })

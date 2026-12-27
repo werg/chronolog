@@ -331,10 +331,11 @@ describe('an amount that has to fit', () => {
   })
   it('is refused where something else than a number stands, in a topic that the fact writes', () => {
     const { store, world } = begin(program, people(3))
-    const all = facts([set(key('till'), key('text')), cap('till', 10, 3, true), get(key('till')), del(key('till')), cap('till', 10, 3, true), get(key('till'))])
+    const all = facts([set(key('till'), key('text')), give('p1', 'till', 3), get(key('till')), get(key('p1')), del(key('till')), give('p1', 'till', 3), get(key('till')), get(key('p1'))])
     const whole = run(program, world, all, store)
-    expect(whole.outcomes.map(o => o.code)).toEqual(['accepted', WORK_LIMIT, 'accepted', 'accepted', 'accepted', 'accepted'])
-    expect([whole.outcomes[2]!.answer, whole.outcomes[5]!.answer]).toEqual([key('text'), amount(3)])
+    expect(whole.outcomes.map(o => o.code)).toEqual(all.map((_, i) => i === 1 ? WORK_LIMIT : 'accepted'))
+    // The sender keeps what nobody could get
+    expect([2, 3, 6, 7].map(i => whole.outcomes[i]!.answer)).toEqual([key('text'), amount(1_000), amount(3), amount(997)])
     expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
     // Nothing of the refused one stays: the state is as without it
     const before = settle(program, world, all.slice(0, 1), store).world
@@ -344,7 +345,7 @@ describe('an amount that has to fit', () => {
   it('is lost where something else stands in a topic that the fact only adds to, on every device alike', () => {
     const setting = over(8), { store, world } = begin(program, people(200), setting)
     const start = settle(program, world, facts([set(key('note'), key('text'))]), store, setting).world
-    const all = facts([give('p1', 'note', 3), give('p2', 'note', 4), pay('p3', 'p4', 1)], 5), whole = run(program, start, all, store, setting)
+    const all = facts([give('p1', 'note', 3), give('p1', 'note', 4), pay('p3', 'p4', 1)], 5), whole = run(program, start, all, store, setting)
     expect(whole.outcomes.map(o => o.code)).toEqual(all.map(() => 'accepted'))
     expect(read(program, settle(program, start, all, store, setting).world, 'note', store, setting)).toEqual(key('text'))
     expect(recorded(inCuts(program, store.copy(), start, all, [1, 1], { ...setting, fresh: true }))).toEqual(recorded(whole))
