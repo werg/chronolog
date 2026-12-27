@@ -31,6 +31,7 @@ pub mod schedule;
 pub mod shared_maps;
 pub mod sockets;
 pub mod statement;
+pub mod stops;
 pub mod vfs;
 pub mod view;
 #[cfg(feature = "reference")]

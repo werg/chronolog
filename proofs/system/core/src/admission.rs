@@ -5,6 +5,7 @@
 
 use crate::host::{call_params, Stop};
 use crate::meter::{self, Metered, Reader, Rejected};
+use crate::stops::Asks;
 use alloc::format;
 use alloc::vec::Vec;
 
@@ -126,6 +127,31 @@ fn process_call(module: &str, name: &str) -> bool {
 const STOPPING_SIZE: usize = 1 << 20;
 const STOPPING_LOCALS: u64 = 20_000;
 const STOPPING_PAIRS: u64 = COMPILE_BUDGET >> 4;
+
+/// Where the program `bytes`, whose runs others may wait for, asks whether its turn is over; empty for one that never has others beside it.
+/// `None`: the runtime may have to run it whole (`may_run_whole`).
+pub fn asks(bytes: &[u8], dynamic: bool, child: bool) -> Option<Vec<Asks>> {
+    if may_run_whole(bytes, child).unwrap_or(true) {
+        return None;
+    }
+    let calls = || sections(bytes).is_ok_and(|all| all.into_iter().any(|(id, r)| id == 2 && imports_process_call(r).unwrap_or(true)));
+    if !child && !calls() {
+        return Some(Vec::new());
+    }
+    crate::stops::asks(bytes, if dynamic { meter::LinkingMode::Main } else { meter::LinkingMode::None }).ok()
+}
+
+fn imports_process_call(mut r: Reader) -> Result<bool, Rejected> {
+    for _ in 0..r.u32()? {
+        if process_call(r.name()?, r.name()?) {
+            return Ok(true);
+        }
+        // `may_run_whole` has seen that all are functions
+        r.byte()?;
+        r.u32()?;
+    }
+    Ok(false)
+}
 
 /// Whether the runtime may have no form of a program that stops where it waits (`wasm-pausing.ts` refuses reference
 /// values, several tables, segments used where it could stop, and functions that grow too large): such a program lets others run

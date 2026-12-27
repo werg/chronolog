@@ -495,8 +495,9 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
   `inflate_raw`, `zk_verify` of a proof that doesn't hold, spawning a program by CAS reference, and non-integer JSON numbers in topic answers. A program may import
   them: the guest refuses the run once one is called.
-- **Jobs whose order the guest does not know.** One in which a process uses 100,000,000 fuel in one turn while others are ready:
-  the runtime lets them go on in between. And one in which a program starts another or waits that the runtime may be unable to stop
+- **Long turns.** The guests of RISC Zero and SP1 prove no run in which a process uses 100,000,000 fuel in one turn while others are ready.
+  The Wasm-native system cuts it where the runtime does ([proofs/system](../proofs/system/README.md#turns)), unless the runtime may be unable to stop that program.
+- **Jobs whose order the guest does not know.** One in which a program starts another or waits that the runtime may be unable to stop
   there (`may_run_whole` in `admission.rs`): with passive segments, reference values, several tables or very large functions.
 - **Threads on the compiled engines.** Only the reference engine runs a program that calls `wasi_ext.thread_start`
   ([THREADS.md](THREADS.md)).

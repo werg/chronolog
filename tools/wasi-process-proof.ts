@@ -44,10 +44,13 @@ const engineOf = (proof: WasiProcessEngine): WasiProcessEngine => proof.engine =
     : { profile: proof.profile, engine: proof.engine, image: proof.image, sp1: proof.sp1 }
 
 if (process.argv[2] === 'fixtures') {
-  const path = CASES, threads = binaryen.parseText(await readFile(resolve(FIXTURES, 'threads.wat'), 'utf8'))
-  threads.setFeatures(binaryen.Features.All)
-  if (threads.validate() !== 1) throw new Error('threads.wat')
-  await writeFile(resolve(FIXTURES, 'threads.wasm'), lowerWasmThreads(threads.emitBinary()))
+  const path = CASES
+  for (const name of ['threads', 'long-threads']) {
+    const threads = binaryen.parseText(await readFile(resolve(FIXTURES, `${name}.wat`), 'utf8'))
+    threads.setFeatures(binaryen.Features.All)
+    if (threads.validate() !== 1) throw new Error(`${name}.wat`)
+    await writeFile(resolve(FIXTURES, `${name}.wasm`), lowerWasmThreads(threads.emitBinary()))
+  }
   const posix = resolve(FIXTURES, 'posix-v1')
   for (const name of await readdir(posix)) if (name.endsWith('.wat')) {
     const program = binaryen.parseText(await readFile(resolve(posix, name), 'utf8'))

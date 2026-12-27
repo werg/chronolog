@@ -24,6 +24,16 @@ A package that holds no program can't be started (`NOEXEC`), and its node shows 
 
 The recorder in `packages/materializer` hands over these nodes from the version after 0.9.0.
 
-`proofs/wasi`, with `rust/core/run-statement`, is a frozen copy: the guests and checkers of RISC Zero and SP1 as version 0.9.0 pins them, by the paths and bytes of these files. Nothing in it changes any more. The programs of sealed proofs (`rust/core`) are built from that run statement too, because their receipts name them. Such a guest may refuse a run that this reference states. It never gives the name of a run to another one.
+## Turns
+
+A process that has used 100,000,000 fuel in one turn makes way for others that could run. The runtime can stop it only at the head of a loop or at the beginning of a function that may run long, once what comes next is paid for. `core/src/stops.rs` says where these places are, for the reference and for the compiler alike:
+
+- The compiler keeps them with each function (`CompiledFunc::asks`). Its executor stops there.
+- The interpreter can stop only in a call. So the metered program has one at each of these places, which it makes once its fuel is down to where the turn ends (`meter::instrument_asking`). It costs no fuel.
+- The interpreter can't copy a process, so a copy repeats what its parent did. For a cut it is told how much fuel the parent had used since its last call, and what the parent took over from shared memory as its next turn began.
+
+If somebody else sees how far a process has come, the place of the cut is in the run's name: the cases `posix-long-turns` and `threads-long-turns` get another name if the turn is one round of the loop longer or shorter. A program that the runtime may be unable to stop is refused if it computes for that long while others wait (`posix-long-turn-whole`).
+
+`proofs/wasi`, with `rust/core/run-statement`, is a frozen copy: the guests and checkers of RISC Zero and SP1 as version 0.9.0 pins them, by the paths and bytes of these files. Nothing in it changes any more. The programs of sealed proofs (`rust/core`) are built from that run statement too, because their receipts name them. Such a guest may refuse a run that this reference states. In one kind of run its interpreter differs from the runtime: a process that forks after another process has written into memory that they share. The copy there has the memory as it was before (`posix-shared-then-fork`). Its proofs are of runs by the earlier rules, which are not taken any more.
 
     cargo test --release --features chronolog-wasi-proof-core/reference

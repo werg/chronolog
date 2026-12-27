@@ -17,7 +17,7 @@
 
 use crate::content::Content;
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
-use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule};
+use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
 use crate::sockets::{self, Passed, Endpoint, EndpointKind, Net};
 use crate::vfs::{self, NodeKind, Stat, Vfs};
@@ -82,6 +82,8 @@ pub trait Instance {
     fn memory(&mut self) -> &mut [u8];
     fn fuel(&mut self) -> i64;
     fn set_fuel(&mut self, value: i64);
+    /// The program asks whether its turn is over (`Shared::turn_over`) at the next place for it once no more fuel than this is left.
+    fn set_turn_end(&mut self, _fuel: i64) {}
     /// Whether the program can start threads (`docs/THREADS.md`), on an engine that knows them.
     fn has_threads(&mut self) -> Result<bool, Stop> {
         unsupported("wasi_ext.thread_start (the reference image proves runs with threads)")
@@ -559,6 +561,21 @@ impl Shared {
     pub fn sync_to(&mut self, inst: &mut dyn Instance) {
         inst.set_fuel(self.left() as i64);
     }
+    /// `beginTurn`: a process has a whole turn from here on, once it has paid for what it takes (`take_shared`).
+    pub fn begin_turn(&mut self, inst: &mut dyn Instance) {
+        let left = inst.fuel();
+        inst.set_turn_end(if left > PROCESS_TURN_FUEL as i64 { left - PROCESS_TURN_FUEL as i64 } else { -1 });
+    }
+    /// `poll`: `pid`, which is at a place where it may stop, has used its turn. Whether it stops, since others wait for theirs.
+    pub fn turn_over(&mut self, pid: u32, inst: &mut dyn Instance) -> bool {
+        if !self.schedule.contended() {
+            self.begin_turn(inst);
+            return false;
+        }
+        self.sync_from(inst).expect("no more used than was there");
+        self.schedule.pass(pid);
+        true
+    }
     /// `chargeUnits`: a charge within the running budget.
     fn charge_units(&mut self, units: u64) -> Result<(), Stop> {
         let left = self.left();
@@ -932,9 +949,9 @@ impl Shared {
         }
     }
 
-    /// Pull changes made by other processes (or file writes) into `pid`'s linear memory.
-    pub fn take_shared(&mut self, pid: i32, inst: &mut dyn Instance) -> Result<(), Stop> {
-        let Some(pm) = self.all_maps.get_mut(&pid) else { return Ok(()) };
+    /// Pull changes made by other processes (or file writes) into `pid`'s linear memory. Says where they went.
+    pub fn take_shared(&mut self, pid: i32, inst: &mut dyn Instance) -> Result<Vec<core::ops::Range<usize>>, Stop> {
+        let Some(pm) = self.all_maps.get_mut(&pid) else { return Ok(Vec::new()) };
         let mut todo: Vec<(u32, u64, SharedTarget, u64, u64)> = Vec::new();
         for m in pm.maps.values_mut() {
             let Some((b_from, b_to)) = m.behind.take() else { continue };
@@ -944,6 +961,7 @@ impl Shared {
                 todo.push((m.addr, m.offset, m.target, from, to));
             }
         }
+        let mut taken = Vec::new();
         for (addr, offset, target, from, to) in todo {
             self.charge_host(inst, to - from)?;
             let at = (u64::from(addr) + (from - offset)) as usize;
@@ -957,8 +975,9 @@ impl Shared {
             if there < len {
                 mem[at + there..at + len].fill(0);
             }
+            taken.push(at..at + len);
         }
-        Ok(())
+        Ok(taken)
     }
 
     /// Flush writable `MAP_SHARED` changes from `pid`'s linear memory back to backing files/buffers.
@@ -1594,6 +1613,9 @@ impl Process {
         (self.next_fd, self.rng_counter) = (was.next_fd, was.rng_counter);
     }
 
+    pub fn pid(&self) -> i32 {
+        self.table.pid
+    }
     pub fn table_mut(&mut self) -> &mut Table {
         &mut self.table
     }

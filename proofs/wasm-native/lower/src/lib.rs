@@ -13,10 +13,10 @@ use chronolog_wasm_compiler::{
     },
 };
 
+pub use chronolog_wasm_compiler::stops;
 mod float;
 pub mod program;
 mod slots;
-pub mod stops;
 use program::*;
 
 pub type Reg = u32;

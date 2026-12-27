@@ -2,7 +2,7 @@
 
 Status: no slice has a proof yet. Two pieces are built and compared with the runtime:
 
-- where a program can stop, and what its frames hold there (`proofs/wasm-native/lower/src/stops.rs`)
+- where a program can stop, and what its frames hold there (`proofs/system/core/src/stops.rs`)
 - the tree of memory pages, and a state's hash (`proofs/wasm-native/state`)
 
 What follows is the design for the rest. Where a number is measured, it says by what.

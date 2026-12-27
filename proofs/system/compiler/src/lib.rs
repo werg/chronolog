@@ -15,5 +15,6 @@ pub mod simd;
 pub mod softfloat;
 
 pub use abi::{CompileStats, HostHelperId, ImportFunc, SlotHeader, TargetArch, TrapKind};
+pub use chronolog_wasi_proof_core::stops;
 pub use frontend::compile_module;
 pub use ir::{CompiledFunc, CompiledModule, Op};

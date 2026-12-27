@@ -146,6 +146,9 @@ impl CoreCtx {
 
 trait HostDispatch {
     fn call(&mut self, inst: &mut dyn Instance, module: &str, field: &str, args: &[u64]) -> Result<u32, Stop>;
+    /// No program asks yet (`LiveInstance::CUTS`).
+    #[allow(dead_code)]
+    fn turn_over(&mut self, inst: &mut dyn Instance) -> bool;
 }
 
 /// A call that has to wait for others, and its answer once there is one.
@@ -194,6 +197,9 @@ impl Instance for LiveInstance {
     }
 }
 impl LiveInstance {
+    /// Its lines run on until a call, wherever its turn is over.
+    const CUTS: bool = false;
+
     fn instantiate(module: Rc<CompiledModule>) -> Result<Self, Stop> {
         if !module.header.segments_fit {
             return Err(Stop::Trapped);

@@ -44,6 +44,10 @@ pub struct ExecCounters {
 /// (`posix/v1`) and over lightweight cooperative-scheduler test harnesses for `fork()` / pipes.
 pub trait HostDispatch {
     fn call(&mut self, inst: &mut dyn Instance, module: &str, field: &str, args: &[u64]) -> Result<u32, Stop>;
+    /// The process has used its turn, at a place where it can stop. Whether it does.
+    fn turn_over(&mut self, _inst: &mut dyn Instance) -> bool {
+        false
+    }
 }
 
 /// Complete mutable state of one live compiled Wasm instance.
@@ -66,6 +70,8 @@ pub struct LiveInstance {
     grow_refused: bool,
     pending_import: Option<PendingImport>,
     started: bool,
+    /// It asks whether its turn is over once no more fuel than this is left.
+    turn_end: i64,
 }
 
 #[derive(Clone)]
@@ -87,6 +93,9 @@ impl Instance for LiveInstance {
     fn set_fuel(&mut self, value: i64) {
         self.fuel = value;
     }
+    fn set_turn_end(&mut self, fuel: i64) {
+        self.turn_end = fuel;
+    }
 }
 
 fn eval_const(c: &ConstExpr, globals: &[Val]) -> Val {
@@ -104,6 +113,9 @@ fn eval_const(c: &ConstExpr, globals: &[Val]) -> Val {
 }
 
 impl LiveInstance {
+    /// It stops where its turn is over (`Instance::set_turn_end`). A job refuses a long turn of one that doesn't.
+    const CUTS: bool = true;
+
     pub fn instantiate(module: Rc<CompiledModule>) -> Result<Self, Stop> {
         if !module.header.segments_fit {
             return Err(Stop::Trapped);
@@ -155,6 +167,7 @@ impl LiveInstance {
             grow_refused: false,
             pending_import: None,
             started: false,
+            turn_end: -1,
         })
     }
 
@@ -298,12 +311,17 @@ impl LiveInstance {
                 }
                 Op::ExitDepth(w) => self.depth -= w,
                 // A charge of 0 was joined to an earlier one. A slice that ended there would end elsewhere than in a translated program
-                Op::ChargeFuel(0) => {}
+                Op::ChargeFuel(0) if self.fuel > self.turn_end => {}
                 Op::ChargeFuel(cost) => {
                     self.fuel -= cost;
                     if self.fuel < 0 {
                         counters.ir_ops_executed += ops_ran;
                         return Err(self.trap());
+                    }
+                    if self.fuel <= self.turn_end && func.asks.binary_search(&(frame.pc as u32 - 1)).is_ok() && host.turn_over(self) {
+                        counters.ir_ops_executed += ops_ran;
+                        counters.yields += 1;
+                        return Ok(Some(Turn::After));
                     }
                 }
                 Op::ChargeFuelBulk(len_slot) => {
@@ -962,6 +980,9 @@ impl HostDispatch for CoreHost<'_> {
         let mut sp = CoreSpawner { ctx: self.ctx.clone() };
         self.proc.call(self.sh, &mut sp, inst, module, field, args)
     }
+    fn turn_over(&mut self, inst: &mut dyn Instance) -> bool {
+        self.sh.turn_over(self.proc.pid() as u32, inst)
+    }
 }
 
 struct JobProcess {
@@ -1058,8 +1079,8 @@ impl Job {
         let from = self.sh.remaining();
         let result = self.run(pid, &mut proc);
         self.drain_killed();
-        if self.sh.schedule.crowded() && from - self.sh.remaining() >= PROCESS_TURN_FUEL {
-            return Err(Stop::Unsupported(alloc::string::String::from("a long turn of a process that others wait for")));
+        if (proc.program.header.whole || !LiveInstance::CUTS) && self.sh.schedule.crowded() && from - self.sh.remaining() >= PROCESS_TURN_FUEL {
+            return Err(Stop::Unsupported(alloc::string::String::from("a long turn of a program that cannot stop")));
         }
         let ended = match result {
             Ok(None) => {
@@ -1102,6 +1123,7 @@ impl Job {
         let live = proc.live.as_mut().expect("an instance");
         self.sh.sync_to(live);
         self.sh.take_shared(pid as i32, live)?;
+        self.sh.begin_turn(live);
         let mut counters = core::mem::take(&mut *self.ctx.counters.borrow_mut());
         let ran = loop {
             let mut host = CoreHost { sh: &mut self.sh, proc: &mut proc.process, ctx: self.ctx.clone() };
