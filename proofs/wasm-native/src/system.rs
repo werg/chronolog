@@ -423,7 +423,7 @@ impl System {
     }
 
     /// The root of the pinned columns, as part of the check.
-    fn known(&self) -> Option<[Num; 2]> {
+    pub(crate) fn known(&self) -> Option<[Num; 2]> {
         self.root.map(|root| root_of(Some(&root), Num::from))
     }
 
