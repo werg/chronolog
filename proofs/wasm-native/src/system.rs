@@ -274,7 +274,8 @@ impl System {
     }
 
     /// What a proof is of: the chips, how many rows they have, and the form of what it says. The same for all proofs of a kind.
-    fn form<W>(&self, statement: usize, boundary: [&[(u64, Vec<W>)]; 2]) -> [u8; 32] {
+    /// `sides`: the tag and the length of each tuple that the boundary pushes, and of those that it pulls.
+    fn form(&self, statement: usize, sides: [Vec<[u64; 2]>; 2]) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         let mut put = |words: &[u64]| {
             h.update(&(words.len() as u64).to_le_bytes());
@@ -298,21 +299,26 @@ impl System {
         });
         put(&root.unwrap_or_default());
         put(&[statement as u64]);
-        for side in boundary {
-            let each = side.iter().flat_map(|(tag, words)| [*tag, words.len() as u64]);
-            put(&each.collect::<Vec<_>>());
+        for side in sides {
+            put(side.as_flattened());
         }
         h.finalize().into()
     }
 
     /// All that a proof is about. The random numbers are drawn after it, so nobody can look for a claim that fits to them.
     fn about(&self, statement: &[u64], boundary: &Boundary) -> About {
-        let sides = [&boundary.push[..], &boundary.pull];
+        let sides = [0, 1].map(|side| {
+            let mut each = vec![];
+            boundary.each(side, |tag, words| each.push([tag, words.len() as u64]));
+            each
+        });
         let mut all = Drawn::default();
         all.observer().put_slice(&self.form(statement.len(), sides));
-        let words = sides.into_iter().flatten().flat_map(|(_, words)| words);
-        let words = statement.iter().chain(words);
-        words.for_each(|w| all.observer().put_u128_le(field(*w, 0).into()));
+        let mut say = |w: &u64| all.observer().put_u128_le(field(*w, 0).into());
+        statement.iter().for_each(&mut say);
+        for side in [0, 1] {
+            boundary.each(side, |_, words| words.iter().for_each(&mut say));
+        }
         About {
             all: std::array::from_fn(|_| all.sampler().get_u64_le()),
             hiding: self.outer.is_some(),
@@ -379,7 +385,11 @@ impl System {
             return Err("another number of shards".into());
         }
         let mut said = Said::default();
-        let form = self.form(statement.len(), boundary.each_ref().map(|side| &side[..]));
+        let sides = boundary.each_ref().map(|side| {
+            let each = side.iter().map(|(tag, words)| [*tag, words.len() as u64]);
+            each.collect()
+        });
+        let form = self.form(statement.len(), sides);
         for half in form.as_chunks::<16>().0 {
             said.say(B128::new(u128::from_le_bytes(*half)).into());
         }

@@ -29,7 +29,7 @@ fn program(number: u64, n: usize) -> Program {
     lines.extend((0..n as u64).map(|i| inst(Class::Li, 1, 0, 1, [i, 0, 0])));
     Program {
         first: Unit {
-            lines,
+            lines: lines.into(),
             stack: (0, 2 * FRAME),
             ..Default::default()
         },

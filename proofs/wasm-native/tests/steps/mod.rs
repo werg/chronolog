@@ -45,6 +45,7 @@ pub fn run(products: bool, shards: usize) -> (System, Boundary, Vec<Vec<u8>>) {
     let boundary = Boundary {
         push: vec![(STATE, vec![0, 3])],
         pull: vec![(STATE, vec![(shards << log) as u64, x])],
+        lines: vec![],
     };
     let columns = |shard: usize| {
         let rows = &inputs[shard << log..][..1 << log];
