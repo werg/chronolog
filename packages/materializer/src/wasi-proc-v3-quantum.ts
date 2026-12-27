@@ -147,7 +147,7 @@ const MAX_STDIO_BYTES = 4 * 1024 * 1024
  * What a checkpoint keeps of a stream: as much as an output holds (`WASI_PROC_V3_OUTPUT_LIMITS`),
  * less where that would begin inside a character.
  */
-const KEPT_STDIO_BYTES = 65_536
+export const KEPT_STDIO_BYTES = 65_536
 /** The longest part of a text that an output too large for its limits keeps (`fitStepOutput`), in UTF-16 units. */
 const STEP_TEXT_TAIL = 32_768
 
@@ -540,7 +540,7 @@ const isPackagedProgram = (of: unknown): of is PackagedProgram => of !== null &&
   HEX64_RE.test(String((of as { source?: unknown }).source)) && ['command', 'file'].filter(k => typeof (of as Record<string, unknown>)[k] === 'string').length === 1
 
 /** A checkpoint: of one process with its image here, or of a job (`StoredWasiHostState.job`) with an image for each process. */
-interface StoredMerkleCheckpoint extends Partial<StoredImage> {
+export interface StoredMerkleCheckpoint extends Partial<StoredImage> {
   readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT
   readonly index: string
   /** What the first process used, and in `childFuel` all others that there were. */
@@ -6578,7 +6578,7 @@ export async function putLiveCheckpoint(
   return { ref: (await putPlainCheckpoint(cas, partition, { ...at, image, links: [...new Set([parseCasRef(memoryRoot), hash])] }, contentLinks, [])).ref, memoryRoot }
 }
 
-async function putCheckpoint(cas: ContentAddressedStore, partition: CasPartition, header: StoredMerkleCheckpoint, links: string[], blobs: readonly StagedContent[]): Promise<string> {
+export async function putCheckpoint(cas: ContentAddressedStore, partition: CasPartition, header: StoredMerkleCheckpoint, links: string[], blobs: readonly StagedContent[]): Promise<string> {
   for (const blob of blobs) await putStagedContent(cas, blob, partition)
   let encoded = utf8(stoppedText(header))
   if (encoded.byteLength > 65_536) {

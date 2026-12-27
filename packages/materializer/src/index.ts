@@ -27,6 +27,7 @@ export {
   type ContinuationDefinition, type ContinuationFrontier, type ContinuationOutput, type ContinuationSeed,
   type ContinuationStatus, type ContinuationStep, type ContinuationView,
 } from './continuation-chain.js'
+export * from './job-slices.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
