@@ -21,9 +21,9 @@ use crate::{
     chip::Chip,
     record::Num,
     lower::{self, At, Role},
-    machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, NOWHERE, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
+    machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
-    system::{Packed, Soundness, System, log_committed, time},
+    system::{Packed, Soundness, System, has_places, log_committed, time},
     wide::{Pinned, Root},
 };
 
@@ -118,23 +118,17 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     let mut facts = Words::default();
     facts.word(all.len() as u64 + 1);
     let guest = known(module, Some(At::default()), &mut facts)?;
-    // The first one's lines have to be there for any other to begin, and where they all end is the room for the next
     let mut units: Vec<Unit> = vec![];
     for one in all {
-        let last = units.last().or(guest.as_ref());
-        let at = last.map(|u| At {
+        // Its number is its place among those that have lines
+        let at = guest.as_ref().map(|_| At {
             number: units.len() as u64 + 2,
-            line: u.first_line + u.lines.len() as u32,
             entries: guest.iter().chain(&units).map(|u| u.table_len).sum(),
         });
         units.extend(known(one, at, &mut facts)?);
     }
-    // Lines that aren't there have numbers too, from above, and none of them may be one that another program has
-    let all = || guest.iter().chain(&units);
-    let end = all().map(|u| u.first_line as usize + u.lines.len()).max().unwrap_or(0);
-    let missing = all().map(|u| u.missing.len()).max().unwrap_or(0);
-    if end + missing + 1 >= NOWHERE as usize {
-        return Err("programs with too many lines".into());
+    if units.len() as u64 + 2 >= lower::program::LAST_NUMBERS[0] {
+        return Err("too many programs".into());
     }
     let first_cell = Space::Facts.first_cell();
     let cells = (first_cell..).zip(facts.0).filter(|(_, v)| *v != 0);
@@ -171,14 +165,16 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     let (root, child) = match (compiled(false), compiled(true)) {
         (Ok(root), Ok(child)) => (root, child),
         (Err(host::Stop::ModuleRejected), _) => {
-            facts.0.extend([0; 6]);
+            facts.0.extend([0; 7]);
             return Ok(None);
         }
         (Err(e), _) | (_, Err(e)) => return Err(format!("not a module by the rules: {e:?}").into()),
     };
     let header = &root.header;
     let begins = header.segments_fit && header.start_func.is_some();
-    let unit = match at.filter(|_| begins).map(|at| (at.number, lower::beside(&root, at))) {
+    // Only a program that somebody started has others beside it from its first line on, and asks for them
+    let begun = |at: At| (at.number, lower::beside(if at.number == 1 { &root } else { &child }, at));
+    let unit = match at.filter(|_| begins).map(begun) {
         // One that has no proof may stand in the list. The system has nothing to begin it with then, so a run that does start it has none
         Some((2.., Err(_))) => None,
         unit => unit.map(|(_, unit)| unit).transpose()?,
@@ -199,8 +195,10 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     let pages = memory.map_or([0; 2], |m| [m.initial_pages, m.max_pages]);
     facts.0.extend(pages.map(u64::from));
     let begins = unit.as_ref();
-    let begins = begins.map_or([0; 2], |u| [u.first_line as u64, u.first_frame()]);
+    let begins = begins.map_or([0; 2], |u| [u.first_line(), u.first_frame()]);
     facts.0.extend(begins);
+    // What libraries would share of it: nothing, or a table and how long it is
+    facts.word(header.linker_table.map_or(0, |n| 1 + n as u64));
     facts.word(root.imports.len() as u64);
     for (i, kind) in root.imports.iter().zip(&root.func_type_indices) {
         for text in [&i.module, &i.name] {
@@ -260,6 +258,9 @@ pub fn prove_process(
 ) -> Result<Proof, Error> {
     let open = of.salt == [0; 32];
     let (run, name) = run_process(program, module, of, max_steps)?;
+    if !run.claims.is_empty() {
+        return Err("a run that takes other proofs has one only with them folded into it".into());
+    }
     Ok(Proof {
         run: name,
         program: None,
@@ -468,6 +469,9 @@ fn system_at(
     }
     let known = lines.map(|l| (l.chip.clone(), l.log_rows));
     let chips: Vec<_> = with_rows(&sizes, seconds).into_iter().chain(known).collect();
+    if chips.iter().any(|(_, n)| *n > 30) || !has_places(&chips) {
+        return Err("tables too large to be checked".into());
+    }
     let room = match given {
         Sizes::Class(class) => *class,
         Sizes::Each(..) => log_committed(&chips, log_inverse_rate),
@@ -628,7 +632,7 @@ pub fn run_translation(
     let program = translation();
     let given = lower::request(&[&secret.salt, module].concat());
     let run = program
-        .run(&given, max_steps)
+        .run_within(&given, max_steps, u64::MAX)
         .map_err(|e| format!("no proof: {e:?}"))?;
     let shown = lower::output(&run.shown, 0);
     let known_by = shown.try_into().map_err(|_| "not a commitment")?;
@@ -745,6 +749,22 @@ mod tests {
                     assert_eq!(system.unwrap().committed_words(), 1 << class);
                 }
             }
+        }
+    }
+
+    /// Each of these tables has a size that a proof may have, and their rows more tuples than a number of 32 bits counts.
+    #[test]
+    fn a_shard_has_places_for_all_of_its_rows() {
+        let of = |large: &[usize]| {
+            let mut each = vec![Some(3); chips().len()];
+            each[HIDDEN].fill(None);
+            large.iter().for_each(|k| each[*k] = Some(30));
+            system_at(&translation(), None, &Sizes::Each(each, vec![]), 1, 1, false).err().map(|e| e.to_string())
+        };
+        assert_eq!(of(&[]), None);
+        for k in (0..chips().len()).filter(|k| !HIDDEN.contains(k)) {
+            let why = of(&[k]).unwrap();
+            assert!(["tables too large to be checked", "more steps than the time has room for"].contains(&&why[..]), "{k}: {why}");
         }
     }
 

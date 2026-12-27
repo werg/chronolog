@@ -136,6 +136,8 @@ interface Endpoint<F = unknown> {
   master?: true
   /** The path of the FIFO it is of, empty once that is removed. */
   fifo?: string
+  /** It was opened where a mount is read-only: its mode and times can't be changed by it. */
+  readOnly?: true
   /**
    * Nobody has had the FIFO's other side open since this one is, and so its end of the pipe is kept: what is read waits for a
    * writer. The number of a pipe that is written to by nobody once somebody has, for which `fifo_opened` waits.
@@ -695,7 +697,8 @@ export class WasiExt<F extends FileDescription> {
       vectors.push(memory.subarray(base, base + len))
       total += len
     }
-    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, total), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0, () => undefined)
+    // A longer one than a pipe holds is refused, however long it is
+    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, Math.min(total, PROCESS_PIPE_CAPACITY + 1)), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0, () => undefined)
     return this.stream(ep, fd, vectors, total, out, write, 0)
   }
 
@@ -880,14 +883,14 @@ export class WasiExt<F extends FileDescription> {
    * Opens the FIFO at `path` as `fd`, or answers an errno. It does not wait: a C library calls `fifo_opened` then, and for any
    * other program the first read or write waits. All that are open at one time have one pipe.
    */
-  openFifo(path: string, fd: number, reads: boolean, writes: boolean, nonblock: boolean): number {
+  openFifo(path: string, fd: number, reads: boolean, writes: boolean, nonblock: boolean, readOnly = false): number {
     const { schedule } = this.host.scheduler, { pid } = this.table, there = this.net.fifo(path)
     const kind = !writes ? 'read' : reads ? 'both' : 'write'
     const others = there.filter(ep => ep.kind === 'both' || ep.kind !== kind)
     if (kind === 'write' && nonblock && others.length === 0) return NXIO
     if (this.endpoints.size >= MAX_JOB_ENDPOINTS) return MFILE
     const known = there[0]?.reads ?? there[0]?.writes, pipe = known ?? schedule.pipe(pid)
-    const ep = this.net.create(kind, { fifo: path, ...(kind === 'write' ? {} : { reads: pipe }), ...(kind === 'read' ? {} : { writes: pipe }) })
+    const ep = this.net.create(kind, { fifo: path, ...(readOnly && { readOnly }), ...(kind === 'write' ? {} : { reads: pipe }), ...(kind === 'read' ? {} : { writes: pipe }) })
     this.table.handles.set(fd, ep.id)
     if (nonblock) this.table.nonblock.add(fd)
     if (known !== undefined) for (const end of endsOf(ep)) schedule.open(pid, end)
@@ -1138,6 +1141,8 @@ export class WasiExt<F extends FileDescription> {
 
   /** The path of the FIFO that `fd` is of, while it is there. */
   fifoPath(fd: number): string | undefined { return this.endpoint(fd)?.fifo || undefined }
+  /** Whether `fd` is of a FIFO that was opened where a mount is read-only. */
+  fifoReadOnly(fd: number): boolean { return this.endpoint(fd)?.readOnly === true }
 
   /** Preview 1 `fd_fdstat_set_flags` for a pipe or socket: only whether it blocks can change. */
   setFlags(fd: number, flags: number): number {

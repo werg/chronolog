@@ -22,13 +22,13 @@ A run is stated by 16 fields, and a proof shows one hash over them: the run's na
 | `program` | Blob DAG root of the root module's bytes, also when the descriptor names a package |
 | `rules` | `wasi-proc-v3.1 chronolog-wasm-rules/v3`: what is refused, its fuel, its call depth, its NaNs, its outcomes ([WASM_RULES.md](WASM_RULES.md)). No receipt names the bytes that an engine makes of a module |
 | `args`, `input` | the arguments, and standard input as it is |
-| `environment` | the time, the intent id, the working directory, and the variables that the program sees, `PWD` included, after the root package's tool defaults |
+| `environment` | the time, the intent id, the working directory, and the variables that the program sees, each once and `PWD` included, after the root package's tool defaults |
 | `grants` | JSON of what it may do besides: `packages`, `executables`, `packageInodes`, `processes`, `programLimits`, `queriesLog`, `writes`. Empty: nothing |
 | `limits` | the most fuel and memory |
 | `place` | what the run is for. Empty for a derivation |
 | `outcome` | how it ended, the exit code and the signal |
-| `stdout`, `stderr` | as they are |
-| `effects` | JSON of what a replica applies: the staged `commands` and topic `writes`, and the last `cwd`. Empty: nothing |
+| `stdout`, `stderr` | as they are, text or not, also where the output has them by reference |
+| `effects` | JSON of what a replica applies: the staged `commands` and topic `writes`, and the last `cwd`. `byReference`: which of `stdout` and `stderr` the output names by their blob's root. Empty: nothing |
 | `reads` | JSON of the read set that the run observed, for every outcome: `entries`, `dirs`, `log`, `users`. Empty: nothing |
 | `state` | empty: a process leaves nothing behind but its effects |
 | `fuel` | all of it (the limit when exhausted, 0 when rejected), and how much of that was for instructions |
@@ -282,6 +282,9 @@ has that question:
 - the salt is zero and `place` empty;
 - output, effects and read set must be open.
 
+What the output names by reference, the device must have or get before it takes the answer: stdout and stderr stand in the run itself, a file or a list of files
+comes from whoever proved the run (`WasiProcessRun.made` names what to publish, with the content that the run made and its topic writes name). Without it the proof is passed over (`WASI_PROCESS_CONTENT_MISSING`).
+
 The table then validates the observed read set against the request's context, as it validates a
 claimed one. The answer's read set is what executing it reports (the observed set, for a rejection
 too), so executing and adopting replicas store the same roots. A proof that does
@@ -497,11 +500,13 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 
 - **Files of packages.** The guests of RISC Zero and SP1 prove no run that reads one under `/pkg`, `/bin` or `/usr`. The Wasm-native
   system does ([proofs/system](../proofs/system/README.md)), but for packages in an unusual form (`package_form`, `package_both`).
-- **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, `zk_verify` of a proof that doesn't hold, spawning a program by CAS reference, and non-integer JSON numbers in topic answers. A program may import
-  them: the guest refuses the run once one is called.
-- **Jobs whose order the guest does not know.** One in which a process uses 100,000,000 fuel in one turn while others are ready:
-  the runtime lets them go on in between. And one in which a program starts another or waits that the runtime may be unable to stop
+- **Imports outside the profile:** `deflate_raw` and `inflate_raw`, `zk_verify` of a proof that doesn't hold, and non-integer JSON numbers in topic answers. A program
+  may import them: the guest refuses the run once one is called.
+- **Content by hash.** The guests of RISC Zero and SP1 prove no run that calls `cas_get` or `cas_put`, or that starts a program by reference. The Wasm-native system does
+  ([proofs/system](../proofs/system/README.md#content-by-hash)), but for the start of a program that is no package of the run (`program_by_reference`).
+- **Long turns.** The guests of RISC Zero and SP1 prove no run in which a process uses 100,000,000 fuel in one turn while others are ready.
+  The Wasm-native system cuts it where the runtime does ([proofs/system](../proofs/system/README.md#turns)), unless the runtime may be unable to stop that program.
+- **Jobs whose order the guest does not know.** One in which a program starts another or waits that the runtime may be unable to stop
   there (`may_run_whole` in `admission.rs`): with passive segments, reference values, several tables or very large functions.
 - **Threads on the compiled engines.** Only the reference engine runs a program that calls `wasi_ext.thread_start`
   ([THREADS.md](THREADS.md)).
@@ -514,7 +519,7 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   of a program that cannot start, a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. The
   guest takes each page that is written for a new one, so 16,000 writes to one file may be too many.
 - **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
-  ask the log, and an open of `/dev/chronolog` in any run.
+  ask the log. The guests of RISC Zero and SP1 also prove no run that opens `/dev/chronolog`; the Wasm-native system does.
 - **Libraries.** The reference engine loads them with `dlopen` as the runtime does (`dylink.rs`; the compiled engines
   refuse such a program). It proves no run in which a library is refused for what it holds, has atomic instructions or
   takes a function for one of another type: the runtime may load such a library, or say something else in `dlerror`. Nor
@@ -524,11 +529,10 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   `_start` takes a floating-point number (`start_float`): an engine passes a NaN with bits of its choice. Any
   other program the runtime refuses before it starts is proved to be refused: `admission.rs` checks a
   program as the runtime does, in the same order.
-- **Large files and outputs.** The guest holds a file whole, and records what the runtime records
-  inline. It refuses, by name, a drive file or a changed file of more than 16 MiB or than the run's
-  memory limit (`large_file`; the runtime counts only what is written, so such a run may well have an
-  outcome), and an output with stdout or stderr that is no text, more than 16 KiB or
-  more than 64 files written to the drive, or more than 64 KiB in all (`large_output`).
+- **Large files and outputs.** The guest holds a file whole. It refuses, by name, a changed file of more than 16 MiB or than the run's
+  memory limit (`large_file`; the runtime counts only what is written, so such a run may well have an outcome), and an output that the runtime
+  refuses, too: more than 4 MiB on stdout or stderr, or more than 64 KiB with its files and streams by reference (`large_output`).
+  The guests of RISC Zero and SP1 prove no output by reference: stdout or stderr that is no text, more than 16 KiB or more than 64 files written to the drive, or more than 64 KiB in all.
 - **Many questions.** More than 255 questions to the log, a question of more than 64 KiB, and JSON
   nested more than 30 deep.
 - **Files by reference.** The guests of RISC Zero and SP1 read no drive file that is stored as a blob and not in pages. The Wasm-native system does.

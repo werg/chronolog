@@ -87,7 +87,7 @@ fn run(case: &Json) -> (Vec<Json>, Json, Json) {
             other => panic!("unknown op {other}"),
         });
     }
-    let commands = vfs.staged_commands().map(Json::Array).unwrap_or(Json::Null);
+    let commands = vfs.staged_commands(false).map(Json::Array).unwrap_or(Json::Null);
     let str_or_null = |v: &Option<String>| v.as_ref().map(|s| Json::Str(s.clone())).unwrap_or(Json::Null);
     let entries: BTreeMap<_, _> = vfs.read_entries.iter().map(|(k, v)| (k.clone(), str_or_null(v))).collect();
     let dirs: BTreeMap<_, _> = vfs.read_dirs.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect();

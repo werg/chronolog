@@ -779,7 +779,9 @@ impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N: AdditiveNTT<F
         let layer = (hasher.scheme()).optimal_verify_layer(indices.len(), tables.tree.log_len);
         let mut advice = self.transcript.decommitment();
         advice.write_slice(hasher.layer(&tables.tree, layer));
-        let places: Vec<usize> = indices.iter().map(|i| i.as_u64() as usize).collect();
+        let places: Vec<usize> = (indices.iter())
+            .map(|i| usize::try_from(i.as_u64()).expect("a place in the tables"))
+            .collect();
         let leaves = tables.leaves(self.shape, self.ntt, &places);
         for (index, leaf) in places.into_iter().zip(leaves) {
             let (mask, salt) = (tables.mask_code.get(index), tables.salts[index]);
@@ -790,7 +792,7 @@ impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N: AdditiveNTT<F
         let hasher = Hasher::with_allocator(GlobalAllocator);
         advice.write_slice(hasher.layer(&p.tree, layer));
         for index in indices {
-            let index = index.as_u64() as usize;
+            let index = usize::try_from(index.as_u64()).expect("a place in the tables");
             let leaf = (0..1 << p.log_lanes).map(|lane| p.lanes.get(index << p.log_lanes | lane));
             advice.write_scalar_iter(leaf);
             hasher.prove_opening(&p.tree, layer, index, &mut advice);

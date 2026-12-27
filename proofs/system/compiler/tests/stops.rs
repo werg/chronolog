@@ -2,7 +2,7 @@
 //!
 //! `STOPS_OF=<folder>` compares all programs in there as well, as the same script writes them for thousands of random ones and for real ones.
 use chronolog_wasm_compiler::{TargetArch, compile_module, ir::Op};
-use chronolog_wasm_lower::stops::{Callee, Kind, stops};
+use chronolog_wasm_compiler::stops::{Callee, Kind, stops};
 
 fn base64(text: &str) -> Vec<u8> {
     let digit = |b: u8| match b {

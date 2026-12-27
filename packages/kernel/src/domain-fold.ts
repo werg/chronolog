@@ -4,7 +4,7 @@ import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView, withEntry } from './topic-view.js'
-import { blake3Sync, bytesToHex, CanonicalError, equalBytes, hexToBytes, setOwn, templateOf, type PrincipalId } from '@chronolog/canonical'
+import { blake3Sync, bytesToHex, CanonicalError, equalBytes, hexToBytes, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import type { FactLabel } from './codec.js'
@@ -421,6 +421,7 @@ export interface DomainProgram {
   /** How many of its topic's newest results the fold keeps (`result`; default `RESULTS_KEPT`, 0: none). */
   readonly results?: number
   readonly hash: string
+  /** `state`, and what `ctx` reads of other topics, are the fold's own objects and never change: a new state shares with the old one whatever stayed as it was. */
   reduce(
     state: unknown,
     command: string,
@@ -965,24 +966,6 @@ function firstState(initial: unknown): unknown {
   if (initial === null || typeof initial !== 'object') return storable(initial) ? initial : NO_STATE
   if (!FIRST_STATES.has(initial)) FIRST_STATES.set(initial, storable(initial) ? structuredClone(initial) : NO_STATE)
   return FIRST_STATES.get(initial)
-}
-
-function cloneTopicState(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') return value
-  const proto = Object.getPrototypeOf(value) as unknown
-  if (proto === Object.prototype) {
-    const rec = value as Record<string, unknown>
-    const copy: Record<string, unknown> = {}
-    for (const key of Object.keys(rec)) {
-      const v = rec[key]
-      if (v !== null && typeof v === 'object') {
-        return structuredClone(value)
-      }
-      setOwn(copy, key, v)
-    }
-    return copy
-  }
-  return structuredClone(value)
 }
 
 
@@ -2261,7 +2244,7 @@ export class DomainFoldEngine {
         /** Those of the part that runs. */
         let asked: CommandOutcomeRecord['deadlines']
         const reduceStaged = async (prog: DomainProgram, topic: string, before: unknown, command: string, input: unknown, rctx: DomainFoldContext) => {
-          let res = await prog.reduce(cloneTopicState(before), command, input, rctx)
+          let res = await prog.reduce(before, command, input, rctx)
           const keep = prog.results ?? RESULTS_KEPT
           if (res.result !== undefined) {
             const result = keptOutput(prog, res.result, topic)
@@ -2503,7 +2486,7 @@ export class DomainFoldEngine {
                 names: () => { note(NAMES, cut); const all = cut.topics.copy(); for (const t of stagedDynamicTopics) all.add(t); return all },
                 raw: t => stagedState.has(t) ? stagedState.get(t) : cut.states.raw(t),
                 note: t => { note(t, cut) },
-              }, value => cloneTopicState(residentValue(value)))
+              }, residentValue)
             },
             can: (action, resource, pHex) =>
               row.authority.can(pHex ?? authorHex, action, resource, row.authorityPosition),
@@ -2513,7 +2496,7 @@ export class DomainFoldEngine {
             ...(ballot !== undefined ? { ballot } : {}),
             readTopic: targetTopic => {
               note(targetTopic)
-              if (this.hasTopic(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
+              if (this.hasTopic(targetTopic) || stagedDynamicTopics.has(targetTopic)) return getStagedState(targetTopic)
               // Domain isolation (§3.3, §3.4): a domain reads only its own topics
               throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
             },

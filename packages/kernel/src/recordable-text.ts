@@ -7,26 +7,41 @@ export const STATE_MAX_DEPTH = 60
 
 const bytesOver = (text: string, max: number): boolean => text.length * 3 > max && (text.length > max || new TextEncoder().encode(text).length > max)
 
+/** How deep each list and object is that can be kept. A state never changes, so the next one costs what is new in it. */
+const depths = new WeakMap<object, number>()
+/** null: it can't be kept where only `room` more levels fit. */
+function depthOf(value: unknown, room: number): number | null {
+  switch (typeof value) {
+    case 'string': return bytesOver(value, STATE_TEXT_MAX_BYTES) ? null : 0
+    case 'number': return Number.isFinite(value) ? 0 : null
+    case 'bigint': return BigInt.asIntN(64, value) === value ? 0 : null
+    case 'boolean': case 'undefined': return 0
+    case 'object': break
+    default: return null
+  }
+  if (value === null) return 0
+  if (value instanceof Uint8Array) return value.length <= STATE_TEXT_MAX_BYTES ? 0 : null
+  const known = depths.get(value)
+  if (known !== undefined) return known <= room ? known : null
+  // Neither what holds itself nor what is nested without end is followed further than fits
+  if (room === 0) return null
+  const proto: unknown = Object.getPrototypeOf(value), list = Array.isArray(value)
+  let deepest: number | null = list || proto === Object.prototype || proto === null ? 1 : null
+  const inside = (item: unknown): void => {
+    const depth = deepest === null ? null : depthOf(item, room - 1)
+    deepest = deepest === null || depth === null ? null : Math.max(deepest, depth + 1)
+  }
+  if (list) value.forEach(inside)
+  else for (const name in value) if (Object.hasOwn(value, name)) { if (bytesOver(name, STATE_NAME_MAX_BYTES)) { deepest = null; break } inside((value as Record<string, unknown>)[name]) }
+  if (deepest !== null) depths.set(value, deepest)
+  return deepest
+}
+
 /**
  * Whether a state can be kept (docs/STATE_TREE.md): plain values, lists and objects, within the three limits above. One that cannot would leave the domain without a
  * root on every device, so the fold refuses it.
  */
-export function storable(value: unknown, depth = 0): boolean {
-  switch (typeof value) {
-    case 'string': return !bytesOver(value, STATE_TEXT_MAX_BYTES)
-    case 'number': return Number.isFinite(value)
-    case 'bigint': return BigInt.asIntN(64, value) === value
-    case 'boolean': case 'undefined': return true
-    case 'object': break
-    default: return false
-  }
-  if (value === null) return true
-  if (value instanceof Uint8Array) return value.length <= STATE_TEXT_MAX_BYTES
-  if (depth >= STATE_MAX_DEPTH) return false
-  if (Array.isArray(value)) return value.every(item => storable(item, depth + 1))
-  const proto: unknown = Object.getPrototypeOf(value)
-  return (proto === Object.prototype || proto === null) && Object.entries(value).every(([name, item]) => !bytesOver(name, STATE_NAME_MAX_BYTES) && storable(item, depth + 1))
-}
+export const storable = (value: unknown): boolean => depthOf(value, STATE_MAX_DEPTH) !== null
 
 /** Two keys of an object that became the same text. */
 export class TextKeysMergedError extends Error {

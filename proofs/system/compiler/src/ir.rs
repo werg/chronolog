@@ -346,6 +346,8 @@ pub struct CompiledFunc {
     pub br_tables: Vec<u32>,
     /// For each loop and each call that a way leads to: the op where it begins, and where its instruction begins in the module. For whoever has to know where a program can stop.
     pub places: Vec<(u32, u32)>,
+    /// The charges, by their ops, behind which a process of a job asks whether its turn is over (`stops::asks`). In order.
+    pub asks: Vec<u32>,
 }
 
 /// Complete compiled module produced by the single-pass frontend.

@@ -42,6 +42,27 @@ function appending(topics: readonly string[], flags: { parallel: boolean }, cost
 }
 
 describe('DomainFoldEngine: the parallel window', () => {
+  it('goes only through what a write made: the rest of a state is the same object before and after it', async () => {
+    let looked = 0
+    const items = new Proxy({ a: { n: 1 } }, { ownKeys: of => { looked++; return Reflect.ownKeys(of) } }), given: unknown[] = []
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
+    e.registerProgram({
+      hash: PROG, wellFormed: true,
+      reduce(state, command, _input, ctx) {
+        given.push(state, ctx.readTopic('t'), ctx.readableTopics()['t'])
+        return { state: command === 'put' ? { items, n: 0 } : { ...state as { n: number }, n: (state as { n: number }).n + 1 } }
+      },
+    })
+    e.bindInitial('t', PROG, {})
+    await e.fold(batch([fact(1, [{ topic: 't', command: 'put' }])]))
+    const before = e.getTopicState('t')
+    await e.fold(batch([2, 3, 4].map(n => fact(n, [{ topic: 't', command: 'add' }]))))
+    expect(looked).toBe(1)
+    expect(given.slice(3, 6).map(state => state === before)).toEqual([true, true, true])
+    expect(e.getTopicState('t')).toEqual({ items: { a: { n: 1 } }, n: 3 })
+    expect((e.getTopicState('t') as { items: unknown }).items).toBe(items)
+  })
+
   it('runs the facts after a conflicting one while it waits for its turn, as serial folding would end', async () => {
     const facts = [fact(1, [{ topic: 'a', command: 'slow-a1' }]), fact(2, [{ topic: 'a', command: 'a2' }]), fact(3, [{ topic: 'b', command: 'b3' }])]
     const par = appending(['a', 'b'], { parallel: true }), ser = appending(['a', 'b'], { parallel: false })

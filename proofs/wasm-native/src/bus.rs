@@ -196,9 +196,9 @@ where
     all.product()
 }
 
-fn power<E: FieldOps>(base: &E, n: usize) -> E {
+fn power<E: FieldOps>(base: &E, n: u64) -> E {
     let mut out = E::one();
-    for bit in (0..usize::BITS - n.leading_zeros()).rev() {
+    for bit in (0..u64::BITS - n.leading_zeros()).rev() {
         out = out.clone() * out;
         if n >> bit & 1 == 1 {
             out *= base.clone();
@@ -310,9 +310,11 @@ where
 {
     let stack = Stack::new(chips);
     let [pushed, pulled] = [
-        stack.tuples[0] * ratios.len() + push.len(),
-        stack.tuples[1] * ratios.len() + pull.len(),
-    ];
+        (stack.tuples[0], push.len()),
+        (stack.tuples[1], pull.len()),
+    ]
+    // Of all shards, which can be more than a number of 32 bits holds
+    .map(|(each, open)| each as u64 * ratios.len() as u64 + open as u64);
     let [push, pull] = [push, pull].map(|side| product_of(side, beta, gammas));
     let push = push * power(beta, pulled.saturating_sub(pushed));
     let pull = pull * power(beta, pushed.saturating_sub(pulled));
