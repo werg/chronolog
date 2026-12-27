@@ -123,15 +123,20 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     for (const text of ['x', `${module(run)} 2 ${of(file, 2)}`, `${module(run)} 0 ${of(file, 2)}00`, `${module(run)} 0 ${of(file, 2)}\n${module(run)} 0 ${of(file, 2)}`]) expect(() => parseModuleRoots(text), text).toThrow('MODULE_ROOTS_INVALID')
   }, 240_000)
 
-  it('are taken of a command that works on files, by one folded proof and the roots of its modules', async () => {
-    const st = await scenarioStore(asked('drive-mv-dir')), run = await runScenario(asked('drive-mv-dir')), adopt = (proof: WasiProcessProof) => adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof)
-    expect(bytesToHex(fixture('drive-mv-dir-folded').run)).toBe(bytesToHex(run.stated.run))
-    const { proof } = await certified('drive-mv-dir-folded', run, { cas: st.cas })
-    expect((await adopt(proof)).output).toEqual(run.output)
-    // It is for a list of this one module, and the device makes that list from what the certificate names
-    await expect(adopt({ ...proof, proof: { ...proof.proof, modules: [{ module: run.module }] } } as WasiProcessProof)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
-    const other = await runScenario(asked('private-balance'))
-    await expect(certified('drive-mv-dir-folded', other, { cas: st.cas }).then(({ proof }) => adopt(proof))).rejects.toThrow()
+  it('are taken of a command that starts another program, by one folded proof and the roots of both modules', async () => {
+    const name = 'spawn-program-folded', st = await scenarioStore(asked('spawn-program')), run = await runScenario(asked('spawn-program')), adopt = (proof: WasiProcessProof) => adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof)
+    expect(bytesToHex(fixture(name).run)).toBe(bytesToHex(run.stated.run))
+    const started = { module: casRef((await putBlobDag(st.cas, new Uint8Array(readFileSync(`${FIXTURES}/../../system/fixtures/tool.wasm`)), 'public')).hash) }
+    const { proof } = await certified(name, run, { cas: st.cas }), beside = (...modules: RunModule[]) => ({ ...proof, proof: { ...proof.proof, modules } }) as WasiProcessProof
+    expect((await adopt(beside(started))).output).toEqual(run.output)
+    // It is for a list of these two, and the device makes that list from what the certificate names: none may be left out, named twice, or be another one
+    const other = await runScenario(asked('private-balance')), { proof: theirs } = await certified(name, other, { cas: st.cas })
+    for (const [i, wrong] of [proof, beside(started, started), beside({ module: run.module }), beside({ module: other.module }), beside(started, { module: other.module })].entries()) {
+      await expect(adopt(wrong), `${i}`).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    }
+    // More than there are places for
+    await expect(adopt(beside(...Array.from({ length: 16 }, () => started)))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    await expect(adopt(theirs)).rejects.toThrow()
   }, 240_000)
 
   it('are taken of the slices of a job, one after the other', async () => {
