@@ -3,7 +3,8 @@
 //! `wasm-engine-limits.ts`), the type of `_start` and the calls (`wasm-call-types.ts`), and whether the
 //! segments fit (`wasm-segments.ts`). The program's bytes decide all of it.
 
-use crate::host::{call_params, Stop};
+use crate::calls::call_params;
+use crate::host::Stop;
 use crate::meter::{self, Metered, Reader, Rejected};
 use crate::stops::Asks;
 use alloc::format;

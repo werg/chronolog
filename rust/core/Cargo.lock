@@ -62,7 +62,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 name = "chronolog-bound-code"
 version = "0.1.0"
 dependencies = [
- "chronolog-run-statement",
+ "chronolog-run-statement 0.2.0",
  "chronolog-sealed-guest",
  "chronolog-shown",
  "ml-dsa",
@@ -83,7 +83,7 @@ name = "chronolog-kept-code"
 version = "0.1.0"
 dependencies = [
  "chronolog-run-axioms",
- "chronolog-run-statement",
+ "chronolog-run-statement 0.2.0",
  "chronolog-sealed-guest",
  "sha2",
 ]
@@ -93,7 +93,7 @@ name = "chronolog-private-history"
 version = "0.1.0"
 dependencies = [
  "chronolog-run-axioms",
- "chronolog-run-statement",
+ "chronolog-run-statement 0.2.0",
  "chronolog-sealed-guest",
  "sha2",
 ]
@@ -103,7 +103,7 @@ name = "chronolog-root-follows"
 version = "0.1.0"
 dependencies = [
  "chronolog-run-axioms",
- "chronolog-run-statement",
+ "chronolog-run-statement 0.2.0",
  "chronolog-sealed-guest",
  "chronolog-shown",
  "chronolog-tree",
@@ -114,7 +114,7 @@ dependencies = [
 name = "chronolog-run-axioms"
 version = "0.1.0"
 dependencies = [
- "chronolog-run-statement",
+ "chronolog-run-statement 0.2.0",
  "chronolog-sealed-guest",
  "sha2",
 ]
@@ -125,6 +125,10 @@ version = "0.1.0"
 dependencies = [
  "sha2",
 ]
+
+[[package]]
+name = "chronolog-run-statement"
+version = "0.2.0"
 
 [[package]]
 name = "chronolog-sealed-guest"

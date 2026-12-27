@@ -20,7 +20,7 @@ A run is stated by 16 fields, and a proof shows one hash over them: the run's na
 | Field | Its bytes |
 | --- | --- |
 | `program` | Blob DAG root of the root module's bytes, also when the descriptor names a package |
-| `rules` | `wasi-proc-v3 chronolog-wasm-rules/v3`: what is refused, its fuel, its call depth, its NaNs, its outcomes ([WASM_RULES.md](WASM_RULES.md)). No receipt names the bytes that an engine makes of a module |
+| `rules` | `wasi-proc-v3.1 chronolog-wasm-rules/v3`: what is refused, its fuel, its call depth, its NaNs, its outcomes ([WASM_RULES.md](WASM_RULES.md)). No receipt names the bytes that an engine makes of a module |
 | `args`, `input` | the arguments, and standard input as it is |
 | `environment` | the time, the intent id, the working directory, and the variables that the program sees, `PWD` included, after the root package's tool defaults |
 | `grants` | JSON of what it may do besides: `packages`, `executables`, `packageInodes`, `processes`, `programLimits`, `queriesLog`, `writes`. Empty: nothing |
@@ -198,6 +198,9 @@ Receipts and journals are public blob DAGs named by reference, so a certificate 
 }
 ```
 
+Our own proofs ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)) go by the same form and functions, with `profile: 'wasm-native/v1'`, and `engine: 'program'` (`image` is the program's hash, and a bundle has the program in it) or
+`'hidden-program'` (`image` is its commitment). A device takes the first without any option, the second only if `trustedJetImages` names the commitment.
+
 The certificate holds no journal: whoever checks it makes the name from the leaves. A public run is handed over with all fields open but `input`, which can be long and which an adopting replica has anyway.
 The certificates of a hidden run and of a public one have the same form.
 
@@ -220,7 +223,7 @@ STARK under the pinned recursion root, Poseidon2 only, no fake, composite or Gro
 `verifyWasiProcessProof()` checks, in this order:
 1. the certificate format and pinned verifier reference;
 2. the leaves, and each open field against its leaf;
-3. `place`, which has to be open and what the caller expects (default: nothing), and each other field that the caller expects;
+3. `place`, which has to be open and what the caller expects (default: nothing), `rules`, which have to be this device's, and each other field that the caller expects;
 4. the engine: the pinned reference image, or a trusted jet whose build record names the pinned translator and the
    statement's `program` and memory limit, so that both have to be open;
 5. last, the receipt for the name, with the pinned verifier Wasm under the caller's fuel meter.
@@ -235,6 +238,7 @@ with the run's owner, field by field.
 - **Opening.** Whoever gets a field's key and bytes can check them against its leaf, and learns nothing of the others. Whoever has the salt can open all of them, so the salt
   stays with the owner. A salt used twice shows which fields of the two runs are equal.
 - **To show less than a field**, a program that everybody may know runs over the field and prints what may be known: its `program`, `stdout` and `outcome` are opened, its `input` is not.
+- **`rules`** names the rules that the run went by, and is always open. Whoever checks a proof has one name of them (`PROCESS_RULES`), and a run by any other is refused (`WASI_PROCESS_RULES_MISMATCH`). Our own checker has the name in it as well.
 - **`place`** says what the proof is for, and is always open. A proof made for one use is refused for another. To accept a proof once only, a checker puts
   something new into it, for example the digest of its own question.
 
@@ -262,6 +266,7 @@ proofs the run checked (`proofs`), and `chronolog-wasi-prover` checks each of th
 | RISC Zero, reference image | `upstream-claim` | its last proof has random rows (`risc0-circuit-recursion` 4.1.0, `witgen.rs`). Upstream says that it hides and that there is no written proof of that |
 | RISC Zero, jet | `upstream-claim`, if the run opens `program` and `limits` | the image is made for one program with one memory, and so names both. A run that doesn't open them is refused (`WASI_PROCESS_JET_MISMATCH`; the prover wants `--public-program`) |
 | SP1, compressed | refused | its provers put no random values into the trace. What the receipt opens are values of the run. Its guests refuse a salt (`SP1_PROOFS_DO_NOT_HIDE`) |
+| Wasm-native | `own-claim`, if the run opens `program` or its program is hidden, too | tables are masked and every number that the prover says is hidden under a random one. The construction is ours and nobody outside has reviewed it ([For reviewers](WASM_NATIVE_PROOFS.md#for-reviewers)) |
 
 A receipt also names its last recursion program. `chronolog-wasi-prover` cuts a hidden run into at least two segments, so that this is always the same one (`join`, or `resolve` after proofs inside of the run) and doesn't tell the size of a short run.
 Not hidden: that a run of these rules was proved, its `place`, and to whoever watches the prover, how long it took. The prover itself sees everything: a run stays hidden only from those it is not proved by.

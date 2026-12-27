@@ -41,7 +41,8 @@ import type { JsonValue } from '@chronolog/protocol'
 /** What the provers say of a proof, without what is no part of its certificate. */
 const engineOf = (proof: WasiProcessEngine): WasiProcessEngine => proof.engine === 'reference' ? { profile: proof.profile, engine: proof.engine, image: proof.image }
   : proof.engine === 'jet' ? { profile: proof.profile, engine: proof.engine, image: proof.image, jet: proof.jet }
-    : { profile: proof.profile, engine: proof.engine, image: proof.image, sp1: proof.sp1 }
+    : proof.engine === 'aot' ? { profile: proof.profile, engine: proof.engine, image: proof.image, sp1: proof.sp1 }
+      : { profile: proof.profile, engine: proof.engine, image: proof.image }
 
 if (process.argv[2] === 'fixtures') {
   const path = CASES

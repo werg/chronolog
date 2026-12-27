@@ -10,7 +10,7 @@
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { bytesToBase64, bytesToHex, hexToBytes, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, hexToBytes, runJournal, type RunField, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, putTreeDag, type ChronologProgramLimits } from '@chronolog/records'
@@ -24,6 +24,14 @@ export const CASES = resolve(FIXTURES, '../../system/cases.json')
 
 /** The image by which the fixtures take other proofs: none that exists, so they stay the same when the guest changes. */
 const FIXTURE_REFERENCE = new Uint8Array(32).fill(0xe7)
+
+/** The run that would have been, had it other bytes in some fields. */
+export function restated(run: WasiProcessRun, change: Partial<Record<RunField, Uint8Array>>): WasiProcessRun {
+  const fields = { ...run.fields, ...change }, stated = stateRun(run.invocation.salt, fields)
+  return { ...run, fields, stated, journal: runJournal(stated.run) }
+}
+/** The rules that the receipts of RISC Zero's and SP1's guests go by (`proofs/wasi`). Nothing here takes a run by them any more. */
+export const EARLIER_RULES = utf8('wasi-proc-v3 chronolog-wasm-rules/v3')
 
 /** A file's text, also a long one. */
 type FileText = string | { readonly text: string; readonly times: number; readonly end?: string }

@@ -685,7 +685,7 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
                 .map_err(|e| Stop::Fault(alloc::format!("LINK: {e}")))?;
             continue;
         }
-        if program.dynamic && module == "wasi_snapshot_preview1" && crate::host::call_params(module, field).is_none() {
+        if program.dynamic && module == "wasi_snapshot_preview1" && crate::calls::call_params(module, field).is_none() {
             linker
                 .func_new(module, field, ty.clone(), |_caller: Caller<'_, Data>, _params: &[Val], results: &mut [Val]| {
                     if let Some(slot) = results.first_mut() {

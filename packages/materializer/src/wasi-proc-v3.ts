@@ -56,7 +56,7 @@ import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, Dyna
 import { chronologCalls } from './wasi-chronolog-calls.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
-import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, openingRights, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
@@ -2908,9 +2908,8 @@ function buildProcessHost(
         : entry.kind === 'preopen' || entry.kind === 'dir' ? FILETYPE_DIRECTORY : FILETYPE_REGULAR_FILE
       view.setUint8(p, ft)
       view.setUint16(p + 2, entry.append ? 1 : 0, true)
-      const rights = descriptorRights(entry)
-      view.setBigUint64(p + 8, rights, true)
-      view.setBigUint64(p + 16, rights, true)
+      view.setBigUint64(p + 8, descriptorRights(entry), true)
+      view.setBigUint64(p + 16, openingRights(fds, fd), true)
       return ERRNO_SUCCESS
     },
     fd_fdstat_set_flags: (fd: number, flags: number) => {
