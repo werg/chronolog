@@ -10,7 +10,7 @@
 //! The author is always judged by the rows and rules from before the change, so nothing that it does helps it along. A right that a rule holds back from
 //! its author until others agree is none that they can give.
 use crate::index::{empty, untaken, silenced, kept_back, go_through, signs_in, voter, IN};
-use crate::may::{within, Counting, Has, Reach};
+use crate::may::{named, past_cuts, reads, within, Counting, Has, Reach};
 use crate::rows::*;
 use crate::state::{Edits, Side, State};
 use alloc::{vec, vec::Vec};
@@ -56,8 +56,10 @@ pub enum Why {
     Theirs,
     /// Somebody would come in whom a rule holds back.
     Enter,
-    /// Nobody could govern the page, or agree on something, ever again.
+    /// Nobody could govern the page ever again.
     Nobody,
+    /// Too few would be left where several have to agree.
+    Few,
 }
 #[derive(Clone, PartialEq, Debug)]
 pub struct Refusal {
@@ -120,7 +122,7 @@ pub fn gained(state: &dyn State, c: &Change) -> Result<(), Refusal> {
     j.voices(&who)?;
     j.receivers(&who, &places)?;
     match crate::index::shuts_out(state, &c.edits, c.at) {
-        Some(place) => no(Why::Nobody, None, GOVERN, &place),
+        Some((why, place)) => no(why, None, GOVERN, &place),
         None => Ok(()),
     }
 }
@@ -156,6 +158,17 @@ impl Judge<'_> {
         let own = self.mine(w, at);
         if w >= FIRST_APP || w == VOUCH { own.max(self.mine(GOVERN, ROOT)) } else { own }
     }
+    /// Whether something given on the page asks for nothing more at the cuts of single topics, which may be very many: it stops at all of them, or the
+    /// author has the same past each of them, and lets people in there.
+    fn no_further(&self, is: &Reach, h: &Has) -> bool {
+        let past = |w: Word| {
+            let asked = self.before.asked(w, ROOT);
+            let by = |o: &Has| self.before.by(&self.me, o, w, ROOT, &asked, &Counting::Agreed(&|p, way| self.met(p, way))).min(past_cuts(&self.me, o));
+            let own = self.me.has.iter().filter(|o| o.power.limit == Limit::None && o.power.place == ROOT).map(by).max().unwrap_or(NOT_HELD);
+            if w >= FIRST_APP || w == VOUCH { own.max(self.mine(GOVERN, ROOT)) } else { own }
+        };
+        past_cuts(is, h) < self.c.at || (self.me.lent.is_none() && past(ADMIT) >= self.c.at && h.power.each().all(|w| past(w) >= h.power.until))
+    }
     fn door(&self, words: &[Word], at: &[u8], who: Option<&Who>) -> Result<(), Refusal> {
         if words.iter().any(|w| self.mine(*w, at) >= self.c.at) { Ok(()) } else { no(Why::Door, who, words[0], at) }
     }
@@ -177,7 +190,12 @@ impl Judge<'_> {
             }
             let mut places = vec![h.power.place.clone()];
             // A row stops at every cut below it, and from there on others may lead further
-            places.extend(rules.ruled(&h.power.place).into_iter().filter(|p| *p != h.power.place));
+            let below = if h.power.place == ROOT && self.no_further(is, h) {
+                rules.firm(ROOT).iter().filter(|p| *p != ROOT).flat_map(|p| rules.ruled(p)).collect()
+            } else {
+                rules.ruled(&h.power.place)
+            };
+            places.extend(below.into_iter().filter(|p| *p != h.power.place));
             for place in &places {
                 let there = rules.rules(place);
                 for w in h.power.each() {
@@ -411,7 +429,9 @@ impl Judge<'_> {
                     }
                     // That takes who has it too, and the vote it takes, unless the key is their own, or was that person's before and is only confirmed
                     let has = if (acts && (own || old.whose == new.whose)) || asks { self.before.until(&self.me, w, place, &Counting::Aside) } else { self.give(w, place) };
-                    if has >= if asked { at } else { until } { Ok(()) } else { no(Why::Gives, Some(who), w, place) }
+                    // What works for the author ends with what they have themselves, whatever the row says
+                    let lends = new.flags & LENT != 0 && self.is_mine(new.whose);
+                    if has >= if asked || lends { at } else { until } { Ok(()) } else { no(Why::Gives, Some(who), w, place) }
             };
             self.more(
                 &self.after,
@@ -447,6 +467,13 @@ impl Judge<'_> {
             self.more(&self.after, &Reach::default(), &sets, &mut free, |_| Ok(()))?
         }
         self.shares.extend(shares);
+        // Whoever lets a key work for them with their sign-in gives it what they have, too
+        if let (true, Some(p)) = (vouched && new.flags & LENT != 0, new.whose.map(Who::Person)) {
+            let (theirs, (was, is, sets)) = (self.before.reach(&p), self.said(&self.after, who, &old, &new));
+            let has = |w: Word, place: &[u8], _: i64| if self.before.until(&theirs, w, place, &Counting::Aside) >= at { Ok(()) } else { no(Why::Gives, Some(who), w, place) };
+            self.more(&self.after, &was, &is, has, |_| Ok(()))?;
+            self.more(&self.after, &Reach::default(), &sets, has, |_| Ok(()))?
+        }
 
         // What it had and hasn't any more
         if own || (itself && evidence) {
@@ -504,7 +531,7 @@ impl Judge<'_> {
             let named = || {
                 let person = is.lent.as_deref().unwrap_or(is).person.clone();
                 // Another log shows who they are, and names them by it
-                let shown = self.c.facts.iter().any(|f| matches!(f, Fact::Shown { who: w, set } if (w == who || Some(w) == person.as_ref()) && self.reads(*set)));
+                let shown = self.c.facts.iter().any(|f| matches!(f, Fact::Shown { who: w, set } if (w == who || Some(w) == person.as_ref()) && reads(&self.before, *set, self.c.at)));
                 shown || ((signed_in || is.lent.is_some()) && person.is_some_and(|p| self.named(&p)))
             };
             if !rule.ways.iter().any(|w| match w {
@@ -516,13 +543,8 @@ impl Judge<'_> {
         }
         Ok(())
     }
-    fn reads(&self, set: u32) -> bool {
-        self.before.reach(&Who::Set(set)).has.iter().any(|h| h.power.gives(READ) && h.power.until >= self.c.at && !matches!(h.via, ANYONE | SIGNED_IN | VISITORS))
-    }
     fn named(&self, who: &Who) -> bool {
-        let row = self.before.row(who);
-        let reads = |p: &Power| p.gives(READ) && p.until >= self.c.at;
-        row.may.iter().any(reads) || row.sets.iter().any(|(s, u)| *u >= self.c.at && *s > INVITED && self.reads(*s))
+        named(&self.before, &self.before.row(who), self.c.at)
     }
 
     /// The parts of limits that were given, against what the author gave up of their own.

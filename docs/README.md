@@ -29,8 +29,8 @@
 
 ## Authority, domains and identity
 
-- [One authority model](AUTHORITY_MODEL.md): principals, capabilities, roles, grants, dominance, handles and the one shared evaluator (`can`, `capsOf`, `holders`, `checkGrant`), including authority-gated cross-log `source` assertions.
-- [Sovereign domains](SOVEREIGN_DOMAINS.md): per-domain ordering, finality, privacy, authority rule sets and jetted evaluation declared in the log's authority domain.
+- [One authority model](AUTHORITY_MODEL.md): principals, capabilities, roles, grants, dominance, handles and the one module that says who may do what (`can`, `capsOf`, `holdersOf`), including authority-gated cross-log `source` assertions.
+- [Sovereign domains](SOVEREIGN_DOMAINS.md): per-domain ordering, finality, privacy and jetted evaluation declared in the log's authority domain.
 - [Cross-domain and cross-log communication](CROSS_DOMAIN.md): shared-genesis multi-domain logs vs. separate logs, read-only cross-domain `query()`, state-tree `exports`, sibling `shown`, `outbox` auto-delivery, and ZK `shown` proofs.
 - [Independent owners](OWNER_SPACES.md): how logs separate authenticated application owners and how domains partition topics, privacy labels and finality lanes inside one log.
 - [What comes next in a topic](WHAT_COMES_NEXT.md): the signer voting rules for per-topic histories (`topic-histories.ts`, `place-histories.ts`, `place-voter.ts`), their models and tests.
@@ -92,7 +92,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/state-tree`](../packages/state-tree/README.md): binary Merkle state tree (`tree.wasm` / `tree-check.wasm`), seat and right proofs, cross-log `shown` verification and `StateParts`.
 - [`@chronolog/home-identity`](../packages/home-identity/README.md): Design S faceted identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll` and Sign in with Home.
 - [`@chronolog/zk-seat`](../packages/zk-seat/README.md): Plonky3 BLAKE3 STARK seat prover and verifier (`zk-seat.wasm`).
-- [`@chronolog/datalog`](../packages/datalog/src/index.ts): the rule language that rights are written in, and its incremental engine.
+- [`@chronolog/datalog`](../packages/datalog/src/index.ts): a rule language for derived tables, and its incremental engine.
 - [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`LogApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.

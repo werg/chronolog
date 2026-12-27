@@ -56,6 +56,14 @@ impl<'a> Side<'a> {
     }
     /// The places below `at` that have rules, and itself.
     pub fn ruled(&self, at: &[u8]) -> Vec<Vec<u8>> {
-        self.list(&[rows::CONDITION]).into_iter().map(|k| k[1..].to_vec()).filter(|p| rows::above(at, p)).collect()
+        self.below(rows::CONDITION, at)
+    }
+    /// Those of them that somebody who governs doesn't pass either (`Rule::firm`).
+    pub fn firm(&self, at: &[u8]) -> Vec<Vec<u8>> {
+        self.below(rows::VOICES, at)
+    }
+    fn below(&self, table: u8, at: &[u8]) -> Vec<Vec<u8>> {
+        let from = if at == rows::ROOT || at == rows::TOPICS { &[][..] } else { at.strip_suffix(b"*").unwrap_or(at) };
+        self.list(&[&[table], from].concat()).into_iter().map(|k| k[1..].to_vec()).filter(|p| rows::above(at, p)).collect()
     }
 }

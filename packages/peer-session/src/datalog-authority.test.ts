@@ -3,23 +3,13 @@ import { AUTHORITY_DOMAIN, principalIdHexSync, principalOf, type PrincipalId, KE
 import { createHash } from 'node:crypto'
 import { evaluateLogAuthority } from './log-entries.js'
 import { describe, expect, it } from 'vitest'
-import {
-  ANYONE,
-  authorityCounters,
-  cohortUntil,
-  NEVER,
-  PAGE,
-  resetAuthorityCounters,
-  SIGNED_IN,
-  STANDARD_AUTHORITY_RULES_REF,
-  STANDARD_ROLES_REF,
-} from '@chronolog/authority'
-import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
+import { ANYONE, NEVER, PAGE, SIGNED_IN, STANDARD_ROLES_REF } from '@chronolog/authority'
+import { RIGHTS_REF, rightsWork } from '@chronolog/authority/rights'
+import { cohortUntil } from './authority-rights.js'
 import {
   admitAs,
   admitKeyringAs,
   applyAuthorityEntry,
-  authorityEvaluationCounters,
   AuthorityRegisters,
   authorityStateOf,
   epochReaderExpired,
@@ -28,7 +18,6 @@ import {
   createAuthorityEntry,
   credentialNote,
   deviceSubjectOf,
-  evaluationOf,
   grantKey,
   guestMaySignal,
   guestStanding,
@@ -37,7 +26,6 @@ import {
   pageOpensTo,
   pageRoleOf,
   replayAuthority,
-  resetAuthorityEvaluationCounters,
   inviteIdOf,
   signInviteRedeem,
   signJoinAttestation,
@@ -46,7 +34,6 @@ import { genesisSigners } from './authority-signers.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, groupAdmits, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
 import { writeStatement } from './authority-relations.js'
 import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction, QuorumConfig } from './datalog-authority.js'
-import { programRef } from './program-bodies.js'
 import { anchorBinding } from './domain-records.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
@@ -96,7 +83,7 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
     logId: LOG,
     creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
-    authorityRules: STANDARD_AUTHORITY_RULES_REF,
+    rights: RIGHTS_REF,
     roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }],
     trustedIssuers: [issuer.publicKeyHex],
@@ -107,7 +94,7 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
   const history: { entry: LogEntry; timeMs: number }[] = []
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], timeMs = 1_000) => {
     const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: timeMs, assertions })
-    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, timeMs)
+    const res = applyAuthorityEntry(genesis, regs, fact.said, timeMs)
     if (res.ok) {
       regs = res.registers
       history.push({ entry: fact.said, timeMs })
@@ -363,7 +350,7 @@ describe('authority as signed facts', () => {
       const { genesis } = base, admitted = createAuthorityEntry({ logId: LOG, author: base.owner, authorTimeMs: 1_000, assertions: [...gone.flatMap(who => admitAs(who.id, 'reader')), { relation: 'group_epoch', group: G, epoch: 'c1'.repeat(32), pseudonyms: [] }] })
       let regs = AuthorityRegisters.initial(genesis)
       for (const { said, at } of [{ said: admitted.said, at: 1_000 }, ...removals.map((r, i) => ({ said: r.said, at: 2_000 + i })).filter((_, i) => (which >> i & 1) === 1), ...more]) {
-        const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), said, at)
+        const res = applyAuthorityEntry(genesis, regs, said, at)
         if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
         regs = res.registers
       }
@@ -396,7 +383,7 @@ describe('authority as signed facts', () => {
     const quiet = s.regs()
     expect(quiet.groups.get(G)!.startedMs).toBe(1_100)
     // No authority fact follows the expiry: content through it is the reader's, content after it is not
-    const expired = (epoch: string, t: number): boolean => epochReaderExpired(() => authorityStateOf(s.genesis, quiet), quiet, G, epoch, t)
+    const expired = (epoch: string, t: number): boolean => epochReaderExpired(s.genesis, quiet, G, epoch, t)
     expect([1_500, 2_000, 2_001, 9_000].map(t => expired(first, t))).toEqual([false, false, true, true])
     // Only the current epoch is judged here (nothing is sealed under an older one, a newer one started later)
     expect(expired(second, 9_000)).toBe(false)
@@ -407,7 +394,7 @@ describe('authority as signed facts', () => {
     expect(s.submit(writer, [epoch(second)], 2_500).ok).toBe(true)
     const rotated = s.regs()
     expect(rotated.groups.get(G)).toMatchObject({ currentEpoch: second, startedMs: 2_500 })
-    expect(epochReaderExpired(() => authorityStateOf(s.genesis, rotated), rotated, G, second, 9_000)).toBe(false)
+    expect(epochReaderExpired(s.genesis, rotated, G, second, 9_000)).toBe(false)
     expect(rotated.staleGroups.has(G)).toBe(false)
     expectReplayAgrees(s)
   })
@@ -418,11 +405,11 @@ describe('authority as signed facts', () => {
     expect(s.submit(s.owner, admitAs(writer.id, 'writer')).ok).toBe(true)
     const may = () => ['misc', 'bee', 'b', 'b/x', 'b/c', 'b/c/x'].filter(topic => s.can(writer, 'write', `topic:${topic}`))
     expect(may()).toEqual(['misc', 'bee', 'b', 'b/x', 'b/c', 'b/c/x'])
-    // A cut holds the page's grant back from what is in that domain, and from nothing else
+    // A cut holds the page's grant back from all that is below it, whatever history that has
     expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'topic:b', inherit: false }]).ok).toBe(true)
-    expect(may()).toEqual(['misc', 'bee', 'b/c', 'b/c/x'])
+    expect(may()).toEqual(['misc', 'bee'])
     expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'topic:/', inherit: false }]).ok).toBe(true)
-    expect(may()).toEqual(['b/c', 'b/c/x'])
+    expect(may()).toEqual([])
   })
 
   it('self-admits with a fresh trusted attestation; the page\'s grants, not the device, decide what it holds', () => {
@@ -1126,7 +1113,8 @@ describe('quorum governance', () => {
       { relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: board } }]).ok).toBe(true)
     // Nor for longer than the vote said
     for (const longer of [into('dan'), into('dan', 6_000)]) expect(s.submit(ann, [longer], 4_000)).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
-    expect(s.submit(ann, [into('dan', 4_800)], 4_500).ok).toBe(true)
+    // Nor for less long: who is asked is for them to say
+    expect(s.submit(ann, [into('dan', 4_800)], 4_500)).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
     expect(s.submit(ann, [into('dan')], 9_000)).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
   })
 
@@ -1417,7 +1405,7 @@ describe('quorum governance', () => {
     // A fact carrying one anyway does not decode
     const { quorum: writtenQuorum } = writeStatement({ relation: 'quorum', quorum: QUORUM })[1] as { readonly quorum: unknown }
     const raw = written(s.owner, { logId: LOG, domain: 'authority', at: 1_000, says: [{ relation: 'quorum', value: { quorum: { ...writtenQuorum as object, threshold: 0 } } }] })
-    expect(applyAuthorityEntry(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw.said, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    expect(applyAuthorityEntry(s.genesis, s.regs(), raw.said, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     // Fresh writers an admitter lets in, and open joins, are no votes
     expect(s.submit(s.owner, [{ relation: 'quorum', quorum: QUORUM }]).ok).toBe(true)
     const before = [...quorumApproverAccounts(s.genesis, s.regs())].sort()
@@ -1621,7 +1609,7 @@ describe('keyrings', () => {
     const key = new Uint8Array(Buffer.from(keyring.id, 'hex')), whole = new Uint8Array(Buffer.from(keyring.publicKeyHex, 'hex'))
     // A whole key, the id as text, a field of null, one nobody knows, both an account and a scope
     for (const value of [{ key: whole }, { key: keyring.id }, { key, account: null }, { key, more: 1 }, { key, account: 'acct:a', keyring: 'recovery' }]) {
-      expect(applyAuthorityEntry(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), at(value), 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+      expect(applyAuthorityEntry(s.genesis, s.regs(), at(value), 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     }
   })
 
@@ -1994,7 +1982,7 @@ describe('grants, cuts and seals', () => {
     // Ann governs now, and writes on the page: by two roles, and so not in the vault
     expect(s.submit(s.owner, [grant(account('acct:ann'), 'gov')]).ok).toBe(true)
     expect(s.can(ann, 'write', vault)).toBe(false)
-    for (const past of [grant(account('acct:dan'), 'both'), role('pen', 'govern', 'read', 'write'), { relation: 'invite' as const, publicKeyHex: createLogIdentity().publicKeyHex, role: 'both', maxUses: 1, expiresAtMs: 5_000 }]) expect(s.submit(ann, [past])).toMatchObject(refused)
+    for (const past of [grant(account('acct:dan'), 'both'), role('writer', 'govern', 'read', 'write'), { relation: 'invite' as const, publicKeyHex: createLogIdentity().publicKeyHex, role: 'both', maxUses: 1, expiresAtMs: 5_000 }]) expect(s.submit(ann, [past])).toMatchObject(refused)
     // `gov` alone she has in the vault too, but lets nobody in there
     expect(s.submit(ann, [grant(account('acct:dan'), 'gov')])).toMatchObject(refused)
     // Whom somebody puts into a group gets it there too
@@ -2009,9 +1997,9 @@ describe('grants, cuts and seals', () => {
       const s = setup(), eve = createLogIdentity()
       expect(s.submit(s.owner, admitAs(eve.id, null, 'acct:eve')).ok).toBe(true)
       expect(s.submit(s.owner, Array.from({ length: cuts }, (_, i): AuthorityAssertion => ({ relation: 'target_policy', target: `topic:room${i}`, inherit: false }))).ok).toBe(true)
-      const before = authorityCounters.lookups
+      const before = rightsWork.reads
       expect(s.submit(s.owner, [grant(account('acct:eve'), 'owner')]).ok).toBe(true)
-      return authorityCounters.lookups - before
+      return rightsWork.reads - before
     }
     expect(lookups(60)).toBe(lookups(1))
   })
@@ -2112,52 +2100,10 @@ describe('grants, cuts and seals', () => {
     expectReplayAgrees(s)
   })
 
-  it('binds an authority rule set by its inline source: a malformed set is refused, and so is one under which no one governs', () => {
-    const s = setup()
-    const [admin, writer] = [createLogIdentity(), createLogIdentity()]
-    expect(s.submit(s.owner, [...admitAs(admin.id, 'admin'), ...admitAs(writer.id, 'writer')]).ok).toBe(true)
-    const rules = (source: string): AuthorityAssertion => ({ relation: 'authority_rules', rules: programRef(new TextEncoder().encode(source)), source })
-    // Writers of the page also courier the default key group
-    const derivesMore = `${STANDARD_AUTHORITY_RULES}
-      subject_cap(S, "courier", "keys:default", U) :- subject_cap(S, "write", "${PAGE}", U).`
-    // Every role holds read at most: no one would govern
-    const readOnly = `
-      relation grant(Subject, Role, Target, Until) base;
-      relation role_cap(Role, Cap) base;
-      relation group_member(Group, Member, Until) base;
-      relation subject_cap(Subject, Cap, Target, Until) derived ingress;
-      relation group_closure(Member, Group, Until) derived ingress;
-      subject_cap(Subject, "read", Target, Until) :- grant(Subject, Role, Target, Until), role_cap(Role, "read").
-      group_closure(Member, Group, Until) :- group_member(Group, Member, Until).`
-    expect(s.submit(admin, [rules(derivesMore)])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    expect(s.submit(s.owner, [{ relation: 'authority_rules', rules: programRef(new TextEncoder().encode(derivesMore)) }])).toMatchObject({ ok: false, code: 'PROGRAM_BODY_NOT_INLINE' })
-    expect(s.submit(s.owner, [rules('this is not datalog')])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
-    expect(s.submit(s.owner, [rules(readOnly)])).toMatchObject({ ok: false, code: 'AUTHORITY_UNGOVERNABLE' })
-    expect(s.can(writer, 'courier', 'keys:default')).toBe(false)
-    expect(s.submit(s.owner, [rules(derivesMore)]).ok).toBe(true)
-    // In force from the next authority time
-    expect(s.submit(s.owner, [grant(account('acct:ally'), 'reader')], 2_000).ok).toBe(true)
-    expect(s.can(writer, 'courier', 'keys:default')).toBe(true)
-    expectReplayAgrees(s)
-  })
-  it('a rule set bound together with a grant in one fact: the grant holds, on the live registers and on a replay', () => {
-    const s = setup({ grants: [] })
-    const writer = createLogIdentity()
-    // The rule set's governability probe runs before the grant applies: it must not leave the
-    // registers' cached state as they stood then
-    expect(s.submit(s.owner, [
-      { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF },
-      ...admitAs(writer.publicKeyHex, 'writer'),
-    ]).ok).toBe(true)
-    expect([s.member(writer), s.can(writer, 'write')]).toEqual([true, true])
-    const replayed = replayAuthority(s.genesis, s.history)
-    expect(capable(s.genesis, replayed.registers, writer.id, 'write')).toBe(true)
-    expectReplayAgrees(s)
-  })
 })
 
 describe('evaluation work', () => {
-  it('admits one member with the same derivation work and lookups at 1,000 and 10,000 members', () => {
+  it('admits one member with the same questions and rows read at 1,000 and 10,000 members', () => {
     const owner = createLogIdentity()
     const newcomer = createLogIdentity()
     const measure = (n: number) => {
@@ -2165,7 +2111,7 @@ describe('evaluation work', () => {
       const logId = n.toString(16).padStart(64, 'e')
       const genesis: AuthorityGenesis = {
         logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
-        authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
+        rights: RIGHTS_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
       }
       const regs = AuthorityRegisters.initial(genesis)
       for (let i = 0; i < n; i++) {
@@ -2174,37 +2120,29 @@ describe('evaluation work', () => {
         regs.grants.set(grantKey(subject, 'writer', PAGE), { subject, role: 'writer', target: PAGE })
       }
       const admitted = (regs: AuthorityRegisters, hex: string, at: number) =>
-        applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), createAuthorityEntry({ logId, author: owner, authorTimeMs: at, assertions: admitAs(hex, 'writer') }).said, at)
+        applyAuthorityEntry(genesis, regs, createAuthorityEntry({ logId, author: owner, authorTimeMs: at, assertions: admitAs(hex, 'writer') }).said, at)
       // The registers were filled by hand: the first fact finds the writers' cohort new
       const first = admitted(regs, createLogIdentity().publicKeyHex, 999)
       if (!first.ok) throw new Error(`${first.code}: ${first.reason}`)
-      evaluationOf(genesis, first.registers)
-      resetAuthorityEvaluationCounters()
-      resetAuthorityCounters()
+      const before = { ...rightsWork }
       const res = admitted(first.registers, newcomer.publicKeyHex, 1_000)
       if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
       expect(capable(genesis, res.registers, newcomer.id, 'write')).toBe(true)
-      return {
-        evaluations: authorityEvaluationCounters.evaluations,
-        lookups: authorityCounters.lookups,
-        fuel: res.evaluation.work,
-      }
+      return { calls: rightsWork.calls - before.calls, reads: rightsWork.reads - before.reads }
     }
     const [small, large] = [measure(1_000), measure(10_000)]
-    // One more writer is one more member of a cohort: nothing is derived anew, and the checks'
-    // lookups are the same for both pages
-    expect(small).toMatchObject({ evaluations: 1, fuel: 0 })
+    // One more writer changes that writer's own rows, and nothing of anybody else is read for it
     expect(large).toEqual(small)
   })
 
-  it('replayAuthority folds mixed admissions, grants, revocations, binds, and rejected ungovernable facts identically to step-by-step applyAuthorityEntry in O(A) base tuples', () => {
+  it('replayAuthority folds mixed admissions, grants, revocations, binds, and rejected ungovernable facts as they do one by one', () => {
     const owner = createLogIdentity()
     const logId = 'c'.repeat(64)
     const genesis: AuthorityGenesis = {
       logId,
       creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
       creatorAccountId: 'owner',
-      authorityRules: STANDARD_AUTHORITY_RULES_REF,
+      rights: RIGHTS_REF,
       roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
       grants: [],
       trustedIssuers: [],
@@ -2223,8 +2161,6 @@ describe('evaluation work', () => {
         }).said,
       })
     }
-    // Non-Datalog facts (`display_name`) must cost 0 Datalog evaluations
-    const nonDatalogStart = facts.length
     for (let i = 0; i < 15; i++) {
       facts.push({
         timeMs: ++t,
@@ -2253,31 +2189,18 @@ describe('evaluation work', () => {
       }).said,
     })
 
-    // Fold via replayAuthority (incremental AuthorityFoldSession)
-    resetAuthorityEvaluationCounters()
     const fast = replayAuthority(genesis, facts)
-    const fastEvals = authorityEvaluationCounters.evaluations
-    const fastTuples = authorityEvaluationCounters.baseTuples
-
-    // Oracle: step-by-step standalone applyAuthorityEntry
     let oracleRegs = AuthorityRegisters.initial(genesis)
-    let oracleEval = evaluationOf(genesis, oracleRegs)
     let oracleRejected = 0
     for (const { entry, timeMs } of facts) {
-      const res = applyAuthorityEntry(genesis, oracleRegs, oracleEval, entry, timeMs)
+      const res = applyAuthorityEntry(genesis, oracleRegs, entry, timeMs)
       if (!res.ok) { oracleRejected++; continue }
       oracleRegs = res.registers
-      oracleEval = res.evaluation
     }
 
     expect(fast.rejected).toBe(1)
     expect(fast.rejected).toBe(oracleRejected)
     expect(fast.registers.toRecord()).toEqual(oracleRegs.toRecord())
     expect(fast.registers.displayNames.size).toBe(15)
-    expect(fast.evaluation.query('subject_cap')).toEqual(oracleEval.query('subject_cap'))
-    expect(fast.evaluation.query('group_closure')).toEqual(oracleEval.query('group_closure'))
-    // 15 display_name facts triggered 0 Datalog evaluations; baseTuples stayed linear O(A) (<< O(A^2))
-    expect(fastEvals).toBeLessThanOrEqual(nonDatalogStart + 3)
-    expect(fastTuples).toBeLessThan(200)
   })
 })

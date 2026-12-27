@@ -5,7 +5,7 @@ import { PAGE } from '@chronolog/authority'
 import type { DomainProgram } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityEntry, createAuthorityEntry, evaluateAuthority, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, admitAs, applyAuthorityEntry, createAuthorityEntry, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
 import { anchorBinding, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { memoryFrameLanePair, PeerFactLink, reconcilePeerSessions } from './log-peer-facts.js'
@@ -38,7 +38,7 @@ function authority(genesis: ReturnType<typeof logOf>['genesis']) {
   const g = authorityGenesisOf(genesis)
   let regs = AuthorityRegisters.initial(g), at = T0
   const take = (fact: AuthoredEntry, t: number): string | null => {
-    const res = applyAuthorityEntry(g, regs, evaluateAuthority(g, regs), fact.said, t, undefined, wholeCheck)
+    const res = applyAuthorityEntry(g, regs, fact.said, t, wholeCheck)
     if (res.ok) regs = res.registers
     return res.ok ? null : res.code
   }

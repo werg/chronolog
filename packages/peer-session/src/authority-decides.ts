@@ -4,7 +4,8 @@
  * (`authority-settings.ts`). Few pages have any of it, so it loads with the first such rule or setting
  * (`AuthorityCheck.decides`). The counting itself is `decide` of `@chronolog/authority`.
  */
-import { can, closesMs, fewest, MAX_VOICES, readRules, type DecidingRules } from '@chronolog/authority'
+import { can } from './authority-rights.js'
+import { closesMs, fewest, MAX_VOICES, readRules, type DecidingRules } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, bytesToHex, equalBytes, hexToBytes, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry, type ShownRows } from '@chronolog/kernel'
 import { changedRules, rowsOf, domainRules, same } from './authority-changes.js'
@@ -41,7 +42,7 @@ export function closed(rules: DecidingRules, p: ProposalRegister, nowMs: number)
 
 /** The registers that say how the log is changed, and what its programs are. Where one of them is another than when a change passed, that is judged anew. */
 const RULES: ReadonlySet<string> = new Set([
-  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'authorityRules', 'historyRetention', 'approval', 'seals', 'cuts', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
+  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'historyRetention', 'approval', 'seals', 'cuts', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
   'sources', 'domainSources', 'quorum', 'banned', 'invites', 'capabilities', 'defaultRole', 'admissionMode', 'approvalScope',
 ])
 

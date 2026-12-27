@@ -8,7 +8,7 @@ import { readSources, settleSources } from './source-rules.js'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type ChangeKind } from './authority-changes.js'
 import {
-  acceptMessage, admitAs, admitKeyringAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
+  acceptMessage, admitAs, admitKeyringAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
   AUTHORITY_DOMAIN, type AuthorityAssertion,
 } from './datalog-authority.js'
 import { anchorBinding } from './domain-records.js'
@@ -22,7 +22,6 @@ import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from '.
 import type { ShownWithKeys } from './log-session-types.js'
 import { programRef } from './program-bodies.js'
 import { REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
-import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 
 const T0 = 1_000_000
 const LEDGER = '/'
@@ -66,7 +65,7 @@ class Log {
   act(by: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], after = 1, shown?: ShownWithKeys): this {
     this.time += after
     const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions, ...(shown === undefined ? {} : { shown }) })
-    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time, undefined, believes)
+    const result = applyAuthorityEntry(this.rules, this.regs, fact.said, this.time, believes)
     if (!result.ok) throw new Error(`${assertions.map(a => a.relation).join()}: ${result.code}: ${result.reason}`)
     this.regs = result.registers
     return this
@@ -142,7 +141,6 @@ const CASES: { readonly [K in ChangeKind]: { readonly waits?: Case; readonly atO
   },
   issuers: { waits: by(owner, { relation: 'issuers', issuers: [] }) },
   history_retention: { waits: by(owner, { relation: 'history_retention', retention: { keep: 'auto', minAgeMs: 86_400_000 } }) },
-  authority_rules: { waits: by(owner, { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF }) },
   seal: { waits: by(owner, { relation: 'seal', action: 'bind', resource: 'ledger' }), atOnce: by(owner, { relation: 'seal', action: 'release', resource: 'main' }) },
   quorum: { waits: by(owner, { relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:govern' } }) },
   guardians: { waits: withGuardianBy() },

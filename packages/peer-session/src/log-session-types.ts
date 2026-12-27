@@ -166,8 +166,8 @@ export interface DomainLogGenesis {
   readonly seed: string
   readonly creator: PrincipalId
   readonly createdAtMs: number
-  /** The authority rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
-  readonly authorityRules: string
+  /** The program that says who may do what in the log (a CAS ref: `RIGHTS_REF`). */
+  readonly rights: string
   /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
   readonly roles: string
   /**

@@ -4,7 +4,7 @@
 //! |---|---|---|
 //! | `WHO` | a kind (1) and a set's number (4), or the 32 bytes of a person or a key | [`Row`]: what they are, the sets they are in, what they were given themselves |
 //! | `CONDITION` | a place | [`Rule`]s: for these words, one of these ways has to be met |
-//! | `VOICES` | the same place | nothing: some rule there counts people |
+//! | `VOICES` | the same place | nothing: some rule there counts people, or doesn't let pass what somebody was given on the page together with `govern` |
 //! | `TOPIC` | a topic's name | [`Topic`]: that it began, and the program that runs it and all below it |
 //! | `HELD` | a place, 0, a word (4) | how many rows give this word there |
 //!
@@ -170,6 +170,10 @@ pub struct Rule {
     pub ways: Vec<Way>,
 }
 impl Rule {
+    /// Whether it holds back even what somebody was given on the page together with `govern`. Few places have such a rule, and every private topic one that lets it pass.
+    pub fn firm(&self) -> bool {
+        self.counts() || !self.ways.iter().any(|w| matches!(w, Way::Governs | Way::Page))
+    }
     pub fn about(&self, w: Word) -> bool {
         if w < 32 { self.words >> w & 1 == 1 } else { self.apps }
     }

@@ -1,7 +1,7 @@
 //! What somebody may do: their rows and those of all sets they are in, however deep, under the rules on the way to a place.
 use crate::rows::*;
 use crate::state::Side;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
 
 /// A power that somebody has, and by which row: `via` (a set, or 0 for a row of their own) and its place there.
 #[derive(Clone, Debug)]
@@ -35,16 +35,38 @@ pub enum Counting<'a> {
     Agreed(&'a dyn Fn(&[u8], &Way) -> bool),
 }
 
+/// Whom a question is about: somebody of the log, or somebody as a row would make them that is not there. So whoever is about to come in is judged by the
+/// same rules, and so is all that one role gives, whoever has it.
+pub enum Subject {
+    Of(Who),
+    /// A person's row, or that of a key that acts for nobody. Of a set: only what the row gives, and nothing for being anybody.
+    As(Who, Row),
+}
+
 impl Side<'_> {
+    pub fn reach_of(&self, subject: &Subject) -> Reach {
+        match subject {
+            Subject::Of(who) => self.reach(who),
+            Subject::As(who, row) => self.reached(who, Some(Rc::new(row.clone()))),
+        }
+    }
     pub fn reach(&self, who: &Who) -> Reach {
+        self.reached(who, None)
+    }
+    fn reached(&self, who: &Who, given: Option<Rc<Row>>) -> Reach {
+        let row_of = |who: &Who| given.clone().unwrap_or_else(|| self.row(who));
         let mut r = Reach::default();
         match who {
-            Who::Set(n) => {
-                r.person = None;
-                r.sets.push((*n, NEVER));
-            }
+            Who::Set(n) => match given {
+                // What a row of this kind gives, whoever has it
+                Some(row) => {
+                    r.sets.extend(row.sets.iter());
+                    r.has.extend(row.may.iter().map(|p| Has { power: p.clone(), via: 0, row_until: p.until }))
+                }
+                None => r.sets.push((*n, NEVER)),
+            },
             Who::Key(_) => {
-                let row = self.row(who);
+                let row = row_of(who);
                 r.flags = row.flags;
                 if row.flags & (GONE | BANNED) != 0 {
                     r.gone = true;
@@ -60,7 +82,7 @@ impl Side<'_> {
                 self.own(&mut r, who, &row)
             }
             Who::Person(_) => {
-                let row = self.row(who);
+                let row = row_of(who);
                 r.flags = row.flags;
                 if row.flags & (GONE | BANNED) != 0 {
                     r.gone = true;
@@ -136,8 +158,7 @@ impl Side<'_> {
                 Way::Page if h.power.place == ROOT => NEVER,
                 Way::Beside if h.power.place == beside(place) => NEVER,
                 // (also of a key that is not confirmed yet: it doesn't govern, but is on the same side of a cut as its person)
-                Way::Governs if h.power.place == ROOT && h.power.gives(GOVERN) => NEVER,
-                Way::Governs if h.via != 0 => r.has.iter().filter(|o| o.via == h.via && governs_page(&o.power)).map(|o| o.power.until).max().unwrap_or(NOT_HELD),
+                Way::Governs => past_cuts(r, h),
                 Way::Agree { .. } | Way::Holders { .. } => match counting {
                     Counting::Aside => NEVER,
                     Counting::Agreed(f) if f(place, way) => NEVER,
@@ -149,6 +170,51 @@ impl Side<'_> {
         }
         until
     }
+}
+/// Until when a row reaches below the cuts of topics: it gives `govern` on the page too, or the set that it is of does.
+pub fn past_cuts(r: &Reach, h: &Has) -> i64 {
+    if h.power.place == ROOT && h.power.gives(GOVERN) {
+        NEVER
+    } else if h.via != 0 {
+        r.has.iter().filter(|o| o.via == h.via && governs_page(&o.power)).map(|o| o.power.until).max().unwrap_or(NOT_HELD)
+    } else {
+        NOT_HELD
+    }
+}
+/// Whether the log names somebody with this row: they were given `read` somewhere, themselves or in a set that doesn't take in everybody.
+pub fn named(side: &Side, row: &Row, at: i64) -> bool {
+    row.may.iter().any(|p| p.gives(READ) && p.until >= at) || row.sets.iter().any(|(s, u)| *u >= at && *s > INVITED && reads(side, *s, at))
+}
+/// Whether a set was given `read` somewhere, and not by a set that takes in everybody.
+pub fn reads(side: &Side, set: u32, at: i64) -> bool {
+    side.reach(&Who::Set(set)).has.iter().any(|h| h.power.gives(READ) && h.power.until >= at && !matches!(h.via, ANYONE | SIGNED_IN | VISITORS))
+}
+/// Every place where somebody was given a word, by which set (0: themselves), and until when they have it there.
+pub fn given<'a>(side: &Side, r: &'a Reach, w: Word) -> Vec<(u32, &'a [u8], i64)> {
+    let mut all: Vec<(u32, &[u8], i64)> = Vec::new();
+    for h in r.has.iter().filter(|h| h.power.limit == Limit::None && h.power.gives(w)) {
+        let until = side.by(r, h, w, &h.power.place, &side.asked(w, &h.power.place), &Counting::Aside);
+        if until != NOT_HELD {
+            all.push((h.via, &h.power.place, until))
+        }
+    }
+    all
+}
+/// Each word that somebody has at a place without a limit, and until when.
+pub fn words(side: &Side, r: &Reach, at: &[u8]) -> Vec<(Word, i64)> {
+    let mut all: BTreeMap<Word, i64> = BTreeMap::new();
+    for h in r.has.iter().filter(|h| h.power.limit == Limit::None && above(&h.power.place, at)) {
+        for w in h.power.each() {
+            all.entry(w).or_insert(NOT_HELD);
+        }
+    }
+    all.keys().map(|w| (*w, side.until(r, *w, at, &Counting::Aside))).filter(|(_, until)| *until != NOT_HELD).collect()
+}
+/// By which rows somebody has a word at a place: the set that has it (0: they themselves), where it was given, and until when it holds.
+pub fn by_what<'a>(side: &Side, r: &'a Reach, w: Word, at: &[u8]) -> Vec<(u32, &'a [u8], i64)> {
+    let asked = side.asked(w, at);
+    let found = r.has.iter().filter(|h| h.power.limit == Limit::None).map(|h| (h.via, &h.power.place[..], side.by(r, h, w, at, &asked, &Counting::Aside)));
+    found.filter(|f| f.2 != NOT_HELD).collect()
 }
 pub fn governs_page(p: &Power) -> bool {
     p.place == ROOT && p.gives(GOVERN) && p.limit == Limit::None

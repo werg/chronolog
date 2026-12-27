@@ -157,6 +157,17 @@ fn who(r: &mut Reader) -> Who {
         _ => Who::Key(r.id()),
     }
 }
+/// Somebody of the log, or (4) somebody as a row makes them: who they are, and the row.
+fn subject(r: &mut Reader) -> Subject {
+    if r.0.first() != Some(&4) {
+        return Subject::Of(who(r));
+    }
+    r.u8();
+    let who = who(r);
+    let n = r.u32() as usize;
+    let row = Row::read(r.take(n)).unwrap_or_else(|| core::arch::wasm32::unreachable());
+    Subject::As(who, row)
+}
 fn change(r: &mut Reader) -> Change {
     let (author, at) = (r.id(), r.i64());
     let along = (0..r.u16()).map(|_| r.id()).collect();
@@ -179,6 +190,8 @@ fn change(r: &mut Reader) -> Change {
 
 /// 1: until when somebody may do this there (who, word, place; the end). 2: who may, at a time (word, time, place; each with their end).
 /// 3: whether a change of rights is allowed (0, or why not, who, the word and the place). 4: the same, and it is made.
+/// 5: all that somebody may do at a place (each word and its end). 6: by which rows they may do one thing there (the set or 0, the end, where it was given).
+/// 7: the sets that somebody is in, however deep (each with its end). 8: every place where they were given a word, as 6. 9: whether the log names them, at a time.
 #[no_mangle]
 pub extern "C" fn call(_: u32, _: u32) -> u64 {
     let input = unsafe { &*(&raw const INPUT) };
@@ -188,9 +201,9 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
     let kind = r.u8();
     match kind {
         1 => {
-            let (who, word, place) = (who(&mut r), r.u32(), r.bytes());
+            let (who, word, place) = (subject(&mut r), r.u32(), r.bytes());
             let side = Side::new(&state, None);
-            out.extend(side.until(&side.reach(&who), word, place, &Counting::Aside).to_le_bytes())
+            out.extend(side.until(&side.reach_of(&who), word, place, &Counting::Aside).to_le_bytes())
         }
         2 => {
             let (word, at, place) = (r.u32(), r.i64(), r.bytes());
@@ -198,6 +211,40 @@ pub extern "C" fn call(_: u32, _: u32) -> u64 {
                 out.extend(&who.key()[1..]);
                 out.extend(until.to_le_bytes())
             }
+        }
+        5 => {
+            let (who, place) = (subject(&mut r), r.bytes());
+            let side = Side::new(&state, None);
+            for (word, until) in words(&side, &side.reach_of(&who), place) {
+                out.extend(word.to_le_bytes());
+                out.extend(until.to_le_bytes())
+            }
+        }
+        6 | 8 => {
+            let (who, word) = (subject(&mut r), r.u32());
+            let side = Side::new(&state, None);
+            let reach = side.reach_of(&who);
+            for (set, at, until) in if kind == 6 { by_what(&side, &reach, word, r.bytes()) } else { given(&side, &reach, word) } {
+                out.extend(set.to_le_bytes());
+                out.extend(until.to_le_bytes());
+                out.extend((at.len() as u16).to_le_bytes());
+                out.extend(at)
+            }
+        }
+        7 => {
+            for (set, until) in Side::new(&state, None).reach_of(&subject(&mut r)).sets {
+                out.extend(set.to_le_bytes());
+                out.extend(until.to_le_bytes())
+            }
+        }
+        9 => {
+            let (who, at) = (subject(&mut r), r.i64());
+            let side = Side::new(&state, None);
+            let row = match &who {
+                Subject::Of(who) => side.row(who),
+                Subject::As(_, row) => alloc::rc::Rc::new(row.clone()),
+            };
+            out.push(named(&side, &row, at) as u8)
         }
         3 | 4 => {
             let c = change(&mut r);

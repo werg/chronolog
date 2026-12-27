@@ -1,5 +1,6 @@
 //! What follows from the rows and is kept beside them, so that nobody has to look through all people: who is in a set, who was given something at a place,
 //! how many rows give a word there, which keys a person has, and where people are counted. Nobody writes these rows but `follow`.
+use crate::gained::Why;
 use crate::may::{governs, governs_page, within, Counting, Reach};
 use crate::rows::*;
 use crate::state::{Edits, Side, State};
@@ -64,7 +65,7 @@ pub fn follow(state: &dyn State, edits: &Edits) -> (Edits, Vec<(Vec<u8>, i64)>) 
                 }
             }
         } else if k[0] == CONDITION {
-            let counted = |s: &Side| s.rules(&k[1..]).iter().any(Rule::counts);
+            let counted = |s: &Side| s.rules(&k[1..]).iter().any(Rule::firm);
             if counted(&before) != counted(&after) {
                 out.insert(key(VOICES, &k[1..], false, &[]), counted(&after).then(Vec::new));
             }
@@ -294,13 +295,13 @@ fn can_speak(side: &Side, r: &Reach, way: &Way, now: i64) -> bool {
 
 /// Whether a change shuts everybody out: nobody governs the page for good any more, or so few are left where several have to agree that they never can.
 /// It is no question of the author's rights: nobody could take it back.
-pub fn shuts_out(state: &dyn State, edits: &Edits, now: i64) -> Option<Vec<u8>> {
+pub fn shuts_out(state: &dyn State, edits: &Edits, now: i64) -> Option<(Why, Vec<u8>)> {
     let mut all = follow(state, edits).0;
     all.extend(edits.iter().map(|(k, v)| (k.clone(), v.clone())));
     let (before, after) = (Side::new(state, None), Side::new(state, Some(&all)));
     let who: Vec<(Reach, Reach)> = edits.keys().filter_map(|k| Who::read(k)).map(|w| (before.reach(&w), after.reach(&w))).collect();
     if who.iter().any(|(was, is)| governs(is) < governs(was)) && governed(&before) && !governed(&after) {
-        return Some(ROOT.to_vec());
+        return Some((Why::Nobody, ROOT.to_vec()));
     }
     for k in after.list(&[VOICES]) {
         let old = before.rules(&k[1..]);
@@ -311,7 +312,7 @@ pub fn shuts_out(state: &dyn State, edits: &Edits, now: i64) -> Option<Vec<u8>> 
             // (where they never could before, it shuts nobody out)
             let new = !old.contains(rule);
             if (new || rule.ways.iter().any(fewer)) && !rule.ways.iter().any(|way| enough(&after, way, now)) && (new || rule.ways.iter().any(|way| enough(&before, way, now))) {
-                return Some(k[1..].to_vec());
+                return Some((Why::Few, k[1..].to_vec()));
             }
         }
     }

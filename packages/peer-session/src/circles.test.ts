@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import { can, capsOf, holders, PAGE } from '@chronolog/authority'
+import { PAGE } from '@chronolog/authority'
+import { holdersOf, can, capsOf } from './authority-rights.js'
 import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
@@ -7,7 +8,7 @@ import { AuthorityTree } from './authority-tree.js'
 import { readStatement, writeStatement } from './authority-relations.js'
 import { decodeRecord, encodeRecord } from './log-session-storage.js'
 import { changeCircle, circleId, circlesLeftWithoutKeeper, settleCircles, CIRCLE_MAX_MEMBERS, CIRCLE_MAX_STARTED, type CircleAssertion, type Circles } from './circles.js'
-import { admitAs, admitKeyringAs, applyAuthorityEntry, authorityStateOf, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, groupAdmits, signJoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
+import { admitAs, admitKeyringAs, applyAuthorityEntry, authorityStateOf, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, groupAdmits, signJoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 
@@ -98,7 +99,7 @@ describe('circles in the log', () => {
       // As a session does: who starts a key says whose leaving they know of
       const said = assertions.map(a => { const left = a.relation === 'group_epoch' ? this.regs.groups.get(a.group)?.left : ''; return left ? { ...a, left } as AuthorityAssertion : a })
       const fact = createAuthorityEntry({ logId: this.genesis.logId, author: by, authorTimeMs: this.time, assertions: said })
-      const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), fact.said, this.time)
+      const result = applyAuthorityEntry(this.rules, this.regs, fact.said, this.time)
       if (!result.ok) return `${result.code}: ${result.reason}`
       this.regs = result.registers
       return 'ok'
@@ -107,7 +108,7 @@ describe('circles in the log', () => {
       expect(this.try(by, ...assertions)).toBe('ok')
       return this
     }
-    get state() { return authorityStateOf(this.rules, this.regs, evaluationOf(this.rules, this.regs)) }
+    get state() { return authorityStateOf(this.rules, this.regs) }
     reads(k: LogPrincipalIdentity): boolean {
       const yes = groupAdmits(this.rules, this.regs, id, k.publicKeyHex, this.time)
       expect(can(this.state, deviceSubjectOf(k.publicKeyHex), 'read', target, this.time)).toBe(yes)
@@ -133,7 +134,7 @@ describe('circles in the log', () => {
       expect(p.try(governs, { relation: 'grant', subject: deviceSubjectOf(governs.publicKeyHex), role: 'reader', target })).toMatch(/MALFORMED/)
       expect(p.try(governs, { relation: 'target_policy', target, inherit: true })).toMatch(/MALFORMED/)
     }
-    expect(holders(p.state, 'read', target, p.time).principals).toEqual([deviceSubjectOf(ben.publicKeyHex)])
+    expect(holdersOf(p.state, 'read', target, p.time)).toEqual([deviceSubjectOf(ben.publicKeyHex)])
     expect(p.regs.staleGroups.has(id)).toBe(false)
   })
 

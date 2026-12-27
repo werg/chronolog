@@ -1,13 +1,14 @@
 /** A log's authority without a log: facts one after the other, a minute apart, and what became of them. */
 import { expect } from 'vitest'
-import { PAGE, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, signMLDSA65Sync } from '@chronolog/authority'
+import { PAGE, STANDARD_ROLES_REF, signMLDSA65Sync } from '@chronolog/authority'
+import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { bytesToHex } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import * as Decides from './authority-decides.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import {
-  AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, replayAuthority, signJoinAttestation,
+  AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, replayAuthority, signJoinAttestation,
   type AuthorityAssertion, type AuthorityGenesis, type KeyLimit,
 } from './datalog-authority.js'
 import { genesisSigners } from './authority-signers.js'
@@ -44,7 +45,7 @@ export const wholeCheck: AuthorityCheck = { ...shownCheck(() => null), decides: 
 export function page(overrides?: Partial<AuthorityGenesis>, check: AuthorityCheck = wholeCheck, service?: LogPrincipalIdentity) {
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
   const genesis: AuthorityGenesis = {
-    logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex, service?.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
+    logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex, service?.publicKeyHex), creatorAccountId: 'owner', rights: RIGHTS_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [], trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000, ...overrides,
   }
   let regs = AuthorityRegisters.initial(genesis)
@@ -53,7 +54,7 @@ export function page(overrides?: Partial<AuthorityGenesis>, check: AuthorityChec
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], at = (now += MIN), shown?: ShownWithKeys) => {
     now = Math.max(now, at)
     const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: at, assertions, ...(shown === undefined ? {} : { shown }) }).said
-    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), entry, at, undefined, check)
+    const res = applyAuthorityEntry(genesis, regs, entry, at, check)
     if (res.ok) { regs = res.registers; history.push({ entry, timeMs: at }) }
     return res
   }
@@ -76,7 +77,7 @@ export function page(overrides?: Partial<AuthorityGenesis>, check: AuthorityChec
     return {
       genesis, history: facts, regs: () => mine, now: () => time,
       submit: (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
-        const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: time += MIN, assertions }).said, res = applyAuthorityEntry(genesis, mine, evaluationOf(genesis, mine), entry, time)
+        const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: time += MIN, assertions }).said, res = applyAuthorityEntry(genesis, mine, entry, time)
         if (res.ok) { mine = res.registers; facts.push({ entry, timeMs: time }) }
         return res
       },

@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
-import { can, capsOf, PAGE } from '@chronolog/authority'
+import { PAGE } from '@chronolog/authority'
+import { can, capsOf } from './authority-rights.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { grant, lend, member, page, pid, expectReplay } from './authority-page.fixture.js'
