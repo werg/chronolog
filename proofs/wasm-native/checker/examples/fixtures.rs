@@ -6,17 +6,22 @@ use std::path::Path;
 use chronolog_run_statement as statement;
 use chronolog_wasi_proof_core::request;
 use chronolog_wasm_native::stated::{self, Question};
-use chronolog_wasm_native_checker::{By, holds, wire};
+use chronolog_wasm_native_checker::{
+    By, holds, program,
+    wire::{self, With},
+};
 use rand::rng;
 use serde_json::Value;
 
-/// Each kind once by the small program, and the larger one as the answer to a derivation: a proof has more than 1 MB.
-const CASES: [(&str, &[&str]); 2] = [
+/// Each kind once by the small program, and the larger one as the answer to a derivation: a proof has more than 1 MB. Two with files (`system`): of a drive, and of packages.
+const CASES: [(&str, &[&str]); 4] = [
     (
         "private-balance",
         &["public", "hidden-run", "hidden-program"],
     ),
     ("private-notes", &["public"]),
+    ("drive-cat", &["system"]),
+    ("package-files", &["system"]),
 ];
 const MOST_STEPS: u64 = 1 << 24;
 const MOST_WORDS: usize = 1 << 27;
@@ -46,7 +51,7 @@ fn main() {
             max_fuel: asked.max_fuel,
             max_memory: asked.max_memory_bytes,
         };
-        let known = stated::program(&module).expect("a program");
+        let known = program(With::Names, &module).expect("a program");
         let (hidden, secret) = stated::hide(&module, PROGRAM_SALT).expect("a program");
         let runs = [
             // The answer to a derivation: for no place, and nobody hides anything
@@ -64,16 +69,13 @@ fn main() {
                 of(asked.salt, asked.place.clone()),
             ),
         ];
-        for (kind, program, secret, of) in runs.into_iter().filter(|r| kinds.contains(&r.0)) {
-            let start = std::time::Instant::now();
-            let proof = stated::prove(program, secret, &of, MOST_STEPS, MOST_WORDS, rng())
-                .unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
-            let bytes = wire::write(&proof.shards);
-            let by = || match proof.program {
+        let write = |kind: &str, with, proof: stated::Proof, start: std::time::Instant| {
+            let bytes = wire::write(with, &proof.shards);
+            let by = match proof.program {
                 Some(program) => By::Hidden(program),
                 None => By::Module(&module),
             };
-            assert!(holds(&bytes, &proof.run, by()), "{name} {kind}");
+            assert!(holds(&bytes, &proof.run, by), "{name} {kind}");
             let dir = Path::new(&out).join(format!("{name}-{kind}"));
             std::fs::create_dir_all(&dir).expect("a directory");
             std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
@@ -81,11 +83,23 @@ fn main() {
             if let Some(program) = proof.program {
                 std::fs::write(dir.join("program.bin"), program).expect("written");
             }
-            println!(
-                "{name} {kind}: {} bytes, {:?}",
-                bytes.len(),
-                start.elapsed()
-            );
+            let took = start.elapsed();
+            println!("{name} {kind}: {} bytes, {took:?}", bytes.len());
+        };
+        if kinds.contains(&"system") {
+            let start = std::time::Instant::now();
+            let known = program(With::System, &module).expect("a program");
+            let proof =
+                stated::prove_process(&known, &module, asked, MOST_STEPS, MOST_WORDS, rng())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            write("system", With::System, proof, start);
+            continue;
+        }
+        for (kind, program, secret, of) in runs.into_iter().filter(|r| kinds.contains(&r.0)) {
+            let start = std::time::Instant::now();
+            let proof = stated::prove(program, secret, &of, MOST_STEPS, MOST_WORDS, rng())
+                .unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
+            write(kind, With::Names, proof, start);
         }
     }
 }

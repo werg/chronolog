@@ -184,13 +184,14 @@ impl Boundary {
     }
 }
 
-fn product_of<E>(tuples: &Tuples<E>, beta: &E, gammas: &[E]) -> E
+/// `number` makes a number of a word.
+fn product_of<W, E>(tuples: &[(u64, Vec<W>)], number: impl Fn(&W) -> E, beta: &E, gammas: &[E]) -> E
 where
     E: FieldOps<Scalar = B128> + From<B128>,
 {
     let all = tuples.iter().map(|(tag, words)| {
         let each = words.iter().zip(&gammas[1..]);
-        let words = each.map(|(w, g)| g.clone() * w.clone()).sum::<E>();
+        let words = each.map(|(w, g)| g.clone() * number(w)).sum::<E>();
         beta.clone() + gammas[0].clone() * E::from(elem(*tag)) + words
     });
     all.product()
@@ -290,7 +291,10 @@ pub fn balanced(
     if all.any(|(_, words)| words.len() >= n_gammas(chips)) {
         return Err("a tuple that no chip could take".into());
     }
-    if excess(chips, &boundary.numbers(|n| n), &beta, gammas, ratios) == B128::ZERO {
+    // From the words themselves: a program with the system has some hundred thousand tuples
+    let sides = [&boundary.push, &boundary.pull];
+    let worth = sides.map(|side| (side.len(), product_of(side, |w| elem(*w), &beta, gammas)));
+    if left(chips, worth, &beta, ratios) == B128::ZERO {
         Ok(())
     } else {
         Err("the proof is not about this program and this output".into())
@@ -300,7 +304,7 @@ pub fn balanced(
 /// Zero if all shards together with the boundary push what they pull.
 pub fn excess<E>(
     chips: &[(&Chip, usize)],
-    [push, pull]: &[Tuples<E>; 2],
+    boundary: &[Tuples<E>; 2],
     beta: &E,
     gammas: &[E],
     ratios: &[E],
@@ -308,12 +312,21 @@ pub fn excess<E>(
 where
     E: FieldOps<Scalar = B128> + From<B128>,
 {
+    let sides = boundary.each_ref();
+    let worth = sides.map(|side| (side.len(), product_of(side, E::clone, beta, gammas)));
+    left(chips, worth, beta, ratios)
+}
+
+/// The same by what the boundary's tuples of each side come to, and how many there are.
+fn left<E: FieldOps>(
+    chips: &[(&Chip, usize)],
+    [(n_push, push), (n_pull, pull)]: [(usize, E); 2],
+    beta: &E,
+    ratios: &[E],
+) -> E {
     let stack = Stack::new(chips);
-    let [pushed, pulled] = [
-        stack.tuples[0] * ratios.len() + push.len(),
-        stack.tuples[1] * ratios.len() + pull.len(),
-    ];
-    let [push, pull] = [push, pull].map(|side| product_of(side, beta, gammas));
+    let pushed = stack.tuples[0] * ratios.len() + n_push;
+    let pulled = stack.tuples[1] * ratios.len() + n_pull;
     let push = push * power(beta, pulled.saturating_sub(pushed));
     let pull = pull * power(beta, pushed.saturating_sub(pulled));
     push - pull * ratios.iter().cloned().product::<E>()

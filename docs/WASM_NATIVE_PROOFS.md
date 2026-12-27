@@ -20,7 +20,10 @@ With both, a name is about a real module, though nobody but the prover knows whi
 
 A run may also trap, run out of fuel, or have too many calls in each other. Its name then says which of these it was and all that it had cost (its limit, if the fuel ran out in an instruction or a call), and has no output, as by the reference. How much of the fuel was for instructions only an exit says.
 
-What has no proof yet is refused, and never proved differently: vectors, instructions that change a table, and every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
+**Runs with files** are proved with the reference's own system as a second trusted module ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)): the drive, packages and whatever else a program calls, as long as it starts no other. A device compares what the run read with the files as they are for it.
+If one has changed, the proof answers nothing (`WASI_PROCESS_READS_STALE`). Such a proof can be of a hidden run, not yet of a hidden program.
+
+What has no proof yet is refused, and never proved differently: vectors, instructions that change a table, and, without that system, every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
 ## Checking one
 
@@ -34,7 +37,7 @@ through the same functions and options as for the other profiles. A Worker gives
 - **Nothing in a proof or its certificate chooses what is trusted.** The closing module, the chips, the classes of sizes, the rate and the number of queries are in the checker. A proof says only how large its tables are.
 - **The verdict** says `hiding: 'own-claim'`: we say why it hides, and nobody else has checked that.
 
-The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof. A proof of another version is refused.
+The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof, and with whether the system is a part of it. A proof of another version is refused.
 
 **What a check takes.** The module has 1.9 MB, or 2.8 MB metered and 0.7 MB packed; a page loads it with the first such proof. The four fixtures, on one thread of a busy laptop: 0.7 to 0.9 s once the engine has compiled the module (up to 1.5 s for the first), 423,000 to 438,000 of the
 4,000,000 units of fuel that one check may use (`ZK_VERIFY_BUDGET`), and 67 to 69 MB of memory, at most 96. A Worker has 128 MB for everything: one check at a time fits, two don't.
@@ -47,8 +50,8 @@ What programs with private state need and don't have yet:
 2. **Translations of hidden programs in a certificate**, folded to the size of one proof. Until then a hidden program is taken only by who checked its translation elsewhere. Programs that all may know, with hidden runs, don't need it.
 3. **Proofs inside of runs** (`given`). `private-history` checks another proof, and has no proof here. It needs folding, and `zk_verify` for this profile (next point).
 4. **`zk verify` in the OS.** `chronolog_proc.zk_verify` takes at most 1 MiB and an image of 32 bytes, and these proofs have 1.1 to 1.3 MB and need the module. It needs a call with the module's bytes, a larger limit, `zk` built again, and the same in the other provers' guests, which say what a run was told.
-5. **Runs with a drive, or that start other programs**, floating point and vectors.
-6. **A stable form.** Folding and floating point change the proof. Each change is a new version, and old proofs aren't taken after it.
+5. **Runs that start other programs**, and vectors.
+6. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it.
 
 ## How it works
 

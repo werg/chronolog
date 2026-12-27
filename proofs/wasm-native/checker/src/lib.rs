@@ -5,7 +5,12 @@
 
 pub mod wire;
 
-use chronolog_wasm_native::stated::{self, Commitment, Proof};
+use chronolog_wasm_native::{
+    Error,
+    machine::Program,
+    stated::{self, Commitment, Proof},
+};
+use wire::With;
 
 /// The largest module that is taken.
 pub const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
@@ -16,8 +21,20 @@ pub enum By<'a> {
     Hidden(Commitment),
 }
 
+/// What is proved and checked of a module that all may know. Another module that the run could start isn't given to a checker yet, so a run that knows of one has no proof here.
+///
+/// The lines aren't pinned. A commitment to them takes as much room as the run's own tables, and a checker, which keeps nothing from one check to the next, would make it each time.
+pub fn program(with: With, module: &[u8]) -> Result<Program, Error> {
+    let program = match with {
+        With::Names => stated::program(module),
+        With::System => stated::process(module, &[]),
+    };
+    let pinned = false;
+    program.map(|p| Program { pinned, ..p })
+}
+
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
-    let (Ok(run), Some(shards)) = (run.try_into(), wire::read(proof)) else {
+    let (Ok(run), Some((with, shards))) = (run.try_into(), wire::read(proof)) else {
         return false;
     };
     match by {
@@ -30,8 +47,10 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
                 program: None,
                 shards,
             };
-            stated::program(module).is_ok_and(|p| stated::verify(&p, &proof).is_ok())
+            program(with, module).is_ok_and(|p| stated::verify(&p, &proof).is_ok())
         }
+        // The system knows its programs by what they are
+        By::Hidden(_) if with == With::System => false,
         By::Hidden(program) => {
             let proof = Proof {
                 run,

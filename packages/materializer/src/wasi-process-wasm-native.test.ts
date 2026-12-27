@@ -32,7 +32,7 @@ const module = (run: WasiProcessRun) => run.module.slice('cas:sha256-'.length)
 /** A run's proof as a certificate, in a store that has the program. */
 async function certified(name: string, run: WasiProcessRun, o: { readonly cas?: ContentAddressedStore; readonly open?: readonly RunField[]; readonly receipt?: Uint8Array } = {}): Promise<{ cas: ContentAddressedStore; proof: WasiProcessProof }> {
   const cas = o.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() }), { program, receipt } = fixture(name)
-  await putBlobDag(cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name.replace(/-(?:public|hidden).*/u, '')).module}`)), 'public')
+  await putBlobDag(cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name.replace(/-(?:public|hidden|system).*/u, '')).module}`)), 'public')
   const by = program === undefined ? { engine: 'program', image: module(run) } as const : { engine: 'hidden-program', image: program } as const
   // The native prover takes no proofs into a run, so its journal is the run's name alone
   const proof = await putWasiProcessProof(cas, { profile: 'wasm-native/v1', ...by, receipt: o.receipt ?? receipt, run: { ...run, journal: run.stated.run }, ...(o.open === undefined ? {} : { open: o.open }) })
@@ -63,6 +63,37 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
       expect(derivations.known(request)).toMatchObject({ basis: 'proven', output: run.output })
     }, 120_000)
   }
+
+  it('of runs that read files answer while the files are as they were, and no longer', async () => {
+    const claims = async (st: Awaited<ReturnType<typeof scenarioStore>>, proof: WasiProcessProof) => {
+      const rejected: unknown[] = [], request = { fn: st.fn, inputs: st.inputs, context: st.context }, derivations = table(st, proof, rejected)
+      await derivations.resolve(request).catch(() => undefined)
+      const known = derivations.known(request)
+      return known === undefined ? rejected.map(String).join() : { basis: known.basis, output: known.output }
+    }
+    const cat = asked('drive-cat'), st = await scenarioStore(cat), run = await runScenario(cat), { proof } = await certified('drive-cat-system', run, { cas: st.cas })
+    expect(bytesToHex(fixture('drive-cat-system').run), 'both provers name the run alike').toBe(bytesToHex(run.stated.run))
+    expect(run.output).toMatchObject({ exitCode: 0, stdout: 'alpha\nbeta\n' })
+    expect(await claims(st, proof)).toEqual({ basis: 'proven', output: run.output })
+    const withFile = (path: string, text: string) => scenarioStore({ ...cat, drive: { ...cat.drive!, files: { ...cat.drive!.files, [path]: text } } }, st.cas)
+    // One that it didn't read may change; one that it read may not
+    expect(await claims(await withFile('/other.txt', 'changed\n'), proof)).toEqual({ basis: 'proven', output: run.output })
+    expect(await claims(await withFile('/notes/a.txt', 'gamma\n'), proof)).toContain('WASI_PROCESS_READS_STALE')
+    // What it says that it read is a part of the run: with today's file in its place it is another run, which nobody proved
+    const today = await runScenario({ ...cat, drive: { ...cat.drive!, files: { ...cat.drive!.files, '/notes/a.txt': 'gamma\n' } } })
+    for (const o of [{ reads: today.fields.reads }, { stdout: today.fields.stdout }, { effects: utf8('{}') }]) {
+      const fields = { ...run.fields, ...o }, lie = await certified('drive-cat-system', { ...run, fields, stated: stateRun(none, fields) }, { cas: st.cas })
+      expect(await claims(st, lie.proof), Object.keys(o)[0]).toContain('WASI_PROCESS_')
+    }
+
+    const files = asked('package-files'), of = await scenarioStore(files), read = await runScenario(files), packages = await certified('package-files-system', read, { cas: of.cas })
+    expect(await claims(of, packages.proof)).toEqual({ basis: 'proven', output: read.output })
+    // Another file in a package makes it another package
+    const tool = files.packages!.tool!, other = await scenarioStore({ ...files, packages: { ...files.packages, tool: { ...tool, files: { ...tool.files, 'share/note': 'another\n' } } } }, of.cas)
+    expect(await claims(other, packages.proof)).toContain('WASI_PROCESS_INVOCATION_MISMATCH')
+    // Each only by its own proof
+    expect(await claims(st, (await certified('drive-cat-system', run, { cas: st.cas, receipt: fixture('package-files-system').receipt })).proof)).toContain('WASI_PROCESS_PROOF')
+  }, 240_000)
 
   it('answer no other question, and no device takes a wrong one', async () => {
     const name = 'private-balance', st = await scenarioStore(asked(name)), run = await runScenario(asked(name)), { receipt } = fixture(`${name}-public`)
