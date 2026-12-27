@@ -305,7 +305,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     // The writer's device answers the derivation dishonestly (99 where execution gives 1)
     const run = writerBox.invoke.bind(writerBox)
     vi.spyOn(writerBox, 'invoke').mockImplementation(async input => input.method === 'derive' ? { ok: true, value: { output: 99, reads: {} } } : run(input))
-    const author = new LogSession({ logId, genesis, identity, host, now, modules: { cas, sandbox: writerBox, derive: { policy: { mode: 'execute' }, attest: 'own' } } })
+    const author = new LogSession({ logId, genesis, identity, host, now, modules: { cas, sandbox: writerBox, derive: { policy: { mode: 'execute' } } } })
     await author.bootFromHost()
     expect((await author.bindTopic({ topic: 'calc', module: reducer.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
     await author.authorCommand({ topic: 'calc', command: 'run', input: {} })

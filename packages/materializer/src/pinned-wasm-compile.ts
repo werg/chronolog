@@ -10,7 +10,7 @@ export function instrumentPinned(ref: string, bytes: Uint8Array, options: Pinned
   try {
     const instrumented = instrumentWasmModule(bytes, {
       memoryMaxBytes: options.memoryMaxBytes,
-      fixedMemories: true,
+      ...(options.words === undefined ? { fixedMemories: true } : { words: options.words }),
       ...(options.forbidFloats === true ? { forbidFloats: true } : {}),
     }).bytes
     assertWasmCompilable(instrumented)

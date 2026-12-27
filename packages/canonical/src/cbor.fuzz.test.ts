@@ -4,9 +4,11 @@ import {
   assertCanonicalCbor,
   encodeCanonicalCbor,
   canonicalCborSize,
+  type CborMapKey,
   type CborValue,
   type DecodeLimits,
 } from './cbor.js'
+import { bytesToHex } from './bytes.js'
 
 const limits: DecodeLimits = {
   maxBytes: 512,
@@ -25,6 +27,21 @@ describe('canonical CBOR deterministic fuzz corpus', () => {
       const encoded = encodeCanonicalCbor(value)
       expect(canonicalCborSize(value)).toBe(encoded.length)
       expect(assertCanonicalCbor(encoded, limits)).toEqual(value)
+    }
+  })
+
+  it('puts keys of any kind in the order of their encoded bytes, the shorter first', () => {
+    const random = new FuzzRandom(0x6b657973)
+    for (let index = 0; index < 1_000; index += 1) {
+      const entries = new Map<string, readonly [CborMapKey, CborValue]>()
+      for (let left = random.integer(0, 12); left > 0; left -= 1) {
+        const text = random.text(random.integer(0, 70)), kind = index % 2 === 0 ? 0 : random.integer(0, 2)
+        const key = kind === 0 ? text : kind === 1 ? BigInt(random.integer(-300, 300)) : random.bytes(random.integer(0, 5))
+        entries.set(bytesToHex(encodeCanonicalCbor(key)), [key, BigInt(left)])
+      }
+      const inOrder = [...entries].sort(([a], [b]) => a.length - b.length || (a < b ? -1 : 1))
+      const expected = inOrder.map(([key, [, value]]) => key + bytesToHex(encodeCanonicalCbor(value))).join('')
+      expect(bytesToHex(encodeCanonicalCbor(new Map([...entries.values()]))).slice(2)).toBe(expected)
     }
   })
 

@@ -113,7 +113,7 @@ fn a_hidden_program_has_proofs() {
         panic!("a class")
     };
     let mut other = proof.clone();
-    let each = of_class(Kind::Hidden, class, proof.shards.proofs.len());
+    let each = of_class(Kind::Hidden, class, proof.shards.count());
     other.shards.sizes = Sizes::Each(each, vec![]);
     let said = stated::verify_hidden(&known_by, &other).unwrap_err().to_string();
     assert!(said.contains("tables of just its size"), "{said}");

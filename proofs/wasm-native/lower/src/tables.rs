@@ -85,7 +85,7 @@ pub(super) fn only_own(m: &CompiledModule, codes: &[u64]) -> Result<(), String> 
 
 /// The same number in every module, so that a library can call what the program put into a table, and different ones for different types. The parameters come before the results, with nothing between them.
 ///
-/// Up to 20 values have three bits each, and a bit is above all. More values have the highest bit and are counted: a byte for each row of up to 32 that are the same. None if there are more than seven bytes.
+/// Up to 19 values have three bits each, and a bit is above all, at most the 61st. More values have the highest bit, the 64th, and are counted: a byte for each row of up to 32 that are the same. None if there are more than seven bytes.
 fn code_of(of: &FuncSig) -> Option<u64> {
     let digit = |t: &ValType| match t {
         ValType::I32 => 1,
@@ -97,12 +97,12 @@ fn code_of(of: &FuncSig) -> Option<u64> {
         ValType::ExternRef => 7,
     };
     let digits: Vec<u64> = of.params.iter().map(digit).chain([0]).chain(of.results.iter().map(digit)).collect();
-    if digits.len() <= 21 {
+    if digits.len() <= 20 {
         return Some(digits.iter().rev().fold(1, |code, digit| code << 3 | digit));
     }
     let rows = digits.chunk_by(|a, b| a == b).flat_map(|row| row.chunks(32));
     let bytes: Vec<u64> = rows.map(|row| (row.len() as u64 - 1) << 3 | row[0]).collect();
-    (bytes.len() <= 7).then(|| bytes.iter().rev().fold(1 << 7, |code, byte| code << 8 | byte))
+    (bytes.len() <= 7).then(|| 1 << 63 | bytes.iter().rev().fold(0, |code, byte| code << 8 | byte))
 }
 
 impl Lower<'_> {
@@ -143,5 +143,46 @@ impl Lower<'_> {
             g.store(at, base(self.tables[table as usize].0 + half), entry, 8);
         }
         g.store(at, base(lists.names), R(val), 8);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_type_has_a_code_of_its_own() {
+        use ValType::{ExternRef, F32, I32, I64};
+        let of = |params: &[(ValType, usize)], results: &[(ValType, usize)]| {
+            let all = |of: &[(ValType, usize)]| of.iter().flat_map(|(t, n)| vec![*t; *n]).collect();
+            FuncSig { params: all(params), results: all(results) }
+        };
+        let types = [
+            of(&[], &[]),
+            of(&[(I32, 1)], &[]),
+            of(&[], &[(I32, 1)]),
+            of(&[(ExternRef, 19)], &[]),
+            of(&[(ExternRef, 20)], &[]),
+            of(&[(I32, 19)], &[(ExternRef, 1)]),
+            of(&[(I32, 21)], &[]),
+            of(&[(I32, 22)], &[]),
+            of(&[(I32, 20)], &[(I32, 1)]),
+            of(&[(I32, 1)], &[(I32, 20)]),
+            of(&[], &[(I32, 21)]),
+            of(&[(I32, 20), (F32, 1)], &[]),
+            of(&[(I32, 20), (I64, 1)], &[]),
+            of(&[(I32, 20), (I64, 1)], &[(I64, 1)]),
+            of(&[(I32, 32)], &[]),
+            of(&[(I32, 33)], &[]),
+            of(&[(I32, 64)], &[(ExternRef, 32)]),
+        ];
+        let codes: Vec<u64> = types.iter().map(|t| code_of(t).unwrap()).collect();
+        assert_eq!(codes.iter().collect::<BTreeSet<_>>().len(), types.len(), "{codes:x?}");
+        for (code, of) in codes.iter().zip(&types) {
+            // Which kind it is stands above all, and none looks like a number that a module gave by itself
+            assert_eq!(code >> 62, if of.params.len() + of.results.len() > 19 { 2 } else { 0 }, "{code:x}");
+        }
+        let mixed: Vec<_> = (0..11).flat_map(|_| [(I32, 1), (I64, 1)]).collect();
+        assert_eq!(code_of(&of(&mixed, &[])), None);
     }
 }

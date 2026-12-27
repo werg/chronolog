@@ -48,7 +48,7 @@ export interface LiveView<Value, Revision extends ReactiveRevision = LogRevision
   close(): void }
 export interface ReactiveReadView<Revision extends ReactiveRevision = ReactiveRevision> { readonly revision: Revision; release(): void | Promise<void> }
 /** A session a live view follows: a page log's `LogApplicationSession` or a client of one. */
-export interface ReactiveSession<View extends ReactiveReadView = LogReadView, Status extends ReactiveStatus = LogApplicationStatus> { readView(options?: { readonly provisional?: boolean }): Promise<View>; onChange(listener: (change: ReactiveChange) => void): () => void; onStatus(listener: (value: Status) => void): () => void }
+export interface ReactiveSession<View extends ReactiveReadView = LogReadView, Status extends ReactiveStatus = LogApplicationStatus> { readView(): Promise<View>; onChange(listener: (change: ReactiveChange) => void): () => void; onStatus(listener: (value: Status) => void): () => void }
 
 /** How long the state rests before this device's own pictures are taken again; not at all while it has unsent writes. */
 const PICTURE_REST_MS = 500

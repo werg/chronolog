@@ -322,9 +322,8 @@ impl<N: Nodes> Follow<'_, N> {
             }
             next = i + 1;
             let n = rest.iter().take_while(|p| of(p) == Some(i)).count();
-            let (here, after) = rest.split_at(n);
-            rest = after;
-            #[allow(clippy::cast_possible_truncation)] // Below CHILDREN
+            let (here, after) = rest.split_at(n); rest = after;
+            #[allow(clippy::cast_possible_truncation)] // It is less than CHILDREN
             let child = &mut children[i as usize];
             let was = if was.is_none() && i == 0 {
                 None

@@ -300,7 +300,7 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     assert!(
         wire::read(&bytes).is_some(),
         "refused for its length: {} shards",
-        proof.shards.proofs.len()
+        proof.shards.count()
     );
     std::fs::create_dir_all(dir).expect("a directory");
     std::fs::write(dir.join("proof.bin"), &bytes).expect("written");

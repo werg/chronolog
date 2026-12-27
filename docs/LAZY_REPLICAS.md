@@ -158,7 +158,7 @@ The counter names match the kit's lazy harness:
 | `executedSteps` | Derivations run here |
 | `trustedSteps` | Derivations taken from an eligible claim |
 | `provenSteps` | Derivations taken from a proof |
-| `pendingSteps` | Times a fold left a step pending (no claim yet, nobody needs it: `deferUnclaimedMs`, or its author is online and may spare this device the run) |
+| `pendingSteps` | Times a fold left a step pending (no claim yet, and its author is online and may spare this device the run) |
 | `verifiedSteps` / `overturnedSteps` | Claimed answers re-executed, and how many of those were wrong |
 | `reducerCalls` / `foldedFacts` | Sandbox invocations and facts folded with reducers |
 | `pastReads` / `pastReusedFacts` / `pastFoldedFacts` | Reads of a past moment (`readViewAt`, `branch({ at })`), the facts they took already folded, and those they folded again (also in `foldedFacts`) |

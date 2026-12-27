@@ -95,6 +95,17 @@ pub enum What<'a> {
 }
 
 impl Edit<'_> {
+    /// Whether that may stand under such a key: an amount, a map of amounts that has none yet, or anything else.
+    fn fits(&self) -> Result<()> {
+        let fits = match (self.path.last().and_then(|step| step.first()), self.what) {
+            (Some(&(layout::AMOUNT | layout::AMOUNTS)), What::Gone) => true,
+            (Some(&layout::AMOUNT), What::Value(value)) => cbor::amount(value),
+            (Some(&layout::AMOUNTS), What::Value(value)) => value == [0xa0],
+            (Some(&(layout::AMOUNT | layout::AMOUNTS)), _) => false,
+            _ => true,
+        };
+        if fits { Ok(()) } else { Err(Error::Edit("something else than an amount in place of one")) }
+    }
     /// Whether it sets a map or a list that is not empty, by the head alone.
     fn holds_something(&self) -> bool {
         matches!(self.what, What::Value(value) if matches!(cbor::head(value, 0), Ok((4 | 5, 1.., _))))
@@ -1268,6 +1279,7 @@ fn in_order<'e, 'a>(edits: &'e [Edit<'a>]) -> Result<Vec<&'e Edit<'a>>> {
     room(&mut sorted, edits.len())?;
     for edit in edits {
         steps_ok(edit.path)?;
+        edit.fits()?;
         if edit.path.len() > MAX_DEPTH {
             return Err(Error::Edit("a path is too long"));
         }
@@ -1282,7 +1294,7 @@ fn in_order<'e, 'a>(edits: &'e [Edit<'a>]) -> Result<Vec<&'e Edit<'a>>> {
 }
 
 fn steps_ok(path: &[Vec<u8>]) -> Result<()> {
-    if path.iter().all(|s| layout::step_ok(s)) { Ok(()) } else { Err(Error::Edit("a step of a path is text, bytes or a whole number")) }
+    if layout::path_ok(path) { Ok(()) } else { Err(Error::Edit("a step of a path is text, bytes or a whole number, and an amount stands in a map of amounts")) }
 }
 
 fn room_for<T>(all: &mut Vec<T>) -> Result<()> {

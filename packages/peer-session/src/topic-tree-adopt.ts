@@ -49,23 +49,14 @@ async function takeOver(engine: DomainFoldEngine, step: BindRegister, next: Batc
     return null
   }
   if (held.hash === next.hash) return null
-  const how = await next.follows(held.binding)
+  const how = await next.follows(held)
   if (typeof how !== 'string') return how.refused
   const changed: (readonly [string, TopicTree])[] = []
   for (const [topic, tree] of trees) {
-    let { state, waiting } = tree
-    if (how === 'converts' && state !== null) {
-      const adopted = await next.adopt(held.binding, topic, state, step.sinceMs)
-      if ('refused' in adopted) return adopted.refused
-      state = adopted.state
-    }
-    // What the last program failed to put in, this one may be able to
-    if (waiting.length > 0) {
-      const all = waiting, merged = await next.merge(topic, state, all, step.sinceMs)
-      state = merged.state
-      waiting = merged.waiting.map(i => all[i]!)
-    }
-    if (state !== tree.state || waiting.length !== tree.waiting.length) changed.push([topic, new TopicTree(state, waiting)])
+    if (how !== 'converts' || tree.state === null) continue
+    const adopted = await next.adopt(held.binding, topic, tree.state, step.sinceMs)
+    if ('refused' in adopted) return adopted.refused
+    if (adopted.state !== tree.state) changed.push([topic, new TopicTree(adopted.state)])
   }
   engine.bindBatch(step.topics, next.hash, changed)
   return null

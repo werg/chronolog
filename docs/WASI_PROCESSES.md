@@ -121,16 +121,15 @@ A long input, or an answer from the web for a program that waits for one, goes i
 A trusting replica (`modules.derive.policy.mode: 'trust'`) pays for what its user looks at or
 acts on:
 
-- `deferUnclaimedMs` is the grace for a late claim. A step of another device's fact that nobody
-  has claimed yet stays unexecuted that long. Meanwhile the domain's fold stops before that fact:
+- A step of another device's fact that nobody has claimed yet is waited for only while its author is online and may spare this device the run
+  ([who waits](DERIVATIONS.md#where-derivations-appear)), for a time that goes by what the run would take here. Meanwhile the domain's fold stops before that fact:
   `interruptedFolds` reports it with reason `derivation-pending` and the derivation hash, and
   `pendingDerivations(domain)` lists it. The reducer never sees it, the fact has no outcome yet and
   the domain shows what came before it. The fold goes on from that fact, never again from the
-  start, when a claim for the step arrives, when the grace passes, when this
+  start, when a claim for the step arrives, when the time is over, when this
   device writes to or simulates on the domain (its own write is out by then, and the pending steps run before it folds), on `resolvePending(domain)`, or before a
-  release. Omitted, a step runs at once unless its author is online and may spare this device
-  the run ([who waits](DERIVATIONS.md#where-derivations-appear)); `Infinity` runs it only on need. It never applies to this
-  device's own facts, to continuations or to a `claims-only` replica.
+  release. This never applies to this
+  device's own facts, to continuations or to a `claims-only` replica, which waits for a claim however long it takes, and asks for it.
 - `verify` picks the claimed answers a replica runs itself before a final read or a checkpoint
   leaves it: `'never'`, `'always'` or `{ sample: n, seed? }` (about one in `n`, a fixed pick per
   seed, by default the replica's key, and derivation), or `{ default, domains, topics }` with the

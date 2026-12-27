@@ -161,7 +161,7 @@ Each line has a test that makes these rows, in the manner of `tests/cheats.rs`, 
 Everything that the reference refuses, and besides:
 
 - `zk_verify`, until such a proof can be folded in.
-- Libraries that write to a table with an instruction or have passive data, that want a global which isn't a 32-bit number, or whose functions have more than 20 parameters and results where another module calls them. The same goes for programs that write to their own table and then load a library.
+- Libraries that write to a table with an instruction or have passive data, or that want a global which isn't a 32-bit number. A function's type has the same number in every module (`lower/src/tables.rs`): up to 19 parameters and results are spelled out in it, and longer types are counted by rows of the same kind. A library is refused if its table has a type with too many such rows, more than seven. The same goes for programs that write to their own table and then load a library.
 - One library under two paths in one process.
 - A process with 2 GiB of memory or more, a run that uses 2^31 fuel or more, calls of the system from the deepest frame, and a program that has more lines than there are numbers for (about 15 million).
 

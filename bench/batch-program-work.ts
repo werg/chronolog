@@ -1,6 +1,6 @@
 /** What `bench/batch-program.mjs` measures, in Node and in browsers. The program is the one of the tests (rust/batch-fixture): a payment reads and writes two rows. */
 import { batchCounters, resetBatchCounters, type BatchAdopted, type BatchFact, type BatchProgram } from '../packages/materializer/src/batch-program.js'
-import { begin, calls, facts, get, give, key, load, onto, over, pay, people, PUBLIC, random, run, settle, spin, topicOf, walk, type Options, type Store, type World } from '../packages/materializer/src/batch-program.test-support.js'
+import { begin, calls, facts, get, give, key, load, onto, over, pay, people, PUBLIC, random, rows as plainRows, run, settle, spin, topicOf, walk, type Options, type Store, type World } from '../packages/materializer/src/batch-program.test-support.js'
 
 const MiB = 1024 * 1024
 const round = (n: number, digits = 3): number => Number(n.toPrecision(digits))
@@ -9,7 +9,7 @@ const round = (n: number, digits = 3): number => Number(n.toPrecision(digits))
 const cpu = (globalThis as { process?: { threadCpuUsage?: () => { user: number; system: number } } }).process?.threadCpuUsage
 const now = cpu === undefined ? (): number => performance.now() : (): number => { const { user, system } = cpu(); return (user + system) / 1_000 }
 
-/** The time spent in modules, from outside: the rest is the host's. */
+/** The time spent in calls of modules, with the words they say: the rest is what the host does around them. */
 const inside = { ms: 0 }
 const timed = (call: unknown) => (...args: number[]): unknown => {
   const start = now()
@@ -28,10 +28,15 @@ export interface Row {
   readonly what: string
   /** The best of the rounds: the others have waited for something else. */
   readonly usPerEntry: number
-  /** Of that, what the host itself took: messages, nodes, hashes. */
+  /** Of that, what the host took outside of the calls: messages, new nodes, hashes. */
   readonly hostUsPerEntry: number
+  /** What the program did itself, in `bound` and `run`. */
   readonly instructionsPerEntry: number
-  readonly callsPerEntry: number
+  /** What it was charged besides, for words and bytes: a price, and no work of this device. */
+  readonly chargedPerEntry: number
+  /** Without those that only asked for the bound. A session asks for that once for each payload (`BatchBinding`). */
+  readonly runsPerEntry: number
+  readonly boundsPerEntry: number
   readonly newNodesPerEntry: number
   readonly moduleMiB: number
 }
@@ -50,8 +55,8 @@ export async function entries(wasm: Uint8Array, rounds: number, sizes: readonly 
       const report = (what: string, count: number, ms: number, host: number, nodes: number): void => {
         const c = batchCounters
         rows.push({
-          what: `${what}, ${where}`, usPerEntry: round(ms * 1_000 / count), hostUsPerEntry: round(host * 1_000 / count), instructionsPerEntry: Math.round(c.instructions / count),
-          callsPerEntry: round(c.calls / count), newNodesPerEntry: round(nodes / count), moduleMiB: round(c.memoryBytes / MiB),
+          what: `${what}, ${where}`, usPerEntry: round(ms * 1_000 / count), hostUsPerEntry: round(host * 1_000 / count), instructionsPerEntry: Math.round((c.instructions - c.charged) / count), chargedPerEntry: Math.round(c.charged / count),
+          runsPerEntry: round((c.calls - c.bounds) / count), boundsPerEntry: round(c.bounds / count), newNodesPerEntry: round(nodes / count), moduleMiB: round(c.memoryBytes / MiB),
         })
       }
       /** `bound` and `run`, as whoever folds calls them. */
@@ -94,9 +99,10 @@ export async function entries(wasm: Uint8Array, rounds: number, sizes: readonly 
       measure('payments by 16, each time a fresh instance', 320, 16, true, payment)
       measure('10,000 payments to one person, whose state is not there', 10_000, 10_000, false, () => give(one(), 'p0', 1), { unseen: world.size > 1 })
       measure('reading one row, 10,000 at once', 10_000, 10_000, false, () => get(key('p1')))
+      const plain = begin(program, plainRows(size), setting)
       resetBatchCounters()
       inside.ms = 0
-      const [ms, nodes] = convert(program, world, store, setting)
+      const [ms, nodes] = convert(program, plain.world, plain.store, setting)
       report('taking over from another program, for each row', size, ms, ms - inside.ms, nodes)
     }
   }

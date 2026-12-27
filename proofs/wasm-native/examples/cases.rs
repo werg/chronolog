@@ -168,7 +168,7 @@ fn one(
         "; {} lines of {} modules; proved in {proved:.2?}, checked in {checked:.2?}, {} shards, {bytes} bytes, {} GB at most",
         program.known().map(|u| u.lines.len()).sum::<usize>(),
         program.known().count(),
-        proof.shards.proofs.len(),
+        proof.shards.count(),
         most_memory(),
     );
     Ok(out)

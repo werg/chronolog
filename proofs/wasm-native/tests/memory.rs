@@ -46,7 +46,7 @@ fn proved(rounds: u32, words: usize) -> (usize, usize) {
     MOST.store(before, Relaxed);
     let shards = stated::prove_run(&program, &run, true, words, rng()).unwrap();
     let most = MOST.load(Relaxed) - before;
-    let n = shards.proofs.len();
+    let n = shards.count();
     let proof = stated::Proof { run: name, program: None, shards };
     stated::verify(&program, &proof).unwrap();
     println!("{} steps, {n} shards of at most {words} words: {} MB, {} bytes a word", run.steps, most >> 20, most / words);

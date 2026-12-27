@@ -191,8 +191,8 @@ export interface LogSignalsHost {
   relay(frame: Uint8Array, to: PrincipalId | null): Promise<void>
   /** The relay loop must run (someone listens). */
   wakeRelay(): void
-  /** Somebody waits for claims (`LOG_CLAIMS_TOPIC`). */
-  claimsAsked(): void
+  /** `by` waits for claims (`LOG_CLAIMS_TOPIC`), and says what it needs. */
+  claimsAsked(by: PrincipalId, payload: unknown): void
   /** Optional actively focused data topics (`session.interests.joined()`), merged into presence for peer group discovery. */
   affinityTopics?(): readonly string[]
 }
@@ -904,14 +904,14 @@ export class LogSignals {
       if (text === null) { this.#diag.dropped.undecryptable += 1; return false }
       return this.presence.ingest(frame, text, source === 'relay')
     }
-    if (frame.topic === LOG_CLAIMS_TOPIC) { this.#host.claimsAsked(); return true }
-    if (frame.topic !== LOG_RTC_SIGNAL_TOPIC && frame.to === null && !this.isJoined(frame.topic)) { this.#diag.dropped.notJoined += 1; return false }
+    if (frame.topic !== LOG_RTC_SIGNAL_TOPIC && frame.topic !== LOG_CLAIMS_TOPIC && frame.to === null && !this.isJoined(frame.topic)) { this.#diag.dropped.notJoined += 1; return false }
     // A rendezvous message is always addressed: the frame's recipient is the message's
     if (frame.topic === LOG_RTC_SIGNAL_TOPIC && frame.to === null) { this.#diag.dropped.invalid += 1; return false }
     const text = await this.#host.open(frame.topic, frame.body)
     if (text === null) { this.#diag.dropped.undecryptable += 1; return false }
     let payload: unknown
     try { payload = decodeLogWire(text) } catch { this.#diag.dropped.invalid += 1; return false }
+    if (frame.topic === LOG_CLAIMS_TOPIC) { this.#host.claimsAsked(frame.author, payload); return true }
     const via = typeof source === 'object' ? 'peer' : source
     const signal: LogSignal = { topic: frame.topic, payload, authorId: frame.author, session: frame.session, sentAtMs: frame.issuedAtMs, via }
     // Rendezvous messages are the mesh's own business: counted apart from application signals

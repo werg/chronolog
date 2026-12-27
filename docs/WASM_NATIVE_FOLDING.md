@@ -190,7 +190,7 @@ makes the rows of each one again. So a run with many shards has no states in bet
   refused, and so is any other step below 100.
 - **What it is worth.** The step's error stays what it is, for example 2^-98.4 for 88 million steps. A forger's try wins with that chance and takes 2^N hashes instead of one. We write this as "2^-100 a try,
   of it N bits by work".
-- Only proofs that a fold takes have work. An unfolded proof of so many shards is refused, as before.
+- An unfolded proof of so many shards has its work after the proofs of the shards. It is 8 bytes and so shorter than any of them, and not counted as one (`Shards::count`).
 
 Tests (`tests/fold.rs`), over a proof's bytes and over the rows of a fold: too little work, that of another proof, that of the same commitments under another statement, none, and work that was done before the last shard was committed to. In each the rest of the proof
 fits to that work, so that nothing but the look at it refuses them.

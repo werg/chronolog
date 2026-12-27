@@ -23,6 +23,7 @@ use crate::{
     record::Num,
     lower::{self, Link, Links, Role, program::{FACTS_CELLS, LINE_MASK, MEMORY_MASK, MOST_MODULES, OWNER_MASK, THREAD_START}},
     machine::{self, BLIND, COMMITMENT, HIDDEN, LINES, MOST_STEPS, OPEN, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
+    drawn::WORK_BYTES,
     known::{self, LINE_BITS, Module},
     listed::Beside,
     modules::{self, Checked, Modules, Outline, Rooted, Whose},
@@ -64,7 +65,14 @@ pub struct Translation {
 pub struct Shards {
     /// It is in the open, and so is the number of shards.
     pub sizes: Sizes,
+    /// One of each shard, and after them the work of all, if they are so many that the bus needs some ([`Soundness::with_work`]).
     pub proofs: Vec<Vec<u8>>,
+}
+impl Shards {
+    /// How many shards there are. Work is shorter than any proof, and a system that wants another number of proofs, or none or some work, says so by itself.
+    pub fn count(&self) -> usize {
+        self.proofs.len() - self.proofs.last().is_some_and(|p| p.len() == WORK_BYTES) as usize
+    }
 }
 
 /// What a run is asked, but for its program.
@@ -741,8 +749,8 @@ fn system_at(
         return Err("tables too small for so many lines of the program".into());
     }
     let sound = Soundness::before(&chips, shards, log_inverse_rate);
-    // Only proofs that a fold takes have work: a proof that hides has every shard in it, so nobody sends one with so many
-    let sound = if hiding || shards == 1 { sound } else { sound.with_work() };
+    // One shard alone draws its numbers itself
+    let sound = if shards == 1 { sound } else { sound.with_work() };
     sound.holds()?;
     Ok(System::of_arrays(chips, arrays, log_inverse_rate, hiding, shards, sound.work))
 }
@@ -925,7 +933,7 @@ fn holds(checked: &Checked, shows: &[u8], shards: &Shards) -> Result<(), Error> 
     if matches!(shards.sizes, Sizes::Each(..)) && outline.kind() != Kind::Known {
         return Err("a proof with a secret and tables of just its size".into());
     }
-    let system = setup(checked, &shards.sizes, shards.proofs.len(), RATE, true)?;
+    let system = setup(checked, &shards.sizes, shards.count(), RATE, true)?;
     system.verify(&[], &outline.boundary(&lower::shown(shows)), &shards.proofs)
 }
 
@@ -1086,6 +1094,22 @@ mod tests {
             let why = of(&[k]).unwrap();
             assert!(["tables too large to be checked", "more steps than the time has room for"].contains(&&why[..]), "{k}: {why}");
         }
+    }
+
+    /// A long run's proof has work, also if it hides, and its shards are counted without it.
+    #[test]
+    fn many_shards_of_a_run_have_work() {
+        let outline = Outline::of(&process(&wat::parse_str("(module (func (export \"_start\")))").unwrap(), &[]).unwrap());
+        for hiding in [false, true] {
+            let work = |shards| system_at(&outline, &Sizes::Class(24), shards, RATE, hiding).map(|s| s.soundness.work);
+            assert_eq!(work(1).unwrap(), 0);
+            let some = (1..=1 << 10).find(|n| work(*n).is_ok_and(|bits| bits > 0)).expect("a run with work");
+            println!("{some} shards");
+            // So many bits are all that there are
+            assert!(work(1 << 16).is_err());
+        }
+        let of = |last: usize| Shards { sizes: Sizes::Class(24), proofs: vec![vec![0; 100], vec![0; 100], vec![0; last]] }.count();
+        assert_eq!([of(100), of(WORK_BYTES)], [3, 2]);
     }
 
     /// With more rows the number of steps would run into the fuel.

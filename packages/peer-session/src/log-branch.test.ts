@@ -130,7 +130,7 @@ describe('LogBranch with an AbortSignal', () => {
     const counted: typeof lane = { run: (job, signal) => { started++; return lane.run(job, signal) }, prove: (asked, signal) => lane.prove(asked, signal), close: () => { lane.close() } }
     context.onTestFinished(() => { counted.close() })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all', runLane: counted } })
+      derive: { policy: { mode: 'execute' }, runLane: counted } })
     context.onTestFinished(() => app.close())
     await app.sync()
     const descriptor = async (maxFuel: number) => putWasiProcV3Descriptor(app.cas, {
@@ -325,7 +325,7 @@ describe('LogApplicationSession.branch', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => app.close())
     await app.sync()

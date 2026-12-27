@@ -54,13 +54,13 @@ async function packageLog(context: { onTestFinished(fn: () => unknown): void }, 
   const alice = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice' })
   /** The writer's sessions: the one that sets the page up claims what it ran for its writes. */
-  const open = async (attest: false | 'own') => {
-    const app = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest } })
+  const open = async () => {
+    const app = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
     context.onTestFinished(() => app.close())
     await app.sync()
     return app
   }
-  const writer = await open('own')
+  const writer = await open()
   const tool = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
   const packages: Record<string, string> = {}
   const unread = new Set<string>()
@@ -145,7 +145,7 @@ export default {
     clearPureWasiProcV3Memo()
     requests.length = 0
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: counted, store: new MemoryBytesStore(),
-      syncIntervalMs: 0, derive: { policy: options.trust === true ? { mode: 'trust', trustedSigners: '*', threshold: 1 } : { mode: 'execute' }, attest: false },
+      syncIntervalMs: 0, derive: { policy: options.trust === true ? { mode: 'trust', trustedSigners: '*', threshold: 1 } : { mode: 'execute' } },
       ...(options.idlePrefetch !== undefined ? { idlePrefetch: options.idlePrefetch } : { prefetch: false }) })
     context.onTestFinished(() => reader.close())
     if (options.sync !== false) await reader.sync()
@@ -397,7 +397,7 @@ describe('a run\'s package faults', () => {
         third: { '/notes.txt': 'first notes\n', '/unread.txt': unreadText.split('').reverse().join('') },
       },
     })
-    const { writer, cold, requests, program, drive } = log, quiet = await log.open(false)
+    const { writer, cold, requests, program, drive } = log, quiet = await log.open()
     const unread = async (name: string) => await writer.cas.reachable([drive[name]!.pageRoots['/unread.txt']!])
     const over = async (app: LogApplicationSession, name: string) => {
       await app.sync()

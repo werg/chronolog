@@ -16,6 +16,44 @@ fn set<'a>(path: &'a [Vec<u8>], what: What<'a>) -> [Edit<'a>; 1] {
     [Edit { path, what }]
 }
 
+/// An amount's key is marked, so it is another place than the plain one. Nothing but a whole number from 0 on stands there, and in a map of amounts nothing but amounts.
+#[test]
+fn an_amount_stands_in_a_table_and_nothing_else_does() {
+    let (table, gold) = ([&[layout::AMOUNTS], &txt("money")[..]].concat(), [&[layout::AMOUNT], &txt("gold")[..]].concat());
+    let within = [&[layout::AMOUNTS], &txt("eu")[..]].concat();
+    let paths = |all: &[&[&Vec<u8>]], ok: bool| {
+        for path in all {
+            assert_eq!(layout::path_ok(&path.iter().map(|step| step.to_vec()).collect::<Vec<_>>()), ok, "{path:?}");
+        }
+    };
+    let plain = txt("money");
+    paths(&[&[], &[&plain], &[&table], &[&table, &gold], &[&table, &within, &gold], &[&plain, &table, &gold]], true);
+    paths(&[&[&gold], &[&plain, &gold], &[&table, &plain], &[&table, &gold, &gold], &[&table, &gold, &plain], &[&table, &gold, &table]], false);
+    assert!(!layout::step_ok(&[&[layout::AMOUNT], &gold[..]].concat()) && !layout::step_ok(&[layout::AMOUNT]));
+
+    let (mut store, amount, row) = (Store::new(), vec![table.clone(), gold.clone()], vec![plain.clone(), txt("gold")]);
+    let start = store.build(&[0xa0], None).unwrap();
+    let maps = [Edit { path: &row[..1], what: What::Value(&[0xa0]) }, Edit { path: &amount[..1], what: What::Value(&[0xa0]) }];
+    let maps = store.edit(start, &maps, None).unwrap();
+    let paid = store.edit(maps, &set(&amount, What::Value(&[5])), None).unwrap();
+    let both = store.edit(paid, &set(&row, What::Value(&[0x61, b'x'])), None).unwrap();
+    assert!(store.digest(paid) != store.digest(both));
+    let other = store.edit(maps, &set(&row, What::Value(&[0x61, b'x'])), None).unwrap();
+    let other = store.edit(other, &set(&amount, What::Value(&[5])), None).unwrap();
+    assert_eq!(store.digest(both), store.digest(other));
+    let proof = store.prove(both, &amount, false).unwrap();
+    let shown = store.open_witness(&store.digest(both), &proof, WIDE).unwrap();
+    assert!(matches!(store.get(shown, &amount), Ok(Answer::Value(_, value)) if value == [5]));
+
+    for what in [&[0x20][..], &[0x61, b'x'], &[0xa0], &[0x80], &[0xf6]] {
+        assert!(store.edit(both, &set(&amount, What::Value(what)), None).is_err(), "{what:?}");
+    }
+    assert!(store.edit(both, &set(&amount[..1], What::Value(&[1])), None).is_err());
+    assert!(store.edit(both, &set(&amount, What::Value(&[0xc2, 0x49, 1, 0, 0, 0, 0, 0, 0, 0, 0])), None).is_ok());
+    // A value that is written as a whole has none in it
+    assert!(store.build(&[0xa1, 0xc9, 0x61, b'x', 0xa0], None).is_err());
+}
+
 /// Whoever fills a ledger's state to the last step must not bring its exits to a stop.
 #[test]
 fn every_state_that_can_be_built_can_be_proven() {

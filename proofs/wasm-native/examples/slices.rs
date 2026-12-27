@@ -65,7 +65,7 @@ fn main() {
                 slices::prove(&program, &module, of(), &slice, 1 << 28, words, rand::rng())
                     .unwrap();
             assert_eq!(next, kept);
-            let shards = one.proof.shards.proofs.len();
+            let shards = one.proof.shards.count();
             println!("  proved in {:.2?}, {shards} shards", start.elapsed());
             told.push(one);
             let start = Instant::now();

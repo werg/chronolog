@@ -39,12 +39,12 @@ export default {
 };
 `
 
-async function setup(context: TestContext, publish: false | 'own' | 'all' = 'own') {
+async function setup(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner' })
   const store = new MemoryBytesStore()
-  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: publish } })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
   context.onTestFinished(() => app.close())
   await app.sync()
   const wasm = await putBlobDag(app.cas, buildInvocationWasiProcWasm(), 'public')
@@ -69,7 +69,7 @@ async function coldWriter(context: TestContext, fixture: Awaited<ReturnType<type
   const identity = createLogIdentity()
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
-    syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' }, attest: 'own' },
+    syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' } },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -86,7 +86,7 @@ const updates = (stdin: string, reject = false) => [
 
 describe('application submissions whose runs are claimed', () => {
   it('publishes while an unrelated pull is blocked and keeps the write pending until acknowledgement', async context => {
-    const { app, host } = await setup(context, 'own')
+    const { app, host } = await setup(context)
     const gate = deferred<void>(), pulling = deferred<void>()
     const ack = deferred<void>()
     const news = host.newsSince.bind(host)
@@ -125,26 +125,26 @@ describe('application submissions whose runs are claimed', () => {
     expect(await app.query('process', null)).toMatchObject({ count: 2, text: 'echo\0next' })
   })
 
-  it('own attestation signs submissions and leaves replay of unclaimed facts silent', async context => {
-    const fixture = await setup(context, 'own')
+  it('claims what it ran for others as for itself, each once', async context => {
+    const fixture = await setup(context)
     const { app } = fixture
     const writer = await coldWriter(context, fixture)
     const other = await writer.submit({ operationId: 'other', updates: updates('foreign') })
     await writer.sync()
     await app.caughtUp()
     expect(await app.query('process', null)).toMatchObject({ text: 'echo\0foreign' })
-    expect(await app.session.publishAttestations()).toBe(0)
+    expect(await app.session.publishAttestations()).toBe(1)
     const own = await app.submit({ operationId: 'own', updates: updates('local') })
     await app.session.publishAttestations()
     await app.sync()
     const claims = (id: string) => claimsAbout(app.session, '/', id)
-    expect(claims(other.id)).toEqual([])
+    expect(claims(other.id)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
     expect(claims(own.id)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
     expect(await app.session.publishAttestations()).toBe(0)
   })
 
   it('reuses one Wasm execution across a matching explicit simulation and attested submit', async context => {
-    const { app } = await setup(context, 'all')
+    const { app } = await setup(context)
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
     context.onTestFinished(() => { run.mockRestore() })
     const submission = { operationId: 'simulate-and-submit', authorTimeMs: Date.now(), updates: updates('once') }
@@ -156,6 +156,7 @@ describe('application submissions whose runs are claimed', () => {
     const write = await app.submit(submission)
     expect(await write.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await app.query('process', null)).toEqual(simulation.states['process'])
+    await app.session.publishAttestations()
     await app.sync()
     expect(claimsAbout(app.session, '/', write.id)).toHaveLength(1)
     expect(run).toHaveBeenCalledTimes(1)
@@ -174,7 +175,7 @@ describe('application submissions whose runs are claimed', () => {
   })
 
   it('a simulation is submitted as itself: several may wait, whatever is written in between, and each that still holds runs nothing again', async context => {
-    const { app } = await setup(context, 'all')
+    const { app } = await setup(context)
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
     context.onTestFinished(() => { run.mockRestore() })
     const one = { updates: updates('one') }, two = { updates: updates('two') }
@@ -256,8 +257,8 @@ describe('application submissions whose runs are claimed', () => {
     expect(claimsAbout(app.session, '/', operation.id)).toHaveLength(1)
   })
 
-  it.for([true, false])('is with its peers and the service while its program still runs here (attest: %s)', async (attest, context) => {
-    const { app, host } = await setup(context, attest ? 'own' : false), started = deferred<void>(), gate = deferred<void>(), given: string[] = []
+  it('is with its peers and the service while its program still runs here', async context => {
+    const { app, host } = await setup(context), started = deferred<void>(), gate = deferred<void>(), given: string[] = []
     const execute = wasi.executeWasiProcV3
     const run = vi.spyOn(wasi, 'executeWasiProcV3').mockImplementation(async (...args) => { started.resolve(); await gate.promise; return execute(...args) })
     const sent = vi.spyOn(host, 'submitEntries')
@@ -281,7 +282,7 @@ describe('application submissions whose runs are claimed', () => {
     pulled.resolve()
     await syncing
     await app.session.publishAttestations()
-    expect(claimsAbout(app.session, '/', op.id)).toHaveLength(attest ? 1 : 0)
+    expect(claimsAbout(app.session, '/', op.id)).toHaveLength(1)
     expect(run).toHaveBeenCalledTimes(1)
   })
 
@@ -415,7 +416,7 @@ describe('application submissions whose runs are claimed', () => {
 
 describe('who decides derivations: the decide capability', () => {
   it('a role without decide lets anonymous guests write but not decide, even under trustedSigners: "*"', async context => {
-    const { app, genesis, host, descriptor, programHash } = await setup(context, 'all')
+    const { app, genesis, host, descriptor, programHash } = await setup(context)
 
     // Allow anonymous guests to write commands to the log, WITHOUT decide: a role of read and write only
     await app.defineRole('poster', { label: 'Can post', caps: ['read', 'write'] })
@@ -429,7 +430,7 @@ describe('who decides derivations: the decide capability', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => anonApp.close())
     await anonApp.sync()
@@ -480,7 +481,7 @@ describe('who decides derivations: the decide capability', () => {
   }, 30_000)
 
   it('a visitor joined under a role with decide attests; once the role loses decide, replicas no longer take its claim, as ingress would not', async context => {
-    // The owner publishes no claims: only the visitor's can settle a claims-only replica
+    // The owner claims nothing in so short a time: only the visitor's claims can settle a claims-only replica
     const { app, genesis, host, descriptor } = await setup(context)
     await app.defineRole('poster-decider', { label: 'Can post and decide', caps: ['decide', 'read', 'write'] })
     await app.grant({ subject: ANYONE, role: 'poster-decider' })
@@ -489,7 +490,7 @@ describe('who decides derivations: the decide capability', () => {
     // The visitor's first write joins the open page, and it attests its own command
     const visitorApp = await LogApplicationSession.open({
       genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => visitorApp.close())
     await visitorApp.sync()
@@ -497,6 +498,8 @@ describe('who decides derivations: the decide capability', () => {
     await visitorApp.sync()
     expect((await op.finalized()).outcome).toBe('accepted')
     await visitorApp.joining
+    await visitorApp.session.publishAttestations()
+    await visitorApp.sync()
     await app.sync()
     expect(isJoined(app.session.authority!.latest().registers, visitorApp.id)).toBe(true)
 
@@ -523,7 +526,7 @@ describe('who decides derivations: the decide capability', () => {
   }, 30_000)
 
   it('a write for the family carries its execution claims itself', async context => {
-    const { genesis, host, owner, descriptor, programHash } = await setup(context, 'all')
+    const { genesis, host, owner, descriptor, programHash } = await setup(context)
 
     // Public pages default to writeTarget: 'family' so commands follow across forks.
     const device = new MemoryBytesStore()
@@ -534,7 +537,7 @@ describe('who decides derivations: the decide capability', () => {
       store: device,
       syncIntervalMs: 0,
       writeTarget: 'family',
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => familyApp.close())
     await familyApp.sync()
@@ -557,6 +560,7 @@ describe('who decides derivations: the decide capability', () => {
     // It goes alone, and its claims follow
     stop()
     expect(observed).toEqual([[1, 1]])
+    await familyApp.session.publishAttestations()
     await familyApp.sync()
     expect((await op!.finalized()).outcome).toBe('accepted')
     expect(await familyApp.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })

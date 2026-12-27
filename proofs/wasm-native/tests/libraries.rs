@@ -260,7 +260,7 @@ fn long_types_are_told_apart_between_modules() {
         println!("{what}: {}, mine {:?}", theirs.result.outcome.name(), run.as_ref().map(|r| r.0.steps).map_err(|e| e.to_string()));
         match run {
             Ok((run, name)) if name == theirs.stated.names.run && sound(&program, &run) => {}
-            Ok(_) => wrong.push(format!("{what}: another run than {}", theirs.result.outcome.name())),
+            Ok((run, name)) => wrong.push(format!("{what}: the same name: {}, theirs {:?} with {} fuel, mine {:x?}", name == theirs.stated.names.run, theirs.result.outcome, theirs.result.fuel_used, run.shown)),
             Err(e) => wrong.push(format!("{what}: {e}")),
         }
     }

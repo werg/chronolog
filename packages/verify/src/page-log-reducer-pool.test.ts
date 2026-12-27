@@ -148,7 +148,7 @@ const poolGrew = (pool: WorkerReducerHost, workers: number, longDone: () => bool
 async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, call: LongCall, ready: (longDone: () => boolean) => Promise<void>) {
   const app = await LogApplicationSession.open({
     genesis: fixture.genesis, identity: fixture.owner, host: fixture.service, store: new MemoryBytesStore(), cas: fixture.cas,
-    syncIntervalMs: 0, prefetch: false, reducerHost, derive: { policy: { mode: 'execute' }, attest: false },
+    syncIntervalMs: 0, prefetch: false, reducerHost, derive: { policy: { mode: 'execute' } },
   })
   try {
     await app.sync()

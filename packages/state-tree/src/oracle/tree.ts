@@ -169,7 +169,7 @@ export type Keys = { readonly state: StateKeys } | { readonly edit: EditKeys }
 export const stateKeys = (...keys: readonly Uint8Array[]): StateKeys => keys.map(rootKey)
 
 const refuse = (why: string): never => { throw new Error(`STATE_TREE_EDIT: ${why}`) }
-const stepName = (step: Step): string => (typeof step === 'string' ? `t${step}` : step instanceof Uint8Array ? `b${String(step)}` : `n${step}`)
+const stepName = (step: Step): string => (typeof step === 'string' ? `t${step}` : step instanceof Uint8Array ? `b${String(step)}` : `n${String(step)}`)
 const pathName = (path: Path): string => JSON.stringify(path.map(stepName))
 
 /** None of the state keys opens a place. That says something about this device and nothing about the state. */

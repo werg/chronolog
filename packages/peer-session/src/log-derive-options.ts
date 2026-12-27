@@ -4,7 +4,7 @@ import type { LogSessionOptions, VerificationPolicy, VerifySetting } from './log
 type Options = NonNullable<LogSessionOptions['modules']>['derive']
 type ProcessProofs = NonNullable<NonNullable<Options>['processProofs']>
 type Sp1Prover = NonNullable<NonNullable<Options>['sp1Prover']>
-export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane', 'sp1Prover'])
+export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'processProofs', 'verify', 'runLane', 'sp1Prover'])
 export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages', 'vkWords', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings', 'moduleRoots'])
 export const SP1_PROVER_OPTIONS = optionKeys<Sp1Prover>()(['url', 'bearerToken', 'allowSp1HostImports', 'onProved', 'onError'])
 
@@ -28,8 +28,7 @@ function signersById(signers: Iterable<string>): ReadonlySet<string> {
  */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
-  const { policy, processProofs, verify, deferUnclaimedMs, sp1Prover } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkWords = processProofs?.vkWords, compileProofs = processProofs?.compileProofs, trustedVkBindings = processProofs?.trustedVkBindings
-  if (deferUnclaimedMs !== undefined && !(typeof deferUnclaimedMs === 'number' && deferUnclaimedMs >= 0)) throw new Error('DERIVE_DEFER_INVALID')
+  const { policy, processProofs, verify, sp1Prover } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkWords = processProofs?.vkWords, compileProofs = processProofs?.compileProofs, trustedVkBindings = processProofs?.trustedVkBindings
   return {
     ...options,
     policy: policy.mode === 'execute' ? { ...policy } : { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' : signersById(policy.trustedSigners) },

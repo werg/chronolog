@@ -15,6 +15,8 @@ export interface InstrumentationPolicy {
   readonly poll?: NativeWasmPollHook | undefined
   /** See `WasmInstrumentationOptions.fixedMemories`. */
   readonly fixedMemories?: boolean
+  /** See `WasmInstrumentationOptions.words`. */
+  readonly restarts?: boolean
 }
 
 /** A compiler-created, zero-argument import gated until instance registration. */
@@ -309,6 +311,7 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
   }
   if (op >= 0x20 && op <= 0x26) {
     if (policy.native && (op === 0x25 || op === 0x26)) throw new WasmModuleRejectedError('native_table_state')
+    if (policy.restarts && op === 0x26) throw new WasmModuleRejectedError('table_state')
     r.u32(); return -1
   }
   if (op >= 0x28 && op <= 0x3e) {
@@ -351,7 +354,11 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
       memoryIndex(r, policy)
       return sub
     }
-    if (sub === 9) { r.u32(); return sub }
+    if (sub === 9) {
+      if (policy.restarts) throw new WasmModuleRejectedError('segment_state')
+      r.u32()
+      return sub
+    }
     if (sub === 10) {
       memoryIndex(r, policy)
       memoryIndex(r, policy)
@@ -643,17 +650,28 @@ export interface WasmInstrumentationOptions {
    * process that is stopped and resumed saves its first memory only.
    */
   readonly fixedMemories?: boolean
+  /**
+   * A program whose instance begins each call as it was compiled (batch-machine.ts). It may import these functions of the host and no others, each as `parameters` and
+   * `results` say (value types). Its mutable globals are exported (`isWasmStateGlobal`), so that they can be put back. Whatever else it could keep something in is refused.
+   */
+  readonly words?: { readonly module: string; readonly functions: ReadonlyMap<string, readonly [parameters: readonly number[], results: readonly number[]]> }
   /** How deep calls may nest. `WASM_MAX_CALL_DEPTH`, or more for an engine that keeps the program's frames off its own stack. */
   readonly maxCallDepth?: number
 }
+
+const STATE_GLOBAL = '__chronolog_global_'
+/** Whether an export is one of the module's own mutable globals (`WasmInstrumentationOptions.words`). */
+export const isWasmStateGlobal = (name: string): boolean => name.startsWith(STATE_GLOBAL)
 
 const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsym', 2], ['dlclose', 1], ['dlerror', 0], ['dl_param_counts', 3]])
 
 export type InstrumentWasmOptions = WasmInstrumentationOptions
 
+const policyOf = (options: InstrumentWasmOptions): InstrumentationPolicy => options.forbidFloats !== true && options.fixedMemories !== true && options.words === undefined ? PRODUCTION_ADMISSION
+  : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}), ...(options.words === undefined ? {} : { restarts: true }) }
+
 export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): { readonly maxMemoryBytes: number } {
-  const policy: InstrumentationPolicy = options.forbidFloats !== true && options.fixedMemories !== true ? PRODUCTION_ADMISSION
-    : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}) }
+  const policy = policyOf(options)
   return rewriteWasm(bytes, options, policy, 'validate-only')
 }
 
@@ -662,8 +680,7 @@ export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOpt
  * by the outcome, the memory, or the counters, whether it returns, traps or runs out of fuel (`tightenWasmModule`).
  */
 export function instrumentWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}, analyse?: AnalyseBody): InstrumentedWasm {
-  const policy: InstrumentationPolicy = options.forbidFloats !== true && options.fixedMemories !== true ? PRODUCTION_ADMISSION
-    : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}) }
+  const policy = policyOf(options)
   const result = rewriteWasm(bytes, options, policy, 'rewrite', analyse)
   if (policy.forbidFloats) rewriteWasm(result.bytes, options, policy, 'validate-output')
   return { bytes: result.bytes, maxMemoryBytes: result.maxMemoryBytes }
@@ -817,7 +834,7 @@ function rewriteWasm(
           if (pt === VAL_V128) hasV128 = true
           parameterWeight += pt === VAL_V128 ? 4 : 1
         }
-        if (allowProcImports || options.linking !== undefined || analyse !== undefined) typeParams.push(body.subarray(paramsStart, s.pos))
+        if (allowProcImports || options.linking !== undefined || options.words !== undefined || analyse !== undefined) typeParams.push(body.subarray(paramsStart, s.pos))
         const results = s.u32()
         const resultTypes: number[] = []
         for (let j = 0; j < results; j++) {
@@ -858,12 +875,13 @@ function rewriteWasm(
           rewritten?.push(body.subarray(importStart, s.pos))
           continue
         }
-        const allowedChronolog = mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
+        const allowedChronolog = options.words === undefined && mod === ALLOWED_IMPORT_MODULE && kind === 0x00 && ALLOWED_CHRONOLOG_IMPORTS.has(field)
         const allowedWasi = allowWasiImports && mod === 'wasi_snapshot_preview1' && kind === 0x00
         const allowedExt = allowProcImports && mod === WASI_EXT_IMPORT_MODULE && kind === 0
         // The host's dl calls, any of them, in a main or a side module alike.
         const allowedDl = options.linking !== undefined && mod === 'env' && kind === 0 && DL_FUNCTIONS.has(field)
         const allowedSide = side && mod === 'env' && kind === 0
+        const word = mod === options.words?.module && kind === 0 ? options.words.functions.get(field) : undefined
         const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 &&
           (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))
         if (policy.native && kind === 0x02) {
@@ -871,7 +889,7 @@ function rewriteWasm(
           rewritten?.push(body.subarray(importStart, headerEnd), limits)
           continue
         }
-        if (!allowedChronolog && !allowedWasi && !allowedProc && !allowedExt && !allowedDl && !allowedSide &&
+        if (!allowedChronolog && !allowedWasi && !allowedProc && !allowedExt && !allowedDl && !allowedSide && word === undefined &&
             !(policy.native && kind === 0x00)) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
@@ -886,6 +904,9 @@ function rewriteWasm(
               results.length !== 1 || results[0] !== 0x7f) {
             throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
           }
+        }
+        if (word !== undefined && !([[typeParams, word[0]], [typeResults, word[1]]] as const).every(([all, right]) => [...all[type] ?? []].join() === right.join())) {
+          throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
         }
         if (allowedDl) {
           const params = typeParams[type], results = typeResults[type]
@@ -942,7 +963,9 @@ function rewriteWasm(
     } else if (id === 7) {
       const n = s.u32()
       for (let i = 0; i < n; i++) {
-        exportNames.add(s.name())
+        const name = s.name()
+        if (options.words !== undefined && name.startsWith(STATE_GLOBAL)) throw new WasmModuleRejectedError('reserved_export')
+        exportNames.add(name)
         const kind = s.byte()
         if (kind === 4) throw new WasmModuleRejectedError('tag_export_forbidden')
         const index = s.u32()
@@ -1055,6 +1078,12 @@ function rewriteWasm(
   }
   const newExportEntries = side ? [] : [
     exportEntry(WASM_FUEL_GLOBAL_EXPORT, fuelGlobal), exportEntry(WASM_DEPTH_GLOBAL_EXPORT, depthGlobal), exportEntry(WASM_GROW_REFUSED_GLOBAL_EXPORT, growGlobal),
+    ...options.words === undefined ? [] : globalTypes.flatMap(({ type, mutable }, i) => {
+      if (mutable === 0) return []
+      // No host can read or write one of these
+      if (type === VAL_V128 || isRefValType(type)) throw new WasmModuleRejectedError('global_state')
+      return [exportEntry(`${STATE_GLOBAL}${i}`, i)]
+    }),
   ]
 
   // Wrapper block types: none / single value type / a `[] -> results` type index (appended when the
