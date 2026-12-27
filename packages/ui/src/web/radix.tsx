@@ -1,0 +1,323 @@
+/// <reference lib="dom" />
+/**
+ * Second generated UI library: official Radix UI primitives (`@radix-ui/react-*`) + Tailwind-style
+ * design tokens.
+ *
+ * Its component table (`lean/Ui/radix.json`) is generated automatically from these TypeScript
+ * `.d.ts` declarations by the exact same `elements.ts` extractor that generates Material UI's
+ * `elements.json`. Any Lean app can write JSX with these `Rx*` components under the exact same
+ * `CommandGuard`, `Ui.Sentence.unread`, `guard.wasm`, `seen.ts`, and origin-less `apart.ts` Worker.
+ */
+import * as RxCheckboxPrim from '@radix-ui/react-checkbox'
+import * as RxDialogPrim from '@radix-ui/react-dialog'
+import * as RxSelectPrim from '@radix-ui/react-select'
+import * as RxSeparatorPrim from '@radix-ui/react-separator'
+import * as RxSliderPrim from '@radix-ui/react-slider'
+import * as RxSwitchPrim from '@radix-ui/react-switch'
+import * as RxTabsPrim from '@radix-ui/react-tabs'
+import { Children, isValidElement, useId, type CSSProperties, type ReactElement, type ReactNode } from 'react'
+
+export interface RxLayoutProps {
+  sx?: Record<string, unknown>
+  children?: ReactNode
+}
+
+const sxToStyle = (sx?: Record<string, unknown>): CSSProperties | undefined => {
+  if (!sx) return undefined
+  const out: Record<string, unknown> = {}
+  const unwrap = (v: unknown): unknown => {
+    if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+      const r = v as Record<string, unknown>
+      return r['md'] ?? r['sm'] ?? r['xs'] ?? r['lg'] ?? Object.values(r)[0]
+    }
+    return v
+  }
+  const sp = (v: unknown) => { const u = unwrap(v); return typeof u === 'number' ? `${u * 8}px` : u }
+  for (const [k, raw] of Object.entries(sx)) {
+    const v = unwrap(raw)
+    if (k === 'p') out['padding'] = sp(v)
+    else if (k === 'px') { out['paddingLeft'] = sp(v); out['paddingRight'] = sp(v) }
+    else if (k === 'py') { out['paddingTop'] = sp(v); out['paddingBottom'] = sp(v) }
+    else if (k === 'pt') out['paddingTop'] = sp(v)
+    else if (k === 'pb') out['paddingBottom'] = sp(v)
+    else if (k === 'pl') out['paddingLeft'] = sp(v)
+    else if (k === 'pr') out['paddingRight'] = sp(v)
+    else if (k === 'm') out['margin'] = sp(v)
+    else if (k === 'mx') { out['marginLeft'] = sp(v); out['marginRight'] = sp(v) }
+    else if (k === 'my') { out['marginTop'] = sp(v); out['marginBottom'] = sp(v) }
+    else if (k === 'mt') out['marginTop'] = sp(v)
+    else if (k === 'mb') out['marginBottom'] = sp(v)
+    else if (k === 'ml') out['marginLeft'] = sp(v)
+    else if (k === 'mr') out['marginRight'] = sp(v)
+    else if (k === 'gap') out['gap'] = sp(v)
+    else if (k === 'rowGap') out['rowGap'] = sp(v)
+    else if (k === 'columnGap') out['columnGap'] = sp(v)
+    else if (k === 'bgcolor') out['backgroundColor'] = v
+    else out[k] = v
+  }
+  return out
+}
+
+export interface RxBoxProps extends RxLayoutProps { maxWidth?: 'xs' | 'sm' | 'md' | 'lg' }
+export function RxBox({ maxWidth, sx, children, ...rest }: RxBoxProps) {
+  const max = maxWidth === 'xs' ? 444 : maxWidth === 'sm' ? 600 : maxWidth === 'md' ? 900 : maxWidth === 'lg' ? 1200 : undefined
+  return <div {...rest} className="ui-rx-box" style={{ ...(max ? { maxWidth: max, margin: '0 auto', padding: '0 16px' } : {}), ...sxToStyle(sx) }}>{children}</div>
+}
+
+export interface RxStackProps extends RxLayoutProps { direction?: 'row' | 'column'; spacing?: number }
+export function RxStack({ direction = 'column', spacing = 2, sx, children, ...rest }: RxStackProps) {
+  return <div {...rest} className="ui-rx-stack" style={{ display: 'flex', flexDirection: direction, gap: `${spacing * 8}px`, ...sxToStyle(sx) }}>{children}</div>
+}
+
+export interface RxCardProps extends RxLayoutProps { title?: ReactNode; subheader?: ReactNode }
+export function RxCard({ title, subheader, sx, children, ...rest }: RxCardProps) {
+  return (
+    <section {...rest} className="ui-rx-card" style={sxToStyle(sx)}>
+      {(title !== undefined || subheader !== undefined) && (
+        <header className="ui-rx-card-header">
+          {title !== undefined && <h3 className="ui-rx-card-title">{title}</h3>}
+          {subheader !== undefined && <p className="ui-rx-card-sub">{subheader}</p>}
+        </header>
+      )}
+      <div className="ui-rx-card-content">{children}</div>
+    </section>
+  )
+}
+
+export interface RxTextProps extends RxLayoutProps { variant?: 'h4' | 'h5' | 'h6' | 'body1' | 'body2' | 'overline'; muted?: boolean }
+export function RxText({ variant = 'body1', muted = false, sx, children, ...rest }: RxTextProps) {
+  const cls = `ui-rx-typo ui-rx-typo-${variant} ${muted ? 'ui-rx-muted' : ''}`.trim()
+  if (variant === 'h4') return <h2 {...rest} className={cls} style={sxToStyle(sx)}>{children}</h2>
+  if (variant === 'h5') return <h3 {...rest} className={cls} style={sxToStyle(sx)}>{children}</h3>
+  if (variant === 'h6') return <h4 {...rest} className={cls} style={sxToStyle(sx)}>{children}</h4>
+  return <p {...rest} className={cls} style={sxToStyle(sx)}>{children}</p>
+}
+
+export interface RxButtonProps {
+  variant?: 'contained' | 'outlined' | 'text'
+  tone?: 'primary' | 'error' | 'neutral'
+  disabled?: boolean
+  startIcon?: ReactNode
+  endIcon?: ReactNode
+  sx?: Record<string, unknown>
+  children?: ReactNode
+  onClick?: () => void
+}
+export function RxButton({ variant = 'contained', tone = 'primary', disabled = false, startIcon, endIcon, sx, children, onClick, ...rest }: RxButtonProps) {
+  return (
+    <button {...rest} type="button" disabled={disabled} onClick={onClick} className={`ui-rx-btn ui-rx-btn-${variant} ui-rx-btn-${tone}`} style={sxToStyle(sx)}>
+      {startIcon}{children}{endIcon}
+    </button>
+  )
+}
+
+export interface RxIconButtonProps {
+  disabled?: boolean
+  sx?: Record<string, unknown>
+  children?: ReactNode
+  onClick?: () => void
+}
+export function RxIconButton({ disabled = false, sx, children, onClick, ...rest }: RxIconButtonProps) {
+  return <button {...rest} type="button" disabled={disabled} onClick={onClick} className="ui-rx-icon-btn" style={sxToStyle(sx)}>{children}</button>
+}
+
+export interface RxTextFieldProps {
+  label?: ReactNode
+  helperText?: ReactNode
+  value?: string
+  placeholder?: string
+  type?: 'text' | 'search' | 'email' | 'url' | 'tel' | 'number' | 'date' | 'time' | 'password'
+  multiline?: boolean
+  disabled?: boolean
+  error?: boolean
+  sx?: Record<string, unknown>
+  onChange?: (event: unknown, value: string) => void
+  onEnter?: () => void
+}
+export function RxTextField({ label, helperText, value = '', placeholder, type = 'text', multiline = false, disabled = false, error = false, sx, onChange, ...rest }: RxTextFieldProps) {
+  const id = useId()
+  const { onKeyDown, ...outer } = rest as Record<string, unknown>
+  return (
+    <div {...outer} className={`ui-rx-field ${error ? 'ui-rx-field-err' : ''}`} style={sxToStyle(sx)}>
+      {label !== undefined && <label htmlFor={id} className="ui-rx-label">{label}</label>}
+      {multiline
+        ? <textarea id={id} className="ui-rx-input" rows={4} value={value} placeholder={placeholder} disabled={disabled} onChange={e => onChange?.(e, e.target.value)} />
+        : <input id={id} className="ui-rx-input" type={type} value={value} placeholder={placeholder} disabled={disabled} onChange={e => onChange?.(e, e.target.value)} onKeyDown={onKeyDown as never} />}
+      {helperText !== undefined && <span className="ui-rx-helper">{helperText}</span>}
+    </div>
+  )
+}
+
+export interface RxTabsProps {
+  value?: string
+  children?: ReactNode
+  onChange?: (event: unknown, value: string) => void
+}
+export function RxTabs({ value, onChange, children, ...rest }: RxTabsProps) {
+  return (
+    <RxTabsPrim.Root {...rest} value={value} onValueChange={v => onChange?.(null, v)} className="ui-rx-tabs-root">
+      <RxTabsPrim.List className="ui-rx-tabs">{children}</RxTabsPrim.List>
+    </RxTabsPrim.Root>
+  )
+}
+
+export interface RxTabProps {
+  value: string
+  label?: ReactNode
+  disabled?: boolean
+}
+export function RxTab({ value, label, disabled = false, ...rest }: RxTabProps) {
+  return <RxTabsPrim.Trigger {...rest} value={value} disabled={disabled} className="ui-rx-tab">{label}</RxTabsPrim.Trigger>
+}
+
+export interface RxDialogProps {
+  open?: boolean
+  title?: ReactNode
+  children?: ReactNode
+  onClose?: () => void
+}
+export function RxDialog({ open = false, title, onClose, children, ...rest }: RxDialogProps) {
+  const preventIfGuardSheet = (event: { preventDefault(): void; target?: EventTarget | null }) => {
+    const t = event.target instanceof Element ? event.target : null
+    if (t?.closest('dialog.ui-guard-sheet') || document.querySelector('dialog.ui-guard-sheet[open]')) {
+      event.preventDefault()
+    }
+  }
+  return (
+    <RxDialogPrim.Root open={open} onOpenChange={next => { if (!next) onClose?.() }}>
+      <RxDialogPrim.Portal>
+        <RxDialogPrim.Overlay className="ui-rx-modal-backdrop" />
+        <RxDialogPrim.Content {...rest} className="ui-rx-modal" onPointerDownOutside={preventIfGuardSheet} onInteractOutside={preventIfGuardSheet}>
+          {title !== undefined && <RxDialogPrim.Title className="ui-rx-modal-title">{title}</RxDialogPrim.Title>}
+          {children}
+        </RxDialogPrim.Content>
+      </RxDialogPrim.Portal>
+    </RxDialogPrim.Root>
+  )
+}
+
+export interface RxCheckboxProps {
+  label?: ReactNode
+  checked?: boolean
+  disabled?: boolean
+  onChange?: (event: unknown, checked: boolean) => void
+}
+export function RxCheckbox({ label, checked = false, disabled = false, onChange, ...rest }: RxCheckboxProps) {
+  const id = useId()
+  return (
+    <div {...rest} className="ui-rx-check-row">
+      <RxCheckboxPrim.Root id={id} className="ui-rx-check-box" checked={checked} disabled={disabled} onCheckedChange={v => onChange?.(null, v === true)}>
+        <RxCheckboxPrim.Indicator className="ui-rx-check-ind">✓</RxCheckboxPrim.Indicator>
+      </RxCheckboxPrim.Root>
+      {label !== undefined && <label htmlFor={id} className="ui-rx-check-label">{label}</label>}
+    </div>
+  )
+}
+
+export interface RxSwitchProps {
+  label?: ReactNode
+  checked?: boolean
+  disabled?: boolean
+  onChange?: (event: unknown, checked: boolean) => void
+}
+export function RxSwitch({ label, checked = false, disabled = false, onChange, ...rest }: RxSwitchProps) {
+  const id = useId()
+  return (
+    <div {...rest} className="ui-rx-check-row">
+      <RxSwitchPrim.Root id={id} className="ui-rx-switch-root" checked={checked} disabled={disabled} onCheckedChange={v => onChange?.(null, v)}>
+        <RxSwitchPrim.Thumb className="ui-rx-switch-thumb" />
+      </RxSwitchPrim.Root>
+      {label !== undefined && <label htmlFor={id} className="ui-rx-check-label">{label}</label>}
+    </div>
+  )
+}
+
+export interface RxSliderProps {
+  label?: ReactNode
+  value?: number
+  min?: number
+  max?: number
+  step?: number
+  disabled?: boolean
+  onChange?: (event: unknown, value: number) => void
+}
+export function RxSlider({ label, value = 0, min = 0, max = 100, step = 1, disabled = false, onChange, ...rest }: RxSliderProps) {
+  const lbl = typeof label === 'string' ? label : undefined
+  return (
+    <div {...rest} className="ui-rx-slider-wrap">
+      {label !== undefined && <span className="ui-rx-label">{label}</span>}
+      <RxSliderPrim.Root className="ui-rx-slider-root" value={[value]} min={min} max={max} step={step} disabled={disabled} onValueChange={v => { if (v[0] !== undefined) onChange?.(null, v[0]) }}>
+        <RxSliderPrim.Track className="ui-rx-slider-track">
+          <RxSliderPrim.Range className="ui-rx-slider-range" />
+        </RxSliderPrim.Track>
+        <RxSliderPrim.Thumb className="ui-rx-slider-thumb" aria-label={lbl} />
+      </RxSliderPrim.Root>
+    </div>
+  )
+}
+
+export interface RxOptionProps { value: string; disabled?: boolean; children?: ReactNode }
+export function RxOption({ value, disabled = false, children, ...rest }: RxOptionProps) {
+  return (
+    <RxSelectPrim.Item {...rest} value={value} disabled={disabled} className="ui-rx-select-item">
+      <RxSelectPrim.ItemText>{children}</RxSelectPrim.ItemText>
+    </RxSelectPrim.Item>
+  )
+}
+
+export interface RxSelectProps {
+  label?: ReactNode
+  value?: string
+  placeholder?: string
+  disabled?: boolean
+  children?: ReactNode
+  onChange?: (event: unknown, value: string) => void
+}
+export function RxSelect({ label, value = '', placeholder = 'Choose…', disabled = false, children, onChange, ...rest }: RxSelectProps) {
+  const id = useId()
+  const items = Children.toArray(children).filter((c): c is ReactElement<RxOptionProps> => isValidElement(c))
+  return (
+    <div {...rest} className="ui-rx-field">
+      {label !== undefined && <label htmlFor={id} className="ui-rx-label">{label}</label>}
+      <RxSelectPrim.Root value={value} disabled={disabled} onValueChange={v => onChange?.(null, v)}>
+        <RxSelectPrim.Trigger id={id} className="ui-rx-select-trigger" aria-label={typeof label === 'string' ? label : undefined}>
+          <RxSelectPrim.Value placeholder={placeholder} />
+          <RxSelectPrim.Icon>▾</RxSelectPrim.Icon>
+        </RxSelectPrim.Trigger>
+        <RxSelectPrim.Portal>
+          <RxSelectPrim.Content className="ui-rx-select-content" position="popper">
+            <RxSelectPrim.Viewport>{items}</RxSelectPrim.Viewport>
+          </RxSelectPrim.Content>
+        </RxSelectPrim.Portal>
+      </RxSelectPrim.Root>
+    </div>
+  )
+}
+
+export interface RxAlertProps {
+  severity?: 'info' | 'success' | 'warning' | 'error'
+  title?: ReactNode
+  children?: ReactNode
+  onClose?: () => void
+}
+export function RxAlert({ severity = 'info', title, onClose, children, ...rest }: RxAlertProps) {
+  return (
+    <div {...rest} role="alert" className={`ui-rx-alert ui-rx-alert-${severity}`}>
+      <div className="ui-rx-alert-body">
+        {title !== undefined && <strong className="ui-rx-alert-title">{title}</strong>}
+        <div>{children}</div>
+      </div>
+      {onClose && <button type="button" className="ui-rx-alert-close" aria-label="Close" onClick={onClose}>×</button>}
+    </div>
+  )
+}
+
+export interface RxSeparatorProps { orientation?: 'horizontal' | 'vertical' }
+export function RxSeparator({ orientation = 'horizontal', ...rest }: RxSeparatorProps) {
+  return <RxSeparatorPrim.Root {...rest} orientation={orientation} className="ui-rx-divider" />
+}
+
+export interface RxLinkProps { href?: string; children?: ReactNode }
+export function RxLink({ href, children, ...rest }: RxLinkProps) {
+  return <a {...rest} href={href} className="ui-rx-link">{children}</a>
+}

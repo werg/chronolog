@@ -11,10 +11,12 @@ import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { bytesToBase64, bytesToHex, hexToBytes, runJournal, type RunField, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import type { JsonValue } from '@chronolog/protocol'
+import { topicQueryKey } from './wasi-proc-v3-vfs.js'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
-import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, putTreeDag, type ChronologProgramLimits } from '@chronolog/records'
+import { casRef, contentListNodes, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, putTreeDag, type ChronologProgramLimits } from '@chronolog/records'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
+import { SOURCE_TREE_FORMAT } from './content-names.js'
 import { runWasiProcessForProof, wasiProcessSaltFromHex, type WasiProcessRun } from './wasi-process-run.js'
 import { wasiProcessFields } from './wasi-process-statement.js'
 
@@ -86,8 +88,38 @@ export interface Scenario {
   /** Run the root module as a package with these `tool.limits`, not as a bare blob. */
   readonly rootLimits?: ChronologProgramLimits
   readonly accounts?: Readonly<Record<string, { readonly user: string; readonly uid: number }>>
-  /** Topic answers the `queryTopic` host returns, matched by `canonicalJson([topic, query])`. */
+  /** Topic answers the `queryTopic` host returns, matched by `topicQueryKey`. */
   readonly answers?: readonly { readonly topic: string; readonly query: JsonValue; readonly value: JsonValue }[]
+  /** Content that a text `$name` in an answer is the reference of. */
+  readonly stored?: Readonly<Record<string, Stored>>
+}
+/** The files of a repository (`source`, those in `programs` executable) or of a site, a database's pages, or a source directory of these entries. */
+type Stored = { readonly source: Readonly<Record<string, FileText>>; readonly programs?: readonly string[] } | { readonly site: Readonly<Record<string, FileText>> }
+  | { readonly database: string } | { readonly entries: JsonValue }
+
+/** The reference of a source directory with these entries, as a push stores it. */
+async function putSourceDirectory(cas: ContentAddressedStore, entries: JsonValue): Promise<string> {
+  const tree = { format: SOURCE_TREE_FORMAT, entries }, text = utf8(JSON.stringify(tree))
+  const list = contentListNodes({ profile: 'chronolog-blob-v2', visibility: 'public', hash: (await putBlobDag(cas, text, 'public')).hash, bytes: text.byteLength, mediaType: 'application/json' }, tree)
+  for (const { bytes, links } of list.nodes) await cas.put(bytes, links, 'public')
+  return casRef(list.root)
+}
+async function putSource(cas: ContentAddressedStore, files: Readonly<Record<string, string>>, programs: readonly string[], dir = ''): Promise<string> {
+  const names = new Set(Object.keys(files).filter(path => path.startsWith(dir)).map(path => path.slice(dir.length).split('/')[0]!)), entries: JsonValue[] = []
+  for (const name of [...names].sort()) {
+    const path = dir + name, text = files[path], sha = 'ab'.repeat(20)
+    if (text === undefined) entries.push([name, '40000', sha, await putSource(cas, files, programs, `${path}/`)])
+    else entries.push([name, programs.includes(path) ? '100755' : '100644', sha, { profile: 'chronolog-blob-v2', visibility: 'public', hash: (await putBlobDag(cas, utf8(text), 'public')).hash, bytes: utf8(text).byteLength, mediaType: 'text/plain' }])
+  }
+  return putSourceDirectory(cas, entries)
+}
+async function putStored(cas: ContentAddressedStore, stored: Stored): Promise<string> {
+  if ('source' in stored) return putSource(cas, filesOf(stored.source), stored.programs ?? [])
+  if ('site' in stored) return (await putTreeDag(cas, filesOf(stored.site))).ref
+  if ('entries' in stored) return putSourceDirectory(cas, stored.entries)
+  const file = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: 4096, onMissingCas: hash => { throw new Error(`missing:${hash}`) } })
+  file.writeFrom(0, utf8(stored.database))
+  return casRef(file.commit())
 }
 
 export interface Case {
@@ -199,12 +231,15 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
     context.drive = { format: 'chronolog-vfs/v2', treeRoot: await seedDrive(cas, { ...s.drive, files: { ...s.drive.files, ...Object.fromEntries(modules) } }) }
   }
   if (s.accounts !== undefined) context.accounts = s.accounts
-  const answers = new Map((s.answers ?? []).map(a => [canonicalJson([a.topic, a.query]), a.value]))
+  const refs = new Map<string, string>()
+  for (const [name, stored] of Object.entries(s.stored ?? {})) refs.set(`$${name}`, await putStored(cas, stored))
+  const named = (value: JsonValue): JsonValue => JSON.parse(JSON.stringify(value), (_key, field: JsonValue) => typeof field === 'string' ? refs.get(field) ?? field : field) as JsonValue
+  const answers = new Map((s.answers ?? []).map(a => [topicQueryKey(a.topic, a.query), named(a.value)]))
   return {
     cas, descriptor, inputs, context,
     fn: await putWasiProcV3Descriptor(cas, descriptor, 'public'),
     queryTopic: async (topic, query) => {
-      const value = answers.get(canonicalJson([topic, query]))
+      const value = answers.get(topicQueryKey(topic, query))
       return value === undefined ? { error: 'not_found' } : { value }
     },
     moduleName: (_ref, bytes) => paths.get(bytesToHex(sha256Sync(bytes))) ?? (bytes.length > 0 ? `base64:${bytesToBase64(bytes)}` : 'missing.wasm'),

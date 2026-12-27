@@ -10,7 +10,12 @@ description = "The reference's system, run and proved beside the programs whose 
 name = "system"
 crate-type = ["cdylib"]
 
+[features]
+# One slice of a job instead of a whole run: another module, from the same code.
+slices = []
+
 [dependencies]
 chronolog-wasi-proof-core = { path = "../../../system/core" }
 chronolog-wasm-lower = { path = "../../lower" }
+state = { path = "../../state", package = "chronolog-wasm-state" }
 runtime = { path = "../runtime", package = "chronolog-wasm-native-runtime" }

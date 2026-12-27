@@ -41,6 +41,7 @@
     "package:db": "node tools/package-standalone.ts sqlite-cas",
     "package:materializer": "node tools/package-standalone.ts materializer",
     "package:derivations": "node tools/package-standalone.ts derivations",
+    "package:ui": "node tools/package-standalone.ts ui",
     "package:standalone": "node tools/package-standalone.ts --all --output artifacts/standalone",
     "package:all": "pnpm package:standalone && pnpm package:session && pnpm package:pack",
     "test:external-dx": "node tools/test-external-dx.ts",

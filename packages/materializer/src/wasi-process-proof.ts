@@ -190,7 +190,8 @@ export async function putWasiProcessProof(cas: ContentAddressedStore, input: Was
 }): Promise<WasiProcessProof> {
   const { receipt, run, open, ...engine } = input
   if (open === undefined && run.invocation.salt.some(byte => byte !== 0)) throw new Error('WASI_PROCESS_OPEN_FIELDS_MISSING')
-  return putShownWasiProcessProof(cas, { ...engine, receipt, shown: showWasiProcessRun(run, open), journal: run.journal })
+  // A run's journal names the RISC Zero guest by which it could take other proofs. A Wasm-native proof takes none, and says the run's name alone
+  return putShownWasiProcessProof(cas, { ...engine, receipt, shown: showWasiProcessRun(run, open), journal: engine.profile === 'wasm-native/v1' ? run.stated.run : run.journal })
 }
 /** The same for a run that somebody has shown (`showWasiProcessRun`), with the journal of its proof. */
 export async function putShownWasiProcessProof(cas: ContentAddressedStore, input: WasiProcessEngine & {
@@ -199,7 +200,7 @@ export async function putShownWasiProcessProof(cas: ContentAddressedStore, input
   readonly journal: Uint8Array
 }): Promise<WasiProcessProof> {
   const { receipt, shown, journal, ...engine } = input, run = takeRun(shown), by = journal.length === 64 ? journal.subarray(32) : undefined
-  if (run === null || !equal(journal, runJournal(run.run, by))) throw new Error('WASI_PROCESS_RUN_INVALID')
+  if (run === null || !equal(journal, runJournal(run.run, by)) || (engine.profile === 'wasm-native/v1' && by !== undefined)) throw new Error('WASI_PROCESS_RUN_INVALID')
   // Everybody has the keys of a public run. Another key belongs to one that has something to hide
   if (engine.profile === 'sp1-rv64-wasi/v1' && Object.entries(run.open).some(([field, { key }]) => !equal(key, runKey(PUBLIC_RUN, field as RunField)))) throw new Error('WASI_PROCESS_PROOF_DOES_NOT_HIDE')
   if (engine.engine === 'program') isOf(engine.image, run)

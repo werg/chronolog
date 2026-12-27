@@ -122,6 +122,7 @@ Most applications need only `@chronolog/peer-session`. The other packages are it
 | [`@chronolog/peer-session`](packages/peer-session/README.md) | The session API (`LogApplicationSession`, `LogSession`, `LogService`), sync, key groups, admission, browser and Node devices, content mirrors |
 | [`@chronolog/pack`](packages/pack/README.md) | The `chronolog` CLI, deterministic reducer bundling, a determinism linter, npm/JSR ingestion |
 | [`@chronolog/materializer`](packages/materializer/README.md) | The kernel's sandboxes (QuickJS-NG, WebAssembly), fuel and stack limits, standard modules |
+| [`@chronolog/ui`](packages/ui/README.md) | Apps written and proved in Lean, with Material UI and Radix UI, and a Guard beside the key ([what it is for](docs/PROVABLE_APPS.md)) |
 | [`chronolog-db`](packages/sqlite-cas/README.md) | Merkle-paged SQLite with full-text and vector search |
 | [`@chronolog/kernel`](packages/kernel/src/index.ts) | Signed entries, settlement clocks, fuel metering, Negentropy set reconciliation |
 | [`@chronolog/datalog`](packages/datalog/src/index.ts) | The rule language that rights are written in ([what it can say](docs/DATALOG_SPEC.md)) |

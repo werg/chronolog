@@ -1,0 +1,21 @@
+{"styles": ["alignContent","alignItems","alignSelf","backgroundColor","bgcolor","border","borderColor","borderRadius","boxShadow","color","columnGap","display","flex","flexBasis","flexDirection","flexGrow","flexShrink","flexWrap","fontWeight","gap","gridAutoColumns","gridAutoFlow","gridAutoRows","gridColumn","gridRow","gridTemplateColumns","gridTemplateRows","height","justifyContent","justifyItems","justifySelf","letterSpacing","lineHeight","m","maxHeight","maxWidth","mb","minHeight","minWidth","ml","mr","mt","mx","my","overflowX","overflowY","p","pb","pl","pr","pt","px","py","rowGap","textAlign","transition","whiteSpace","width"],
+"elements": {
+"RxBox": {"from":"./radix.js","looks":{"aria-label":"text","maxWidth":{"one":["lg","md","sm","xs"]},"sx":"style"},"slots":[],"on":{}},
+"RxStack": {"from":"./radix.js","looks":{"aria-label":"text","direction":{"one":["column","row"]},"spacing":"num","sx":"style"},"slots":[],"on":{}},
+"RxCard": {"from":"./radix.js","looks":{"aria-label":"text","sx":"style"},"slots":["title","subheader"],"on":{}},
+"RxText": {"from":"./radix.js","looks":{"aria-label":"text","muted":"flag","sx":"style","variant":{"one":["body1","body2","h4","h5","h6","overline"]}},"slots":[],"on":{}},
+"RxButton": {"from":"./radix.js","looks":{"aria-label":"text","sx":"style","tone":{"one":["error","neutral","primary"]},"variant":{"one":["contained","outlined","text"]}},"slots":["startIcon","endIcon"],"on":{"onClick":"here"},"off":true},
+"RxIconButton": {"from":"./radix.js","looks":{"aria-label":"text","sx":"style"},"slots":[],"on":{"onClick":"here"},"off":true},
+"RxTextField": {"from":"./radix.js","looks":{"aria-label":"text","error":"flag","multiline":"flag","placeholder":"text","sx":"style","type":{"one":["text","search","email","url","tel","number","date","time","datetime-local","month","week","password"]}},"slots":["label","helperText"],"on":{"onChange":"text","onEnter":"here"},"off":true,"typed":true},
+"RxTabs": {"from":"./radix.js","looks":{"aria-label":"text","value":"text"},"slots":[],"on":{"onChange":"picks"}},
+"RxTab": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":["label"],"on":{},"off":true,"known":"value"},
+"RxDialog": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":["title"],"on":{"onClose":"here"},"opens":"open","modal":true},
+"RxCheckbox": {"from":"./radix.js","looks":{"aria-label":"text","checked":"flag"},"slots":["label"],"on":{"onChange":"flag"},"off":true},
+"RxSwitch": {"from":"./radix.js","looks":{"aria-label":"text","checked":"flag"},"slots":["label"],"on":{"onChange":"flag"},"off":true},
+"RxSlider": {"from":"./radix.js","looks":{"aria-label":"text","max":"num","min":"num","step":"num","value":"num"},"slots":["label"],"on":{"onChange":"num"},"off":true},
+"RxOption": {"from":"./radix.js","looks":{"aria-label":"text"},"slots":[],"on":{},"off":true,"known":"value"},
+"RxSelect": {"from":"./radix.js","looks":{"aria-label":"text","placeholder":"text","value":"text"},"slots":["label"],"on":{"onChange":"picks"},"off":true,"closed":true},
+"RxAlert": {"from":"./radix.js","looks":{"aria-label":"text","severity":{"one":["error","info","success","warning"]}},"slots":["title"],"on":{"onClose":"here"}},
+"RxSeparator": {"from":"./radix.js","looks":{"aria-label":"text","orientation":{"one":["horizontal","vertical"]}},"slots":[],"on":{}},
+"RxLink": {"from":"./radix.js","looks":{"aria-label":"text","href":"text"},"slots":[],"on":{}}
+}}

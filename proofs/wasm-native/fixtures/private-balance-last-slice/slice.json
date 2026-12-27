@@ -1,0 +1,9 @@
+{
+  "from": "2a4a1d7082e4044fcf2dccb24e5d01b77bbba9b8e97cfc944e35da5d76e0d661",
+  "fuel": 14627,
+  "instructions": 14625,
+  "outcome": "800000000000",
+  "quantum": 1073741824,
+  "stderr": "",
+  "stdout": "{\"format\":\"chronolog-private-state/v1\",\"was\":\"5218585e00d91b3a4e9a43de3ddeee80dd3aaa03be569a34c0facd95dfc42e38\",\"is\":\"fa4cb20a80c04e1080ecbc8594a5dfb80dd7038a5cabbdf625a4bff78648b4c9\",\"says\":{\"taken\":\"30\"}}\n"
+}

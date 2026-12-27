@@ -54,6 +54,13 @@ pub fn string(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// The number that a field's name is, if objects list it before the names that are none.
+pub fn array_index(name: &str) -> Option<u32> {
+    let digits = name.as_bytes();
+    let plain = digits == b"0" || digits.first().is_some_and(|first| (b'1'..=b'9').contains(first)) && digits.iter().all(u8::is_ascii_digit);
+    name.parse().ok().filter(|n| plain && *n != u32::MAX)
+}
+
 /// JavaScript's `a < b` on strings: UTF-16 code unit order.
 pub fn js_cmp(a: &str, b: &str) -> Ordering {
     // Bytes have the order of code points, which is another one only where one of them needs two units
@@ -215,6 +222,22 @@ impl Json {
         let mut s = String::new();
         self.canonical(&mut s);
         s
+    }
+    /// Whether JavaScript lists the fields of each object like this once their canonical order was theirs: the names that are numbers
+    /// (array indices) before all others and by what they are, whatever else is done to the object.
+    pub fn is_settled(&self) -> bool {
+        match self {
+            Json::Array(items) => items.iter().all(Json::is_settled),
+            Json::Object(fields) => {
+                let before = |a: &str, b: &str| match (array_index(a), array_index(b)) {
+                    (Some(a), Some(b)) => a < b,
+                    (None, None) => js_cmp(a, b).is_lt(),
+                    (a, _) => a.is_some(),
+                };
+                fields.is_sorted_by(|(a, _), (b, _)| before(a, b)) && fields.iter().all(|(_, value)| value.is_settled())
+            }
+            _ => true,
+        }
     }
     pub fn stringify_string(&self) -> String {
         let mut s = String::new();
