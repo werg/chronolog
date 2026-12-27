@@ -244,8 +244,8 @@ export class Watches {
   created(path: string, dir: boolean): void { this.#name(path, dir ? IN_CREATE | IN_ISDIR : IN_CREATE) }
   removed(path: string, dir: boolean): void {
     if (!dir) this.#self(path, IN_ATTRIB)
-    this.#name(path, dir ? IN_DELETE | IN_ISDIR : IN_DELETE)
     this.#gone(path)
+    this.#name(path, dir ? IN_DELETE | IN_ISDIR : IN_DELETE)
   }
   #gone(path: string): void {
     this.#self(path, IN_DELETE_SELF)
@@ -256,7 +256,7 @@ export class Watches {
     const flag = dir ? IN_ISDIR : 0, cookie = this.#cookie = this.#cookie % 0xffff_ffff + 1
     this.#name(from, IN_MOVED_FROM | flag, cookie)
     this.#name(to, IN_MOVED_TO | flag, cookie)
-    if (over === 'file') this.#self(to, IN_ATTRIB)
+    if (over !== null) this.#self(to, IN_ATTRIB, over === 'dir' ? IN_ATTRIB | IN_ISDIR : IN_ATTRIB)
     this.#self(from, IN_MOVE_SELF)
     if (over !== null) this.#gone(to)
     const below = [...this.#at].filter(([path]) => path === from || path.startsWith(`${from}/`))
@@ -355,8 +355,8 @@ export function watchedCalls(calls: WebAssembly.ModuleImports, host: WatchedHost
         // Neither a device nor a pipe
         if (open?.path !== path || (open.kind !== 'file' && open.kind !== 'dir')) return
         if (was === null) watches.created(path, false)
-        else if ((oflags & 8) !== 0) watches.tell(path, IN_MODIFY)
         watches.tell(path, IN_OPEN, open.kind === 'dir')
+        if (was !== null && (oflags & 8) !== 0) watches.tell(path, IN_MODIFY)
       })),
     ...telling('path_create_directory', (dirFd: number, ptr: number, len: number) => ofPath(at(dirFd, ptr, len, false), path => { watches.created(path, true) })),
     ...telling('path_symlink', (_target: number, _length: number, dirFd: number, ptr: number, len: number) => ofPath(at(dirFd, ptr, len, false), creates)),

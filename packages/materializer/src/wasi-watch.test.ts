@@ -28,8 +28,8 @@ describe('what the programs of a job do', () => {
       (drop (call $path_chmod (i32.const 3) '/tmp/d/a' (i32.const 0x180))) ${does('mkdir', '/tmp/d/sub')} ${events} ${does('unlink', '/tmp/d/a')} ${does('rmdir', '/tmp/d/sub')} ${does('rmdir', '/tmp/d')} ${events}`)
     expect(said(out)).toEqual([
       '1 CREATE a', '1 OPEN a', '1 MODIFY a', '1 CLOSE_WRITE a',
-      '1 MODIFY a', '2 MODIFY', '1 OPEN a', '2 OPEN', '1 MODIFY a', '2 MODIFY', '1 MODIFY a', '2 MODIFY', '1 CLOSE_WRITE a', '2 CLOSE_WRITE', '1 ATTRIB a', '2 ATTRIB', '1 CREATE|ISDIR sub',
-      '2 ATTRIB', '1 DELETE a', '2 DELETE_SELF', '2 IGNORED', '1 DELETE|ISDIR sub', '1 DELETE_SELF', '1 IGNORED',
+      '1 OPEN a', '2 OPEN', '1 MODIFY a', '2 MODIFY', '1 MODIFY a', '2 MODIFY', '1 MODIFY a', '2 MODIFY', '1 CLOSE_WRITE a', '2 CLOSE_WRITE', '1 ATTRIB a', '2 ATTRIB', '1 CREATE|ISDIR sub',
+      '2 ATTRIB', '2 DELETE_SELF', '2 IGNORED', '1 DELETE a', '1 DELETE|ISDIR sub', '1 DELETE_SELF', '1 IGNORED',
     ])
   })
 
@@ -37,6 +37,16 @@ describe('what the programs of a job do', () => {
     const out = await prints(`${file('/tmp/a')} ${watcher()} ${watch('/tmp/a', IN_MODIFY)} (local.set $n (call $openw '/tmp/a' (i32.const 1)))
       (drop (call $put (local.get $n) 'x')) (drop (call $put (local.get $n) 'y')) ${events} (drop (call $put (local.get $n) 'z')) ${events}`)
     expect(said(out)).toEqual(['1 MODIFY', '1 MODIFY'])
+  })
+
+  it('tells of an open that empties a file before it tells that the file is empty, and of that together with the first write', async () => {
+    const out = await prints(`${file('/tmp/a')} ${watcher()} ${watch('/tmp')} ${file('/tmp/a')} ${events}`)
+    expect(said(out)).toEqual(['1 OPEN a', '1 MODIFY a', '1 CLOSE_WRITE a'])
+  })
+
+  it('tells a directory of what is gone after it has told who watches that itself', async () => {
+    const out = await prints(`${does('mkdir', '/tmp/d')} ${does('mkdir', '/tmp/d/s')} ${watcher()} ${watch('/tmp/d')} ${watch('/tmp/d/s')} ${does('rmdir', '/tmp/d/s')} ${events}`)
+    expect(said(out)).toEqual(['2 DELETE_SELF', '2 IGNORED', '1 DELETE|ISDIR s'])
   })
 
   it('follows what is renamed, and ends with what is replaced', async () => {
@@ -47,6 +57,11 @@ describe('what the programs of a job do', () => {
       '1 MOVED_FROM new #1', '3 MOVED_TO old #1', '4 ATTRIB', '4 DELETE_SELF', '4 IGNORED',
       '1 MOVED_FROM|ISDIR s #2', '3 MOVED_TO|ISDIR t #2', '2 MOVE_SELF', '2 CREATE x', '2 MODIFY x',
     ])
+  })
+
+  it('tells who watches a directory that another one replaces', async () => {
+    const out = await prints(`${does('mkdir', '/tmp/x')} ${does('mkdir', '/tmp/y')} ${watcher()} ${watch('/tmp')} ${watch('/tmp/x')} ${watch('/tmp/y')} ${does('rename', '/tmp/x', '/tmp/y')} ${events}`)
+    expect(said(out)).toEqual(['1 MOVED_FROM|ISDIR x #1', '1 MOVED_TO|ISDIR y #1', '3 ATTRIB|ISDIR', '2 MOVE_SELF', '3 DELETE_SELF', '3 IGNORED'])
   })
 
   it('tells of descriptors that are read and closed, with the last of each', async () => {

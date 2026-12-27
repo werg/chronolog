@@ -109,7 +109,7 @@ describe.each(ways)('changes by others, %s', (_, quantumFuel, cold) => {
     // Nothing of these is watched: below a directory that is not, and beside
     expect(await run.others({ write: '/a/s/x' }, { write: '/b/y' }, { write: '/a-b' })).toEqual([])
     expect(await run.others({ move: ['/a/g', '/a/h'] })).toEqual(['1 MOVED_FROM g', '1 MOVED_TO h'])
-    expect(await run.others({ remove: '/a/f' }, { remove: '/a/s' })).toEqual(['1 DELETE|ISDIR s', '2 ATTRIB', '1 DELETE f', '2 DELETE_SELF', '2 IGNORED'])
+    expect(await run.others({ remove: '/a/f' }, { remove: '/a/s' })).toEqual(['1 DELETE|ISDIR s', '2 ATTRIB', '2 DELETE_SELF', '2 IGNORED', '1 DELETE f'])
     expect(await run.others({ remove: '/a' })).toEqual(['1 DELETE new', '1 DELETE h', '1 DELETE|ISDIR d', '1 DELETE_SELF', '1 IGNORED'])
     expect(run.last().watching).toBeUndefined()
   })
