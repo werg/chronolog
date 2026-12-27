@@ -650,13 +650,20 @@ impl LiveInstance {
     }
 }
 
-/// How many parameters a function has by its type's code: three bits for each, up to the first zero.
+/// How many parameters a function has by its type's code (`lower/src/tables.rs`): up to the first zero, three bits for each, or a byte for up to 32.
 fn parameters(mut code: u64) -> u8 {
     if code == 0 {
         return NO_COUNT;
     }
     must(code >> 62 != 1);
     let mut n = 0;
+    if code >> 63 == 1 {
+        while code & 0xff != 0 {
+            n += (code >> 3 & 31) as u32 + 1;
+            code >>= 8;
+        }
+        return n.min(NO_COUNT as u32) as u8;
+    }
     while code & 7 != 0 {
         code >>= 3;
         n += 1;

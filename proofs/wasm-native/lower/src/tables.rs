@@ -55,8 +55,8 @@ pub(super) fn references(m: &CompiledModule) -> BTreeSet<u32> {
     items.chain(globals).chain(ops).collect()
 }
 
-/// What an entry says of a function's type. It is the same number in every module, so a library can call what the program put there: three bits for each value, parameters before results, with nothing between
-/// them, and a bit above all. Types with more values than there is room for have numbers of their module, with another bit.
+/// What an entry says of a function's type ([`code_of`]). The few types for which that has no room have numbers of their module, with a bit of their own. No other module can tell what they are: a library has none in
+/// its table ([`only_own`]), and the linker takes none.
 pub(super) fn codes(m: &CompiledModule) -> Vec<u64> {
     let mut long: Vec<&FuncSig> = vec![];
     let mut code = |of| {
@@ -70,8 +70,23 @@ pub(super) fn codes(m: &CompiledModule) -> Vec<u64> {
     };
     m.types.iter().map(&mut code).collect()
 }
-/// None if it has more than 20 values.
-pub(super) fn code_of(of: &FuncSig) -> Option<u64> {
+/// Why a library can't share the program's table, if it can't: an entry of it, or a call through it, has a type that only this module knows by its number.
+pub(super) fn only_own(m: &CompiledModule, codes: &[u64]) -> Result<(), String> {
+    let calls = m.funcs.iter().flat_map(|f| &f.ops).filter_map(|op| match op {
+        Op::CallIndirect { type_idx, .. } => Some(*type_idx),
+        _ => None,
+    });
+    let entries = references(m).into_iter().map(|f| m.func_type_indices[f as usize]);
+    match calls.chain(entries).any(|of| codes[of as usize] >> 62 == 1) {
+        true => Err("a library with too long a type in its table".into()),
+        false => Ok(()),
+    }
+}
+
+/// The same number in every module, so that a library can call what the program put into a table, and different ones for different types. The parameters come before the results, with nothing between them.
+///
+/// Up to 20 values have three bits each, and a bit is above all. More values have the highest bit and are counted: a byte for each row of up to 32 that are the same. None if there are more than seven bytes.
+fn code_of(of: &FuncSig) -> Option<u64> {
     let digit = |t: &ValType| match t {
         ValType::I32 => 1,
         ValType::I64 => 2,
@@ -82,7 +97,12 @@ pub(super) fn code_of(of: &FuncSig) -> Option<u64> {
         ValType::ExternRef => 7,
     };
     let digits: Vec<u64> = of.params.iter().map(digit).chain([0]).chain(of.results.iter().map(digit)).collect();
-    (digits.len() <= 21).then(|| digits.iter().rev().fold(1, |code, digit| code << 3 | digit))
+    if digits.len() <= 21 {
+        return Some(digits.iter().rev().fold(1, |code, digit| code << 3 | digit));
+    }
+    let rows = digits.chunk_by(|a, b| a == b).flat_map(|row| row.chunks(32));
+    let bytes: Vec<u64> = rows.map(|row| (row.len() as u64 - 1) << 3 | row[0]).collect();
+    (bytes.len() <= 7).then(|| bytes.iter().rev().fold(1 << 7, |code, byte| code << 8 | byte))
 }
 
 impl Lower<'_> {

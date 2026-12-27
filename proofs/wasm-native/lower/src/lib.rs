@@ -2581,6 +2581,9 @@ fn build<'m>(m: &'m CompiledModule, lib: Option<&CompiledLibrary>, role: Role, r
         return Err("a closing module whose memory can grow".into());
     }
     let types: Vec<u64> = tables::codes(m);
+    if lib.is_some() {
+        tables::only_own(m, &types)?;
+    }
     let mut table_len = 0;
     let mut table = |n: u64| {
         table_len += n;

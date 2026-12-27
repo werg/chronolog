@@ -228,6 +228,46 @@ fn libraries_share_what_the_reference_lets_them() {
     }
 }
 
+/// A type that is too long to be spelled out in an entry is told apart from another module's all the same.
+#[test]
+fn long_types_are_told_apart_between_modules() {
+    let long = |last: &str| format!("(func (param {} {last}) (result i32))", ["i32"; 24].join(" "));
+    let ones = "(i32.const 1)".repeat(24);
+    let mut wrong = vec![];
+    for (what, own, theirs, how) in [
+        ("another type in the table", "i32", "f32", "entry"),
+        ("the same type in the table", "i32", "i32", "entry"),
+        ("the same by its name", "f64", "f64", "name"),
+        ("how many parameters", "i32", "i64", "count"),
+    ] {
+        let of_library = library(0, 1, "", &format!(
+            r#"(import "env" "__indirect_function_table" (table 0 funcref)) (import "env" "__table_base" (global $entries i32))
+            (type $long {}) (type $one (func (param i32) (result i32))) (elem (global.get $entries) $far)
+            (func $far (export "g") (type $long) (i32.add (local.get 0) (i32.const 6)))
+            (func (export "f") (type $one) (global.get $entries))"#,
+            long(theirs)
+        ));
+        let call = |entry: &str| format!("(call $exit (call_indirect (type $long) {ones} ({own}.const 1) {entry}))");
+        let body = match how {
+            "entry" => call("(call_indirect (type $one) (i32.const 0) (call $dlsym (local.get $a) (i32.const 128)))"),
+            "name" => call("(call $dlsym (local.get $a) (i32.const 132))"),
+            _ => "(drop (call $counts (call $dlsym (local.get $a) (i32.const 132)) (i32.const 1) (i32.const 200))) (call $exit (i32.load8_u (i32.const 200)))".into(),
+        };
+        let module = main_with("", &format!("(type $long {})", long(own)), &format!("(local.set $a (call $dlopen (i32.const 64) (i32.const 2))) {body}"));
+        let of = || asked(&[("one.so", &of_library)]);
+        let theirs = reference::run(of(), &module).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let program = program(&module, &of());
+        let run = stated::run_process(&program, &module, of(), MOST);
+        println!("{what}: {}, mine {:?}", theirs.result.outcome.name(), run.as_ref().map(|r| r.0.steps).map_err(|e| e.to_string()));
+        match run {
+            Ok((run, name)) if name == theirs.stated.names.run && sound(&program, &run) => {}
+            Ok(_) => wrong.push(format!("{what}: another run than {}", theirs.result.outcome.name())),
+            Err(e) => wrong.push(format!("{what}: {e}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The runtime refuses a library that waits by itself, but only after it has found every name that it and all the others want. Until then its own names count.
 #[test]
 fn a_library_is_refused_after_its_names_are_found() {
