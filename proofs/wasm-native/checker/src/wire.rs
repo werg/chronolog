@@ -46,12 +46,14 @@ pub fn write(with: With, shards: &Shards) -> Vec<u8> {
 const FOLDED_RUN: u8 = 2;
 const FOLDED_TRANSLATION: u8 = 4;
 const BATCH: u8 = 5;
+const FOLDED_PROCESS: u8 = 6;
 
 /// One proof for all shards. Which circuit checks it is found by its size in the checker's own list, so there is nothing about that here.
 pub fn write_folded(what: What, of: &Folded) -> Vec<u8> {
     let what = match what {
         What::Run => FOLDED_RUN,
         What::Translation => FOLDED_TRANSLATION,
+        What::Process => FOLDED_PROCESS,
     };
     [FORMAT, &[what, of.size], &of.proof].concat()
 }
@@ -75,9 +77,10 @@ pub fn read(bytes: &[u8]) -> Option<Read> {
         return None;
     }
     let mut rest = bytes.strip_prefix(FORMAT)?;
-    if let [what @ (FOLDED_RUN | FOLDED_TRANSLATION), size, proof @ ..] = rest {
+    if let [what @ (FOLDED_RUN | FOLDED_TRANSLATION | FOLDED_PROCESS), size, proof @ ..] = rest {
         let what = match *what {
             FOLDED_RUN => What::Run,
+            FOLDED_PROCESS => What::Process,
             _ => What::Translation,
         };
         let (size, proof) = (*size, proof.to_vec());
@@ -122,10 +125,12 @@ pub fn write_list(of: &[Entry]) -> Vec<u8> {
     let one = |entry: &Entry| match entry {
         Entry::Run { name, program } => [&[RUN][..], name, program].concat(),
         Entry::Translation { program } => [&[TRANSLATION][..], program].concat(),
+        Entry::Process { name, list } => [&[PROCESS][..], name, list].concat(),
     };
     of.iter().flat_map(one).collect()
 }
-/// A list for a batch: for each entry [`RUN`] and 64 bytes, the run's name and what its program is known by, or [`TRANSLATION`] and 32, what the program is known by. None if there is anything else.
+/// A list for a batch: for each entry [`RUN`] and 64 bytes, the run's name and what its program is known by, or [`TRANSLATION`] and 32, what the program is known by, or [`PROCESS`] and 64, the run's name and what the
+/// list of modules is known by that the caller trusts. None if there is anything else.
 pub fn read_list(mut rest: &[u8]) -> Option<Vec<Entry>> {
     let mut all = vec![];
     let digest = |rest: &mut &[u8]| <[u8; 32]>::try_from(take(rest, 32)?).ok();
@@ -139,6 +144,10 @@ pub fn read_list(mut rest: &[u8]) -> Option<Vec<Entry>> {
             TRANSLATION => Entry::Translation {
                 program: digest(&mut rest)?,
             },
+            PROCESS => Entry::Process {
+                name: digest(&mut rest)?,
+                list: digest(&mut rest)?,
+            },
             _ => return None,
         });
     }
@@ -146,6 +155,7 @@ pub fn read_list(mut rest: &[u8]) -> Option<Vec<Entry>> {
 }
 const RUN: u8 = 1;
 const TRANSLATION: u8 = 2;
+const PROCESS: u8 = 3;
 
 fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     let (head, tail) = rest.split_at_checked(n)?;

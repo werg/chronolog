@@ -331,6 +331,18 @@ impl Modules {
         let all = parts.iter().map(|(_, p)| Module::new(&p.lines, &p.cells, &p.spans));
         Ok((outline, Self(all.collect::<Result<_, _>>()?)))
     }
+    /// The same with those from place 1 on in tables of these sizes, so that programs with other modules have the same outline.
+    pub fn within(program: &Program, sizes: &[[usize; 2]]) -> Result<(Outline, Self), Error> {
+        let parts = parts(program);
+        if parts.len() != sizes.len() + 1 {
+            return Err(format!("a run that knows {} modules, and places for {}", parts.len() - 1, sizes.len()).into());
+        }
+        let mut outline = Outline::with(program, &parts);
+        outline.modules.splice(1.., sizes.iter().copied());
+        let all = parts.iter().zip(&outline.modules).map(|((_, p), rows)| Module::within(&p.lines, &p.cells, &p.spans, *rows));
+        let all = all.collect::<Result<_, _>>()?;
+        Ok((outline, Self(all)))
+    }
 }
 
 /// A module as a check has it.
