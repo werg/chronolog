@@ -24,6 +24,15 @@ A package that holds no program can't be started (`NOEXEC`), and its node shows 
 
 The recorder in `packages/materializer` hands over these nodes from the version after 0.9.0.
 
+## Outputs by reference
+
+`core/src/staging.rs` makes the drive commands that the runtime makes: small files in the command, larger ones as `writeFile { casRef }` or
+`{ pageRoot }`, several as one `writeTree`, and where the output would be over its limit all files, deletes and times as lists. The core makes each
+reference from the bytes that the run has, by the runtime's own hashes; only a file that the run left as it was keeps the reference by which it was
+opened. stdout and stderr that are no text, or too large, are named by their blob's root in the output. The statement has them as they are in their own
+fields and says in `effects` (`byReference`) which the output names so, without the root: a hidden run that opens its effects gives nothing to guess its
+stdout by.
+
 ## Turns
 
 A process that has used 100,000,000 fuel in one turn makes way for others that could run. The runtime can stop it only at the head of a loop or at the beginning of a function that may run long, once what comes next is paid for. `core/src/stops.rs` says where these places are, for the reference and for the compiler alike:

@@ -650,6 +650,10 @@ impl Shared {
     pub fn sink_output(&self, sink: usize) -> (&[u8], &[u8]) {
         (&self.sinks[sink].stdout, &self.sinks[sink].stderr)
     }
+    /// Whether more was written to one of them than the runtime takes.
+    pub fn sink_overflows(&self, sink: usize) -> bool {
+        self.sinks[sink].stdout_total.max(self.sinks[sink].stderr_total) > MAX_STDIO_BYTES
+    }
 
     fn package_ref(&self, name: &str) -> Option<&str> {
         self.packages.iter().find(|(n, _)| n == name).map(|(_, r)| r.as_str())

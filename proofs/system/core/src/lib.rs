@@ -31,6 +31,7 @@ pub mod packages;
 pub mod schedule;
 pub mod shared_maps;
 pub mod sockets;
+pub mod staging;
 pub mod statement;
 pub mod stops;
 pub mod vfs;
@@ -151,6 +152,10 @@ pub fn js_trim(s: &str) -> &str {
 /// runtime would raise a host error rather than report an outcome: nothing is proved.
 pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink: Option<usize>, result: Result<i32, Stop>) -> Result<Finished, String> {
     let outside = |what: &str| alloc::format!("UNSUPPORTED_IMPORT: {what} is outside the provable posix/v1 profile");
+    let stopped = |e: Stop| match e {
+        Stop::Unsupported(what) => outside(&what),
+        other => alloc::format!("HOST_FAULT: {other:?}"),
+    };
     if sh.holds_much() {
         return Err(outside("a run that may hold more than 1 GiB in files"));
     }
@@ -171,8 +176,8 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
     let mut r = RunResult {
         outcome: outcome.clone(),
         signal: sh.root_signal,
-        stdout: String::new(),
-        stderr: String::new(),
+        stdout: statement::Stream::default(),
+        stderr: statement::Stream::default(),
         cwd: None,
         commands: Vec::new(),
         writes: Vec::new(),
@@ -185,9 +190,12 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         reads: json::Json::Null,
     };
     if let (Outcome::Exit(_), Some(sink)) = (&outcome, root_sink) {
+        if sh.sink_overflows(sink) {
+            return Err(outside("large_output (more than 4 MiB on stdout or stderr)"));
+        }
         let (out, err) = sh.sink_output(sink);
-        r.stdout = String::from(json::decode_utf8(out).ok_or_else(|| outside("large_output (stdout that is no text)"))?);
-        r.stderr = String::from(json::decode_utf8(err).ok_or_else(|| outside("large_output (stderr that is no text)"))?);
+        r.stdout.bytes = out.to_vec();
+        r.stderr.bytes = err.to_vec();
         if let Some(node) = sh.vfs.tmp_nodes.get("/.chronolog_cwd") {
             // A path is short (PATH_MAX), and text
             if node.kind == vfs::NodeKind::File && node.bytes.len() <= 4096 {
@@ -198,15 +206,22 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
                 }
             }
         }
-        r.commands = sh.vfs.staged_commands().map_err(|e| match e {
-            Stop::Unsupported(what) => outside(&what),
-            other => alloc::format!("HOST_FAULT: {other:?}"),
-        })?;
+        r.commands = sh.vfs.staged_commands(false).map_err(stopped)?;
         r.writes = core::mem::take(&mut sh.staged);
     }
     r.reads = statement::reads_json(&sh.vfs.read_entries, &sh.vfs.read_dirs, &sh.log_reads, &sh.user_reads, sh.vfs.read_mounted);
+    // What is no text goes by reference, and of an output that is too large first stdout, then stderr, then all files
+    if !r.stdout.bytes.is_empty() && (r.stdout.text().is_none() || !statement::fits(&r)) {
+        r.stdout.by_reference();
+    }
+    if !r.stderr.bytes.is_empty() && (r.stderr.text().is_none() || !statement::fits(&r)) {
+        r.stderr.by_reference();
+    }
     if !statement::fits(&r) {
-        return Err(outside("large_output (more than 64 KiB, 8,192 values or 32 levels)"));
+        r.commands = sh.vfs.staged_commands(true).map_err(stopped)?;
+        if !statement::fits(&r) {
+            return Err(outside("large_output (more than 64 KiB, 8,192 values or 32 levels, with its files by reference)"));
+        }
     }
     let stated = statement::state(header, id, &r, &sh.given);
     Ok(Finished { journal: chronolog_run_statement::journal(&stated.names.run, &header.by), stated, result: r })

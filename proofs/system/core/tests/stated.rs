@@ -2,7 +2,7 @@
 use chronolog_run_statement::{args, environment, key, leaf, limits, Field, FIELDS, PROCESS_RULES};
 use chronolog_wasi_proof_core::host::{Executable, Limits};
 use chronolog_wasi_proof_core::json::Json;
-use chronolog_wasi_proof_core::statement::{sha256, state, Invocation, ModuleIdentity, Outcome, RunResult, Stated, UNSTATED};
+use chronolog_wasi_proof_core::statement::{sha256, state, Invocation, ModuleIdentity, Outcome, RunResult, Stated, Stream, UNSTATED};
 
 fn invocation(salt: u8) -> Invocation {
     Invocation {
@@ -10,9 +10,10 @@ fn invocation(salt: u8) -> Invocation {
         salt: [salt; 32], place: b"here".to_vec(), by: [6; 32], ..Default::default()
     }
 }
+fn written(text: &str) -> Stream { Stream { bytes: text.into(), root: None } }
 fn result() -> RunResult {
     RunResult {
-        outcome: Outcome::Exit(3), signal: None, stdout: "yes".into(), stderr: String::new(), cwd: None, commands: vec![], writes: vec![], wasm_ops: 7, fuel_used: 77,
+        outcome: Outcome::Exit(3), signal: None, stdout: written("yes"), stderr: Stream::default(), cwd: None, commands: vec![], writes: vec![], wasm_ops: 7, fuel_used: 77,
         reads: Json::Object(vec![("entries".into(), Json::Object(vec![])), ("pure".into(), Json::Bool(true))]),
     }
 }
@@ -47,7 +48,9 @@ fn a_change_shows_in_its_own_field() {
     assert_eq!(changed(|i, _| i.place = b"there".to_vec()), [Field::Place]);
     assert_eq!(changed(|i, _| i.queries_log = true), [Field::Grants]);
     assert_eq!(changed(|i, _| i.writes = vec!["db:a".into()]), [Field::Grants]);
-    assert_eq!(changed(|_, r| r.stdout = "no".into()), [Field::Stdout]);
+    assert_eq!(changed(|_, r| r.stdout = written("no")), [Field::Stdout]);
+    // The bytes stay in their field, and that the output has their reference is an effect
+    assert_eq!(changed(|_, r| r.stdout.by_reference()), [Field::Effects]);
     assert_eq!(changed(|_, r| r.cwd = Some("/tmp".into())), [Field::Effects]);
     assert_eq!(changed(|_, r| r.fuel_used = 78), [Field::Fuel]);
     assert_eq!(changed(|_, r| r.wasm_ops = 8), [Field::Fuel]);

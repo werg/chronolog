@@ -27,8 +27,8 @@ A run is stated by 16 fields, and a proof shows one hash over them: the run's na
 | `limits` | the most fuel and memory |
 | `place` | what the run is for. Empty for a derivation |
 | `outcome` | how it ended, the exit code and the signal |
-| `stdout`, `stderr` | as they are |
-| `effects` | JSON of what a replica applies: the staged `commands` and topic `writes`, and the last `cwd`. Empty: nothing |
+| `stdout`, `stderr` | as they are, text or not, also where the output has them by reference |
+| `effects` | JSON of what a replica applies: the staged `commands` and topic `writes`, and the last `cwd`. `byReference`: which of `stdout` and `stderr` the output names by their blob's root. Empty: nothing |
 | `reads` | JSON of the read set that the run observed, for every outcome: `entries`, `dirs`, `log`, `users`. Empty: nothing |
 | `state` | empty: a process leaves nothing behind but its effects |
 | `fuel` | all of it (the limit when exhausted, 0 when rejected), and how much of that was for instructions |
@@ -282,6 +282,9 @@ has that question:
 - the salt is zero and `place` empty;
 - output, effects and read set must be open.
 
+What the output names by reference, the device must have or get before it takes the answer: stdout and stderr stand in the run itself, a file or a list of files
+comes from whoever proved the run (`wasiProcessContent` names what to publish). Without it the proof is passed over (`WASI_PROCESS_CONTENT_MISSING`).
+
 The table then validates the observed read set against the request's context, as it validates a
 claimed one. The answer's read set is what executing it reports (the observed set, for a rejection
 too), so executing and adopting replicas store the same roots. A proof that does
@@ -525,11 +528,10 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   `_start` takes a floating-point number (`start_float`): an engine passes a NaN with bits of its choice. Any
   other program the runtime refuses before it starts is proved to be refused: `admission.rs` checks a
   program as the runtime does, in the same order.
-- **Large files and outputs.** The guest holds a file whole, and records what the runtime records
-  inline. It refuses, by name, a drive file or a changed file of more than 16 MiB or than the run's
-  memory limit (`large_file`; the runtime counts only what is written, so such a run may well have an
-  outcome), and an output with stdout or stderr that is no text, more than 16 KiB or
-  more than 64 files written to the drive, or more than 64 KiB in all (`large_output`).
+- **Large files and outputs.** The guest holds a file whole. It refuses, by name, a changed file of more than 16 MiB or than the run's
+  memory limit (`large_file`; the runtime counts only what is written, so such a run may well have an outcome), and an output that the runtime
+  refuses, too: more than 4 MiB on stdout or stderr, or more than 64 KiB with its files and streams by reference (`large_output`).
+  The guests of RISC Zero and SP1 prove no output by reference: stdout or stderr that is no text, more than 16 KiB or more than 64 files written to the drive, or more than 64 KiB in all.
 - **Many questions.** More than 255 questions to the log, a question of more than 64 KiB, and JSON
   nested more than 30 deep.
 - **Files by reference.** The guests of RISC Zero and SP1 read no drive file that is stored as a blob and not in pages. The Wasm-native system does.

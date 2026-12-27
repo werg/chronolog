@@ -5,11 +5,11 @@ import { bytesToBase64, bytesToHex, compileAsyncFirst, decodeUtf8, hexToBytes, i
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { getProllyEntrySync } from '@chronolog/prolly/sync'
-import { casRef, computeBlobDagHash, parseCasRef, type CasNode, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, computeBlobDagHash, parseCasRef, readBlobDag, type CasNode, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
-  executeWasiProcV3, isInlineWasiProcV3Output, wasiProcV3Packages, wasiProcV3Stdin, WASI_PROC_V3_PROFILE,
+  executeWasiProcV3, wasiProcV3Packages, wasiProcV3Stdin, WASI_PROC_V3_PROFILE,
   type ExecuteWasiProcV3Options, type ProcTopicQueryFn, type WasiProcV3JetInput, type WasiProcV3Reads,
 } from './wasi-proc-v3.js'
 import { wasiProcUsers } from './wasi-proc-v3-users.js'
@@ -17,7 +17,7 @@ import { getCommittedVfsChildren, INVALID_READ, wasiDriveRoot, type VfsEntry } f
 import { hasWasmExceptions, lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { hasWasmThreads, lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
 import { WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
-import { HEX64, isRecord, jsCompare, limitsDoc, normalizeWasiProcessInvocation, wasiProcessFields, type WasiProcessExecutable, type WasiProcessInvocation } from './wasi-process-statement.js'
+import { HEX64, isRecord, jsCompare, limitsDoc, normalizeWasiProcessInvocation, wasiProcessFields, type WasiProcessExecutable, type WasiProcessInvocation, type WasiProcessStreams } from './wasi-process-statement.js'
 
 /** Runs a process as a proof of it has to: the statement of the run, and the witness for the guest. */
 
@@ -133,6 +133,8 @@ export interface WasiProcessProofInput {
 export interface WasiProcessRun {
   /** The runtime's own result; a guest trap surfaces as `{ rejected: 'wasi:trapped' }`. */
   readonly output: JsonValue
+  /** What stdout and stderr hold where the output names them by reference. */
+  readonly streams: WasiProcessStreams
   /** The read set the runtime reports (empty for a rejection). */
   readonly reads: WasiProcV3Reads
   /** The read set the run observed, for every outcome: what is stated. */
@@ -319,18 +321,19 @@ export async function runWasiProcessForProof(
   }
   if (captured.violations.length > 0) throw new Error(`WASI_PROCESS_NOT_PROVABLE:${captured.violations[0]!}`)
   if ([...programs.values()].some(p => startsWithFloat(p.bytes))) throw new Error('WASI_PROCESS_NOT_PROVABLE:start_float')
-  // posix/v1 records every write inline: a run whose output the runtime records otherwise
-  // (files by reference, or refused as too large) is not provable under it.
-  if ((result.output as { rejected?: string }).rejected === 'wasi:output_too_large' ||
-      ((result.output as { rejected?: string }).rejected === undefined && !isInlineWasiProcV3Output(result.output))) {
-    throw new Error('WASI_PROCESS_NOT_PROVABLE:large_output')
+  const out = result.output as { rejected?: string; stdoutRef?: string; stderrRef?: string }
+  // Too large with everything by reference: such a run has no output, and no end that a statement has a name for
+  if (out.rejected === 'wasi:output_too_large') throw new Error('WASI_PROCESS_NOT_PROVABLE:large_output')
+  const streams: { stdout?: Uint8Array; stderr?: Uint8Array } = {}
+  for (const name of ['stdout', 'stderr'] as const) {
+    const ref = out[`${name}Ref`]
+    if (ref !== undefined) streams[name] = (await readBlobDag(cas, parseCasRef(ref), partition))!
   }
   for (const [key, ans] of answers) {
     let encoded: string
     try { encoded = canonicalJson(ans) } catch { throw new Error(`WASI_PROCESS_NOT_PROVABLE:large_answer:${key}`) }
     if (JSON.stringify(ans) !== encoded) throw new Error(`WASI_PROCESS_NOT_PROVABLE:answer_order:${key}`)
   }
-  const out = result.output as { rejected?: string }
   if (out.rejected?.startsWith(`${WASM_TOO_COMPLEX_REJECTION}:`) === true) throw new Error('WASI_PROCESS_NOT_PROVABLE:module_too_complex')
   const modules = new Map([...programs].map(([key, p]) => {
     const made = wasiProcessProofModule(p.bytes)
@@ -366,7 +369,7 @@ export async function runWasiProcessForProof(
   // A hidden run always names the image, or everybody would see which one took proofs. A program names an SP1 proof's image itself, so that the run rests on none.
   const proofs = [...captured.proofs.values()], by = options.allowSp1HostImports !== true && (hidden || proofs.length > 0) ? reference : new Uint8Array(32)
   const given = proofs.map(p => ({ image: hexToBytes(p.imageHex), journalSha256: sha256Sync(hexToBytes(p.journalHex)) }))
-  const fields = wasiProcessFields({ module: moduleRef, invocation, place, reads: observed, output: result.output, fuelUsed, given })
+  const fields = wasiProcessFields({ module: moduleRef, invocation, place, reads: observed, output: result.output, fuelUsed, given, streams })
   const stated = stateRun(invocation.salt, fields)
 
   // The witness: committed entries and listings, answers and accounts, and of the packages and files only the nodes that the run opened.
@@ -417,7 +420,7 @@ export async function runWasiProcessForProof(
     // An SP1 prover gets them with their verifying keys, not from here
     ...(proofs.length === 0 || options.allowSp1HostImports === true ? {} : { proofs }),
   }
-  return { output: result.output, reads: result.reads, observed, fuelUsed, module: moduleRef, fields, stated, journal: runJournal(stated.run, by), invocation, input }
+  return { output: result.output, streams, reads: result.reads, observed, fuelUsed, module: moduleRef, fields, stated, journal: runJournal(stated.run, by), invocation, input }
 }
 
 export const wasiProcessSaltFromHex = (hex: string): Uint8Array => {

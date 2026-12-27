@@ -28,7 +28,7 @@ import { DESCRIPTOR_CONTENT, WASI_PROC_V3_DESCRIPTOR_FORMAT } from './named-cont
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import type { FetchMissing } from './derivation-job.js'
 import {
-  committedPathOf, listingDigest, vfsRegionDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
+  committedPathOf, listingDigest, vfsRegionDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault,
   inPackages, missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, SYSTEM_DIRS, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -1958,27 +1958,6 @@ export function fitsWasiProcV3Output(output: JsonValue): boolean {
   } catch {
     return false
   }
-}
-
-/**
- * Whether a run's output is what this runtime records for it: within the output limits, and every
- * file write inline under `WASI_PROC_V3_INLINE_WRITE_BYTES` and `DRIVE_INLINE_WRITE_FILES` (a `posix/v1` proof records writes
- * inline, so only such a proven output equals the executed one).
- */
-export function isInlineWasiProcV3Output(output: JsonValue): boolean {
-  if (!fitsWasiProcV3Output(output)) return false
-  if (isRecord(output) && (output.stdoutRef !== undefined || output.stderrRef !== undefined)) return false
-  if (!isRecord(output) || !Array.isArray(output.commands)) return true
-  let inline = 0, files = 0
-  for (const c of output.commands) {
-    if (!isRecord(c) || !isRecord(c.arguments)) continue
-    if (c.command === 'writeTree' || c.command === 'delete' && c.arguments.paths !== undefined || c.command === 'utimes' && c.arguments.list !== undefined) return false
-    if (c.command !== 'writeFile') continue
-    if (typeof c.arguments.base64 !== 'string') return false
-    inline += base64ToBytes(c.arguments.base64).byteLength
-    if (inline > WASI_PROC_V3_INLINE_WRITE_BYTES || ++files > DRIVE_INLINE_WRITE_FILES) return false
-  }
-  return true
 }
 
 // --- Read-set validation for trusting replicas (zero Wasm execution!) ----------------------------

@@ -838,9 +838,8 @@ the run as `{ rejected: 'wasi:output_too_large' }`, a deterministic answer that 
 set, instead of a host fault on every replica. Storing a blob costs no fuel: usage is fixed before
 the output is recorded, so it is the same however a file or stream is recorded.
 
-A `posix/v1` process proof records every write and stream inline, so a run whose output names a
-blob is not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the
-runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
+A process proof says the same output ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)); a run that is refused for its output is
+not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`).
 
 ### Content lists
 

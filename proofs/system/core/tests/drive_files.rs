@@ -1,10 +1,12 @@
 //! What the guest does not prove of a drive's files is named in its refusal: a file whose entry names no content
-//! (never read as an empty one), and more changed files than the runtime records one by one.
-use chronolog_wasi_proof_core::cas::{cas_node_hash, cas_ref};
-use chronolog_wasi_proof_core::content::CasNode;
+//! (never read as an empty one), and an output that is too large with all of them by reference.
+use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, cas_ref, hex};
+use chronolog_wasi_proof_core::content::{CasNode, Nodes, Stored};
 use chronolog_wasi_proof_core::host::Stop;
+use chronolog_wasi_proof_core::json::Json;
 use chronolog_wasi_proof_core::statement::Invocation;
 use chronolog_wasi_proof_core::vfs::{DriveWitness, Vfs, VfsEntry};
+use std::rc::Rc;
 
 mod common;
 use common::{refused, run, text, without};
@@ -22,7 +24,7 @@ fn a_file_whose_entry_names_no_content_is_not_proved() {
     assert_eq!(open(0), Ok(None));
 }
 
-fn write(files: usize) -> Result<usize, Stop> {
+fn write(files: usize, last: &[u8]) -> Vec<Json> {
     let mut drive = DriveWitness { mounted: true, ..Default::default() };
     drive.entries.insert("/".into(), Some(VfsEntry { kind: "dir".into(), ..Default::default() }));
     let names: Vec<String> = (0..files).map(|n| format!("/f{n}")).collect();
@@ -33,13 +35,55 @@ fn write(files: usize) -> Result<usize, Stop> {
     for name in &names {
         assert_eq!(vfs.write_file(&format!("/mnt{name}"), Vec::new()), Ok(0));
     }
-    vfs.staged_commands().map(|commands| commands.len())
+    assert_eq!(vfs.write_file(&format!("/mnt{}", names[files - 1]), last.to_vec()), Ok(0));
+    vfs.staged_commands(false).unwrap()
 }
 
 #[test]
-fn more_files_than_the_runtime_records_one_by_one_are_not_proved() {
-    assert_eq!(write(64), Ok(64));
-    assert!(matches!(write(65), Err(Stop::Unsupported(what)) if what.starts_with("large_output ")));
+fn more_files_than_the_runtime_records_one_by_one_are_one_tree() {
+    assert_eq!(write(64, b"").len(), 64);
+    let many = write(65, b"");
+    assert_eq!(many.iter().map(|c| c.get("command").unwrap().as_str().unwrap()).collect::<Vec<_>>(), ["writeTree"]);
+}
+
+/// Nobody made this reference from the bytes: the file is as the run found it.
+#[test]
+fn a_file_that_the_run_did_not_change_keeps_its_reference() {
+    let mut nodes = Nodes::default();
+    let page = CasNode { bytes: vec![7; 4096], links: vec![] };
+    let page_hash = cas_node_hash(&page.bytes, &[]);
+    let manifest = CasNode { bytes: format!("{{\"byteLength\":3,\"depth\":0,\"pageSize\":4096,\"treeRoot\":\"{}\",\"v\":1}}", hex(&page_hash)).into_bytes(), links: vec![page_hash] };
+    let paged = cas_node_hash(&manifest.bytes, &manifest.links);
+    // One leaf of more than 64 KiB is a blob too, and not the one that these bytes are stored as
+    let leaf = CasNode { bytes: vec![1; 70_000], links: vec![] };
+    let blob = cas_node_hash(&leaf.bytes, &[]);
+    assert_ne!(blob, blob_dag_hash(&leaf.bytes));
+    for (hash, node) in [(page_hash, page), (paged, manifest), (blob, leaf)] {
+        nodes.insert(hash, node);
+    }
+    let nodes = Rc::new(nodes);
+    let mut vfs = Vfs::new(DriveWitness::default(), Vec::new(), false, 0);
+    vfs.write_file_shared("/mnt/a", Stored::pages(&nodes, &cas_ref(&paged), None).unwrap().into(), true, None).unwrap();
+    vfs.write_file_shared("/mnt/b", Stored::blob(&nodes, blob).unwrap().into(), true, None).unwrap();
+    let said = Json::Array(vfs.staged_commands(true).unwrap()).canonical_string();
+    assert!(said.contains(&format!("\"pageRoot\":\"{}\"", cas_ref(&paged))) && said.contains(&format!("\"casRef\":\"{}\"", cas_ref(&blob))), "{said}");
+}
+
+#[test]
+fn an_output_that_is_too_large_by_reference_is_not_proved() {
+    // The files that the case makes and deletes are in its witness: as directories, a command for each stays
+    refused("many-deletes", &["x0000a/", "d4509a/"], |_| {}, "large_output (more than 64 KiB");
+    let output = |args: &[&str]| run("much-output", args, |_| {});
+    assert!(output(&["b9990", "b9990", "b9990", "b9990"]).is_ok());
+    assert!(output(&["b9990", "b9990", "b9990", "b9990", "e9990"]).is_ok());
+    refused("much-output", &["b9990", "b9990", "b9990", "b9990", "b9990"], |_| {}, "large_output (more than 4 MiB");
+}
+
+/// A reference is of the bytes that the run has: one other byte in one file is another tree.
+#[test]
+fn an_output_by_reference_is_of_its_bytes() {
+    assert_eq!(write(65, b"b"), write(65, b"b"));
+    assert_ne!(write(65, b"b"), write(65, b"c"));
 }
 
 /// The shared case `drive-blobs`: files stored by reference and one in pages, with times that a program gave them.
