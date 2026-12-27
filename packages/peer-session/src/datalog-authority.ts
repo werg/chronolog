@@ -4251,14 +4251,16 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
      * give (`capability`).
      */
     const opens = (target: string): AuthorityRejected | null => {
-      const open: AuthorityState = { ...state, isCut: t => t !== target && state.isCut(t) }, given = new Map<string, Set<string>>()
+      const open: AuthorityState = { ...state, isCut: t => t !== target && state.isCut(t) }, given = new Map<string, Set<string>>(), ends = new Map<string, number>()
       for (const g of next.grants.values()) {
         const cohort = isSomebody(g.subject) ? directCohort(g.role, g.target) : g.subject === SIGNED_IN && g.target === PAGE ? UNNAMED : g.subject, caps = given.get(cohort) ?? new Set()
         for (const cap of state.roleCaps(g.role) ?? []) if (isRuntimeCapability(cap)) caps.add(cap)
         given.set(cohort, caps)
+        // (a role that people were given one by one has no end of its own: it is theirs until the last of them had it)
+        ends.set(cohort, Math.max(ends.get(cohort) ?? 0, isSomebody(g.subject) ? g.untilMs ?? NEVER : NEVER))
       }
       for (const [cohort, caps] of given) for (const cap of caps) {
-        const until = cohortUntil(open, cohort, [cap], target)
+        const until = Math.min(ends.get(cohort)!, cohortUntil(open, cohort, [cap], target))
         if (until < at || until <= cohortUntil(state, cohort, [cap], target)) continue
         const what = `lifting the cut on ${target} gives ${cap} there to all who have it above, and`
         const refused = need(cap, target, what) ?? (rightUntil(state, me, cap, target) >= until || (byQuorum && gated.includes(cap)) ? null : reject(refusal(cap, target), `${what} needs it there for as long`))
@@ -5605,10 +5607,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         }
       }
     }
-    // Everybody signed in has something on the page that whoever has a role there of their own hasn't (`naming`). By losing the last one they get it
+    // Everybody signed in has something on the page that whoever has a role there of their own hasn't (`naming`). By losing the last one they get it.
+    // A job never signs in
     const named = (subject: string): boolean => [...state.directOf(subject)].some(([cohort]) => { const g = directGrant(cohort); return g?.target === PAGE && next.grants.has(grantKey(subject, g.role, PAGE)) }) ||
       [...keysChanged(regs.grants, next.grants)].some(key => { const g = next.grants.get(key); return g?.subject === subject && g.target === PAGE })
-    for (const subject of unnamed) if (!named(subject)) for (const [cap, until] of state.subjectCapsOn(SIGNED_IN, PAGE)) {
+    for (const subject of unnamed) if (!named(subject) && !next.worksFor.has(subject)) for (const [cap, until] of state.subjectCapsOn(SIGNED_IN, PAGE)) {
       if (at > until || rightUntil(state, subject, cap, PAGE) >= until || (!isRuntimeCapability(cap) && holds('govern', PAGE))) continue
       const what = `taking the last role on the page from ${subject}, who then has what everybody signed in has,`
       const refused = need(cap, PAGE, what) ?? (rightUntil(state, me, cap, PAGE) >= until ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap} for as long as they have it`))
@@ -6020,6 +6023,15 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       const attested = !trustsSignIn(next) ? undefined : next.settledJoins.has(d) ? next.accounts.get(d) : regs.joinRequests.get(d)?.accountId
       if (attested !== undefined && key === accountSubject(attested)) continue
       return refuseAfter('AUTHORITY_QUORUM_REQUIRED', `this would make device ${d.slice(0, 16)} an approver of the page's quorum (${key}): propose it`)
+    }
+    // Whoever redeems an invitation comes in by themselves: whether it makes them an approver is decided when it is made, or when its role gets that
+    const { approvers } = next.quorum, holding = (typeof approvers === 'string' ? [approvers] : approvers).filter(name => name.startsWith('holders:')).map(name => name.slice(8))
+    const votes = (r: AuthorityRegisters, id: string): boolean => {
+      const inv = r.invites.get(id), caps = inv === undefined || inv.revoked ? undefined : authorityStateOf(genesis, r).roleCaps(inv.role)
+      return caps !== undefined && holding.some(cap => caps.includes(cap))
+    }
+    if (holding.length > 0) for (const id of next.invites.keys()) if (votes(next, id) && !votes(regs, id)) {
+      return refuseAfter('AUTHORITY_QUORUM_REQUIRED', "this invitation would make whoever redeems it an approver of the page's quorum: propose it")
     }
     // Nor does a person become one, whether their devices count already or they have none here yet: what the sign-in says is only whose device it is.
     // Whoever comes in by their own sign-in gets what all get by it. Nor does anybody stay one for longer

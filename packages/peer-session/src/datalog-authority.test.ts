@@ -1473,6 +1473,23 @@ describe('quorum governance', () => {
     expectReplayAgrees(s)
   })
 
+  it('makes an invitation that gives a voice only by a vote, and then lets it in', () => {
+    const issuer = createLogIdentity(), s = org({ trustedIssuers: [issuer.publicKeyHex] }), key = createLogIdentity(), friend = createLogIdentity(), inviteId = inviteIdOf(key.publicKeyHex)
+    const invite = (role: string, by = key): AuthorityAssertion => ({ relation: 'invite', publicKeyHex: by.publicKeyHex, role, maxUses: 1, expiresAtMs: 900_000 })
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:admit' } }]).ok).toBe(true)
+    // One admin would redeem it with a second account of their own, signing in by the same fact
+    expect(s.submit(s.a1, [invite('admin')])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    expect(s.submit(s.a1, [invite('writer', createLogIdentity())]).ok).toBe(true)
+    expect(s.endorse(s.b, s.propose(s.a1, [invite('admin')], 505).id).ok).toBe(true)
+    const at = { issuedAtMs: 1_000, expiresAtMs: 61_000 }, accountId = 'acct:friend'
+    expect(s.submit(friend, [
+      { relation: 'join', accountId, issuerHex: issuer.publicKeyHex, ...at, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: friend.publicKeyHex, accountId, ...at }) },
+      { relation: 'redeem', inviteId, signatureHex: signInviteRedeem(key.signingSeed, { logId: LOG, inviteId, deviceHex: friend.publicKeyHex }) },
+    ]).ok).toBe(true)
+    expect(s.approvers()).toContain('acct:acct:friend')
+    expectReplayAgrees(s)
+  })
+
   it('makes no device an approver of an account outside a proposal, except its own attested sign-in', () => {
     const s = org()
     // The approvers are a group: the owner's, a's and b's accounts, and v, y and z, who have no device yet
@@ -1953,6 +1970,12 @@ describe('grants, cuts and seals', () => {
     // What everybody signed in has on the page is kept back too
     expect(s.submit(s.owner, [revokeGrant(pidOf(dan), 'writer'), { ...lift, inherit: false }]).ok).toBe(true)
     expect(s.submit(head, [lift])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // What the others have until noon takes having it until noon
+    expect(s.submit(s.owner, [grant(pidOf(dan), 'writer', PAGE, 5_000), revokeGrant(SIGNED_IN, 'writer'), grant(pidOf(head), 'writer', vault, 4_000)]).ok).toBe(true)
+    expect(s.submit(head, [lift])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(s.owner, [grant(pidOf(head), 'writer', vault, 5_000)]).ok).toBe(true)
+    expect(s.submit(head, [lift]).ok).toBe(true)
+    expect(s.submit(s.owner, [grant(SIGNED_IN, 'writer'), revokeGrant(pidOf(head), 'writer', vault), revokeGrant(pidOf(dan), 'writer'), { ...lift, inherit: false }]).ok).toBe(true)
     // A cut that keeps nothing back from anybody is the head's to lift
     expect(s.submit(s.owner, [lift, revokeGrant(SIGNED_IN, 'writer')]).ok).toBe(true)
     expect(s.submit(head, [{ ...lift, inherit: false }, lift]).ok).toBe(true)
@@ -2006,6 +2029,9 @@ describe('grants, cuts and seals', () => {
     expect(s.can(dan, 'write')).toBe(false)
     expect(s.submit(s.owner, [revokeGrant(account('acct:dan'), 'helper')]).ok).toBe(true)
     expect(s.can(dan, 'write')).toBe(true)
+    // A job has nothing by signing in, and so gets nothing
+    expect(s.submit(s.owner, [{ relation: 'responsible', job: 'acct:job', person: 'acct:dan' }, grant(account('acct:job'), 'reader')]).ok).toBe(true)
+    expect(s.submit(helper, [revokeGrant(account('acct:job'), 'reader')]).ok).toBe(true)
   })
 
   it('protects the creator\'s owner grant: a co-owner may not touch it, the creator may', () => {

@@ -602,6 +602,7 @@ not write there. The same goes for any change that would leave too few. What rem
 
 **Letting people in.** Where the approvers are `@signed-in` or `holders:<cap>`, letting somebody in by hand gives them a voice, so it takes a decision. Signing in does not. Where they are a group or a list of names, neither does. Making an account an approver by a grant or a group takes one in any case, also before they have a
 device here, and once their time has ended also to bring them back.
+An invitation to a role that gives a voice takes it when it is made, and not when it is redeemed.
 
 #### Who confirms accounts
 
