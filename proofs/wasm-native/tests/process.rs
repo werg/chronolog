@@ -7,7 +7,7 @@ use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
+    machine::{ALONE, CLAIMED, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
     stated,
     system::System,
 };
@@ -458,6 +458,51 @@ fn a_turn_ends_where_it_is_over() {
     }
     println!("{others} of them give another name");
     assert!(others > 0);
+}
+
+/// A run that was told that another proof holds has the name that the reference gives it, and says to whoever folds that proof into its own what has to be in it. By itself it says something that nobody has checked,
+/// and has no proof.
+#[test]
+fn a_proof_in_a_run_is_for_who_folds_it() {
+    let journal = |n: u32| {
+        wat::parse_str(format!(
+            r#"(module
+              (import "chronolog_proc" "zk_verify" (func $holds (param i32 i32 i32 i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1) (data (i32.const 3) "{}") (data (i32.const 101) "{}")
+              (func (export "_start")
+                (if (i32.ne (call $holds (i32.const 200) (i32.const 5) (i32.const 3) (i32.const {n}) (i32.const 101)) (i32.const 1)) (then (call $exit (i32.const 9))))
+                (call $exit (call $holds (i32.const 200) (i32.const 5) (i32.const 3) (i32.const {n}) (i32.const 101)))))"#,
+            "N".repeat(32) + &"b".repeat(32),
+            "I".repeat(32),
+        ))
+        .unwrap()
+    };
+    let of = || Invocation { by: [b'b'; 32], proven: Some(|_, _, _| true), ..asked() };
+    let module = journal(32);
+    let theirs = exec::run(of(), &module).unwrap();
+    assert!(format!("{:?}", theirs.result.outcome).contains('1'));
+    let program = program(&module, &of());
+    let run = program.run(&request_of(&module, of()), MOST).unwrap();
+    assert_eq!(lower::output(&run.shown, 0), theirs.stated.names.run);
+    // Once for each time that it asked
+    let word = |c: u8| u64::from_le_bytes([c; 8]);
+    let [i, n] = [b'I', b'N'].map(word);
+    assert_eq!(run.claims, [[1, i, i, i, i, n, n, n, n]; 2]);
+    let used = chips().into_iter().zip(&run.logs).filter_map(|(c, log)| log.map(|_| c));
+    used.zip(run.columns()).for_each(|(c, t)| c.check(&t).unwrap());
+    assert_eq!(uneven(&program, &run), [CLAIMED].into());
+    assert_eq!(accepted(&program, &run), [Some(false); 2]);
+    assert!(stated::prove_process(&program, &module, of(), MOST, 1 << 24, rng()).is_err());
+    // Without the rows that say so, the system's line has nobody
+    let mut quiet = run.clone();
+    quiet.rows_of("claim").clear();
+    assert!(!fits(&program, &quiet));
+    assert!(accepted(&program, &quiet).iter().all(|a| *a != Some(true)));
+    // Who is told nothing of itself takes no proof, and one that says more than a run's name isn't of this kind
+    let none = |of: Invocation, module: &[u8]| stated::run_process(&self::program(module, &of), module, of, MOST).is_err();
+    assert!(none(Invocation { by: [0; 32], ..of() }, &module));
+    assert!(none(of(), &journal(64)));
 }
 
 /// Calls go as deep as the rules let them. From the last frame of all a call of the system has no proof, since it takes a frame itself here. One frame less and one more are as in the reference.

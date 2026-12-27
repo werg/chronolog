@@ -19,7 +19,7 @@ use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Ref
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
 use chronolog_wasm_lower::program::{ASKED, Border, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, MEMORY, MOST_ARGUMENTS, OWNER, OWNER_MASK};
-use runtime::{bear, bytes, enter, give, must, no, number, room, say, see};
+use runtime::{bear, bytes, claim, enter, give, must, no, number, room, say, see};
 
 const PAGE_SIZE: u64 = 65_536;
 const COPY_PAGE: usize = 4096;
@@ -392,6 +392,13 @@ enum Why {
 
 include!(concat!(env!("OUT_DIR"), "/job.rs"));
 
+/// The run has a proof of another one, if that is folded into its own. A run says so by its name, and nothing else counts as one here.
+fn proven(_: &[u8], journal: &[u8], image: &[u8; 32]) -> bool {
+    let Ok(name) = journal.try_into() else { return false };
+    claim(image, name);
+    true
+}
+
 #[no_mangle]
 pub extern "C" fn _start() {
     let mut facts = Facts(0);
@@ -400,7 +407,8 @@ pub extern "C" fn _start() {
     unsafe { LAST = known.len() as u32 };
     let ctx = Rc::new(CoreCtx { known, programs: Default::default(), counters: Default::default() });
     let asked = bytes(Space::Request, 8, number(Space::Request, 0));
-    let (inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());
+    let (mut inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());
+    inv.proven = Some(proven);
     drop(asked);
     // In place of a module stands its hash
     let root = |hash: &[u8]| Digest::try_from(hash).unwrap_or_else(|_| no());

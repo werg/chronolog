@@ -12,6 +12,8 @@ use crate::{
     float,
 };
 
+/// The tag of [`Run::claims`] on the bus.
+pub const CLAIMED: u64 = tag::CLAIM;
 /// What a tuple is about.
 mod tag {
     pub const STATE: u64 = 1; // pc, frame, time
@@ -27,6 +29,7 @@ mod tag {
     pub const GROWN_CHAIN: u64 = 12; // cell, of memory that wasn't there at first
     pub const BLIND: u64 = 13; // random numbers, from one shard to the next
     pub const BIRTH: u64 = 14; // the region that another begins as, that one, as of when, how often it was looked up
+    pub const CLAIM: u64 = 16; // what another proof has to show: of what kind, for whom, and the name of its run. Only a fold takes it
     pub const LINEAGE: u64 = 15; // the region that was born last, of those of its kind
 }
 
@@ -447,6 +450,15 @@ fn chip(class: Class) -> Chip {
             let mut m = Cpu::new(class, "go", 0);
             let (a, b) = (m.a(), m.b());
             m.go(a, b)
+        }
+        Claim => {
+            // Only the system has such lines, for whose words the lowest bits of the address are zero
+            let mut m = Cpu::new(class, "claim", 0);
+            let (kind, at) = (m.a(), m.b());
+            let words: Vec<Lin> = (0..8).map(|i| m.read(&at.shr(3) ^ i)).collect();
+            let what = [kind].into_iter().chain(words).collect();
+            m.c.flush(true, tag::CLAIM, &m.on, what);
+            m.on()
         }
         Bear => {
             // Only the system has such lines, and each region begins once
@@ -1218,6 +1230,9 @@ pub enum Lie {
 #[derive(Clone)]
 pub struct Run {
     pub shown: Shown,
+    /// What it takes from other proofs, in the order in which it asked: of what kind (1: as `zk_verify` takes them), four words of the image, and four of the name of the run that has to be shown. Each is a tuple
+    /// [`CLAIMED`] that nothing here takes, so that only a proof into which those others are folded holds.
+    pub claims: Vec<[u64; 9]>,
     pub steps: u64,
     /// What the time says that it cost.
     pub fuel: u64,
@@ -1576,6 +1591,7 @@ impl Passes for Program {
             } as u64;
         let mut reads: Vec<Vec<u64>> = units.iter().map(|u| vec![0; u.lines.len()]).collect();
         let mut shown = Shown::default();
+        let mut claims = vec![];
         let system = self.first.system.is_some();
         let mut unit = if system { 0 } else { units.len() - 1 };
         let begin = units[unit];
@@ -1922,6 +1938,13 @@ impl Passes for Program {
                         return Err(Stop::Trap("a line that there isn't".into()));
                     }
                 }
+                Class::Claim => {
+                    let (a, b) = (m.read(slot(i.a), now), m.read(slot(i.b), now + 1));
+                    let words: [[u64; 2]; 8] =
+                        std::array::from_fn(|i| m.read(b[0] >> 3 ^ i as u64, now + 2 + i as u64));
+                    row!(class, a, b, words.concat());
+                    claims.push(std::array::from_fn(|i| if i == 0 { a[0] } else { words[i - 1][0] }));
+                }
                 Class::Bear => {
                     let (a, b) = (m.read(slot(i.a), now), m.read(slot(i.b), now + 1));
                     let at = m.read(slot(k0 as u32), now + 2);
@@ -2026,7 +2049,7 @@ impl Passes for Program {
         let wanted = m.wanted();
         if quiet {
             let logs = vec![None; N_CHIPS];
-            return Ok((Run { shown, steps, fuel: now >> FUEL_BIT, rows, logs }, wanted));
+            return Ok((Run { shown, claims, steps, fuel: now >> FUEL_BIT, rows, logs }, wanted));
         }
         for (at, which, when) in std::mem::take(&mut m.begun) {
             let Birth { from, to, .. } = m.births[which];
@@ -2094,6 +2117,7 @@ impl Passes for Program {
             .collect();
         let run = Run {
             shown,
+            claims,
             steps,
             fuel: now >> FUEL_BIT,
             rows,

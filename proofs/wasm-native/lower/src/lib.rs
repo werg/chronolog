@@ -122,6 +122,8 @@ enum I {
     Blake(V, V, V),
     /// The region that begins at the second cell was the one at the first when it was then: [`Class::Bear`].
     Bear(V, V, V),
+    /// Of what kind, and where the eight words begin that say what another proof shows: [`Class::Claim`].
+    Claim(V, V),
     Fuel(u64),
     /// The same, by what a register has.
     Pay(V),
@@ -167,6 +169,7 @@ impl I {
             | I::Float(_, _, _, a, b)
             | I::Show(a, b)
             | I::Sha(a, b)
+            | I::Claim(a, b)
             | I::Store { a, v: b, .. } => {
                 f(a);
                 f(b);
@@ -2274,6 +2277,10 @@ impl Out {
                 );
                 self.put(Class::Bear, a, 0, b, [c as u64, 0, 0]);
             }
+            I::Claim(a, b) => {
+                let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
+                self.put(Class::Claim, a, 0, b, [0; 3]);
+            }
             I::Show(a, b) => {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Show, a, 0, b, [0; 3]);
@@ -2841,6 +2848,14 @@ fn system_import(name: &str, place: Place) -> Option<Fun> {
                 });
                 f.i(I::Bear(from, to, R(at)));
             }
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        // claim(kind, at, _, _): there is another proof, which shows these 64 bytes. Nobody checks that here
+        "deflate_raw" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let words = f.alu(Alu::Add, true, R(1), K(place.memory));
+            f.i(I::Claim(R(0), words));
             f.mov(0, K(0));
             f.end(End::Return);
         }

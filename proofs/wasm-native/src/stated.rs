@@ -258,6 +258,9 @@ pub fn prove_process(
 ) -> Result<Proof, Error> {
     let open = of.salt == [0; 32];
     let (run, name) = run_process(program, module, of, max_steps)?;
+    if !run.claims.is_empty() {
+        return Err("a run that takes other proofs has one only with them folded into it".into());
+    }
     Ok(Proof {
         run: name,
         program: None,
