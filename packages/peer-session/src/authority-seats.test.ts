@@ -1,13 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import {
-  ANYONE, NEVER, NOT_HELD, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, UNNAMED,
-  OWN_CAPABILITIES, RUNTIME_CAPABILITIES, accountSubject, can, cohortUntil, cohortsOf, directCohort, jobCohort, passStands, secretCounts,
-} from '@chronolog/authority'
+import { ANYONE, NEVER, NOT_HELD, PAGE, SIGNED_IN, STANDARD_ROLES_REF, UNNAMED, OWN_CAPABILITIES, RUNTIME_CAPABILITIES, accountSubject, directCohort, jobCohort, passStands, secretCounts } from '@chronolog/authority'
+import { RIGHTS_REF } from '@chronolog/authority/rights'
+import { actsAs, can, cohortUntil, cohortsOf } from './authority-rights.js'
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { memberLasting } from '@chronolog/crypto'
 import { checkRight } from '@chronolog/state-tree/rights'
 import {
-  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, isMember, memberIndex, seatDevices,
+  AuthorityRegisters, admitAs, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, isMember, memberIndex, withheldFrom, seatDevices,
   signInviteRedeem, inviteAccountDigest, inviteIdOf, type AuthorityAssertion, type AuthorityGenesis,
 } from './datalog-authority.js'
 import { HOUR, MIN, START, LOG, grant, revoke, member, STAYS, secretOf, nextOf, commitmentTo, pid, lend, accept, responsible, only, page, type Page, expectReplay } from './authority-page.fixture.js'
@@ -40,7 +39,7 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
   // The same rows whether the index of members was kept or is made from the registers alone
   const read = AuthorityRegisters.fromRecord(regs.toRecord()), fresh = authorityStateOf(p.genesis, read)
   for (const device of devices) {
-    const who = pid(device), account = state.accountOf(who), person = account !== undefined ? `acct:${account}` : who
+    const who = pid(device), account = regs.accounts.get(device.id), person = account !== undefined ? `acct:${account}` : who
     const job = account !== undefined && regs.worksFor.has(person)
     const lender = regs.worksFor.get(job ? person : who)
     if (lender !== undefined) {
@@ -57,15 +56,15 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
         const all = caps.every(cap => can(state, who, cap, target, t))
         expect(caps.every(cap => can(fresh, who, cap, target, t))).toBe(all)
         // One cohort has to give all of what is asked for; for a single capability that is `can` itself
-        const kept = caps.some(cap => state.withheld(who)?.has(cap) === true)
-        const one = (job ? (state.isRevoked(who) || state.isBanned(who) ? [] : [[jobCohort(account), NEVER] as const]) : cohortsOf(state, who)).some(([c, end]) => t <= Math.min(end, cohortUntil(state, c, caps, target)))
+        const kept = caps.some(cap => withheldFrom(regs, who)?.has(cap) === true)
+        const one = (job ? (actsAs(state, who) === null ? [] : [[jobCohort(account), NEVER] as const]) : cohortsOf(state, who)).some(([c, end]) => t <= Math.min(end, cohortUntil(state, c, caps, target)))
         // What waits for more than a host's word its person has, and the slot of the key says that it isn't confirmed
         if (kept) expect(all).toBe(false)
         else if (caps.length === 1) expect(one).toBe(all)
         else if (one) expect(all).toBe(true)
         const rows = byRows(regs, name, person, t)
         // A removed or banned key acts as nobody, also where any key at all may do something
-        if (!state.isRevoked(who) && !state.isBanned(who) && cohortsOf(state, who).length > 0) expect([name, t - at, rows >= t / MIN]).toEqual([name, t - at, one])
+        if (actsAs(state, who) !== null && cohortsOf(state, who).length > 0) expect([name, t - at, rows >= t / MIN]).toEqual([name, t - at, one])
       }
     }
   }
@@ -133,7 +132,7 @@ describe('seats and audiences', () => {
           switch (next(25)) {
             case 19: case 20: return ['lend', p.submit(pick([p.owner, device]), lend(pick(workers), pick(accounts), [pick(roles), pick(targets), end()]))]
             case 21: return own('job', responsible(pick(jobs), next(5) === 0 ? undefined : pick(accounts)))
-            case 22: case 23: return ['accept', p.submit(device, only(accept(pick(workers), pick(jobs), p.state().accountOf(pid(device)) ?? 'ann')))]
+            case 22: case 23: return ['accept', p.submit(device, only(accept(pick(workers), pick(jobs), p.regs().accounts.get(device.id) ?? 'ann')))]
             case 24: { const key = pick(workers); return pick([
               () => ['join', p.join(key, pick(accounts))] as const,
               () => own('admit', ...admitAs(key.publicKeyHex, pick(roles), next(2) === 0 ? pick(accounts) : undefined)),
@@ -170,7 +169,7 @@ describe('seats and audiences', () => {
       expectReplay(p)
       // What somebody shows holds under the root, and no more than that
       for (const device of everybody) {
-        const who = pid(device), account = p.state().accountOf(who), person = account !== undefined ? `acct:${account}` : who
+        const who = pid(device), account = p.regs().accounts.get(device.id), person = account !== undefined ? `acct:${account}` : who
         for (const name of p.regs().audiences.keys()) {
           const until = byRows(p.regs(), name, person, p.now())
           const shown = seatDevices(p.regs(), person).includes(who) ? tree.show(name, person, who, p.now()) : null
@@ -524,13 +523,13 @@ describe('what a change writes', () => {
   const measure = (n: number) => {
     const owner = createLogIdentity(), logId = n.toString(16).padStart(64, 'c')
     const genesis: AuthorityGenesis = {
-      logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
+      logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', rights: RIGHTS_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
       grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
     }
     let regs = AuthorityRegisters.initial(genesis), at = START, from = performance.now()
     const apply = (assertions: AuthorityAssertion[]) => {
       at += MIN
-      const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), createAuthorityEntry({ logId, author: owner, authorTimeMs: at, assertions }).said, at)
+      const res = applyAuthorityEntry(genesis, regs, createAuthorityEntry({ logId, author: owner, authorTimeMs: at, assertions }).said, at)
       if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
       return res.registers
     }

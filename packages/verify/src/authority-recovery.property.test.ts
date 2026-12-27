@@ -1,10 +1,10 @@
+import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { combineShares } from '@chronolog/crypto/shamir'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,
-  STANDARD_AUTHORITY_RULES_REF,
   QUICKJS_INTERPRETER_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
@@ -12,7 +12,6 @@ import {
   createAuthorityEntry,
   createLogIdentity,
   capable,
-  evaluateAuthority,
   groupAdmits,
   replayAuthority,
   signJoinAttestation,
@@ -101,7 +100,7 @@ describe('guardian recovery (Layer 3)', () => {
       // With an account, the owner's guardians recover it: only a device signed in as it asks
       const genesis: AuthorityGenesis = {
         logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),
-        authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants: [],
+        rights: RIGHTS_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants: [],
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)
@@ -110,7 +109,7 @@ describe('guardian recovery (Layer 3)', () => {
       const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]): string => {
         const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: t, assertions })
         const before = regs
-        const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
+        const res = applyAuthorityEntry(genesis, regs, fact.said, t)
         if (!res.ok) {
           expect(regs).toBe(before)
           return res.code

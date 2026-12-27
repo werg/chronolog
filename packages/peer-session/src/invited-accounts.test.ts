@@ -1,4 +1,6 @@
-import { capsOf, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES, STANDARD_ROLES_REF, type RoleDefinition } from '@chronolog/authority'
+import { PAGE, SIGNED_IN, STANDARD_ROLES, STANDARD_ROLES_REF, type RoleDefinition } from '@chronolog/authority'
+import { RIGHTS_REF } from '@chronolog/authority/rights'
+import { capsOf } from './authority-rights.js'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import {
@@ -10,7 +12,6 @@ import {
   authorityStateOf,
   createAuthorityEntry,
   deviceSubjectOf,
-  evaluationOf,
   type GenesisGrant,
   guestStanding,
   inviteAccountDigest,
@@ -38,7 +39,7 @@ const taken = (subject: string, role: string): AuthorityAssertion => ({ relation
 function page(grants: GenesisGrant[] = EVERYBODY_WRITES) {
   const issuer = createLogIdentity(), owner = createLogIdentity()
   const genesis: AuthorityGenesis = {
-    logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants,
+    logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', rights: RIGHTS_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants,
     trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis), now = 1_000
@@ -46,7 +47,7 @@ function page(grants: GenesisGrant[] = EVERYBODY_WRITES) {
   const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]): string => {
     now += 1
     const fact = createAuthorityEntry({ logId: LOG, author, authorTimeMs: now, assertions })
-    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), fact.said, now)
+    const res = applyAuthorityEntry(genesis, regs, fact.said, now)
     if (!res.ok) return res.code
     regs = res.registers
     history.push({ entry: fact.said, timeMs: now })

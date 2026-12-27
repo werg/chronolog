@@ -164,6 +164,8 @@ assert.deepEqual(entriesLoadedTooEarly(root, [bundled.metafile, browserBundled.m
 // The approval window has its own: it is a page by itself, on another origin, that loads no other entry
 const mldsaCopies = Object.entries(runtimeModules)
   .filter(([path, mod]) => path !== 'approval-window.mjs' && mod.inputs.includes('packages/protocol/src/mldsa65-wasm.ts')).map(([path]) => path)
+const rightsCopies = Object.entries(runtimeModules).filter(([path, mod]) => path !== 'approval-window.mjs' && mod.inputs.includes('packages/authority/src/rights-wasm.ts')).map(([path]) => path)
+assert(rightsCopies.length === 1, `The session artifact must embed the rights module once, found ${rightsCopies.length}: ${rightsCopies.join(', ')}`)
 assert(mldsaCopies.length === 1, `The session artifact must embed ML-DSA-65 once, found ${mldsaCopies.length}: ${mldsaCopies.join(', ')}`)
 
 // Include compiled sqlite-cas.wasm + manifest for zero-node-gyp deterministic SQLite-CAS in Node, Browser & Cloudflare Workers!

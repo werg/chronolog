@@ -1,9 +1,9 @@
 # The rule language
 
-`@chronolog/datalog` ([packages/datalog/src](../packages/datalog/src/index.ts)) is a small Datalog: rules say which rows follow from others. Who may do what in a log is written in it
-([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md)): the standard rules are [`standard-authority.ts`](../packages/datalog/src/standard-authority.ts), and a page may bind rules of its own (`authority_rules`).
+`@chronolog/datalog` ([packages/datalog/src](../packages/datalog/src/index.ts)) is a small Datalog: rules say which rows follow from others. It is for tables derived by rules
+([DERIVED_TABLES.md](DERIVED_TABLES.md)). Who may do what in a log is not written in it ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md)).
 
-- **What rules come to is a function of the rows given,** whatever came first and whatever was taken back on the way. Every device has the same rows, so rights need no vote.
+- **What rules come to is a function of the rows given,** whatever came first and whatever was taken back on the way. So devices with the same rows come to the same.
 - **Every program ends.** One that might not is refused before it runs.
 - **There is one engine** (`IncrementalDatalogViews`). It keeps what is derived up with what changes. Beside it stands `evaluateReference`, a few lines that say what a program means by trying everything again until nothing new comes. No product calls it:
   tests compare the engine with it.
@@ -66,7 +66,7 @@ Nesting goes 256 deep at most (`MAX_PARSE_DEPTH`), on every device. Rules ask th
 (`procs/*`) and every name that fits it are one place, and an arrow within one place is a circle (`CircleError`, which names it).
 
 **`ingress`.** Such a relation, and whatever it is made of, can't have a rule for which a small change means a walk through a whole relation: atoms that share no variable (`CARTESIAN_JOIN`), a `not` with an open argument (`UNKEYED_NEGATION`), an aggregate over all of a
-relation (`SCANNING_AGGREGATE`), or a window that slides with the time instead of a `bucket` (`UNBOUNDED_WINDOW_SCAN`). `ingressValid` and `ingressViolations` say so, and the rights of a log refuse rules that aren't.
+relation (`SCANNING_AGGREGATE`), or a window that slides with the time instead of a `bucket` (`UNBOUNDED_WINDOW_SCAN`). `ingressValid` and `ingressViolations` say so.
 
 ## How it is kept up
 
@@ -87,5 +87,4 @@ two devices agree on, the rows that a change adds and takes away and the rows th
 
 - [`datalog.test.ts`](../packages/datalog/src/datalog.test.ts): the language, every refusal, layers and circles, and that the work of a change goes by the change.
 - [`datalog-incremental-differential.test.ts`](../packages/verify/src/datalog-incremental-differential.test.ts): random programs with random changes, after each of which the engine has exactly the rows of `evaluateReference`.
-- [`authority-incremental.property.test.ts`](../packages/verify/src/authority-incremental.property.test.ts): the same for the rights of a log.
 - `npx tsx bench/datalog.bench.ts`: what rights and tables cost.

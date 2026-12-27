@@ -1,5 +1,6 @@
 /** Who is in here because another log has them in an audience (docs/SHOWN.md §1): both authorities as folds, and between them only signed roots and rows. */
-import { can, fromSubject, PAGE } from '@chronolog/authority'
+import { fromSubject, PAGE } from '@chronolog/authority'
+import { can } from './authority-rights.js'
 import { bytesToHex, compareBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { ShownRow } from '@chronolog/kernel'
 import { pathsOf, sourceValue, wordValues, type SourceRule } from '@chronolog/state-tree/shown'

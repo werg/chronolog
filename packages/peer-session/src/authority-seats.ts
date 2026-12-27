@@ -4,15 +4,17 @@
  * what those lead to; an audience's row has, for each cohort, until when it leads there. So a role
  * for a group of any size, a cut or a changed role writes audience rows and nobody's seat.
  *
- * Both follow from the authority state the evaluator reads, before a fact and after it, by the
- * evaluator's own `cohortsOf` and `cohortUntil`: there is no second rule for who may do what.
+ * Both follow from the rows that rights are judged by, before a fact and after it, by the
+ * `cohortsOf` and `cohortUntil` of `authority-rights.ts`: there is no second rule for who may do what.
  */
 import {
-  ACCOUNT_COHORT, AGENT_COHORT, ANYONE, COHORT_BITS, MAX_LEFT, MAX_SLOTS, MINUTE, NEVER, NOT_HELD, PAGE, SIGNED_IN, UNNAMED, UNNAMED_COHORT, actsAs, cohortsOf, cohortUntil, directGrant, endMinute,
-  isSomebody, jobCohort, jobOf, startMinute, type AuthorityFacts, type AuthorityState, type LeftSeats, type RoleDefinition,
+  ACCOUNT_COHORT, AGENT_COHORT, ANYONE, COHORT_BITS, MAX_LEFT, MAX_SLOTS, MINUTE, NEVER, NOT_HELD, PAGE, SIGNED_IN, UNNAMED, UNNAMED_COHORT, directGrant, endMinute,
+  isSomebody, jobCohort, jobOf, startMinute, type LeftSeats, type RoleDefinition,
 } from '@chronolog/authority'
 import { memberCommitment, vacantSeat } from '@chronolog/crypto'
 import type { Members } from './authority-members.js'
+import { cohortsOf, cohortUntil, type AuthorityState } from './authority-rights.js'
+import { isAgentAccount } from './datalog-authority.js'
 
 /** A lockbox of a group that begins like this has one of a person's secrets (`SeatSecrets`): its digest in their seat follows. */
 export const SEAT_GROUP = 'seat:'
@@ -85,7 +87,9 @@ export function numberCohorts(cohorts: Map<string, CohortRegister>, names: Itera
 
 /** The keys on one side of a fact. */
 export interface SeatSide {
-  readonly state: Pick<AuthorityFacts, 'accountOf' | 'devicesOf' | 'isRevoked' | 'isBanned'>
+  /** The keys of an account, and whom a key acts as; null: it was removed or banned. */
+  readonly devicesOf: (account: string) => readonly string[]
+  readonly actsAs: (device: string) => string | null
   /** Whether a key belongs to the page: it joined, or a list names it. */
   readonly knows: (device: string) => boolean
   /** Whether nothing but a host's word stands behind a key. Its seat says so. */
@@ -93,9 +97,9 @@ export interface SeatSide {
 }
 
 /** The keys a person acts with, those removed or banned left out. */
-export function liveDevices({ state, knows }: SeatSide, who: string): readonly string[] {
-  const keys = who.startsWith('acct:') ? state.devicesOf(who.slice(5)) : who.startsWith('pid:') && knows(who) ? [who] : []
-  return keys.filter(device => actsAs(state, device) === who).sort()
+export function liveDevices({ devicesOf, actsAs, knows }: SeatSide, who: string): readonly string[] {
+  const keys = who.startsWith('acct:') ? devicesOf(who) : who.startsWith('pid:') && knows(who) ? [who] : []
+  return keys.filter(device => actsAs(device) === who).sort()
 }
 
 /** The digests of the secrets somebody's device sent. */
@@ -180,14 +184,14 @@ export function settleSeats(next: SeatRegisters, before: SeatSide, after: SeatSi
 /** The cohorts somebody is in themselves that have not ended; the latest end where one is there twice. */
 function ownCohorts(numbers: ReadonlyMap<string, CohortRegister>, state: AuthorityState, who: string, atMs: number): CohortEnds {
   // A job has one cohort, its own: what its person and its grants give it is worked out in the audiences' rows
-  if (who.startsWith('acct:') && state.worksFor(who) !== undefined) return [[numbers.get(jobCohort(who.slice(5)))!.number, endMinute(NEVER)]]
+  if (who.startsWith('acct:') && state.regs.worksFor.has(who)) return [[numbers.get(jobCohort(who.slice(5)))!.number, endMinute(NEVER)]]
   const out = new Map<number, number>()
   const put = (cohort: string, until: number): void => {
     const { number } = numbers.get(cohort)!
     out.set(number, Math.max(endMinute(until), out.get(number) ?? NOT_HELD))
   }
   for (const [cohort, until] of cohortsOf(state, who)) if (cohort !== ANYONE && !isSomebody(cohort) && until >= atMs) put(cohort, until)
-  if (who.startsWith('acct:') && state.accountKind?.(who.slice(5)) === 'agent') put(AGENTS, NEVER)
+  if (who.startsWith('acct:') && isAgentAccount(state.regs, who.slice(5))) put(AGENTS, NEVER)
   return [...out].sort(byNumber)
 }
 
@@ -241,7 +245,7 @@ function leftAfter(old: LeftSeats | undefined, gone: readonly number[], atMs: nu
 
 type Answer = Omit<AudienceRegister, 'lost' | 'left'>
 
-/** Until when each of `among` leads to `question`, asked of the evaluator. */
+/** Until when each of `among` leads to `question`, by the rows. */
 function answer(numbers: ReadonlyMap<string, CohortRegister>, among: readonly string[], state: AuthorityState, { caps, target }: AudienceQuestion, now: number): Answer {
   const until = (cohort: string): number => {
     const ms = cohortUntil(state, cohort, caps, target)
