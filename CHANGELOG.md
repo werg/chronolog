@@ -25,7 +25,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking:** the empty text at the top of a topic is the runner's, and a program that asks for it fails. `BatchProgram.follows` takes what the program before says of itself (`amounts` and `below`) instead of `amounts`,
   and `BatchAbout` has `functions` and `below`.
 - **Drafts: writes that are still open** ([DRAFTS.md](docs/DRAFTS.md)). `app.draft({ updates })` shows the others at once what somebody types, drags or draws; `amend` changes it, and it becomes one signed entry
-  when it ends, by itself or with `end()`. `app.drafts.view()` is the state with everybody's drafts in it. The entry takes over what ran for its draft.
+  when it ends, by itself or with `end()`. `app.drafts.query` and `list` are the state with everybody's drafts in it. The entry takes over what ran for its draft.
 - **A program that is started again is there at once, for everybody.** The first step of a resident process is [asked for without the time and the id](docs/WASI_PROCESSES.md#a-start-that-everybody-shares), so that
   equal starts are one run, on one device and between devices. A program that looks at either while it starts runs again with the real ones.
 - **Breaking: the steps of a process take `elapsedMs`**, the time since it started, for its monotonic clock and its waits. A step from a checkpoint without it
