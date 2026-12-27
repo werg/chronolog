@@ -12,7 +12,8 @@ import { connectLogApplication, LOG_OWNER_PROTOCOL, serveLogApplication } from '
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { decodeLogValue } from './log-wire.js'
 import { LogStoreKeys, decodeRecord, encodeRecord } from './log-session-storage.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /**
  * Two builds understand each other or say that they do not (`CHRONOLOG_PROTOCOL`): over HTTP, over the signal stream, between a tab and its Worker,

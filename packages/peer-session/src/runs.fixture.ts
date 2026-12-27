@@ -6,7 +6,8 @@ import { expect, onTestFinished } from 'vitest'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import { LogApplicationSession, type OpenLogApplicationOptions } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
-import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { EDITOR } from './source-editor.fixture.js'
 
 /** Numbers from 0 to 1 that follow from `seed`. */

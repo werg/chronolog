@@ -8,7 +8,8 @@ import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
 import { LogEntrance } from './log-entrance.js'
-import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 export const SLACK = 200
 const open: LogApplicationSession[] = [], services: LogService[] = []

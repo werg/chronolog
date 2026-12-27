@@ -7,17 +7,8 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { DomainFoldEngine, type AuthorityOracle, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import {
-  LogService,
-  LogSession,
-  admitPrincipal,
-  genesisLogId,
-  createLog,
-  createLogIdentity,
-  familyRootOf,
-  type DomainLogGenesis,
-  type LogPrincipalIdentity,
-} from './log-session.js'
+import { LogSession, admitPrincipal, genesisLogId, createLog, createLogIdentity, familyRootOf, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'

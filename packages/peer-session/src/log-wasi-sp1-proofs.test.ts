@@ -12,7 +12,8 @@ import {
 import { scenarioStore, type Case } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag } from '@chronolog/records'
 import { createLogIdentity } from './log-session-identity.js'
-import { createLog, LogService, LogSession } from './log-session.js'
+import { createLog, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const FIXTURES = new URL('../../../proofs/wasi/fixtures/', import.meta.url)
 const CASES = JSON.parse(readFileSync(new URL('cases.json', FIXTURES), 'utf8')) as Case[]

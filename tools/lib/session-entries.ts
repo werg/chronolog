@@ -44,6 +44,31 @@ export function portableEntries(root: string): Record<string, string> {
 }
 
 /**
+ * Defer the embedded `tree.wasm` base64 payload (~189 KB raw / ~105 KB br) out of the static
+ * startup closure of portable `@chronolog/peer-session` bundles: callers that stream
+ * `state-tree.wasm` and call `installStateTree(module)` never download or parse the base64 chunk,
+ * while callers that rely on `await preloadStateTree()` load it transparently on demand.
+ */
+const lazyStateTreeWasm = (root: string): Plugin => ({
+  name: 'lazy-state-tree-wasm',
+  setup(b) {
+    const stateTreeIndex = join(root, 'packages/state-tree/src/index.ts')
+    const treeWasmPath = join(root, 'packages/state-tree/src/tree-wasm.ts')
+    b.onResolve({ filter: /^\.\/tree-wasm\.js$/ }, args => {
+      if (args.importer === stateTreeIndex) {
+        return { path: 'lazy-tree-wasm', namespace: 'chronolog-lazy-state-tree' }
+      }
+      return undefined
+    })
+    b.onLoad({ filter: /^lazy-tree-wasm$/, namespace: 'chronolog-lazy-state-tree' }, () => ({
+      contents: `export const TREE_WASM = { async: () => import(${JSON.stringify(treeWasmPath)}).then(m => m.TREE_WASM) };`,
+      resolveDir: join(root, 'packages/state-tree/src'),
+      loader: 'js',
+    }))
+  },
+})
+
+/**
  * Bundles them in memory. Browser main-thread entries (`browserThreadNames`) are each one file, so
  * browser main threads never inherit shared chunks from worker/Node entries (`index`, `kernel`,
  * `worker`) that run in a separate realm and would otherwise defeat tree-shaking.
@@ -53,6 +78,7 @@ export async function bundlePortableEntries(
   outdir: string,
 ): Promise<{ readonly bundled: PortableBundleResult; readonly browserBundled: PortableBundleResult }> {
   const entries = Object.entries(portableEntries(root))
+  const lazyWasm = lazyStateTreeWasm(root)
   const bundle = (browserThread: boolean): Promise<PortableBundleResult> => build({
     entryPoints: Object.fromEntries(entries.filter(([name]) => browserThreadNames.has(name) === browserThread)),
     outdir,
@@ -70,7 +96,7 @@ export async function bundlePortableEntries(
     external: pureExternals,
     outExtension: { '.js': '.mjs' },
     chunkNames: browserThread ? 'chunks/browser-[name]-[hash]' : 'chunks/[name]-[hash]',
-    plugins: browserThread ? [liveViewFile] : [],
+    plugins: browserThread ? [liveViewFile, lazyWasm] : [lazyWasm],
   })
   const [bundled, browserBundled] = await Promise.all([bundle(false), bundle(true)])
   return { bundled, browserBundled }
@@ -97,9 +123,16 @@ const later = [
     inputs: /^packages\/peer-session\/src\/(?:log-service-runtime|log-application)\.ts$/u,
   },
   {
-    // `log-service` opens the page's session: SQLite-CAS comes from its provider (`builtin-providers.ts`)
-    entries: ['log-service', 'webrtc'],
+    // `log-service` and `log-client` open the page's session: SQLite-CAS comes from its provider (`builtin-providers.ts`)
+    entries: ['log-service', 'log-client', 'webrtc'],
     inputs: /^packages\/sqlite-cas\//u,
+  },
+  {
+    // Browser/Worker client (`log-client`) never loads server hosting (`LogService`, HTTP handler,
+    // host copies, R2 object store), main-thread UI views (`live-view`, `view-store`, `tools`),
+    // or the embedded base64 `tree-wasm.ts` binary.
+    entries: ['log-client'],
+    inputs: /^(?:packages\/peer-session\/src\/(?:log-service-runtime|log-service-handler|log-host-copies|object-bytes-store|live-view|view-store|application-binding|tools)\.ts|packages\/state-tree\/src\/tree-wasm\.ts)$/u,
   },
   {
     // What runs processes, and the standard programs' texts

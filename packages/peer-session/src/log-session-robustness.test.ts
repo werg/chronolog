@@ -5,22 +5,8 @@ import { decodeAnyEntry, decodeKernelCbor, encodeKernelCbor, type DomainProgram 
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { bytesToHex, perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import {
-  LOG_BATCH_BYTES,
-  LogService,
-  LogSession,
-  admitPrincipal,
-  buildLogGenesis,
-  createLog,
-  createLogIdentity,
-  createPseudonym,
-  generateEpochKey,
-  groupEpoch,
-  sealGroupLockbox,
-  type LogPrincipalIdentity,
-  metadataHiddenAt,
-  rotateGroupEpoch,
-} from './log-session.js'
+import { LOG_BATCH_BYTES, LogSession, admitPrincipal, buildLogGenesis, createLog, createLogIdentity, createPseudonym, generateEpochKey, groupEpoch, sealGroupLockbox, type LogPrincipalIdentity, metadataHiddenAt, rotateGroupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { PAGE } from '@chronolog/authority'
 import { deviceSubjectOf, signHostRequest } from './datalog-authority.js'
 import { epochKeyCommitment } from '@chronolog/crypto'

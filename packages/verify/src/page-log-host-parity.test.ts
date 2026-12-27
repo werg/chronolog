@@ -44,7 +44,8 @@ import { bindingProgramHash } from '../../peer-session/src/named-bytes.js'
 import { stateRootOf } from '../../peer-session/src/domain-tree.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
-import { LogService, LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
+import { LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
+import { LogService } from '../../peer-session/src/log-service-runtime.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 
 const LOG_ID = 'ab'.repeat(32)

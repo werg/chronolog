@@ -6,7 +6,8 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { expect, it, onTestFinished } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const HALF = 0xd83d, OTHER_HALF = 0xde00, BOM = 0xfeff
 /** Texts by their code units (the reducer makes them: a signed input could not carry them), and what is recorded. */

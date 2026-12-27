@@ -6,7 +6,8 @@ import { perfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
-import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { domainsOf } from './domain-records.js'
 
 describe('batch-signed writes', () => {

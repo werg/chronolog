@@ -12,7 +12,8 @@ import { describe, expect, it, vi, type TestContext } from 'vitest'
 import type * as ClaimsNeeded from './claims-needed.js'
 import { notaryPolicy } from './log-anchors.js'
 import { rowsIn } from './checkpoint-state-fixture.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { sampled } from './log-session-derivations.js'
 
 const SLACK_MS = 1_000

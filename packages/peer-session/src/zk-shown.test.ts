@@ -9,7 +9,8 @@ import { encodeSeatStatement, extractSeatsListWitness, isZkSeatLoaded, loadZkSea
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, groupEpoch, LogService } from './log-session.js'
+import { createLog, createLogIdentity, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { ackDeliveredOutbox } from './outbox-courier.js'
 import { STANDARD_REGISTRY, ZK_SHOWN_VERIFIER_NAME } from './program-registry.js'
 

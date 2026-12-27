@@ -12,7 +12,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/
 import { expect, it } from 'vitest'
 import { notaryPolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
-import { LogService, LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
+import { LogSession, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
+import { LogService } from '../../packages/peer-session/src/log-service-runtime.js'
 import { CountingBytesStore } from './page-harness.js'
 import { BUDGET } from './budgets.js'
 

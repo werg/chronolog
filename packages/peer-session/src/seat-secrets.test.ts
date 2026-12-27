@@ -8,7 +8,8 @@ import { sealGroupLockbox, type LogPrincipalIdentity } from './log-session-ident
 import type { TopicSettings } from './log-session-types.js'
 import { checkNamedRight } from './check-named-right.js'
 import { signRight } from './shown-rights.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** A page anybody signed in may join, its owner, and people who come with their devices. */
 async function page(root: Pick<TopicSettings, 'readers'> = {}) {

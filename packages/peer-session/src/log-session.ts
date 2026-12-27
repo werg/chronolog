@@ -589,16 +589,11 @@ export {
   decodeCheckpointBundle,
 } from './log-session-checkpoint-format.js'
 export { type LogSigners, type NamedRoot, rootNamed, type ShownEntry, type ShownStep, showRoot, type WrongRoot } from './signed-root.js'
-export {
-  LogService,
-  SIGNAL_RING_SIZE,
-  SIGNAL_TTL_MS,
-  type LogServiceApi,
-  type LogServiceOptions,
-  createLogAuthorityCache,
-  type LogAuthorityCache,
-  type CopySize,
-  contentOfLog,
+export type {
+  LogServiceApi,
+  LogServiceOptions,
+  LogAuthorityCache,
+  CopySize,
 } from './log-service-runtime.js'
 export {
   createLog,

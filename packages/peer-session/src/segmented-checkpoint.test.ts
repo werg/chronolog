@@ -5,13 +5,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import {
-  LogService,
-  LogSession,
-  admitPrincipal,
-  createLog,
-  createLogIdentity,
-} from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const BLOB_TOPIC = `
 export default {

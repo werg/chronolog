@@ -6,7 +6,8 @@ import {
   type ReducerInvocationInput, type ReducerSandbox,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { admitAs } from './datalog-authority.js'
 import type { DerivePolicy } from '@chronolog/materializer/derivation-table'
 

@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN, signHostRequest, type AuthorityAssertion } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } from './log-session.js'
+import { createLog, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 const [ADA, BEN] = ['acct:ada', 'acct:ben']
 const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e: { code?: string; message: string }) => e.code ?? e.message)

@@ -5,7 +5,8 @@ import { signHostRequest } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogKeys, MAX_KEYS_ASKED, idOfKey, keysBeside, wholeKeys, type WholeKey } from './log-keys.js'
-import { LogService, createLog, createLogIdentity } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 
 const keyOf = (fill: number, last = 0): Uint8Array => { const key = new Uint8Array(1952).fill(fill); key[1951] = last; return key }

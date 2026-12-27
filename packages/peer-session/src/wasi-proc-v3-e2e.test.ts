@@ -10,7 +10,8 @@ import {
 } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putTreeDag } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 

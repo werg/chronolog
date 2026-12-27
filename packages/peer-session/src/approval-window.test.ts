@@ -14,7 +14,8 @@ import { approvedBy, checkedObjects, testApprovalWindow, testPasskey } from './a
 import { createApprovedAuthorityEntry } from './session-approvals.js'
 import { writeStatement } from './authority-relations.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
-import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 import { handIn } from './entries.fixture.js'
 

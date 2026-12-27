@@ -3,7 +3,8 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, vi } from 'vitest'
 import * as checkpointInstaller from './log-session-checkpoints.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /**
  * How much history a log's service keeps (`history_retention`): by default it drops the bodies of

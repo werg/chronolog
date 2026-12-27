@@ -1,7 +1,8 @@
 import { KEY_SCHEME } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { LogService, createLog, createLogIdentity } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import {
   LOG_SIGNAL_MAX_TTL_MS, createSignalChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame,
   type SignalChain,

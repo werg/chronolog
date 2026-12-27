@@ -185,18 +185,30 @@ export class TreeModule<E extends CheckExports = CheckExports> {
  */
 let installedTreeModule: WebAssembly.Module | undefined
 
-export function lazily<T extends { readonly lost: boolean }>(name: string, wasm: PackedBytes, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void; readonly isLoaded: () => boolean } {
+export type LazyWasmSource = PackedBytes | { readonly async: () => Promise<PackedBytes> }
+
+export function lazily<T extends { readonly lost: boolean }>(name: string, wasm: LazyWasmSource, make: (module: WebAssembly.Module) => T): { readonly load: () => T; readonly preload: () => Promise<void>; readonly install: (module: WebAssembly.Module) => void; readonly isLoaded: () => boolean } {
   let compiled: WebAssembly.Module | undefined
   let loaded: T | undefined
   const installed = (): WebAssembly.Module | undefined => compiled ?? (name === 'tree-check' ? installedTreeModule : undefined)
   return {
     load: () => {
-      if (loaded === undefined || loaded.lost) loaded = make(installed() ?? (compiled = compileWasmSync(unpack(wasm), name)))
+      if (loaded === undefined || loaded.lost) {
+        const mod = installed()
+        if (mod !== undefined) {
+          loaded = make(mod)
+        } else if ('async' in wasm) {
+          throw new Error(`STATE_TREE_NOT_LOADED: call preloadStateTree() or installStateTree() before using ${name}`)
+        } else {
+          loaded = make(compiled = compileWasmSync(unpack(wasm), name))
+        }
+      }
       return loaded
     },
     preload: async () => {
       if (installed() !== undefined) return
-      const ready = await compileWasm(await unpackAhead(wasm), name, { cacheCode: true })
+      const packed = 'async' in wasm ? await wasm.async() : wasm
+      const ready = await compileWasm(await unpackAhead(packed), name, { cacheCode: true })
       loaded ??= make(compiled ??= ready)
     },
     // A runtime that refuses to compile WebAssembly hands over the module it was built with, before the first use.

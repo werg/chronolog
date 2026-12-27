@@ -439,8 +439,17 @@ export class FinalityRuntime {
         cut: null, accepted: new Set(), refused: new Set(), quietAboveMs: Number.NEGATIVE_INFINITY, waitingOn: [],
         pending: program === null ? [] : [...input.seed()], context: null, calls: 0, trial: null, excludedKey: '', ranUntil: until,
       }
-      // The compile starts as soon as a domain binds the program; a jet answers meanwhile
-      if (program !== null) void prepareProgram(program, this.#options.programBytes?.get(program.ref)).catch(() => undefined)
+      // Compile eagerly when no jet handles this program or audit sampling needs the Wasm oracle;
+      // otherwise a registered, unquarantined jet answers with zero Wasm fetch/compile overhead.
+      if (program !== null) {
+        const hash = programHashOf(program.ref)
+        const configuredJet = this.#jets?.resolve(hash, { profileId: FINALITY_PROFILE }) ?? null
+        const activeRegistry = configuredJet !== null ? this.#jets : this.#standard
+        const hasJet = configuredJet !== null || (this.#standard?.resolve(hash, { profileId: FINALITY_PROFILE }) ?? null) !== null
+        if (!hasJet || (activeRegistry?.auditSampleRate ?? 0) > 0) {
+          void prepareProgram(program, this.#options.programBytes?.get(program.ref)).catch(() => undefined)
+        }
+      }
       next.push(inst)
     })
     e.instances = next

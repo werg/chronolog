@@ -20,7 +20,8 @@ import {
   type AuthorityHookBody,
 } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { programRef } from './program-bodies.js'
 
 /**

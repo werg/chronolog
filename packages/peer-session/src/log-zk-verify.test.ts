@@ -7,7 +7,8 @@ import {
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import type * as VerifierWasm from '../../materializer/src/wasm-native-checker-wasm.js'
 import { runScenario, scenarioStore, seedDrive, type Case } from '../../materializer/src/wasi-process-proof-fixture.js'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** Runs `zk verify` on the proof file the command names, as a shell does, and keeps the verdict. */
 const REDUCER = `

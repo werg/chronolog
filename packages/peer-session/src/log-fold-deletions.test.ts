@@ -4,7 +4,8 @@ import { expect, it, vi } from 'vitest'
 import type * as WasiProcV3 from '../../materializer/src/wasi-proc-v3.js'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogSession, createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** Called after each run of a program, before its answer is stored. */
 const after = vi.hoisted(() => ({ run: async (): Promise<void> => {} }))

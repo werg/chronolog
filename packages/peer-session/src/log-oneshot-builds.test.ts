@@ -18,7 +18,8 @@ import {
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { describe, expect, it, type TestContext } from 'vitest'
 import type { SessionBranchEngine } from './log-branch.js'
-import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** The C++ program that throws and catches; lowered as `static`. */
 const program = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/cxx-exceptions/main.wasm', import.meta.url)))

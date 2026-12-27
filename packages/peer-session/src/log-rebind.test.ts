@@ -9,15 +9,8 @@ import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
 import { sequencerPolicy } from './settled-sequence.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
-import {
-  LogService,
-  LogSession,
-  admitPrincipal,
-  createLog,
-  createLogIdentity,
-  type DomainLogGenesis,
-  type LogPrincipalIdentity,
-} from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, type DomainLogGenesis, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, now?: () => number) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

@@ -6,7 +6,8 @@ import { afterEach, expect, it } from 'vitest'
 import type { QuorumConfig } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { isQuorumRequired, LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { VOTES_TOPICS, votesBinding } from './votes-binding.js'
 
 const MIN = 60_000, HOUR = 60 * MIN, SLACK = 200

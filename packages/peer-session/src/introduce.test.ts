@@ -12,7 +12,8 @@ import { stateRootOf } from './domain-tree.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
-import { admitPrincipal, buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, type DomainLogGenesis, type LogPrincipalIdentity, type SetReducerParams } from './log-session.js'
+import { admitPrincipal, buildLogGenesis, createLog, createLogIdentity, LogSession, type DomainLogGenesis, type LogPrincipalIdentity, type SetReducerParams } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** Whoever may write may give a new topic a reducer of its own (docs/TOPIC_TREE.md). */
 const counter = (by: number) => utf8(`export default {

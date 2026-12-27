@@ -2,20 +2,8 @@ import { badlySigned, written } from './entries.fixture.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
 import { beforeAll, describe, expect, it } from 'vitest'
-import {
-  LogService,
-  LogSession,
-  admitPrincipal,
-  createLog,
-  createLogIdentity,
-  generateEpochKey,
-  groupEpoch,
-  sealGroupLockbox,
-  verifyLogHistory,
-  type DomainLogGenesis,
-  type LogHistoryExport,
-  type LogPrincipalIdentity,
-} from './log-session.js'
+import { LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, sealGroupLockbox, verifyLogHistory, type DomainLogGenesis, type LogHistoryExport, type LogPrincipalIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 
 /**

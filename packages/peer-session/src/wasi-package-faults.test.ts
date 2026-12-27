@@ -7,7 +7,8 @@ import {
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, putTreeDag, type ContentAddressedStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { createLog, createLogIdentity } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 import { notaryPolicy } from './log-anchors.js'
 
 const SLACK_MS = 2_500

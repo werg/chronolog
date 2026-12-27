@@ -21,7 +21,8 @@ import {
   encodeCasSubgraphBundle,
 } from './cas-mirror.js'
 import { fetchBoundedContent } from './content-fetch.js'
-import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { createLog, createLogIdentity, LogSession } from './log-session.js'
+import { LogService } from './log-service-runtime.js'
 
 /** A 4 KiB guest RAM page: zero but for a few words. */
 function page(seed: number): Uint8Array {
