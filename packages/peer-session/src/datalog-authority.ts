@@ -4923,10 +4923,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (!validSeal(a.action, a.resource)) return reject('AUTHORITY_MALFORMED', `${a.action} on ${a.resource} is not sealable`)
           const target = sealTarget(a.action, a.resource)
           let refused = need('seal', target, `sealing ${a.action}`)
-          // Sealing freezes what it names: the sealer holds all of it
+          // Sealing freezes what it names: the sealer holds all of it. With the authority also what takes a vote, which nobody could give or take back again
           const frozen = a.action === 'grants'
             ? [...next.grants.values()].filter(g => g.target === a.resource).flatMap(g => next.roleDefs.get(g.role)?.caps ?? [])
-            : a.action === 'role' ? next.roleDefs.get(a.resource)?.caps ?? [] : a.action === 'govern' ? ['govern'] : []
+            : a.action === 'role' ? next.roleDefs.get(a.resource)?.caps ?? [] : a.action === 'govern' ? ['govern', ...gated.filter(isRuntimeCapability)] : []
           for (const cap of new Set(frozen)) refused ??= need(cap, target, `sealing ${a.action} on ${a.resource}`)
           if (refused !== null) return refused
           if (isSetting(a.action)) decides().holdSettings(next, a.action, a.resource, nowMs + 1)

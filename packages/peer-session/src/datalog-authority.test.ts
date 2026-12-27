@@ -1431,6 +1431,14 @@ describe('quorum governance', () => {
     }
   })
 
+  it('seals the authority only by a vote where something it freezes takes one', () => {
+    const s = org(), seal: AuthorityAssertion = { relation: 'seal', action: 'govern', resource: PAGE }
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['moderate'], need: 2, approvers: ['acct:owner', 'acct:a', 'acct:b'].map(account) } }]).ok).toBe(true)
+    expect(s.submit(s.owner, [seal])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    expect(s.endorse(s.a1, s.propose(s.owner, [seal], 504).id).ok).toBe(true)
+    expect(s.submit(s.owner, [grant(account('acct:w'), 'reader')])).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
+  })
+
   it('takes a vote for what is given on a topic also through a group, by a cut that is lifted, or from somebody', () => {
     const s = org(), dan = createLogIdentity(), mods = 'grp:mods', a = 'topic:a', b = 'topic:b'
     expect(s.submit(s.owner, [{ relation: 'role', name: 'mod', label: 'Mod', caps: ['moderate', 'read'] }]).ok).toBe(true)
