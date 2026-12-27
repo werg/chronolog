@@ -21,9 +21,8 @@ const SHARED: [(&str, i64); 3] = [("include", 24), ("lib", 25), ("share", 26)];
 const USR_INO: i64 = 21;
 const BIN_INO: i64 = 22;
 
-const BUILTINS: [&str; 9] = [
-    "chronolog:crypto", "chronolog:cas", "chronolog:blob", "chronolog:sqlite", "chronolog:wasm", "chronolog:pages", "chronolog:prolly", "chronolog:machine",
-    "chronolog:derive",
+const BUILTINS: [&str; 8] = [
+    "chronolog:crypto", "chronolog:cas", "chronolog:blob", "chronolog:sqlite", "chronolog:wasm", "chronolog:pages", "chronolog:prolly", "chronolog:derive",
 ];
 
 /// One file of a package: where its path stands in the node, and which link its content is.

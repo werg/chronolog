@@ -29,6 +29,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   0.0125 for each byte that stands there. So the fuel of a fact bounds what a judge elsewhere has to be shown, at 80 bytes a unit, and nobody can cheaply make a step that is too large for it. A program has to give more fuel in its `bound`.
 - `buildTry` of `@chronolog/ui` also returns `wasm/quickjs.wasm`, which the page fetches for its new log. A server that had only the other files answered 404. A file can now be bytes (`string | Buffer`).
 - **A draft that only its author can finish** ([DRAFTS.md](docs/DRAFTS.md#when-it-goes-out-and-when-it-ends)): `app.draft({ updates, untilEnd: true })`, for what means nothing before its end, like a shape that is being dragged. A page loads the code of drafts with its first draft.
+- **epoll, eventfd and signalfd** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#waiting-for-many)): `epoll_open`, `epoll_ctl` and `epoll_wait`, `event_open` and `sig_open`, with Linux's numbers and rules (`EPOLLET`, `EPOLLONESHOT`,
+  `EPOLLEXCLUSIVE`, epolls in epolls). They watch all that a job has but files. A wait costs by what has changed and not by what is watched.
 
 ### On-log modules
 

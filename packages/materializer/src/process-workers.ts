@@ -79,7 +79,7 @@ export function changedIn(sent: readonly Placed[], memory: Uint8Array): Placed[]
 /** The calls that need the process's instance itself. */
 export const madeAtHome = (name: string): boolean => name === 'fork' || name === 'thread_start' || name === 'map_shared' || Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, name)
 /** The calls at which a process can come home: where any program may stop and then makes its call again. */
-export const comesHomeAt = (name: string): boolean => ['fd_read', 'fd_write', 'poll_oneoff', 'waitpid', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds', 'fifo_opened'].includes(name) || madeAtHome(name)
+export const comesHomeAt = (name: string): boolean => ['fd_read', 'fd_write', 'poll_oneoff', 'waitpid', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds', 'fifo_opened', 'epoll_wait'].includes(name) || madeAtHome(name)
 
 /** The device lost a worker or a process in it. The run is made again without workers: they never decide what it gives. */
 export class AwayLostError extends Error {

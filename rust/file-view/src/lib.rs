@@ -301,6 +301,17 @@ impl View {
         })
     }
 
+    /// Everything that is mounted, in the order in which it was: its name, its place, and whether it is read-only; also what a later one covers. What came along with a bind is a mount of
+    /// its own, as Linux lists it. What is closed is left out. Costs the rows of all mounts.
+    pub fn mounts(&self) -> impl Iterator<Item = (String, &str, bool)> {
+        self.mounts.iter().flat_map(|mount| {
+            mount.rows.iter().filter_map(|row| {
+                let place = row.place.as_deref()?;
+                Some((outside([&mount.at[..], &row.at].concat()), if place.is_empty() { "/" } else { place }, row.read_only))
+            })
+        })
+    }
+
     /// What is at `name` and below it, as rows of something to mount: the name below it, the place in two parts, and whether it is read-only.
     fn part<'a>(&'a self, name: &'a str) -> impl Iterator<Item = Part<'a>> + 'a {
         let (row, rest) = self.row(name);

@@ -2859,6 +2859,11 @@ function buildProcessHost(
       content.truncate(size)
       return { kind: 'file', path: SHARED_MEMORY_PATH, writable: true, append: false, offset: 0, data: new Uint8Array(0), content, detached: true }
     },
+    stream(file) {
+      if (file.kind === 'stdout' || file.kind === 'stderr') return { write: true, filled: false, ended: false, waits: false }
+      const left = fdSize(file) - file.offset
+      return file.kind === 'stdin' ? { write: false, filled: left > 0, ended: left <= 0, waits: false } : undefined
+    },
   })
 
   const kindOf = (path: string): string | null => (deviceAt(path) ?? shared.vfs.stat(path))?.kind ?? null
@@ -3628,7 +3633,7 @@ const STOPPING_CALLS: Readonly<Record<string, readonly string[]>> = { wasi_snaps
 
 /** The calls at which a process may have to let others go on. */
 const WAITING_CALLS: Readonly<Record<string, readonly string[]>> = {
-  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds', 'fifo_opened'],
+  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds', 'fifo_opened', 'epoll_wait'],
 }
 
 /**
@@ -3666,6 +3671,7 @@ function* runJob(
       turn.leaves = true
       if (turn.inside === 0) runtime.sliceGlobal!.value = LEAVES
     },
+    waits(signals) { net.signalled(signals) },
     ...(halts === undefined ? {} : { halts: () => { halts('a stopped process') } }),
   }, () => net.terminals(), net.hungUp)
 

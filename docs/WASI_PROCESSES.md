@@ -567,6 +567,18 @@ and files with modes and times.
   `IN_DELETE` or `IN_CREATE`. Several changes between two looks are told as one.
   Otherwise than on Linux, `IN_DELETE_SELF` and `IN_IGNORED` come when the name goes, also while the file is open, and nothing is told of a file without a name (as with `IN_EXCL_UNLINK`).
   A run that watches cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
+- <a id="waiting-for-many"></a>**Waiting for many descriptors.** Linux's eventfd, signalfd and epoll. Each `*_open` takes `0x80000` to close the new descriptor at `exec`; other unknown flags are `INVAL`.
+  The descriptors work with `poll`, `dup2`, `fork`, spawn actions and `SCM_RIGHTS`.
+  `event_open(initial, flags, out fd)` makes a count of 64 bits. A write of 8 bytes adds to it and a read of 8 takes all of it, or one with flag 1; a read waits while it is 0, and a write while
+  it would pass 2^64 - 2. Flag 4 is `NONBLOCK`.
+  `sig_open(fd, low, high, flags, out fd)` makes a descriptor that reads the signals of a set, in records of 128 bytes (`struct signalfd_siginfo`), out of those that wait for the process that reads:
+  they have to be caught or blocked, else they do what they do. `fd` is -1, or one of these descriptors, which then gets this set. Only jobs with signals have it (else `NOSYS`).
+  `epoll_open(flags, out fd)`, `epoll_ctl(epfd, op, fd, events, low, high)` and `epoll_wait(epfd, out, most, i64 nanoseconds, out count)` have Linux's numbers: 1 adds, 2 deletes, 3 changes; `events` are
+  `EPOLL*` bits with `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE`; `low` and `high` are the user's 8 bytes. A `struct epoll_event` has 16 bytes, the bits at 0 and the user's at 8. Below 0
+  nanoseconds it waits without an end. What is due comes before a signal (`INTR`) and before the end of the time. One watches pipes, sockets, terminals, watched files, counts, signals, other epolls (5 deep; a circle is
+  `LOOP`) and the run's standard streams, and has 65,536 entries (`NOSPC`); a file or directory is `PERM`. An entry goes when the last descriptor of what it watches does.
+  Those ready take turns: one that was given goes behind the others. The order is the same on every replica, and in a checkpoint.
+  A run that opens one of them cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
 - **Deep calls.** A program's calls nest up to 65,536 units of depth ([the rules](WASM_RULES.md#3-weighted-call-depth)), about as many as in

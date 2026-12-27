@@ -34,6 +34,8 @@ export class ProcessSignals {
   /** Of each thread that blocks any: which (`sig_mask`). */
   readonly blocked = new Map<number, bigint>()
   pending: number[] = []
+  /** The number of the last event by which one of them came, for epolls that watch a signalfd (`PipeBell`). */
+  came = 0
 
   /** Those of a process that the thread `tid` forks. */
   forked(tid: number, pid: number): ProcessSignals {
@@ -62,18 +64,20 @@ export class ProcessSignals {
     if (may === 0n) this.blocked.delete(tid)
     else this.blocked.set(tid, may)
   }
+  /** Those that have come and wait, as a mask. */
+  get waiting(): bigint { return this.pending.reduce((all, signal) => all | bit(signal), 0n) }
   /** The oldest signal that is there for the thread `tid` to take, or 0. */
   next(tid: number): number { return this.pending.find(signal => (this.caught & ~this.blockedBy(tid) & bit(signal)) !== 0n) ?? 0 }
 
   /** Whether it is as every run begins. */
-  get plain(): boolean { return this.caught === 0n && this.ignored === 0n && this.blocked.size === 0 && this.pending.length === 0 }
+  get plain(): boolean { return this.caught === 0n && this.ignored === 0n && this.blocked.size === 0 && this.pending.length === 0 && this.came === 0 }
   snapshot(): StoredSignals {
-    const { caught, ignored, blocked, pending } = this
+    const { caught, ignored, blocked, pending, came } = this
     return { ...(caught === 0n ? {} : { caught: caught.toString(16) }), ...(ignored === 0n ? {} : { ignored: ignored.toString(16) }),
       ...(blocked.size === 0 ? {} : { blocked: [...blocked].sort(([a], [b]) => a - b).map(([tid, signals]) => [tid, signals.toString(16)] as const) }),
-      ...(pending.length === 0 ? {} : { pending: [...pending] }) }
+      ...(pending.length === 0 ? {} : { pending: [...pending] }), ...(came === 0 ? {} : { came }) }
   }
-  static restore({ caught, ignored, blocked, pending }: StoredSignals): ProcessSignals {
+  static restore({ caught, ignored, blocked, pending, came = 0 }: StoredSignals): ProcessSignals {
     const signals = new ProcessSignals(), read = (hex: string | undefined): bigint => {
       if (hex !== undefined && !/^[1-9a-f][0-9a-f]{0,15}$/u.test(hex)) throw new Error('WASI_SIGNALS_CHECKPOINT')
       return BigInt(`0x${hex ?? '0'}`) & MAY_CHANGE
@@ -82,6 +86,7 @@ export class ProcessSignals {
     signals.ignored = read(ignored)
     for (const [tid, mask] of blocked ?? []) signals.block(tid, read(mask))
     signals.pending = [...pending ?? []]
+    signals.came = came
     return signals
   }
 }
@@ -91,6 +96,7 @@ export interface StoredSignals {
   readonly ignored?: string
   readonly blocked?: readonly (readonly [tid: number, signals: string])[]
   readonly pending?: readonly number[]
+  readonly came?: number
 }
 
 export interface SignalsHost {
@@ -101,6 +107,8 @@ export interface SignalsHost {
   readonly leaves: (pid: number, signal: number) => never
   /** `pid`, whose turn it is, is stopped: it goes on from its call, and leaves its turn at the next place where it may. */
   readonly stops: (pid: number) => void
+  /** A signal waits for the process that has these, and did not before. */
+  readonly waits: (signals: ProcessSignals) => void
   /** Of what came from outside, `pid` is told nothing any more of `signals`. */
   readonly forgets?: (pid: number, signals: bigint) => void
   /** A process is about to be stopped, or a signal to stop or go on to be taken back. */
@@ -135,8 +143,8 @@ export class JobSignals {
 
   /** `sig_state`: the signals of `pid` that wait, and those that it ignores. */
   state(pid: number): readonly [waiting: bigint, ignored: bigint] {
-    const { pending, ignored } = this.host.of(pid)
-    return [pending.reduce((all, signal) => all | bit(signal), 0n), ignored]
+    const { waiting, ignored } = this.host.of(pid)
+    return [waiting, ignored]
   }
   /** `sig_mask` of the thread that runs: the signals it blocked before. */
   mask(pid: number, how: number, signals: bigint): bigint {
@@ -196,13 +204,18 @@ export class JobSignals {
       if (ending !== null) this.child(pid)
       if (ending) return this.end(pid, ending)
     } else if (isStop(signal)) this.takesBack(p, queued => queued === SIGCONT)
-    if (signal !== SIGKILL && signal !== SIGSTOP && this.held(pid, p, signal)) {
-      if (!p.pending.includes(signal)) p.pending.push(signal)
-    } else if ((p.caught & bit(signal)) !== 0n) {
-      if (!p.pending.includes(signal)) p.pending.push(signal)
+    if (signal !== SIGKILL && signal !== SIGSTOP && this.held(pid, p, signal)) this.waits(p, signal)
+    else if ((p.caught & bit(signal)) !== 0n) {
+      this.waits(p, signal)
       // Its wait ends: the call is made again, and answers `AGAIN` if it has nothing to deliver
       schedule.interrupt(pid, tid => (p.blockedBy(tid) & bit(signal)) === 0n)
     } else this.acts(pid, p, signal)
+  }
+
+  private waits(p: ProcessSignals, signal: number): void {
+    if (p.pending.includes(signal)) return
+    p.pending.push(signal)
+    this.host.waits(p)
   }
 
   /** What `signal` does to `pid`, which neither holds it back nor takes it itself. */

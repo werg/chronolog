@@ -465,7 +465,7 @@ interface StoredJobProcess {
 }
 
 /** What is in a pipe: `data`, or `parts` where some of it came as blobs, of which `size` bytes from `from` on are left. */
-interface StoredPipe { readonly pipe: number; readonly data?: string; readonly parts?: readonly (string | { readonly blob: string; readonly of: number; readonly from: number; readonly size: number })[] }
+interface StoredPipe { readonly pipe: number; readonly events?: readonly number[]; readonly data?: string; readonly parts?: readonly (string | { readonly blob: string; readonly of: number; readonly from: number; readonly size: number })[] }
 
 /** A job of several processes, or of one with pipes or threads, between two steps. */
 interface StoredJob {
@@ -2334,9 +2334,10 @@ function buildQuantumWasiHost(init: {
     put(bytes) {
       stdinBuf = concatBytes(stdinBuf.subarray(stdinOff), bytes)
       stdinOff = 0
+      net.typed()
     },
     clear() { stdinOff = stdinBuf.byteLength },
-    changed: () => undefined,
+    changed: () => { net.typed() },
   }, tty?.cols ?? 0, tty?.rows ?? 0, init.state.terminal ?? (tty?.raw === true ? { termios: rawTermios() } : {}))
   if (tty !== undefined) net.outside = outside
   // With a terminal, descriptor 2 writes to it as 1 does, in the order of the writes (CPython's
@@ -2378,6 +2379,7 @@ function buildQuantumWasiHost(init: {
       me.yields = true
       me.stopNext()
     },
+    waits(signals) { net.signalled(signals) },
   }, () => net.terminals(), net.hungUp)
   const nextSignal = (): number => {
     if (schedule.stoppedBy(me.pid) !== 0) return 0
@@ -3142,6 +3144,13 @@ function buildQuantumWasiHost(init: {
       nameOf: directory => nameOf(directory) ?? null,
       memory: u8, dataView: dv, charge, flush, nextSignal, exchanges: { file: emptyFile, room: init.tmpCap },
       terminal: file => tty !== undefined && isStdio(file) ? outside : undefined,
+      stream(file) {
+        if (!isStdio(file)) return undefined
+        if (file.kind !== 'stdin') return { write: true, filled: false, ended: false, waits: false }
+        if (tty === undefined) return { write: false, filled: stdinBuf.byteLength > stdinOff, ended: stdinBuf.byteLength === stdinOff, waits: false }
+        const { count, eof } = outside.readable()
+        return { write: false, filled: count > 0 || eof, ended: false, waits: tty.blockingStdin !== false }
+      },
       write(file, offset, bytes) {
         if (tmpSub(file.path) === null && !allowed(file.path)) return ERRNO_NOTCAPABLE
         const rc = changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
@@ -4289,7 +4298,7 @@ function buildQuantumWasiHost(init: {
           ? { nbytes: state.count } : null
       }
       const waited = me.pollSince === undefined ? 0n : BigInt(Math.max(0, init.elapsedMs - me.pollSince)) * 1_000_000n
-      const { rc, block, ends = [] } = me.ext.poll(inPtr, outPtr, count, neventsPtr, ready, clockNs, 0n, waited)
+      const { rc, block, ends = [], outside: besides } = me.ext.poll(inPtr, outPtr, count, neventsPtr, ready, clockNs, 0n, waited)
       if (block === undefined) {
         me.pollSince = undefined
         return rc
@@ -4299,7 +4308,7 @@ function buildQuantumWasiHost(init: {
       if (block === null && !terminalWait && ends.length === 0) return 16
       // Without an end it doesn't matter since when, and to note it would tell apart what is the same
       me.pollSince = block === null ? undefined : me.pollSince ?? init.elapsedMs
-      return waitFor({ ...(terminalWait ? { stdin: true } : {}), ...(block === null ? {} : { until: init.elapsedMs + Math.max(1, Number((block + 999_999n) / 1_000_000n)) }) }, ends)
+      return waitFor({ ...besides, ...(terminalWait ? { stdin: true } : {}), ...(block === null ? {} : { until: init.elapsedMs + Math.max(1, Number((block + 999_999n) / 1_000_000n)) }) }, ends)
     },
     // The others that can go on do so once the program is at its next stop
     sched_yield: () => {
@@ -5901,8 +5910,8 @@ async function readSchedule(cas: ContentAddressedStore, readPart: CasPartition |
     kept(blob)
     return storedBytes(blob, of, from, size, store)
   }
-  const pipes = await Promise.all(schedule.pipes.map(async ({ pipe, data, parts }) =>
-    parts !== undefined ? { pipe, parts: await Promise.all(parts.map(partOf)) } : { pipe, bytes: data === undefined ? NOTHING : await bytesOf(data) }))
+  const pipes = await Promise.all(schedule.pipes.map(async ({ data, parts, ...pipe }) =>
+    parts !== undefined ? { ...pipe, parts: await Promise.all(parts.map(partOf)) } : { ...pipe, bytes: data === undefined ? NOTHING : await bytesOf(data) }))
   return ProcessSchedule.restore({ ...schedule, pipes }, limits)
 }
 
@@ -6575,9 +6584,9 @@ async function runStep(
     }
     const limits = [...budgets].sort(([a], [b]) => a - b).map(([pid, of]) => [pid, budget(of)] as const)
     const put = async (bytes: Uint8Array): Promise<string> => casRef(await cas.put(bytes, [], partition))
-    const pipeData = await Promise.all(pipes.map(async ({ pipe, bytes = NOTHING, parts }): Promise<StoredPipe> => parts !== undefined
-      ? { pipe, parts: await Promise.all(parts.map(async part => part instanceof BlobBytes ? { blob: part.ref, of: part.of, from: part.from, size: part.byteLength } : await put(part as Uint8Array))) }
-      : bytes.byteLength === 0 ? { pipe } : { pipe, data: await put(bytes) }))
+    const pipeData = await Promise.all(pipes.map(async ({ bytes = NOTHING, parts, ...pipe }): Promise<StoredPipe> => parts !== undefined
+      ? { ...pipe, parts: await Promise.all(parts.map(async part => part instanceof BlobBytes ? { blob: part.ref, of: part.of, from: part.from, size: part.byteLength } : await put(part as Uint8Array))) }
+      : bytes.byteLength === 0 ? pipe : { ...pipe, data: await put(bytes) }))
     const job: StoredJob = {
       schedule: { ...queue, pipes: pipeData }, processes: snapshot.processes,
       nodes: [...nodes].sort(([a], [b]) => a - b).map(([pid, node]) => ({ pid, ...node })),

@@ -133,7 +133,21 @@ export interface StoredBytes {
 }
 export type PipeBytes = Uint8Array | StoredBytes
 
+/**
+ * The last events at a pipe, by the numbers that a `PipeBell` gave them; 0 for none. `came`: something was written, or can be read now; `room`: something
+ * was read; `again`: that made it writable; `shut`: nobody holds one of its ends any more.
+ */
+export interface PipeEvents { came: number; room: number; again: number; shut: number }
+const NO_EVENTS: Readonly<PipeEvents> = Object.freeze({ came: 0, room: 0, again: 0, shut: 0 })
+/** Who hears of every event at a pipe (`LocalNetwork`, for its epolls). `ring`: the event's number, or 0 while nobody wants to know. */
+export interface PipeBell {
+  ring(): number
+  rang(pipe: number, what: 'came' | 'room' | 'shut', again: boolean): void
+}
+
 interface Pipe {
+  /** While somebody wants to know (`PipeBell`). */
+  events?: PipeEvents
   chunks: PipeBytes[]
   length: number
   /** Who writes to it is outside the job. */
@@ -187,7 +201,7 @@ export interface ProcessScheduleState {
     readonly ends: readonly { readonly at: PipeEnd; readonly count: number }[]
   }[]
   /** `parts`: in the place of `bytes`, where some of them lie in the store. */
-  readonly pipes: readonly { readonly pipe: number; readonly bytes?: Uint8Array; readonly parts?: readonly PipeBytes[] }[]
+  readonly pipes: readonly { readonly pipe: number; readonly bytes?: Uint8Array; readonly parts?: readonly PipeBytes[]; /** `PipeEvents`, in that order. */ readonly events?: readonly number[] }[]
   /** The ends that no process holds yet or any more, and that stay (`keep`), each as often as it is kept. */
   readonly kept?: readonly PipeEnd[]
 }
@@ -233,6 +247,8 @@ export class ProcessSchedule {
    */
   readonly #timers = new Map<number, { readonly due: number; elapsed: boolean }>()
 
+  bell?: PipeBell
+
   /** `processes`: how many threads the processes may have together. */
   constructor(readonly limits: { readonly memory: number; readonly processes: number } = { memory: DEFAULT_MAX_JOB_MEMORY_BYTES, processes: MAX_JOB_PROCS }) {
     this.#thread(this.#process({ pid: 1, parent: 0, memory: 0, session: 1, group: 1 }), 1, 'ready')
@@ -258,10 +274,14 @@ export class ProcessSchedule {
     s.#procs.clear()
     s.#threads.clear()
     s.#ready.length = 0
-    for (const { pipe, bytes, parts = bytes === undefined ? [] : [bytes] } of state.pipes) {
+    for (const { pipe, bytes, parts = bytes === undefined ? [] : [bytes], events } of state.pipes) {
       need(pipe > 0 && pipe < state.nextPipe && !s.#pipes.has(pipe))
       const chunks = parts.filter(part => part.byteLength > 0)
       s.#pipes.set(pipe, { chunks, length: chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0), fed: false, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
+      if (events === undefined) continue
+      need(events.length === 4 && events.every(n => Number.isSafeInteger(n) && n >= 0) && events.some(n => n > 0))
+      const [came, room, again, shut] = events as [number, number, number, number]
+      s.#pipes.get(pipe)!.events = { came, room, again, shut }
     }
     for (const { pid, parent, wait, end, memory, endedAt, interrupted, group = 1, session = 1, stopped = 0, ending = 0, news = 0, left, threads = [], ends } of state.processes) {
       need(pid > 0 && pid < state.nextPid && !s.#procs.has(pid) && memory >= 0)
@@ -317,9 +337,9 @@ export class ProcessSchedule {
         ...(threads.size < 2 && (end !== null || threads.has(pid)) ? {} : { threads: [...threads.values()].filter(t => t.tid !== pid).sort((a, b) => a.tid - b.tid).map(({ tid, wait }) => ({ tid, wait, ...interrupted(tid) })) }),
         ends: [...ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1)).map(({ at, count }) => ({ at, count })),
       })),
-      pipes: [...this.#pipes].sort(([a], [b]) => a - b).map(([pipe, { chunks }]) => {
-        const parts = joined(chunks), [bytes = new Uint8Array(0)] = parts
-        return parts.length < 2 && bytes instanceof Uint8Array ? { pipe, bytes } : { pipe, parts }
+      pipes: [...this.#pipes].sort(([a], [b]) => a - b).map(([pipe, { chunks, events: e }]) => {
+        const parts = joined(chunks), [bytes = new Uint8Array(0)] = parts, events = e === undefined ? {} : { events: [e.came, e.room, e.again, e.shut] }
+        return parts.length < 2 && bytes instanceof Uint8Array ? { pipe, bytes, ...events } : { pipe, parts, ...events }
       }),
       ...(kept.length === 0 ? {} : { kept }),
     }
@@ -758,6 +778,28 @@ export class ProcessSchedule {
     if (pipe[at.end].size > 0) return
     this.#changed(at.pipe)
     if (pipe.read.size === 0 && pipe.write.size === 0) this.#pipes.delete(at.pipe)
+    else this.#rings(at.pipe, 'shut')
+  }
+
+  /** Tells who wants to know that something has happened at the pipe. */
+  #rings(pipe: number, what: 'came' | 'room' | 'shut', again = false): void {
+    const number = this.bell?.ring() ?? 0
+    if (number === 0) return
+    const events = this.#pipes.get(pipe)!.events ??= { ...NO_EVENTS }
+    events[what] = number
+    if (again) events.again = number
+    this.bell!.rang(pipe, what, again)
+  }
+  /** The last events at a pipe. */
+  events(pipe: number): Readonly<PipeEvents> { return this.#pipes.get(pipe)?.events ?? NO_EVENTS }
+  /** The pipes that somebody waits to read. */
+  awaited(): Set<number> {
+    const pipes = new Set<number>()
+    for (const tid of this.#waiting) {
+      const { wait } = this.#threads.get(tid)!
+      if (wait?.kind === 'pipe') for (const { pipe, end } of wait.ends) if (end === 'read') pipes.add(pipe)
+    }
+    return pipes
   }
 
   /** What a pipe holds, how much more goes into it, and whether anyone holds the other end. */
@@ -792,6 +834,7 @@ export class ProcessSchedule {
    * who restores it has to. `news`: nobody has asked for it, so a job whose first process has ended does not go on for it alone.
    */
   feed(pipe: number, fed: boolean | 'news'): void { this.#pipes.get(pipe)!.fed = fed }
+  fedAt(pipe: number): boolean | 'news' { return this.#pipes.get(pipe)?.fed ?? false }
   /** Puts in what `mayWrite` allowed. The bytes are the pipe's from here on. */
   put(pipe: number, bytes: PipeBytes): void {
     if (bytes.byteLength === 0) return
@@ -799,6 +842,15 @@ export class ProcessSchedule {
     at.chunks.push(bytes)
     at.length += bytes.byteLength
     this.#changed(pipe)
+    this.#rings(pipe, 'came')
+  }
+  /** The pipe holds these bytes now in the place of all it did: it is a counter's (`eventfd`). `what`: whether they were written or left by a read. */
+  replace(pipe: number, bytes: Uint8Array, what: 'came' | 'room'): void {
+    const at = this.#pipes.get(pipe)!
+    at.chunks = bytes.byteLength === 0 ? [] : [bytes]
+    at.length = bytes.byteLength
+    this.#changed(pipe)
+    this.#rings(pipe, what)
   }
 
   /** What a pipe holds, as it lies there. */
@@ -807,11 +859,18 @@ export class ProcessSchedule {
   empty(pipe: number): void {
     const at = this.#pipes.get(pipe)
     if (at === undefined || at.length === 0) return
+    const full = PROCESS_PIPE_CAPACITY - at.length < PROCESS_PIPE_ATOMIC
     at.chunks.length = at.length = 0
     this.#changed(pipe)
+    this.#rings(pipe, 'room', full)
   }
   /** Those that wait to read the pipe look again: it has no new bytes, but its terminal another mode, or the end of a file. */
   stir(pipe: number): void {
+    this.rouseReaders(pipe)
+    if (this.#pipes.has(pipe)) this.#rings(pipe, 'came')
+  }
+  /** Those that wait to read the pipe look again whether they still have to. */
+  rouseReaders(pipe: number): void {
     this.#wake([...this.#threads.values()].filter(({ wait }) => wait?.kind === 'pipe' && wait.ends.some(at => at.pipe === pipe && at.end === 'read')))
   }
 
@@ -837,9 +896,11 @@ export class ProcessSchedule {
       if (take < head.byteLength && !keep) at.chunks[whole] = head.subarray(take); else whole++
     }
     if (keep) return out
+    const full = PROCESS_PIPE_CAPACITY - at.length < PROCESS_PIPE_ATOMIC
     at.chunks.splice(0, whole)
     at.length -= filled
     this.#changed(pipe)
+    this.#rings(pipe, 'room', full && PROCESS_PIPE_CAPACITY - at.length >= PROCESS_PIPE_ATOMIC)
     return out
   }
 

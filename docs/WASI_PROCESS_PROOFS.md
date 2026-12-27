@@ -231,7 +231,7 @@ Such a run is refused by name, and never proved differently. What the prover its
 - **Terminals and stopped processes.** A run that opens a terminal (`/dev/ptmx`), in which a
   signal stops a process or drops one that is queued, or that calls `waitpid` with 2, 8 or a process group.
 - **Exchanges with the outside.** A run that opens `/dev/http`. One that only looks at it or at a terminal's device, or lists `/dev`, has a proof.
-- **Watching files.** A run that calls `watch_open`.
+- **Watching files, and waiting for many descriptors.** A run that calls `watch_open`, `event_open`, `sig_open` or `epoll_open`.
 - **With `processes`:** `chronolog_proc.spawn`, a start
   of a program that cannot start, a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. Each page that
   is written counts as a new one, so 16,000 writes to one file may be too many.
