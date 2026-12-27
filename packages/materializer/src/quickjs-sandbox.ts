@@ -1,16 +1,7 @@
 import { REDUCER_REJECTION_PRELUDE } from './reducer-rejection.js'
 import type { verifyP256Sync } from '@chronolog/crypto/standards'
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
-import {
-  newQuickJSWASMModuleFromVariant,
-  newVariant,
-  type QuickJSContext,
-  type QuickJSHandle,
-  type QuickJSRuntime,
-  type QuickJSSyncVariant,
-  type QuickJSWASMModule,
-} from 'quickjs-emscripten-core'
-import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
+import type { QuickJSContext, QuickJSHandle, QuickJSRuntime, QuickJSWASMModule } from 'quickjs-emscripten-core'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, setOwn, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { effectId } from '@chronolog/kernel'
@@ -70,7 +61,7 @@ import { PROVIDED_BUILTINS, type BuiltinRuntime, type ProvidedBuiltin } from './
 import { moduleBuiltins } from './builtin-need.js'
 import { DERIVE_MODULE_SHIM, DerivationPendingError, type DeriveHost, type DeriveRequest, type DeriveView } from './derive-bridge.js'
 import { jsonDigest } from './json-tree.js'
-import { ensureVmImageSlot, hasVmImageSlot, retainVmImage, retireVmImageSlot, touchVmImage, vmImageSlot } from './quickjs-images.js'
+import { prepareVmSlots, retainVmImage, touchVmImage, vmImageBudget, vmImageSlot, vmSlotsReady } from './quickjs-images.js'
 import { HostFaultError, MachineReplayDivergedError, MissingContentNodesError, MissingDependencyError, MissingPageFileError, OperationalTimeoutError, PendingWasmCompileError, programError, programErrorText, UnsupportedReducerRuntimeError, isHostStackOverflow, ReducerStuckError } from './sandbox-errors.js'
 import { guardedCasOf, hostFaultOf } from './cas-fault-guard.js'
 export { HostFaultError, MissingDependencyError, OperationalTimeoutError, UnsupportedReducerRuntimeError, UnsupportedInterpretationScopeError } from './sandbox-errors.js'
@@ -471,9 +462,8 @@ export interface ReducerInvocationInput {
   readonly perfLabel?: string
   /**
    * True only for local, non-consensus reads (UI `query()`/`describe()`): enables the wall-clock
-   * watchdog (`OperationalTimeoutError`) and runtime pooling. Consensus calls (reduce,
-   * nested queries) leave it unset: they are bounded by fuel alone
-   * and run in a fresh QuickJS runtime so GC/memory-limit behaviour is history-independent.
+   * watchdog (`OperationalTimeoutError`). Consensus calls (reduce, nested queries) leave it unset: they
+   * are bounded by fuel alone.
    */
   readonly local?: boolean
   /**
@@ -880,61 +870,6 @@ function txJson(input: ReducerInvocationInput): JsonValue {
  * remains available to reducers, and lock out `Date`, `performance`, `Intl`, `WeakRef`, and
  * `FinalizationRegistry` in `DETERMINISM_PRELUDE`.
  */
-
-
-let defaultQuickJsPromise: Promise<QuickJSWASMModule> | null = null
-let defaultQuickJsResolved: QuickJSWASMModule | null = null
-/**
- * One QuickJS WASM instance per compiled module (e.g. a Cloudflare Worker's static import), shared by
- * every sandbox. Each invocation still gets a fresh context, so sharing the instance cannot leak state;
- * it removes a per-kernel instantiation and its 16 MiB initial heap.
- */
-const sharedQuickJs = new WeakMap<WebAssembly.Module, Promise<QuickJSWASMModule>>()
-const sharedQuickJsResolved = new WeakMap<WebAssembly.Module, QuickJSWASMModule>()
-/** Instances whose state a host-native stack overflow may have corrupted; never handed out again. */
-const retiredQuickJs = new WeakSet<QuickJSWASMModule>()
-
-function getLoadedQuickJsModule(wasmModule?: WebAssembly.Module): QuickJSWASMModule | null {
-  const resolved = wasmModule !== undefined ? sharedQuickJsResolved.get(wasmModule) ?? null : defaultQuickJsResolved
-  if (resolved !== null && !retiredQuickJs.has(resolved)) return resolved
-  return null
-}
-
-export async function loadQuickJsModule(wasmModule?: WebAssembly.Module): Promise<QuickJSWASMModule> {
-  const syncBase = baseVariant as unknown as QuickJSSyncVariant
-  if (wasmModule !== undefined) {
-    let shared = sharedQuickJs.get(wasmModule)
-    if (shared === undefined) {
-      shared = newQuickJSWASMModuleFromVariant(newVariant(syncBase, { wasmModule }))
-      sharedQuickJs.set(wasmModule, shared)
-      shared.catch(() => sharedQuickJs.delete(wasmModule))
-    }
-    const qjs = await shared
-    if (!retiredQuickJs.has(qjs)) {
-      sharedQuickJsResolved.set(wasmModule, qjs)
-      return qjs
-    }
-    if (sharedQuickJsResolved.get(wasmModule) === qjs) sharedQuickJsResolved.delete(wasmModule)
-    if (sharedQuickJs.get(wasmModule) === shared) sharedQuickJs.delete(wasmModule)
-    return loadQuickJsModule(wasmModule)
-  }
-  if (defaultQuickJsPromise === null) {
-    defaultQuickJsPromise = newQuickJSWASMModuleFromVariant(syncBase).catch(err => {
-      defaultQuickJsPromise = null
-      throw err
-    })
-  }
-  const current = defaultQuickJsPromise
-  const qjs = await current
-  if (!retiredQuickJs.has(qjs)) {
-    defaultQuickJsResolved = qjs
-    return qjs
-  }
-  if (defaultQuickJsResolved === qjs) defaultQuickJsResolved = null
-  if (defaultQuickJsPromise === current) defaultQuickJsPromise = null
-  return loadQuickJsModule()
-}
-
 /**
  * Per-invocation-tree stack state shared with nested queries. `exhausted` latches any stack
  * exhaustion that must end the whole invocation; `corrupted` marks a host-native overflow that
@@ -992,7 +927,6 @@ export class QuickJsSandbox {
   readonly #builtins: BuiltinRuntime | undefined
   readonly #watchdogMs: number
   readonly #unmeteredWatchdogMs: number
-  readonly #runtimePool: ({ readonly qjs: QuickJSWASMModule; readonly runtime: QuickJSRuntime } | undefined)[] = []
   /**
    * Results of pure nested queries: key -> result JSON and the fuel the call consumed. Only
    * successful calls that touched no ctx member or stateful builtin are recorded, so the result is
@@ -1023,8 +957,8 @@ export class QuickJsSandbox {
 
   constructor(options: QuickJsSandboxOptions = {}) {
     this.#wasmModule = options.wasmModule
-    // Warm the shared instance; invocations resolve it again (a retired instance is replaced).
-    loadQuickJsModule(options.wasmModule).catch(() => { /* surfaced by the first invocation */ })
+    // Make the instances now; each invocation looks again (one that can't be used any more is replaced).
+    prepareVmSlots(options.wasmModule).catch(() => { /* surfaced by the first invocation */ })
     this.#sqliteDriver = options.sqliteDriver
     this.#builtins = options.builtins
     this.#watchdogMs = options.watchdogMs ?? 2_000
@@ -1166,13 +1100,9 @@ export class QuickJsSandbox {
 
   get disposed(): boolean { return this.#disposed }
 
-  /** Release pooled runtimes and caches. Idempotent; later invocations throw SANDBOX_DISPOSED. */
+  /** Release caches. Idempotent; later invocations throw SANDBOX_DISPOSED. */
   dispose(): void {
     this.#disposed = true
-    for (let i = 0; i < this.#runtimePool.length; i++) {
-      try { this.#runtimePool[i]?.runtime.dispose() } catch { /* ignore */ }
-      this.#runtimePool[i] = undefined
-    }
     this.#moduleCache.clear()
     this.#nestedQueryMemo.clear()
     this.#wasmSandbox?.clearCache()
@@ -1325,14 +1255,11 @@ export class QuickJsSandbox {
               return wasmResult
             }
           }
-          const qjs = getLoadedQuickJsModule(this.#wasmModule) ?? await loadQuickJsModule(this.#wasmModule)
           if (Object.hasOwn(input.builtins, 'chronolog:pages') && merklePagesModule === null) {
             await loadMerklePages()
           }
-          if (this.#vmImages && (!hasVmImageSlot(this.#wasmModule, 0) || !hasVmImageSlot(this.#wasmModule, 1))) {
-            await Promise.all([ensureVmImageSlot(this.#wasmModule, 0), ensureVmImageSlot(this.#wasmModule, 1)])
-          }
-          const result = this.#invokeSync(qjs, input, 0, fuel, newStackLatch())
+          while (!vmSlotsReady(this.#wasmModule)) await prepareVmSlots(this.#wasmModule)
+          const result = this.#invokeSync(input, 0, fuel, newStackLatch())
           if (fuel.stuck) throw new ReducerStuckError()
           return withUsage(input, result, fuel)
         } catch (err) {
@@ -1403,11 +1330,11 @@ export class QuickJsSandbox {
           throw err
         }
       }
-      const qjs = await loadQuickJsModule(this.#wasmModule)
+      while (!vmSlotsReady(this.#wasmModule)) await prepareVmSlots(this.#wasmModule)
       const fuel = this.#meterFor(input)
       meters.push(fuel)
       let result: ReducerInvocationResult
-      try { result = this.#invokeSync(qjs, input, 0, fuel) } catch (err) {
+      try { result = this.#invokeSync(input, 0, fuel) } catch (err) {
         // A node that was loaded and is gone again is no missing content
         throw err instanceof MissingDependencyError && faulted.has(err.hash) ? workingSetFault(input.cas, err) : err
       }
@@ -1426,7 +1353,7 @@ export class QuickJsSandbox {
    * A nested `query()` on a visible topic from an invocation at `depth` (VM `ctx.query()` /
    * `ctx.can()`); the result is a host value (shared, immutable).
    */
-  #nestedQuery(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, topicName: string, inputJson: string): JsonValue {
+  #nestedQuery(input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, topicName: string, inputJson: string): JsonValue {
     const rawQueryInput = JSON.parse(inputJson) as unknown
     const local = input.local === true
     if (depth >= 4) throw new Error('TOPIC_QUERY_DEPTH_EXCEEDED')
@@ -1476,7 +1403,7 @@ export class QuickJsSandbox {
     const charges = this.#nestedMemo ? fuel.record() : null
     let nestedRes: ReducerInvocationResult
     try {
-      nestedRes = this.#invokeSync(qjs, nestedInput, depth + 1, fuel, stack, purity)
+      nestedRes = this.#invokeSync(nestedInput, depth + 1, fuel, stack, purity)
     } finally {
       if (charges !== null) fuel.stopRecording(charges)
     }
@@ -1491,26 +1418,7 @@ export class QuickJsSandbox {
     return nestedRes.value
   }
 
-  /** Pooled runtime for local reads; a fresh runtime for consensus calls (history-independent GC/limits). */
-  #acquireRuntime(qjs: QuickJSWASMModule, depth: number, local: boolean): QuickJSRuntime {
-    const existing = local ? this.#runtimePool[depth] : undefined
-    if (existing !== undefined) {
-      this.#runtimePool[depth] = undefined
-      if (existing.qjs === qjs) return existing.runtime
-    }
-    return qjs.newRuntime()
-  }
-
-  #releaseRuntime(qjs: QuickJSWASMModule, runtime: QuickJSRuntime, depth: number, healthy: boolean, local: boolean): void {
-    if (local && healthy && this.#runtimePool[depth] === undefined) {
-      this.#runtimePool[depth] = { qjs, runtime }
-      return
-    }
-    try { runtime.dispose() } catch { /* ignore */ }
-  }
-
   #invokeSync(
-    qjs: QuickJSWASMModule,
     input: ReducerInvocationInput,
     depth: number,
     fuel: FuelMeter,
@@ -1522,7 +1430,7 @@ export class QuickJsSandbox {
     const enclosingStackBytes = stack.stackBytes
     this.#faultLatch = stack
     try {
-      const result = this.#invokeContext(qjs, input, depth, fuel, stack, purity)
+      const result = this.#invokeContext(input, depth, fuel, stack, purity)
       // A host fault decides the invocation whatever the program made of the error it saw
       if (stack.hostFault !== null) throw stack.hostFault
       if (!stack.exhausted) return result
@@ -1540,37 +1448,30 @@ export class QuickJsSandbox {
     } finally {
       this.#faultLatch = outerLatch
       stack.stackBytes = enclosingStackBytes
-      // A native overflow unwound through QuickJS's WASM frames: never reuse this instance.
-      if (depth === 0 && stack.corrupted) retiredQuickJs.add(qjs)
     }
   }
 
   /**
    * One invocation in two phases. Phase 1 (runtime limits, context, prelude, `__chronologHost`, the
    * `ctx` member functions, entry module graph compiled and evaluated) depends only on the image
-   * key; phase 2 (config, `ctx`, arguments, method call) on the call. With an idle image slot for
-   * this depth, phase 1 is either restored from its warm memory image or built in that slot and
-   * captured; otherwise it runs in a pooled (local) or fresh runtime of the shared instance. Every
+   * key; phase 2 (config, `ctx`, arguments, method call) on the call. Phase 1 is either restored from
+   * its warm memory image or built, in this depth's instance back in its first state, and captured. So
+   * nothing in the instance's memory comes from an earlier call (`quickjs-images.ts`). Every
    * VM callback goes through `cell.call`, rebound per invocation, so a restored image runs this
    * call's host state exactly as a freshly built phase 1 would.
    */
-  #invokeContext(qjs: QuickJSWASMModule, input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity?: PurityProbe): ReducerInvocationResult {
+  #invokeContext(input: ReducerInvocationInput, depth: number, fuel: FuelMeter, stack: StackLatch, purity?: PurityProbe): ReducerInvocationResult {
     const local = input.local === true
-    const imageKey = this.#vmImages ? vmImageKey(input, depth, this.#sqliteDriver?.builtinId ?? null, stack.stackBytes) : null
-    const slot = imageKey === null ? undefined : vmImageSlot(this.#wasmModule, depth)
-    let image = slot === undefined ? undefined : touchVmImage<VmShell>(slot, imageKey!)
+    const imageKey = this.#vmImages && vmImageBudget() > 0 ? vmImageKey(input, depth, this.#sqliteDriver?.builtinId ?? null, stack.stackBytes) : null
+    const slot = vmImageSlot(this.#wasmModule, depth)
+    // The first query this deep, or an instance a call broke: it is made, and the call runs again
+    if (slot === undefined) throw new HostReadPendingError('interpreter', () => prepareVmSlots(this.#wasmModule, depth))
+    let image = imageKey === null ? undefined : touchVmImage<VmShell>(slot, imageKey)
     if (image !== undefined && !this.#imageModulesAvailable(image.shell.modules, input.cas, input.casPartition === 'public' ? 'public' : 'any')) image = undefined
     if (image !== undefined && !this.#imageBuiltinsProvided(image.shell.installed, input.logId ?? null)) image = undefined
-    if (slot !== undefined) {
-      slot.busy = true
-      if (image !== undefined) {
-        perfCount('vm.image.restore')
-        slot.restore(image)
-      } else {
-        slot.resetToPristine()
-      }
-    }
-    const runtime = image !== undefined ? image.runtime : slot !== undefined ? slot.qjs.newRuntime() : this.#acquireRuntime(qjs, depth, local)
+    if (image !== undefined) perfCount('vm.image.restore')
+    slot.begin(image)
+    const runtime = image !== undefined ? image.runtime : slot.qjs.newRuntime()
     const cell: { call: VmCall } = image !== undefined ? image.shell.cell : { call: UNBOUND_CALL }
     /** Module CAS nodes phase 1 resolved (an image is reused only where they are all readable). */
     const modules = image === undefined ? new Set<string>() : null
@@ -1606,7 +1507,7 @@ export class QuickJsSandbox {
     let timedOut = false
     /** The heap outgrew `maxMemoryBytes` (see `heapUsedBytes`); the call ends `vm:limit`. */
     let memoryExceeded = false
-    const growth = watchGrowth(slot !== undefined ? slot.qjs : qjs)
+    const growth = watchGrowth(slot.qjs)
     const refusedBefore = growth.refused
     /**
      * The host refused to grow memory during this invocation (the program may have caught the
@@ -1620,7 +1521,6 @@ export class QuickJsSandbox {
       if (heap >= input.maxMemoryBytes) memoryExceeded = true
       else stack.hostFault = new HostFaultError(`memory: the host refused to grow the heap at ${heap < 0 ? 'unmeasured' : heap} of ${input.maxMemoryBytes} bytes`)
     }
-    let healthy = true
     const deadline = local ? Date.now() + this.#watchdogMs : Infinity
     /** Charge a host bridge; a thrown FuelExhaustedError latches the meter (interrupt follows). */
     const chargeBytes = (bytes: number): void => { fuel.chargeResource('casBytes', bytes, hostBytesFuel(bytes)) }
@@ -2025,8 +1925,6 @@ export class QuickJsSandbox {
       } else {
         ctx = image.context
       }
-      const owned: QuickJSHandle[] = []
-      const own = (h: QuickJSHandle): QuickJSHandle => { owned.push(h); return h }
       try {
         const preludeFailure = (): ReducerInvocationResult => {
           if (interruption !== null) throw interruption
@@ -2064,7 +1962,7 @@ export class QuickJsSandbox {
         /** A nested `query()` on a visible topic; the result is a host value (shared, immutable). */
         const queryTopic = (topicName: string, inputJson: string): JsonValue => {
           try {
-            const value = this.#nestedQuery(qjs, input, depth, fuel, stack, topicName, inputJson)
+            const value = this.#nestedQuery(input, depth, fuel, stack, topicName, inputJson)
             // Content references returned by a visible topic's query (e.g. chronolog/source treeRefs
             // stored inside SQLite) are reachable from that topic and readable through chronolog:cas.
             if (contentScope !== undefined) for (const hash of contentResourceHashes([value])) toldContent.add(hash)
@@ -3284,7 +3182,7 @@ export class QuickJsSandbox {
           if (cached === undefined) {
             const res = vmView(Object.hasOwn(input.topics, key) ? input.topics[key]! : null)
             if (res.error) throw new VmThrow(res.error)
-            cached = own(res.value)
+            cached = res.value
             topicCache ??= new Map<string, QuickJSHandle>()
             topicCache.set(key, cached)
           }
@@ -3339,7 +3237,7 @@ export class QuickJsSandbox {
               if (cached === undefined) {
                 const res = vmView(Object.hasOwn(target.topics, topicName) ? target.topics[topicName]! : null)
                 if (res.error) throw new VmThrow(res.error)
-                cached = own(res.value)
+                cached = res.value
                 domainTopicCache ??= new Map<string, QuickJSHandle>()
                 domainTopicCache.set(cacheKey, cached)
               }
@@ -3359,7 +3257,7 @@ export class QuickJsSandbox {
                 ...(target.foldHeads === undefined ? {} : { foldHeads: target.foldHeads }),
                 readOnly: true,
               }
-              return vmView(this.#nestedQuery(qjs, domainInput, depth, fuel, stack, topicName, vmStringifyInput(args[2])))
+              return vmView(this.#nestedQuery(domainInput, depth, fuel, stack, topicName, vmStringifyInput(args[2])))
             }
             case 'can': {
               const capability = vmString(args[0])
@@ -3443,17 +3341,17 @@ export class QuickJsSandbox {
         let entry: QuickJSHandle
         if (image === undefined) {
           // Phase 1's charges, kept with its image when one is captured
-          const phase1Charges = slot !== undefined ? fuel.record() : null
+          const phase1Charges = imageKey !== null ? fuel.record() : null
           try {
             const preludeRes = ctx.evalCode(DETERMINISM_PRELUDE, '__prelude__.js')
             if (preludeRes.error) { preludeRes.error.dispose(); return preludeFailure() }
-            const preludeOut = own(preludeRes.value)
-            hostObj = own(ctx.newObject())
+            const preludeOut = preludeRes.value
+            hostObj = ctx.newObject()
             ctx.setProp(ctx.global, '__chronologHost', hostObj)
-            const intrinsics = Array.from({ length: 9 }, (_, i) => own(ctx.getProp(preludeOut, i)))
+            const intrinsics = Array.from({ length: 9 }, (_, i) => ctx.getProp(preludeOut, i))
             ;[jsonH, , jsonStringifyH, stringH, objectIsH, makeCtxH, exportH, viewRootH] = intrinsics as [QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle, QuickJSHandle]
-            members = CTX_MEMBER_NAMES.map(name => own(ctx.newFunction(name, (...args) => { perfCount('vm.bridge.member'); return cell.call.member(name, args) })))
-            viewNode = own(ctx.newFunction('node', (idH, keyH) => { perfCount('vm.bridge.view'); return cell.call.view(idH, keyH) }))
+            members = CTX_MEMBER_NAMES.map(name => ctx.newFunction(name, (...args) => { perfCount('vm.bridge.member'); return cell.call.member(name, args) }))
+            viewNode = ctx.newFunction('node', (idH, keyH) => { perfCount('vm.bridge.view'); return cell.call.view(idH, keyH) })
             const bound = ctx.callFunction(intrinsics[8]!, ctx.undefined, viewNode)
             if (bound.error) { bound.error.dispose(); return preludeFailure() }
             bound.value.dispose()
@@ -3475,13 +3373,13 @@ export class QuickJsSandbox {
               if (timedOut) throw new OperationalTimeoutError()
               return { ok: false, code: 'vm:module_load_error', detail: moduleLoadState.error !== null ? programErrorText(moduleLoadState.error) : formatJsError(dumped) }
             }
-            entry = own(loadRes.value)
+            entry = loadRes.value
             if (interruption !== null) throw interruption as Error
             if (memoryExceeded) return { ok: false, code: 'vm:limit', detail: 'out of memory' }
             if (fuel.exhausted) return { ok: false, code: 'vm:fuel_exhausted' }
             if (timedOut) throw new OperationalTimeoutError()
             phase1 = false
-            if (slot !== undefined && !phase1Dirty && !stack.exhausted && moduleLoadState.error === null) {
+            if (imageKey !== null && !phase1Dirty && !stack.exhausted && moduleLoadState.error === null) {
               const shell: VmShell = {
                 cell,
                 hostObj,
@@ -3494,7 +3392,7 @@ export class QuickJsSandbox {
                 charges: phase1Charges!,
                 ticks,
               }
-              retainVmImage(slot.capture(imageKey!, shell, runtime, ctx))
+              retainVmImage(slot.capture(imageKey, shell, runtime, ctx))
             }
           } finally {
             if (phase1Charges !== null) fuel.stopRecording(phase1Charges)
@@ -3526,16 +3424,16 @@ export class QuickJsSandbox {
         const hasDomain = input.method === 'query' && input.readOnly === true && input.domains !== undefined
         const txShownRes = input.tx?.shown !== undefined ? vmView(input.tx.shown) : { value: ctx.undefined }
         if ('error' in txShownRes && txShownRes.error) { txShownRes.error.dispose(); return preludeFailure() }
-        const txShownHandle = input.tx?.shown !== undefined ? own(txShownRes.value) : ctx.undefined
-        const ctxMembers: QuickJSHandle[] = [...members, own(configRes.value), input.logId === null ? ctx.null : own(ctx.newString(input.logId)), hasDomain ? ctx.true : ctx.false, txShownHandle]
+        const txShownHandle = input.tx?.shown !== undefined ? txShownRes.value : ctx.undefined
+        const ctxMembers: QuickJSHandle[] = [...members, configRes.value, input.logId === null ? ctx.null : ctx.newString(input.logId), hasDomain ? ctx.true : ctx.false, txShownHandle]
         const ctxRes = ctx.callFunction(makeCtxH, ctx.undefined, ...ctxMembers)
         if (ctxRes.error) { ctxRes.error.dispose(); return preludeFailure() }
-        const ctxObj = own(ctxRes.value)
+        const ctxObj = ctxRes.value
 
         // Run: `const fn = target && target[method]; fn(...args)` with every argument a frozen JSON
         // view; the result leaves through `__viewExport` (views cross back as ids).
         const runResult = ((): { kind: 'missing' } | { kind: 'error'; error: QuickJSHandle } | { kind: 'ok'; json: string } => {
-          const target = own(ctx.getProp(entry, 'default'))
+          const target = ctx.getProp(entry, 'default')
           const targetType = ctx.typeof(target)
           if (targetType !== 'object' && targetType !== 'function' && !(ctx.dump(target) as unknown)) return { kind: 'missing' }
           if (targetType === 'object') {
@@ -3547,7 +3445,6 @@ export class QuickJsSandbox {
             if (nullTarget) return { kind: 'missing' }
           }
           const fnRes = ctx.getProp(target, input.method)
-          own(fnRes)
           if (ctx.typeof(fnRes) !== 'function') return { kind: 'missing' }
           const argsJson = input.method === 'reduce' ? [input.state, txJson(input)]
             : input.method === 'query' ? [input.state, input.payload]
@@ -3557,14 +3454,14 @@ export class QuickJsSandbox {
           for (const value of argsJson) {
             const argRes = vmView(value)
             if (argRes.error) return { kind: 'error', error: argRes.error }
-            args.push(own(argRes.value))
+            args.push(argRes.value)
           }
           // ctx position: 1 for derive/describe, 2 for reduce/query.
           const ctxIndex = input.method === 'derive' || input.method === 'describe' ? 1 : 2
           args.splice(ctxIndex, 0, ctxObj)
           const callRes = ctx.callFunction(fnRes, ctx.undefined, ...args)
           if (callRes.error) return { kind: 'error', error: callRes.error }
-          const out = own(callRes.value)
+          const out = callRes.value
           const strRes = ctx.callFunction(exportH, ctx.undefined, out)
           if (strRes.error) return { kind: 'error', error: strRes.error }
           const json = ctx.getString(strRes.value)
@@ -3662,25 +3559,11 @@ export class QuickJsSandbox {
         }
         const pfs = openPageFiles as Map<number, { readonly file: MerklePageFile; readonly readOnly: boolean }> | null
         if (pfs !== null) pfs.clear()
-        // An image slot's memory is overwritten by the next restore; nothing in it is freed.
-        if (!stack.corrupted && slot === undefined) {
-          for (let i = owned.length - 1; i >= 0; i--) { const h = owned[i]!; if (h.alive) h.dispose() }
-          try { ctx.dispose() } catch { healthy = false }
-        }
+        // Nothing in the instance is freed: the next call overwrites its memory whole.
       }
-    } catch (err) {
-      healthy = false
-      throw err
     } finally {
       cell.call = UNBOUND_CALL
-      if (timedOut || fuel.exhausted || interruption !== null || stack.hostFault !== null || stack.exhausted || stack.undeclaredContent !== undefined || memoryExceeded) healthy = false
-      if (slot !== undefined) {
-        slot.busy = false
-        if (stack.corrupted) retireVmImageSlot(slot)
-      } else if (!stack.corrupted) {
-        // A corrupted instance is abandoned whole (freeing into it is unsafe).
-        this.#releaseRuntime(qjs, runtime, depth, healthy, local)
-      }
+      slot.end(stack.corrupted)
     }
   }
 }

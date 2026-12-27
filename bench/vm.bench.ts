@@ -16,7 +16,8 @@ import '../tools/lib/contain-tmp.ts'
 import { performance } from 'node:perf_hooks'
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { utf8 } from '@chronolog/canonical'
-import { QuickJsSandbox, loadQuickJsModule, type ReducerInvocationInput } from '../packages/materializer/src/quickjs-sandbox.js'
+import { newQuickJs } from '../packages/materializer/src/quickjs-images.js'
+import { QuickJsSandbox, type ReducerInvocationInput } from '../packages/materializer/src/quickjs-sandbox.js'
 import { standardProgramSource } from '../packages/materializer/src/std-modules.js'
 import { createSqliteCasDriver, SQLITE_CAS_BUILTIN_ID } from '../packages/sqlite-cas/src/index.js'
 
@@ -82,7 +83,7 @@ await measure('QuickJsSandbox.invoke', [
   ['invoke sql reduce (fresh db)', () => sandbox.invoke(sqlInput)],
 ])
 
-const qjs = await loadQuickJsModule()
+const qjs = await newQuickJs()
 const rt = qjs.newRuntime()
 rt.setMemoryLimit(64 * 1024 * 1024)
 rt.setMaxStackSize(512 * 1024)

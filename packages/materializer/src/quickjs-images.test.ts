@@ -90,7 +90,8 @@ describe('warm QuickJS images', () => {
     const warm = new QuickJsSandbox()
     try {
       expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 50 } }))).toMatchObject({ ok: true, value: { ok: true, state: 50 } })
-      expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 400 } }))).toMatchObject({ ok: false, code: 'vm:limit' })
+      // This one grows the instance's memory, so the call after it gets a new one, without images
+      expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 400 } }), false)).toMatchObject({ ok: false, code: 'vm:limit' })
     } finally { fresh.dispose(); warm.dispose() }
   })
 

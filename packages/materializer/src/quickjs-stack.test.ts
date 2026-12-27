@@ -29,7 +29,7 @@ async function setup(sandbox = new QuickJsSandbox()) {
 
 describe('QuickJsSandbox deterministic stack limit', () => {
 
-  it('throws a caught overflow at the same depth on fresh and pooled runtimes and fresh sandboxes', async () => {
+  it('throws a caught overflow at the same depth in built and restored runtimes and fresh sandboxes', async () => {
     const results: JsonValue[] = []
     for (const sandbox of [new QuickJsSandbox(), new QuickJsSandbox()]) {
       const invoke = await setup(sandbox)
