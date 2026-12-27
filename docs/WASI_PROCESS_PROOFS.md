@@ -314,6 +314,9 @@ module: `installReceiptVerifierModule` from `@chronolog/peer-session/proofs`, wi
 `@chronolog/peer-session/receipt-verifier-metered.wasm`. `modules.derive.processProofs` only says
 which jet images a replica trusts (`trustedJetImages`).
 
+A program outside of a log checks a run that somebody hands it with `verifyWasiProcessProof` from `@chronolog/peer-session/proofs`. It names the `place` it takes the proof
+for and the fields it expects, and reads the open ones with `wasiProcessOutput` and `wasiProcessFuel`.
+
 `zk verify` uses it by default; `--portable` runs the verifier compiled into the command. Both
 metering rewriters admit the import, so the reference cannot prove a false `module_rejected`
 for a module that imports it. A run that calls `zk_verify` is itself provable if the
