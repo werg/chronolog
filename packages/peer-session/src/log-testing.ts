@@ -27,10 +27,9 @@ export { releaseStandardProgram } from '@chronolog/materializer/std-modules'
 
 /**
  * The runner of batch programs without a log (docs/BATCH_PROGRAMS.md), for whoever writes one: a program run on states in memory, its steps with their evidence, and what it says of a step.
- * `readJudge` and `verdictMessage` are the two ends of a verdict that one program asks of another.
+ * What another program hears of it, it says itself (`verdict`).
  */
 export { loadBatchProgram, type BatchBytes, type BatchFact, type BatchHost, type BatchNode, type BatchOutcome, type BatchProgram, type BatchResult, type BatchRun, type BatchState as BatchTopicState, type BatchStep, type BatchTopic, type BatchTrace, type BatchVerdict } from '@chronolog/materializer/batch-program'
-export { readJudge, verdictMessage, type JudgeMessage } from '@chronolog/materializer/batch-messages'
 /** The tree of a state, for whoever shows a program's suites what a log would show of all its topics. */
 export { Tree } from '@chronolog/state-tree'
 

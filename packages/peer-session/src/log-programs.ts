@@ -553,10 +553,13 @@ export class ModulePrograms {
     return lazyRecord({ has: topic => lookup(topic) !== undefined, names: () => programs.keys(), get: topic => lookup(topic)! })
   }
 
-  /** Content hashes of the binding's module and import targets absent from the CAS, and of what a batch program begins with. */
-  async missing(binding: BindRegister): Promise<readonly string[]> {
+  /**
+   * Content hashes of the binding's module and import targets absent from the CAS. `begins`: and of what a batch program begins with, for whoever fetches all of it at once.
+   * Nobody else waits for that: where a state is there already, nothing begins (`BatchBinding.first` asks for it where something does).
+   */
+  async missing(binding: BindRegister, begins = false): Promise<readonly string[]> {
     const { module, imports } = this.#runs(binding), refs = new Set<string>([module, ...Object.values(imports)])
-    if (binding.interpreterRef === BATCH_INTERPRETER_REF && typeof binding.initialState === 'string') refs.add(binding.initialState)
+    if (begins && binding.interpreterRef === BATCH_INTERPRETER_REF && typeof binding.initialState === 'string') refs.add(binding.initialState)
     const converter = binding.takes?.migrationProgram
     for (const ref of [converter?.pkgRef, converter?.testPkgRef]) if (ref !== undefined) refs.add(ref)
     const absent: string[] = []

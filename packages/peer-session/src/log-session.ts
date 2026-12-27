@@ -3066,9 +3066,10 @@ export class LogSession {
     const exact = pending.length === 0 ? new Set<string>() : exactNames(bindingsAtCut.values())
     // Coalesce cold module reads. Registration and migrations still run in binding order.
     // On partial availability let programFor attribute the interruption to the right topic.
-    if (pending.length > 1) {
+    const begins = (binding: BindRegister): boolean => !restoring && binding.interpreterRef === BATCH_INTERPRETER_REF && binding.topics.every(topic => engine.getBinding(topic) === undefined)
+    if (pending.length > 1 || pending.some(begins)) {
       const missing = new Set<string>()
-      for (const binding of pending) for (const hash of await programs.missing(binding)) missing.add(hash)
+      for (const binding of pending) for (const hash of await programs.missing(binding, begins(binding))) missing.add(hash)
       if (missing.size > 0) await this.#fetchBound([...missing]).catch(() => undefined)
     }
     for (const b of pending) {

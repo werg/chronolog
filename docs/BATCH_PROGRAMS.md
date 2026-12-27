@@ -275,6 +275,8 @@ if the content is no program.
 The other step's signatures count as the asking fact's: its `bound` has to name their signers. If the other module asks about one that it didn't name, there
 is no verdict, and never the verdict that the signature is wrong.
 
+The suites of a program that asks play the log themselves: `other.verdict(message, host)` is what a log would have the asking one hear, with every signer taken for named.
+
 ## Following another program
 
 `follows` says whether a program can go on from the one before it: with the states as they are (`same`), after converting them (`converts`), or not at all.

@@ -14,6 +14,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   stops at the first of these (`WASI_PROC_V3_ELAPSED_REQUIRED`). `CLOCK_MONOTONIC` begins at 0. `LiveStepOptions` has `elapsedMs` as well.
 - What was written just before `close()` reaches the service also when it is slow. Only claims were waited for.
 - A guest's command and the claim of its run may reach the service in one request. It refused the claim, and the guest's session showed `UNAUTHORIZED` from then on.
+- **A device that starts a batch program's domain from a checkpoint no longer waits for what the domain began with.** Nobody but a device that folds it from the start needs that, and a service may have dropped it long ago.
+- **What a batch program lacks on this device is always waited for.** With no service and no link, a first state or another module that wasn't there passed for content that is no such thing on any device.
+- **A batch program says itself what another one hears of it** (`verdict(message, host)`), for suites that play the log around that other one. **Breaking:** `readJudge`, `verdictMessage` and `JudgeMessage` are gone from `@chronolog/peer-session/testing`.
 
 ### On-log modules
 

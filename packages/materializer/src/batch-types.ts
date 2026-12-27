@@ -412,6 +412,11 @@ export interface BatchProgram {
   merge(context: BatchContext, topic: BatchTopic, adds: readonly Uint8Array[], host: BatchHost): BatchMerged
   /** Run one step again from its evidence alone, that of a fact or of a conversion. No key of the log is needed. */
   judge(context: Pick<BatchContext, 'config' | 'place'>, step: BatchStep | BatchAdoptStep, host: BatchHost): BatchVerdict
+  /**
+   * What another program hears of this one when it asks for a verdict: `message` is the question (`judge`), and so is the answer one of bytes. Null: there is none. For whoever
+   * plays the log around that other program, such as its suites. Each signature that the step rests on counts as named by the asking fact, which only a log can tell.
+   */
+  verdict(message: Uint8Array, host: BatchHost): Uint8Array | null
   /** If it needs a topic that is not among `topics`, it throws `BatchFaultError` with the reason `topics` and the topic's name. */
   query(context: BatchContext, topics: readonly BatchTopic[], name: string, ask: Uint8Array, host: BatchHost): Uint8Array
   /**

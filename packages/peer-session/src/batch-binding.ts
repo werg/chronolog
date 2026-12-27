@@ -62,6 +62,8 @@ async function pause(): Promise<void> {
   pausedAt = performance.now()
 }
 
+const waitsFor = (hash: string, cause: unknown, detail?: string): FoldInterruptedError => new FoldInterruptedError({ reason: 'missing-content', missing: [hash], ...(detail === undefined ? {} : { detail }), cause })
+
 const bare = (state: TreeState | null): BatchState | null => state as BatchState | null
 
 /** Compiled modules, by hash and limits. A binding that differs in its config alone runs the same one. */
@@ -73,15 +75,21 @@ export class BatchModules {
 
   constructor(cas: ContentAddressedStore, access: BatchAccess) { this.#cas = cas; this.access = access }
 
-  /** The file with this hash, or null: this content is no file of a size that is allowed, on any device. */
-  async blob(hash: string): Promise<Uint8Array | null> {
-    await this.access.content(hash)
-    for (const asked = new Set<string>();;) {
-      try { return await readBlobDag(this.#cas, hash, 'any', { canonical: true, maxBytes: MAX_CONTENT_BYTES }) } catch (error) {
+  /** The file with this hash, or null: this content is no file of a size that is allowed, on any device. What this one lacks says nothing about that, and whoever asked waits for it (`detail`: what that is, for people). */
+  async blob(hash: string, detail?: string): Promise<Uint8Array | null> {
+    const asked = new Set<string>()
+    for (let lacks = hash;;) {
+      try { await this.access.content(lacks) } catch (cause) { throw cause instanceof FoldInterruptedError ? cause : waitsFor(lacks, cause, detail) }
+      asked.add(lacks)
+      try {
+        const bytes = await readBlobDag(this.#cas, hash, 'any', { canonical: true, maxBytes: MAX_CONTENT_BYTES })
+        if (bytes === null) throw new CasMissingNodeError(hash, 'any')
+        return bytes
+      } catch (error) {
         if (error instanceof CasContentInvalidError || error instanceof Error && error.message === 'CAS_BLOB_READ_LIMIT_EXCEEDED') return null
-        if (!(error instanceof CasMissingNodeError) || asked.has(error.hash)) throw error
-        asked.add(error.hash)
-        await this.access.content(error.hash)
+        if (!(error instanceof CasMissingNodeError)) throw error
+        if (asked.has(error.hash)) throw waitsFor(error.hash, error, detail)
+        lacks = error.hash
       }
     }
   }
@@ -203,18 +211,18 @@ export class BatchBinding implements BatchDomainProgram {
    */
   async first({ topics, initialState, sinceMs }: Pick<BindRegister, 'topics' | 'initialState' | 'sinceMs'>): Promise<FirstStates | BatchRefused> {
     if (!topics.every(topic => topic.startsWith(this.#below))) return { refused: 'below' }
-    const first = await this.#begin(initialState, sinceMs), strange = 'refused' in first ? undefined : first.find(([name]) => ![name, templateOf(name, this.#domain)].some(t => topics.includes(t ?? '')))
+    const first = await this.#begin(initialState, sinceMs, `BIND_CONTENT_MISSING:${topics[0]!}`), strange = 'refused' in first ? undefined : first.find(([name]) => ![name, templateOf(name, this.#domain)].some(t => topics.includes(t ?? '')))
     return strange === undefined ? first : { refused: `topics:${strange[0]}` }
   }
 
-  #begin(initialState: unknown, atMs: number): Promise<FirstStates | BatchRefused> {
+  #begin(initialState: unknown, atMs: number, detail: string): Promise<FirstStates | BatchRefused> {
     const keys = this.#keysAt(atMs), name = `${keys?.epoch ?? ''} ${JSON.stringify(initialState)}`, known = this.#first.get(name)
     if (known !== undefined) return known
     const first = (async (): Promise<FirstStates | BatchRefused> => {
       await this.ready()
       const ready = this.#now(), genesis = MODULE.exec(typeof initialState === 'string' ? initialState : '')?.[1]
       if (ready === null) return { refused: 'module' }
-      const bytes = genesis === undefined ? null : await this.#modules.blob(genesis)
+      const bytes = genesis === undefined ? null : await this.#modules.blob(genesis, detail)
       if (bytes === null) return { refused: 'initialState' }
       const { host: { BatchProgramError, BatchFaultError }, program } = ready
       const started = await this.#call(ready, call => {
