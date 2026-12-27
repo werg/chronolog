@@ -30,20 +30,17 @@ export interface WordPath {
   readonly is: 'row' | 'amount' | 'amounts'
 }
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
-const isText = (bytes: Uint8Array): boolean => {
-  let at = 0
-  while (at < bytes.length && bytes[at]! < 128) at++
-  if (at === bytes.length) return true
-  try { utf8.decode(bytes); return true } catch { return false }
-}
-const u32 = (n: number): number[] => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24]
 const CHARS = Array.from({ length: 256 }, (_, byte) => String.fromCharCode(byte))
+/** Every word has a path, so this is asked for more often than anything else here. Eight at a time is the fastest way that engines have. */
 function keyOf(bytes: Uint8Array): string {
-  let key = ''
-  if (bytes.length <= 128) for (let at = 4; at < bytes.length; at++) key += CHARS[bytes[at]!]!
-  else for (let at = 4; at < bytes.length; at += 8_192) key += String.fromCharCode(...bytes.subarray(at, at + 8_192))
+  let key = '', at = 4
+  for (; at + 8 <= bytes.length; at += 8) {
+    key += String.fromCharCode(bytes[at]!, bytes[at + 1]!, bytes[at + 2]!, bytes[at + 3]!, bytes[at + 4]!, bytes[at + 5]!, bytes[at + 6]!, bytes[at + 7]!)
+  }
+  for (; at < bytes.length; at++) key += CHARS[bytes[at]!]!
   return key
 }
+const u32 = (n: number): number[] => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24]
 const sizeAt = (bytes: Uint8Array, at: number): number => (bytes[at]! | bytes[at + 1]! << 8 | bytes[at + 2]! << 16 | bytes[at + 3]! << 24) >>> 0
 /** Null for bytes that are no path. They are kept as they are. */
 export function readPath(bytes: Uint8Array): WordPath | null {
@@ -54,7 +51,7 @@ export function readPath(bytes: Uint8Array): WordPath | null {
   for (let i = 0; i < steps; i++) {
     if (at + 4 > bytes.length) return null
     const from = at + 4, end = from + sizeAt(bytes, at), kind = bytes[from]
-    if (end > bytes.length || !isKey(bytes.subarray(from, end))) return null
+    if (end > bytes.length || !isKeyIn(bytes, from, end)) return null
     // In a topic amounts stand in tables of their own from the top, so nothing that is written or dropped beside them has any below it
     if (is === 'amount' || i > 0 && (is === 'amounts') !== (kind === AMOUNT || kind === AMOUNTS) || i === 0 && kind === AMOUNT) return null
     is = kind === AMOUNT ? 'amount' : kind === AMOUNTS ? 'amounts' : 'row'
@@ -63,10 +60,16 @@ export function readPath(bytes: Uint8Array): WordPath | null {
   return at === bytes.length ? { bytes, key: keyOf(bytes), ends, is } : null
 }
 /** Whether these bytes are one step, a key of a map. */
-export function isKey(step: Uint8Array): boolean {
-  const kind = step[0]
-  if (kind === AMOUNT || kind === AMOUNTS) return step[1]! <= 3 && isKey(step.subarray(1))
-  return kind === 1 ? isText(step.subarray(1)) : kind === 2 || kind === 3 && step.length === 9
+export const isKey = (step: Uint8Array): boolean => isKeyIn(step, 0, step.length)
+function isKeyIn(bytes: Uint8Array, from: number, end: number): boolean {
+  if (from >= end) return false
+  const kind = bytes[from]!
+  if (kind === AMOUNT || kind === AMOUNTS) return from + 1 < end && bytes[from + 1]! <= 3 && isKeyIn(bytes, from + 1, end)
+  if (kind !== 1) return kind === 2 || kind === 3 && end - from === 9
+  let at = from + 1
+  while (at < end && bytes[at]! < 128) at++
+  if (at === end) return true
+  try { utf8.decode(bytes.subarray(at, end)); return true } catch { return false }
 }
 /** The table `name` of amounts. */
 export function tableOf(name: string): WordPath {

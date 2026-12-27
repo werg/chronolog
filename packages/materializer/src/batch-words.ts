@@ -4,6 +4,7 @@
  * A word is paid out of the same fuel as the program's own instructions, by what was asked and by the bytes of the answer, and before any more is done. So the price
  * says nothing of how a device keeps the state, and is the same on a warm one and a cold one. What isn't there ends the call (`Lacks`): that decides nothing.
  */
+import { decodeUtf8 } from '@chronolog/canonical'
 import { isTreeValue } from '@chronolog/state-tree'
 import { batchCounters } from './batch-counters.js'
 import { Stopped } from './batch-stopped.js'
@@ -63,7 +64,6 @@ export interface Speaker {
 }
 
 type Word = (speaker: Speaker, host: WordHost, ...args: number[]) => number | void
-const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const wrong = (what: string): Stopped => new Stopped('message', what)
 
 function pathAt(speaker: Speaker, at: number, size: number): WordPath {
@@ -115,7 +115,7 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
     if (size >>> 0 > MAX_BATCH_NAME_BYTES || size === 0) throw wrong('a name of a topic that is none')
     speaker.pay(PRICE.byte * size)
     let name: string
-    try { name = utf8.decode(speaker.bytes(at, size)) } catch (error) { throw error instanceof Stopped ? error : wrong('a name of a topic that is none') }
+    try { name = decodeUtf8(speaker.bytes(at, size)) } catch (error) { throw error instanceof Stopped ? error : wrong('a name of a topic that is none') }
     return host.topic(name)
   }],
   get: [PATH, [I32], (speaker, host, topic, at, size) => {

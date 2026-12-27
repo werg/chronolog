@@ -172,13 +172,18 @@ export class StateParts {
   }
 }
 
-const u32 = (n: number): Uint8Array => new Uint8Array(Uint32Array.of(n).buffer)
+const u32 = (n: number): Uint8Array => Uint8Array.of(n, n >>> 8, n >>> 16, n >>> 24)
 const NOTHING = new Uint8Array(0)
 
 /** Edits, each a path with its new value or null. */
 export type WordEdits = readonly (readonly [path: Uint8Array, value: Uint8Array | null])[]
 /** As `putEdits` writes them. */
-const editParts = (edits: WordEdits): Uint8Array[] => edits.flatMap(([path, value]) => value === null ? [path, Uint8Array.of(0)] : [path, Uint8Array.of(1), u32(value.length), value])
+function editParts(edits: WordEdits): Uint8Array[] {
+  const parts: Uint8Array[] = []
+  for (const [path, value] of edits) if (value === null) parts.push(path, GONE); else parts.push(path, PUT, u32(value.length), value)
+  return parts
+}
+const GONE = Uint8Array.of(0), PUT = Uint8Array.of(1)
 
 /** What stands somewhere: bytes, null for nothing, or the digests of the parts to load before that can be said. */
 export type WordAnswer = Uint8Array | null | { readonly lacking: readonly Uint8Array[] }

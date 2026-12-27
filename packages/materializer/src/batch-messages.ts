@@ -107,12 +107,12 @@ function formOf(fixed: Fields, open: readonly string[]): Form {
   }
   return { pieces: [...pieces, joinBytes(piece)], order }
 }
-/** The map with these values, each as canonical CBOR in one or more pieces. */
-function filled({ pieces, order }: Form, values: readonly (readonly Uint8Array[])[]): Uint8Array {
+/** The map with these values, each as canonical CBOR in one or more pieces, in pieces too. */
+function filled({ pieces, order }: Form, values: readonly (readonly Uint8Array[])[]): Uint8Array[] {
   const all: Uint8Array[] = []
   order.forEach((value, i) => { all.push(pieces[i]!, ...values[value]!) })
   all.push(pieces.at(-1)!)
-  return joinBytes(all)
+  return all
 }
 /** Bytes as a value: their head, and themselves. */
 const bytesIn = (bytes: Uint8Array): readonly Uint8Array[] => {
@@ -121,7 +121,7 @@ const bytesIn = (bytes: Uint8Array): readonly Uint8Array[] => {
 }
 const PAYLOAD = ['payload', 'seal'], FACT = [...PAYLOAD, 'id', 'atMs']
 const FACTS = [false, true].map(author => [false, true].map(shown => formOf({}, [...FACT, ...author ? ['author'] : [], ...shown ? ['shown'] : []])))
-function factBytes(fact: BatchFact): Uint8Array {
+function factPieces(fact: BatchFact): readonly Uint8Array[] {
   const shown = shownOf(fact.shown)
   return filled(FACTS[Number(fact.author !== undefined)]![Number(shown !== undefined)]!, [
     bytesIn(fact.payload), bytesIn(fact.seal), bytesIn(fact.id), [encodeCanonicalCbor(BigInt(fact.atMs))], ...fact.author === undefined ? [] : [bytesIn(fact.author)], ...shown === undefined ? [] : [[encodeCanonicalCbor(shown)]],
@@ -136,8 +136,8 @@ export interface FactMessages {
 export function factMessages(module: string, context: Pick<BatchContext, 'config' | 'place'>): FactMessages {
   const head = placed(module, context), bound = formOf({ kind: 'bound', ...head }, PAYLOAD), run = formOf({ kind: 'run', ...head }, ['fact'])
   return {
-    bound: ({ payload, seal }) => filled(bound, [bytesIn(payload), bytesIn(seal)]),
-    run: (fact, as) => filled(run, [[as === undefined ? factBytes(fact) : encodeCanonicalCbor(as)]]),
+    bound: ({ payload, seal }) => joinBytes(filled(bound, [bytesIn(payload), bytesIn(seal)])),
+    run: (fact, as) => joinBytes(filled(run, [as === undefined ? factPieces(fact) : [encodeCanonicalCbor(as)]])),
   }
 }
 
