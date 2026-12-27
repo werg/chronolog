@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use chronolog_wasm_compiler::{
     CompiledFunc, CompiledModule,
     ir::{
-        ConstExpr, ConvOp, I32BinOp, I32UnOp, I64BinOp, I64UnOp, LoadKind, MemoryDef, Op, StoreKind,
+        ConstExpr, ConvOp, FuncSig, I32BinOp, I32UnOp, I64BinOp, I64UnOp, LoadKind, MemoryDef, Op,
+        StoreKind,
     },
 };
 
@@ -17,6 +18,7 @@ mod float;
 pub mod program;
 mod slots;
 pub mod stops;
+mod vector;
 use program::*;
 
 pub type Reg = u32;
@@ -219,6 +221,10 @@ struct Fun {
     /// How much deeper its frame is than its caller's.
     step: u64,
     place: Place,
+    /// The first slot that isn't its own.
+    top: Reg,
+    /// For each of the compiler's slots the one of its upper half, if it holds vectors. Empty in a function without any.
+    high: Vec<Reg>,
 }
 
 /// Where a module keeps its things.
@@ -290,6 +296,8 @@ impl Fun {
             results: 0,
             step,
             place,
+            top: BRIDGE,
+            high: vec![],
         }
     }
     fn reg(&mut self) -> Reg {
@@ -742,6 +750,7 @@ fn import(name: &str, exit: usize, place: Place) -> Fun {
     f
 }
 
+/// Of a vector the lower half.
 fn constant(c: &ConstExpr, globals: &[u64]) -> Result<u64, String> {
     Ok(match c {
         ConstExpr::I32(v) => *v as u32 as u64,
@@ -752,7 +761,7 @@ fn constant(c: &ConstExpr, globals: &[u64]) -> Result<u64, String> {
         // Of a reference a program sees only whether there is one
         ConstExpr::RefNull(_) => 0,
         ConstExpr::RefFunc(f) => *f as u64 + 1,
-        ConstExpr::V128(_) => return Err("a vector constant".into()),
+        ConstExpr::V128(b) => u64::from_le_bytes(b[..8].try_into().unwrap()),
     })
 }
 
@@ -835,6 +844,7 @@ impl Lower<'_> {
             self.place,
         );
         g.results = f.result_count;
+        self.halves(f, &mut g);
         let mut block_of = vec![0; starts.len()];
         for (i, _) in starts.iter().enumerate().filter(|(_, s)| **s) {
             let b = if i == 0 { 0 } else { g.block() };
@@ -880,10 +890,26 @@ impl Lower<'_> {
             Op::ConstI64(d, v) => g.mov(d, K(v as u64)),
             Op::ConstF32(d, v) => g.mov(d, K(v as u64)),
             Op::ConstF64(d, v) => g.mov(d, K(v)),
-            Op::Copy(d, s) => g.mov(d, R(s)),
-            Op::Select { dst, a, b, cond } => g.i(I::Select(dst, R(a), R(b), R(cond))),
-            Op::GlobalGet { dst, idx } => g.i(I::Get(dst, self.own(idx))),
-            Op::GlobalSet { idx, src } => g.i(I::Put(R(src), self.own(idx))),
+            Op::Copy(d, s) => {
+                g.upper_moves(d, s);
+                g.mov(d, R(s))
+            }
+            Op::Select { dst, a, b, cond } => {
+                g.upper_selected(dst, a, b, cond);
+                g.i(I::Select(dst, R(a), R(b), R(cond)))
+            }
+            Op::GlobalGet { dst, idx } => {
+                g.i(I::Get(dst, self.own(idx)));
+                if let Some(upper) = self.upper_global(idx) {
+                    g.i(I::Get(g.high[dst as usize], upper));
+                }
+            }
+            Op::GlobalSet { idx, src } => {
+                g.i(I::Put(R(src), self.own(idx)));
+                if let Some(upper) = self.upper_global(idx) {
+                    g.i(I::Put(R(g.high[src as usize]), upper));
+                }
+            }
             Op::Br(t) => {
                 g.end(End::Jump(block(t)));
                 return Ok(false);
@@ -938,6 +964,7 @@ impl Lower<'_> {
                 return Ok(false);
             }
             Op::Return { src_base, count } => {
+                self.returned(f, g, src_base);
                 let vs: Vec<Reg> = (0..count).map(|_| g.reg()).collect();
                 for (i, v) in vs.iter().enumerate() {
                     g.mov(*v, R(src_base + i as u32));
@@ -964,10 +991,13 @@ impl Lower<'_> {
                 for i in 0..argc {
                     g.i(I::Put(R(arg_base + i), Far::Frame(step, i, deep)));
                 }
+                let of = &self.m.types[self.m.func_type_indices[func as usize] as usize];
+                g.upper_passed(of, arg_base, step, deep);
                 g.i(I::Call(self.callee(func)));
                 for i in 0..retc {
                     g.i(I::Get(ret_base + i, Far::Frame(step, i, false)));
                 }
+                g.upper_brought(of, ret_base, step);
             }
             Op::CallIndirect {
                 type_idx,
@@ -994,10 +1024,13 @@ impl Lower<'_> {
                 for i in 0..argc {
                     g.i(I::Put(R(arg_base + i), Far::Frame(step, i, deep)));
                 }
+                let of = &self.m.types[type_idx as usize];
+                g.upper_passed(of, arg_base, step, deep);
                 g.i(I::CallR(entry, step, deep));
                 for i in 0..retc {
                     g.i(I::Get(ret_base + i, Far::Frame(step, i, false)));
                 }
+                g.upper_brought(of, ret_base, step);
             }
             Op::Load {
                 kind,
@@ -1229,14 +1262,7 @@ impl Lower<'_> {
             },
             Op::FloatUn { op, dst, src } => g.float_unary(op, dst, R(src)),
             Op::FloatBin { op, dst, lhs, rhs } => g.float_binary(op, dst, R(lhs), R(rhs)),
-            ref other => {
-                let name = format!("{other:?}");
-                g.end(End::Never(format!(
-                    "the instruction {}",
-                    name.split([' ', '(']).next().unwrap_or("")
-                )));
-                return Ok(false);
-            }
+            ref other => return self.vector(g, other),
         }
         Ok(true)
     }
@@ -1954,17 +1980,19 @@ impl Out {
     }
 
     /// A way into a function that is `step` away, for a caller that knows it only to be in the next frame: takes the arguments there and brings the results back.
-    fn bridge(&mut self, entry: u32, step: u64, params: Reg, results: Reg) -> u32 {
+    fn bridge(&mut self, entry: u32, step: u64, of: &FuncSig) -> u32 {
+        let upper = vector::upper(of);
+        let [params, results] = [of.params.len(), of.results.len()].map(|n| 0..n as Reg);
         let at = self.here();
         let frame = |by: u64, r: Reg| [SLOTS + by + r as u64, SLOT_MASK, 0];
         let (d, b) = self.deeper(step - FRAME, true);
-        for i in 0..params {
+        for i in params.chain(upper[0].iter().copied()) {
             self.put(Class::Put, i, d, b, frame(step - FRAME, i));
         }
         self.call(Class::Call, 0, d, b, step - FRAME);
         self.lines.last_mut().unwrap().next = entry;
         // The function goes back by all of its step, so this is the caller's frame, and only one slot of it is free
-        for i in 0..results {
+        for i in results.chain(upper[1].iter().copied()) {
             self.put(Class::Get, 0, BRIDGE, 0, frame(step, i));
             self.put(Class::Put, BRIDGE, 0, 0, frame(FRAME, i));
         }
@@ -2250,6 +2278,8 @@ fn pack(f: &mut Fun, room: Reg) -> Result<Reg, String> {
             }
         });
     }
+    // As late as possible, unless a test wants something else
+    let room = if room == BRIDGE { f.top } else { room };
     if next + 4 >= room {
         f.regs = next;
         let before = cfg!(debug_assertions).then(|| f.clone());
@@ -2258,7 +2288,7 @@ fn pack(f: &mut Fun, room: Reg) -> Result<Reg, String> {
             slots::agree(&before, f, keep).expect("every value is where it is read");
         }
     }
-    if next + 4 >= BRIDGE {
+    if next + 4 >= f.top {
         Err(format!("a function with {next} slots"))
     } else {
         Ok(next)
@@ -2514,6 +2544,7 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
         own.push(constant(&g.init, &own)?);
     }
     globals.extend(&own);
+    globals.extend(vector::upper_globals(m));
     let memory_at = place.memory + ((place.who & MEMORY_MASK) >> (MEMORY - WINDOW - 1));
     let mut image: BTreeMap<u64, u64> = Default::default();
     let mut put = |at: u64, byte: u8| {
@@ -2565,10 +2596,8 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
             let entry = if step == l.table_steps[t as usize] {
                 entry
             } else {
-                let t = &m.types[type_of];
-                *bridges.entry((entry, step)).or_insert_with(|| {
-                    out.bridge(entry, step, t.params.len() as Reg, t.results.len() as Reg)
-                })
+                let of = &m.types[type_of];
+                *(bridges.entry((entry, step))).or_insert_with(|| out.bridge(entry, step, of))
             };
             let far = l.table_steps[t as usize];
             if far >> 24 != 0 {

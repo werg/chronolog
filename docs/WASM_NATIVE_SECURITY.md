@@ -1,9 +1,9 @@
 # Wasm-native proofs: the argument, its error, what is open
 
-A review of `proofs/wasm-native` as of main `ab86c0fb2` (format 2). How it works is in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
+A review of `proofs/wasm-native` as of main `ab86c0fb2` (format 2), its floats as of `b0af4dbfa`, and runs with the system (`system.wasm`) as of `405361bc6`. How it works is in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
 
 **Claim.** If `stated::verify` (or `verify_hidden` with `verify_translation`) accepts, then the program has a run, by the reference's rules, whose name is the one shown, and such a run can be
-extracted from the prover. A proof with a secret shows only the statement, its size class and its number of shards.
+extracted from the prover. A proof with a secret shows only the statement, its size class and its number of shards. With the system, it also shows that the system ran and which modules the run may start (see Open).
 
 **Assumptions.**
 1. BLAKE3's compression is a random function. The hash trees are upstream's BLAKE3. The transcript (`drawn.rs`) chains single compressions, with flag bits 16 to 18, which BLAKE3 never
@@ -23,7 +23,10 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 | Claims on bits become one point. | `opening.rs` | Sumchecks and ring switching. A table's weight is cut at its true length. |
 | Every row satisfies its chip. | `arith.rs` | m4 (A3) |
 | Tagged tuples balance, as multisets, over all shards and the boundary. | `bus.rs` `verify`, `balanced` | The product of `β + on·tag·γ0 + Σγj·wj` over GF(2^128): products, because sums would count mod 2. This needs selectors that are bits (`every_selector_is_a_bit`, and `the_check_of_selectors_sees_one_that_is_free` shows the check isn't empty) and one length per tag (`every_tag_has_one_length`). |
+| A float row says the reference's bits. | `float.rs` `sum`, `product` | Each word that the prover finds is fixed by a constraint: the shifts by "nothing lost" and "first bit at 62, or the exponent is 0"; a quotient by `q·y = x·2^64 + r` with `r < y`; a root by `q² = x·2^64 + r` with `r < 2q`; the exponent, rounding, specials and sign by single bits. A NaN is always the canonical one, and the width comes from the line's constant. "The exponent is not below 0" is needed: without it, the sum of the two least subnormals can say infinity (`tests/float_attacks.rs`). A root's bound lets an exact root also be given as one more with a rest; that rounds the same, because an exact root has at most 27 significant bits. |
 | The tuples are one run. | `machine.rs` | **Control:** one path from the start to the one `END`. A cycle would need the time to wrap, which takes 2^60 rows, and at most 2^52 are possible. **Memory:** `specs/lean/WasmNativeMemory.lean` (Lean 4, no `sorry`) proves that a balanced bus where each access reads an earlier time is a consistent history, and each cell is opened once by the rising chain. **Program and fuel:** the read counts and the fuel chain can't wrap (high word 0, no carry). |
+| A program can't act as the system. | `machine.rs`, `lower/` `Role::Run` | A frame's word changes only by a line's constant (call, return), by a table entry's step (from the verifier's image), and by the system's own lines (`Go`, the landing). A step is below 2^24, and a frame that reaches bit 29 has no slot cells, so the place never carries into whose slots and memory. A program's addresses lie above 2^31 by its bound. The landing takes line, frame and time from what the machine's row wrote. Only a program's frame can be stopped. |
+| The system takes nothing from the prover unchecked. | `seal/system`, `proofs/system/core` | The prover brings cells only in stdin, args and request, and an unlisted fact opens as zero. What the request holds goes into the question (`grants` has packages, modules by hash, limits, writes) or into `reads`, and file nodes are checked against their hashes. Fuel comes from the time word, which can't carry: less than 2^31. The verifier counts every chip that moves the state: fewer than 2^29 steps. All 16 fields are the reference's `state()`. |
 | The name is computed from the run. | `seal/seal/src/lib.rs` | A4 |
 
 **Hiding.** The simulator has the statement, the class and the shards. It replaces:
@@ -65,6 +68,8 @@ Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2
 
 ## Open
 
+- With the system, a proof with a secret shows the set of modules that the run may start, because the verifier builds its facts from them, and that the system ran at all. Hidden sets of programs (stage 6 of WASM_NATIVE_PROCESSES.md) would close this.
+- `seal/build.sh --check`, which says that `system.wasm`, `seal.wasm` and `translate.wasm` are what their sources give, runs in no workflow or hook.
 - The lowering, `seal.wasm` and `translate.wasm` are tested, not proved. So are the chips against their instructions: the next machine check is an exporter of constraint systems and a bit-vector
   proof per chip.
 - Upstream's wrapper and m4 have no published proof that we know of.

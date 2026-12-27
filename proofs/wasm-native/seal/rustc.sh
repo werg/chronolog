@@ -5,4 +5,6 @@ for a; do
   case $a in metadata=*) a=metadata=$CARGO_PKG_NAME-$CARGO_PKG_VERSION ;; esac
   args+=("$a")
 done
+# The folder of what a build script makes has such a number too, and stands in the messages of panics.
+[ -z "${OUT_DIR:-}" ] || args+=("--remap-path-prefix=$OUT_DIR=/made")
 exec "${args[@]}"
