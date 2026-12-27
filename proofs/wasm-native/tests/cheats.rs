@@ -456,9 +456,7 @@ fn a_region_is_born_once() {
     let end = LAST_NUMBERS[1];
     let run = |numbers: &[u64]| {
         let program = births(numbers);
-        let run = program
-            .passes(&[], 1 << 10, u64::MAX, Some(Lie::Twice), usize::MAX)
-            .unwrap();
+        let run = program.passes(&[], 1 << 10, u64::MAX, Some(Lie::Twice), Default::default()).unwrap();
         (program, run)
     };
     for numbers in [&[end][..], &[2, 3, 7, end]] {

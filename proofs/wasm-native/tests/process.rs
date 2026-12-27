@@ -7,7 +7,7 @@ use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
+    machine::{ALONE, Class, GLOBALS, Keep, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
     stated,
     system::System,
 };
@@ -319,13 +319,15 @@ fn a_child_begins_as_its_parent_was() {
     let honest = program.run(&asked, MOST).unwrap();
     assert!(sound(&program, &honest));
     // A long run makes the same rows again
-    let long = program.passes(&asked, MOST, u64::MAX, None, 0).unwrap();
     let tables = |run: &Run| -> Vec<Vec<u64>> {
         let shards = run.split(3, &mut StdRng::seed_from_u64(1)).of(&program);
         let all = (0..3).flat_map(|i| shards.columns(i));
         all.map(|c| c.words).collect()
     };
-    assert!(tables(&honest) == tables(&long));
+    for snaps in [512, 1] {
+        let long = program.passes(&asked, MOST, u64::MAX, None, Keep { rows: 0, snaps }).unwrap();
+        assert!(tables(&honest) == tables(&long));
+    }
     let name = |run: &Run| lower::output(&run.shown, 0);
     assert_eq!(name(&honest), theirs.stated.names.run);
     assert_eq!(accepted(&program, &honest), [Some(true); 2]);
@@ -350,7 +352,7 @@ fn a_child_begins_as_its_parent_was() {
     const CHAIN: u64 = 4;
     const BIRTH: u64 = 14;
     for (lie, stops) in [(Lie::Late(cell), BIRTH), (Lie::Fresh(cell), CHAIN)] {
-        let run = program.passes(&asked, MOST, u64::MAX, Some(lie), usize::MAX).unwrap();
+        let run = program.passes(&asked, MOST, u64::MAX, Some(lie), Keep::default()).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
         assert_eq!(left(&run), [stops].into(), "{lie:?}");
         // Each row is right by itself, so there is a proof, and it is the verifier that refuses it
@@ -448,4 +450,22 @@ fn calls_at_the_greatest_depth() {
     println!("no proof: {none:?}");
     assert_eq!(none.len(), 1);
     assert!(none[0].1.contains('7'));
+}
+
+/// A program without a proof may be one that a run could start. A run that does start it has none either.
+#[test]
+fn a_program_without_a_proof_is_not_started() {
+    let child = |body: &str| module("(table 1 funcref) (elem declare func $exit)", body);
+    let start = |child: Vec<u8>| {
+        let (tool, mut of) = case("spawn-json");
+        of.executables.iter_mut().for_each(|e| e.module = child.clone());
+        let program = program(&tool, &of);
+        (program.others.len(), program.run(&request_of(&tool, of), MOST).map(|run| run.steps))
+    };
+    let (known, run) = start(child("(call $exit (i32.const 3))"));
+    assert_eq!(known, 1);
+    run.unwrap();
+    let (known, run) = start(child("(table.set (i32.const 0) (ref.func $exit)) (call $exit (i32.const 3))"));
+    assert_eq!(known, 0);
+    assert!(run.is_err());
 }

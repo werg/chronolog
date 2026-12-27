@@ -6,7 +6,7 @@
 use std::sync::{Arc, OnceLock};
 
 use binius_alloc::BufferPool;
-use binius_core::{ValueTable, Word, constraint_system::InoutSegment};
+use binius_core::{Word, constraint_system::InoutSegment};
 use binius_field::field::FieldOps;
 use binius_iop::{
     basefold::compiler::BaseFoldVerifierCompiler,
@@ -19,10 +19,9 @@ use binius_iop::{
 use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
 use binius_ip::channel::WordIPVerifierChannel;
 use binius_ip_prover::channel::WordIPProverChannel;
-use binius_m4_prover::pack_table;
 use binius_m4_verifier::BatchCommitLayout;
 use binius_math::{
-    FieldBuffer, FieldSlice,
+    FieldBuffer,
     ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
 };
 use binius_prover::protocols::shift::KeyCollection;
@@ -647,11 +646,11 @@ impl System {
         let compiler = Compiler::from_verifier_compiler(&self.compiler, ntt);
         let all = self.about(statement, boundary);
         let about = |shard| all.of(shard, None);
-        // Buffers are used again from shard to shard
+        // Buffers are used again from shard to shard. A pool never gives any back, so what is only needed for a while has pools of its own
         let pool = BufferPool::new();
         if self.shards == 1 {
             let go_on = Some(None);
-            return vec![self.prove_one(&compiler, pinned, about(0), &columns(0), go_on, &pool, &mut rng)];
+            return vec![self.prove_one(&compiler, pinned, about(0), columns(0), go_on, &pool, &mut rng)];
         }
         let seeds: Vec<[u8; 32]> = (0..self.shards)
             .map(|_| {
@@ -663,7 +662,7 @@ impl System {
         let one = |shard: usize, go_on: Option<Option<&[B128]>>, about: About| {
             // The same numbers hide a table both times that it is committed
             let mut rng = StdRng::from_seed(seeds[shard]);
-            self.prove_one(&compiler, pinned, about, &columns(shard), go_on, &pool, &mut rng)
+            self.prove_one(&compiler, pinned, about, columns(shard), go_on, &pool, &mut rng)
         };
         let roots: Vec<Vec<u8>> = (0..self.shards).map(|i| one(i, None, about(i))).collect();
         assert!(roots.iter().all(|r| r.len() == ROOT), "one commitment");
@@ -684,14 +683,14 @@ impl System {
         compiler: &Compiler,
         pinned: Option<&Pinned<Packed>>,
         about: About,
-        columns: &[Columns],
+        columns: Vec<Columns>,
         go_on: Option<Option<&[B128]>>,
         alloc: &BufferPool,
         rng: &mut impl CryptoRng,
     ) -> Vec<u8> {
         let chips = self.chips();
         assert_eq!(chips.len(), columns.len());
-        chips.iter().zip(columns).for_each(|((c, n), t)| {
+        chips.iter().zip(&columns).for_each(|((c, n), t)| {
             assert_eq!(
                 (c.n_words() << n, *n),
                 (t.words.len(), t.log_rows),
@@ -700,19 +699,10 @@ impl System {
             )
         });
         let mut transcript = ProverTranscript::new(Drawn::default());
-        let tables: Vec<_> = chips
-            .iter()
-            .zip(columns)
-            .map(|((chip, _), c)| chip.table(c))
-            .collect();
-        let packed: Vec<_> = tables
-            .iter()
-            .map(|t| pack_table::<Packed, _, _>(t, &alloc))
-            .collect();
-        let views: Vec<_> = packed.iter().map(|t| t.as_view()).collect();
         let ntt = compiler.ntt();
-        let committed = time("commit", || {
-            (self.wide).commit(&views, &mut transcript, ntt, &mut *rng, &alloc)
+        let mut committed = time("commit", || {
+            let words: Vec<_> = columns.iter().map(|c| c.as_words()).collect();
+            (self.wide).commit::<Packed, _, _>(&words, &mut transcript, ntt, &mut *rng, &alloc)
         });
         let Some(shared) = go_on else {
             return transcript.finalize();
@@ -720,9 +710,7 @@ impl System {
         let run = Proving {
             system: self,
             columns,
-            tables: &tables,
-            packed: &views,
-            committed: &committed,
+            committed: &mut committed,
             pinned,
             about,
             shared,
@@ -769,7 +757,7 @@ impl System {
             }
         };
         time("open", || {
-            committed.open(&self.wide, pinned, &at, &mut transcript, ntt, &alloc)
+            committed.open(&self.wide, pinned, &at, &mut transcript, ntt, &&BufferPool::new())
         });
         transcript.finalize()
     }
@@ -859,17 +847,15 @@ pub fn time<T>(what: &str, f: impl FnOnce() -> T) -> T {
 /// What the prover has of one shard when its tables are committed.
 struct Proving<'a, 'p> {
     system: &'a System,
-    columns: &'a [Columns],
-    tables: &'a [ValueTable<&'a [Word]>],
-    packed: &'a [FieldSlice<'a, Packed>],
-    committed: &'a Committed<Packed, &'p BufferPool>,
+    columns: Vec<Columns>,
+    committed: &'a mut Committed<Packed, &'p BufferPool>,
     pinned: Option<&'a Pinned<Packed>>,
     about: About,
     shared: Option<&'a [B128]>,
 }
 impl<'p> Proving<'_, 'p> {
     /// All but the opening of the tables. Returns where that is to be.
-    fn prove<C>(&self, channel: &mut C, alloc: &&'p BufferPool) -> At<B128>
+    fn prove<C>(self, channel: &mut C, alloc: &&'p BufferPool) -> At<B128>
     where
         C: IOPProverChannel<Packed, &'p BufferPool> + WordIPProverChannel<B128, Word = Word>,
     {
@@ -887,7 +873,7 @@ impl<'p> Proving<'_, 'p> {
                 &self.columns.iter().collect::<Vec<_>>(),
                 self.shared,
                 channel,
-                alloc,
+                &&BufferPool::new(),
             )
         });
         let setups = &self.system.setups;
@@ -895,21 +881,30 @@ impl<'p> Proving<'_, 'p> {
             let each = setups.iter().map(|(s, _)| KeyCollection::build(s.cs(), InoutSegment::Hidden));
             each.collect()
         });
+        let tables: Vec<_> =
+            chips.iter().zip(&self.columns).map(|((chip, _), c)| chip.table(c)).collect();
+        let own = BufferPool::new();
         for (i, ((setup, _), keys)) in setups.iter().zip(keys).enumerate()
         {
             claims.push(time(chips[i].0.name, || {
-                setup.prove::<Packed, _, _>(i, keys, &self.tables[i], channel, alloc)
+                setup.prove::<Packed, _, _, _>(i, keys, &tables[i], channel, alloc, &&own)
             }));
         }
+        drop(own);
+        let bits = time("bits", || opening::bits::<Packed>(&claims, &tables));
+        drop(tables);
+        let words: Vec<_> = self.columns.iter().map(|c| c.as_words()).collect();
+        self.committed.lay_out(&self.system.wide, &words);
+        drop(self.columns);
         time("claims", || {
             opening::prove(
                 &claims,
-                self.packed,
+                bits,
                 &self.system.wide,
                 self.committed,
                 self.pinned,
                 channel,
-                alloc,
+                &&BufferPool::new(),
             )
         })
     }

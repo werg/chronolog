@@ -40,3 +40,32 @@ fn a_sum_too_small_for_its_exponent_is_no_infinity() {
         "one constraint, and only that one"
     );
 }
+
+/// Two infinities of a sign are equal, and have no difference. Both hang on one bit: that a difference is asked for, and not a comparison.
+#[test]
+fn infinities_are_equal_and_have_no_difference() {
+    let (chip, out) = sums();
+    let inf = f64::INFINITY.to_bits();
+    let nan = f64::NAN.to_bits();
+    // No difference, no sum, not a number, equal; and that it was asked for and holds
+    let [without, no_sum, no_number, equal] = [29, 30, 47, 54].map(|i| 1u64 << i);
+    let asked = 1 << 56 | 1 << 63;
+    let change = without | no_sum | no_number | equal;
+    let compare = float::sum::compare(float::sum::EQUAL, false);
+    for (k, honest, change, lie) in [
+        (compare, 1, change | asked, 0),
+        (float::sum::SUB, nan, change, inf),
+    ] {
+        let found = float::find_sum(inf, inf, k);
+        let columns = chip.fill(&[1, inf, inf, k, found], 0);
+        assert_eq!(chip.broken_bits(&columns, 0), 0);
+        assert_eq!(columns.eval(&out, 0), honest);
+        let columns = chip.fill(&[1, inf, inf, k, found ^ change], 0);
+        assert_eq!(columns.eval(&out, 0), lie);
+        assert_eq!(
+            chip.broken_bits(&columns, 0),
+            1,
+            "one constraint, and only that one"
+        );
+    }
+}

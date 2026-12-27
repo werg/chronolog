@@ -200,7 +200,11 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     };
     let header = &root.header;
     let begins = header.segments_fit && header.start_func.is_some();
-    let unit = at.filter(|_| begins).map(|at| lower::beside(&root, at)).transpose()?;
+    let unit = match at.filter(|_| begins).map(|at| (at.number, lower::beside(&root, at))) {
+        // One that has no proof may stand in the list. The system has nothing to begin it with then, so a run that does start it has none
+        Some((2.., Err(_))) => None,
+        unit => unit.map(|(_, unit)| unit).transpose()?,
+    };
     let flags = [
         true,
         header.segments_fit,
@@ -247,7 +251,7 @@ pub fn look_at_process(
     of: Invocation,
     max_steps: u64,
 ) -> Result<(u64, Digest), Error> {
-    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None, 0)?.0);
+    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None, Default::default())?.0);
     name_of(module, of, run).map(|(run, name)| (run.steps, name))
 }
 
