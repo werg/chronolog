@@ -12,9 +12,7 @@ import { errorDetails, operationError, SessionError } from './operation-error.js
 import { otherBuild, portProtocol } from './port-protocol.js'
 import { assertKnownOptions, domainLookup, optionKeys, ROOT_TOPIC, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { grantsHeld } from './grants-held.js'
-import type { ApprovalRule, InviteRegister, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference } from './content.js'
-import type { LogJoin } from './log-entrance.js'
 import type {
   LogApplicationSession,
   LogApplicationStatus,
@@ -22,14 +20,11 @@ import type {
   LogContentGetOptions,
   LogContentPutOptions,
   LogEvents,
-  LogHistoryPage,
   LogReadEventsOptions,
   LogSimulation,
   LogTrial,
-  OpenedCell,
   LogInvitation,
   LogMaterialized,
-  LogMember,
   LogOperationInspection,
   LogReadView,
   ReadTopicSource,
@@ -44,6 +39,8 @@ import type {
   LogSignalSendOptions,
   LogOperation,
   LogSubmission,
+  RemovalOptions,
+  Removed,
 } from './log-application.js'
 import type { LogSqlBranch, LogSqlMergeGuard, SqlStatement } from './log-sql-branch.js'
 import type {
@@ -54,22 +51,18 @@ import type {
   LogBranchOptions,
   LogBranchRebaseResult,
   LogBranchSubmitResult,
-  PersistedBranchSummary,
 } from './log-branch.js'
-import type { BootCheckpoint, DomainLogGenesis, FactAttestation, LogHistoryExport, LogHistoryRequest, LogMomentTarget } from './log-session.js'
+import type { DomainLogGenesis, FactAttestation, LogHistoryExport, LogHistoryRequest, LogMomentTarget } from './log-session.js'
 import type { DerivationEvidence, DomainReadEvidence } from './log-session-types.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
-import type { LogCircle, SealedCell } from './circles.js'
-import type { ApprovalObject } from './approval.js'
 import type { Approver } from './log-approver.js'
-import type { OwnersKey, SignersAnswer, SignersWaiting, WhoSigns } from './signer-steps.js'
+import type { OwnersKey, SignersAnswer, WhoSigns } from './signer-steps.js'
 import type { SignerChange } from '@chronolog/authority'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { TopicAffinityMode } from './log-topic-affinity.js'
 import type { LogPreview, PreviewAttachment } from './log-previews.js'
 import type { ContentProgress } from './log-content-progress.js'
-import type { LogRefusal } from './log-own-writes.js'
 import { costSnapshot, plainCosts, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 import type { JsonValue } from '@chronolog/protocol'
 import type { SqlJoinResult, SqlJoinSources } from './sql-join.js'
@@ -158,27 +151,35 @@ export type LogOwnerAccess = 'read' | 'write' | 'admin'
 const asksSomebody = (arg: unknown): boolean => typeof ((arg as { readonly approved?: unknown } | null | undefined)?.approved ?? undefined) === 'object'
 const approverPort = () => import(/*! @chronolog-lazy */ './approver-port.js')
 
-const READ_METHODS = new Set(['approval', 'approvalObject', 'whoSigns', 'signersWaiting', 'takenOver',
-  'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.sqlJoin', 'readView.readEvents', 'readView.release', 'members', 'circles', 'openSealed', 'invites',
+/** What a client calls of the session as it is, and what it needs for that. Whoever gives the session a method for clients too writes it here, and nowhere else. */
+const PLAIN = {
+  queryFinal: 'read', results: 'read', jetDiagnostics: 'read', keepPastCheckpoints: 'read', refusals: 'read', givenUp: 'read', leftOut: 'read', ordererToFollow: 'read',
+  members: 'read', circles: 'read', openSealed: 'read', invites: 'read', releases: 'read', history: 'read', routes: 'read', approval: 'read',
+  approvalObject: 'read', signersWaiting: 'read', takenOver: 'read', branchPolicies: 'read', sync: 'read', listPersistedBranches: 'read', warmCompute: 'read',
+  acknowledgeRefusal: 'write', acknowledgeGivenUp: 'write', followOrderer: 'write', sealFor: 'write', join: 'write', setDisplayName: 'write', setOnline: 'write',
+  startCircle: 'admin', changeCircle: 'admin', shareCircleHistory: 'admin', createInvite: 'admin', revokeInvite: 'admin', admitMember: 'admin', removeDevice: 'admin', removePerson: 'admin',
+  bindTopic: 'admin', rebindTopic: 'admin', publishRelease: 'admin', unpublishRelease: 'admin', setRoute: 'admin', setApproval: 'admin', compareDevice: 'admin', deviceDiffers: 'admin',
+  takeBack: 'admin', setBranchPolicy: 'admin',
+} as const satisfies { readonly [K in keyof LogApplicationSession]?: LogOwnerAccess }
+/** The same calls, answered through the port. */
+type Remote<S> = { readonly [K in keyof S]: S[K] extends (...args: infer A) => infer R ? (...args: A) => Promise<Awaited<R>> : never }
+type PlainCalls = Remote<Pick<LogApplicationSession, keyof typeof PLAIN>>
+
+const READ_METHODS = new Set(['whoSigns', 'snapshot', 'query', 'readView.open', 'readView.query', 'readView.queryMany', 'readView.sqlJoin', 'readView.readEvents', 'readView.release',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
-  'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'deviceNumbers', 'unsubscribe',
+  'content.get', 'content.has', 'content.isPinned', 'signals.send', 'signals.subscribe', 'deviceNumbers', 'unsubscribe',
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.state', 'presence.list', 'presence.members', 'peers.list',
-  'releases', 'routes', 'history', 'exportHistory', 'simulate', 'call.abort',
+  'exportHistory', 'simulate', 'call.abort',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
-  'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.rollback', 'branch.reset', 'branch.exportCas', 'branch.list', 'branch.close', 'branch.destroy',
+  'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.rollback', 'branch.reset', 'branch.exportCas', 'branch.close', 'branch.destroy',
   'branch.preview.open', 'branch.preview.submit', 'branch.preview.close',
-  'jetDiagnostics',
   // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
   'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
   'demand.observe', 'demand.act', 'demand.verify', 'demand.checkProof', 'lease.act', 'lease.observe', 'lease.release',
-  'prefetch', 'prefetch.cancel', 'prefetch.wasi', 'compute.warm',
-  // The owner device's refused writes (`LogApplicationSession.refusals`)
-  'refusals',
-  // What was final there and fell away, and the question that goes with it (`LogApplicationSession.givenUp`)
-  'givenUp', 'orderer.toFollow',
+  'prefetch', 'prefetch.cancel', 'prefetch.wasi',
 ])
 /** What 'write' may call beyond that. Two plain lists: a bundler leaves them out of a page, which only calls. */
-const WRITE_METHODS = new Set(['submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sealFor', 'sqlBranch.merge', 'branch.join', 'branch.publish', 'refusals.acknowledge', 'givenUp.acknowledge', 'orderer.follow'])
+const WRITE_METHODS = new Set(['submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'network.pause', 'network.resume', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
 
 function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Record<string, string | null> {
   const out: Record<string, string | null> = {}
@@ -263,7 +264,8 @@ export function serveLogApplication(
   const extensions = options.extensions
   const allowed = (method: string) => {
     if (method.startsWith('ext:')) return rank[access] >= rank[extensions?.access?.[method.slice(4)] ?? 'admin']
-    return access === 'admin' || READ_METHODS.has(method) || (access === 'write' && WRITE_METHODS.has(method))
+    const plain = Object.hasOwn(PLAIN, method) ? PLAIN[method as keyof typeof PLAIN] : undefined
+    return rank[access] >= rank[plain ?? (READ_METHODS.has(method) ? 'read' : WRITE_METHODS.has(method) ? 'write' : 'admin')]
   }
   const post = (m: OwnerMessage) => {
     try {
@@ -391,7 +393,9 @@ export function serveLogApplication(
     lastSentGrants = current
     return { ...current }
   }
+  const plain = Object.fromEntries((Object.keys(PLAIN) as (keyof typeof PLAIN)[]).map(method => [method, (...args: never[]) => Reflect.apply(session[method], session, args) as unknown]))
   const methods: Record<string, (...args: never[]) => unknown> = {
+    ...plain,
     snapshot: (): Snapshot => {
       const names = session.session.topicNames()
       const topics = topicValues(names)
@@ -408,11 +412,6 @@ export function serveLogApplication(
       }
     },
     query: (topic: string, input: unknown) => session.query(topic, input),
-    results: (topic: string, options?: { readonly limit?: number }) => session.results(topic, options),
-    queryFinal: (topic: string, input: unknown) => session.queryFinal(topic, input),
-    jetDiagnostics: () => session.jetDiagnostics(),
-    // Starting points for reads of the past: kept on this device only, the newest few per domain
-    'pastCheckpoints.keep': (checkpoints: readonly BootCheckpoint[]) => session.keepPastCheckpoints(checkpoints),
     // A past moment (`readViewAt`) when `target` names one
     'readView.open': async (target?: LogMomentTarget, mirrorRoot?: string) => {
       const view: LogReadView & Partial<Pick<LogMomentView, 'at' | 'cost' | 'grants'>> = target === undefined ? await session.readView() : await session.readViewAt(target)
@@ -506,7 +505,6 @@ export function serveLogApplication(
       return registerLogBranch(await session.branch(branchOptions ?? {}))
     },
     'branch.join': async (genesis: DomainLogGenesis) => registerLogBranch(await session.joinBranch(genesis)),
-    'branch.list': () => session.listPersistedBranches(),
     'branch.submit': (id: number, submission: Parameters<LogBranch['submit']>[0], token?: number) => withAbort(token, async signal => {
       const b = logBranch(id)
       const result = await b.submit({ ...unapproved(submission), ...signal })
@@ -577,38 +575,12 @@ export function serveLogApplication(
     'branch.destroy': (id: number) => releaseBranch(id, 'destroy'),
     submit: (submission: LogSubmission, token?: number) => withAbort(token, async signal => wire(await session.submit({ ...unapproved(submission), ...signal }))),
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
-    refusals: () => session.refusals(),
-    'refusals.acknowledge': (operationId: string) => session.acknowledgeRefusal(operationId),
-    givenUp: (name?: string) => session.givenUp(name),
-    'givenUp.acknowledge': (name?: string, factIds?: readonly string[]) => { session.acknowledgeGivenUp(name, factIds) },
-    'writes.leftOut': (factId: string, name?: string) => session.leftOut(factId, name),
-    'orderer.toFollow': (name?: string) => session.ordererToFollow(name),
-    'orderer.follow': (name?: string) => session.followOrderer(name),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
     'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
     'operation.materialized': (operationId: string, _options?: unknown, token?: number) =>
       withAbort(token, async options => (await op(operationId)).materialized(options)),
     'operation.finalized': (operationId: string, _options?: unknown, token?: number) =>
       withAbort(token, async options => (await op(operationId)).finalized(options)),
-    members: () => session.members(),
-    circles: () => session.circles(),
-    startCircle: (others: Parameters<LogApplicationSession['startCircle']>[0]) => session.startCircle(others),
-    changeCircle: (...args: Parameters<LogApplicationSession['changeCircle']>) => session.changeCircle(...args),
-    shareCircleHistory: (id: string, principalHex: string) => session.shareCircleHistory(id, principalHex),
-    sealFor: (...args: Parameters<LogApplicationSession['sealFor']>) => session.sealFor(...args),
-    openSealed: (...args: Parameters<LogApplicationSession['openSealed']>) => session.openSealed(...args),
-    invites: () => session.invites(),
-    createInvite: (params: { role: string; maxUses?: number; expiresAtMs?: number }) => session.createInvite(params),
-    revokeInvite: (inviteId: string) => session.revokeInvite(inviteId),
-    join: (how: LogJoin) => session.join(how),
-    admitMember: (params: { principalHex: string; role: string; accountId?: string }) => session.admitMember(params),
-    removeDevice: (principalHex: string) => session.removeDevice(principalHex),
-    removePerson: (accountId: string) => session.removePerson(accountId),
-    setDisplayName: (displayName: string | null) => session.setDisplayName(displayName),
-    bindTopic: (params: Parameters<LogApplicationSession['bindTopic']>[0]) => session.bindTopic(params),
-    rebindTopic: (params: Parameters<LogApplicationSession['rebindTopic']>[0]) => session.rebindTopic(params),
-    sync: () => session.sync(),
-    setOnline: (online: boolean) => session.setOnline(online),
     'network.pause': () => session.network.pause(),
     'network.resume': () => session.network.resume(),
     'content.put': (bytes: Uint8Array, putOptions?: LogContentPutOptions) => session.content.put(bytes, putOptions),
@@ -626,8 +598,6 @@ export function serveLogApplication(
     'signals.subscribe': (subscription: number, topics?: readonly string[]) =>
       sendEach(subscription, signal => session.signals.subscribe({ ...(topics !== undefined ? { topics } : {}), signal })),
     deviceNumbers: (subscription: number) => sendEach(subscription, signal => session.deviceNumbers({ signal })),
-    releases: () => session.releases(),
-    history: (params?: Parameters<LogApplicationSession['history']>[0]) => session.history(params ?? {}),
     exportHistory: async (request: LogHistoryRequest) => {
       const exported = await session.exportHistory(request)
       const transfer: Transferable[] = []
@@ -661,26 +631,12 @@ export function serveLogApplication(
       aborts.get(token)?.abort(new DOMException('The operation was aborted.', 'AbortError'))
       return true
     },
-    routes: () => session.routes(),
-    publishRelease: (params: Parameters<LogApplicationSession['publishRelease']>[0]) => session.publishRelease(params),
-    unpublishRelease: (branch: string, options?: ApprovedBy) => session.unpublishRelease(branch, options),
-    setRoute: (key: string, branch: string | null, options?: ApprovedBy) => session.setRoute(key, branch, options),
-    approval: () => session.approval(),
-    setApproval: (rule: ApprovalRule | null, options?: ApprovedBy) => session.setApproval(rule, options),
-    approvalObject: (what: ApprovalObject) => session.approvalObject(what),
     whoSigns: () => ({ ...session.whoSigns(), creator: session.genesis.creator }),
-    signersWaiting: () => session.signersWaiting(),
-    takenOver: () => session.takenOver(),
-    compareDevice: (principalHex: string) => session.compareDevice(principalHex),
-    deviceDiffers: (principalHex: string) => session.deviceDiffers(principalHex),
-    takeBack: () => session.takeBack(),
     confirmDevice: (principalHex?: string, { approved, lost }: ApprovedBy & { readonly lost?: readonly string[] } = {}) =>
       session.confirmDevice(principalHex, { ...(approved === undefined ? {} : { with: approved }), ...(lost === undefined ? {} : { lost }) }),
     changeSigners: (changes: readonly SignerChange[], how: SignersBy & { readonly insteadOf?: StepName } = {}) =>
       session.changeSigners(changes, { with: signersOf(session, how), ...(how.insteadOf === undefined ? {} : { insteadOf: how.insteadOf }) }),
     answerSigners: (ask: string, how: SignersBy & { readonly no?: boolean } = {}) => session.answerSigners(ask, { with: signersOf(session, how), ...(how.no === undefined ? {} : { no: how.no }) }),
-    branchPolicies: () => session.branchPolicies(),
-    setBranchPolicy: (branch: string, policy: Parameters<LogApplicationSession['setBranchPolicy']>[1]) => session.setBranchPolicy(branch, policy),
     unsubscribe: async (subscription: number) => {
       const sub = subscriptions.get(subscription)
       if (sub !== undefined) { sub.stop.abort(); await sub.done }
@@ -754,7 +710,6 @@ export function serveLogApplication(
       prefetches.get(id)?.cancel()
       prefetches.delete(id)
     },
-    'compute.warm': () => session.warmCompute(),
   }
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
@@ -875,7 +830,7 @@ export interface RemoteLogBranch extends Omit<LogBranch, 'query' | 'topicState' 
 }
 
 /** The client of a served session: the session's application API. */
-export interface RemoteLogApplication {
+export interface RemoteLogApplication extends Omit<PlainCalls, 'results' | 'createInvite' | 'removeDevice' | 'removePerson'> {
   readonly logId: string
   readonly applicationId: string
   readonly publicKeyHex: string
@@ -888,23 +843,11 @@ export interface RemoteLogApplication {
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   /** `LogApplicationSession.results`. */
   results<T = unknown>(topic: string, options?: { readonly limit?: number }): Promise<readonly WriteResult<T>[]>
-  queryFinal(topic: string, input?: unknown): ReturnType<LogApplicationSession['queryFinal']>
   readView(): Promise<LogReadView>
   /** `LogApplicationSession.readViewAt`, served by the owner. */
   readViewAt(target: LogMomentTarget): Promise<LogMomentView>
-  /** `LogApplicationSession.keepPastCheckpoints`, on the owner's device. */
-  keepPastCheckpoints(checkpoints: readonly BootCheckpoint[]): ReturnType<LogApplicationSession['keepPastCheckpoints']>
   onChange(listener: (change: LogChange) => void): () => void
   submit(submission: LogSubmission): Promise<RemoteLogOperation>
-  /** `LogApplicationSession.refusals`, on the owner's device: read it again on each change (`onChange`). */
-  refusals(): Promise<readonly LogRefusal[]>
-  acknowledgeRefusal(operationId: string): Promise<void>
-  /** `LogApplicationSession.givenUp`, on the owner's device: read it again on each change. */
-  givenUp(name?: string): Promise<ReturnType<LogApplicationSession['givenUp']>>
-  acknowledgeGivenUp(name?: string, factIds?: readonly string[]): Promise<void>
-  leftOut(factId: string, name?: string): Promise<ReturnType<LogApplicationSession['leftOut']>>
-  ordererToFollow(name?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
-  followOrderer(name?: string): Promise<void>
   write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once' | 'authorTimeMs' | 'target' | 'refs' | 'shown'>): Promise<RemoteLogOperation>
   sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>>
   readonly operations: {
@@ -917,64 +860,26 @@ export interface RemoteLogApplication {
   isWriter(principalHex?: string): boolean
   isReader(principalHex?: string): boolean
   isMember(principalHex?: string): boolean
-  members(): Promise<readonly LogMember[]>
-  /** Circles and what is sealed for them (`LogApplicationSession.circles` and the methods after it). */
-  circles(): Promise<readonly LogCircle[]>
-  startCircle(others?: Parameters<LogApplicationSession['startCircle']>[0]): Promise<string>
-  changeCircle(...args: Parameters<LogApplicationSession['changeCircle']>): Promise<void>
-  shareCircleHistory(id: string, principalHex: string): Promise<void>
-  sealFor(...args: Parameters<LogApplicationSession['sealFor']>): Promise<SealedCell>
-  openSealed(...args: Parameters<LogApplicationSession['openSealed']>): Promise<OpenedCell>
-  invites(): Promise<readonly (InviteRegister & { readonly inviteId: string })[]>
-  releases(): Promise<Readonly<Record<string, ReleaseRegister>>>
-  /** The log's settled commands, a page at a time (`LogApplicationSession.history`). */
-  history(params?: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean }): Promise<LogHistoryPage>
   /** The log's signed facts with the statements that settled them, for `verifyLogHistory` (`LogApplicationSession.exportHistory`). */
   exportHistory(request: LogHistoryRequest): Promise<LogHistoryExport>
   /** What a submission would do, without making it (`LogApplicationSession.simulate`). */
   simulate(submission: Parameters<LogApplicationSession['simulate']>[0]): Promise<LogTrial>
-  routes(): Promise<Readonly<Record<string, string>>>
-  publishRelease(params: Parameters<LogApplicationSession['publishRelease']>[0]): Promise<void>
-  unpublishRelease(branch: string, options?: ApprovedBy): Promise<void>
-  setRoute(key: string, branch: string | null, options?: ApprovedBy): Promise<void>
-  /** What this log changes only with an approval, and how that is set (docs/APPROVALS.md). */
-  approval(): Promise<ApprovalRule | null>
-  setApproval(rule: ApprovalRule | null, options?: ApprovedBy): Promise<void>
-  /** What the approval window wants to look at (`LogApplicationSession.approvalObject`). */
-  approvalObject(what: ApprovalObject): Promise<Uint8Array | null>
   /** Who signs for the log (`LogApplicationSession.whoSigns`), and who began it: an approval window has a key for each (`ApprovalWindow.key`). */
   whoSigns(): Promise<WhoSigns & { readonly creator: PrincipalId }>
-  signersWaiting(): Promise<readonly SignersWaiting[]>
-  /** `LogApplicationSession.compareDevice`, `deviceDiffers` and `deviceNumbers`: the number that two devices show. */
-  compareDevice(principalHex: string): Promise<string>
-  deviceDiffers(principalHex: string): Promise<void>
   deviceNumbers(options?: { readonly signal?: AbortSignal }): ReturnType<LogApplicationSession['deviceNumbers']>
-  takenOver(): Promise<ReturnType<LogApplicationSession['takenOver']>>
-  takeBack(): Promise<void>
   /** `LogApplicationSession.confirmDevice`, with the passkey that `approved` stands for. */
   confirmDevice(principalHex?: string, how?: ApprovedBy & { readonly lost?: readonly string[] }): ReturnType<LogApplicationSession['confirmDevice']>
   /** `LogApplicationSession.changeSigners` with the session's device, `approved`, or both: the device first. */
   changeSigners(changes: readonly SignerChange[], how?: SignersBy & { readonly insteadOf?: StepName }): Promise<SignersAnswer>
   answerSigners(ask: string, how?: SignersBy & { readonly no?: boolean }): Promise<SignersAnswer>
-  createInvite(params: { readonly role: string; readonly maxUses?: number; readonly expiresAtMs?: number }): Promise<LogInvitation>
-  revokeInvite(inviteId: string): Promise<void>
-  join(how: LogJoin): Promise<void>
-  admitMember(params: { readonly principalHex: string; readonly role: string; readonly accountId?: string }): Promise<void>
-  /** Take one device off the page, or a person with all they have there (`LogApplicationSession.removePerson`). */
-  removeDevice(principalHex: string): Promise<void>
-  removePerson(accountId: string): Promise<void>
-  /** Name this member for the others (`LogApplicationSession.setDisplayName`). */
-  setDisplayName(displayName: string | null): Promise<void>
-  /** Bind a topic to a pinned module on-log (`LogApplicationSession.bindTopic`). */
-  bindTopic(params: Parameters<LogApplicationSession['bindTopic']>[0]): Promise<void>
-  /** Rebind a bound topic to another pinned program, keeping its state (`LogApplicationSession.rebindTopic`). */
-  rebindTopic(params: Parameters<LogApplicationSession['rebindTopic']>[0]): ReturnType<LogApplicationSession['rebindTopic']>
+  createInvite(params: Omit<Parameters<LogApplicationSession['createInvite']>[0], 'signal'>): Promise<LogInvitation>
+  /** Take a device off the page, or a person with all they have there. No key goes through the port: `approved` brings one that asks. */
+  removeDevice(principalHex: string, options?: Omit<RemovalOptions, 'proofs'>): Promise<Removed>
+  removePerson(person: Parameters<LogApplicationSession['removePerson']>[0], options?: Omit<RemovalOptions, 'proofs'>): Promise<Removed>
   /** A SQL branch the owner holds (`LogApplicationSession.forkSql`); `exec` keeps `root` and `statements` current. */
   forkSql(topic: string): Promise<LogSqlBranch<RemoteLogOperation>>
   /** A live branch the owner holds (`LogApplicationSession.branch`): local ephemeral, local persisted, or shared child log. */
   branch(options?: Omit<LogBranchOptions, 'onRebase'>): Promise<RemoteLogBranch>
-  /** List locally persisted private branches stored on the owner's device (`LogApplicationSession.listPersistedBranches`). */
-  listPersistedBranches(): Promise<readonly PersistedBranchSummary[]>
   /** Join a shared branch started by another peer (`LogApplicationSession.joinBranch`). */
   joinBranch(genesis: DomainLogGenesis): Promise<RemoteLogBranch>
   readonly content: {
@@ -1026,8 +931,6 @@ export interface RemoteLogApplication {
     call<T = unknown>(name: string, args?: readonly unknown[]): Promise<T>
     subscribe(listener: (message: unknown) => void): () => void
   }
-  /** Diagnostics for any `JetRegistry` attached to the owner's session. */
-  jetDiagnostics(): Promise<ReturnType<LogApplicationSession['jetDiagnostics']>>
   /** How a fact's result, or the answers behind a topic, domain or the log, were obtained (`LogApplicationSession.attestation`). */
   attestation(target: { readonly factId: string }): Promise<FactAttestation | null>
   attestation(target?: string | { readonly topic?: string; readonly domain?: string }): Promise<DerivationAttestation>
@@ -1048,8 +951,6 @@ export interface RemoteLogApplication {
   /** Fetch while the owner's session is idle (`LogApplicationSession.prefetch`); cancelled with the client. */
   prefetchWasiDescriptor(target: Parameters<LogApplicationSession['prefetchWasiDescriptor']>[0]): IdleHandle
   prefetch(target: readonly string[] | { readonly topic: string }, options?: { readonly priority?: 'idle' | 'explicit' | 'active' }): IdleHandle
-  /** Pre-spawn the owner's WASI run-lane Worker when configured (`LogApplicationSession.warmCompute`). */
-  warmCompute(): Promise<boolean>
   readonly demand: {
     observe(target: DemandTarget): Promise<RemoteDemandLease>
     act(target: DemandTarget): Promise<RemoteDemandLease>
@@ -1060,8 +961,6 @@ export interface RemoteLogApplication {
   onStatus(listener: (status: LogApplicationStatus) => void): () => void
   /** The owner's cold content reads as they stream in (`LogApplication.onContentProgress`). */
   onContentProgress(listener: (progress: ContentProgress) => void): () => void
-  sync(): Promise<void>
-  setOnline(online: boolean): Promise<void>
   /** The owner session's `network` (`LogNetworkApi`): `paused` follows `status.network`. */
   readonly network: { pause(): Promise<void>; resume(): Promise<void>; readonly paused: boolean }
   close(): void
@@ -1322,7 +1221,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     }
   }
   const query = <T>(topic: string, input: unknown = null) => call<T>('query', topic, input)
-  const results = <T>(topic: string, options: { readonly limit?: number } = {}) => call<readonly WriteResult<T>[]>('results', topic, options)
+  // Each sends its arguments as they are
+  const plain = Object.fromEntries(Object.keys(PLAIN).map(method => [method, (...args: unknown[]) => call(method, ...args)])) as unknown as Omit<PlainCalls, 'results'> & Pick<RemoteLogApplication, 'results'>
 
   type OpenedRemoteBranch = Pick<LogBranch, 'domain' | 'shared' | 'persisted' | 'persistId' | 'genesis' | 'logId' | 'pending'> & { id: number }
   const wrapRemoteBranch = (opened: OpenedRemoteBranch): RemoteLogBranch => {
@@ -1515,6 +1415,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     }
   }
   const client: RemoteLogApplication = {
+    ...plain,
     logId: first.logId,
     applicationId: first.logId,
     publicKeyHex: first.publicKeyHex,
@@ -1532,21 +1433,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       return lastOps[name] ?? null
     },
     query,
-    results,
-    queryFinal: (topic, input = null) => call<Awaited<ReturnType<LogApplicationSession['queryFinal']>>>('queryFinal', topic, input),
-    jetDiagnostics: () => call<ReturnType<LogApplicationSession['jetDiagnostics']>>('jetDiagnostics'),
     readView: () => openView(),
     readViewAt: target => openView(target) as Promise<LogMomentView>,
-    keepPastCheckpoints: checkpoints => call<Awaited<ReturnType<LogApplicationSession['keepPastCheckpoints']>>>('pastCheckpoints.keep', checkpoints),
     onChange,
     submit,
-    refusals: () => call<readonly LogRefusal[]>('refusals'),
-    acknowledgeRefusal: async operationId => { await call('refusals.acknowledge', operationId) },
-    givenUp: name => call('givenUp', name),
-    acknowledgeGivenUp: async (name, factIds) => { await call('givenUp.acknowledge', name, factIds) },
-    leftOut: (factId, name) => call('writes.leftOut', factId, name),
-    ordererToFollow: name => call('orderer.toFollow', name),
-    followOrderer: async name => { await call('orderer.follow', name) },
     write: async (topic, command, input, writeOptions) =>
       submit({
         updates: [{ topic, command, input }],
@@ -1605,44 +1495,13 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     isWriter: p => can('write', p),
     isReader: p => can('read', p),
     isMember: (p = first.publicKeyHex) => grantsHeld(grants, p).length > 0,
-    members: () => call('members'),
-    circles: () => call('circles'),
-    startCircle: others => call('startCircle', others),
-    changeCircle: (id, change) => call('changeCircle', id, change),
-    shareCircleHistory: (id, principalHex) => call('shareCircleHistory', id, principalHex),
-    sealFor: (circle, value, place) => call('sealFor', circle, value, place),
-    openSealed: (cell, place) => call('openSealed', cell, place),
-    invites: () => call('invites'),
-    releases: () => call('releases'),
-    history: params => call('history', params ?? {}),
     exportHistory: request => call('exportHistory', request),
     simulate: submission => abortableCall<LogTrial>('simulate', submission),
-    routes: () => call('routes'),
-    publishRelease: params => call('publishRelease', params),
-    unpublishRelease: (branch, how) => call('unpublishRelease', branch, ...(how === undefined ? [] : [how])),
-    setRoute: (key, branch, how) => call('setRoute', key, branch, ...(how === undefined ? [] : [how])),
-    approval: () => call('approval'),
-    setApproval: (rule, how) => call('setApproval', rule, ...(how === undefined ? [] : [how])),
-    approvalObject: what => call('approvalObject', what),
     whoSigns: () => call('whoSigns'),
-    signersWaiting: () => call('signersWaiting'),
-    takenOver: () => call('takenOver'),
-    compareDevice: principalHex => call('compareDevice', principalHex),
-    deviceDiffers: principalHex => call('deviceDiffers', principalHex),
     deviceNumbers: ({ signal } = {}) => eachNext<{ readonly by: PrincipalId; readonly number: string }>(signal, 'deviceNumbers'),
-    takeBack: () => call('takeBack'),
     confirmDevice: (principalHex, how) => call('confirmDevice', principalHex, how),
     changeSigners: (changes, how) => call('changeSigners', changes, ...(how === undefined ? [] : [how])),
     answerSigners: (ask, how) => call('answerSigners', ask, ...(how === undefined ? [] : [how])),
-    createInvite: params => call('createInvite', params),
-    revokeInvite: inviteId => call('revokeInvite', inviteId),
-    join: how => call('join', how),
-    admitMember: params => call('admitMember', params),
-    removeDevice: principalHex => call('removeDevice', principalHex),
-    removePerson: accountId => call('removePerson', accountId),
-    setDisplayName: displayName => call('setDisplayName', displayName),
-    bindTopic: params => call('bindTopic', params),
-    rebindTopic: params => call('rebindTopic', params),
     async forkSql(topic) {
       const opened = await call<{ id: number; topic: string; baseRoot: string | null; baseLastOpId: string | null; root: string | null }>('sqlBranch.open', topic)
       let root = opened.root
@@ -1680,7 +1539,6 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     async branch(branchOptions) {
       return wrapRemoteBranch(await call<OpenedRemoteBranch>('branch.open', branchOptions ?? {}))
     },
-    listPersistedBranches: () => call<readonly PersistedBranchSummary[]>('branch.list'),
     async joinBranch(genesis) {
       return wrapRemoteBranch(await call<OpenedRemoteBranch>('branch.join', genesis))
     },
@@ -1781,7 +1639,6 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     },
     prefetch: (target, prefetchOptions) => remotePrefetch('prefetch', target, prefetchOptions),
     prefetchWasiDescriptor: target => remotePrefetch('prefetch.wasi', target),
-    warmCompute: () => call<boolean>('compute.warm'),
     demand: {
       observe: async target => remoteLease(await call<WireLease>('demand.observe', target)),
       act: async target => remoteLease(await call<WireLease>('demand.act', target)),
@@ -1803,8 +1660,6 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       setMode: async mode => { await call('interests.setMode', mode) },
       setAlways: async topics => { await call('interests.setAlways', topics) },
     },
-    sync: () => call('sync'),
-    setOnline: online => call('setOnline', online),
     network: {
       pause: () => call('network.pause'),
       resume: () => call('network.resume'),

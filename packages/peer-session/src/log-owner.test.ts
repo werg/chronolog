@@ -141,6 +141,17 @@ describe('log-owner MessagePort IPC optimizations', () => {
     expect(remote.isReader(bob.id)).toBe(true)
   })
 
+  it('a client that may only read asks what is final and what was left out, and changes nothing', async () => {
+    const { app } = await openMultiTopicSession(), channel = new MessageChannel()
+    const stop = serveLogApplication(app, channel.port1, { access: 'read' }), reader = await connectLogApplication(channel.port2)
+    cleanups.push(() => { reader.close(); stop(); channel.port1.close(); channel.port2.close() })
+    const { id } = await app.write('alpha', 'set', { key: 'k', value: 1 })
+    expect(await reader.queryFinal('alpha')).toEqual(await app.queryFinal('alpha'))
+    expect(await reader.leftOut(id, 'alpha')).toEqual(app.leftOut(id, 'alpha'))
+    for (const change of [reader.setDisplayName('x'), reader.createInvite({ role: 'writer' })]) await expect(change).rejects.toMatchObject({ code: 'LOG_OWNER_METHOD_REFUSED' })
+    expect(app.invites()).toEqual([])
+  })
+
   it('transfers standalone ArrayBuffers across MessagePort without detaching cached CAS/store/caller buffers', async () => {
     const { app, remote, serverSpy, clientSpy } = await openMultiTopicSession()
 
