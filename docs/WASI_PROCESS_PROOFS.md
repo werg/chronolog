@@ -519,7 +519,7 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   of a program that cannot start, a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. The
   guest takes each page that is written for a new one, so 16,000 writes to one file may be too many.
 - **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
-  ask the log, and an open of `/dev/chronolog` in any run.
+  ask the log. The guests of RISC Zero and SP1 also prove no run that opens `/dev/chronolog`; the Wasm-native system does.
 - **Libraries.** The reference engine loads them with `dlopen` as the runtime does (`dylink.rs`; the compiled engines
   refuse such a program). It proves no run in which a library is refused for what it holds, has atomic instructions or
   takes a function for one of another type: the runtime may load such a library, or say something else in `dlerror`. Nor
