@@ -289,7 +289,7 @@ import type {
   LogSessionSnapshot,
   FoldedCut,
   DomainReadEvidence,
-  CandidateProgram,
+  CandidateOptions,
   CandidateSimulationOptions,
   DomainCandidate,
   FoldedCommand,
@@ -497,6 +497,7 @@ export {
   type FoldedCut,
   type DomainReadEvidence,
   type CandidateState,
+  type CandidateOptions,
   type CandidateProgram,
   type DomainCandidate,
   type FoldedCommand,
@@ -6766,9 +6767,10 @@ export class LogSession {
    * pending ones) that writes fold onto apart from the live state. Each `simulate` signs its parts
    * as `authorCommand` would and folds them onto a fresh copy of the candidate's base, through the
    * same engine and programs as the log; nothing is stored, sent or shown to the live engine. The
-   * base stays as it was when the candidate opened, whatever the log does meanwhile.
+   * base stays as it was when the candidate opened, whatever the log does meanwhile. With `after` it shows
+   * what a change of the log's programs would do before anybody carries it out.
    */
-  openCandidate(domain: string, options: { readonly programs?: Readonly<Record<string, CandidateProgram>> } = {}): Promise<DomainCandidate> {
+  openCandidate(domain: string, options: CandidateOptions = {}): Promise<DomainCandidate> {
     return this.#whileOpen(async () => (await branches()).openCandidate(this.#branchesAccess, domain, options))
   }
 
@@ -13786,6 +13788,13 @@ export class LogSession {
       domainOfTopic: (...args) => this.domainOfTopic(...args),
       modulePrograms: this.#modulePrograms,
       programFor: (...args) => this.#programFor(...args),
+      carryOut: async (engine, a) => {
+        if (a.relation !== 'bind' && a.relation !== 'rebind') return null
+        const bound = this.#authorityView?.latest().registers.bindingsOf(a.topics)[0], domain = a.relation === 'bind' ? a.domain : bound?.domain
+        if (domain !== engine.domain) return null
+        const made = await (await this.#batchCalls()).carryOut(engine, a, domain, a.relation === 'bind' ? undefined : bound)
+        return 'ok' in made ? made.reason : null
+      },
       queryEngine: (...args) => this.#queryEngine(...args),
       now: this.#now,
       getGroupKey: (...args) => this.getGroupKey(...args),

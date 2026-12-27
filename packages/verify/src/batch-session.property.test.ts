@@ -660,6 +660,31 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     for (const s of [a, cold]) await s.close()
   })
 
+  it('shows what a change would do before anybody carries it out, and changes nothing by that', async () => {
+    const { a, clock, module } = await setUp(sealed), two = await nextVersion(module), split = config({ split: BigInt(TOPICS.length) })
+    clock.t += 10
+    await send(a, pay('p1', 'p2', 30))
+    const bound = a.bindings().find(b => b.topics.includes('t0'))!, root = stateRootOf(a.getEngine(DOMAIN))
+    const rebind = (next: string, own = split) => ({ relation: 'rebind' as const, topics: TOPICS, interpreter: 'batch', module: next, exportName: 'default', imports: {}, builtins: {}, config: batchConfig(own), from: { programHash: bound.programHash, revision: bound.revision } })
+    const has = async (at: { query(topic: string, input: unknown): Promise<unknown> }, name: string) => amountOf(await at.query('t0', { name: READ, ask: utf8(name) }) as Uint8Array)
+    // What else is decided with it says nothing about the programs
+    const next = await a.openCandidate(DOMAIN, { after: [{ relation: 'revoke_device', principalHex: writer.id }, rebind(two)] })
+    expect([await has(next, 'p1'), await has(next, 'p2')]).toEqual([970, 1_030])
+    const input = pay('p1', 'p2', 70), then = await next.simulate([{ topic: (await a.boundOf(DOMAIN, 't0', input))!.topics[0]!.name, command: 'entry', input }])
+    expect(then.outcomes).toMatchObject([{ status: 'accepted' }])
+    expect([await has(then, 'p1'), await has(next, 'p1'), await balance(a, 'p1')]).toEqual([900, 970, 970])
+    expect([stateRootOf(a.getEngine(DOMAIN)), a.bindings().find(b => b.topics.includes('t0'))!.programHash]).toEqual([root, bound.programHash])
+    // It says so where the program can't take over. In the log this one would go on
+    await expect(a.openCandidate(DOMAIN, { after: [rebind(await nextVersion(null))] })).rejects.toMatchObject({ code: 'CANDIDATE_BIND_REFUSED' })
+    // Carried out it is what was shown
+    clock.t += 10
+    expect(await a.rebindTopic(program(two))).toMatchObject({ ok: true })
+    clock.t += 10
+    await send(a, input)
+    expect(await balance(a, 'p1')).toBe(900)
+    await a.close()
+  })
+
   it('gives what the last program could not put in to the next one', async () => {
     const { a, clock, open, module } = await setUp(sealed)
     clock.t += 10
