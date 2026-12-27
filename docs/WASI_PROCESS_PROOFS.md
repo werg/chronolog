@@ -503,16 +503,17 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   there (`may_run_whole` in `admission.rs`): with passive segments, reference values, several tables or very large functions.
 - **Threads on the compiled engines.** Only the reference engine runs a program that calls `wasi_ext.thread_start`
   ([THREADS.md](THREADS.md)).
-- **Terminals and stopped processes.** A run that opens or lists a terminal (`/dev/ptmx`, `/dev/pts`, and `/dev` in a run with `processes`), in which a
+- **Terminals and stopped processes.** A run that opens a terminal (`/dev/ptmx`), in which a
   signal stops a process or drops one that is queued, or that calls `waitpid` with 2, 8 or a process group.
-- **Exchanges with the outside.** A run that opens `/dev/http` or looks at it.
+- **Exchanges with the outside.** A run that opens `/dev/http`. The Wasm-native system proves runs that only look at it or at a terminal's device, or list `/dev`. The guests of
+  RISC Zero and SP1 refuse to list `/dev` in a run with `processes`, and say of `/dev/http` that it isn't there: a proof of theirs in which a program looked for it is wrong.
 - **Watching files.** A run that calls `watch_open`.
 - **Times that a program set.** The guests of RISC Zero and SP1 prove no run that reads a drive entry with one. The Wasm-native system does.
 - **With `processes`:** `chronolog_proc.spawn` (how deep such jobs nest depends on the frames of each on the host's stack), a start
   of a program that cannot start, a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. The
   guest takes each page that is written for a new one, so 16,000 writes to one file may be too many.
-- **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
-  ask the log. The guests of RISC Zero and SP1 also prove no run that opens `/dev/chronolog`; the Wasm-native system does.
+- **The log as files.** The guests of RISC Zero and SP1 prove no run that may ask the log and looks at `/src`, `/db`, `/proc`, `/sys` or `/www`, lists `/` or opens `/dev/chronolog`.
+  The Wasm-native system proves what is read there, but for `/proc` ([proofs/system](../proofs/system/README.md#the-log-as-files)).
 - **Libraries.** The reference engine loads them with `dlopen` as the runtime does (`dylink.rs`; the compiled engines
   refuse such a program). It proves no run in which a library is refused for what it holds, has atomic instructions or
   takes a function for one of another type: the runtime may load such a library, or say something else in `dlerror`. Nor

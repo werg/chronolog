@@ -254,11 +254,23 @@ fn sizes_past_4_gib_are_the_runtimes() {
     let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
     for name in ["shared-from-4-gib", "far-sums", "folder-of-a-child"] {
-        let (module, of) = case(name);
-        let (_, said) = stated::run_process(&program(&module, &of), &module, of, MOST).unwrap();
-        let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["journal"].as_str().unwrap();
-        assert_eq!(said.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
+        named_by_the_runtime(&cases, name);
     }
+}
+/// The log as files, and pipes that are full.
+#[test]
+fn folders_of_the_log_are_the_runtimes() {
+    let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
+    let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
+    for name in ["log-in-the-root", "log-source", "log-source-branches", "log-site", "log-database", "log-topics", "own-pipe", "own-pipe-stops", "job-devices"] {
+        named_by_the_runtime(&cases, name);
+    }
+}
+fn named_by_the_runtime(cases: &[Value], name: &str) {
+    let (module, of) = case(name);
+    let (_, said) = stated::run_process(&program(&module, &of), &module, of, MOST).unwrap();
+    let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["journal"].as_str().unwrap();
+    assert_eq!(said.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
 }
 
 /// The limit may be as large as the rules let it be: only what was used has to fit into the time.

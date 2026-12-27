@@ -26,6 +26,20 @@ A package that holds no program can't be started (`NOEXEC`), and its node shows 
 
 The recorder in `packages/materializer` hands over these nodes from the version after 0.9.0.
 
+## The log as files
+
+`/src`, `/db`, `/www` and `/sys` are one read-only tree (`log_files.rs`), made of answers of the log (`log.rs`) and of content that they name. The statement names each question with
+its answer, as for `log_query`, and an answer names its content by hash, so the statement needs nothing more for these files. A prover hands over the nodes of that content.
+`tests/log_files.rs` changes and leaves out each node and each answer: `WITNESS_FORGED`, `WITNESS_MISSING`, or another name.
+
+Refused by name:
+
+- `/proc`, but for its own `stat`, and content by `/sys/cas/<hash>` that the run was not told of.
+- A change of what may be written there: `/src` with the right to its topic, and the `exec` and `ctl` files. Commands go through `/dev/chronolog` or `topic_write`. Without the right it is the runtime's error.
+- A source directory that is sealed or has another form than a push gives it, and a source topic that answers with an error.
+- A run whose fuel ends while a source directory is read. The runtime pays for it on the way, the core after the call.
+- A run with the input `chronologFs`, which chooses what these folders show: no statement has a place for it.
+
 ## Outputs by reference
 
 `core/src/staging.rs` makes the drive commands that the runtime makes: small files in the command, larger ones as `writeFile { casRef }` or
