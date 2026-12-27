@@ -1,8 +1,10 @@
+import { execFile } from 'node:child_process'
 import { readdirSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
+import process from 'node:process'
+import { promisify } from 'node:util'
 import { expect, it } from 'vitest'
-import { runTlaCheck } from './tla.js'
+import type { TlaCheckVerdict } from './tla.js'
 
 /** Search budgets of the models larger than the default. */
 const bounds: Readonly<Record<string, { maxStates?: number; maxDepth?: number; timeout?: number }>> = {
@@ -25,21 +27,18 @@ const bounds: Readonly<Record<string, { maxStates?: number; maxDepth?: number; t
 
 const root = resolve(import.meta.dirname, '../../../specs/tla')
 
-const files = readdirSync(root)
+const files = readdirSync(root), model = resolve(import.meta.dirname, 'tla-model-process.ts'), run = promisify(execFile)
 
 it('has a configuration for every model', () => {
   expect(files.filter(file => file.endsWith('.tla') && !files.includes(file.replace(/tla$/, 'cfg')))).toEqual([])
 })
 
-// `Model.cfg`, and `Model-other.cfg` for the same model with other bounds
+// Several at once, each on a processor of its own. `Model.cfg`, and `Model-other.cfg` for the same model with other bounds
 for (const name of files.filter(file => file.endsWith('.cfg')).map(file => file.slice(0, -4)).sort()) {
-  const { maxStates = 100_000, maxDepth = 48, timeout } = bounds[name] ?? {}
-  it(`exhaustively verifies specs/tla/${name}.cfg`, async () => {
-    const [source, config] = await Promise.all([
-      readFile(resolve(root, `${name.split('-')[0]}.tla`), 'utf8'),
-      readFile(resolve(root, `${name}.cfg`), 'utf8'),
-    ])
-    const result = await runTlaCheck({ source, config, maxStates, maxDepth })
+  const { maxStates = 100_000, maxDepth = 48, timeout = 60_000 } = bounds[name] ?? {}
+  it.concurrent(`exhaustively verifies specs/tla/${name}.cfg`, async ({ signal }) => {
+    const { stdout } = await run(process.execPath, ['--import', 'tsx', model, root, name, String(maxStates), String(maxDepth)], { signal })
+    const result = JSON.parse(stdout) as Pick<TlaCheckVerdict, 'verdict' | 'reason' | 'violationName'>
     expect(result.verdict, `${name} failed: ${result.reason ?? ''} (${result.violationName ?? ''})`).toBe('proved')
-  }, timeout)
+  }, 2 * timeout)
 }
