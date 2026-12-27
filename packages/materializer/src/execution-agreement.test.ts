@@ -15,10 +15,10 @@ import { device } from './wasi-proc-v3-test-fixture.js'
  * change here.
  */
 const RECORDED = {
-  metered: '237b696015b62be0', io: '151c661373cc00d9', slices: '151c661373cc00d9', resident: 'b4aef9d4549897a4',
-  library: '64083234056b5da7',
-  deep: { value: 450241.5000336001, fuel: 37_526n, saved: ['99ccaca441965e2a', 'c9b6e23ad45411b1', 'fe52712e7dcb6ca4'] },
-  command: '44eb14073bf75f0a',
+  metered: '505412d9943c6042', io: '117b36d5a0eaca0d', slices: '117b36d5a0eaca0d', resident: 'd438dc9a95b0eac2',
+  library: '82bd16dc4c0698bb',
+  deep: { value: 450241.5000336001, fuel: 33_505n, saved: ['77f94e35de2df6c3', 'a938bedd8f0ea041', '30bfcb360f9a0a86'] },
+  command: '4563b913eb3d211d',
 }
 
 const PAGE = 65_536

@@ -51,8 +51,8 @@ describe('a stored continuation program', () => {
     const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })
     expect(output).toEqual({
       status: 'exited', exitCode: 0, value: null, memoryRoot: 'cas:sha256-fbb540b9b5e5d2f057ba7a7960a1a396f5baab3c5e4890b69cabf3d9d052f7c8',
-      stepIndex: 1, cumulativeFuelUsed: '12023', quantumFuelUsed: 12023, stdout: 'sum=0', stdoutDelta: 'sum=0', stderr: '', commands: [], remainingInbox: 0,
-      usage: { wasmOps: 12023, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 16, casBytes: 65536, bytesHashed: 0, sigVerifies: 0 },
+      stepIndex: 1, cumulativeFuelUsed: '11022', quantumFuelUsed: 11022, stdout: 'sum=0', stdoutDelta: 'sum=0', stderr: '', commands: [], remainingInbox: 0,
+      usage: { wasmOps: 11022, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 16, casBytes: 65536, bytesHashed: 0, sigVerifies: 0 },
     })
   })
 

@@ -159,7 +159,7 @@
     },
     {
       "name": "stretch-br-if-taken-past-17",
-      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACChwBGgACQEEBDQABAQEBAQEBAQEBAQEBAQEBAQsL",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCh0BGwACQEEBDQBBAUVFRUVFRUVFRUVFRUVFRRoLCw==",
       "maxFuel": 100000,
       "maxMemoryBytes": 262144,
       "expected": {
@@ -171,31 +171,31 @@
     },
     {
       "name": "stretch-br-if-taken-past-15",
-      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACChoBGAACQEEBDQABAQEBAQEBAQEBAQEBAQELCw==",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACChsBGQACQEEBDQBBAUVFRUVFRUVFRUVFRUUaCws=",
       "maxFuel": 100000,
       "maxMemoryBytes": 262144,
       "expected": {
         "outcome": "exit",
         "exitCode": 0,
         "stdout": "",
-        "fuelUsed": 2
+        "fuelUsed": 17
       }
     },
     {
       "name": "stretch-br-if-not-taken",
-      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACChwBGgACQEEADQABAQEBAQEBAQEBAQEBAQEBAQsL",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCh0BGwACQEEADQBBAUVFRUVFRUVFRUVFRUVFRRoLCw==",
       "maxFuel": 100000,
       "maxMemoryBytes": 262144,
       "expected": {
         "outcome": "exit",
         "exitCode": 0,
         "stdout": "",
-        "fuelUsed": 2
+        "fuelUsed": 19
       }
     },
     {
       "name": "stretch-if-skipped",
-      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCicBJQBBAARAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBCws=",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCigBJgBBAARAQQFFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFGgsL",
       "maxFuel": 100000,
       "maxMemoryBytes": 262144,
       "expected": {
@@ -207,31 +207,31 @@
     },
     {
       "name": "stretch-if-entered",
-      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCicBJQBBAQRAAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBCws=",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCigBJgBBAQRAQQFFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFRUVFGgsL",
       "maxFuel": 100000,
       "maxMemoryBytes": 262144,
       "expected": {
         "outcome": "exit",
         "exitCode": 0,
         "stdout": "",
-        "fuelUsed": 2
+        "fuelUsed": 32
       }
     },
     {
       "name": "stretch-several-br-if",
-      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCicBJQACQEEBDQABAQEBAQEBAQEBQQANAAEBAQEBAQEBAQFBAA0ACws=",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCikBJwACQEEBDQBBAUVFRUVFRUVFGkEADQBBAUVFRUVFRUVFGkEADQALCw==",
       "maxFuel": 100000,
       "maxMemoryBytes": 262144,
       "expected": {
         "outcome": "exit",
         "exitCode": 0,
         "stdout": "",
-        "fuelUsed": 6
+        "fuelUsed": 14
       }
     },
     {
       "name": "stretch-br-if-in-dead-code",
-      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCiEBHwACQAwAQQENAAEBAQEBAQEBAQEBAQEBAQEBAQEBCws=",
+      "wasmBase64": "AGFzbQEAAAABEANgBH9/f38Bf2ABfwBgAAACRgIWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQhmZF93cml0ZQAAFndhc2lfc25hcHNob3RfcHJldmlldzEJcHJvY19leGl0AAEDAgECBQQBAQIEBxMCBm1lbW9yeQIABl9zdGFydAACCiIBIAACQAwAQQENAEEBRUVFRUVFRUVFRUVFRUVFRUVFGgsL",
       "maxFuel": 100000,
       "maxMemoryBytes": 262144,
       "expected": {

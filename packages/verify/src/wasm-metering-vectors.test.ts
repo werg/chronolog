@@ -32,11 +32,11 @@ const vectors: readonly Vector[] = [
     "args": [
       13
     ],
-    "meteredHash": "b937b12fe925d818a6185b04a37672e1682d2e36b9ed4cbc129776eab1cbe86f",
+    "meteredHash": "128e9af85fb527f3c93773d4ea9c5958b2576f084f348d1883f06a5de1e3ada5",
     "maxMemoryBytes": 0,
     "result": "199",
     "resultType": "number",
-    "fuel": 343,
+    "fuel": 296,
     "depth": 0,
     "hostCalls": 0,
     "memoryHash": null
@@ -46,11 +46,11 @@ const vectors: readonly Vector[] = [
     "source": "0061736d010000000105016000017e03020100050401010101071002066d656d6f727902000372756e00000a4f014d004100440000000000000000440000000000000000a3390300410843000080bf913802004110440000000000000000440000000000000080a43903004118435634927fbb39030041002903000b",
     "options": {},
     "args": [],
-    "meteredHash": "758510ef05c3c5a119d2064bd266d42b562df316231944ccaca00dee59a389cb",
+    "meteredHash": "bc14e5f0315fbf7e9aa7bfa975b988531880b49f39054afda05fd132473a6a21",
     "maxMemoryBytes": 65536,
     "result": "9221120237041090560",
     "resultType": "bigint",
-    "fuel": 21,
+    "fuel": 20,
     "depth": 0,
     "hostCalls": 0,
     "memoryHash": "251d81de2855459cf00643e582e015ea758e7a6d4aceadff110dca77b69d95a9"
@@ -62,11 +62,11 @@ const vectors: readonly Vector[] = [
       "memoryMaxBytes": 131072
     },
     "args": [],
-    "meteredHash": "a6ef108f4fe191292b8d7001f47bf1feafb197e55d4b32e1a90daad83e329b6f",
+    "meteredHash": "30beb0bfb9f96ce75567401214aa338390792d901f6269faf0eb7db740fb0fba",
     "maxMemoryBytes": 131072,
     "result": "-1",
     "resultType": "number",
-    "fuel": 22,
+    "fuel": 21,
     "depth": 0,
     "hostCalls": 0,
     "memoryHash": "83becc0bc9f75dcb64391d27e115a8b77c29d62f7199e70fb33782e3bd691e82"
@@ -78,11 +78,11 @@ const vectors: readonly Vector[] = [
     "args": [
       9
     ],
-    "meteredHash": "4ff1fc70250129708e82ec76aeb7c44c17a9330022c7f85ed212f2a30dbad25b",
+    "meteredHash": "078997494946b7f61cbf2dcd3e382b8a2ffaea4004d1761cdf1c3e8549c72699",
     "maxMemoryBytes": 0,
     "result": "52",
     "resultType": "number",
-    "fuel": 140,
+    "fuel": 110,
     "depth": 0,
     "hostCalls": 0,
     "memoryHash": null
@@ -94,11 +94,11 @@ const vectors: readonly Vector[] = [
     "args": [
       5
     ],
-    "meteredHash": "59a60edc19c9f2fa30e0ce8d49f1fd39b12c5bb08c05d9a13f848389405b8625",
+    "meteredHash": "8b7cdc32b35096a06fe4782225b32bf8a6cd5c22af3b7091af109a4ad5197ee5",
     "maxMemoryBytes": 0,
     "result": "12",
     "resultType": "number",
-    "fuel": 5,
+    "fuel": 4,
     "depth": 0,
     "hostCalls": 1,
     "memoryHash": null
@@ -112,11 +112,11 @@ const vectors: readonly Vector[] = [
     "args": [
       6
     ],
-    "meteredHash": "3d3b060e7759c7793f933d48a474a5f805f3d9d240827af1771ca2d78bb3ab9a",
+    "meteredHash": "36d5c46accd8f93345e40cd1a35efa7631faef798f6334fad9120b3b0320a0b8",
     "maxMemoryBytes": 0,
     "result": "14",
     "resultType": "number",
-    "fuel": 6,
+    "fuel": 5,
     "depth": 0,
     "hostCalls": 1,
     "memoryHash": null
@@ -177,13 +177,13 @@ describe('Wasm metering vectors', () => {
   it('assembles code spanning multiple pages with a large function and an untouched data tail', () => {
     const source = wasm('(module (memory (export "memory") 1 1) ' +
       '(func (nop)) '.repeat(1500) +
-      '(func (export "run") (result i32) ' + '(nop) '.repeat(70000) +
+      '(func (export "run") (result i32) ' + '(drop (i32.const 0)) '.repeat(35000) +
       '(i32.load8_u (i32.const 65535))) (data (i32.const 65535) "x"))')
     const metered = instrumentWasmModule(source)
     expect(metered.bytes.length).toBeGreaterThan(2 * 65536)
     const { exports } = new WebAssembly.Instance(new WebAssembly.Module(metered.bytes))
     const fuel = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
-    fuel.value = 70003n
+    fuel.value = 70002n
     expect((exports.run as () => number)()).toBe(120)
     expect(fuel.value).toBe(0n)
     expect((exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global).value).toBe(0)

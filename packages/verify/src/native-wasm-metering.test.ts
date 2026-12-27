@@ -31,7 +31,7 @@ function instantiate(program: PinnedNativeContinuationProgram, fuel: WebAssembly
 it('retains constructor polls when an explicit typed element reference escapes the small isolation parser', () => {
   // This valid raw encoding uses flags6 and the two-byte (ref null type0), rather than funcref.
   // Running it through Binaryen before this check would canonicalize away the adversarial form.
-  const bytes = new Uint8Array(hexToBytes('0061736d01000000010401600000021c0204686f737404706f6c6c000003656e76066d656d6f7279020301010303020000040501700101010606017f0141000b071b0307656e61626c65640300057461626c65010005616761696e0002080101090c01060041000b630001d2010b0a0d020300010b070041001100000b'))
+  const bytes = new Uint8Array(hexToBytes('0061736d01000000010401600000021c0204686f737404706f6c6c000003656e76066d656d6f7279020301010303020000040501700101010606017f0141000b071b0307656e61626c65640300057461626c65010005616761696e0002080101090c01060041000b630001d2010b0a0f02050041001a0b070041001100000b'))
   expect(WebAssembly.validate(bytes)).toBe(true)
   const metered = instrumentPinnedNativeWasm(bytes, {
     expectedSourceHash: digest(bytes), memoryMaxBytes: PAGE,
@@ -60,13 +60,13 @@ it('retains constructor polls when an explicit typed element reference escapes t
 it('one shared budget bounds arbitrary instance switching and new-instance creation', async () => {
   const program = prepare('(module (import "env" "memory" (memory 1 1 shared)) (func (export "run") (result i32) (i32.const 7)))')
   await fc.assert(fc.asyncProperty(fc.array(fc.integer({ min: 0, max: 3 }), { minLength: 4, maxLength: 16 }), async choices => {
-    const fuel = counter(7n)
+    const fuel = counter(3n)
     const instances = [instantiate(program, fuel, depthCounter()), instantiate(program, fuel, depthCounter())]
     for (let index = 0; index < 3; index++) {
       const choice = choices[index]!
       if (choice >= 2) instances.push(instantiate(program, fuel, depthCounter()))
       expect((instances[choice % instances.length]!.exports.run as () => number)()).toBe(7)
-      expect(fuel.value).toBe(7n - BigInt(2 * (index + 1)))
+      expect(fuel.value).toBe(3n - BigInt(index + 1))
     }
     const fresh = instantiate(program, fuel, depthCounter())
     expect(() => (fresh.exports.run as () => number)()).toThrow(WebAssembly.RuntimeError)

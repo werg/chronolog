@@ -29,7 +29,8 @@ const s32 = (n: number): number[] => {
   }
 }
 const i32c = (n: number): number[] => [0x41, ...s32(n)]
-const nops = (n: number): number[] => new Array<number>(n).fill(0x01)
+/** Code that costs `n` and leaves nothing behind */
+const work = (n: number): number[] => [...i32c(1), ...new Array<number>(n - 2).fill(0x45), 0x1a]
 
 interface FnDef {
   readonly params: readonly number[]
@@ -370,13 +371,13 @@ const rawCases: { readonly name: string; readonly wasm: Uint8Array; readonly max
   },
   // Where a stretch ends behind a `br_if` or an `if` (WASM_STRETCH_OVERRUN)
   ...([
-    ['stretch-br-if-taken-past-17', [0x02, 0x40, ...i32c(1), 0x0d, 0x00, ...nops(17), 0x0b]],
-    ['stretch-br-if-taken-past-15', [0x02, 0x40, ...i32c(1), 0x0d, 0x00, ...nops(15), 0x0b]],
-    ['stretch-br-if-not-taken', [0x02, 0x40, ...i32c(0), 0x0d, 0x00, ...nops(17), 0x0b]],
-    ['stretch-if-skipped', [...i32c(0), 0x04, 0x40, ...nops(30), 0x0b]],
-    ['stretch-if-entered', [...i32c(1), 0x04, 0x40, ...nops(30), 0x0b]],
-    ['stretch-several-br-if', [0x02, 0x40, ...i32c(1), 0x0d, 0x00, ...nops(10), ...i32c(0), 0x0d, 0x00, ...nops(10), ...i32c(0), 0x0d, 0x00, 0x0b]],
-    ['stretch-br-if-in-dead-code', [0x02, 0x40, 0x0c, 0x00, ...i32c(1), 0x0d, 0x00, ...nops(20), 0x0b]],
+    ['stretch-br-if-taken-past-17', [0x02, 0x40, ...i32c(1), 0x0d, 0x00, ...work(17), 0x0b]],
+    ['stretch-br-if-taken-past-15', [0x02, 0x40, ...i32c(1), 0x0d, 0x00, ...work(15), 0x0b]],
+    ['stretch-br-if-not-taken', [0x02, 0x40, ...i32c(0), 0x0d, 0x00, ...work(17), 0x0b]],
+    ['stretch-if-skipped', [...i32c(0), 0x04, 0x40, ...work(30), 0x0b]],
+    ['stretch-if-entered', [...i32c(1), 0x04, 0x40, ...work(30), 0x0b]],
+    ['stretch-several-br-if', [0x02, 0x40, ...i32c(1), 0x0d, 0x00, ...work(10), ...i32c(0), 0x0d, 0x00, ...work(10), ...i32c(0), 0x0d, 0x00, 0x0b]],
+    ['stretch-br-if-in-dead-code', [0x02, 0x40, 0x0c, 0x00, ...i32c(1), 0x0d, 0x00, ...work(20), 0x0b]],
   ] as const).map(([name, body]) => ({ name, wasm: wasiModule([{ export: '_start', params: [], results: [], body }]) })),
   {
     name: 'reject-relaxed-simd',
