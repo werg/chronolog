@@ -1173,6 +1173,16 @@ struct Birth {
 /// Which cells are read for others, and when, in the order of time. A run finds out what it inherits as it goes, and then these reads belong to where it was before: so it runs twice.
 type Plan = Vec<(u64, Vec<u64>)>;
 
+/// For tests: how a prover would begin one cell of a region, against what the region's line says. All else in its rows fits to that.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lie {
+    /// With what the other region has there when this one first uses it.
+    Late(u64),
+    /// As if nobody had ever used it.
+    Fresh(u64),
+}
+
 #[derive(Clone)]
 pub struct Run {
     pub shown: Shown,
@@ -1199,8 +1209,9 @@ struct Machine {
     births: Vec<Birth>,
     /// Which birth a region has, by its number.
     birth_of: std::collections::HashMap<u64, usize>,
-    /// Cells that began with what another one had, and by which birth.
-    begun: Vec<(u64, usize)>,
+    /// Cells that began with what another one had, by which birth, and when.
+    begun: Vec<(u64, usize, u64)>,
+    lie: Option<Lie>,
     /// What others read, each with how many of its times are over, and which of them lie in a block.
     plan: Plan,
     over: Vec<usize>,
@@ -1212,7 +1223,7 @@ const BLOCK: usize = 64;
 const NEAR: usize = 1024;
 
 impl Machine {
-    fn new(plan: Plan) -> Self {
+    fn new(plan: Plan, lie: Option<Lie>) -> Self {
         let mut planned: std::collections::HashMap<u64, Vec<(usize, u32)>> = Default::default();
         for (n, (cell, _)) in (1..).zip(&plan) {
             let of = planned.entry(cell / BLOCK as u64).or_default();
@@ -1223,6 +1234,7 @@ impl Machine {
             over: vec![0; plan.len()],
             plan,
             planned,
+            lie,
             ..Default::default()
         }
     }
@@ -1287,10 +1299,24 @@ impl Machine {
         let mut time = c.time;
         if c.odd & UNBORN != 0 {
             let which = self.birth_of[&(at >> REGION)];
-            let birth = &mut self.births[which];
-            birth.lookups += 1;
-            time = birth.at;
-            self.begun.push((at, which));
+            let Birth { from, to, at: when, .. } = self.births[which];
+            time = when;
+            match self.lie {
+                Some(Lie::Late(cell)) if cell == at => {
+                    time = (now & !(TICK - 1)) - 1;
+                    let value = self.cell(at ^ to ^ from).value;
+                    let c = self.cell(at);
+                    (c.value, c.first) = (value, value);
+                }
+                Some(Lie::Fresh(cell)) if cell == at => {
+                    let c = self.cell(at);
+                    (c.value, c.first, c.time, c.odd) = (0, 0, 0, 0);
+                    return;
+                }
+                _ => {}
+            }
+            self.births[which].lookups += 1;
+            self.begun.push((at, which, time));
         }
         let mut left = 0;
         if let Some(n) = ((c.odd & !UNBORN) as usize).checked_sub(1) {
@@ -1332,17 +1358,17 @@ impl Machine {
     /// What a run with this plan would have to have in it: every cell that others began with, with theirs in turn.
     fn wanted(&self) -> Plan {
         let mut all: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>> = Default::default();
-        let mut begun: std::collections::HashSet<u64> = self.begun.iter().map(|(at, _)| *at).collect();
+        let mut begun: std::collections::HashSet<u64> = self.begun.iter().map(|(at, ..)| *at).collect();
         let mut work = self.begun.clone();
-        while let Some((at, which)) = work.pop() {
+        while let Some((at, which, when)) = work.pop() {
             let birth = &self.births[which];
             let there = at ^ birth.to ^ birth.from;
-            all.entry(there).or_default().insert(birth.at);
+            all.entry(there).or_default().insert(when);
             if let Some(which) = self.birth_of.get(&(there >> REGION))
                 && !self.born.contains_key(&(there >> 13))
                 && begun.insert(there)
             {
-                work.push((there, *which));
+                work.push((there, *which, self.births[*which].at));
             }
         }
         all.into_iter().map(|(at, times)| (at, times.into_iter().collect())).collect()
@@ -1404,12 +1430,7 @@ pub trait Runs {
 
 impl Runs for Program {
     fn run_within(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64) -> Result<Run, Stop> {
-        let (run, plan) = self.pass(input, max_steps, max_fuel, vec![])?;
-        if plan.is_empty() {
-            return Ok(run);
-        }
-        drop(run);
-        Ok(self.pass(input, max_steps, max_fuel, plan)?.0)
+        self.passes(input, max_steps, max_fuel, None)
     }
 
     fn boundary(&self, shown: &Shown) -> Boundary {
@@ -1454,15 +1475,24 @@ impl Runs for Program {
     }
 }
 
-trait Passes {
+pub trait Passes {
     /// Runs the program where those cells are read for others too, and says which cells would have to be.
-    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Plan) -> Result<(Run, Plan), Stop>;
+    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Plan, lie: Option<Lie>) -> Result<(Run, Plan), Stop>;
+    /// Runs it, and once more if anything in it began as something else was.
+    fn passes(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, lie: Option<Lie>) -> Result<Run, Stop> {
+        let (run, plan) = self.pass(input, max_steps, max_fuel, vec![], lie)?;
+        if plan.is_empty() {
+            return Ok(run);
+        }
+        drop(run);
+        Ok(self.pass(input, max_steps, max_fuel, plan, lie)?.0)
+    }
 }
 impl Passes for Program {
-    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Plan) -> Result<(Run, Plan), Stop> {
+    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Plan, lie: Option<Lie>) -> Result<(Run, Plan), Stop> {
         let units = self.units();
         let mut rows: Vec<Vec<u64>> = vec![vec![]; N_CHIPS];
-        let mut m = Machine::new(plan);
+        let mut m = Machine::new(plan, lie);
         // What isn't there at first or isn't zero, and where it is said
         let mut image: Vec<(u64, u64)> = units.iter().flat_map(|u| u.cells()).collect();
         image.extend(self.facts.iter().chain(input));
@@ -1922,12 +1952,17 @@ impl Passes for Program {
         }
         let mut seen = vec![0; m.births.len()];
         let wanted = m.wanted();
-        for (at, which) in std::mem::take(&mut m.begun) {
-            let (Birth { from, to, at: when, .. }, c) = (&m.births[which], &m.blocks[m.places[&(at / BLOCK as u64)]][at as usize % BLOCK]);
-            let there = at ^ to ^ from;
-            let before = m.before.get(&(there, *when)).copied().unwrap_or(0);
-            rows[INHERITED].extend([1, *from, *to, *when, at ^ to, c.first, before, c.value, c.time, seen[which]]);
+        for (at, which, when) in std::mem::take(&mut m.begun) {
+            let Birth { from, to, .. } = m.births[which];
+            let (c, there) = (*m.cell(at), at ^ to ^ from);
+            // The first pass doesn't know it, and its rows are for nobody
+            let before = m.before.get(&(there, when)).copied().unwrap_or(0);
+            rows[INHERITED].extend([1, from, to, when, at ^ to, c.first, before, c.value, c.time, seen[which]]);
             seen[which] += 1;
+        }
+        if let Some(Lie::Fresh(at)) = lie {
+            let c = *m.cell(at);
+            rows[CELLS].extend([1, 1, 0, at, at - 1, 0, c.value, c.time, 0]);
         }
         let all = m.all();
         let within = |span: &Span| {

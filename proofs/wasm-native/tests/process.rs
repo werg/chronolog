@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, request, statement::Invocation, content::CasNode};
+use chronolog_wasi_proof_core::{cas::blob_dag_hash, content::CasNode, request, statement::Invocation};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, Class, GLOBALS, OWNER_MASK, Program, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
+    machine::{ALONE, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
     stated,
     system::System,
 };
@@ -175,7 +175,7 @@ fn lines_of_a_program_name_only_what_is_its_own() {
         let functions = u.lines.iter().rposition(|i| i.class == Class::Settle).unwrap() + 3;
         for (n, i) in u.lines.iter().enumerate() {
             let what = format!("line {n}: {i:?}");
-            assert_ne!(i.class, Class::Go, "{what}");
+            assert!(!matches!(i.class, Class::Go | Class::Bear), "{what}");
             match i.class {
                 Class::Settle => assert_eq!(i.next, 0, "{what}"),
                 _ => assert!(own(i.next) || i.next >= lower::program::NOWHERE - 64, "{what}"),
@@ -265,4 +265,109 @@ fn a_program_is_not_stopped_early() {
     let request = request_of(&module, asked());
     assert!(program.run(&request, MOST).is_ok());
     assert!(program.run_within(&request, MOST, 500).is_err());
+}
+
+/// A program that forks. Both write to the same cell of the memory and to the same global afterwards, and each of them ends with what it sees: the child with 5 + 7 and the 10 of its own, the parent with that and what it wrote itself.
+fn forks() -> (Vec<u8>, Invocation) {
+    let module = wat::parse_str(
+        r#"(module
+          (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+          (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (global $g (mut i32) (i32.const 1))
+          (func (export "_start") (local $kept i32)
+            (i32.store (i32.const 64) (i32.const 5)) (global.set $g (i32.const 7)) (local.set $kept (i32.const 10))
+            (if (call $fork (i32.const 0) (i32.const 16)) (then (call $exit (i32.const 99))))
+            (if (i32.eqz (i32.load (i32.const 16))) (then
+              (drop (call $yield))
+              (call $exit (i32.add (local.get $kept) (i32.add (i32.load (i32.const 64)) (global.get $g))))))
+            (i32.store (i32.const 64) (i32.const 6)) (global.set $g (i32.const 8))
+            (if (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)) (then (call $exit (i32.const 98))))
+            (call $exit (i32.add (i32.shl (i32.load8_u (i32.const 33)) (i32.const 2)) (i32.load (i32.const 64))))))"#,
+    )
+    .unwrap();
+    (module, asked())
+}
+
+/// Every row by itself, and all that they say to each other.
+fn sound(program: &Program, run: &Run) -> bool {
+    let used = chips().into_iter().zip(&run.logs).filter_map(|(c, log)| log.map(|_| c));
+    let wrong = used.zip(run.columns()).find_map(|(c, t)| c.check(&t).err());
+    wrong.iter().for_each(|e| println!("a row: {e}"));
+    wrong.is_none() && fits(program, run)
+}
+
+/// A child has what its parent had when it was born: nothing of what the parent wrote before that and had changed, nothing of what it wrote later, and nothing that it had never written.
+#[test]
+fn a_child_begins_as_its_parent_was() {
+    let (module, of) = forks();
+    let theirs = exec::run(forks().1, &module).unwrap();
+    let program = program(&module, &of);
+    let asked = request_of(&module, of);
+    let honest = program.run(&asked, MOST).unwrap();
+    assert!(sound(&program, &honest));
+    let name = |run: &Run| lower::output(&run.shown, 0);
+    assert_eq!(name(&honest), theirs.stated.names.run);
+    for hiding in [false, true] {
+        assert!(holds(&program, &honest, hiding));
+    }
+    // The cell that both write, in the child's memory
+    let region = |number: u64| REGIONS[3].0 ^ number << REGIONS[3].1;
+    let cell = region(2) ^ 64 / 8;
+    // A prover who lets it begin otherwise has a run of another name, where all but one thing fits
+    let left = |run: &Run| {
+        let shards = run.split(1, &mut rng());
+        let used = chips().into_iter().zip(&shards.sizes);
+        let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
+        let columns = shards.columns(0);
+        let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
+        let left = leftovers(&used, &program.boundary(&run.shown));
+        left.into_iter().map(|(tag, ..)| tag).collect::<std::collections::BTreeSet<_>>()
+    };
+    const CHAIN: u64 = 4;
+    const BIRTH: u64 = 14;
+    for (lie, stops) in [(Lie::Late(cell), BIRTH), (Lie::Fresh(cell), CHAIN)] {
+        let run = program.passes(&asked, MOST, u64::MAX, Some(lie)).unwrap();
+        assert_ne!(name(&run), name(&honest), "{lie:?}");
+        assert_eq!(left(&run), [stops].into(), "{lie:?}");
+        let wrong = std::panic::AssertUnwindSafe(|| holds(&program, &run, true));
+        assert!(!std::panic::catch_unwind(wrong).unwrap_or(false), "{lie:?}");
+    }
+    // The columns of a row: whether it says something, and these
+    const WIDTH: usize = 10;
+    let [to, at_time, low, value, before, seen] = [2, 3, 4, 5, 6, 9];
+    let rows = honest.clone().rows_of("inherited").clone();
+    let at = rows.chunks(WIDTH).position(|r| r[to] ^ r[low] == cell).unwrap() * WIDTH;
+    assert_eq!(rows[at + value], 5);
+    let changed = |change: &dyn Fn(&mut Vec<u64>)| {
+        let mut run = honest.clone();
+        change(run.rows_of("inherited"));
+        run
+    };
+    for (what, run) in [
+        ("another value", changed(&|r| r[at + value] = 6)),
+        ("another time", changed(&|r| r[at + at_time] += 16)),
+        ("another cell", changed(&|r| r[at + low] += 1)),
+        ("a cell of another region", changed(&|r| r[at + low] ^= 1 << REGION)),
+        ("a value from later", changed(&|r| r[at + before] = r[at + at_time])),
+        ("a cell that nobody has begun", changed(&|r| drop(r.drain(at..at + WIDTH)))),
+    ] {
+        assert!(!sound(&program, &run), "{what}");
+    }
+    // Twice, with the count of lookups to go with it
+    let mut run = honest.clone();
+    let row = rows[at..at + WIDTH].to_vec();
+    let of = |r: &[u64]| [r[1], r[to], r[at_time]] == [row[1], row[to], row[at_time]];
+    let n = rows.chunks(WIDTH).filter(|r| of(r)).count() as u64;
+    let inherited = run.rows_of("inherited");
+    inherited.extend(&row);
+    let last = inherited.len() - WIDTH;
+    inherited[last + seen] = n;
+    let bear = run.rows_of("bear");
+    let width = bear.len() / 4;
+    let line = bear.chunks_mut(width).find(|r| r[9] == row[to]).unwrap();
+    assert_eq!(line[width - 1], n);
+    line[width - 1] += 1;
+    assert!(!sound(&program, &run));
 }
