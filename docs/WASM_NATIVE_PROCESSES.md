@@ -75,6 +75,16 @@ A library is one more module of the run, with lines and globals of its own. It h
 
 **A module has one number in a run.** So a run in which two processes load the same library works, since their cells differ by the process, and one that loads one file twice under two paths in one process has no proof.
 
+## Threads
+
+**A thread is an owner of its own with the memory of its process.** The two numbers in the frame word allow that as they are: *S* is the thread's and *M* the process's. So its slots, and the globals that belong to an owner, are its own, and memory and tables are shared. It inherits the globals as they are when it is started, by the same row as a fork's, and begins in the first frame at the line for `wasi_thread_start`.
+
+**Who runs.** The system has the reference's own schedule and goes from one thread to another only where the program came back to it: at a call that waits, or where its turn is over. The program's lines need nothing for this but what turns of processes need. When the first thread returns, the program ends, and so it does when the last one ends.
+
+**Atomic instructions** don't come here: the rules know none, and the runtime's `lowerWasmThreads` makes ordinary ones of them before the rules see a module.
+
+**Threads and libraries together** have no proof yet: threads share a library's globals in the reference, and here each thread would have its own.
+
 ## The drive
 
 A run says what it read, not from which drive: `reads` has every path that it looked up with the digest of what was there, every listing, and answers of the log and of accounts. Who checks a proof compares this with a drive that it knows. So the proof needs no path to the root of a state tree, and neither do the older provers. `effects` has what a run wrote and what it asks the log to do. `state` is empty for a process. All of these fields are made by the reference's own code.
@@ -146,7 +156,7 @@ Everything that the reference refuses, and besides:
 
 - `zk_verify`, until such a proof can be folded in.
 - Libraries that write to a table with an instruction or have passive data, that want a global which isn't a 32-bit number, or whose functions have more than 20 parameters and results where another module calls them. The same goes for programs that write to their own table and then load a library.
-- One library under two paths in one process.
+- One library under two paths in one process, and libraries in a program that can have threads.
 - A process with 2 GiB of memory or more, a run that uses 2^31 fuel or more, calls of the system from the deepest frame, and a program that has more lines than there are numbers for (about 15 million).
 
 These shared cases have a name by the reference's interpreter, and its compiled form, which this follows, refuses them:

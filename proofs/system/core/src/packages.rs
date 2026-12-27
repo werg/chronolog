@@ -209,6 +209,18 @@ fn tree(node: &Rc<CasNode>, root: &Map) -> Option<Index> {
     Index::of(node, &entries?.map()?)
 }
 
+/// The files of the tree `hash` (`decodeTreeNode`), by their paths.
+pub(crate) fn tree_files(nodes: &Nodes, hash: &Hash) -> Result<Vec<(String, Hash)>, Stop> {
+    let index = tree_node(nodes.get(hash)?).ok_or_else(|| unusual("tree", hash))?;
+    Ok(index.rows.iter().map(|row| (String::from(core::str::from_utf8(index.path(row)).expect("a path is text")), index.node.links[row.link as usize])).collect())
+}
+fn tree_node(node: &Rc<CasNode>) -> Option<Index> {
+    let doc = cbor::Doc::of(&node.bytes)?;
+    let root = doc.root().map()?;
+    let [_, format] = root.fields(["entries", "format"])?;
+    if format?.text()? == "chronolog-tree/v1" { tree(node, &root) } else { None }
+}
+
 fn unusual(what: &str, hash: &Hash) -> Stop {
     Stop::Unsupported(alloc::format!("package_form (the node {} is no {what} in the usual form)", hex(hash)))
 }
@@ -317,12 +329,7 @@ impl Packages {
         let mount = self.mounts.get_mut(name).expect("a mounted package");
         if let (Some(lib), None, true) = (mount.lib, &mount.library, below) {
             if !self.libraries.contains_key(&lib) {
-                let node = self.nodes.get(&lib)?;
-                let index = cbor::Doc::of(&node.bytes).and_then(|doc| {
-                    let root = doc.root().map()?;
-                    let [_, format] = root.fields(["entries", "format"])?;
-                    if format?.text()? == "chronolog-tree/v1" { tree(node, &root) } else { None }
-                });
+                let index = tree_node(self.nodes.get(&lib)?);
                 self.libraries.insert(lib, Rc::new(index.ok_or_else(|| unusual("tree", &lib))?));
             }
             mount.library = self.libraries.get(&lib).cloned();

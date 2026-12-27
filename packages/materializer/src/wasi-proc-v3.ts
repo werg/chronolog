@@ -33,6 +33,7 @@ import {
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
+import type { WasiProcessProofProfile } from './wasi-process-verifier.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
@@ -40,7 +41,7 @@ import {
 import { watchedCalls } from './wasi-watch.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU } from './process-signals.js'
-import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
+import { PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet, type RunMount } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
@@ -215,8 +216,6 @@ const POSIX_HELD_MEMORY_BYTES = 1024 * 1024 * 1024
  * worker's, holds 3000 of the largest (those of functions with many locals), Firefox's and WebKit's over 8000.
  */
 const MAX_STACKED_UNITS = 1024, HOST_FRAME_UNITS = 8
-/** What a pipe takes from a process that cannot stop until it is read: the unpacked archive it writes before `tar` starts. */
-const UNSTOPPED_PIPE_BYTES = 64 * 1024 * 1024
 /** The processes of a job that have an instance at one time. */
 const MAX_LIVE_INSTANCES = 32
 /** A run's stdout or stderr past this refuses it (`wasi:output_too_large`). */
@@ -2214,7 +2213,7 @@ export interface WasiProcV3Observer {
   /** Optional import wrapper (used by process-proof capture to guard unprovable imports on scheduled runs too). */
   readonly wrapImports?: (imports: WebAssembly.Imports, isRoot: boolean) => WebAssembly.Imports
   /** A proof that the run checked itself (`chronolog_proc.zk_verify`), and what it was told: 1 that it holds. */
-  readonly proofChecked?: (proof: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
+  readonly proofChecked?: (proof: { readonly profile: WasiProcessProofProfile; readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
   /** The store that the run's files are read from, those of its packages and of the drive, in place of the run's own. */
   readonly filesFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
   /** The same for the content that it asks for by hash (`cas_get`). */
@@ -2460,6 +2459,11 @@ interface ProcessLaunch {
   readonly cwd: string
 }
 
+/** A program that is given no `PWD` has its folder there, and hands it on like one that it was given: a proof's statement can't tell the two apart. */
+function startingIn(cwd: string, env: ProcessLaunch['env']): Pick<ProcessLaunch, 'cwd' | 'env'> {
+  return { cwd, env: { PWD: cwd, ...env } }
+}
+
 /** What a process has besides its memory. A fork starts with a copy. */
 interface ProcessState {
   readonly table: ExtDescriptors<OpenFd>
@@ -2616,7 +2620,7 @@ function buildProcessHost(
     }) as ChronologDeviceAnswer
   }
 
-  const envList = Object.entries({ PWD: invocation.cwd, ...invocation.env })
+  const envList = Object.entries(invocation.env)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${k}=${v}`)
   const argBytes = invocation.args.map(a => utf8(a))
@@ -2704,10 +2708,9 @@ function buildProcessHost(
     chargeOps(WASI_PROC_V3_PROCESS_START_FUEL)
     syncFuelToWasm()
   }
-  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. The proof guest shows none. */
+  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. */
   const deviceAt = (full: string) => {
-    const { schedule, signals, halts } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
-    if (node !== undefined) halts?.(full)
+    const { schedule, signals } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
     return node === undefined ? null : { ...node, size: 0, mode: node.kind === 'dir' ? 0o755 : 0o666, updatedAtMs: 0, readOnly: false }
   }
   const ext = new WasiExt(table, {
@@ -2736,9 +2739,8 @@ function buildProcessHost(
 
   /** What the directory at `path` has. */
   const directory = (path: string): ReturnType<DemandVfs['readdir']> => {
-    const { schedule, signals, halts } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
+    const { schedule, signals } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
     if (signals === undefined || items === null || (path !== '/dev' && path !== '/dev/pts')) return items
-    halts?.(path)
     return [...items, ...table.net.devicesIn(path, schedule.placeOf(table.pid)!.session)].sort((a, b) => (a.name < b.name ? -1 : 1))
   }
 
@@ -3347,7 +3349,7 @@ function buildProcessHost(
       shared.stacked.push(frameUnits)
       try {
         ended = finishNow(runJob(shared, childExec, {
-          args: childArgs, env: { ...childExec.defaults, ...baseEnv }, cwd: typeof req.cwd === 'string' ? guestString(req.cwd) : invocation.cwd, stdin: childStdin,
+          args: childArgs, ...startingIn(typeof req.cwd === 'string' ? guestString(req.cwd) : invocation.cwd, { ...childExec.defaults, ...baseEnv }), stdin: childStdin,
         }, level + 1, budget, leastFuel(childExec.maxFuel, maxFuel)))
       } finally {
         shared.stacked.pop()
@@ -3556,7 +3558,7 @@ function* runJob(
     const turn: ProcessTurn = {
       stop: null, over: -1n, fork: null, inside: own.mod.stoppable === undefined ? 1 : 0,
       scheduler: {
-        schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
+        schedule, stop,
         time: shared.time,
         signalled: () => state.pending.length > 0,
         tables: () => [...procs.values()].map(p => p.state.table),
@@ -3578,7 +3580,7 @@ function* runJob(
           if (typeof started === 'number') return started
           if (started.mod.stoppable === undefined && stackFull(shared)) return ERRNO_AGAIN
           host.started()
-          const launch = { args, env: { ...started.defaults, ...(options.env ?? given.env) }, cwd: options.cwd ?? given.cwd }
+          const launch = { args, ...startingIn(options.cwd ?? given.cwd, { ...started.defaults, ...(options.env ?? given.env) }) }
           const its = within(budget, leastFuel(started.maxFuel, options.maxFuel))
           if (replaces) {
             turn.replacement = { program: started, launch, budget: its, table: child }
@@ -4551,7 +4553,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         if (descriptor.queriesLog === true) {
           const cfsHints = isRecord(inputs.chronologFs) ? inputs.chronologFs : {}
           vfs.setChronologFs(new ChronologFs({
-            cas,
+            cas: shared.cas,
             partition: readPart,
             content,
             charge: bytes => { shared.charge(bytes) },
@@ -4573,13 +4575,13 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0], 'root')
-          const variables = { ...exec.defaults, ...env }
+          const variables = startingIn(cwd, { ...exec.defaults, ...env }).env
           shared.superuser = variables.UID === '0'
           for (const hash of contentResourceHashes([args, Object.values(variables), Object.values(effectivePackages)])) admittedCas.add(hash)
           let res: JobEnd
           try {
             // The root program and those the top of the job starts are compiled before they run, not by stopping the run
-            const job = runJob(shared, exec, { args, env: variables, cwd, stdin }, 0, RUN_BUDGET, exec.maxFuel)
+            const job = runJob(shared, exec, { args, cwd, env: variables, stdin }, 0, RUN_BUDGET, exec.maxFuel)
             let step = job.next()
             for (; step.done !== true; step = job.next()) await (step.value instanceof Promise ? step.value : compileV3Async(step.value))
             res = step.value

@@ -1,11 +1,6 @@
 # Wasm-native proofs of long jobs
 
-Status: no slice has a proof yet. Two pieces are built and compared with the runtime:
-
-- where a program can stop, and what its frames hold there (`proofs/system/core/src/stops.rs`)
-- the tree of memory pages, and a state's hash (`proofs/wasm-native/state`)
-
-What follows is the design for the rest. Where a number is measured, it says by what.
+Status: slices of a job of one process without files are proved, and a chain of them is checked by names, in Rust (`proofs/wasm-native/src/slices.rs`). A device can go on by them without running anything (`packages/materializer/src/job-slices.ts`), but no session does it yet: the checker that Chronolog pins refuses slices, so nothing on a device can say that one is proved. [What is built](#what-is-built) has the figures and the limits. The rest of the page is the design. Where a number is measured, it says by what.
 
 A long job runs in slices. Each goes on from the state that the last one saved. This page says how a slice gets a proof, so that a replica can take the state after it without running anything, and how a run of any length is cut into proofs.
 
@@ -109,14 +104,14 @@ A slice is a run, with a name of 16 fields like any other ([RUN_STATEMENT.md](RU
 
 | Field | Of a slice |
 | --- | --- |
-| `rules` | `wasi-proc-v3 quantum chronolog-wasm-rules/v3` |
+| `rules` | `wasi-proc-v3.1 quantum chronolog-wasm-rules/v3`: those of a run, with `quantum` between |
 | `program`, `args`, `limits`, `place` | the same in all slices of a job |
 | `environment` | time and id of this step; folder and variables as in all others |
 | `input` | the state that it went on from (32 bytes, zero for the first slice), `quantumFuel` (8), and what arrived |
 | `outcome` | an end that no whole run has: 0x80 is added to the number of the end. One more end is **`suspended`**, whose code says what the job waits for |
-| `stdout`, `stderr` | what this slice wrote |
+| `stdout`, `stderr` | what this slice wrote, as bytes: it may end inside of a character |
 | `state` | the state after it, 32 bytes; empty if the job has ended |
-| `fuel` | of this slice |
+| `fuel` | of this slice, and its instructions; 0 instructions if it ended badly |
 
 - **A state** is a SHA-256 over a fixed form in bytes: a salt, the memory's root and size, the root of the frames, the globals, the index and fuel so far, and the hash of what the host keeps. Whoever takes a slice gets these parts, checks them against the hash and writes the checkpoint's node from them. No JSON is written in the proof.
 - **What the host keeps** follows from the state before and the slice's open fields: unread input, the end of each output, clocks. The reader computes it for a job of one process without files.
@@ -177,11 +172,44 @@ These are reckoned and not measured, without what pages add. A device runs 1 bil
 
 Each has a test that tries it and has to fail, with a proof that holds next to it.
 
+## What is built
+
+- **Stops** (`proofs/system/core/src/stops.rs`): where a program can stop, and what its frames hold there.
+- **State** (`proofs/wasm-native/state`): the tree of memory pages, and a state's hash.
+- **Lines for frames** (`lower/src/slices.rs`): for each stop some that write its frame as the runtime has it, and some that read it. A table of public cells (`Space::Sites`) says which lines belong to which stop. The system goes to them between slices, and they talk to it through a few cells (`Space::Border`).
+- **The system** (`seal/system/src/slices.rs`, built as `slices.wasm`): takes the state before in, runs the slice, hashes the state after it, and says the slice's name.
+- **The chain** (`src/slices.rs`): `follow` makes each name from the end of the slice before, so nothing that somebody hands in is compared with anything but a name.
+- **On a device** (`packages/materializer/src/job-slices.ts`): the same names in TypeScript, and from each slice the checkpoint that the runtime would have saved, to the byte. The runtime goes on from it, and `ContinuationChain.advanceFromSlices` moves a chain by it. Whether a slice is proved is asked of the caller.
+
+**Compared with the runtime:** 320 jobs with 3,891 slices leave the same frames, globals and memory (`tests/slices.rs`, `SLICES_OF`). For the jobs in `tests/slices.txt` also the state's name is the same, as TypeScript makes it from the runtime's checkpoint.
+
+**The attempt above, made for real.** Somebody stops the program of a private balance after 17,047 fuel, writes 1,000,000 where 70 is left, and proves the last slice from there. The proof is right. The checker refuses it for a run, and so does a private topic (`last_slice` in `checker/examples/fixtures.rs`, `private-history-slice.test.ts`).
+
+**What a slice costs.** The second slice of `sum --sort` with 200,000 fuel takes 1.27 million steps. The program has 1 MiB of memory or a little more, of which 15 pages of 4 KiB aren't zeros. 0.52 million of the steps look for these in the whole memory once the slice is over, 27 steps for 64 bytes. A small program (`private-balance.wasm`), stopped after about 400 fuel, takes 0.3 million.
+
+Proofs were measured before one of two such passes over the memory was gone and hashing got cheaper, on 8 cores of a server (x86-64), each the second slice of its job:
+
+| Program | Fuel | Steps then | Proof |
+| --- | --- | --- | --- |
+| `sum --sort` | 200,000 | 1.87 million | 9.2 s |
+| | 1 million | 2.25 million | 9.0 s |
+| | 4 million | 3.92 million | 11.9 s |
+| `filter --upper` | 368,152, and the end | 0.52 million | 3.0 s |
+
+It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about half a step here, so a small slice pays for its state and little else.
+
+**Limits of this version**
+
+- It hashes all memory that isn't zero at both ends, and looks through the whole memory for it, and not only at the pages that the slice touches. For a program with 20 MiB that is far too much. The lookup of pages in [the choices](#the-choices) replaces it.
+- A slice is one proof, so it has at most about 2^24 steps. Parts lift that.
+- One process, without files. It may read its input, write its outputs, and ask for its arguments, environment and descriptors. Any other call is refused before anything is proved.
+- Refused by name: programs that take signals or drop a data segment, and those with a vector in a global or in a frame at a stop.
+
 ## The order
 
-1. **The canonical stops in the lowering**: functions, sites and live values as the runtime numbers them, compared with the runtime. Built. The lines that make frames of slots aren't.
-2. **The state**: pages, the tree, the state's hash, compared with the runtime's roots. Built as a crate. The closing module doesn't use it yet.
-3. **One process without files**: kept memory, declared pages, the lines for frames. Each slice proved, a chain checked by names, and `ContinuationChain` moved by it.
+1. **The canonical stops in the lowering.** Built.
+2. **The state.** Built.
+3. **One process without files.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. Missing: slices in the pinned checker, and the lookup of pages.
 4. **Parts.**
 5. **Files and processes**, with the trusted system.
 6. **One proof for many slices** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)): the names of the first state, the last one and the number of slices, whose check is the chain's.

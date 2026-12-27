@@ -12,7 +12,7 @@ use std::{
 
 use chronolog_run_statement::{Digest, limits};
 use chronolog_wasi_proof_core::{admission, cas::blob_dag_hash, content::{CasNode, Content, Nodes, Stored}, dylink, host, statement::Invocation};
-use chronolog_wasm_compiler::{TargetArch, compile_module, frontend::{NoLibrary, compile_library}};
+use chronolog_wasm_compiler::{CompiledModule, TargetArch, compile_module, frontend::{NoLibrary, compile_library}};
 use rand::CryptoRng;
 use sha2::{Digest as _, Sha256};
 
@@ -24,7 +24,7 @@ use crate::{
     lower::{self, Link, Role, program::{FACTS_CELLS, LINE_MASK, MEMORY_MASK, MOST_MODULES, OWNER_MASK, THREAD_START}},
     machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
-    system::{Packed, Soundness, System, log_committed, time},
+    system::{Packed, Soundness, System, has_places, log_committed, time},
     wide::{Pinned, Root},
 };
 
@@ -32,6 +32,8 @@ use crate::{
 const SEAL: &[u8] = include_bytes!("../seal.wasm");
 /// The reference's own system, which answers the calls of programs (`seal/system`). It's part of what a verifier knows, like the other two.
 const SYSTEM: &[u8] = include_bytes!("../system.wasm");
+/// The same for one slice of a job.
+const SLICES: &[u8] = include_bytes!("../slices.wasm");
 const TRANSLATE: &[u8] = include_bytes!("../translate.wasm");
 /// The memory that a module can have at most, so that only what it says itself keeps it from growing. A run that went over its limit has no proof.
 const ALL_MEMORY: u64 = 1 << 32;
@@ -155,38 +157,68 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     let first = ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"));
     let mut all: Vec<&[u8]> = others.iter().copied().filter(|m| *m != module).collect();
     // Libraries first: there are fewer numbers for them. Their lines hang on how the programs of the run say that they threw
-    all.sort_unstable_by_key(|m| (!is_library(m), *m));
+    all.sort_by_cached_key(|m| (!is_library(m), blob_dag_hash(m)));
     all.dedup();
     if all.len() >= MOST_MODULES {
         return Err("too many programs".into());
     }
     let exceptions = all.iter().chain([&module]).any(|m| !is_library(m) && says_exceptions(m));
-    let mut facts = vec![(Space::Facts.first_cell(), all.len() as u64 + 1)];
-    let mut say = |n: usize, words: Words| {
-        let first = Space::Facts.first_cell() + FACTS_CELLS * (n as u64 + 1);
-        let fits = words.0.len() as u64 <= FACTS_CELLS;
-        facts.extend((first..).zip(words.0).filter(|(_, v)| *v != 0));
-        fits.then_some(()).ok_or("a module with too many names")
-    };
-    let mut words = Words::default();
-    let guest = known(module, Some(1), false, &mut words)?;
-    say(0, words)?;
+    let mut facts = Facts::of(all.len() + 1);
+    let guest = facts.say(module, Some(Place::Beside(1)), false)?;
     let mut units: Vec<Unit> = vec![];
     for (n, one) in all.into_iter().enumerate() {
         // Its number is its place, whether or not it has lines
-        let at = guest.as_ref().map(|_| n as u64 + 2);
-        let mut words = Words::default();
-        units.extend(known(one, at, exceptions, &mut words)?);
-        say(n + 1, words)?;
+        let at = guest.as_ref().map(|_| Place::Beside(n as u64 + 2));
+        units.extend(facts.say(one, at, exceptions)?);
     }
     Ok(Program {
         first: first.clone(),
         guest,
         others: units,
         hidden: false,
-        facts,
+        facts: facts.cells,
         pinned: true,
     })
+}
+/// The same for one slice of a job ([`crate::slices`]).
+pub(crate) fn of_slices(module: &[u8]) -> Result<Program, Error> {
+    static ONCE: OnceLock<Unit> = OnceLock::new();
+    let first = ONCE.get_or_init(|| unit(SLICES, Role::System).expect("a module of our own"));
+    let stops = lower::stops::stops(module)?;
+    let runs = |m: &CompiledModule| lower::slices::unit_of_slices(m, &stops);
+    let mut facts = Facts::of(1);
+    let guest = facts.say(module, Some(Place::InSlices(&runs)), false)?;
+    Ok(Program {
+        first: first.clone(),
+        guest: Some(guest.ok_or("a program that doesn't begin has no slices")?),
+        others: vec![],
+        hidden: false,
+        facts: facts.cells,
+        pinned: true,
+    })
+}
+
+/// The first cells of [`Space::Facts`]: how many modules there are, and then room of the same size for each.
+struct Facts {
+    cells: Vec<(u64, u64)>,
+    said: u64,
+}
+impl Facts {
+    fn of(modules: usize) -> Self {
+        Self { cells: vec![(Space::Facts.first_cell(), modules as u64)], said: 0 }
+    }
+    /// Says what [`known`] does of the next one.
+    fn say(&mut self, module: &[u8], runs: Option<Place>, exceptions: bool) -> Result<Option<Unit>, Error> {
+        let mut words = Words::default();
+        let unit = known(module, runs, exceptions, &mut words)?;
+        if words.0.len() as u64 > FACTS_CELLS {
+            return Err("a module with too many names".into());
+        }
+        self.said += 1;
+        let first = Space::Facts.first_cell() + FACTS_CELLS * self.said;
+        self.cells.extend((first..).zip(words.0).filter(|(_, v)| *v != 0));
+        Ok(unit)
+    }
 }
 
 /// Words, and texts by their length that fill whole words.
@@ -225,31 +257,43 @@ impl Words {
     }
 }
 
+/// What makes the lines of a program that runs in slices.
+type Lines<'a> = &'a dyn Fn(&CompiledModule) -> Result<Unit, String>;
+/// Where a program's lines are, and who makes them if it isn't [`lower::beside`].
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    /// Beside the system, with this number.
+    Beside(u64),
+    InSlices(Lines<'a>),
+}
 /// Says what the system has to know of a module (`Facts::known` in `seal/system`). Its lines are there if there is a place for them.
-fn known(module: &[u8], number: Option<u64>, exceptions: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
+fn known(module: &[u8], runs: Option<Place>, exceptions: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
     facts.bytes(&blob_dag_hash(module));
     if is_library(module) {
         // Nothing of it as a program, and that it is none
         facts.0.extend([1 << 9, 0, 0, 0, 0, 0, 0, 0]);
-        return library(module, number, exceptions, facts);
+        return library(module, runs, exceptions, facts);
     }
     // As one that another program starts. The first of a run is the same but for its turns: if it can't start others, the rules have no place in it where it would make way, and nobody is there to make way for
     let compiled = match compile_module(module, ALL_MEMORY, true, TargetArch::PortableIr) {
         Ok(compiled) => compiled,
         Err(host::Stop::ModuleRejected) => {
             facts.0.extend([0; 8]);
-            return library(module, number, exceptions, facts);
+            return library(module, runs, exceptions, facts);
         }
         Err(e) => return Err(format!("not a module by the rules: {e:?}").into()),
     };
     let whole_as_first = admission::asks(module, admission::is_dynamic_main(module), false).is_none();
     let header = &compiled.header;
     let begins = header.segments_fit && header.start_func.is_some();
-    let begun = |number| (number, lower::beside(&compiled, number));
-    let unit = match number.filter(|_| begins).map(begun) {
-        // One that has no proof may stand in the list. The system has nothing to begin it with then, so a run that does start it has none
-        Some((2.., Err(_))) => None,
-        unit => unit.map(|(_, unit)| unit).transpose()?,
+    let unit = match runs.filter(|_| begins) {
+        None => None,
+        Some(Place::InSlices(lines)) => Some(lines(&compiled)?),
+        Some(Place::Beside(number)) => match lower::beside(&compiled, number) {
+            // One that has no proof may stand in the list. The system has nothing to begin it with then, so a run that does start it has none
+            Err(_) if number > 1 => None,
+            unit => Some(unit?),
+        },
     };
     let flags = [
         true,
@@ -295,8 +339,12 @@ fn known(module: &[u8], number: Option<u64>, exceptions: bool, facts: &mut Words
 }
 
 /// Says what the linker has to know of a module that is no program (`Linkable` in `seal/system`).
-fn library(module: &[u8], number: Option<u64>, exceptions: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
+fn library(module: &[u8], runs: Option<Place>, exceptions: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
     const LIBRARY: u64 = 1 << 8;
+    let number = runs.and_then(|place| match place {
+        Place::Beside(number) => Some(number),
+        Place::InSlices(_) => None,
+    });
     let mut about = Words::default();
     let mut unit = None;
     match compile_library(module, ALL_MEMORY, exceptions, TargetArch::PortableIr) {
@@ -353,7 +401,7 @@ pub fn look_at_process(
     of: Invocation,
     max_steps: u64,
 ) -> Result<(u64, Digest), Error> {
-    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None)?.0);
+    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None, Default::default())?.0);
     name_of(module, of, run).map(|(run, name)| (run.steps, name))
 }
 
@@ -595,6 +643,9 @@ fn system_at(
     }
     let known = lines.map(|l| (l.chip.clone(), l.log_rows));
     let chips: Vec<_> = with_rows(&sizes, seconds).into_iter().chain(known).collect();
+    if chips.iter().any(|(_, n)| *n > 30) || !has_places(&chips) {
+        return Err("tables too large to be checked".into());
+    }
     let room = match given {
         Sizes::Class(class) => *class,
         Sizes::Each(..) => log_committed(&chips, log_inverse_rate),
@@ -632,6 +683,18 @@ pub fn run(
     if program.hidden != secret.is_some() {
         return Err("only a hidden program has a secret".into());
     }
+    let run = program
+        .run_within(&given(secret, of), max_steps, of.max_fuel)
+        .map_err(|e| format!("no proof: {e:?}"))?;
+    let shown = lower::output(&run.shown, 0);
+    let (name, known_by) = shown.split_at_checked(32).ok_or("a run without a name")?;
+    let name = name.try_into()?;
+    let known_by = secret.map(|_| known_by.try_into()).transpose()?;
+    Ok((run, name, known_by))
+}
+
+/// What a run finds in its memory: what it's asked, and what of its secret its name needs.
+pub fn given(secret: Option<&Secret>, of: &Question) -> Vec<(u64, u64)> {
     let args: Vec<&[u8]> = of.args.iter().map(|a| &a[..]).collect();
     let (salt, module) = secret.map_or(([0; 32], [0; 32]), |s| (s.salt, s.module));
     let len = |field: &[u8]| (field.len() as u64).to_le_bytes();
@@ -645,19 +708,11 @@ pub fn run(
         &of.environment,
         &of.place,
     ];
-    let given = [
+    [
         lower::input(&args, &of.input),
         lower::request(&request.concat()),
     ]
-    .concat();
-    let run = program
-        .run_within(&given, max_steps, of.max_fuel)
-        .map_err(|e| format!("no proof: {e:?}"))?;
-    let shown = lower::output(&run.shown, 0);
-    let (name, known_by) = shown.split_at_checked(32).ok_or("a run without a name")?;
-    let name = name.try_into()?;
-    let known_by = secret.map(|_| known_by.try_into()).transpose()?;
-    Ok((run, name, known_by))
+    .concat()
 }
 
 /// Proves these rows, whatever they are: [`verify`] says whether they are a run. `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
@@ -675,7 +730,7 @@ pub fn prove_run(
         if !open {
             let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
             let (class, n) = class_for(kind(program), &rows, least, most_words)?;
-            let shards = run.split_into(n, of_class(kind(program), class, n), &mut rng);
+            let shards = run.split_into(n, of_class(kind(program), class, n), &mut rng).of(program);
             let sizes = Sizes::Class(class);
             let setup = Setup::new(program, lines, &sizes, n, 1, true)?;
             break 'made (sizes, shards, setup);
@@ -685,7 +740,7 @@ pub fn prove_run(
             let tables = with_rows(&shards.sizes, &shards.seconds).into_iter().chain(known);
             log_committed(&tables.collect::<Vec<_>>(), 1)
         };
-        let mut shards = run.shards(most_words, |s| 1 << committed(s) <= most_words, &mut rng);
+        let mut shards = run.shards(most_words, |s| 1 << committed(s) <= most_words, &mut rng).of(program);
         // Empty rows where the program is long and the run short
         while committed(&shards) < least {
             shards.sizes[LINES] = shards.sizes[LINES].map(|n| n + 1);
@@ -717,7 +772,7 @@ pub fn prove_open(
     let lines = lines.as_ref();
     let least = lines.map_or(0, KnownLines::log_words);
     let (class, n) = class_for(kind, &rows, least, most_words)?;
-    let shards = run.split_into(n, of_class(kind, class, n), &mut rng);
+    let shards = run.split_into(n, of_class(kind, class, n), &mut rng).of(program);
     let setup = Setup::new(program, lines, &Sizes::Class(class), n, log_inverse_rate, false)?;
     let boundary = program.boundary(&run.shown);
     let proofs = setup.prove(&boundary, run, &shards, rng);
@@ -751,7 +806,7 @@ pub fn run_translation(
     let program = translation();
     let given = lower::request(&[&secret.salt, module].concat());
     let run = program
-        .run(&given, max_steps)
+        .run_within(&given, max_steps, u64::MAX)
         .map_err(|e| format!("no proof: {e:?}"))?;
     let shown = lower::output(&run.shown, 0);
     let known_by = shown.try_into().map_err(|_| "not a commitment")?;
@@ -868,6 +923,22 @@ mod tests {
                     assert_eq!(system.unwrap().committed_words(), 1 << class);
                 }
             }
+        }
+    }
+
+    /// Each of these tables has a size that a proof may have, and their rows more tuples than a number of 32 bits counts.
+    #[test]
+    fn a_shard_has_places_for_all_of_its_rows() {
+        let of = |large: &[usize]| {
+            let mut each = vec![Some(3); chips().len()];
+            each[HIDDEN].fill(None);
+            large.iter().for_each(|k| each[*k] = Some(30));
+            system_at(&translation(), None, &Sizes::Each(each, vec![]), 1, 1, false).err().map(|e| e.to_string())
+        };
+        assert_eq!(of(&[]), None);
+        for k in (0..chips().len()).filter(|k| !HIDDEN.contains(k)) {
+            let why = of(&[k]).unwrap();
+            assert!(["tables too large to be checked", "more steps than the time has room for"].contains(&&why[..]), "{k}: {why}");
         }
     }
 

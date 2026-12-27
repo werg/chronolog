@@ -1031,7 +1031,7 @@ pub fn find_product(a: u64, b: u64, k: u64) -> [u64; 3] {
         _ => (63, 0, true),
     };
     let n = whole >> down;
-    let lost = whole & below(down as usize) != 0;
+    let lost = whole & below(usize::try_from(down).expect("at most 63")) != 0;
 
     let mut found = Finds::default();
     found.num(up_a, 6);

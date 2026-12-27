@@ -20,8 +20,8 @@ use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, 
 use chronolog_wasi_proof_core::meter::{DL_FUNCTIONS, WASM_MAX_CALL_DEPTH};
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
-use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINKER, MEMORY, MEMORY_MASK, MOST_ARGUMENTS, OWNER, OWNER_MASK};
+use chronolog_wasi_proof_core::{classify, conclude, fit, root_process, setup_by, End};
+use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINE_MASK, LINKER, MEMORY, MEMORY_MASK, MOST_ARGUMENTS, OWNER, OWNER_MASK};
 use linker::{Linkable, Linker};
 use runtime::{bear, bytes, claim, enter, give, must, no, number, room, say, see};
 
@@ -112,7 +112,7 @@ impl Facts {
         let thread = line(self.word());
         let table = self.word();
         let imports = (0..self.word())
-            .map(|_| Import { module: self.text(), field: self.text(), params: self.word() as usize })
+            .map(|_| Import { module: self.text(), field: self.text(), params: fit(self.word()) })
             .collect();
         let more = self.word() as u32;
         let linkable = Linkable { at: self.0, number: of };
@@ -302,7 +302,7 @@ impl Instance for LiveInstance {
         Ok(self.module.thread.is_some())
     }
     fn start_thread(&mut self, tid: u32, arg: u32) {
-        let line = self.module.thread.filter(|line| *line != 0).unwrap_or_else(|| no());
+        let line = self.module.thread.filter(|line| line & LINE_MASK != 0).unwrap_or_else(|| no());
         // It has the globals of the one that starts it, as they are now, and begins in the first frame
         let Some([_, now]) = self.thread.at else { no() };
         let Some([_, frame]) = self.module.begins else { no() };
@@ -352,7 +352,7 @@ impl LiveInstance {
         let len = room(self.module.most_pages as u32) as u64 * PAGE_SIZE;
         // What lies further is out of this module's sight
         must(len < 1 << 31);
-        self.len = len as usize;
+        self.len = fit(len);
     }
 
     fn answer_pending(&mut self, value: u32, writes: &[(usize, &[u8])]) {
@@ -409,6 +409,8 @@ impl LiveInstance {
                 return Err(End::Trap { depth: 0, grow_refused: false });
             }
             match why {
+                #[cfg(feature = "slices")]
+                Why::Saved => no(),
                 // It goes on right behind that place
                 Why::Asked if host.turn_over(self) => return Ok(Some(Turn::After)),
                 Why::Asked => continue,
@@ -489,11 +491,13 @@ impl LiveInstance {
                 Why::Link(which, arguments(DL_FUNCTIONS[which].1))
             }
             CALL.. => {
-                let import = (why - CALL) as usize;
+                let import = fit(why - CALL);
                 let params = self.module.imports[import].params;
                 must(params <= MOST_ARGUMENTS);
                 Why::Call(import, arguments(params))
             }
+            #[cfg(feature = "slices")]
+            chronolog_wasm_lower::slices::SAVED => Why::Saved,
             _ => Why::Ended(Ended::ALL.into_iter().find(|e| *e as u64 == why).unwrap_or_else(|| no())),
         }
     }
@@ -509,10 +513,15 @@ enum Why {
     Link(usize, Vec<u64>),
     /// What the linker had it call is through: what came back, and what was thrown.
     Done([u64; 2]),
+    /// It stands at one of its stops, for a slice is over.
+    #[cfg(feature = "slices")]
+    Saved,
 }
 
 include!(concat!(env!("OUT_DIR"), "/job.rs"));
 
+#[cfg(feature = "slices")]
+mod slices;
 /// The run has a proof of another one, if that is folded into its own. A run says so by its name, and nothing else counts as one here.
 fn proven(_: &[u8], journal: &[u8], image: &[u8; 32]) -> bool {
     let Ok(name) = journal.try_into() else { return false };
@@ -522,6 +531,14 @@ fn proven(_: &[u8], journal: &[u8], image: &[u8; 32]) -> bool {
 
 #[no_mangle]
 pub extern "C" fn _start() {
+    #[cfg(feature = "slices")]
+    slices::main();
+    #[cfg(not(feature = "slices"))]
+    whole();
+}
+/// A whole run, with all that the reference has for it.
+#[cfg_attr(feature = "slices", allow(dead_code))]
+fn whole() {
     // SAFETY: there is one thread
     unsafe { LAST = number(Space::Facts, 0) as u32 };
     let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default(), counters: Default::default() });
@@ -553,8 +570,12 @@ pub extern "C" fn _start() {
     };
     // What the reference has no result for has no proof
     let Ok(finished) = finished else { no() };
+    close(finished.stated.names.run);
+}
+/// Says the run's name, after which nothing comes.
+fn close(name: Digest) {
     // Births come in the order of their numbers, and this says that there are no more
     let [from, to] = LAST_NUMBERS;
     bear(from as u32, to as u32, None);
-    say(finished.stated.names.run.to_vec());
+    say(name.to_vec());
 }

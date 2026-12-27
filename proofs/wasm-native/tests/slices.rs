@@ -1,0 +1,571 @@
+//! Slices of long jobs (docs/WASM_NATIVE_JOBS.md).
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use chronolog_run_statement::{End, SliceEnd, slice_outcome};
+use chronolog_wasi_proof_core::statement::Invocation;
+use chronolog_wasm_compiler::exec;
+use chronolog_wasm_native::{
+    Error,
+    machine::Program,
+    slices::{self, Came, Job, Kept, Slice, Told},
+    stated,
+};
+
+const MOST: u64 = 1 << 26;
+const ASKED_FUEL: u64 = 1 << 24;
+const RUNTIMES_OWN: usize = 16;
+
+fn asked(stdin: &[u8]) -> Invocation {
+    Invocation {
+        args: vec!["job".into()],
+        cwd: "/".into(),
+        stdin: stdin.to_vec(),
+        max_fuel: ASKED_FUEL,
+        max_memory_bytes: 1 << 20,
+        ..Default::default()
+    }
+}
+
+/// Loops, calls in each other, a call of itself, calls through a table whose functions have frames of two sizes, globals of each type, a memory that grows, input and output.
+const JOB: &str = include_str!("slices.wat");
+
+/// All slices of a job.
+struct Slices {
+    names: Vec<[u8; 32]>,
+    came: Vec<(u64, Came)>,
+    /// What each goes on from.
+    from: Vec<Option<Kept>>,
+}
+impl Slices {
+    fn of(program: &Program, module: &[u8], stdin: &[u8], quantum: u64) -> Self {
+        let mut all = Slices {
+            names: vec![],
+            came: vec![],
+            from: vec![None],
+        };
+        while let Some(from) = all.from.get(all.names.len()) {
+            let salt = [all.names.len() as u8; 32];
+            let slice = Slice {
+                from: from.as_ref(),
+                quantum,
+                salt,
+            };
+            let (_, name, came, kept) = slices::run(program, module, asked(stdin), &slice, MOST)
+                .unwrap_or_else(|e| panic!("slice {} of {quantum}: {e}", all.names.len()));
+            all.names.push(name);
+            all.came.push((quantum, came));
+            all.from.extend(kept.map(Some));
+        }
+        all
+    }
+    /// Whether slices are a chain, if exactly these names have a proof.
+    fn follow(&self, module: &[u8], stdin: &[u8], told: &[(u64, Came)]) -> Result<Job, Error> {
+        let has_a_proof = |name: &[u8; 32], _| match self.names.contains(name) {
+            true => Ok(()),
+            false => Err("no proof of that".into()),
+        };
+        slices::follow(
+            module,
+            &asked(stdin),
+            told.iter().map(|(q, c)| (*q, c)),
+            has_a_proof,
+        )
+    }
+}
+
+fn base64(text: &str) -> Vec<u8> {
+    let digit = |b: u8| match b {
+        b'A'..=b'Z' => b - b'A',
+        b'a'..=b'z' => b - b'a' + 26,
+        b'0'..=b'9' => b - b'0' + 52,
+        b'+' => 62,
+        _ => 63,
+    };
+    let text = text.trim_end_matches(['=', '-']).as_bytes();
+    let group = |c: &[u8]| {
+        let bits = c
+            .iter()
+            .zip([18, 12, 6, 0])
+            .map(|(b, by)| u32::from(digit(*b)) << by);
+        bits.sum::<u32>().to_be_bytes()[1..c.len()].to_vec()
+    };
+    text.chunks(4).flat_map(group).collect()
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Compares every slice of a job with what the runtime saved after it.
+fn as_the_runtime(job: &str) -> Result<usize, String> {
+    let mut lines = job.lines();
+    let head: Vec<&str> = lines.next().unwrap().split(' ').collect();
+    let (module, stdin, quantum) = (base64(head[1]), base64(head[2]), head[3].parse().unwrap());
+    let program = slices::program(&module).map_err(|e| format!("no program: {e}"))?;
+    let (mut from, mut n): (Option<Kept>, usize) = (None, 0);
+    let mut written = vec![];
+    for line in lines {
+        let is: Vec<&str> = line.split(' ').collect();
+        let slice = Slice {
+            from: from.as_ref(),
+            quantum,
+            salt: [0; 32],
+        };
+        let ran = slices::run(&program, &module, asked(&stdin), &slice, MOST);
+        let (_, _, came, kept) = ran.map_err(|e| format!("slice {n}: {e}"))?;
+        written.extend(came.stdout);
+        let same = |what: &str, ours: String, runtime: String| match ours == runtime {
+            true => Ok(()),
+            false => Err(format!("slice {n}, {what}: {ours} instead of {runtime}")),
+        };
+        // What the runtime says of a trap is only that it is one
+        if is[0].starts_with("wasi:") {
+            let trapped = slice_outcome(SliceEnd::Ended(End::Trapped), 0, 0);
+            same("the end", hex(&came.outcome), hex(&trapped))?;
+            return Ok(n + 1);
+        }
+        same("the fuel", came.fuel.to_string(), is[1].into())?;
+        same("the output", hex(&written), hex(&base64(is[2])))?;
+        same(
+            "goes on",
+            kept.is_some().to_string(),
+            (is[0] == "suspended:quantum").to_string(),
+        )?;
+        if let Some(k) = &kept {
+            same("frames", hex(&k.frames), hex(&base64(is[3])))?;
+            // After the program's own the runtime has the fuel left and two of how it stops
+            let globals = base64(is[4]);
+            let (own, more) = globals.split_at(globals.len() - RUNTIMES_OWN);
+            same("globals", hex(&k.globals), hex(own))?;
+            same(
+                "fuel left",
+                hex(&(ASKED_FUEL - k.fuel).to_le_bytes()),
+                hex(&more[..8]),
+            )?;
+            same("memory", hex(&k.memory_name()), is[6].into())?;
+            same("memory's length", k.pages().bytes.to_string(), is[5].into())?;
+            same("the state's name", hex(&k.name()), is[7].into())?;
+        }
+        n += 1;
+        from = kept;
+    }
+    Ok(n)
+}
+
+/// `SLICES_OF=<file>` compares the jobs in there as well, as `bench/pausing/slices.ts` writes them.
+#[test]
+fn every_slice_leaves_what_the_runtime_saves() {
+    let mut all = format!("\n{}", include_str!("slices.txt"));
+    if let Ok(file) = std::env::var("SLICES_OF") {
+        all += &std::fs::read_to_string(file).unwrap();
+    }
+    let jobs: Vec<&str> = all.split("\n= ").skip(1).collect();
+    let next = AtomicUsize::new(0);
+    let each = || {
+        let (mut slices, mut wrong) = (0, vec![]);
+        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+            match as_the_runtime(job) {
+                Ok(n) => slices += n,
+                Err(why) => wrong.push(format!("{}: {why}", job.split(' ').next().unwrap())),
+            }
+        }
+        (slices, wrong)
+    };
+    let (slices, wrong) = std::thread::scope(|all| {
+        let threads = [(); 6].map(|()| all.spawn(each));
+        let parts = threads.map(|t| t.join().unwrap());
+        let slices: usize = parts.iter().map(|p| p.0).sum();
+        (
+            slices,
+            parts.into_iter().flat_map(|p| p.1).collect::<Vec<_>>(),
+        )
+    });
+    println!("{} jobs, {slices} slices", jobs.len());
+    assert!(
+        wrong.is_empty(),
+        "{} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+const INPUT: &[u8] = b"some input for it";
+
+#[test]
+fn slices_of_any_size_come_to_the_same_end() {
+    let module = wat::parse_str(JOB).unwrap();
+    let whole = exec::run(asked(INPUT), &module).unwrap().result;
+    let program = slices::program(&module).unwrap();
+    for (quantum, n) in [(1 << 20, 1), (5000, 2), (1000, 8), (170, 42)] {
+        let slices = Slices::of(&program, &module, INPUT, quantum);
+        assert_eq!(slices.names.len(), n, "{quantum}");
+        let job = slices.follow(&module, INPUT, &slices.came).unwrap();
+        assert_eq!(
+            job.now,
+            Err(slice_outcome(SliceEnd::Ended(End::Exit), 0, 0))
+        );
+        assert_eq!(job.stdout, whole.stdout.bytes);
+        assert_eq!((job.fuel, job.slices), (whole.fuel_used, n as u64));
+        let instructions: u64 = slices.came.iter().map(|(_, c)| c.instructions).sum();
+        assert_eq!(instructions, whole.wasm_ops);
+        // Not to its end
+        let some = slices
+            .follow(&module, INPUT, &slices.came[..n - 1])
+            .unwrap();
+        let until = slices.from[n - 1].as_ref();
+        assert_eq!(some.now, Ok(until.map_or(slices::NOTHING, Kept::name)));
+    }
+}
+
+/// Its output is text only as a whole.
+#[test]
+fn a_slice_may_end_inside_of_a_character() {
+    let module = wat::parse_str(
+        r#"(module (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1) (data (i32.const 100) "\c3\a9\e2\82\ac")
+  (func (export "_start") (local $i i32) (i32.store (i32.const 4) (i32.const 1))
+    (loop $l (i32.store (i32.const 0) (i32.add (i32.const 100) (local.get $i)))
+      (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+      (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 5))))))"#,
+    )
+    .unwrap();
+    let program = slices::program(&module).unwrap();
+    let slices = Slices::of(&program, &module, b"", 1);
+    assert!(slices.came.iter().any(|(_, c)| c.stdout == [0xc3]));
+    let job = slices.follow(&module, b"", &slices.came).unwrap();
+    assert_eq!(job.stdout, "é€".as_bytes());
+    let whole = exec::run(asked(b""), &module).unwrap().result;
+    assert_eq!((job.fuel, "é€"), (whole.fuel_used, whole.stdout.text().unwrap()));
+}
+
+/// As compiled programs do where they give up: the calls have nowhere to go on, and each has a frame all the same.
+#[test]
+fn calls_that_nothing_follows_have_frames_of_their_own() {
+    let module = wat::parse_str(
+        r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (func $give_up (param $n i32) (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1))))) (call $exit (i32.const 3)))
+  (func $one (param i32) (call $give_up (local.get 0)) (unreachable))
+  (func $other (param i32) (if (local.get 0) (then (call $one (i32.const 50)) (unreachable))) (call $give_up (i32.const 60)) (unreachable))
+  (func (export "_start") (call $other (i32.const 1)) (unreachable)))"#,
+    )
+    .unwrap();
+    let program = slices::program(&module).unwrap();
+    let slices = Slices::of(&program, &module, b"", 40);
+    assert!(slices.names.len() > 3);
+    let job = slices.follow(&module, b"", &slices.came).unwrap();
+    assert_eq!(
+        job.now,
+        Err(slice_outcome(SliceEnd::Ended(End::Exit), 3, 0))
+    );
+    let whole = exec::run(asked(b""), &module).unwrap().result;
+    assert_eq!(job.fuel, whole.fuel_used);
+}
+
+/// A state has no place for a vector yet. Between two stops a program may have some.
+#[test]
+fn vectors_are_only_between_stops() {
+    let of = |global: &str, body: &str| {
+        let text = format!(
+            r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1) {global}
+  (func (export "_start") (local $n i32) (local $v v128)
+    (local.set $n (i32.const 40))
+    (loop $l {body}
+      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (call $exit (i32.load8_u (i32.const 5)))))"#
+        );
+        wat::parse_str(text).unwrap()
+    };
+    let add = "(v128.store (i32.const 0) (i8x16.add (v128.load (i32.const 0)) (i8x16.splat (i32.const 3))))";
+    let module = of("", add);
+    let program = slices::program(&module).unwrap();
+    let slices = Slices::of(&program, &module, b"", 50);
+    assert!(slices.names.len() > 3);
+    let job = slices.follow(&module, b"", &slices.came).unwrap();
+    assert_eq!(
+        job.now,
+        Err(slice_outcome(SliceEnd::Ended(End::Exit), 120, 0))
+    );
+
+    let kept = "(local.set $v (i8x16.add (local.get $v) (i8x16.splat (i32.const 3)))) (v128.store (i32.const 0) (local.get $v))";
+    let refused = |m: &[u8]| slices::program(m).err().unwrap().to_string();
+    assert!(refused(&of("", kept)).contains("a vector in a frame has no slices yet"));
+    let global = "(global $g (mut v128) (v128.const i64x2 1 2))";
+    let changed = "(global.set $g (i8x16.add (global.get $g) (i8x16.splat (i32.const 3))))";
+    assert!(refused(&of(global, changed)).contains("a global that is no number has no slices yet"));
+}
+
+#[test]
+fn no_other_slices_are_the_job() {
+    let module = wat::parse_str(JOB).unwrap();
+    let program = slices::program(&module).unwrap();
+    let slices = Slices::of(&program, &module, INPUT, 1000);
+    let told = &slices.came;
+    let wrong = |what: &str, change: &dyn Fn(&mut Vec<(u64, Came)>)| {
+        let mut told = told.clone();
+        change(&mut told);
+        assert!(slices.follow(&module, INPUT, &told).is_err(), "{what}");
+    };
+    wrong("one is left out", &|t| drop(t.remove(3)));
+    wrong("the first is left out", &|t| drop(t.remove(0)));
+    wrong("one comes twice", &|t| t.insert(3, t[3].clone()));
+    wrong("two are the other way round", &|t| t.swap(3, 4));
+    wrong("one comes after the end", &|t| t.push(t[1].clone()));
+    wrong("the last comes earlier", &|t| drop(t.drain(3..7)));
+    wrong("more fuel", &|t| t[2].1.fuel += 1);
+    wrong("less fuel", &|t| t[2].1.fuel -= 1);
+    wrong("other instructions", &|t| t[2].1.instructions -= 1);
+    wrong("another quantum", &|t| t[2].0 = 1001);
+    wrong("another output", &|t| t[2].1.stdout[0] ^= 1);
+    wrong("an error output", &|t| t[2].1.stderr.push(b'!'));
+    wrong("another state", &|t| t[2].1.state = Some([7; 32]));
+    wrong("no state", &|t| t[2].1.state = None);
+    wrong("a state of nothing", &|t| {
+        t[2].1.state = Some(slices::NOTHING)
+    });
+    wrong("another end", &|t| t[7].1.outcome[1] = 1);
+    // The end of a whole run: nobody takes the last slice for that
+    wrong("a whole run", &|t| t[7].1.outcome[0] = 0);
+    let input = slices.follow(&module, b"some input for me", told);
+    assert!(input.is_err(), "another input");
+    let other = wat::parse_str(JOB.replace("(i32.const 12)", "(i32.const 13)")).unwrap();
+    assert_ne!(other, module);
+    assert!(
+        slices.follow(&other, INPUT, told).is_err(),
+        "another program"
+    );
+}
+
+/// A prover may bring any state, but then the slice's name says so, and it goes on from no slice of the job.
+#[test]
+fn a_changed_state_has_another_name() {
+    let module = wat::parse_str(JOB).unwrap();
+    let program = slices::program(&module).unwrap();
+    let slices = Slices::of(&program, &module, INPUT, 1000);
+    let was = slices.from[4].clone().unwrap();
+    let ran = |state: &Kept, quantum| {
+        let slice = Slice {
+            from: Some(state),
+            quantum,
+            salt: [5; 32],
+        };
+        slices::run(&program, &module, asked(INPUT), &slice, MOST)
+    };
+    let as_told = |change: &dyn Fn(&mut Kept)| -> Result<[u8; 32], String> {
+        let mut state = was.clone();
+        change(&mut state);
+        ran(&state, 1000).map(|r| r.1).map_err(|e| e.to_string())
+    };
+    // With the salt that the first run had: the name is the same
+    let salt = |s: &[u8; 32]| Slice {
+        from: Some(&was),
+        quantum: 1000,
+        salt: *s,
+    };
+    let again = slices::run(&program, &module, asked(INPUT), &salt(&[4; 32]), MOST).unwrap();
+    assert_eq!(again.1, slices.names[4]);
+    let honest = as_told(&|_| ()).unwrap();
+    let another = |what: &str, change: &dyn Fn(&mut Kept)| match as_told(change) {
+        Ok(name) => assert_ne!(name, honest, "{what}"),
+        Err(why) => println!("{what}: {why}"),
+    };
+    another("a byte of a page", &|k| {
+        k.memory.get_mut(&15).unwrap()[3600] ^= 1
+    });
+    another("a page that isn't read is left out", &|k| {
+        drop(k.memory.remove(&15))
+    });
+    another("a page more", &|k| drop(k.memory.insert(20, vec![1; 4096])));
+    another("a page of zeros in its place", &|k| {
+        drop(k.memory.insert(0, vec![0; 4096]))
+    });
+    another("a page at another place", &|k| {
+        let page = k.memory.remove(&15).unwrap();
+        k.memory.insert(14, page);
+    });
+    another("a longer memory", &|k| k.memory_pages += 1);
+    another("a local of the outermost frame", &|k| {
+        let at = k.frames.len() - 16;
+        k.frames[at] ^= 1;
+    });
+    another("a global", &|k| k.globals[4] ^= 1);
+    another("more fuel before", &|k| k.fuel += 1);
+    another("less fuel before", &|k| k.fuel -= 1);
+    another("more slices before", &|k| k.slices += 1);
+    another("other input left", &|k| k.unread.push(b'x'));
+    another("more output before", &|k| k.written[0] += 1);
+    another("more errors before", &|k| k.written[1] += 1);
+    another("another salt", &|k| k.salt[0] ^= 1);
+}
+
+/// What no saved state looks like has no slice at all.
+#[test]
+fn what_is_no_state_has_no_slice() {
+    let module = wat::parse_str(JOB).unwrap();
+    let program = slices::program(&module).unwrap();
+    let slices = Slices::of(&program, &module, INPUT, 1000);
+    let was = slices.from[4].clone().unwrap();
+    let mut accepted = vec![];
+    let mut none = |what: &str, change: &dyn Fn(&mut Kept)| {
+        let mut state = was.clone();
+        change(&mut state);
+        let slice = Slice {
+            from: Some(&state),
+            quantum: 1000,
+            salt: [5; 32],
+        };
+        if slices::run(&program, &module, asked(INPUT), &slice, MOST).is_ok() {
+            accepted.push(what.to_string());
+        }
+    };
+    let honest = Slice {
+        from: Some(&was),
+        quantum: 1000,
+        salt: [5; 32],
+    };
+    assert!(slices::run(&program, &module, asked(INPUT), &honest, MOST).is_ok());
+    // The last words of a frame are its site and its function
+    let word = |k: &mut Kept, from_the_end: usize, v: u32| {
+        let at = k.frames.len() - 4 * from_the_end;
+        k.frames[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let inner = 24;
+    none("no frames", &|k| k.frames.clear());
+    none("without the outermost frame", &|k| {
+        k.frames.truncate(k.frames.len() - 20)
+    });
+    none("without the innermost frame", &|k| {
+        drop(k.frames.drain(..inner))
+    });
+    none("a frame more inside", &|k| {
+        let frame = k.frames[..inner].to_vec();
+        k.frames.splice(0..0, frame);
+    });
+    none("half a frame", &|k| drop(k.frames.drain(..4)));
+    none("bytes before the frames", &|k| {
+        drop(k.frames.splice(0..0, [0; 4]))
+    });
+    none("no such function", &|k| word(k, 1, 99));
+    none("another function", &|k| word(k, 1, 1));
+    none("no such site", &|k| word(k, 2, 99));
+    none("the entry of a function that called another", &|k| {
+        word(k, 2, 0)
+    });
+    none("another call", &|k| word(k, 2, 2));
+    none("the site that is used is a call", &|k| {
+        k.frames.drain(..inner);
+    });
+    none("fewer globals", &|k| k.globals.truncate(12));
+    none("more globals", &|k| k.globals.extend([0; 8]));
+    none("a memory longer than it may be", &|k| k.memory_pages = 5);
+    none("a shorter memory than at the beginning", &|k| {
+        k.memory_pages = 0;
+        k.memory.clear();
+    });
+    none("a page outside", &|k| {
+        drop(k.memory.insert(33, vec![1; 4096]))
+    });
+    none("more fuel than the job has", &|k| k.fuel = ASKED_FUEL + 1);
+    none("no slice before", &|k| k.slices = 0);
+    assert!(accepted.is_empty(), "{accepted:?}");
+}
+
+const WORDS: usize = 1 << 24;
+
+fn prove(program: &Program, module: &[u8], of: Invocation, slice: &Slice) -> (Told, Option<Kept>) {
+    slices::prove(program, module, of, slice, MOST, WORDS, rand::rng()).unwrap()
+}
+
+/// The proofs themselves: each holds for its own slice and for nothing else.
+#[test]
+fn a_job_is_proved_slice_by_slice() {
+    let module = wat::parse_str(JOB).unwrap();
+    let program = slices::program(&module).unwrap();
+
+    let of = || asked(INPUT);
+    let slice = |from, salt| Slice {
+        from,
+        quantum: 5000,
+        salt: [salt; 32],
+    };
+    let (first, kept) = prove(&program, &module, of(), &slice(None, 1));
+    let kept = kept.unwrap();
+    let (last, end) = prove(&program, &module, of(), &slice(Some(&kept), 2));
+    assert!(end.is_none());
+    let whole = exec::run(of(), &module).unwrap().result;
+    let holds = |told: &[Told]| slices::verify(&program, &module, &of(), told);
+    let job = holds(&[first.clone(), last.clone()]).unwrap();
+    assert_eq!(
+        job.now,
+        Err(slice_outcome(SliceEnd::Ended(End::Exit), 0, 0))
+    );
+    assert_eq!(
+        (job.fuel, job.stdout),
+        (whole.fuel_used, whole.stdout.bytes)
+    );
+
+    let refused = |what: &str, told: &[Told]| assert!(holds(told).is_err(), "{what}");
+    refused("the last alone", &[last.clone()]);
+    refused("the other way round", &[last.clone(), first.clone()]);
+    refused("twice", &[first.clone(), first.clone(), last.clone()]);
+    let with = |told: &Told, proof: &Told| Told {
+        proof: proof.proof.clone(),
+        ..told.clone()
+    };
+    refused(
+        "the proofs changed places",
+        &[with(&first, &last), with(&last, &first)],
+    );
+    // The name that was asked for, with another slice's proof under it
+    let mut under = with(&last, &first);
+    under.proof.run = last.proof.run;
+    refused(
+        "the proof of another slice by this one's name",
+        &[first.clone(), under],
+    );
+    let mut more = last.clone();
+    more.came.fuel += 1;
+    refused("more fuel", &[first.clone(), more.clone()]);
+    // As if somebody had named it so as well
+    more.proof.run = slices::name(&module, &of(), kept.name(), 5000, &more.came).unwrap();
+    refused("more fuel, by its name", &[first.clone(), more]);
+
+    // Everybody can prove a last slice from a memory of their own making. It goes on from no slice of the job
+    let mut invented = kept.clone();
+    invented.memory.get_mut(&17).unwrap()[70000 % 4096] ^= 1;
+    let (forged, _) = prove(&program, &module, of(), &slice(Some(&invented), 2));
+    stated::verify(&program, &forged.proof).unwrap();
+    refused(
+        "the last from an invented memory",
+        &[first.clone(), forged.clone()],
+    );
+    // And neither is it a whole run
+    let whole = stated::process(&module, &[]).unwrap();
+    for told in [&last, &forged] {
+        assert!(stated::verify(&whole, &told.proof).is_err());
+        assert_eq!(told.came.outcome[0], 0x80);
+    }
+}
+
+/// With a salt nobody learns more than the names and how large the tables may be.
+#[test]
+fn a_hidden_slice_is_proved() {
+    let module = wat::parse_str(JOB).unwrap();
+    let program = slices::program(&module).unwrap();
+    // A hidden run always names an image by which it could take proofs
+    let of = || Invocation {
+        salt: [9; 32],
+        by: [1; 32],
+        ..asked(INPUT)
+    };
+    let slice = Slice {
+        from: None,
+        quantum: 1000,
+        salt: [1; 32],
+    };
+    let (told, kept) = prove(&program, &module, of(), &slice);
+    let job = slices::verify(&program, &module, &of(), &[told.clone()]).unwrap();
+    assert_eq!(job.now, Ok(kept.unwrap().name()));
+    assert!(slices::verify(&program, &module, &asked(INPUT), &[told]).is_err());
+}

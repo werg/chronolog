@@ -199,6 +199,13 @@ fn nobody_changes_a_table_for_themselves() {
     };
     // Where functions are, by the entries. What else there is of the tables lies in the other half
     let table = tables_of(ALONE) + WHERE_CELLS;
+    // Null has no type either, so whoever puts a function there has to say one
+    let types = tables_of(ALONE);
+    let typed = |u: &mut Unit, from: u64, to: u64| {
+        let kind = u.image.iter().find(|(c, _)| *c == types + from).unwrap().1;
+        assert!(u.image.iter().all(|(c, _)| *c != types + to));
+        u.image.push((types + to, kind));
+    };
     let cell = |u: &Unit, at: u64| u.image.iter().find(|(c, _)| *c == table + at).unwrap().1;
     let put = |u: &mut Unit, at: u64, v: u64| {
         u.image.retain(|(c, _)| *c != table + at);
@@ -251,6 +258,7 @@ fn nobody_changes_a_table_for_themselves() {
     let honest = open(&module(&call("$t", 2)));
     let other = change(&honest, &|u| {
         let one = cell(u, 0);
+        typed(u, 0, 2);
         put(u, 2, one)
     });
     differs("an entry in place of null", &honest, &other);
@@ -259,6 +267,7 @@ fn nobody_changes_a_table_for_themselves() {
     ));
     let other = change(&honest, &|u| {
         let one = cell(u, 0);
+        typed(u, 0, 11 + 4);
         put(u, 11 + 4, one)
     });
     differs("an entry for null", &honest, &other);

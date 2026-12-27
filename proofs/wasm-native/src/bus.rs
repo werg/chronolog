@@ -196,9 +196,9 @@ where
     all.product()
 }
 
-fn power<E: FieldOps>(base: &E, n: usize) -> E {
+fn power<E: FieldOps>(base: &E, n: u64) -> E {
     let mut out = E::one();
-    for bit in (0..usize::BITS - n.leading_zeros()).rev() {
+    for bit in (0..u64::BITS - n.leading_zeros()).rev() {
         out = out.clone() * out;
         if n >> bit & 1 == 1 {
             out *= base.clone();
@@ -310,9 +310,11 @@ where
 {
     let stack = Stack::new(chips);
     let [pushed, pulled] = [
-        stack.tuples[0] * ratios.len() + push.len(),
-        stack.tuples[1] * ratios.len() + pull.len(),
-    ];
+        (stack.tuples[0], push.len()),
+        (stack.tuples[1], pull.len()),
+    ]
+    // Of all shards, which can be more than a number of 32 bits holds
+    .map(|(each, open)| each as u64 * ratios.len() as u64 + open as u64);
     let [push, pull] = [push, pull].map(|side| product_of(side, beta, gammas));
     let push = push * power(beta, pulled.saturating_sub(pushed));
     let pull = pull * power(beta, pushed.saturating_sub(pulled));
@@ -616,25 +618,15 @@ fn fold_rows(columns: &Columns, point: &[B128]) -> Vec<B128> {
     // The weights are a product of those over 128 rows and those over blocks of them, so the subset sums of the first are made once.
     let low = eq_ind_partial_eval_scalars(&point[..point.len().min(7)]);
     let high = eq_ind_partial_eval_scalars(&point[point.len().min(7)..]);
-    let tables: Vec<[B128; 256]> = low
-        .chunks(8)
-        .map(|w| {
-            let mut t = [B128::ZERO; 256];
-            for s in 1..256usize {
-                let bit = s.trailing_zeros() as usize;
-                t[s] = t[s & (s - 1)] + w.get(bit).copied().unwrap_or(B128::ZERO);
-            }
-            t
-        })
-        .collect();
+    let tables = crate::opening::subset_sums(&low);
     columns
         .words
         .par_chunks(1 << columns.log_rows)
         .flat_map_iter(|column| {
             let mut total = [B128::ZERO; 64];
             for (block, h) in column.chunks(low.len()).zip(&high) {
-                let mut sum = [B128::ZERO; 64];
-                for (rows, t) in block.chunks(8).zip(&tables) {
+                let mut sum = [0u128; 64];
+                for (rows, t) in block.chunks(8).zip(tables.iter()) {
                     let mut m = [0u64; 8];
                     m[..rows.len()].copy_from_slice(rows);
                     if m == [0; 8] {
@@ -648,12 +640,12 @@ fn fold_rows(columns: &Columns, point: &[B128]) -> Vec<B128> {
                         }
                         let x = transpose8(x);
                         for b in 0..8 {
-                            sum[8 * k + b] += t[(x >> (8 * b) & 0xff) as usize];
+                            sum[8 * k + b] ^= t[(x >> (8 * b) & 0xff) as usize];
                         }
                     }
                 }
                 for (t, s) in total.iter_mut().zip(sum) {
-                    *t += s * *h;
+                    *t += B128::new(s) * *h;
                 }
             }
             total

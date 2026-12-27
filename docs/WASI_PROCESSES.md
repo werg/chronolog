@@ -47,7 +47,7 @@ The descriptor links its program, so whoever keeps the descriptor keeps the code
 | Input | Meaning |
 | --- | --- |
 | `args` | The complete argv, including argv[0]. |
-| `env` | The complete environment. Nothing is inherited, except what a package sets for its program. `PWD` is always the start directory. |
+| `env` | The complete environment. Nothing is inherited, except what a package sets for its program. `PWD` is the start directory if none is given, and a child without an environment of its own inherits it as it is, wherever it starts. |
 | `cwd` | The absolute directory the program starts in, `/mnt` if left out. |
 | `stdin`, `stdinBase64` or `stdinRef` | Standard input: text, bytes, or a blob in the content store (`cas:sha256-…`, for example `chronolog:cas.put`'s or an earlier run's `stdoutRef`), at most 4 MiB. `stdinRef` goes before `stdinBase64`, and that before `stdin`. |
 | `timeMs` | What the clock shows, 0 if left out: `tx.clockMs`, see [below](#a-run-that-takes-long). |
@@ -429,8 +429,7 @@ and files with modes and times.
   A package that pins that build (`tool.builds`) needs no `static` one: it serves a first program and a resident step too.
   Of a program that cannot stop it is the plain form.
 - **Programs that cannot stop.** One that changes its table or has passive segments runs whole. (One that opens libraries stops like any other, except [in a constructor](WASI_DYNAMIC_LINKING.md#process-state).) `fork` answers
-  it `ENOSYS`. Where it waits, the others go on from inside its call; the child it starts runs after those that are ready,
-  and a pipe takes 64 MiB from it. `waitpid` with `WNOHANG` lets the others go on first. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8
+  it `ENOSYS`. Where it waits, the others go on from inside its call; the child it starts runs after those that are ready. `waitpid` with `WNOHANG` lets the others go on first. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8
   besides its frames) a start is `EAGAIN`. A run in which one waits or starts another is not provable.
 - <a id="signals-between-processes"></a>**Signals.** `proc_kill(pid, signal)` of a process of the run, 0 to 64: 0 only
   asks whether it is there; `ESRCH` for a PID that is none (one that ended and is not waited for is still there, and takes
@@ -941,10 +940,15 @@ tests: the calls that mount (`unshare`, `mount`, `chroot`) are still to come. Wi
   has a restored checkpoint: the job's host state has `views`, and each process the number of its own.
 - Where a mount is read-only, whatever would change something by that name is `ROFS`: opening to write, creating, truncating,
   `path_create_directory`, `path_symlink`, `path_mkfifo`, removing, a rename from or to it, times and modes. `EXIST` and
-  `NOENT` come first. Times and modes by a descriptor are `ROFS` unless the file has another name in the view that may be
-  written. Stat calls show no write bits. Devices and FIFOs can be written.
+  `NOENT` come first. Times and modes by a descriptor are `ROFS` if it was opened where a mount is read-only, whatever other names the
+  file has, as on Linux; its process's children and a checkpoint keep that. Stat calls show no write bits. Devices and FIFOs can be written.
+- What is mounted needs something at its name to be mounted on, which is a read of the step like any other. In a private file system it is made.
 - What is mounted, and a directory above it, is not removed or renamed (`BUSY`).
-- An open file stays open. An open directory is a place: paths from it are looked up by the name that the view has for it.
+- An open file stays open. An open directory is a place: paths from it are looked up by the name that the view has for it. If that is
+  no more the name it was opened by, the view is searched for another, which costs 100 fuel per row after the first 16. So does each
+  mount in a directory that `fd_readdir` lists.
+- What each call of the table costs is said with it in `rust/file-view/src/lib.rs`. But for that search, and making and storing a table, none goes through all rows.
+  Its WebAssembly has the same bytes wherever it is built: `node tools/build-file-view.ts --check` builds it and compares.
 - A private file system is kept beside `/tmp` in the checkpoint (paths `tmpfsN/...`), counts toward the same limit,
   and goes when the last process that sees it ends.
 - `vfsAllow` is a table too, of the whole job: `/mnt` is closed but for its paths. What a process sees has to be in both.

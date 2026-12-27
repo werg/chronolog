@@ -79,6 +79,7 @@ dependencies = [
  "chronolog-wasi-proof-core",
  "chronolog-wasm-lower",
  "chronolog-wasm-native-runtime",
+ "chronolog-wasm-state",
 ]
 
 [[package]]
@@ -90,6 +91,10 @@ dependencies = [
  "chronolog-wasm-lower",
  "chronolog-wasm-native-runtime",
 ]
+
+[[package]]
+name = "chronolog-wasm-state"
+version = "0.1.0"
 
 [[package]]
 name = "cpufeatures"

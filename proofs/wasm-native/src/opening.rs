@@ -5,9 +5,14 @@
 //! coordinates within an element brings all claims to the same ones, and a second one, over the whole array, to the same place in it. That one claim is switched, and a third sumcheck leaves the point.
 
 use binius_alloc::{Allocator, VecLike};
+use binius_core::{ValueTable, Word};
 use binius_field::{
     Field, PackedField, WideMul,
     field::FieldOps,
+    linear_transformation::{
+        BytewiseLookupTransformationFactory, InputWrappingTransformationFactory,
+        LinearTransformationFactory, OutputWrappingTransformationFactory, Transformation,
+    },
     packed_extension::{cast_base, cast_ext},
     transpose::transpose_square_blocks_array,
 };
@@ -41,7 +46,8 @@ use rayon::prelude::*;
 use crate::{
     Error,
     bus::{Claim, block_eq},
-    wide::{At, Committed, LANES, LOG_LANES, Pinned, Shape, TASK, filled},
+    system::time,
+    wide::{At, Committed, LANES, LOG_LANES, Pinned, Shape, TASK, element, filled},
 };
 
 /// Coordinates within an element.
@@ -169,9 +175,9 @@ fn parts<E: FieldOps>(shape: &Shape, chip: usize, by: &E, point: &[E]) -> [Optio
 
 /// For each pair of factors: what each bit of an element adds up to over all of them, weighted by the factors' product. The first of the two is for the lowest coordinates, at most `LOW`.
 ///
-/// Tables are far from full, and there are two claims on most, so this skips what is zero and reads a table once.
+/// `read` gives the elements of one block, as many as the first factor has. Tables are far from full, and there are two claims on most, so this skips what is zero and reads a table once.
 fn fold_bits<P>(
-    table: &FieldSlice<'_, P>,
+    read: impl Fn(usize, &mut [B128]) + Sync,
     factors: &[&(FieldBuffer<B128>, FieldBuffer<B128>)],
 ) -> Vec<Vec<B128>>
 where
@@ -179,48 +185,41 @@ where
     <P as WideMul>::Output: Send,
 {
     const BITS: usize = 1 << LOW;
-    let block = factors[0].0.as_ref().len();
+    let (block, blocks) = (factors[0].0.as_ref().len(), factors[0].1.as_ref().len());
     for (lo, hi) in factors {
-        assert_eq!(lo.as_ref().len(), block);
-        assert_eq!(lo.log_len() + hi.log_len(), table.log_len());
-        assert!(block <= BITS && (block >= P::WIDTH || hi.log_len() == 0));
+        assert_eq!((lo.as_ref().len(), hi.as_ref().len()), (block, blocks));
+        assert!(block <= BITS);
     }
     let lookups: Vec<_> = factors.iter().map(|(lo, _)| subset_sums(lo.as_ref())).collect();
     let none = || vec![<P as WideMul>::Output::default(); factors.len() * BITS / P::WIDTH];
-    let sums = table
-        .as_ref()
-        .par_chunks(block.div_ceil(P::WIDTH))
-        .enumerate()
+    let sums = (0..blocks)
+        .into_par_iter()
         .with_min_len(16)
-        .fold(none, |mut all, (at, elems)| {
-            if elems.iter().all(|x| *x == P::zero()) {
+        .fold(none, |mut all, at| {
+            let mut rows = [B128::ZERO; BITS];
+            read(at, &mut rows[..block]);
+            if rows == [B128::ZERO; BITS] {
                 return all;
             }
-            let mut rows = [B128::ZERO; BITS];
-            let there = elems.iter().flat_map(|x| x.iter()).take(block);
-            rows.iter_mut().zip(there).for_each(|(to, x)| *to = x);
-            let mut sums = vec![[[B128::ZERO; 8]; 16]; factors.len()];
-            for (group, rows) in rows.as_chunks::<8>().0.iter().enumerate() {
-                if *rows == [B128::ZERO; 8] {
-                    continue;
-                }
-                // Then byte `i` of number `j` has the eight rows' bits `8 i + j`
-                let mut bits = rows.map(cast_base::<B1, B128>);
+            // Eight rows at a time: byte `i` of number `j` has the rows' bits `8 i + j`
+            let bits: [[[u8; 16]; 8]; BITS / 8] = std::array::from_fn(|group| {
+                let mut bits = rows.as_chunks::<8>().0[group].map(cast_base::<B1, B128>);
                 transpose_square_blocks_array::<_, 3, 8>(&mut bits);
-                for (j, bits) in bits.into_iter().enumerate() {
-                    let bytes = u128::from(cast_ext::<B1, B128>(bits)).to_le_bytes();
-                    for (sums, lookup) in sums.iter_mut().zip(&lookups) {
+                bits.map(|bits| u128::from(cast_ext::<B1, B128>(bits)).to_le_bytes())
+            });
+            let each = all.chunks_mut(BITS / P::WIDTH).zip(&lookups).zip(factors);
+            for ((all, lookup), (_, hi)) in each {
+                let mut sums = [[0u128; 8]; 16];
+                for (bits, lookup) in bits.iter().zip(lookup.iter()) {
+                    for (j, bytes) in bits.iter().enumerate() {
                         for (sums, byte) in sums.iter_mut().zip(bytes) {
-                            sums[j] += lookup[group][byte as usize];
+                            sums[j] ^= lookup[*byte as usize];
                         }
                     }
                 }
-            }
-            let each = all.chunks_mut(BITS / P::WIDTH).zip(&sums).zip(factors);
-            for ((all, sums), (_, hi)) in each {
                 let (sums, by) = (sums.as_flattened(), P::broadcast(hi.as_ref()[at]));
                 for (k, all) in all.iter_mut().enumerate() {
-                    *all += P::wide_mul(P::from_fn(|i| sums[k * P::WIDTH + i]), by);
+                    *all += P::wide_mul(P::from_fn(|i| B128::new(sums[k * P::WIDTH + i])), by);
                 }
             }
             all
@@ -234,14 +233,38 @@ where
         .map(|s| s.iter().flat_map(|x| x.iter()).collect())
         .collect()
 }
+/// The elements of an array, for `fold_bits`.
+fn of_array<P>(array: FieldSlice<'_, P>) -> impl Fn(usize, &mut [B128]) + Sync
+where
+    P: PackedField<Scalar = B128>,
+{
+    move |at, to| {
+        let first = at * to.len();
+        if to.len() < P::WIDTH {
+            return to.iter_mut().enumerate().for_each(|(i, to)| *to = array.get(first + i));
+        }
+        let there = &array.as_ref()[first >> P::LOG_WIDTH..];
+        for (to, from) in to.chunks_exact_mut(P::WIDTH).zip(there) {
+            to.iter_mut().zip(from.iter()).for_each(|(to, from)| *to = from);
+        }
+    }
+}
+/// The same of a table, whose words are two to an element. There is nothing after them.
+fn of_table(words: &[Word]) -> impl Fn(usize, &mut [B128]) + Sync {
+    move |at, to| {
+        let words = words.as_chunks::<2>().0;
+        let there = &words[words.len().min(at * to.len())..];
+        to.iter_mut().zip(there).for_each(|(to, two)| *to = element(two));
+    }
+}
 
-/// For each eight weights the sum of every choice of them.
-fn subset_sums(weights: &[B128]) -> Box<[[B128; 256]; 16]> {
-    let mut all = Box::new([[B128::ZERO; 256]; 16]);
+/// For each eight weights the sum of every choice of them, as plain bits: sums are all that is made of them, and those are `^`.
+pub(crate) fn subset_sums(weights: &[B128]) -> Box<[[u128; 256]; 16]> {
+    let mut all = Box::new([[0; 256]; 16]);
     for (t, w) in all.iter_mut().zip(weights.chunks(8)) {
         for s in 1..256usize {
             let weight = w.get(s.trailing_zeros() as usize);
-            t[s] = t[s & (s - 1)] + weight.copied().unwrap_or(B128::ZERO);
+            t[s] = t[s & (s - 1)] ^ weight.map_or(0, |w| u128::from(*w));
         }
     }
     all
@@ -253,16 +276,10 @@ where
     P: PackedField<Scalar = B128>,
     A: Allocator,
 {
-    // What each byte of an element adds
-    let tables = subset_sums(&eq_ind_partial_eval_scalars(point));
-    let of = |x: B128| {
-        let bytes = u128::from(x).to_le_bytes();
-        let mut sum = B128::ZERO;
-        for (b, t) in bytes.iter().zip(tables.iter()) {
-            sum += t[*b as usize];
-        }
-        sum
-    };
+    let of = OutputWrappingTransformationFactory::new(InputWrappingTransformationFactory::new(
+        BytewiseLookupTransformationFactory,
+    ))
+    .create(&eq_ind_partial_eval_scalars(point));
     let n = array.as_ref().len();
     let mut out = alloc.alloc::<P>(n);
     out.spare_capacity_mut()[..n]
@@ -273,7 +290,7 @@ where
             // Much of the array is empty
             out.write(match *x == P::zero() {
                 true => P::zero(),
-                false => P::from_fn(|i| of(x.get(i))),
+                false => P::from_fn(|i| of.transform(&x.get(i))),
             });
         });
     // SAFETY: all of them were written.
@@ -328,27 +345,20 @@ fn add_eq<P: PackedField<Scalar = B128>>(
         });
 }
 
-/// `tables`: for each chip its packed table. Returns where the array is to be opened.
-pub fn prove<P, A, C>(
-    claims: &[Claim<B128>],
-    tables: &[FieldSlice<'_, P>],
-    shape: &Shape,
-    committed: &Committed<P, A>,
-    pinned: Option<&Pinned<P>>,
-    channel: &mut C,
-    alloc: &A,
-) -> At<B128>
+/// Elements of a table with the zeros after it, as a power of two.
+fn log_len(table: &ValueTable<&[Word]>) -> usize {
+    table.as_words().len().div_ceil(2).next_power_of_two().ilog2() as usize
+}
+
+/// What each claim is made of: its 128 parts, one for each bit of an element. `tables`: for each chip its table. Nobody needs it afterwards.
+pub fn bits<P>(claims: &[Claim<B128>], tables: &[ValueTable<&[Word]>]) -> Vec<Vec<B128>>
 where
-    P: PackedField<Scalar = B128> + WideMul,
-    <P as WideMul>::Output: Send,
-    A: Allocator,
-    C: IPProverChannel<B128>,
+    P: PackedField<Scalar = B128>,
 {
-    // What each claim is made of: its 128 parts, one for each bit of an element
     let factors: Vec<_> = claims
         .iter()
         .map(|c| {
-            let (high, surplus) = c.point[LOW..].split_at(tables[c.chip].log_len());
+            let (high, surplus) = c.point[LOW..].split_at(log_len(&tables[c.chip]));
             let (lo, hi) = high.split_at(high.len().min(LOW));
             (
                 eq_ind_partial_eval::<B128>(lo),
@@ -363,11 +373,31 @@ where
             continue;
         }
         let factors: Vec<_> = on.iter().map(|i| &factors[*i]).collect();
-        for (i, sums) in on.iter().zip(fold_bits(table, &factors)) {
+        let read = of_table(table.as_words());
+        for (i, sums) in on.iter().zip(fold_bits::<P>(read, &factors)) {
             bits[*i] = sums;
         }
     }
+    bits
+}
 
+/// `bits`: of each claim. Returns where the array is to be opened.
+pub fn prove<P, A, B, C>(
+    claims: &[Claim<B128>],
+    bits: Vec<Vec<B128>>,
+    shape: &Shape,
+    committed: &Committed<P, B>,
+    pinned: Option<&Pinned<P>>,
+    channel: &mut C,
+    alloc: &A,
+) -> At<B128>
+where
+    P: PackedField<Scalar = B128> + WideMul,
+    <P as WideMul>::Output: Send,
+    A: Allocator,
+    B: Allocator,
+    C: IPProverChannel<B128>,
+{
     let by = powers(&channel.sample(), claims.len());
     let mut left = bits;
     let mut weights: Vec<Vec<B128>> = claims
@@ -408,10 +438,10 @@ where
         .into_iter()
         .flatten()
         .collect();
-    let mut weights: Vec<_> = (arrays.iter())
-        .map(|a| filled(alloc, a.log_len(), P::zero()))
-        .collect();
-    for (c, by) in claims.iter().zip(&by) {
+    let mut weights: Vec<_> = time("weights", || {
+        (arrays.iter()).map(|a| filled(alloc, a.log_len(), P::zero())).collect()
+    });
+    time("add weights", || for (c, by) in claims.iter().zip(&by) {
         let high = &c.point[LOW..];
         for (part, weights) in parts(shape, c.chip, by, high).into_iter().zip(&mut weights) {
             let Some(part) = part else { continue };
@@ -423,17 +453,18 @@ where
             let mut place = weights.chunk_mut(part.place.0, part.place.1);
             add_eq(&mut place.chunk(), part.len, &lo, &hi);
         }
-    }
+    });
     let products = arrays.iter().zip(weights).map(|(array, weights)| {
-        let both = [within(array, &point, alloc), weights];
+        let both = [time("within", || within(array, &point, alloc)), weights];
         Product {
-            target: inner(&both),
+            target: time("inner sum", || inner(&both)),
             both,
             by: B128::ONE,
         }
     });
     let log_rows = shape.log_rows();
-    let (place, left) = product_sumcheck(products.collect(), log_rows, channel, alloc);
+    let products = products.collect();
+    let (place, left) = time("first sumcheck", || product_sumcheck(products, log_rows, channel, alloc));
     let own = |point: &[B128], array: usize| match array {
         0 => (point.to_vec(), B128::ONE),
         _ => of_fewer(point, arrays[array].log_len() - log_rows),
@@ -455,7 +486,7 @@ where
         .collect();
     let mut all_sums = vec![];
     for (array, factors) in arrays.iter().zip(&factors) {
-        let sums = fold_bits(array, &[factors]).remove(0);
+        let sums = time("array bits", || fold_bits::<P>(of_array(*array), &[factors]).remove(0));
         channel.send_many(&sums);
         all_sums.push(sums);
     }
@@ -468,14 +499,15 @@ where
             .map(|(a, b)| *a * *b)
             .sum();
         let len = 1 << array.log_len();
-        let weights = rs_eq_ind_from_factors::<A, P>(alloc, len, lo, hi, &switch);
+        let weights = time("switch", || rs_eq_ind_from_factors::<A, P>(alloc, len, lo, hi, &switch));
         Product {
-            both: [FieldBuffer::from_view_in(alloc, *array), weights],
+            both: [time("array copy", || FieldBuffer::from_view_in(alloc, *array)), weights],
             target,
             by: if i == 0 { B128::ONE } else { by.expect("drawn") },
         }
     });
-    let (mut point, left) = product_sumcheck(products.collect(), log_rows, channel, alloc);
+    let products = products.collect();
+    let (mut point, left) = time("second sumcheck", || product_sumcheck(products, log_rows, channel, alloc));
     let weights: Vec<B128> = (left.iter().enumerate())
         .map(|(i, [_, weight])| {
             let by = if i == 0 { B128::ONE } else { by.expect("drawn") };
@@ -483,7 +515,7 @@ where
         })
         .collect();
     let rows = point.split_off(LOG_LANES);
-    let (lanes, mask) = committed.at(&rows);
+    let (lanes, mask) = time("lanes at a point", || committed.at(&rows));
     let pinned_lanes = pinned.map(|p| p.at(&rows));
     channel.send_many(&lanes);
     pinned_lanes.iter().for_each(|l| channel.send_many(l));
@@ -764,7 +796,15 @@ mod tests {
             let theirs = factors.iter().map(|(lo, hi)| {
                 fold_1b_rows_for_b128_split(&table, lo, hi).as_ref().to_vec()
             });
-            assert_eq!(fold_bits(&table.as_view(), &all), theirs.collect::<Vec<_>>());
+            let theirs = theirs.collect::<Vec<_>>();
+            assert_eq!(fold_bits::<P>(of_array(table.as_view()), &all), theirs);
+            // The words of a table end where its last element does, which can be earlier
+            let words: Vec<Word> = (0..1 << table.log_len())
+                .map(|i| u128::from(table.get(i)))
+                .flat_map(|x| [Word(x as u64), Word((x >> 64) as u64)])
+                .collect();
+            let end = 2 * (0..1 << table.log_len()).rev().find(|i| table.get(*i) != B128::ZERO).map_or(0, |i| i + 1);
+            assert_eq!(fold_bits::<P>(of_table(&words[..end]), &all), theirs);
         }
     }
 

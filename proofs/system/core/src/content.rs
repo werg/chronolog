@@ -207,8 +207,8 @@ impl Stored {
                 let mut at = 0;
                 while at < out.len() {
                     let pos = offset + at as u64;
-                    let from = (pos % page) as usize;
-                    let take = (page as usize - from).min(out.len() - at);
+                    let from = crate::fit(pos % page);
+                    let take = (crate::fit(page) - from).min(out.len() - at);
                     let part = &mut out[at..at + take];
                     match self.leaf(root, depth, pos / page)? {
                         None => part.fill(0),
@@ -233,7 +233,7 @@ impl Stored {
             if !leaf.links.is_empty() || leaf.bytes.len() as u64 != size {
                 return Err(broken_blob());
             }
-            out.copy_from_slice(&leaf.bytes[offset as usize..offset as usize + out.len()]);
+            out.copy_from_slice(&leaf.bytes[crate::fit(offset)..crate::fit(offset) + out.len()]);
             return Ok(());
         }
         let branch = self.nodes.branch(hash)?;
@@ -245,11 +245,11 @@ impl Stored {
         while at < out.len() {
             let pos = offset + at as u64;
             let start = pos / room * room;
-            let (child, bytes) = branch.children[(pos / room) as usize];
+            let (child, bytes) = branch.children[crate::fit(pos / room)];
             if bytes != room.min(size - start) {
                 return Err(broken_blob());
             }
-            let take = ((start + bytes - pos) as usize).min(out.len() - at);
+            let take = crate::fit(start + bytes - pos).min(out.len() - at);
             self.read_blob(&child, bytes, height - 1, pos - start, &mut out[at..at + take])?;
             at += take;
         }
@@ -315,7 +315,7 @@ impl Content {
         debug_assert!(offset + out.len() as u64 <= self.len());
         match self {
             Content::Held(bytes) => {
-                out.copy_from_slice(&bytes[offset as usize..offset as usize + out.len()]);
+                out.copy_from_slice(&bytes[crate::fit(offset)..crate::fit(offset) + out.len()]);
                 Ok(())
             }
             Content::Stored(file) => file.read(offset, out),
@@ -324,7 +324,7 @@ impl Content {
 
     /// The first `len` bytes, or all there are.
     pub fn start(&self, len: u64) -> Result<Vec<u8>, Stop> {
-        let mut out = alloc::vec![0; self.len().min(len) as usize];
+        let mut out = alloc::vec![0; crate::fit(self.len().min(len))];
         self.read(0, &mut out)?;
         Ok(out)
     }

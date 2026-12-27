@@ -10,7 +10,7 @@ import {
 import { guestJson, type GuestMemory, guestObject, guestString, parseJson } from './guest-memory.js'
 import { HostFaultError } from './sandbox-errors.js'
 import { sqlTopicQuery } from './wasi-chronolog-device.js'
-import { loadedReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
+import { type WasiProcessProofProfile, loadedReceiptVerifier, WASI_PROCESS_MAX_RECEIPT_BYTES, WASI_PROCESS_VERIFIER_MEMORY, WASM_NATIVE_MAX_MODULE_BYTES, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import { SOURCE_TOPIC_RE, SQL_TOPIC_RE } from './wasi-vfs-router.js'
 import { FuelExhaustedError, FuelMeter } from './wasm-sandbox.js'
 
@@ -35,46 +35,44 @@ export interface ChronologCallHost {
   readonly mayWrite: (topic: string) => boolean
   /** False where the run has no room for it. */
   readonly stage: (topic: string, command: string, args: JsonValue) => boolean
-  readonly proofChecked?: (proof: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
+  readonly proofChecked?: (proof: { readonly profile: WasiProcessProofProfile; readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
 }
 
 export function chronologCalls(host: ChronologCallHost): Record<string, (...a: never[]) => unknown> {
   const answered = (ans: ReturnType<ChronologCallHost['ask']>, outPtr: number, outCap: number): number =>
     host.writeOut(utf8(JSON.stringify(ans.error !== undefined ? { ok: false, error: ans.error } : { ok: true, value: ans.value ?? null })), outPtr, outCap)
+  /** 1 valid, 0 invalid, -2 bad arguments, -3 over the fixed budget. The pinned checker runs natively for a fixed charge: the verdict depends on the bytes alone. */
+  const checked = (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, by?: { readonly of: 'image' | 'module'; readonly ptr: number; readonly len: number }): number => {
+    const rl = receiptLen >>> 0, jl = journalLen >>> 0, size = host.guest.bytes().byteLength, at = receiptPtr >>> 0
+    if (rl === 0 || at + rl > size) return -2
+    const starts = (magic: string): boolean => rl >= magic.length && host.guest.range(receiptPtr, magic.length).every((byte, i) => byte === magic.charCodeAt(i))
+    const own = starts('wasm-native/'), profile = own ? 'wasm-native/v1' : starts('CGZ1') ? 'sp1-rv64-wasi/v1' : 'risc0-wasi/v1'
+    if (rl > (own ? WASI_PROCESS_MAX_RECEIPT_BYTES[profile] : 1024 * 1024) || jl > 32768 || (journalPtr >>> 0) + jl > size || (by !== undefined && (by.ptr >>> 0) + by.len > size)) return -2
+    // Every proof but one by the pinned RISC Zero reference says by what it is, and only our own by a module
+    if (by === undefined ? profile !== 'risc0-wasi/v1' : by.of === 'module' && (!own || by.len === 0 || by.len > WASM_NATIVE_MAX_MODULE_BYTES)) return -2
+    host.charge(rl + jl + (by?.of === 'module' ? by.len : 0))
+    host.pay(ZK_VERIFY_FUEL)
+    // The first call may stop the run to load it. So the answer never says whether it was there
+    const verifier = loadedReceiptVerifier(profile), receipt = host.guest.range(receiptPtr, rl).slice(), journal = host.guest.range(journalPtr, jl).slice()
+    const input = { receipt, journal, ...(by === undefined ? {} : { [by.of]: host.guest.range(by.ptr, by.len).slice() }) }
+    try {
+      verifier.verify(input, { fuel: new FuelMeter(ZK_VERIFY_BUDGET), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY, maxReceiptBytes: WASI_PROCESS_MAX_RECEIPT_BYTES[profile] })
+      host.proofChecked?.({ profile, ...input }, 1)
+      return 1
+    } catch (error) {
+      if (error instanceof HostFaultError) throw error
+      const told = error instanceof FuelExhaustedError ? -3 : 0
+      host.proofChecked?.({ profile, ...input }, told)
+      return told
+    }
+  }
   return {
-    // zk_verify(receipt, receiptLen, journal, journalLen, image) -> 1 valid, 0 invalid, -2 bad
-    // arguments, -3 over the fixed verifier budget. `image` is 0 (the pinned RISC Zero reference
-    // image) or 32 bytes naming a jet image or SP1 Mode B verifying key the caller has already
-    // decided to trust. `CGZ1`-framed compressed receipts (~803 KiB) dispatch to the pinned SP1
-    // Hypercube v6.10.0 verifier (requiring explicit 32-byte `image`); raw receipts dispatch to
-    // the pinned RISC Zero verifier. The pinned verifier runs natively for a fixed charge: the
-    // verdict depends on the bytes alone.
-    zk_verify: (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, imagePtr: number) => {
-      const rl = receiptLen >>> 0, jl = journalLen >>> 0, size = host.guest.bytes().byteLength
-      if (rl === 0 || rl > 1024 * 1024 || jl > 32768 || (receiptPtr >>> 0) + rl > size || (journalPtr >>> 0) + jl > size ||
-        (imagePtr !== 0 && (imagePtr >>> 0) + 32 > size)) return -2
-      const receipt = host.guest.range(receiptPtr, rl).slice()
-      const isSp1 = rl >= 8 && receipt[0] === 0x43 && receipt[1] === 0x47 && receipt[2] === 0x5a && receipt[3] === 0x31
-      if (isSp1 && imagePtr === 0) return -2
-      host.charge(rl + jl)
-      host.pay(ZK_VERIFY_FUEL)
-      // The first call may stop the run to load it. So the answer never says whether it was there
-      const verifier = loadedReceiptVerifier(isSp1 ? 'sp1-rv64-wasi/v1' : 'risc0-wasi/v1')
-      const input = {
-        receipt, journal: host.guest.range(journalPtr, jl).slice(),
-        ...(imagePtr === 0 ? {} : { image: host.guest.range(imagePtr, 32).slice() }),
-      }
-      try {
-        verifier.verify(input, { fuel: new FuelMeter(ZK_VERIFY_BUDGET), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
-        host.proofChecked?.(input, 1)
-        return 1
-      } catch (error) {
-        if (error instanceof HostFaultError) throw error
-        const told = error instanceof FuelExhaustedError ? -3 : 0
-        host.proofChecked?.(input, told)
-        return told
-      }
-    },
+    // `image` is 0 (the pinned RISC Zero reference image) or 32 bytes that the caller has decided to trust: a jet's image, an SP1 key, or what a hidden program is known by.
+    zk_verify: (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, imagePtr: number) =>
+      checked(receiptPtr, receiptLen, journalPtr, journalLen, imagePtr === 0 ? undefined : { of: 'image', ptr: imagePtr, len: 32 }),
+    // A Wasm-native proof (docs/WASM_NATIVE_PROOFS.md) that this module has the run with this name. The checker reads the module itself, so nobody has to be trusted for it.
+    zk_verify_module: (receiptPtr: number, receiptLen: number, runPtr: number, runLen: number, modulePtr: number, moduleLen: number) =>
+      checked(receiptPtr, receiptLen, runPtr, runLen, { of: 'module', ptr: modulePtr, len: moduleLen >>> 0 }),
     sha256: (ptr: number, len: number, outHexPtr: number) => {
       const data = host.guest.range(ptr, len)
       host.charge(data.byteLength)
