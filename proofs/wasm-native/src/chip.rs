@@ -8,10 +8,11 @@
 use binius_core::{
     ValueTable, Word,
     constraint_system::{
-        AndConstraint, Composition, ConstraintSystem, ImulConstraint, Shift, ShiftVariant,
+        AndConstraint, BmulConstraint, Composition, ConstraintSystem, ImulConstraint, Shift, ShiftVariant,
         ShiftedValueIndex, ValueIndex, ValueVecLayout, ZeroConstraint,
     },
 };
+use binius_verifier::config::B128;
 use rayon::prelude::*;
 
 /// A committed word under at most two shifts.
@@ -94,6 +95,15 @@ impl Lin {
     pub fn bits(&self, from: usize, n: usize) -> Self {
         self.shl(64 - from - n).shr(64 - n)
     }
+    /// Bit `i` alone, moved to `place`. Of bits next to each other all but the ends cancel out, so a sum of them costs no more than one.
+    pub fn bit_at(&self, i: usize, place: usize) -> Self {
+        let upto = |i: usize, place: usize| self.shl(63 - i).shr(63 - place);
+        let mut out = upto(i, place);
+        if i > 0 && place > 0 {
+            out = &out ^ &upto(i - 1, place - 1);
+        }
+        out
+    }
     /// Bit `i`, over the whole word.
     pub fn mask(&self, i: usize) -> Self {
         self.shl(63 - i).top()
@@ -104,6 +114,10 @@ impl Lin {
     }
     pub fn rotr(&self, n: usize) -> Self {
         self.shifted(ShiftVariant::Rotr, n % 64)
+    }
+    /// The top bit comes in from above.
+    pub fn sar(&self, n: usize) -> Self {
+        self.shifted(ShiftVariant::Sar, n)
     }
     /// Shifts within the low and the high half.
     pub fn shl32(&self, n: usize) -> Self {
@@ -205,6 +219,50 @@ enum Fill {
     Carries32(Lin, Lin),
     MulLow(Lin, Lin),
     MulHigh(Lin, Lin),
+    /// The carries of several sums, one for each of these ranges of bits, of which nothing goes from one to the next. A sum may be of the one before it, so all are worked out as many times as they are.
+    Sums {
+        a: Lin,
+        b: Lin,
+        carry_in: Lin,
+        ranges: Vec<(u32, u32)>,
+    },
+    /// Whatever fits, by the prover's own reckoning.
+    Found(Vec<Lin>, fn(&[u64]) -> u64),
+    /// Half of a product in GF(2^128). A number is two words, the lower one first.
+    FieldLow([Lin; 4]),
+    FieldHigh([Lin; 4]),
+}
+
+impl Fill {
+    fn lins_mut(&mut self) -> Vec<&mut Lin> {
+        match self {
+            Fill::Input(_) => vec![],
+            Fill::Copy(a) => vec![a],
+            Fill::And(a, b)
+            | Fill::Carries32(a, b)
+            | Fill::MulLow(a, b)
+            | Fill::MulHigh(a, b) => vec![a, b],
+            Fill::Carries {
+                a,
+                b,
+                carry_in,
+                arithmetic,
+            } => [a, b, carry_in].into_iter().chain(arithmetic).collect(),
+            Fill::FieldLow(all) | Fill::FieldHigh(all) => all.iter_mut().collect(),
+            Fill::Sums { a, b, carry_in, .. } => vec![a, b, carry_in],
+            Fill::Found(from, _) => from.iter_mut().collect(),
+        }
+    }
+}
+
+/// A number of GF(2^128) from its two words.
+pub fn field(lo: u64, hi: u64) -> B128 {
+    B128::from(lo as u128 | (hi as u128) << 64)
+}
+/// And the words of a number.
+pub fn halves(x: B128) -> [u64; 2] {
+    let x = u128::from(x);
+    [x as u64, (x >> 64) as u64]
 }
 
 /// Tuples that a row pushes to the bus or pulls from it.
@@ -218,16 +276,25 @@ pub struct Flush {
     pub words: Vec<Lin>,
 }
 
+/// What a pinned word is called until `finish` says where it lies.
+const PINNED: u32 = 1 << 24;
+
 #[derive(Clone, Debug, Default)]
 pub struct Chip {
     pub name: &'static str,
     fills: Vec<Fill>,
+    /// Words that don't depend on a run: their columns are committed to by themselves, and whoever checks a proof has the root. They lie after all others, from a multiple of a power of two on that
+    /// they fit into. What is between is nothing, and weighs nothing in any claim.
+    n_pinned: usize,
+    pinned_at: usize,
     pub n_inputs: usize,
     /// The inputs of a row that says nothing.
     idle: Vec<u64>,
     ands: Vec<[Lin; 3]>,
     zeros: Vec<Lin>,
     muls: Vec<[Lin; 4]>,
+    /// Two factors and their product in GF(2^128).
+    fields: Vec<[Lin; 6]>,
     pub flushes: Vec<Flush>,
 }
 
@@ -252,6 +319,38 @@ impl Chip {
     }
     pub fn input(&mut self) -> Lin {
         self.input_or(0)
+    }
+
+    /// A word that whoever checks a proof has pinned. A chip that has some needs `finish`.
+    pub fn pinned(&mut self) -> Lin {
+        assert_eq!(self.pinned_at, 0, "a finished chip");
+        self.n_pinned += 1;
+        Lin::word(PINNED + self.n_pinned as u32 - 1)
+    }
+
+    /// Says where the pinned words lie, when all words are there.
+    pub fn finish(mut self) -> Self {
+        assert!(self.pinned_at == 0 && self.n_pinned > 0 && !self.fills.is_empty());
+        self.pinned_at = (self.fills.len()).next_multiple_of(self.n_pinned.next_power_of_two());
+        let at = self.pinned_at as u32;
+        let mut fills = std::mem::take(&mut self.fills);
+        let mut flushes = std::mem::take(&mut self.flushes);
+        let all = self.lins_mut();
+        let all = all.chain(fills.iter_mut().flat_map(Fill::lins_mut));
+        let all = all.chain(flushes.iter_mut().flat_map(|f| f.words.iter_mut().chain([&mut f.on])));
+        for t in all.flat_map(|l| &mut l.terms).filter(|t| t.word >= PINNED) {
+            t.word = t.word - PINNED + at;
+        }
+        (self.fills, self.flushes) = (fills, flushes);
+        self
+    }
+    /// How many pinned words there are, and where they begin.
+    pub fn pinned_words(&self) -> (usize, usize) {
+        (self.n_pinned, self.pinned_at)
+    }
+    /// Words that a proof commits to.
+    pub fn n_committed(&self) -> usize {
+        self.fills.len()
     }
 
     /// The same as `a`, as one word.
@@ -318,12 +417,49 @@ impl Chip {
         (c, into)
     }
 
+    /// Several sums in one word, each in a range of bits that begins at one of `starts` and ends where the next begins. `of` gives `a`, `b` and the carries in (bits at `starts`) by the word that this
+    /// returns, which has the carries out of every bit: so a sum may be of the ones before it.
+    pub fn sums(&mut self, starts: &[u32], of: impl FnOnce(&Lin) -> [Lin; 3]) -> Lin {
+        assert!(starts[0] == 0 && starts.is_sorted());
+        let c = Lin::word(self.fills.len() as u32);
+        let [a, b, carry_in] = of(&c);
+        let ends = starts[1..].iter().copied().chain([64]);
+        let ranges: Vec<_> = starts.iter().copied().zip(ends).collect();
+        let mut into = &c.shl(1) ^ &carry_in;
+        for (start, _) in &ranges[1..] {
+            // Not what the range below carries out
+            into = &into ^ &c.bit_at(*start as usize - 1, *start as usize);
+        }
+        self.ands.push([&a ^ &into, &b ^ &into, &c ^ &into]);
+        self.commit(Fill::Sums {
+            a,
+            b,
+            carry_in,
+            ranges,
+        })
+    }
+
+    /// A word that the prover works out from others, and that constraints have to bind as if it were free.
+    pub fn found(&mut self, from: Vec<Lin>, f: fn(&[u64]) -> u64) -> Lin {
+        self.commit(Fill::Found(from, f))
+    }
+
     pub fn mul(&mut self, a: &Lin, b: &Lin) -> (Lin, Lin) {
         let lo = self.commit(Fill::MulLow(a.clone(), b.clone()));
         let hi = self.commit(Fill::MulHigh(a.clone(), b.clone()));
         self.muls
             .push([a.clone(), b.clone(), lo.clone(), hi.clone()]);
         (lo, hi)
+    }
+
+    /// A product in GF(2^128).
+    pub fn mul_field(&mut self, a: &[Lin; 2], b: &[Lin; 2]) -> [Lin; 2] {
+        let all = [&a[0], &a[1], &b[0], &b[1]].map(Lin::clone);
+        let lo = self.commit(Fill::FieldLow(all.clone()));
+        let hi = self.commit(Fill::FieldHigh(all.clone()));
+        let [a, b, c, d] = all;
+        self.fields.push([a, b, c, d, lo.clone(), hi.clone()]);
+        [lo, hi]
     }
 
     /// A word is 0 or all ones.
@@ -341,8 +477,9 @@ impl Chip {
         });
     }
 
+    /// All words of a row, with the pinned ones.
     pub fn n_words(&self) -> usize {
-        self.fills.len()
+        self.fills.len().max(self.pinned_at + self.n_pinned)
     }
     pub fn n_ands(&self) -> usize {
         self.ands.len()
@@ -358,12 +495,21 @@ impl Chip {
         }
     }
 
+    fn lins_mut(&mut self) -> impl Iterator<Item = &mut Lin> {
+        self.ands
+            .iter_mut()
+            .flatten()
+            .chain(&mut self.zeros)
+            .chain(self.muls.iter_mut().flatten())
+            .chain(self.fields.iter_mut().flatten())
+    }
     fn lins(&self) -> impl Iterator<Item = &Lin> {
         self.ands
             .iter()
             .flatten()
             .chain(&self.zeros)
             .chain(self.muls.iter().flatten())
+            .chain(self.fields.iter().flatten())
     }
 
     fn constants(&self) -> Vec<Word> {
@@ -411,7 +557,11 @@ impl Chip {
                 .iter()
                 .map(|m| ImulConstraint(m.each_ref().map(operand)))
                 .collect(),
-            bmul_constraints: vec![],
+            bmul_constraints: self
+                .fields
+                .iter()
+                .map(|m| BmulConstraint(m.each_ref().map(operand)))
+                .collect(),
             constants: constants.clone(),
         };
         cs.validate()
@@ -421,6 +571,23 @@ impl Chip {
 
     /// Fills `2^log_rows` rows. `inputs` has the inputs of one row after the other, and the rows after them say nothing.
     pub fn fill(&self, inputs: &[u64], log_rows: usize) -> Columns {
+        self.fill_pinned(&[], inputs, log_rows)
+    }
+
+    /// The columns of the pinned words, from those of one row after the other. The rows after them have zeros.
+    pub fn fill_pins(&self, pinned: &[u64], log_rows: usize) -> Vec<u64> {
+        let n = self.n_pinned;
+        assert!(pinned.len() <= n << log_rows && (n == 0 || pinned.len().is_multiple_of(n)));
+        let mut out = vec![0; n << log_rows];
+        for (row, words) in pinned.chunks(n.max(1)).enumerate() {
+            (words.iter().enumerate()).for_each(|(w, x)| out[(w << log_rows) + row] = *x);
+        }
+        out
+    }
+
+    /// `pinned`: the same for the pinned words.
+    pub fn fill_pinned(&self, pinned: &[u64], inputs: &[u64], log_rows: usize) -> Columns {
+        assert!(self.n_pinned == 0 || self.pinned_at > 0, "finish it first");
         let rows = 1usize << log_rows;
         assert!(
             inputs.len().is_multiple_of(self.n_inputs) && inputs.len() / self.n_inputs <= rows,
@@ -429,6 +596,8 @@ impl Chip {
             inputs.len()
         );
         let mut words = vec![0u64; self.n_words() << log_rows];
+        words[self.pinned_at << log_rows..][..self.n_pinned << log_rows]
+            .copy_from_slice(&self.fill_pins(pinned, log_rows));
         struct Shared(*mut u64);
         // SAFETY: each task writes and reads only its own rows.
         unsafe impl Sync for Shared {}
@@ -489,6 +658,43 @@ impl Chip {
                             out[i] = (a[i] & b[i]) | ((a[i] | b[i]) & !sum);
                         }
                     }
+                    Fill::Sums {
+                        a: x,
+                        b: y,
+                        carry_in,
+                        ranges,
+                    } => {
+                        // The operands may read this very column, so nothing else holds on to it here
+                        let own = unsafe { shared.0.add((w << log_rows) + first) };
+                        for _ in ranges {
+                            eval(x, &mut a[..n]);
+                            eval(y, &mut b[..n]);
+                            eval(carry_in, &mut c[..n]);
+                            for i in 0..n {
+                                k[i] = ranges.iter().fold(0, |all, (start, end)| {
+                                    let width = end - start;
+                                    let part =
+                                        |w: u64| w >> start << (64 - width) >> (64 - width);
+                                    let (x, y) = (part(a[i]), part(b[i]));
+                                    let sum = x.wrapping_add(y).wrapping_add(part(c[i]) & 1);
+                                    all | ((x & y) | ((x | y) & !sum)) << start
+                                });
+                            }
+                            // SAFETY: as for `out`, which isn't used in this arm.
+                            unsafe { std::ptr::copy_nonoverlapping(k.as_ptr(), own, n) };
+                        }
+                    }
+                    Fill::Found(from, f) => {
+                        let mut of = vec![0; from.len() * n];
+                        for (l, to) in from.iter().zip(of.chunks_mut(n)) {
+                            eval(l, to);
+                        }
+                        let mut args = vec![0; from.len()];
+                        for i in 0..n {
+                            (args.iter_mut().zip(of.chunks(n))).for_each(|(a, all)| *a = all[i]);
+                            out[i] = f(&args);
+                        }
+                    }
                     Fill::MulLow(x, y) | Fill::MulHigh(x, y) => {
                         eval(x, &mut a[..n]);
                         eval(y, &mut b[..n]);
@@ -499,6 +705,15 @@ impl Chip {
                         };
                         for i in 0..n {
                             out[i] = ((a[i] as u128 * b[i] as u128) >> shift) as u64;
+                        }
+                    }
+                    Fill::FieldLow(factors) | Fill::FieldHigh(factors) => {
+                        let high = matches!(fill, Fill::FieldHigh(_)) as usize;
+                        for (l, to) in factors.iter().zip([&mut a, &mut b, &mut c, &mut k]) {
+                            eval(l, &mut to[..n]);
+                        }
+                        for i in 0..n {
+                            out[i] = halves(field(a[i], b[i]) * field(c[i], k[i]))[high];
                         }
                     }
                 }
@@ -536,8 +751,32 @@ impl Chip {
                     return Err(format!("{}: row {row} breaks mul {i}", self.name));
                 }
             }
+            for (i, m) in self.fields.iter().enumerate() {
+                let [a, b, c, d, lo, hi] = m.each_ref().map(at);
+                if field(a, b) * field(c, d) != field(lo, hi) {
+                    return Err(format!("{}: row {row} breaks field mul {i}", self.name));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// How many bits of its constraints a row breaks. For tests that look for a way around them.
+    pub fn broken_bits(&self, columns: &Columns, row: usize) -> u32 {
+        let at = |l: &Lin| columns.eval(l, row);
+        let ands = self.ands.iter().map(|[a, b, c]| at(a) & at(b) ^ at(c));
+        let muls = self.muls.iter().map(|[a, b, lo, hi]| {
+            let all = at(a) as u128 * at(b) as u128;
+            (all as u64 ^ at(lo)) | ((all >> 64) as u64 ^ at(hi))
+        });
+        let fields = self.fields.iter().map(|m| {
+            let [a, b, c, d, lo, hi] = m.each_ref().map(at);
+            let of = halves(field(a, b) * field(c, d));
+            (of[0] ^ lo) | (of[1] ^ hi)
+        });
+        let zeros = self.zeros.iter().map(at);
+        let all = ands.chain(muls).chain(fields).chain(zeros);
+        all.map(u64::count_ones).sum()
     }
 
     pub fn table<'a>(&self, columns: &'a Columns) -> ValueTable<&'a [Word]> {

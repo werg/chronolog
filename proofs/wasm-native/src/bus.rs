@@ -9,6 +9,8 @@
 //! All tuple columns of a side lie in one multilinear, the longest first, and what is left over is one. The argument ends in one evaluation of each side at a common point. Its low coordinates are a
 //! point over a chip's rows, so per chip one fold of the committed table over its rows and one small sumcheck lead to an evaluation of what was committed.
 
+use std::collections::BTreeMap;
+
 use binius_alloc::{Allocator, VecLike};
 use binius_field::{Field, PackedField, WideMul, arithmetic_traits::InvertOrZero, field::FieldOps};
 use binius_ip::{MultilinearEvalClaim, channel::IPVerifierChannel, prodcheck};
@@ -78,7 +80,7 @@ pub fn leftovers(
     chips: &[(&Chip, &crate::chip::Columns)],
     boundary: &Boundary,
 ) -> Vec<(u64, Vec<u64>, i64)> {
-    let mut all = std::collections::BTreeMap::new();
+    let mut all = BTreeMap::new();
     let mut add = |push: bool, tag: u64, words: Vec<u64>| {
         *all.entry((tag, words)).or_insert(0) += if push { 1 } else { -1 };
     };
@@ -115,9 +117,17 @@ pub fn n_gammas(chips: &[(&Chip, usize)]) -> usize {
         .unwrap_or(0)
 }
 
+/// Bits of a row, as a power of two.
+fn log_bits(chip: &Chip) -> usize {
+    (chip.n_words() * 64)
+        .next_power_of_two()
+        .max(128)
+        .ilog2() as usize
+}
+
 /// Which bits of the committed words a claim adds up, and with what weight: `weights[word * 64 + bit]`. Also what doesn't depend on the witness.
 fn weights(chip: &Chip, scales: &[Vec<B128>; 2], gammas: &[B128]) -> (Vec<B128>, B128) {
-    let mut out = vec![B128::ZERO; (chip.n_words() * 64).next_power_of_two().max(128)];
+    let mut out = vec![B128::ZERO; 1 << log_bits(chip)];
     let mut fixed = B128::ZERO;
     for (push, scales) in [true, false].into_iter().zip(scales) {
         for (f, scale) in side(chip, push).zip(scales) {
@@ -142,7 +152,7 @@ fn weights(chip: &Chip, scales: &[Vec<B128>; 2], gammas: &[B128]) -> (Vec<B128>,
 }
 
 /// `eq` of an aligned block's index and the high coordinates.
-fn block_eq<E: FieldOps>(at: usize, log_block: usize, point: &[E]) -> E {
+pub fn block_eq<E: FieldOps>(at: usize, log_block: usize, point: &[E]) -> E {
     (log_block..point.len())
         .map(|k| {
             if at >> k & 1 == 1 {
@@ -182,25 +192,73 @@ fn power<E: FieldOps>(base: &E, n: usize) -> E {
 }
 
 /// The weight of every flush of a chip in the claims on both sides.
-fn scales(
+fn scales<E: FieldOps>(
     stack: &Stack,
     chip: usize,
     log_rows: usize,
-    point: &[B128],
-    lambda: B128,
-) -> [Vec<B128>; 2] {
-    [B128::ONE, lambda]
+    point: &[E],
+    lambda: &E,
+) -> [Vec<E>; 2] {
+    [E::one(), lambda.clone()]
         .into_iter()
         .enumerate()
         .map(|(s, by)| {
             stack.at[s][chip]
                 .iter()
-                .map(|at| block_eq(*at, log_rows, point) * by)
+                .map(|at| block_eq(*at, log_rows, point) * by.clone())
                 .collect()
         })
         .collect::<Vec<_>>()
         .try_into()
-        .expect("two sides")
+        .unwrap_or_else(|_| unreachable!("two sides"))
+}
+
+/// What `weights` come to at a point, without all of them: the verifier's way.
+fn weight_at<E: FieldOps<Scalar = B128> + From<B128>>(
+    chip: &Chip,
+    scales: &[Vec<E>; 2],
+    gammas: &[E],
+    point: &[E],
+) -> (E, E) {
+    let (bits, words) = point.split_at(6);
+    let (bits, words) = (
+        eq_ind_partial_eval_scalars(bits),
+        eq_ind_partial_eval_scalars(words),
+    );
+    // By how a word is shifted: where each of its bits goes to
+    let mut moved: BTreeMap<[usize; 2], E> = BTreeMap::new();
+    let (mut sum, mut fixed) = (E::zero(), E::zero());
+    for (push, scales) in [true, false].into_iter().zip(scales) {
+        for (f, scale) in side(chip, push).zip(scales) {
+            let (mut here, mut constant) = (E::zero(), E::zero());
+            for (j, l) in std::iter::once(&f.on).chain(&f.words).enumerate() {
+                let mut part = E::zero();
+                for t in &l.terms {
+                    let shifted = moved.entry(t.shifts.map(|s| s.index())).or_insert_with(|| {
+                        let to = |bit: usize| {
+                            t.shifts[1]
+                                .apply(t.shifts[0].apply(binius_core::Word(1 << bit)))
+                                .0
+                        };
+                        let each = bits.iter().enumerate().filter(|(bit, _)| to(*bit) != 0);
+                        each.map(|(bit, e)| e.clone() * E::from(elem(to(bit))))
+                            .sum()
+                    });
+                    part += words[t.word as usize].clone() * shifted.clone();
+                }
+                let by = if j == 0 {
+                    gammas[0].clone() * E::from(elem(f.tag))
+                } else {
+                    gammas[j].clone()
+                };
+                here += by.clone() * part;
+                constant += by * E::from(elem(l.constant));
+            }
+            sum += scale.clone() * here;
+            fixed += scale.clone() * constant;
+        }
+    }
+    (sum, fixed)
 }
 
 /// Whether all shards together with the boundary push what they pull. `ratios` has what each shard's pulled tuples come to, over its pushed ones. A tuple of zeros is worth `beta`: rows that say nothing
@@ -232,21 +290,14 @@ pub fn balanced(
 }
 
 /// What the claim at the point is made of beside the witness: the tuples' beta, constants, and the ones that no tuple covers.
-fn known_rest(
-    scales: &[[Vec<B128>; 2]],
-    fixed: impl Iterator<Item = B128>,
-    beta: B128,
-    lambda: B128,
-) -> B128 {
-    B128::ONE
-        + lambda
-        + scales
-            .iter()
-            .flatten()
-            .flatten()
-            .map(|s| *s * (beta - B128::ONE))
-            .sum::<B128>()
-        + fixed.sum::<B128>()
+fn known_rest<E: FieldOps>(
+    scales: &[[Vec<E>; 2]],
+    fixed: impl Iterator<Item = E>,
+    beta: &E,
+    lambda: &E,
+) -> E {
+    let tuples = scales.iter().flatten().flatten().cloned().sum::<E>();
+    E::one() + lambda.clone() + tuples * (beta.clone() - E::one()) + fixed.sum::<E>()
 }
 
 /// Values that follow from the program, what a run shows, and the random numbers. The prover says them in the open, and the verifier computes them outside of the argument: what proves a proof (for
@@ -260,8 +311,11 @@ pub struct Known<E> {
     pub claimed: Vec<E>,
 }
 
-impl Known<B128> {
-    pub fn check(&self, chips: &[(&Chip, usize)]) -> Result<(), Error> {
+impl<E: FieldOps<Scalar = B128> + From<B128>> Known<E> {
+    pub fn check<C>(&self, chips: &[(&Chip, usize)], channel: &mut C) -> Result<(), Error>
+    where
+        C: IPVerifierChannel<B128, Elem = E>,
+    {
         let stack = Stack::new(chips);
         let mut drawn = self.drawn.as_slice();
         let mut take = |n: usize| {
@@ -269,35 +323,21 @@ impl Known<B128> {
             drawn = b;
             a
         };
-        let beta = take(1)[0];
+        let beta = &take(1)[0];
         let gammas = take(n_gammas(chips));
         let point = take(stack.log_len);
-        let lambda = take(1)[0];
-        let scales: Vec<_> = chips
-            .iter()
-            .enumerate()
-            .map(|(i, (_, n))| scales(&stack, i, *n, point, lambda))
-            .collect();
-        let weights: Vec<_> = chips
-            .iter()
-            .zip(&scales)
-            .map(|((c, _), s)| weights(c, s, gammas))
-            .collect();
-        let mut values = vec![known_rest(
-            &scales,
-            weights.iter().map(|w| w.1),
-            beta,
-            lambda,
-        )];
-        for (w, _) in &weights {
-            let eq = eq_ind_partial_eval_scalars(take(w.len().ilog2() as usize));
-            values.push(w.iter().zip(eq).map(|(w, e)| *w * e).sum());
+        let lambda = &take(1)[0];
+        let mut all_scales = vec![];
+        let mut fixed = vec![];
+        for (i, (chip, n)) in chips.iter().enumerate() {
+            let scales = scales(&stack, i, *n, point, lambda);
+            let (weight, constant) = weight_at(chip, &scales, gammas, take(log_bits(chip)));
+            channel.assert_zero(weight - self.claimed[1 + i].clone())?;
+            all_scales.push(scales);
+            fixed.push(constant);
         }
-        if values == self.claimed {
-            Ok(())
-        } else {
-            Err("the proof is not about this program and this output".into())
-        }
+        let rest = known_rest(&all_scales, fixed.into_iter(), beta, lambda);
+        Ok(channel.assert_zero(rest - self.claimed[0].clone())?)
     }
 }
 
@@ -374,7 +414,7 @@ where
     let scales: Vec<_> = chips
         .iter()
         .enumerate()
-        .map(|(i, (_, n))| scales(&stack, i, *n, point, lambda))
+        .map(|(i, (_, n))| scales(&stack, i, *n, point, &lambda))
         .collect();
     // One claim per chip on what its tuples add up to at the point
     let folded: Vec<_> = chips
@@ -390,8 +430,8 @@ where
     channel.send_public_claim(known_rest(
         &scales,
         folded.iter().map(|f| f.2),
-        beta,
-        lambda,
+        &beta,
+        &lambda,
     ));
     for (weights, bits, _) in &folded {
         channel.send_one(weights.iter().zip(bits).map(|(w, b)| *w * *b).sum());
@@ -486,11 +526,7 @@ where
     };
     for (i, mut sum) in sums.into_iter().enumerate() {
         let mut challenges = vec![];
-        for _ in 0..(chips[i].0.n_words() * 64)
-            .next_power_of_two()
-            .max(128)
-            .ilog2()
-        {
+        for _ in 0..log_bits(chips[i].0) {
             let [one, infinity] = channel.recv_array()?;
             let r = channel.sample();
             // The value at 0 is what the sum leaves for it

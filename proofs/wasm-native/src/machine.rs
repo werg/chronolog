@@ -9,6 +9,7 @@ use rand::CryptoRng;
 use crate::{
     bus::Boundary,
     chip::{Chip, Columns, Lin},
+    float,
 };
 
 /// What a tuple is about.
@@ -306,6 +307,24 @@ fn chip(class: Class) -> Chip {
             m.c.assert_eq(&less.shr(63), &m.on);
             let v = m.c.and(&m.k[0], &(&q ^ &r));
             m.d(&(&v ^ &r))
+        }
+        FSum => {
+            // Constant: which sum, by `float::sum`. The prover brings along how it comes about
+            let mut m = Cpu::new(class, "float sum", 1);
+            let (a, b) = (m.a(), m.b());
+            let found = m.c.input_or(float::find_sum(0, 0, 0));
+            let k = m.k[0].clone();
+            let v = float::sum(&mut m.c, &a, &b, &k, &found);
+            m.d(&v)
+        }
+        FMul => {
+            // Constant: a product, a quotient or a root, by `float::product`
+            let mut m = Cpu::new(class, "float product", 1);
+            let (a, b) = (m.a(), m.b());
+            let found = float::find_product(0, 0, 0).map(|v| m.c.input_or(v));
+            let k = m.k[0].clone();
+            let v = float::product(&mut m.c, &a, &b, &k, &found);
+            m.d(&v)
         }
         Mov => {
             let mut m = Cpu::new(class, "mov", 0);
@@ -1339,6 +1358,17 @@ impl Runs for Program {
                     let (q, r) = (a[0] / b[0], a[0] % b[0]);
                     let d = m.write(slot(i.d), now + 2, if k0 != 0 { q } else { r });
                     row!(class, [k0], a, b, [q, r], d);
+                }
+                Class::FSum | Class::FMul => {
+                    let (a, b) = (m.read(slot(i.a), now), m.read(slot(i.b), now + 1));
+                    let (x, y) = (a[0], b[0]);
+                    if i.class == Class::FSum {
+                        let d = m.write(slot(i.d), now + 2, float::sum_of(x, y, k0));
+                        row!(class, [k0], a, b, [float::find_sum(x, y, k0)], d);
+                    } else {
+                        let d = m.write(slot(i.d), now + 2, float::product_of(x, y, k0));
+                        row!(class, [k0], a, b, float::find_product(x, y, k0), d);
+                    }
                 }
                 Class::Mov => {
                     let a = m.read(slot(i.a), now);
