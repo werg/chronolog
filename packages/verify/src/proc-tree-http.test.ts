@@ -673,3 +673,59 @@ describe('proc-tree exchanges through /dev/http', () => {
     }
   })
 })
+
+describe('a job that watches the drive (inotify)', () => {
+  type Row = ProcessRow & { readonly watching?: { readonly drive: string; readonly paths: readonly string[] }; readonly waitReason: string; readonly step: number }
+  const watch = (path: string) => `(drop (call $watch (local.get $m) '${path}' (i32.const 0xfce)))`
+  const watcher = program(`(local.set $m ${$('watcher', 0)}) ${watch('/mnt/a')} (call $file '/mnt/a/own') (loop $l ${$('events', '(local.get $m)')} (br $l))`)
+
+  it('wakes for what another writes there, by whoever sees it and as often as they say so, the same on every replica', async context => {
+    const { app, get, send, submitOnly, sync, reopen } = await fixture(context, watcher), row = async (pid = 'a') => await get(pid) as Row
+    const vfs = async (command: string, args: Record<string, JsonValue>) => {
+      const op = await app.submit({ updates: [{ topic: 'vfs', input: { command, arguments: args } }] })
+      await sync()
+      expect(await provisionally(op.materialized())).toMatchObject({ outcome: 'accepted' })
+    }
+    const wake = async (args: Record<string, JsonValue> = {}) => { expect(await send('step', { wake: 'drive', ...args })).toMatchObject({ outcome: 'accepted' }) }
+    const OWN = `1 256 0 own${'\0'.repeat(13)};1 2 0 own${'\0'.repeat(13)};1 8 0 own${'\0'.repeat(13)};`
+    await vfs('mkdir', { path: '/a' })
+    expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
+    const waiting = await row()
+    expect(waiting).toMatchObject({ status: 'waiting', waitReason: 'input', stdout: OWN, watching: { paths: ['/mnt/a'] } })
+    // The drive has what it wrote itself by now, of which it hears nothing more
+    await wake()
+    const settled = await row()
+    expect(settled).toMatchObject({ status: 'waiting', stdout: OWN, step: waiting.step + 1 })
+    // It has seen that drive, and no other
+    await wake()
+    expect(await row()).toEqual(settled)
+    expect(await send('step', {})).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:input_pending' })
+    expect(await send('step', { wake: 'tea' })).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:invalid_wake' })
+
+    await vfs('writeFile', { path: '/a/new', base64: 'YQ==' })
+    const wakes = [await submitOnly('step', { wake: 'drive' }), await submitOnly('step', { wake: 'drive' })]
+    await sync()
+    for (const op of wakes) expect(await provisionally(op.materialized())).toMatchObject({ outcome: 'accepted' })
+    const told = await row(), NEW = `1 256 0 new${'\0'.repeat(13)};1 8 0 new${'\0'.repeat(13)};`
+    expect(told).toMatchObject({ status: 'waiting', stdout: OWN + NEW, step: settled.step + 1 })
+    expect(told.watching!.drive).not.toBe(settled.watching!.drive)
+
+    // A copy goes on watching for itself
+    expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
+    const parent = await row()
+    await vfs('writeFile', { path: '/a/own', base64: 'Yg==' })
+    await wake({ pid: 'b' })
+    expect((await row('b')).stdout).toBe(`${OWN}${NEW}1 2 0 own${'\0'.repeat(13)};1 8 0 own${'\0'.repeat(13)};`)
+    expect(await row()).toEqual(parent)
+    expect(await send('signal', { signal: 'SIGKILL' })).toMatchObject({ outcome: 'accepted' })
+    const killed = await row()
+    expect(killed).not.toHaveProperty('watching')
+    await wake()
+    expect(await row()).toEqual(killed)
+    for (const mode of ['execute', 'trust'] as const) {
+      const cold = await reopen(mode)
+      expect(await cold.query('procs', { query: 'tree', arguments: {} })).toEqual(await app.query('procs', { query: 'tree', arguments: {} }))
+      expect(await cold.query('procs', { query: 'get', arguments: { pid: 'b' } })).toEqual(await row('b'))
+    }
+  })
+})

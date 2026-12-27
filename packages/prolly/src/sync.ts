@@ -414,18 +414,7 @@ export function prollyValueHashesSync(
   options: { readonly partition?: CasPartition | 'any'; readonly onMissingCas?: (hashes: readonly string[]) => never } = {},
 ): readonly (string | null)[] {
   const partition = options.partition ?? 'any'
-  const load = (hashes: readonly string[]): readonly (ProllyLeafNode | ProllyBranchNode)[] => {
-    const found = hashes.map(hash => store.getSyncView(hash, partition)), missing = hashes.filter((_, i) => found[i] === null)
-    if (missing.length > 0) {
-      options.onMissingCas?.(missing)
-      throw new ProllyMissingNodeError(missing[0]!, 'node')
-    }
-    return found.map((node, i) => {
-      const decoded = decodeProllyNodeCached(store, hashes[i]!, node!)
-      if (decoded.kind === 'root') throw new CasContentInvalidError(`PROLLY_UNEXPECTED_ROOT_NODE: ${hashes[i]!}`)
-      return decoded
-    })
-  }
+  const load = (hashes: readonly string[]) => loadNodesSync(store, hashes, partition, options.onMissingCas)
   const { onMissingCas } = options
   const header = getProllyRootInfoSync(store, root, { partition, ...(onMissingCas === undefined ? {} : { onMissingCas: hash => onMissingCas([hash]) }) })
   const out = new Array<string | null>(keys.length).fill(null)
@@ -458,6 +447,67 @@ export function prollyValueHashesSync(
     for (const i of wanted) out[i] = leaf.entries[findEntryIndex(leaf.entries, storageKeys[i]!)]?.valueHash ?? null
   }
   return out
+}
+
+export interface ProllyRangeNodesOptions {
+  readonly partition?: CasPartition | 'any'
+  readonly start: Uint8Array
+  readonly end?: Uint8Array
+  /** Every leaf of the range, not the highest nodes that lie in it. */
+  readonly leaves?: boolean
+  /** Hears of all nodes of a level that are missing at once. */
+  readonly onMissingCas?: (hashes: readonly string[]) => never
+}
+
+/**
+ * The hashes of the nodes that hold the range of an `'order-keyed'` tree, in its order: the highest ones that lie in it, and at its edges the leaves that
+ * reach beyond. Two trees with the same nodes there hold the same there, and O(log N) nodes are read to see that.
+ */
+export function prollyRangeNodesSync(store: ContentAddressedStore, root: string, options: ProllyRangeNodesOptions): readonly string[] {
+  const { partition = 'any', start, end, leaves = false, onMissingCas } = options
+  const header = getProllyRootInfoSync(store, root, { partition, ...(onMissingCas === undefined ? {} : { onMissingCas: hash => onMissingCas([hash]) }) })
+  if (header.keyMode !== 'order-keyed') throw new CasContentInvalidError('PROLLY_RANGE_REQUIRES_ORDER_KEYED')
+  if (header.count === 0) return []
+  // `open`: it is to be looked into. The root of the nodes may hold keys on both sides
+  let nodes: { readonly hash: string; readonly open: boolean; readonly after: Uint8Array | null }[] = [{ hash: header.nodeCasHash, open: true, after: null }]
+  for (let level = header.height; level > 0; level--) {
+    const branches = loadNodesSync(store, nodes.filter(({ open }) => open).map(({ hash }) => hash), partition, onMissingCas)[Symbol.iterator]()
+    nodes = nodes.flatMap(node => {
+      if (!node.open) return [node]
+      const branch = branches.next().value
+      if (branch?.kind !== 'branch' || branch.level !== level) throw new CasContentInvalidError(`PROLLY_CORRUPT_LEVEL: expected branch at ${level}`)
+      let { after } = node
+      return branch.children.flatMap(({ casHash, maxKey }) => {
+        const before = after
+        after = maxKey
+        if (compareBytes(maxKey, start) < 0 || (before !== null && end !== undefined && compareBytes(before, end) >= 0)) return []
+        const within = before !== null && compareBytes(before, start) >= 0 && (end === undefined || compareBytes(maxKey, end) < 0)
+        return [{ hash: casHash, open: leaves || !within, after: before }]
+      })
+    })
+  }
+  return nodes.map(({ hash }) => hash)
+}
+
+/** The entries of leaves by their hashes, as `prollyRangeNodesSync` gives them. */
+export function prollyLeafEntriesSync(store: ContentAddressedStore, hashes: readonly string[], options: Pick<ProllyRangeNodesOptions, 'partition' | 'onMissingCas'> = {}): readonly (readonly ProllyLeafEntry[])[] {
+  return loadNodesSync(store, hashes, options.partition ?? 'any', options.onMissingCas).map(node => {
+    if (node.kind !== 'leaf') throw new CasContentInvalidError('PROLLY_CORRUPT_LEVEL: expected leaf at 0')
+    return node.entries
+  })
+}
+
+function loadNodesSync(store: ContentAddressedStore, hashes: readonly string[], partition: CasPartition | 'any', onMissingCas?: (hashes: readonly string[]) => never): readonly (ProllyLeafNode | ProllyBranchNode)[] {
+  const found = hashes.map(hash => store.getSyncView(hash, partition)), missing = hashes.filter((_, i) => found[i] === null)
+  if (missing.length > 0) {
+    onMissingCas?.(missing)
+    throw new ProllyMissingNodeError(missing[0]!, 'node')
+  }
+  return found.map((node, i) => {
+    const decoded = decodeProllyNodeCached(store, hashes[i]!, node!)
+    if (decoded.kind === 'root') throw new CasContentInvalidError(`PROLLY_UNEXPECTED_ROOT_NODE: ${hashes[i]!}`)
+    return decoded
+  })
 }
 
 interface PointEdit {

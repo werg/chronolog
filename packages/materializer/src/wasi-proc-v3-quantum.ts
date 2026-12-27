@@ -11,6 +11,8 @@ import {
   DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
   type OutsideWait, type PipeBytes, type PipeEnd, type ProcessEnd, type ProcessScheduleState, type StoredBytes,
 } from './process-schedule.js'
+import { IN_CLOSE_WRITE, watchedCalls, type StoredWatches } from './wasi-watch.js'
+import { WatchedDrive, watchContents, type StoredWatchedDrive, type Watching } from './wasi-watch-drive.js'
 import { exchangeContents, type ExchangeAnswer, type ListedExchange, type StoredExchanges } from './wasi-exchange.js'
 import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, randomBlocks, randomBytes, readDevice } from './wasi-devices.js'
 import { ICANON, ECHO, postOutput, rawTermios, Terminal, TOSTOP, type StoredTerminal } from './wasi-tty.js'
@@ -279,6 +281,8 @@ interface StoredWasiHostState {
   readonly endpoints?: StoredEndpoints
   /** Its exchanges with the outside, once there was one. */
   readonly exchanges?: StoredExchanges
+  /** What its processes watch, once one did, and what they have seen of the drive there. */
+  readonly watches?: StoredWatches & { readonly drive?: StoredWatchedDrive }
   /** Of a job of one process: its `StoredJobProcess.caught` and `pending`. */
   readonly caught?: string
   readonly pending?: readonly number[]
@@ -294,7 +298,7 @@ interface StoredWasiHostState {
 
 /** Whether every file `state` keeps has its content among the checkpoint's `links`, or is opened again where it is. */
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
-  const { refs, bodies } = exchangeContents(state.exchanges)
+  const asked = exchangeContents(state.exchanges), watched = watchContents(state.watches), refs = [...asked.refs, ...watched.refs], bodies = [...asked.bodies, ...watched.bodies]
   if (!refs.every(ref => CAS_REF_RE.test(ref) && links.has(parseCasRef(ref))) || !bodies.every(body => isStoredContent(body, links))) return false
   return Object.values(state.modes ?? {}).every(isFileMode) && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
     [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
@@ -479,6 +483,8 @@ export interface WasiProcV3QuantumOutput {
   readonly leader?: { readonly exitCode: number; readonly signal?: number }
   /** What it asks of the outside, and waits for answers to (docs/PROC_HTTP.md). */
   readonly exchanges?: readonly ListedExchange[]
+  /** What the job waits to hear of the drive (`WatchedDrive`). */
+  readonly watching?: Watching
   /** The processes of a job of several. */
   readonly processes?: readonly { readonly pid: number; readonly ppid: number; readonly name: string; readonly state: 'ready' | 'waiting' | 'stopped'; readonly fuelUsed: string }[]
   readonly openFds?: readonly number[]
@@ -1611,6 +1617,8 @@ type TopicAnswer = { readonly value?: JsonValue; readonly error?: string }
 interface QuantumVfsReads {
   readonly entries: Record<string, string | null>
   readonly dirs: Record<string, string>
+  /** What the drive's tree has at and below paths that are watched (`vfsRegionDigest`). */
+  trees?: Record<string, string>
   readonly log: QuantumLogRead[]
   users?: Record<string, string>
   pure: boolean
@@ -2117,6 +2125,7 @@ function buildQuantumWasiHost(init: {
   let stdinNonblock = init.state.stdinNonblock === true
 
   const net = new LocalNetwork()
+  net.opened = () => liveFds()
   // The terminal that the job is at. One without a stored mode starts in the mode the spawner chose (`raw`), and input arrives
   // through the mode in force when it is delivered. A job without a terminal has its signals by this too
   const outside = new Terminal({
@@ -2447,8 +2456,11 @@ function buildQuantumWasiHost(init: {
   const changedPaths = (): number => otherPaths + quantumWritten.size + quantumDeleted.size + quantumDirs.size + quantumModes.size + quantumTimes.size
   const atPhaseStart = (sub: string): boolean => !sealedGone.has(sub) && (sealedPresent.has(sub) || (treeRoot === null
     ? Object.hasOwn(init.state.overlayFiles, sub) || (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null))
+  /** Every path of the drive that the step has changed, as it is called now. */
+  const changedNames = new Set<string>()
   /** Call after a change to the drive: a step that has enough of them stops at the program's next stop. */
-  const pathChanged = (): void => {
+  const pathChanged = (sub: string): void => {
+    changedNames.add(sub)
     if (changedEnough || changedPaths() < init.pathLimit) return
     changedEnough = true
     stopNext()
@@ -2462,7 +2474,7 @@ function buildQuantumWasiHost(init: {
     quantumWritten.delete(sub)
     if (atPhaseStart(sub)) quantumDeleted.add(sub)
     flushedPaths.delete(sub)
-    pathChanged()
+    pathChanged(sub)
   }
   /** Files named as libraries that were staged by reference: one written inline, or in pages (over 16 MiB), is built when it is loaded. */
   const libraries = new Set<string>()
@@ -2571,10 +2583,10 @@ function buildQuantumWasiHost(init: {
    * The path a call names, or the errno, as in a one-shot run: a path written as a directory's
    * (`new/`) names no file, and `slashed` answers in place of that.
    */
-  const resolveRel = (dirFd: number, ptr: number, len: number, slashed?: (full: string) => string | number): string | number => {
+  const resolveRel = (dirFd: number, ptr: number, len: number, slashed?: (full: string) => string | number, paid = false): string | number => {
     const base = baseDirectory(me.ext.table.files, dirFd)
     if (base === undefined) return 28
-    chargeCall(len >>> 0)
+    if (!paid) chargeCall(len >>> 0)
     const rel = readStr(ptr, len)
     if (rel === '') return 44
     const left = leaveDirectories(rel.startsWith('/') ? rel : (base.path === '/' ? `/${rel}` : `${base.path}/${rel}`), before => {
@@ -2664,7 +2676,7 @@ function buildQuantumWasiHost(init: {
     modes.set(sub, mode)
     // A file that is not on the drive yet goes there with it
     if (!overlay.has(sub) || quantumWritten.has(sub) || flushedPaths.has(sub)) quantumModes.add(sub)
-    pathChanged()
+    pathChanged(sub)
     return 0
   }
   const setTime = (full: string, time: bigint, flags: number): number => {
@@ -2687,7 +2699,7 @@ function buildQuantumWasiHost(init: {
     for (const fd of liveFds()) if (fd.path === full && fd.dirty) flush(fd)
     times.set(sub, String(mtimeNs))
     quantumTimes.add(sub)
-    pathChanged()
+    pathChanged(sub)
     return 0
   }
   /** A FIFO at `full`, where nothing is: 0 or the errno. */
@@ -2750,7 +2762,7 @@ function buildQuantumWasiHost(init: {
     if (!removedDirs.has(sub)) quantumDeleted.delete(sub)
     if (treeRoot === null) flushedPaths.add(sub)
     entry.dirty = false
-    pathChanged()
+    pathChanged(sub)
     return 0
   }
   const syncFd = (fd: number): number => {
@@ -2779,6 +2791,12 @@ function buildQuantumWasiHost(init: {
   function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
     table.schedule = schedule
     return new WasiExt(table, {
+      watched(dirFd, ptr, len) {
+        const path = resolveRel(dirFd, ptr, len)
+        if (typeof path === 'number') return path
+        const kind = kindAt(path)
+        return kind === undefined ? ERRNO_NOTCAPABLE : { path, kind }
+      },
       memory: u8, dataView: dv, charge, flush, nextSignal, exchanges: { file: emptyFile, room: init.tmpCap },
       terminal: file => tty !== undefined && isStdio(file) ? outside : undefined,
       write(file, offset, bytes) {
@@ -2894,6 +2912,15 @@ function buildQuantumWasiHost(init: {
     if (typeof bytes === 'number') throw new DynamicLinkError(`${full}: input/output error`)
     return bytes
   }
+  /** What a checkpoint keeps of what is watched. */
+  function keptWatches(): NonNullable<StoredWasiHostState['watches']> {
+    const list = net.watches.snapshot(keepBytes, content => { stateLinks.add(parseCasRef('ref' in content ? content.ref : content.pageRoot)) })
+    const drive = watchedDrive.keep({
+      moves, changed: changedNames, by: () => init.intentId, now: sub => stat(sub)?.kind ?? null, before: lookup, save: keepBytes,
+      node(nodes) { stateBlobs.push(nodes) }, link: hash => { stateLinks.add(hash) },
+    })
+    return { ...list, ...(drive === undefined ? {} : { drive }) }
+  }
   function addProcess(pid: number, launch: ProcessLaunch, table: ExtDescriptors<QuantumFd>, name = (launch.args[0] ?? '').slice(0, 256)): HostProcess {
     const proc: HostProcess = {
       pid, name, guest: new ResidentGuestMemory(), fuel: restoring, turnStart: 0n, usedBefore: 0n, taken: 0, stopNext: () => undefined, asksSignals: false, takesEvents: false,
@@ -2907,6 +2934,11 @@ function buildQuantumWasiHost(init: {
   if (init.state.exchanges !== undefined) net.exchanges.restore(init.state.exchanges, body => keptFile(body, pageStore), schedule)
   if ([...net.endpoints.values()].some(({ exchange }) => exchange !== undefined && !net.exchanges.has(exchange))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
   if (init.forked) net.exchanges.forked(schedule)
+  const bytesOf = (content: StoredContent): Uint8Array => keptFile(content, pageStore).bytes(), keepBytes = (bytes: Uint8Array): StoredContent => saveContent(PagedFile.over(bytes, pageStore))
+  if (init.state.watches !== undefined) net.watches.restore(init.state.watches, bytesOf, schedule, path => tmpSub(path) !== null || stripMnt(path) === null || allowed(path))
+  if ([...net.endpoints.values()].some(({ watch }) => watch !== undefined && !net.watches.has(watch))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+  const watchedDrive = new WatchedDrive(net.watches, { cas, partition, treeRoot, reads }, init.state.watches?.drive, bytesOf)
+  watchedDrive.look()
   for (const [fd, exclusive] of init.state.locks ?? []) {
     const holder = open.get(fd)
     if (holder !== undefined) net.locks.held.set(holder, exclusive)
@@ -3519,7 +3551,7 @@ function buildQuantumWasiHost(init: {
       quantumDirs.add(sub)
       times.set(sub, String(nextTime()))
       deleted.delete(sub)
-      pathChanged()
+      pathChanged(sub)
       return 0
     },
     path_unlink_file: (dirFd: number, pathPtr: number, pathLen: number) => {
@@ -3583,7 +3615,7 @@ function buildQuantumWasiHost(init: {
         quantumDeleted.add(sub)
         removedDirs.add(sub)
       }
-      pathChanged()
+      pathChanged(sub)
       return 0
     },
     // A rename never crosses between `/tmp` and the drive (EXDEV: the caller copies). On the drive, a
@@ -3659,10 +3691,11 @@ function buildQuantumWasiHost(init: {
         // Each entry leaves its old path and takes the new one
         otherPaths += 2 * (1 + below)
         moves.push({ from: fromSub, to: toSub })
-        for (const paths of [overlay, deleted, overlayDirs, linked, linkedDirs, flushedPaths, modes, times, readFiles, sealedPresent, sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(paths, fromSub, toSub)
+        for (const paths of [overlay, deleted, overlayDirs, linked, linkedDirs, flushedPaths, modes, times, readFiles, sealedPresent, sealedGone, changedNames] as (Map<string, unknown> | Set<string>)[]) moveKeys(paths, fromSub, toSub)
         detachFds(to)
         moveFds(from, to)
-        pathChanged()
+        changedNames.add(fromSub)
+        pathChanged(toSub)
         return 0
       }
       const file = driveFile(fromSub, src), timed = quantumTimes.has(fromSub), mode = modes.get(fromSub) ?? (overlay.has(fromSub) ? undefined : src.mode ?? FILE_MODE)
@@ -3679,6 +3712,7 @@ function buildQuantumWasiHost(init: {
       deleted.delete(toSub)
       linked.delete(toSub)
       if (treeRoot === null) flushedPaths.add(toSub)
+      changedNames.add(toSub)
       moveFds(from, to)
       return 0
     },
@@ -3863,24 +3897,34 @@ function buildQuantumWasiHost(init: {
       else break
     }
     // A directory removed earlier in the step is made again
-    const makeDir = (p: string) => { if (!linkedDirs.has(p) && stat(p) === null) otherPaths++; linkedDirs.add(p); deleted.delete(p) }
+    const makeDir = (p: string) => {
+      const made = !linkedDirs.has(p) && stat(p) === null
+      if (made) otherPaths++
+      linkedDirs.add(p)
+      deleted.delete(p)
+      changedNames.add(p)
+      if (made) net.watches.created(mountPath(p), true)
+    }
     for (const p of missing) makeDir(p)
     const group = links.push(base) - 1
     for (const file of files) {
       const target = `${base}/${file.path}`
       for (let at = target.indexOf('/', base.length + 1); at > 0; at = target.indexOf('/', at + 1)) makeDir(target.slice(0, at))
+      const full = mountPath(target)
+      if (net.watches.any && stat(target) === null) net.watches.created(full, false)
       overlay.delete(target)
       forget(target)
       quantumWritten.delete(target)
       deleted.delete(target)
       flushedPaths.delete(target)
-      const full = mountPath(target)
       detachFds(full)
+      changedNames.add(target)
       linked.set(target, { ref: casRef(file.hash), size: file.size, group })
+      net.watches.tell(full, IN_CLOSE_WRITE)
     }
     otherPaths += files.length
     if (skip + files.length < all.length) otherPaths = Math.max(otherPaths, init.pathLimit)
-    pathChanged()
+    pathChanged(base)
     const left = all.length - skip - files.length
     return { value: { files: files.length, ...(left > 0 ? { left } : {}) } }
   }
@@ -3984,15 +4028,19 @@ function buildQuantumWasiHost(init: {
     },
   }
 
+  const watched = {
+    watches: net.watches, kind: kindAt, file: (fd: number) => me.ext.table.files.get(fd), word: (ptr: number) => dv().getUint32(ptr >>> 0, true),
+    at: (dirFd: number, ptr: number, len: number) => resolveRel(dirFd, ptr, len, full => full, true),
+  }
   /**
    * The host calls of a process with the descriptors of `ext`. What a program passed and cannot be used,
    * and content that contradicts itself, is its call's answer, as in a one-shot run.
    */
   function callsOf(ext: WasiExt<QuantumFd>): WebAssembly.Imports {
     return {
-      wasi_snapshot_preview1: refusingCalls(answering(wasi), refused),
+      wasi_snapshot_preview1: refusingCalls(answering(watchedCalls(wasi, watched)), refused),
       chronolog_proc: refusingCalls(chronologProc, error => { refused(error); return -2 }),
-      wasi_ext: { ...refusingCalls(answering({ ...ext.imports, ...posixStat, fork }), refused), 
+      wasi_ext: { ...refusingCalls(answering({ ...ext.imports, ...posixStat, fork }), refused), ...watchedCalls({
         path_chmod: (dirFd: number, ptr: number, len: number, mode: number) => {
           const full = resolveRel(dirFd, ptr, len, full => full)
           return typeof full === 'number' ? full : setMode(full, mode >>> 0)
@@ -4006,7 +4054,8 @@ function buildQuantumWasiHost(init: {
           const entry = me.ext.table.files.get(fd), fifo = me.ext.fifoPath(fd)
           if (fifo !== undefined) return setMode(fifo, mode >>> 0)
           return entry === undefined ? 8 : mode >>> 0 > 0o777 ? 28 : entry.detached ? 0 : setMode(entry.path, mode)
-        } },
+        },
+      }, watched) },
     }
   }
 
@@ -4034,6 +4083,7 @@ function buildQuantumWasiHost(init: {
     signals.child(pid, parent)
     me.ext.table.closeHandles()
     processes.delete(pid)
+    for (const file of new Set(me.ext.table.files.values())) net.dropped(file)
     // As a later step has it
     for (const { ext: { table } } of processes.values()) if (table.ppid === pid) table.ppid = 0
     for (let i = inbox.length - 1; i >= 0; i--) if (inbox[i]!.kind === 'signal' && (inbox[i]!.to ?? 1) === pid) inbox.splice(i, 1)
@@ -4191,6 +4241,7 @@ function buildQuantumWasiHost(init: {
       const proc = addProcess(pid, launch, table)
       Object.assign(proc, { nextFd: was.nextFd, rngCounter: was.rngCounter, pending: was.pending, replaced: true })
       me = proc
+      for (const file of new Set(was.ext.table.files.values())) if (!kept.has(file)) net.dropped(file)
       signals.hangUps()
     },
     replaced: (pid: number): boolean => processes.get(pid)?.replaced === true,
@@ -4301,6 +4352,7 @@ function buildQuantumWasiHost(init: {
         ...(extUsed && !several ? { ext: one!.ext ?? { handles: [], mappings: [] }, aliases } : {}),
         ...(net.endpoints.size > 0 ? { endpoints } : {}),
         ...(net.exchanges.used ? { exchanges: net.exchanges.snapshot(saveContent, blob => { stateBlobs.push(blob) }, hash => { stateLinks.add(hash) }) } : {}),
+        ...(net.watches.used ? { watches: keptWatches() } : {}),
         ...(locks.length > 0 ? { locks } : {}),
         ...(!several && nextPid > 2 ? { nextPid } : {}),
         ...(!several && since !== undefined ? { pollSince: since } : {}),
@@ -4314,6 +4366,8 @@ function buildQuantumWasiHost(init: {
       }
       return { state, processes: several ? parts : undefined, requests: Object.fromEntries([...requests].filter(([id]) => asked.has(id)).sort(([a], [b]) => a < b ? -1 : 1)) }
     },
+    /** What of the drive the job wants to hear of while it waits; undefined where nobody does. */
+    watching: () => schedule.outside().some(({ outside }) => outside.news === true) ? watchedDrive.watching() : undefined,
     stateContent: () => ({ blobs: stateBlobs, links: stateLinks }),
     flushChronologWrites: (blobs: StagedContent[]) => { chronologFs?.flushWrites(blobs) },
     stagedCommands: (source: readonly StagedContent[]) => {
@@ -5793,7 +5847,7 @@ async function runStep(
   const snapshot = host?.snapshotState(live.get(1)?.result !== undefined), content = host?.stateContent()
   const staged = host?.stagedCommands([]), commands = staged?.commands ?? []
   const waiting = host === null ? { waitReason: 'quantum' as const, waitTimeoutMs: null } : waitOf(host.schedule, options.timeMs ?? 0, id => host.requestOf(id))
-  const exchanges = host?.net.exchanges.listed(host.schedule) ?? []
+  const exchanges = host?.net.exchanges.listed(host.schedule) ?? [], watching = host?.watching()
   const plain = snapshot?.processes === undefined
   let checkpointRoot: string, memoryRoot: string | undefined, park: () => void
 
@@ -5805,7 +5859,7 @@ async function runStep(
     })
     // A small step that read nothing and wrote nothing outside itself is noted instead of saved. What decides is
     // the step alone, never what this device holds: every device gives the same checkpoint.
-    const nothingRead = Object.keys(reads.entries).length === 0 && Object.keys(reads.dirs).length === 0 && reads.log.length === 0
+    const nothingRead = Object.keys(reads.entries).length === 0 && Object.keys(reads.dirs).length === 0 && reads.trees === undefined && reads.log.length === 0
     let note: Uint8Array | undefined
     if (saved !== undefined && wasPlain && opened === 1 && proc.resident && host !== null && nothingRead && commands.length === 0 && Object.keys(host.writes).length === 0 &&
         quantum.save !== true && quantum.forks === undefined && waiting.httpRequest === undefined && host.schedule.nextPid === (state?.nextPid ?? 2) &&
@@ -5881,6 +5935,7 @@ async function runStep(
     ...(quantum.inspect === true && host !== null && host.schedule.live(1) ? { openFds: host.openFds() } : {}),
     ...waiting,
     ...(exchanges.length === 0 ? {} : { exchanges }),
+    ...(watching === undefined ? {} : { watching }),
     ...(leader === undefined ? {} : { leader: { exitCode: leader.exitCode, ...(leader.signal === undefined ? {} : { signal: leader.signal }) } }),
     ...(plain ? {} : { processes: host!.list().slice(0, MAX_LISTED_PROCESSES).map(p => ({ ...p, fuelUsed: nodes.get(p.pid)?.used ?? '0' })) }),
     checkpointRoot,
@@ -5908,7 +5963,7 @@ function waitOf(schedule: ProcessSchedule, timeMs: number, requestOf: (id: strin
   const request = id === undefined ? undefined : requestOf(id), httpRequest = request === undefined ? {} : { httpRequest: request }
   if (schedule.ready.length > 0) return { waitReason: 'quantum', waitTimeoutMs: null, ...httpRequest }
   if (id !== undefined && waits.every(({ http }) => http !== undefined)) return { waitReason: `http:${id}`, waitTimeoutMs: null, ...httpRequest }
-  const until = Math.min(...waits.map(wait => wait.until ?? Infinity)), others = waits.filter(({ fed, stdin }) => fed !== true || stdin === true)
+  const until = Math.min(...waits.map(wait => wait.until ?? Infinity)), others = waits.filter(({ fed, news, stdin }) => (fed !== true && news !== true) || stdin === true)
   return {
     // Those that wait for each other go on when a signal comes. What a job asks of the outside is in `exchanges`
     waitReason: until !== Infinity || others.length === 0 || others.some(({ event }) => event === true) ? 'input' : 'stdin',

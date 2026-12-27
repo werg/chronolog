@@ -65,6 +65,8 @@ export interface OutsideWait {
   readonly event?: true
   /** What comes by a pipe that is written to from outside (`feed`): a schedule says so by itself. */
   readonly fed?: true
+  /** The same where nobody has been asked for it, and it may never come (`feed` with `news`). */
+  readonly news?: true
 }
 
 export type Wait =
@@ -133,7 +135,7 @@ interface Pipe {
   chunks: PipeBytes[]
   length: number
   /** Who writes to it is outside the job. */
-  fed: boolean
+  fed: boolean | 'news'
   /** The processes that hold each end. */
   readonly read: Set<number>
   readonly write: Set<number>
@@ -387,8 +389,8 @@ export class ProcessSchedule {
   /** What of a wait is for something outside the job. */
   #outsideOf(wait: Wait | null): OutsideWait | undefined {
     if (wait === null || wait.kind === 'child') return undefined
-    const fed = wait.kind === 'pipe' && wait.ends.some(at => at.end === 'read' && this.#pipes.get(at.pipe)?.fed === true)
-    return fed ? { ...wait.outside, fed } : wait.outside
+    const fed = wait.kind === 'pipe' ? wait.ends.map(at => at.end === 'read' && this.#pipes.get(at.pipe)?.fed) : [], [answers, news] = [fed.includes(true), fed.includes('news')]
+    return answers || news ? { ...wait.outside, ...(answers ? { fed: true } : {}), ...(news ? { news: true } : {}) } : wait.outside
   }
   /** The threads that wait for something outside the job, by their IDs. */
   outside(): { readonly pid: number; readonly tid: number; readonly outside: OutsideWait }[] {
@@ -776,9 +778,9 @@ export class ProcessSchedule {
   }
   /**
    * What is written to `pipe` comes from outside the job, by `put` between two steps: who waits to read it waits for that. A checkpoint does not say so:
-   * who restores it has to.
+   * who restores it has to. `news`: nobody has asked for it, so a job whose first process has ended does not go on for it alone.
    */
-  feed(pipe: number, fed: boolean): void { this.#pipes.get(pipe)!.fed = fed }
+  feed(pipe: number, fed: boolean | 'news'): void { this.#pipes.get(pipe)!.fed = fed }
   /** Puts in what `mayWrite` allowed. The bytes are the pipe's from here on. */
   put(pipe: number, bytes: PipeBytes): void {
     if (bytes.byteLength === 0) return

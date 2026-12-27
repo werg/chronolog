@@ -484,6 +484,18 @@ and files with modes and times.
   A run that opens or lists a terminal, stops a process or calls `waitpid` with 2, 8 or a group cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
 - **HTTP.** `/dev/http`, where there are pseudo-terminals, is an [exchange with the outside](PROC_HTTP.md#exchanges-through-devhttp): a program writes a request to it and
   reads the answer as it comes, as from a socket. One-shot runs reach nobody, and proofs refuse it.
+- <a id="watching-files"></a>**Watching files.** inotify, where there are pseudo-terminals (elsewhere `NOSYS`), for files on the drive and in `/tmp`.
+  `watch_open(flags, out fd)` makes the descriptor; flag 4 is `NONBLOCK`, others are `INVAL`. `watch_add(fd, dirfd, path, len, mask, out wd)` watches a file or directory, which it finds as
+  `path_open` does, with Linux's `IN_*` bits, `IN_ONLYDIR`, `IN_DONT_FOLLOW`, `IN_MASK_ADD`, `IN_MASK_CREATE` and `IN_ONESHOT`. A path watched already keeps its `wd`; none is used again. `watch_remove(fd, wd)` ends
+  a watch with `IN_IGNORED`. A `read` gives as many whole records as fit: `i32 wd`, `u32 mask`, `u32 cookie`, `u32 len` and the name, padded with zeros to a multiple of 16. If the first does not fit it is `INVAL`. The descriptor
+  works with `poll`, `dup2`, `fork`, spawn actions and `SCM_RIGHTS`; a write is `BADF`.
+  What the job's programs do is told at once, in the order of their turns; an event equal to the last unread one is dropped, as on Linux. One descriptor holds 16,384 events, and after them one
+  `IN_Q_OVERFLOW` with `wd` -1. A job has 20,000 watches (`NOSPC`).
+  What others do to the drive a long-running job [hears of in its steps](#a-long-running-job). A new file of theirs is `IN_CREATE` and `IN_CLOSE_WRITE`, new content
+  `IN_MODIFY` and `IN_CLOSE_WRITE`, another mode or time `IN_ATTRIB`, a rename `IN_MOVED_FROM` and `IN_MOVED_TO` with one cookie, and one from or to a place that nobody watches
+  `IN_DELETE` or `IN_CREATE`. Several changes between two looks are told as one.
+  Otherwise than on Linux, `IN_DELETE_SELF` and `IN_IGNORED` come when the name goes, also while the file is open, and nothing is told of a file without a name (as with `IN_EXCL_UNLINK`).
+  A run that watches cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
 - **Deep calls.** A program's calls nest up to 65,536 units of depth ([the rules](WASM_RULES.md#3-weighted-call-depth)), about as many as in
@@ -1227,6 +1239,12 @@ processes take the same turns, and the job gives the same output and fuel, howev
   with the code of the first.
 - **HTTP exchanges.** `exchanges` in the process's record has the requests made through [`/dev/http`](PROC_HTTP.md#exchanges-through-devhttp) that wait for their answers, whatever the job waits for. A checkpoint
   names the blobs of an answer that are not read yet, and copies none.
+- **Changes by others.** A job in which a process waits to hear of [files that it watches](#watching-files) says so in its record: `watching: { drive, paths }`, with the root of the
+  drive that its last step saw, and up to 64 paths. `/mnt/a/` stands for all below it, `/mnt/a` for itself and what is in it. Whoever sees that the drive has another root than `drive`, and something else at one of the
+  paths, sends `step { pid, wake: 'drive' }`. The command needs no fence: it may come late, twice or from several devices, and changes nothing once the job has seen that drive.
+  Each step looks at the drive as it begins, woken or not. It has the leaves of the drive's tree that it saw last, and reads only those with
+  another hash: among thousands of watched directories a changed file costs one leaf. What the job wrote itself is known by the step's operation ID (`opId`) in the entries and is not told twice. The root
+  changes with it, though, so a device that does not compare the paths may make one step for nothing. A read set names what was compared by a digest for each part of the drive (`trees`).
 - **Terminal and signals.** The processes share the job's terminal. A signal to the job, and Ctrl-C typed at the terminal, go to the
   process group in its foreground: that of the first process, with all that is born into it, until `tty_set_group` puts another there. Each
   takes it at its next boundary. One that [stops or continues](#job-control) does so when it comes, between two steps. The first process leads the terminal's
@@ -1249,7 +1267,8 @@ processes take the same turns, and the job gives the same output and fuel, howev
 The bounded model [ProcessSchedule](../specs/tla/ProcessSchedule.tla) checks that no byte of a pipe is lost or made up, that
 nobody waits for what is there already, that a stopped process does not run and its parent hears of it, that a process that ended holds nothing, that fuel limits end the right ones, and that a
 step's end within a turn lets no other process go first. Tests: `wasi-proc-v3-jobs.test.ts`, `wasi-proc-v3-pty.test.ts`, `process-schedule.test.ts`, `proc-tree-children.test.ts` and
-`proc-tree-pipes.test.ts`.
+`proc-tree-pipes.test.ts`. [ProcWatch](../specs/tla/ProcWatch.tla) checks that a job hears of each change by others once and of none of its own as theirs, and that none is lost
+between a look at the drive and the wait after it, whenever and however often it is woken. Tests: `wasi-watch.test.ts`, `wasi-watch-drive.test.ts` and `proc-tree-http.test.ts`.
 
 ### Who may use a process
 

@@ -1,6 +1,6 @@
-import { perfCount, bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
+import { perfCount, bytesToBase64, bytesToHex, decodeUtf8, joinBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeProllyNodeCached } from '@chronolog/prolly'
-import { getProllyValueNodeSync, rangeProllyKeysSync } from '@chronolog/prolly/sync'
+import { getProllyValueNodeSync, prollyRangeNodesSync, rangeProllyKeysSync } from '@chronolog/prolly/sync'
 import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
   CasContentInvalidError, casRef, computeBlobDagHash, contentListNodes, MerklePageFile, openBlobDagSync, openContentList, parseCasRef,
@@ -429,6 +429,18 @@ export function recordedRead<T, D extends string | null>(read: () => T, digest: 
   record(digest(found))
   return found
 }
+
+/** The nodes of the drive's tree that hold `path` and all that is below it: every leaf, or as few as say what is there. */
+export function vfsRegionNodes(
+  cas: ContentAddressedStore, treeRoot: string, path: string, leaves: boolean, partition: CasPartition | 'any', onMissing: (hashes: readonly string[]) => never,
+): string[] {
+  const own = utf8(path), below = utf8(path === '/' ? path : `${path}/`), end = nextPrefixEnd(below)!, options = { partition, leaves, onMissingCas: onMissing }
+  // What sorts between a directory and what is in it (`a-b` between `a` and `a/b`) is not of it
+  return [...path === '/' ? [] : prollyRangeNodesSync(cas, treeRoot, { ...options, start: own, end: joinBytes([own, new Uint8Array(1)]) }), ...prollyRangeNodesSync(cas, treeRoot, { ...options, start: below, end })]
+}
+/** What a read set names of `path` and all that is below it: it differs where anything there does. */
+export const vfsRegionDigest = (cas: ContentAddressedStore, treeRoot: string | null, path: string, partition: CasPartition | 'any', onMissing: (hashes: readonly string[]) => never): string =>
+  digestStr(JSON.stringify(treeRoot === null ? [] : vfsRegionNodes(cas, treeRoot, path, false, partition, onMissing)))
 
 /** How many entries stand below `vfsDir`, counted up to `most`. */
 export function countCommittedVfsBelow(

@@ -33,7 +33,7 @@ import { HostFaultError, MissingContentNodesError, MissingDependencyError, Pendi
 import type { FetchMissing } from './derivation-job.js'
 import { loadedReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
+  committedPathOf, listingDigest, vfsRegionDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, SHARED_DIRS, stageDriveFiles, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -42,6 +42,7 @@ import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-u
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
 } from './wasi-held.js'
+import { watchedCalls } from './wasi-watch.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU } from './process-signals.js'
 import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
@@ -154,6 +155,8 @@ export interface WasiProcV3Descriptor {
 export interface WasiProcV3Reads {
   readonly entries: Readonly<Record<string, string | null>>
   readonly dirs: Readonly<Record<string, string>>
+  /** What the drive's tree has at and below the paths that a job watches (`vfsRegionDigest`). */
+  readonly trees?: Readonly<Record<string, string>>
   readonly log: readonly { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
   /** Digests of only the named, UID or wildcard account lookups made by the guest. */
   readonly users?: Readonly<Record<string, string>>
@@ -2031,8 +2034,8 @@ export async function validateWasiProcV3Reads(
   // A run that read more paths than a read set holds names the drive instead (`storedWasiProcV3Reads`)
   const drive = (reads as Partial<WasiProcV3DriveReads>).drive
   if (drive !== undefined) {
-    if (r.entries !== undefined || r.dirs !== undefined || drive !== wasiDriveRoot(context)) return false
-  } else if (!isRecord(r.entries) || !isRecord(r.dirs)) return false
+    if (r.entries !== undefined || r.dirs !== undefined || r.trees !== undefined || drive !== wasiDriveRoot(context)) return false
+  } else if (!isRecord(r.entries) || !isRecord(r.dirs) || (r.trees !== undefined && !isRecord(r.trees))) return false
 
   if (r.users !== undefined) {
     if (!isRecord(r.users)) return false
@@ -2047,11 +2050,13 @@ export async function validateWasiProcV3Reads(
 
   const need = Object.entries(r.entries ?? {})
   const dirs = Object.entries(r.dirs ?? {})
-  if ((need.length > 0 || dirs.length > 0) && treeRoot !== null) {
+  const trees = Object.entries(r.trees ?? {})
+  if ((need.length > 0 || dirs.length > 0 || trees.length > 0) && treeRoot !== null) {
     const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'cas') }
     const checks = function* (): Generator<() => boolean> {
       for (const [vfsPath, expected] of need) yield () => readDigest(() => getCommittedVfsEntry(cas, treeRoot, vfsPath, partition, onMissing), vfsEntryDigest) === expected
       for (const [vfsDir, expected] of dirs) yield () => readDigest(() => getCommittedVfsChildren(cas, treeRoot, vfsDir, partition, onMissing), listingDigest) === expected
+      for (const [path, expected] of trees) yield () => readDigest(() => vfsRegionDigest(cas, treeRoot, path, partition, hashes => { throw new MissingContentNodesError(hashes[0]!, hashes) }), digest => digest) === expected
     }
     const hydrated = new Set<string>()
     // A load goes on with the read it stopped: the drive's root does not change, so a read that
@@ -2071,6 +2076,7 @@ export async function validateWasiProcV3Reads(
     for (const [, expected] of dirs) {
       if (listingDigest([]) !== expected) return false
     }
+    for (const [path, expected] of trees) if (vfsRegionDigest(cas, null, path, partition, () => { throw new Error('unreachable') }) !== expected) return false
   }
 
   for (const item of r.log) {
@@ -2261,7 +2267,7 @@ export const WASI_PROC_V3_READ_SET_LIMITS = Object.freeze({ maxBytes: 65_536 + 1
  * hash of its tree (null: none was mounted). It holds where the drive is the same one, and the log
  * and the accounts answer the same. The hash is no reference: a claim does not bring the drive.
  */
-export type WasiProcV3DriveReads = Omit<WasiProcV3Reads, 'entries' | 'dirs'> & { readonly drive: string | null }
+export type WasiProcV3DriveReads = Omit<WasiProcV3Reads, 'entries' | 'dirs' | 'trees'> & { readonly drive: string | null }
 
 /**
  * `reads` as they are stored: whole, else naming the drive (`WasiProcV3DriveReads`), else, where the
@@ -2274,7 +2280,7 @@ export function storedWasiProcV3Reads(reads: JsonValue, context: JsonValue): Jso
     return true
   }
   if (fits(reads) || !isRecord(reads)) return reads
-  const { entries: _entries, dirs: _dirs, ...rest } = reads
+  const { entries: _entries, dirs: _dirs, trees: _trees, ...rest } = reads
   const drive = { ...rest, drive: wasiDriveRoot(context), pure: false } as JsonValue
   return fits(drive) ? drive : { pure: false }
 }
@@ -2728,6 +2734,10 @@ function buildProcessHost(
     memory: u8, dataView: dv, charge: chargeHost,
     scheduler: turn.scheduler, ...(posixProcesses ? { spawnLimits: POSIX_SPAWN_LIMITS } : {}),
     nextSignal: () => turn.leaves ? 0 : procState.pending.shift() ?? 0,
+    watched(dirFd, ptr, len, follow) {
+      const path = resolveRel(dirFd, ptr, len, follow)
+      return typeof path === 'number' ? path : { path, kind: kindOf(path) }
+    },
     write(file, offset, bytes) {
       return changeFile(file, Math.max(fdSize(file), offset + bytes.length), offset, bytes.length, bytes.length, content => { content.write(offset, bytes) })
     },
@@ -2737,6 +2747,12 @@ function buildProcessHost(
       return { kind: 'file', path: SHARED_MEMORY_PATH, writable: true, append: false, offset: 0, data: new Uint8Array(0), content, detached: true }
     },
   })
+
+  const kindOf = (path: string): string | null => (deviceAt(path) ?? shared.vfs.stat(path))?.kind ?? null
+  const watched = {
+    watches: table.net.watches, kind: kindOf, file: (fd: number) => fds.get(fd), word: (ptr: number) => dv().getUint32(ptr >>> 0, true),
+    at: (dirFd: number, ptr: number, len: number, follow: boolean) => resolveRel(dirFd, ptr, len, follow, full => full),
+  }
 
   /** What the directory at `path` has. */
   const directory = (path: string): ReturnType<DemandVfs['readdir']> => {
@@ -3551,9 +3567,9 @@ function buildProcessHost(
   // What a program passed and cannot be used is its call's answer. Finding that out costs a host call and what was read of it.
   const refused = (error: GuestCallError): number => { chargeHost(error.read); return error.errno }
   const imports: WebAssembly.Imports = {
-    wasi_snapshot_preview1: refusingCalls(answering(wasi), refused),
+    wasi_snapshot_preview1: refusingCalls(answering(watchedCalls(wasi, watched)), refused),
     chronolog_proc: refusingCalls(chronologProc, error => { refused(error); return -2 }),
-    wasi_ext: refusingCalls(answering({ ...ext.imports, ...posixStat, fork: forkCall }), refused),
+    wasi_ext: refusingCalls(answering({ ...ext.imports, ...watchedCalls(posixStat, watched), fork: forkCall }), refused),
     ...(mod.dynamic ? { env: dl.env } : {}),
     ...(mod.stoppable === undefined ? {} : { [PAUSE_MODULE]: { poll, signal: () => 0 } }),
   }
@@ -3776,11 +3792,13 @@ function* runJob(
     proc.state.table.closeHandles()
     schedule.holds(pid, 0)
     schedule.alone(pid)
+    const kept = new Set(table.files.values())
     live.delete(proc)
     proc.away?.end()
     proc.live = proc.frames = proc.image = proc.away = proc.asked = null
     table.schedule = schedule
     procs.set(pid, make(pid, its, launch, budget, table, undefined, proc.state))
+    for (const file of new Set(proc.state.table.files.values())) if (!kept.has(file)) net.dropped(file)
     signals?.hangUps()
   }
 
@@ -3791,6 +3809,7 @@ function* runJob(
     signals?.child(proc.pid, parent)
     proc.state.table.closeHandles()
     procs.delete(proc.pid)
+    for (const file of new Set(proc.state.table.files.values())) net.dropped(file)
     live.delete(proc)
     proc.away?.end()
     proc.live = proc.frames = proc.image = proc.away = proc.asked = null
@@ -4260,10 +4279,12 @@ function* runJob(
     for (const { host } of procs.values()) host.ext.walkHeld(visit, file)
     for (const chunk of schedule.held()) visit.buffer(chunk)
   })
-  shared.opened.push(function* () {
+  const opened = function* (): Generator<OpenFd> {
     for (const { host } of procs.values()) yield* [...host.ext.table.files.values(), ...host.ext.mappedFiles()]
     yield* net.passingFiles<OpenFd>()
-  })
+  }
+  shared.opened.push(opened)
+  net.opened = opened
   try {
     yield* go()
     const { exitCode, signal } = done!

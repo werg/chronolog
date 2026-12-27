@@ -40,7 +40,7 @@ import {
   validateChunkerConfig,
   verifyProllyProof,
 } from './index.js'
-import { createEmptyProllyTreeSync, getProllyEntrySync, mutateProllyTreeSync, rangeProllyEntriesSync } from './sync.js'
+import { createEmptyProllyTreeSync, getProllyEntrySync, mutateProllyTreeSync, prollyLeafEntriesSync, prollyRangeNodesSync, rangeProllyEntriesSync } from './sync.js'
 import type {
   ProllyAbsenceProof,
   ProllyChunkerConfig,
@@ -885,5 +885,32 @@ describe('prollyTreeRoot', () => {
     }
     const late = (all: readonly number[]) => all.slice(-10).reduce((a, b) => a + b)
     expect(late(known) * 2).toBeLessThan(late(decoded))
+  })
+})
+
+describe('the nodes and leaves of a range', () => {
+  const root = (cas: ContentAddressedStore, changes: readonly ProllyMutation[], from = createEmptyProllyTreeSync(cas, { keyMode: 'order-keyed' })) => mutateProllyTreeSync(cas, from, changes)
+  const set = (key: string, value = key): ProllyMutation => ({ type: 'set', key: utf8(key), value: utf8(value) })
+  const all = ['a', 'b', 'c'].flatMap(dir => Array.from({ length: 4000 }, (_, i) => `${dir}/${String(i).padStart(4, '0')}`)), range = { start: utf8('b/'), end: utf8('b0') }
+
+  it('are the same where nothing in it or at its edges changed, and others where something did', () => {
+    const cas = createTestCas(), tree = root(cas, all.map(key => set(key))), nodes = prollyRangeNodesSync(cas, tree, range), leaves = prollyRangeNodesSync(cas, tree, { ...range, leaves: true })
+    expect(nodes.length).toBeLessThan(leaves.length)
+    const keys = prollyLeafEntriesSync(cas, leaves).flat().map(({ storageKey }) => new TextDecoder().decode(storageKey)).filter(key => key.startsWith('b/'))
+    expect(keys).toEqual(all.filter(key => key.startsWith('b/')))
+    for (const elsewhere of [set('a/1000', 'x'), set('c/3000', 'x')]) expect(prollyRangeNodesSync(cas, root(cas, [elsewhere], tree), range)).toEqual(nodes)
+    for (const inside of [set('b/2000', 'x'), set('b/20005'), { type: 'delete', key: utf8('b/0000') }] as const) {
+      const changed = root(cas, [inside], tree)
+      expect(prollyRangeNodesSync(cas, changed, range)).not.toEqual(nodes)
+      expect(prollyRangeNodesSync(cas, changed, { ...range, leaves: true }).filter(leaf => !leaves.includes(leaf)).length).toBeLessThan(4)
+    }
+    expect(prollyRangeNodesSync(cas, root(cas, []), range)).toEqual([])
+  })
+
+  it('name all that a level lacks at once', () => {
+    const cas = createTestCas(), tree = root(cas, all.map(key => set(key))), leaves = prollyRangeNodesSync(cas, tree, { ...range, leaves: true }), empty = createTestCas()
+    const lacks: string[][] = []
+    expect(() => prollyLeafEntriesSync(empty, leaves, { onMissingCas: hashes => { lacks.push([...hashes]); throw new Error('lacks') } })).toThrow('lacks')
+    expect(lacks).toEqual([[...leaves]])
   })
 })

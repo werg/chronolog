@@ -40,6 +40,8 @@ import { getOwn } from '../../../../canonical/src/own-key.ts';
  * - What a job asks of the world outside through `/dev/http` is in `exchanges`, each with how much of its answer has come (`n` parts, `got` bytes of
  *   the body) and how much of that its program has read (`taken`). The owner's device answers them with `deliver { kind: 'http', answers }`, in parts as they come
  *   and whatever else the job does (docs/PROC_HTTP.md).
+ * - A job that waits to hear of changes to the drive says in `watching` which paths (`paths`, one that ends in `/` with all below it) and what tree the drive
+ *   had when it looked (`drive`). Whoever sees another one there sends `step { wake: 'drive' }`. Where the job has seen that tree by then, nothing happens.
  * - A process that waits for an HTTP response names its request (`httpRequest`). Where another
  *   process of its job waits for something else, that is the row's `waitReason`, and the job can be
  *   stepped meanwhile.
@@ -305,6 +307,7 @@ function computeProcRoot(p) {
     waitReason: p.waitReason,
     httpRequest: p.httpRequest,
     ...(p.exchanges ? { exchanges: p.exchanges } : {}),
+    ...(p.watching ? { watching: p.watching } : {}),
     capabilities: p.capabilities,
     ...(p.packages ? { packages: p.packages } : {}),
   }));
@@ -580,7 +583,7 @@ function queueSignal(proc, sig, tx, nowMs) {
 }
 
 function killProc(proc, sig, signo, nowMs) {
-  const { processes, leader, exchanges, ...existing } = proc;
+  const { processes, leader, exchanges, watching, ...existing } = proc;
   const killed = {
     ...existing,
     status: 'killed',
@@ -687,7 +690,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   // Checkpoint rewind restores memory, not the process capability's fuel ledger.
   const fuelUsed = actual > accounted ? actual : accounted;
   if (budget !== undefined && fuelUsed > BigInt(budget)) return { ok: false, code: 'proc:fuel_budget' };
-  const { stdoutBytes, stderrBytes, forked, forks, processes, leader, exchanges, ...kept } = proc;
+  const { stdoutBytes, stderrBytes, forked, forks, processes, leader, exchanges, watching, ...kept } = proc;
   const wholeStdout = typeof out.stdout === 'string' ? wholeBytes(out.stdoutBytes) : stdoutBytes;
   const wholeStderr = typeof out.stderr === 'string' ? wholeBytes(out.stderrBytes) : stderrBytes;
   const next = {
@@ -734,6 +737,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     if (Array.isArray(out.processes)) next.processes = out.processes;
     if (out.leader !== undefined) next.leader = out.leader;
     if (Array.isArray(out.exchanges)) next.exchanges = withWaitingAnswers(out.exchanges, left);
+    if (out.watching !== undefined) next.watching = out.watching;
     next.checkpointRoot = out.checkpointRoot;
     next.nextDeadlineMs = wakeAtMs;
     next.pendingContinuation = {
@@ -946,6 +950,13 @@ export const procTreeComponent = {
       if (!checkPermission(existing.permissions.compute, existing, tx, ctx)) {
         return { ok: false, code: 'proc:compute_denied' };
       }
+      if (input.wake !== undefined) {
+        if (input.wake !== 'drive') return { ok: false, code: 'proc:invalid_wake' };
+        // It may come late, twice or from several devices, so it needs no fence: the job looks once at each drive
+        if (ended(existing) || !existing.watching || existing.watching.drive === (ctx.topic(cur.drive)?.treeRoot ?? null)) {
+          return { ok: true, state, events: [{ type: 'proc.ignored', payload: { pid, kind: 'wake' } }] };
+        }
+      }
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
@@ -962,7 +973,7 @@ export const procTreeComponent = {
         if (proc.waitReason === 'input') {
           proc.inbox = [...proc.inbox, { kind: 'timer', timestampMs: nowMs, deadlineMs: input.deadlineMs }];
         }
-      } else if (proc.status === 'waiting' && proc.inbox.length === 0) {
+      } else if (proc.status === 'waiting' && proc.inbox.length === 0 && input.wake === undefined) {
         return { ok: false, code: 'proc:input_pending' };
       }
       if (input.fence && typeof input.fence === 'object') {
@@ -1099,7 +1110,7 @@ export const procTreeComponent = {
         return { ok: false, code: 'proc:invalid_checkpoint_selector' };
       }
       // The answers to what the process asked for are its own: its copy hears that nobody knows how they ended, in a step of its own
-      const { exchanges, ...alone } = existing;
+      const { exchanges, watching: _watching, ...alone } = existing;
       let source = exchanges ? { ...alone, status: 'yielded', waitReason: null, nextDeadlineMs: null } : existing, here = true;
       if (historical) {
         const records = existing.stepHistory;
@@ -1118,7 +1129,7 @@ export const procTreeComponent = {
             (input.fromCheckpointRoot === undefined || input.fromCheckpointRoot === existing.checkpointRoot)) selected = existing;
         if (!selected) return { ok: false, code: 'proc:unknown_checkpoint' };
         if (selected.step !== existing.step || selected.checkpointRoot !== existing.checkpointRoot) {
-          const { stdoutBytes: _stdout, stdoutDeltaBytes: _delta, stdoutDeltaRef: _ref, processes: _processes, leader: _leader, exchanges: _exchanges, ...past } = existing;
+          const { stdoutBytes: _stdout, stdoutDeltaBytes: _delta, stdoutDeltaRef: _ref, processes: _processes, leader: _leader, exchanges: _exchanges, watching: _seen, ...past } = existing;
           here = false;
           source = { ...past, step: selected.step, checkpointRoot: selected.checkpointRoot, ramRoot: selected.ramRoot,
             frame: selected.frame, stdout: typeof selected.stdout === 'string' ? selected.stdout : '',
@@ -1214,7 +1225,7 @@ export const procTreeComponent = {
         profile: 'wasi-proc-v3',
         drive: cur.drive,
         processCount: Object.keys(cur.procs).length,
-        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'setPermissions', 'vfs', 'tty', 'canvas-frame', 'await_http', 'exchanges', 'timers'],
+        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'setPermissions', 'vfs', 'tty', 'canvas-frame', 'await_http', 'exchanges', 'watching', 'timers'],
         supportsBranchPreview: true,
         supportsContinuations: true,
         supportsCowFork: true,
@@ -1222,7 +1233,7 @@ export const procTreeComponent = {
         supportsExpectedProcess: true,
         commands: {
           spawn: { description: 'Start an ephemeral or resident process with deterministic halt, tty & permission policies' },
-          step: { description: 'Advance a suspended process by one bounded quantum (enforces permissions.compute)' },
+          step: { description: 'Advance a suspended process by one bounded quantum (enforces permissions.compute); `wake: "drive"`: because the drive has changed where it is `watching`' },
           deliver: { description: 'Send stdin or message payload into a suspended process inbox (optional immediate step; `inputAfter`: only right after that input), or parts of the answers of its `exchanges`' },
           resize: { description: 'Resize virtual TTY dimensions (cols, rows) and optionally deliver SIGWINCH + step' },
           signal: { description: 'Send SIGKILL or enqueue a catchable interrupt (SIGINT/SIGTERM/SIGUSR1/SIGHUP/SIGWINCH)' },

@@ -27,6 +27,14 @@ const CALLS = `
   (import "wasi_ext" "tty_info" (func $tty_info (param i32 i32) (result i32)))
   (import "wasi_ext" "tty_size_set" (func $tty_size_set (param i32 i32 i32) (result i32)))
   (import "wasi_ext" "tty_control" (func $tty_control (param i32 i32) (result i32)))
+  (import "wasi_ext" "watch_open" (func $watch_open (param i32 i32) (result i32)))
+  (import "wasi_ext" "watch_add" (func $watch_add (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_ext" "watch_remove" (func $watch_remove (param i32 i32) (result i32)))
+  (import "wasi_ext" "path_chmod" (func $path_chmod (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_create_directory" (func $path_mkdir (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_remove_directory" (func $path_rmdir (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_unlink_file" (func $path_unlink (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_rename" (func $path_rename (param i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_readdir" (func $readdir (param i32 i32 i32 i64 i32) (result i32)))
@@ -73,6 +81,26 @@ const FUNCTIONS = `
     (local.set $rc (call $path_open (i32.const 3) (i32.const 0) (local.get $at) (local.get $n) (i32.const 0) (i64.const 0x1fffffff) (i64.const 0x1fffffff) (local.get $flags) (i32.const 16)))
     (if (local.get $rc) (then (return (i32.sub (i32.const 0) (local.get $rc)))))
     (i32.load (i32.const 16)))
+  ;; Opens to write, and makes it (oflags 1) or empties it (9)
+  (func $openw (param $at i32) (param $n i32) (param $oflags i32) (result i32)
+    (if (call $path_open (i32.const 3) (i32.const 0) (local.get $at) (local.get $n) (local.get $oflags) (i64.const 0x40) (i64.const 0x40) (i32.const 0) (i32.const 16)) (then (unreachable)))
+    (i32.load (i32.const 16)))
+  ;; Writes a file with one byte in it
+  (func $file (param $at i32) (param $n i32) (local $fd i32)
+    (local.set $fd (call $openw (local.get $at) (local.get $n) (i32.const 9))) (drop (call $put (local.get $fd) (i32.const 527) (i32.const 1))) (drop (call $close (local.get $fd))))
+  (func $watcher (param $flags i32) (result i32) (if (call $watch_open (local.get $flags) (i32.const 16)) (then (unreachable))) (i32.load (i32.const 16)))
+  ;; The number of the watch, or an errno below 0
+  (func $watch (param $fd i32) (param $at i32) (param $n i32) (param $mask i32) (result i32) (local $rc i32)
+    (if (local.tee $rc (call $watch_add (local.get $fd) (i32.const 3) (local.get $at) (local.get $n) (local.get $mask) (i32.const 16))) (then (return (i32.sub (i32.const 0) (local.get $rc)))))
+    (i32.load (i32.const 16)))
+  ;; What one read gives: of each event the watch, the mask, the cookie and the name
+  (func $events (param $fd i32) (local $n i32) (local $at i32)
+    (if (i32.lt_s (local.tee $n (call $get (local.get $fd))) (i32.const 0)) (then (call $tell (local.get $n)) (return)))
+    (local.set $at (i32.const 1024)) (local.set $n (i32.add (local.get $n) (i32.const 1024)))
+    (loop $l
+      (call $num (i32.load (local.get $at))) (call $num (i32.load offset=4 (local.get $at))) (call $num (i32.load offset=8 (local.get $at)))
+      (call $say (i32.add (local.get $at) (i32.const 16)) (i32.load offset=12 (local.get $at))) (call $say ';')
+      (br_if $l (i32.lt_u (local.tee $at (i32.add (i32.add (local.get $at) (i32.const 16)) (i32.load offset=12 (local.get $at)))) (local.get $n)))))
   ;; The PID of the child; 0 in the child
   (func $dofork (result i32) (if (call $fork (i32.const 0) (i32.const 32)) (then (unreachable))) (i32.load (i32.const 32)))
   ;; The errno of a wait, and the status where there is one
@@ -122,17 +150,18 @@ export async function oneShot(bytes: Uint8Array, child?: Uint8Array) {
   return output as { stdout?: string; exitCode?: number; signal?: number; rejected?: string }
 }
 
-/** Makes a step of a job. `cold`: on a device that has only the checkpoint. */
-export type Step = ((quantum: Record<string, JsonValue>, cold?: boolean) => Promise<WasiProcV3QuantumOutput>) & { readonly cas: ContentAddressedStore }
+/** Makes a step of a job. `cold`: on a device that has only the checkpoint. `run`: by which operation, with what drive, and who hears what it read. */
+export type Step = ((quantum: Record<string, JsonValue>, cold?: boolean, run?: { readonly context?: JsonValue; readonly intentId?: string; readonly reads?: (reads: JsonValue) => void }) => Promise<WasiProcV3QuantumOutput>) & { readonly cas: ContentAddressedStore }
 export async function job(bytes: Uint8Array): Promise<Step> {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, { allowWasi: true, residency: true, maxMemoryBytes: LIMITS.maxMemoryBytes, stackMemoryBytes: 64 * 1024 }), 'public')
-  return Object.assign(async (quantum: Record<string, JsonValue>, cold = false) => {
+  return Object.assign(async (quantum: Record<string, JsonValue>, cold = false, { context = {}, intentId, reads: hears }: Parameters<Step>[2] & object = {}) => {
     if (cold) clearWarmContinuationInstances()
-    const { output } = await executeWasiProcV3({
-      cas, partition: 'public', context: {}, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, ...LIMITS },
-      inputs: { timeMs: 1_000, quantum: { entry: '_start', argv: ['t'], ...quantum } },
+    const { output, reads } = await executeWasiProcV3({
+      cas, partition: 'public', context, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, ...LIMITS },
+      inputs: { timeMs: 1_000, ...(intentId === undefined ? {} : { intentId }), quantum: { entry: '_start', argv: ['t'], ...quantum } },
     })
+    hears?.(reads as unknown as JsonValue)
     return output as never
   }, { cas })
 }

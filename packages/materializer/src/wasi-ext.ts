@@ -2,6 +2,7 @@ import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import { postOutput, readTtyRecord, Terminal, TOSTOP, TTY_RECORD_BYTES, writeTtyRecord, type StoredTerminal, type TerminalInput } from './wasi-tty.js'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
 import { Exchanges, HTTP_DEVICE, MAX_EXCHANGES, type ExchangeHost } from './wasi-exchange.js'
+import { IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_DONT_FOLLOW, WATCH_NONBLOCK, Watches } from './wasi-watch.js'
 import { MAX_MAPS, SharedMaps, type SharedContent, type SharedMap } from './wasi-shared-maps.js'
 import { SIGNALS_NOT_CAUGHT, SIGHUP, SIGWINCH, type JobSignals } from './process-signals.js'
 import { NEWS_CONTINUED, NEWS_STOPPED, PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, SIGCONT, SIGTTIN, SIGTTOU, type OutsideWait, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
@@ -53,6 +54,8 @@ interface FileDescription {
   /** Where it is open. */
   readonly path: string
   readonly writable: boolean
+  /** Its file has no path any more. */
+  readonly detached?: boolean
   /** A file's content. */
   readonly content?: SharedContent
 }
@@ -140,6 +143,8 @@ interface Endpoint<F = unknown> {
   alone?: number
   /** The exchange with the outside it is, by its number (`Exchanges`). It reads the answer from a pipe. */
   exchange?: number
+  /** The watches it reads the events of, by their number (`Watches`), from a pipe. */
+  watch?: number
 }
 
 /** The two pipes of a pseudo-terminal: from its master to who reads the terminal, and back. */
@@ -195,6 +200,9 @@ export class LocalNetwork {
   /** The terminal that a long-running job is at. */
   outside: Terminal | undefined
   readonly exchanges = new Exchanges()
+  readonly watches = new Watches()
+  /** Every open file that a process of the job has, or that is on its way to one: with the last one of them it is closed. */
+  opened: () => Iterable<unknown> = () => []
   /** The terminals whose masters have been closed, about whom nobody has heard yet (`JobSignals`). */
   readonly hungUp: Terminal[] = []
   nextId = 1
@@ -325,7 +333,7 @@ export class LocalNetwork {
   passingFiles<F>(): F[] { return [...this.passing()].flatMap(fd => 'handle' in fd ? [] : [fd.file as F]) }
 
   walk(visit: HeldVisitor): void {
-    visit.bytes(16 * this.underWay + this.exchanges.held)
+    visit.bytes(16 * this.underWay + this.exchanges.held + this.watches.held)
     for (const ep of this.endpoints.values()) visit.bytes(ENTRY_BYTES + 16 * ep.pending.length + 2 * ((ep.address?.length ?? 0) + (ep.peerAddress?.length ?? 0)))
   }
 
@@ -376,6 +384,7 @@ export class LocalNetwork {
       if (ep.pty !== undefined) ends.push(...this.leaves(ep.pty, ep.master === true))
       const cancelled = ep.exchange === undefined ? undefined : this.exchanges.close(ep.exchange)
       if (cancelled !== undefined) ends.push({ pipe: cancelled, end: 'write' })
+      if (ep.watch !== undefined) ends.push(this.watches.close(ep.watch))
       for (const queued of ep.pending) less.push({ id: queued, kept: true })
       for (const { fds } of ep.passed ?? []) {
         this.underWay -= fds.length
@@ -383,6 +392,13 @@ export class LocalNetwork {
       }
     }
     return ends
+  }
+
+  /** Somebody has one descriptor less of `file`. */
+  dropped(file: FileDescription): void {
+    if (!this.watches.any || file.detached === true || (file.kind !== 'file' && file.kind !== 'dir')) return
+    for (const open of this.opened()) if (open === file) return
+    this.watches.tell(file.path, file.writable && file.kind === 'file' ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE, file.kind === 'dir')
   }
 
   /** The last descriptor of a side of a pseudo-terminal is closed: the ends that nobody keeps any more. */
@@ -451,7 +467,13 @@ export class ExtDescriptors<F extends FileDescription> {
 
   close(fd: number): number {
     const id = this.handles.get(fd)
-    if (id === undefined) return this.files.delete(fd) ? 0 : BADF
+    if (id === undefined) {
+      const file = this.files.get(fd)
+      if (file === undefined) return BADF
+      this.files.delete(fd)
+      this.net.dropped(file)
+      return 0
+    }
     for (const end of this.endsOf(fd)) this.schedule?.close(this.pid, end)
     this.handles.delete(fd)
     this.nonblock.delete(fd)
@@ -569,6 +591,8 @@ interface ExtHost<F extends FileDescription> {
   readonly terminal?: (file: F) => Terminal | undefined
   /** Remove and return the oldest pending catchable signal, or 0. */
   readonly nextSignal?: () => number
+  /** What a path is that is to be watched, or an errno. */
+  readonly watched: (dirFd: number, ptr: number, len: number, follow: boolean) => { readonly path: string; readonly kind: string | null } | number
   /** Of a job whose exchanges reach somebody. Any other run's are `offline`. */
   readonly exchanges?: ExchangeHost
   /** The job this process is one of. */
@@ -680,6 +704,7 @@ export class WasiExt<F extends FileDescription> {
     const pipe = write ? ep.writes : ep.reads
     if (ep.pty !== undefined) return this.throughTerminal(ep, fd, vectors, total, out, write)
     if (ep.exchange !== undefined) return fds.length > 0 ? INVAL : this.exchange(ep, ep.exchange, fd, vectors, total, out, write, flags)
+    if (ep.watch !== undefined) return this.watchTransfer(ep.reads!, ep.watch, fd, vectors, total, out)
     if (ep.alone !== undefined) {
       // One that was opened without waiting for the other side waits here to write, and has nothing to read
       if (write) { const rc = this.met(ep, !this.table.nonblock.has(fd)); if (rc !== 0) return rc }
@@ -718,6 +743,17 @@ export class WasiExt<F extends FileDescription> {
     if (size === 0 && total > 0) return PIPE
     this.put(out, size)
     return 0
+  }
+
+  /** A read of what happened to the files that it watches: whole events, as many as fit. */
+  private watchTransfer(pipe: number, id: number, fd: number, vectors: readonly Uint8Array[], total: number, out: number): number {
+    const { watches } = this.net, wait = !this.table.nonblock.has(fd)
+    if (this.host.scheduler.schedule.state(pipe).length === 0) return this.pipeTransfer(pipe, vectors, total, out, false, wait)
+    const events = watches.whole(id, total)
+    if (events.length === 0) return INVAL
+    const rc = this.pipeTransfer(pipe, vectors, events.length, out, false, wait)
+    if (rc === 0) watches.took(id, events)
+    return rc
   }
 
   /** `transfer` for a side of a pseudo-terminal. */
@@ -1576,6 +1612,43 @@ export class WasiExt<F extends FileDescription> {
         term.take(session, schedule.placeOf(pid)!.group)
       }
       return 0
+    },
+    /** inotify: a descriptor that reads what happens to the files and directories that `watch_add` names (`Watches`). */
+    watch_open: (flags: number, out: number) => {
+      this.host.charge()
+      const { signals, schedule, halts } = this.host.scheduler, { pid } = this.table
+      if (signals === undefined) return NOSYS
+      halts?.('watch_open')
+      if ((flags & ~WATCH_NONBLOCK) !== 0) return INVAL
+      if (!this.valid(out, 4)) return FAULT
+      const fd = this.table.free()
+      if (fd < 0 || this.endpoints.size >= MAX_JOB_ENDPOINTS) return MFILE
+      const pipe = schedule.pipe(pid)
+      schedule.keep({ pipe, end: 'write' })
+      schedule.close(pid, { pipe, end: 'write' })
+      if (this.host.scheduler.outside === true) schedule.feed(pipe, 'news')
+      this.table.handles.set(fd, this.net.create('read', { reads: pipe, watch: this.net.watches.open(pipe, schedule) }).id)
+      if ((flags & WATCH_NONBLOCK) !== 0) this.table.nonblock.add(fd)
+      this.put(out, fd)
+      return 0
+    },
+    watch_add: (fd: number, dirFd: number, ptr: number, len: number, mask: number, out: number) => {
+      this.host.charge(Math.max(0, len))
+      const ep = this.endpoint(fd)
+      if (ep?.watch === undefined) return ep !== undefined || this.table.files.has(fd) ? INVAL : BADF
+      if (!this.valid(ptr, len) || !this.valid(out, 4)) return FAULT
+      const found = this.host.watched(dirFd, ptr, len, (mask & IN_DONT_FOLLOW) === 0)
+      if (typeof found === 'number') return found
+      const wd = this.net.watches.add(ep.watch, found.path, found.kind, mask)
+      if (wd < 0) return -wd
+      this.put(out, wd)
+      return 0
+    },
+    watch_remove: (fd: number, wd: number) => {
+      this.host.charge()
+      const ep = this.endpoint(fd)
+      if (ep?.watch === undefined) return ep !== undefined || this.table.files.has(fd) ? INVAL : BADF
+      return this.net.watches.remove(ep.watch, wd) ? 0 : INVAL
     },
     sock_open: (domain: number, type: number, out: number) => {
       this.host.charge()
