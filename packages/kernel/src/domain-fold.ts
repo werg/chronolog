@@ -649,8 +649,10 @@ export interface Ballot {
 export interface AuthorityOracle {
   /** This device hasn't read the log's rules yet: a name that nothing is bound to here may be a topic. */
   readonly unread?: true
-  /** Whether a binding or the genesis's settings name it exactly, or it is a name of another domain than `domain`: then no template makes it there, and nobody introduces it. */
-  reservedTopic?(name: string, domain: string, position: number): boolean
+  /** The domain that a name is in at `position`. What another domain has nothing here writes: it began since, or hadn't begun yet (docs/ONE_TREE.md). */
+  domainOf?(name: string, position: number): string
+  /** Whether a binding or the genesis's settings name it exactly: then no template makes it, and nobody introduces it. */
+  reservedTopic?(name: string, position: number): boolean
   /**
    * What `author` may do with the reducer of `topic` in `domain` at `position`: whether they hold `introduce` there, whether the log leaves that name
    * free, whether they may replace anybody's (`bind`), and whom what they introduce belongs to. `trusted`: the key speaks for all of that person.
@@ -1176,7 +1178,7 @@ export class DomainFoldEngine {
 
   /** Whether commands to `topic` count only with their author's approval, as far as this engine's bindings say. */
   approves(topic: string): boolean {
-    const hash = this.programAt(topic) ?? this.programAt(templateOf(topic) ?? '') ?? ''
+    const hash = this.programAt(topic) ?? this.programAt(templateOf(topic, this.domain) ?? '') ?? ''
     return (this.#batches.get(hash) ?? this.#programs.get(hash))?.approves === true
   }
 
@@ -1233,7 +1235,7 @@ export class DomainFoldEngine {
 
   /** The program of `topic`, whether it is there or could be made. */
   programAt(topic: string): string | undefined {
-    const own = this.#at.programs.get(topic), template = own === undefined ? templateOf(topic) : undefined
+    const own = this.#at.programs.get(topic), template = own === undefined ? templateOf(topic, this.domain) : undefined
     return template === undefined ? own : this.#at.programs.get(template)
   }
 
@@ -1263,12 +1265,12 @@ export class DomainFoldEngine {
 
   /** The topics whose names fit `template`, in order, whatever bound them. */
   * topicsOf(template: string): Generator<string, undefined> {
-    for (const topic of this.#at.topics.with(template.slice(0, template.indexOf('*')))) if (templateOf(topic) === template) yield topic
+    for (const topic of this.#at.topics.with(template.slice(0, template.indexOf('*')))) if (templateOf(topic, this.domain) === template) yield topic
   }
 
   /** The bound template that makes `topic`, which isn't there yet. */
   instanceTemplate(topic: string): string | undefined {
-    const template = this.hasTopic(topic) ? undefined : templateOf(topic), hash = template === undefined ? undefined : this.#at.programs.get(template)
+    const template = this.hasTopic(topic) ? undefined : templateOf(topic, this.domain), hash = template === undefined ? undefined : this.#at.programs.get(template)
     return hash !== undefined && this.#programs.get(hash)?.instanceCommands?.length ? template : undefined
   }
 
@@ -1788,9 +1790,19 @@ export class DomainFoldEngine {
     return assumed ?? this.#refusedBatch(row, batch)
   }
 
+  /** Why nothing writes `topic` here at the place of `row`, or null: it is in another domain there, which began since or hadn't begun yet (docs/ONE_TREE.md). */
+  #elsewhere(row: FoldRow, topic: string): string | null {
+    const domain = row.authority.domainOf?.(topic, row.authorityPosition) ?? this.domain
+    return domain === this.domain ? null : `TOPIC_IN_DOMAIN:${topic}:${domain}`
+  }
+
   /** Why it refuses the command itself, or null. */
   #refusedBatch(row: FoldRow, batch: BatchPlan): string | null {
     const { entry } = row
+    for (const { name, how } of batch.bound.uses) {
+      const elsewhere = how === 'read' ? null : this.#elsewhere(row, name)
+      if (elsewhere !== null) return elsewhere
+    }
     if (batch.refused !== undefined) return batch.refused
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
     const { by: authorHex } = entry
@@ -1799,7 +1811,7 @@ export class DomainFoldEngine {
       const named = new Set([authorHex, ...entry.signers.map(bytesToHex)])
       if (batch.bound.signers.some(id => !named.has(bytesToHex(id)))) return `ENTRY_NEEDS_KEY:${batch.topic}`
     }
-    const since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic) ?? '')
+    const since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic, this.domain) ?? '')
     if (since !== undefined && placeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${batch.topic}`
     // Who may do what is the program's to say, so nobody can freeze through the page what somebody has in it
     const budget = row.authority.fuelBudget(authorHex, batch.topic, row.authorityPosition)
@@ -2094,7 +2106,7 @@ export class DomainFoldEngine {
     }
     for (const { topic, command } of entry.commands) {
       if (this.#batches.has(this.programAt(topic) ?? '')) continue
-      const made = !this.hasTopic(topic), name = made ? templateOf(topic) : topic, hash = name === undefined ? undefined : this.#at.programs.get(name)
+      const made = !this.hasTopic(topic), name = made ? templateOf(topic, this.domain) : topic, hash = name === undefined ? undefined : this.#at.programs.get(name)
       // No topic, and none that this command could make: it is refused, or an earlier fact makes it
       if (made && hash === undefined) { own.push({ topic, command: '' }); continue }
       const program = this.#programs.get(hash ?? '')
@@ -2120,7 +2132,7 @@ export class DomainFoldEngine {
       note(headKey(e.topic))
       note(programKey(e.topic))
       // One that a command could still make has no last write
-      const known = this.hasTopic(e.topic) ? e.topic : templateOf(e.topic)
+      const known = this.hasTopic(e.topic) ? e.topic : templateOf(e.topic, this.domain)
       if (known !== undefined && known !== e.topic) note(programKey(known))
       if (known === undefined || !(this.hasTopic(known) || this.#at.programs.has(known)) || (this.#at.writes.get(e.topic) ?? null) !== e.entry) return `ASSUMPTION_FAILED:${e.topic}`
     }
@@ -2137,7 +2149,7 @@ export class DomainFoldEngine {
   #refusedClock(written: LogEntry, note: (key: string) => void): string | null {
     if (written.clock === null) return null
     for (const { topic } of written.commands) {
-      const name = this.#at.programs.has(topic) ? topic : templateOf(topic) ?? topic, hash = this.#at.programs.get(name)
+      const name = this.#at.programs.has(topic) ? topic : templateOf(topic, this.domain) ?? topic, hash = this.#at.programs.get(name)
       note(programKey(name))
       // It is refused for that, or this device lacks the program and can't decide
       if (hash === undefined || !(this.#programs.has(hash) || this.#batches.has(hash))) continue
@@ -2320,7 +2332,7 @@ export class DomainFoldEngine {
         const there = (topic: string): boolean => this.hasTopic(topic) || stagedDynamicTopics.has(topic)
         /** Why `command` can't write `topic`, or null. Its first use makes a topic of a template, empty, which stays only if the fact is accepted. */
         const openTopic = (topic: string, command: string): string | null => {
-          const here = there(topic), template = here || this.#boundSince.has(topic) ? undefined : templateOf(topic), since = stagedBindings.has(topic) ? undefined : this.#boundSince.get(template ?? topic)
+          const here = there(topic), template = here || this.#boundSince.has(topic) ? undefined : templateOf(topic, this.domain), since = stagedBindings.has(topic) ? undefined : this.#boundSince.get(template ?? topic)
           // Whether this device knows of a later binding or of none, it says the same
           if (since !== undefined && placeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${topic}`
           if (here) return null
@@ -2333,7 +2345,7 @@ export class DomainFoldEngine {
           if (this.#batches.has(hash)) return `TOPIC_UNBOUND_AT_TIME:${topic}`
           // The log bound it: a device that does not have the program cannot decide
           if (program === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${template!}@${hash}` })
-          if (program.instanceCommands?.includes(command) !== true || row.authority.reservedTopic?.(topic, this.domain, row.authorityPosition) === true) return `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${topic}`
+          if (program.instanceCommands?.includes(command) !== true || row.authority.reservedTopic?.(topic, row.authorityPosition) === true) return `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${topic}`
           stagedDynamicTopics.add(topic)
           stagedBindings.set(topic, hash)
           stagedState.set(topic, {})
@@ -2380,7 +2392,7 @@ export class DomainFoldEngine {
             factFailed = true
             continue
           }
-          const closed = command === APPLY ? `APPLY_ONLY_BY_FOLD:${topic}` : command === SET_REDUCER ? null : openTopic(topic, command)
+          const closed = command === APPLY ? `APPLY_ONLY_BY_FOLD:${topic}` : this.#elsewhere(row, topic) ?? (command === SET_REDUCER ? null : openTopic(topic, command))
           if (closed !== null) {
             stagedOutcomes.push({ factId, index, topic, status: 'rejected', reason: closed, usage: ZERO_USAGE, totalFuel: 0 })
             factFailed = true
@@ -2659,7 +2671,7 @@ export class DomainFoldEngine {
             for (const [target, commands] of applies) {
               note(programKey(target))
               note(target)
-              const closedTarget = openTopic(target, APPLY)
+              const closedTarget = this.#elsewhere(row, target) ?? openTopic(target, APPLY)
               if (closedTarget !== null) throw new ProgramRejectedError(closedTarget)
               const targetStanding = row.authority.guest?.(writing, target, row.authorityPosition, timeOf(row))
               const targetJoins = targetStanding?.joins
@@ -2675,7 +2687,7 @@ export class DomainFoldEngine {
               if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
               if (targetProg.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${target}`)
               // A topic says whose writes it takes: the author's rights alone would let any program they run write anywhere
-              const taken = targetProg.takesFrom, sender = templateOf(topic)
+              const taken = targetProg.takesFrom, sender = templateOf(topic, this.domain)
               // The program of a family is known. One that somebody introduced writes elsewhere only for its owner, or where it is named itself
               const ownSender = getOwn(topic), ofFamily = ownSender === undefined || row.authority.introduces?.(authorHex, account ?? null, topic, this.domain, row.authorityPosition).owner === ownSender.owner
               if (taken?.includes(topic) !== true && (!ofFamily || sender === undefined || taken?.includes(sender) !== true)) throw new ProgramRejectedError(`APPLY_NOT_TAKEN:${target}`, `from ${topic}`)
@@ -2773,7 +2785,7 @@ export class DomainFoldEngine {
         if (batch !== null) {
           const { topic, index, bound: { fuel, uses } } = batch
           note(programKey(topic))
-          for (const { name } of uses) note(programKey(templateOf(name) ?? name))
+          for (const { name } of uses) note(programKey(templateOf(name, this.domain) ?? name))
           if (factFailed) skipped(index, topic)
           else {
             const refused = taken !== null ? `UNAUTHORIZED_IMPORT:${topic}` : this.#refusedBatch(row, batch) ?? (fuelUsed + fuel > factFuel(row.authority.fuelBudget(authorHex, topic, row.authorityPosition), this.#costSchedule) ? 'FACT_FUEL_EXCEEDED' : null)

@@ -3,6 +3,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { wholeCheck } from './authority-page.fixture.js'
 import type { GenesisSigners, SignersAssertion } from './authority-signers.js'
 import { AuthorityTree } from './authority-tree.js'
 import { AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, replayAuthority, type AuthorityAssertion, type AuthoredEntry } from './datalog-authority.js'
@@ -232,7 +233,7 @@ describe('who signs for a log', () => {
     expect((await orderers()).map(o => o[1])).toEqual([order, order, order3].map(k => k.publicKeyHex))
     const root = (regs: AuthorityRegisters): string => { const tree = AuthorityTree.of(regs); const hex = bytesToHex(tree.root); tree.release(); return hex }
     const here = root(await p.regs())
-    expect(root(replayAuthority(authorityGenesisOf(p.genesis), p.history).registers)).toBe(here)
+    expect(root(replayAuthority(authorityGenesisOf(p.genesis), p.history, wholeCheck).registers)).toBe(here)
     p.reopen()
     expect(root(await p.regs())).toBe(here)
   })

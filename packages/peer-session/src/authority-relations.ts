@@ -13,7 +13,7 @@ import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import type { SeatShown } from './authority-sources.js'
 import {
-  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, kindsOf, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
+  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
 import type { ApprovalRule, AuthorityAssertion, AuthorityHookBody, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
 import { readHosts, writeHosts } from './log-hosts.js'
@@ -388,7 +388,7 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     }, v => Object.keys(v).length > 0)),
     allows: may('allows', setting<readonly string[]>('allows')),
     rulesMs: may('rulesMs', orBack(setting<number>('rulesMs'))),
-  }, v => kindsOf({ relation: 'settings', ...v }).length > 0),
+  }),
   registry_entry: record({
     registry: must('registry', one('interpreter', 'proof', 'finality', 'rules', 'hook')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),
     body: may('body', of((v): v is Uint8Array => v instanceof Uint8Array)),

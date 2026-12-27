@@ -35,8 +35,7 @@ import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
 import { workerOf } from './authority-members.js'
 import type { LogSettings, TopicSettings, VerifierBinding } from './log-session-types.js'
-import { domainsOf, hasOrder, settlesTopics, verifierBindingProblem, whoOrders, withSegment } from './domain-records.js'
-import { finalityFrom, sameFinality } from './authority-settings.js'
+import { domainsOf, finalityFrom, hasOrder, sameFinality, settlesTopics, verifierBindingProblem, whoOrders, withSegment } from './domain-records.js'
 import { settlementOf } from './log-anchors.js'
 import { liarsAmong } from './member-draw.js'
 import { isSequencePolicy, sequenceMembers } from './settled-sequence.js'
@@ -181,7 +180,7 @@ export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<st
   readonly changed: readonly string[]
 } | SignersRefusal {
   const refuse = (reason: string): SignersRefusal => ({ code: 'SIGNERS_INVALID', reason })
-  const finality = new Map<string, readonly FinalitySegment[]>(), settings = new Map(regs.settings), changed: string[] = []
+  const finality = new Map<string, readonly FinalitySegment[]>(), settings = new Map<string, TopicSettings>(regs.settings), changed: string[] = []
   const all = [...regs.domainFinality.values()]
   const ordering = new Set(all.flatMap(segments => orderersOf(segments.slice(-1)))), ordered = new Set(all.flatMap(orderersOf))
   for (const [topic, hex] of Object.entries(orders)) {

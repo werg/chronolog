@@ -162,8 +162,8 @@ function sayOf(regs: AuthorityRegisters, role: string): readonly string[] {
   return SAY.filter(cap => caps.includes(cap))
 }
 
-/** Whether one of a domain's bindings stands for `topic`: by its name, or by one like `account/*`. */
-const names = (bound: ReadonlySet<string>, topic: string): boolean => bound.has(topic) || bound.has(templateOf(topic) ?? topic)
+/** Whether one of the bindings of `domain` stands for `topic`: by its name, or by one like `account/*`. */
+const names = (bound: ReadonlySet<string>, topic: string, domain: string): boolean => bound.has(topic) || bound.has(templateOf(topic, domain) ?? topic)
 
 /** Who has a say on `domain`: groups taken apart, each with the time after which it ends. */
 function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlySet<string>): Governor[] {
@@ -177,7 +177,7 @@ function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlyS
     for (const m of regs.groupMembers.values()) if (m.group === subject) take(m.member, role, target, least(untilMs, m.untilMs), new Set([...seen, subject]))
   }
   for (const g of regs.grants.values()) {
-    const reaches = g.target === 'page' || g.target === topicTarget(domain) || (g.target.startsWith('topic:') && names(topics, g.target.slice(6)))
+    const reaches = g.target === 'page' || g.target === topicTarget(domain) || (g.target.startsWith('topic:') && names(topics, g.target.slice(6), domain))
     if (reaches && sayOf(regs, g.role).length > 0) take(g.subject, g.role, g.target, g.untilMs, new Set())
   }
   // Whoever approves a proposal has a say through that alone
@@ -201,18 +201,18 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
   const topics = new Set(programs.flatMap(b => b.topics))
   const uses = regs.domainUses.get(domain)?.at(-1)?.uses ?? []
   const governors = governorsOf(regs, domain, topics), finality = regs.domainFinality.get(domain)?.at(-1)
-  const cutHere = (target: string) => target === topicTarget(domain) || (target.startsWith('topic:') && names(topics, target.slice(6)))
+  const cutHere = (target: string) => target === topicTarget(domain) || (target.startsWith('topic:') && names(topics, target.slice(6), domain))
   return {
     programs,
     finality: finality && { verifier: finality.verifier, rulesMs: finality.rulesMs },
     closers: regs.signerLists.get(`closings:${domain}`) ?? regs.signerLists.get('closings'),
     privacy: regs.domainPrivacy.get(domain)?.at(-1)?.privacy,
     uses,
-    fuel: fuelOf(regs.domainLimits.get(domain)),
+    fuel: fuelOf(regs.domains.get(domain)?.limits),
     registry: uses.flatMap(name => { const entry = regs.registry.get(name)?.at(-1); return entry === undefined ? [] : [[name, entry] as const] }),
     authorityRules: regs.authorityRules.at(-1),
     retention: regs.historyRetention,
-    approval: regs.approval?.on.some(t => t.startsWith('topic:') && names(topics, t.slice(6))) ? { rule: regs.approval, by: approvalKeys(regs, regs.approval) } : null,
+    approval: regs.approval?.on.some(t => t.startsWith('topic:') && names(topics, t.slice(6), domain)) ? { rule: regs.approval, by: approvalKeys(regs, regs.approval) } : null,
     seals: [...regs.seals, ...[...regs.cuts].filter(cutHere).map(t => `cut:${t}`)].filter(s => !s.startsWith('release:')).sort(),
     quorum: regs.quorum,
     guardians: regs.guardians,

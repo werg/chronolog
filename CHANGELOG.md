@@ -63,6 +63,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - Fuel can be changed in a running log (`limits.fuel`), and guest limits can stand in the genesis (`limits.guests`). `session.factFuel(name)` says what holds now; `DomainRecord` has `limits` in place of `factFuel`.
   - `kinds` of a quorum, waiting times and seals name a part: `settings.order` (with `rulesMs`), `settings.readers` (with `authorTime`), `settings.limits`, `settings.allows`. `finality`, `privacy` and `uses` are no seals any more.
   - The target `domain:<name>` is gone: a role on a domain is one on the topic it begins at, `topic:ledger`, and `topic:/` for the root's.
+- **A domain can begin in a running log** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#domains-that-begin-later)): `setReducer({ topic, settings, … })`, or `settings` for a new name. Settings of `game/*` let whoever may introduce `game/7` begin a domain there.
+  - It waits for nobody. From the position of the settings on, the domain above refuses what is at or below the name (`TOPIC_IN_DOMAIN:<topic>:<domain>`). A topic that was made there just before stays readable where it is (`readDomainOf`).
+  - A name that has a topic already is refused (`DOMAIN_NAME_TAKEN`). Entries of a domain that a device hasn't heard of are kept.
+  - `session.domains` has the domains of now, and an exported history says who reads those that began later (`readers`).
+  - The template of a topic goes by its domain (`templateOf(topic, domain)`): in the domain `team/ledger`, `team/ledger/account/x` is one of `team/ledger/*/*`.
+- **A log with a topic that somebody introduced publishes checkpoints again.** The state named the interpreter as if it were content of the log, which nobody has, so each checkpoint was refused with `CONTENT_UNAVAILABLE`.
 - **`rulesMs`** says how old the rules can be that a domain with an order goes by, apart from how late an entry can come. Without it that is the order's `windowMs`, as before. The verifier `chronolog/finality/sequence` has a new ref.
 - **Breaking:** the protocol's number is 6.
 

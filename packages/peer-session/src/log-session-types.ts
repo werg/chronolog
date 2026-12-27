@@ -78,6 +78,7 @@ export interface DomainPrivacy {
 /**
  * What a topic sets for itself and all topics below it, down to the next one that says otherwise (docs/ONE_TREE.md). One that sets `order` or
  * `readers` begins a domain: its own history, which goes by the name of that topic. What it leaves out is that of the nearest such topic above it.
+ * What stands under `game/*` is for each domain that begins right below `game`, between its own and that of the topic above; it begins none itself.
  */
 export interface TopicSettings {
   /** Who orders and signs what is below, and when it is final. */

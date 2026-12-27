@@ -12,7 +12,6 @@
  * - Lazy GC: `ackDeliveredOutbox` / `ackCrossLogOutbox` prove the receiver's `once` mark back to
  *   the sender via `ackOutbox`, pruning delivered rows so `out` stays small (< 1,000 open rows).
  */
-import { domainsOf } from './domain-records.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { ACK_OUTBOX, APPLY_OUTBOX, MAX_OUTBOX_DELIVER_BATCH, MAX_OUTBOX_PER_PART, MAX_SHOWN_ROWS, markPath, parseOutboxReceiverKey, type OutboxRow } from '@chronolog/kernel'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -46,7 +45,7 @@ export async function deliverPendingOutbox(
   let batches = 0
 
   await preloadStateTree()
-  for (const spec of domainsOf(app.genesis).records) {
+  for (const spec of app.session.domains) {
     const sourceDomain = spec.domain
     const sourceEngine = app.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue
@@ -58,7 +57,7 @@ export async function deliverPendingOutbox(
       const target = parseOutboxReceiverKey(receiverKey)
       // Intra-log sibling delivery only (`logId === undefined`)
       if (target === null || target.logId !== undefined) continue
-      if (domainsOf(app.genesis).get(target.domain) === undefined) continue
+      if (app.session.peerDomain(target.domain) === undefined) continue
       const targetEngine = app.session.getEngine(target.domain)
       const targetMarks = targetEngine.onceMarks()
 
@@ -104,7 +103,7 @@ export async function deliverPendingOutbox(
 export async function ackDeliveredOutbox(app: LogApplicationSession): Promise<OutboxAckResult> {
   let acked = 0
   await preloadStateTree()
-  for (const spec of domainsOf(app.genesis).records) {
+  for (const spec of app.session.domains) {
     const sourceDomain = spec.domain
     const sourceEngine = app.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue
@@ -181,7 +180,7 @@ export async function deliverCrossLogOutbox(
   let batches = 0
 
   await preloadStateTree()
-  for (const spec of domainsOf(fromApp.genesis).records) {
+  for (const spec of fromApp.session.domains) {
     const sourceDomain = spec.domain
     const sourceEngine = fromApp.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue
@@ -192,7 +191,7 @@ export async function deliverCrossLogOutbox(
       if (rowsById.size === 0) continue
       const target = parseOutboxReceiverKey(receiverKey)
       if (target === null || target.logId !== toApp.logId) continue
-      if (domainsOf(toApp.genesis).get(target.domain) === undefined) continue
+      if (toApp.session.peerDomain(target.domain) === undefined) continue
       const targetEngine = toApp.session.getEngine(target.domain)
       const targetMarks = targetEngine.onceMarks()
 
@@ -238,7 +237,7 @@ export async function ackCrossLogOutbox(fromApp: LogApplicationSession, toApp: L
   if (fromApp.logId === toApp.logId) return { acked: 0 }
   let acked = 0
   await preloadStateTree()
-  for (const spec of domainsOf(fromApp.genesis).records) {
+  for (const spec of fromApp.session.domains) {
     const sourceDomain = spec.domain
     const sourceEngine = fromApp.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue

@@ -65,7 +65,7 @@ import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry } from '@chronolog/k
 import { NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel/negentropy'
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
-import { outerEntry } from './entry-log.js'
+import { outerEntry, votedOn } from './entry-log.js'
 import type { ConfirmStatus, ConfirmVote, PairHalf, TagLink } from './log-session-tags.js'
 import type { LogSession, PeerEarlier } from './log-session.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
@@ -792,6 +792,8 @@ export class PeerFactLink {
     }
     const detachInterests = this.#o.session.interests.onChange(sendInterests)
     const detachAsk = this.#o.session.onAsk((domain, through, own) => { if (own && this.#accepts(domain)) this.#send({ t: 'ask', d: domain, through }) })
+    // One that began since the link did, once the rules say so here
+    const detachDomains = this.#o.session.onDomain(domain => { if (!this.#closed) this.reconcile(domain) })
     const detachCommittee = this.#o.session.attachCommitteeLink(this), { peer } = this.#o
     const tags = this.#tags = peer === undefined ? null : {
       peer, sendTagged: ({ domain, entry, tags }) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'tagged', d: domain, entry, tags }) },
@@ -802,7 +804,7 @@ export class PeerFactLink {
       want: (domain, copies) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'want', d: domain, s: 'v', ids: [...copies] }) },
     }
     if (tags !== null) { this.#o.session.tagLinks.add(tags); this.#o.session.hereLinks?.tell() }
-    const detach = () => { detachBody(); detachAsk(); detachInterests(); detachCommittee(); if (tags !== null) this.#o.session.tagLinks.delete(tags) }
+    const detach = () => { detachBody(); detachAsk(); detachInterests(); detachDomains(); detachCommittee(); if (tags !== null) this.#o.session.tagLinks.delete(tags) }
     this.#o.signal.addEventListener('abort', detach, { once: true })
     void this.#read().finally(detach)
     if (this.#o.session.interests.mode === 'focused') sendInterests()
@@ -1259,6 +1261,9 @@ export class PeerFactLink {
     }
   }
 
+  /** Domains that the peer sent entries of before the rules held here named them, for which it was asked for the rules. */
+  readonly #rulesAskedFor = new Set<string>()
+
   /** A domain the peer may legitimately send here: one this device reads that the log lets the peer read. */
   #accepts(domain: string): boolean {
     return this.#o.session.peerDomain(domain) !== undefined && this.#o.selfReads(domain) && this.#o.peerMayRead(domain)
@@ -1454,7 +1459,13 @@ export class PeerFactLink {
         if (this.#accepts(message.d)) session.receiveCommitteeFrame(message.d, message.frame, this)
         return
       case 'entries': {
-        if (!this.#accepts(message.d)) return
+        if (!this.#accepts(message.d)) {
+          // The rules held here name no such domain: they wait for the rules, which the peer has
+          if (session.peerDomain(message.d) !== undefined || votedOn(message.d) !== null) return
+          this.#reject((await session.ingestPeerEntries(message.d, message.entries, { from: this, ...(message.keys === undefined ? {} : { keys: message.keys }) })).rejected)
+          if (!this.#rulesAskedFor.has(message.d)) { this.#rulesAskedFor.add(message.d); this.reconcile(AUTHORITY_DOMAIN) }
+          return
+        }
         for (const node of message.results ?? []) {
           this.#bodyBytesReceived += node.bytes.length
           this.#notePeerNode(node.hash)

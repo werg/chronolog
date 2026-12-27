@@ -1,5 +1,4 @@
 /** Changing where a log is kept (`hosts`): what a page loads when somebody does it. */
-import { domainsOf } from './domain-records.js'
 import { principalOf } from '@chronolog/canonical'
 import { NOTHING_HELD } from '@chronolog/kernel/negentropy'
 import { AUTHORITY_DOMAIN, signHostRequest, type AuthorityAssertion } from './datalog-authority.js'
@@ -76,7 +75,7 @@ export interface HostState {
 }
 
 /** Compare the hosts that keep all of the log with each other: one request to each where they are equal. */
-export async function hostStates(session: LogSession, genesis: DomainLogGenesis, first: LogServiceApi, patienceMs?: number): Promise<readonly HostState[]> {
+export async function hostStates(session: LogSession, first: LogServiceApi, patienceMs?: number): Promise<readonly HostState[]> {
   const { logId, identity } = session, inUse = session.host!.url ?? session.host!.address, addresses = session.hosts.length > 0 ? session.hosts : [first.url ?? first.address]
   const sides = await Promise.all(addresses.map(async address => {
     const api = address === (first.url ?? first.address) ? first : first.at!(address), lacks = { entries: new Set<string>(), content: [] as readonly string[], since: {} as Readonly<Record<string, number>> }
@@ -85,7 +84,7 @@ export async function hostStates(session: LogSession, genesis: DomainLogGenesis,
       return { address, lacks, error: null as string | null, ask: (messages: CopyMessages) => api.compareCopies(logId, messages, { reader }) }
     } catch (err) { return { address, lacks, error: errorMessage(err), ask: null } }
   }))
-  const names = domainsOf(genesis).all.map(d => d.domain).flatMap(d => [d, votesDomain(d)]), nothing = Object.fromEntries(names.map(d => [d, NOTHING_HELD]))
+  const names = [AUTHORITY_DOMAIN, ...session.domains.map(d => d.domain)].flatMap(d => [d, votesDomain(d)]), nothing = Object.fromEntries(names.map(d => [d, NOTHING_HELD]))
   // The one in use is what the others are held against; what it lacks itself shows in what they have
   const order = [...sides].sort((a, b) => Number(b.address === inUse) - Number(a.address === inUse)), one = order.find(s => s.ask !== null)
   if (one !== undefined) {

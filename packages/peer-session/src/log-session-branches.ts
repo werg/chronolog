@@ -34,6 +34,7 @@ import type { ProgramBuilds } from '@chronolog/materializer'
 import type {
   DomainRecord,
   DomainLogGenesis,
+  LogSettings,
   CandidateState,
   CandidateProgram,
   CandidateSimulationOptions,
@@ -624,6 +625,16 @@ export async function foldForkBase(session: LogSessionBranchesAccess, base: Fork
   return engine
 }
 
+/** Who orders and who reads, for each name that began a domain after the log did, or that says it for others (`game/*`). */
+function laterSettings({ genesis, authorityView }: LogSessionBranchesAccess): LogSettings {
+  const registers = authorityView?.latest().registers
+  return Object.fromEntries([...registers?.settings ?? []].filter(([name]) => !Object.hasOwn(genesis.settings, name)).map(([name, { order, readers, authorTime }]) => {
+    const began = registers!.began.get(name)
+    if (began !== undefined) return [name, { order: began.finality, readers: began.privacy.content, authorTime: began.privacy.authorTime }]
+    return [name, { ...order === undefined ? {} : { order }, ...readers === undefined ? {} : { readers }, ...authorTime === undefined ? {} : { authorTime } }]
+  }))
+}
+
 /** Fork a domain (§8.4): in memory, or as a log of its own (full-history / clean-fork). */
 export async function fork(session: LogSessionBranchesAccess, options: SessionForkOptions): Promise<SessionForkResult> {
   assertKnownOptions(options, FORK_OPTIONS, 'LogSession.fork')
@@ -689,8 +700,8 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
     childGenesis = await createLog(session.host, {
       creator: session.identity,
       ...(account !== undefined ? { creatorAccountId: account } : {}),
-      // The child settles, orders and seals as its parent started (the same signers, window and quorum)
-      settings: settingsOptionsOf(parent.settings),
+      // The child settles, orders and seals as its parent started (the same signers, window and quorum), and has its domains
+      settings: settingsOptionsOf({ ...parent.settings, ...laterSettings(session) }),
       grants: parent.grants,
       origin: {
         parentLogId: session.logId,

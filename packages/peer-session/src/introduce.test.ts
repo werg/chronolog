@@ -187,9 +187,9 @@ describe('a writer gives a new topic a reducer of its own', () => {
       expect(other).toEqual(mine)
       return mine?.reason ?? mine?.status
     }
-    expect(await beside('/', 'money/till', SET_REDUCER, { program })).toBe('REDUCER_IS_THE_LOGS:money/till')
-    expect(await beside('money', 'duel', SET_REDUCER, { program })).toBe('REDUCER_IS_THE_LOGS:duel')
-    expect(await beside('/', 'crew/own/x', 'open', {})).toBe('UNAUTHORIZED_DYNAMIC_TOPIC_BIND:crew/own/x')
+    expect(await beside('/', 'money/till', SET_REDUCER, { program })).toBe('TOPIC_IN_DOMAIN:money/till:money')
+    expect(await beside('money', 'duel', SET_REDUCER, { program })).toBe('TOPIC_IN_DOMAIN:duel:/')
+    expect(await beside('/', 'crew/own/x', 'open', {})).toBe('TOPIC_IN_DOMAIN:crew/own/x:crew/own')
     expect(await beside('/', 'crew/a/x', 'open', {})).toBe('accepted')
     for (const d of [o, a, b]) {
       expect([...d.session.getEngine().ownTopics().keys()]).toEqual(['duel'])

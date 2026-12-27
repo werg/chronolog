@@ -148,7 +148,7 @@ export class SessionOrdering {
     const view = this.#s.authorityView!, t = entry.head.at!, said: unknown[] = [view.grants(t, placeMs)[entry.by] ?? null, view.account(entry.by, t, placeMs) ?? null]
     for (const topic of new Set(entry.commands.map(c => c.topic))) {
       const domain = this.#s.domainOf(topic), bound = view.boundSince(domain)
-      if ((bound.get(topic) ?? bound.get(templateOf(topic) ?? '') ?? placeMs) > placeMs) return null
+      if ((bound.get(topic) ?? bound.get(templateOf(topic, domain) ?? '') ?? placeMs) > placeMs) return null
       const right = this.#rightOn(entry, topic, domain, placeMs)
       // Where a program decides itself what a key may do, everybody's entries stand
       if (right === null && !view.registersAt(placeMs).programsDecide(domain, [topic])) return null

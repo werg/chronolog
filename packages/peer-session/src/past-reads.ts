@@ -369,7 +369,7 @@ export class PastReads {
       const engine = at.engine
       const topicPrograms = engine.topicPrograms(), modules = this.#at.programs
       const programOf = (topic: string) => {
-        const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic) ?? '')
+        const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic, domain) ?? '')
         // The past program for the topic's binding (created by the fold, or now for a binding it reused)
         const binding = hash === undefined ? undefined : (past?.get(hash, domain) ?? modules?.get(hash, domain))?.binding
         return binding === undefined ? undefined : past?.forBinding(binding)

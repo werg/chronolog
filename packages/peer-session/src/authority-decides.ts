@@ -1,7 +1,8 @@
 /**
  * How a log decides where that takes more than so many voices (docs/AUTHORITY_MODEL.md §2.9): changes that wait, voices that stand in a
- * domain of their own, those who stand by, and that nothing gets around whoever decides. Few pages have any of it, so it loads with the
- * first such rule (`AuthorityCheck.decides`). The counting itself is `decide` of `@chronolog/authority`.
+ * domain of their own, those who stand by, and that nothing gets around whoever decides. With it comes what changes the settings of topics
+ * (`authority-settings.ts`). Few pages have any of it, so it loads with the first such rule or setting
+ * (`AuthorityCheck.decides`). The counting itself is `decide` of `@chronolog/authority`.
  */
 import { can, closesMs, fewest, MAX_VOICES, readRules, type DecidingRules } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
@@ -16,6 +17,8 @@ import {
   approverKey, authorityStateOf, deviceSubjectOf, electorate, MAX_PROPOSAL_TTL_MS, quorumApproverAccounts, quorumApproves, TOO_MANY, tryProposal,
   type AuthorityAssertion, type AuthorityGenesis, type AuthorityRegisters, type AuthorityRejected, type PassedChange, type ProposalRegister, type QuorumConfig,
 } from './datalog-authority.js'
+
+export { beginDomain, changeSettings, holdSettings } from './authority-settings.js'
 
 type Refusal = Pick<AuthorityRejected, 'code' | 'reason'>
 const refuse = (code: AuthorityRejected['code'], reason: string): Refusal => ({ code, reason })
@@ -39,7 +42,7 @@ export function closed(rules: DecidingRules, p: ProposalRegister, nowMs: number)
 
 /** The registers that say how the log is changed, and what its programs are. Where one of them is another than when a change passed, that is judged anew. */
 const RULES: ReadonlySet<string> = new Set([
-  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'domainLimits', 'registry', 'authorityRules', 'historyRetention', 'approval', 'seals', 'cuts', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
+  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'authorityRules', 'historyRetention', 'approval', 'seals', 'cuts', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
   'sources', 'domainSources', 'quorum', 'banned', 'invites', 'capabilities', 'defaultRole', 'admissionMode', 'approvalScope',
 ])
 

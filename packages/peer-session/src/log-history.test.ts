@@ -110,6 +110,19 @@ describe('exporting and verifying a log history', () => {
     expect(await codeOf(verifyLogHistory(swapped, { logId: genesis.logId }))).toBe('LOG_HISTORY_FACT')
   })
 
+  it('an export from a domain that began later says who reads it', async () => {
+    const begun = async (topic: string, readers: 'public' | { readonly group: string }) => {
+      clock.ms += 1
+      expect(await ownerSession.submitAuthority([{ relation: 'settings', topic, readers }])).toMatchObject({ ok: true })
+      const { factId } = await ownerSession.authorCommand({ topic, command: 'add', input: { text: topic } })
+      await ownerSession.syncWithHost()
+      return factId
+    }
+    const open = await begun('later', 'public'), sealed = await begun('hidden', { group })
+    const history = await ownerSession.exportHistory({ factIds: [open, sealed] })
+    expect((await verifyLogHistory(history, { logId: genesis.logId })).facts.map(f => [f.domain, f.settlement?.body])).toEqual([['later', 'public'], ['hidden', 'encrypted']])
+  })
+
   it('a write still on its way is exported signed, without a settlement', async () => {
     const pending = await ownerSession.authorCommand({ topic: 'feed', command: 'add', input: { text: 'later' }, request: { id: 'observer-op-1' } })
     const verified = await verifyLogHistory(await ownerSession.exportHistory({ factIds: [pending.factId, feedFact] }), { logId: genesis.logId })

@@ -1,7 +1,7 @@
 import { checkpointWhole } from './signed-root.js'
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
 import type { DomainFoldEngine } from '@chronolog/kernel'
-import { genesisRecordOf } from './log-session-genesis.js'
+import { domainRecordOf } from './log-session-genesis.js'
 import { entryRow, type EntryLogs, type TakenEntries } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
 import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
@@ -258,7 +258,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, how: LogJoin
   const { genesis, entry, lockboxes } = await (await session.entrance()).join(how, session.seatSecrets)
   if (genesis === null) return { unwrappedLockboxCount: 0 }
   session.ensureAuthorityView()
-  await session.ingestEntries(AUTHORITY_DOMAIN, [entryRow(genesis.logId, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry).row], entry.keys)
+  await session.ingestEntries(AUTHORITY_DOMAIN, [entryRow(genesis.logId, domainRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry).row], entry.keys)
   await session.pullAuthority()
   for (const lb of lockboxes) await session.openLockbox(lb, lb.group, lb.epoch)
   return { unwrappedLockboxCount: lockboxes.length }

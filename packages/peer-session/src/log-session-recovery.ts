@@ -13,7 +13,7 @@ import type { HostRequestAction, SignedHostRequest } from './datalog-authority.j
 import {SUBMIT_BATCH_ENTRIES} from './log-session-wire-limits.js'
 import { entriesNamed, type NamedEntries } from './log-session-reconcile.js'
 import { entryRow, votesDomain, votesRecord } from './entry-log.js'
-import { genesisRecordOf } from './log-session-genesis.js'
+import { domainRecordOf } from './log-session-genesis.js'
 import type { GivenEntry, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import { encodeCheckpointBundle, type LogCheckpointBase } from './log-session-checkpoint-format.js'
 import { rootNamed, rootsList, showRoot, signersOf } from './signed-root.js'
@@ -134,7 +134,8 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
   }
   const domains = new Set(entries.map(e=>e.domain))
   const votes = [...new Set([AUTHORITY_DOMAIN, ...domains])].flatMap(d => loaded.votes.get(d) ?? [])
-  return {format:LOG_HISTORY_FORMAT,genesis,facts,keys:signerKeys([...entries.map(e => e.entry!), ...facts.map(f => f.entry), ...votes], session.keyOf),runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain).map(asSent)})),...(votes.length > 0 ? {votes} : {})}
+  const later = [...new Set([...domains, ...facts.map(f => f.domain)])].filter(d => domainRecordOf(genesis, d) === undefined).map(d => [d, session.domainSpecs.get(d)!.privacy.content] as const)
+  return {format:LOG_HISTORY_FORMAT,genesis,facts,...later.length > 0 ? { readers: Object.fromEntries(later) } : {},keys:signerKeys([...entries.map(e => e.entry!), ...facts.map(f => f.entry), ...votes], session.keyOf),runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain).map(asSent)})),...(votes.length > 0 ? {votes} : {})}
 }
 
 /** Only signed declarations authorize republication. A cached root alone does not mean this replica has its public DAG. */
@@ -222,8 +223,8 @@ function copiesHere(session: LogSessionRecoveryAccess, genesis: DomainLogGenesis
   return out
 }
 
-const voteRows = ({ logId }: LogSessionRecoveryAccess, genesis: DomainLogGenesis, domain: string, votes: readonly Uint8Array[]): StoredLogEntry[] => {
-  const records = votesRecord(genesisRecordOf(genesis, domain)!)
+const voteRows = ({ logId, domainSpecs }: LogSessionRecoveryAccess, genesis: DomainLogGenesis, domain: string, votes: readonly Uint8Array[]): StoredLogEntry[] => {
+  const records = votesRecord(domainSpecs.get(domain) ?? domainRecordOf(genesis, domain)!)
   return votes.map(entry => entryRow(logId, records, entry).row)
 }
 

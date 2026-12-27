@@ -20,9 +20,12 @@ export const SETTING_NAMES = ['settings.order', 'settings.readers', 'settings.li
 export type SettingName = typeof SETTING_NAMES[number]
 export const isSetting = (name: string): name is SettingName => (SETTING_NAMES as readonly string[]).includes(name)
 const PART_OF: Readonly<Record<string, SettingName>> = { order: 'settings.order', rulesMs: 'settings.order', readers: 'settings.readers', authorTime: 'settings.readers', limits: 'settings.limits', allows: 'settings.allows' }
-/** What kinds of change a statement of the rules makes: its relation, or each part of the settings that it names. */
-export const kindsOf = (a: { readonly relation: string }): readonly string[] =>
-  a.relation !== 'settings' ? [a.relation] : [...new Set(Object.entries(a).flatMap(([name, value]) => (value !== undefined && Object.hasOwn(PART_OF, name) ? [PART_OF[name]!] : [])))].sort()
+/** What kinds of change a statement of the rules makes: its relation, or each part of the settings that it names. A topic with nothing of its own to say begins to have an order. */
+export function kindsOf(a: { readonly relation: string }): readonly string[] {
+  if (a.relation !== 'settings') return [a.relation]
+  const parts = new Set(Object.entries(a).flatMap(([name, value]) => (value !== undefined && Object.hasOwn(PART_OF, name) ? [PART_OF[name]!] : [])))
+  return parts.size === 0 ? ['settings.order'] : [...parts].sort()
+}
 
 const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', ...SETTING_NAMES])
 /** Whether `action` on `resource` is a seal a log may state. */

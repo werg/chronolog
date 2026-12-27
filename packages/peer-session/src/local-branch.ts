@@ -1,7 +1,10 @@
+import { assertKnownOptions, optionKeys, ROOT_TOPIC } from '@chronolog/canonical'
+import type { BytesStore } from '@chronolog/records'
 import { SessionError } from './operation-error.js'
 import { BranchHistory, branchEntry } from './branch-history.js'
 import { branchWrite } from './branch-write.js'
 import type { BranchJournal } from './branch-journal.js'
+import type { BranchBase } from './past-reads.js'
 import type { LogApplicationSession, LogSimulation, LogSubmission } from './log-application.js'
 import {
   commandOfUpdate, mapBranchOutcomes,
@@ -20,9 +23,55 @@ interface LocalBranchParent {
   release(handle: LogBranch): void
 }
 
+const LOG_BRANCH_OPTIONS = optionKeys<LogBranchOptions>()(['topic', 'shared', 'scratchpad', 'persist', 'follow', 'at', 'onRebase'])
+
+/** `LogApplicationSession.branch`. */
+export async function branchOf(app: LogApplicationSession, options: LogBranchOptions, { store, opened, closed, shared, checkExpectations }: {
+  readonly store: BytesStore
+  /** The local branches that are open. */
+  readonly opened: Set<LogBranch>
+  readonly closed: () => boolean
+  readonly shared: (domain: string, at: BranchBase | undefined) => Promise<LogBranch>
+  readonly checkExpectations: (domain: string, expects: LogSubmission['expects']) => void
+}): Promise<LogBranch> {
+  assertKnownOptions(options, LOG_BRANCH_OPTIONS, 'LogApplicationSession.branch')
+  const { session, logId } = app, domain = session.domainOf(options.topic ?? ROOT_TOPIC)
+  // A branch from a past moment starts from that moment and stays there: following the log
+  // would rebase it onto now
+  if (options.at !== undefined && options.follow === true) throw new SessionError('BRANCH_AT_FOLLOW_UNSUPPORTED')
+  const at = options.at === undefined ? undefined : await session.branchBaseAt(domain, options.at)
+  if (options.shared === true) {
+    if (options.scratchpad === true) throw new SessionError('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+    if (options.persist !== undefined) throw new SessionError('BRANCH_PERSIST_LOCAL_ONLY')
+    return shared(domain, at)
+  }
+  const journal = options.persist === undefined ? undefined : new (await import('./branch-journal.js')).BranchJournal(store, logId, domain, options.persist)
+  if (journal && options.scratchpad) throw new SessionError('BRANCH_PERSIST_CONFLICTS_SCRATCHPAD')
+  if (journal && at) throw new SessionError('BRANCH_PERSIST_AT_UNSUPPORTED')
+  const engine = await session.openBranch(domain, {
+    scratchpad: options.scratchpad === true,
+    isolateCas: true,
+    guestElevate: journal !== undefined,
+    ...(journal && { casPrefix: journal.casPrefix }),
+    ...(at && { base: at.engine }),
+  })
+  const branch = await openLocalBranch(engine, {
+    journal, follow: options.follow ?? (!options.scratchpad && !journal && !at), onRebase: options.onRebase,
+    submit: options.scratchpad ? undefined : submission => app.submit(submission),
+    domainOf: topic => session.domainOf(topic),
+    checkExpectations: expects => checkExpectations(domain, expects),
+    onChange: listener => app.onChange(listener),
+    closed,
+    release: handle => opened.delete(handle),
+  })
+  if (closed()) { await branch.close(); throw new Error('SESSION_CLOSED') }
+  opened.add(branch)
+  return branch
+}
+
 /** One local branch lifecycle. A journal adds durability and a submit
  * capability allows publication. Neither changes how a command folds. */
-export async function openLocalBranch(engine: SessionBranchEngine, parent: LocalBranchParent): Promise<LogBranch> {
+async function openLocalBranch(engine: SessionBranchEngine, parent: LocalBranchParent): Promise<LogBranch> {
   const { domain } = engine
   const { journal, follow } = parent
   const persistId = journal?.id

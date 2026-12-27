@@ -1,3 +1,4 @@
+import { wholeCheck } from './authority-page.fixture.js'
 import { written } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, NO_STEP, utf8 } from '@chronolog/canonical'
@@ -62,7 +63,7 @@ function authority() {
   const genesis = genesisOf()
   const rules = authorityGenesisOf(genesis)
   const step = (regs: AuthorityRegisters, fact: AuthoredEntry, t: number): AuthorityApplyResult =>
-    applyAuthorityEntry(rules, regs, evaluationOf(rules, regs), fact.said, t)
+    applyAuthorityEntry(rules, regs, evaluationOf(rules, regs), fact.said, t, undefined, wholeCheck)
   const admitted = step(AuthorityRegisters.initial(rules), createAuthorityEntry({
     logId: genesis.logId, author: owner, authorTimeMs: T0, assertions: admitAs(writer.publicKeyHex, 'writer'),
   }), T0)
@@ -162,15 +163,16 @@ describe('domain relations', () => {
     for (const topic of ['nope', 'chat/board']) expect(refused(apply(owner, t, [sealTimes(topic)]))).toBe('AUTHORITY_UNKNOWN_DOMAIN')
     expect(refused(apply(owner, t, [sealTimes('authority')]))).toBe('AUTHORITY_MALFORMED')
     expect(applyChanged(sealTimes('/'), t, {})).toBe('ok')
-    // Something has to be said, and nothing that isn't a setting
-    for (const bad of [{ authorTime: 'hidden' }, { authorTime: null }, { readers: { group: 'team' } }, { author: 'pseudonym' }, { authorTime: undefined }, { limits: {} }, { limits: { cpu: 1 } }, { rulesMs: 0 }]) {
+    // Said with nothing it changes nothing, and nothing goes that isn't a setting
+    expect(applyChanged(sealTimes('/'), t, { authorTime: undefined })).toBe('ok')
+    for (const bad of [{ authorTime: 'hidden' }, { authorTime: null }, { readers: { group: 'team' } }, { author: 'pseudonym' }, { limits: {} }, { limits: { cpu: 1 } }, { rulesMs: 0 }]) {
       expect([bad, applyChanged(sealTimes('/'), t, bad)]).toEqual([bad, 'AUTHORITY_MALFORMED'])
     }
   })
 
   it('what a topic leaves out follows the one above it, also when that changes; what it says itself stays, and null takes it back', () => {
     const { apply, base } = authority(), group = 'ab'.repeat(32)
-    const now = (regs: AuthorityRegisters, domain: string) => ({ privacy: regs.domainPrivacy.get(domain)!.at(-1)!.privacy, rulesMs: regs.domainFinality.get(domain)!.at(-1)!.rulesMs, limits: regs.domainLimits.get(domain) })
+    const now = (regs: AuthorityRegisters, domain: string) => ({ privacy: regs.domainPrivacy.get(domain)!.at(-1)!.privacy, rulesMs: regs.domainFinality.get(domain)!.at(-1)!.rulesMs, limits: regs.domains.get(domain)!.limits })
     let t = T0 + 500, regs = base
     const say = (by: Omit<Extract<AuthorityAssertion, { relation: 'settings' }>, 'relation'>) => { regs = ok(apply(owner, t += 10, [{ relation: 'settings', ...by }], regs)) }
     expect(now(regs, 'chat')).toEqual({ privacy: { content: { group }, authorTime: 'shown' }, rulesMs: undefined, limits: {} })
@@ -196,11 +198,11 @@ describe('domain relations', () => {
     const from = ok(apply(owner, t, [limits('/', { fuel: 900, guests: { perKey: 5, windowMs: 60_000 } })], base))
     for (const wider of [{ fuel: 901 }, { guests: { perKey: 6 } }, { guests: { windowMs: 59_999 } }]) expect([wider, refused(apply(owner, t + 1, [limits('chat', wider)], from))]).toEqual([wider, 'SETTINGS_WIDER'])
     const tight = ok(apply(owner, t + 1, [limits('chat', { fuel: 900, guests: { perKey: 4, windowMs: 90_000 } })], from))
-    expect(tight.domainLimits.get('chat')).toEqual({ fuel: 900, guests: { perKey: 4, windowMs: 90_000 } })
+    expect(tight.domains.get('chat')!.limits).toEqual({ fuel: 900, guests: { perKey: 4, windowMs: 90_000 } })
     const less = ok(apply(owner, t + 2, [limits('/', { fuel: 300, guests: { perKey: 2 } })], tight))
-    expect(less.domainLimits.get('chat')).toEqual({ fuel: 300, guests: { perKey: 2, windowMs: 90_000 } })
+    expect(less.domains.get('chat')!.limits).toEqual({ fuel: 300, guests: { perKey: 2, windowMs: 90_000 } })
     // What it said itself counts again once there is room for it
-    expect(ok(apply(owner, t + 3, [limits('/', { fuel: 2000 })], less)).domainLimits.get('chat')).toMatchObject({ fuel: 900 })
+    expect(ok(apply(owner, t + 3, [limits('/', { fuel: 2000 })], less)).domains.get('chat')!.limits).toMatchObject({ fuel: 900 })
     // The root isn't below anything
     expect(refused(apply(owner, t + 1, [limits('/', { fuel: MAX_FACT_FUEL })], from))).toBe('ok')
     // What is allowed goes the same way, and never without the verifier in force, here or below
@@ -217,7 +219,7 @@ describe('domain relations', () => {
   it('a seal keeps what holds in a domain, whatever changes above it, and nobody holds up the topic above with it but where less there would reach it', () => {
     const { apply, base } = authority(), t = T0 + 500, group = 'ab'.repeat(32), low = [...STANDARD_USES].filter(name => name !== 'risc0')
     const parts = ['settings.order', 'settings.readers', 'settings.limits', 'settings.allows'] as const
-    const holds = (regs: AuthorityRegisters, domain: string) => { const { verifier } = regs.domainFinality.get(domain)!.at(-1)!; return [verifier, regs.domainPrivacy.get(domain)!.at(-1)!.privacy, fuelOf(regs.domainLimits.get(domain)), guestLimitsOf(regs, domain).perKey, domainUsesAt(regs, domain, t + 9)] }
+    const holds = (regs: AuthorityRegisters, domain: string) => { const { verifier } = regs.domainFinality.get(domain)!.at(-1)!; return [verifier, regs.domainPrivacy.get(domain)!.at(-1)!.privacy, fuelOf(regs.domains.get(domain)!.limits), guestLimitsOf(regs, domain).perKey, domainUsesAt(regs, domain, t + 9)] }
     const sealed = ok(apply(owner, t, parts.map(action => ({ relation: 'seal', action, resource: 'chat' })), base)), was = holds(base, 'chat')
     expect(holds(sealed, 'chat')).toEqual(was)
     // No new stretch of its finality begins with that
@@ -234,6 +236,57 @@ describe('domain relations', () => {
     for (const own of [{ order: NOTARY }, { authorTime: 'sealed' }, { limits: { fuel: 5 } }, { rulesMs: 5000 }, { allows: low }]) expect([own, refused(apply(owner, t + 1, [say(own, 'chat')], sealed))]).toEqual([own, 'AUTHORITY_SEALED'])
   })
 
+  it('a domain begins later: from the setting on, empty, by whoever governs, where nothing is at or below its name', () => {
+    const { apply, base } = authority(), t = T0 + 500, group = 'ab'.repeat(32)
+    const say = (topic: string, own: object): AuthorityAssertion => ({ relation: 'settings', topic, ...own }), bind = (...topics: string[]): AuthorityAssertion => ({ relation: 'bind', topics, module: programRef(utf8('p')), exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER })
+    const regs = ok(apply(owner, t, [say('team/ledger', { order: NOTARY, limits: { fuel: 700 } })]))
+    expect(regs.domainFinality.get('team/ledger')).toEqual([{ from: t, verifier: NOTARY, step: { ...NO_STEP }, own: true }])
+    expect(regs.domainPrivacy.get('team/ledger')).toEqual([{ from: t, privacy: DEFAULT_DOMAIN_PRIVACY }])
+    expect([regs.domains.get('team/ledger')!.limits, regs.began.records.map(d => d.domain)]).toEqual([{ fuel: 700 }, ['/', 'chat', 'team/ledger']])
+    // The name is in the new domain from then on, and was in the one above before
+    expect(['team/ledger/account/x', 'team/ledger', 'team', 'team/other', 'chat/x'].map(name => [regs.domainOf(name, t - 1), regs.domainOf(name, t), regs.domainOf(name)])).toEqual([
+      ['/', 'team/ledger', 'team/ledger'], ['/', 'team/ledger', 'team/ledger'], ['/', '/', '/'], ['/', '/', '/'], ['chat', 'chat', 'chat'],
+    ])
+    expect([regs.templateOf('team/ledger/account/x'), regs.templateOf('team/other/x')]).toEqual(['team/ledger/*/*', 'team/*/*'])
+    // The same in the registers a checkpoint carries
+    const read = AuthorityRegisters.fromRecord(regs.toRecord())
+    expect([read.domainOf('team/ledger/x', t - 1), read.domainOf('team/ledger/x'), read.began.get('team/ledger')]).toEqual(['/', 'team/ledger', regs.began.get('team/ledger')])
+    // It changes like any other, and is known by how it began
+    const later = ok(apply(owner, t + 5, [say('team/ledger', { authorTime: 'sealed', rulesMs: 70 })], regs))
+    expect([later.domainFinality.get('team/ledger')!.map(s => s.from), later.domainPrivacy.get('team/ledger')!.map(s => s.from), later.began.get('team/ledger')!.privacy]).toEqual([[t, t + 6], [t, t + 6], DEFAULT_DOMAIN_PRIVACY])
+
+    const bound = ok(apply(owner, t, [bind('shop'), bind('team/ledger/book'), bind('account/*')]))
+    for (const [topic, own, code] of [
+      ['team/ledger', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'], ['team', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'], ['shop', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'], ['account', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'], ['account/x', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'],
+      ['shop/till', { order: NOTARY }, 'ok'], ['notes', { readers: { group } }, 'ok'], ['notes', { readers: { group: 'cd'.repeat(32) } }, 'ok'], ['notes', { limits: { fuel: 5 } }, 'AUTHORITY_UNKNOWN_DOMAIN'], ['notes', {}, 'AUTHORITY_UNKNOWN_DOMAIN'],
+      ['notes', { order: NOTARY, limits: { fuel: MAX_FACT_FUEL } }, 'SETTINGS_WIDER'], ['notes', { order: NOTARY, allows: ['risc0'] }, 'REGISTRY_NAME_UNLISTED'], ['votes/notes', { order: NOTARY }, 'AUTHORITY_MALFORMED'], ['notes/', { order: NOTARY }, 'AUTHORITY_MALFORMED'],
+    ] as const) expect([topic, own, refused(apply(owner, t + 1, [say(topic, own)], bound))]).toEqual([topic, own, code])
+    // What is above a domain can't begin one either: the names below would be in another
+    expect(refused(apply(owner, t + 1, [say('team', { order: NOTARY })], regs))).toBe('DOMAIN_NAME_TAKEN')
+    expect(refused(apply(writer, t, [say('notes', { order: NOTARY })], base))).toBe('AUTHORITY_UNAUTHORIZED')
+    // A binding goes where the name is by then
+    expect(ok(apply(owner, t + 1, [bind('team/ledger/book')], regs)).bindingOf('team/ledger/book')!.domain).toBe('team/ledger')
+  })
+
+  it('settings on game/* are those of each game: whoever may introduce one begins it, and each is a domain by name', () => {
+    const { apply, base } = authority(), t = T0 + 500, OPEN: VerifierBinding = { verifier: 'anchor-quorum', policy: 'none' }
+    const say = (topic: string, own: object = {}): AuthorityAssertion => ({ relation: 'settings', topic, ...own })
+    // Without them nobody begins one with nothing of its own to say
+    expect(refused(apply(owner, t, [say('game/7')], base))).not.toBe('ok')
+    const regs = ok(apply(owner, t, [say('game/*', { order: OPEN, limits: { fuel: 900 } })], base))
+    expect([regs.began.records.map(d => d.domain), regs.domainOf('game/7'), regs.domainOf('game/7/board')]).toEqual([['/', 'chat'], '/', '/'])
+    const seven = ok(apply(writer, t + 1, [say('game/7')], regs))
+    expect(seven.domainFinality.get('game/7')).toEqual([{ from: t + 1, verifier: OPEN, step: { ...NO_STEP } }])
+    expect([seven.began.records.map(d => d.domain), seven.domainOf('game/7/board'), seven.domainOf('game/8'), seven.domains.get('game/7')!.limits]).toEqual([['/', 'chat', 'game/7'], 'game/7', '/', { fuel: 900 }])
+    // Said again it changes nothing, whoever says so
+    expect(ok(apply(owner, t + 2, [say('game/7')], seven)).domainFinality.get('game/7')).toEqual(seven.domainFinality.get('game/7'))
+    // What holds for all of them follows; settings of its own are for whoever governs
+    const less = ok(apply(owner, t + 3, [say('game/*', { limits: { fuel: 300 } })], seven))
+    expect(less.domains.get('game/7')!.limits).toEqual({ fuel: 300 })
+    expect([refused(apply(writer, t + 3, [say('game/7', { limits: { fuel: 5 } })], seven)), refused(apply(writer, t + 3, [say('game/8', { order: NOTARY })], seven)), refused(apply(owner, t + 3, [say('game/8', { order: NOTARY })], seven))]).toEqual(['AUTHORITY_UNAUTHORIZED', 'AUTHORITY_UNAUTHORIZED', 'ok'])
+    expect(refused(apply(owner, t + 3, [say('game/8', { limits: { fuel: 901 } })], seven))).toBe('SETTINGS_WIDER')
+  })
+
   it('the order: an admin changes how a domain becomes final; a writer, a seal and a malformed policy are refused', () => {
     const { apply, applyChanged, genesis } = authority()
     const t = T0 + 700
@@ -246,7 +299,8 @@ describe('domain relations', () => {
     expect(refused(apply(writer, t, [{ relation: 'settings', topic: '/', order: NOTARY }]))).toBe('AUTHORITY_UNAUTHORIZED')
     const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'settings.order', resource: '/' }]))
     expect(refused(apply(owner, t + 1, [{ relation: 'settings', topic: '/', order: NOTARY }], sealed))).toBe('AUTHORITY_SEALED')
-    expect(refused(apply(owner, t, [{ relation: 'settings', topic: 'nope', order: NOTARY }]))).toBe('AUTHORITY_UNKNOWN_DOMAIN')
+    // A name that begins none yet begins one with it (below)
+    expect(ok(apply(owner, t, [{ relation: 'settings', topic: 'nope', order: NOTARY }])).domainFinality.get('nope')).toEqual([{ from: t, verifier: NOTARY, step: { ...NO_STEP }, own: true }])
     // A name the registry lacks is refused when applied, a malformed binding when decoded
     expect(refused(apply(owner, t, [{ relation: 'settings', topic: '/', order: { verifier: 'bft-qc', policy: 'none' } }]))).toBe('REGISTRY_NAME_UNKNOWN')
     const finality: AuthorityAssertion = { relation: 'settings', topic: '/', order: NOTARY }

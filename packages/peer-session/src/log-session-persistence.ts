@@ -5,8 +5,8 @@ import type { DomainStates } from './log-session-states.js'
 import { keptEntry, type EntryLogs, type KeptEntry } from './entry-log.js'
 import type { SeatSecrets } from './seat-secrets.js'
 import type { LogEntry } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
-import type { LogAuthorityView } from './log-authority-view.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, type needsMore } from './datalog-authority.js'
+import type { AuthorityCheckpointBase } from './log-authority-view.js'
 import { loadAfter, type AddedToRestored, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredRefusal } from './log-session-store.js'
 import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
@@ -60,7 +60,8 @@ export interface LogSessionPersistenceAccess {
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
   begins: LoadedSessionState['begins']
-  ensureAuthorityView(): LogAuthorityView
+  /** Begin the authority with this state of it. */
+  startAuthority(base: AuthorityCheckpointBase): void
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<string, Uint8Array>>
   readonly seatSecrets: SeatSecrets
@@ -68,7 +69,7 @@ export interface LogSessionPersistenceAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
   /** Loads what the folds of these need (`LogSession.#readyFor`). */
-  readyFor(entries: readonly LogEntry[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void>
+  readyFor(entries: readonly LogEntry[], registers?: Parameters<typeof needsMore>[0] & Pick<AuthorityRegisters, 'authorityRules'>): Promise<void>
   readonly pendingOutbox: PendingOutboxItem[]
   /** Take over a sibling's unsent writes once it is gone (`OutboxWriters.watch`). */
   watchWriter(writer: string): void
@@ -112,9 +113,9 @@ async function holdStored(session: LogSessionPersistenceAccess, domain: string, 
 /** Take up what a session over this store couldn't check or read yet. */
 async function takeWaiting(session: LogSessionPersistenceAccess, waiting: readonly KeptEntry[]): Promise<void> {
   const byDomain = new Map<string, KeptEntry[]>()
-  for (const row of waiting) if (row.domain === AUTHORITY_DOMAIN || session.domainSpecs.has(row.domain)) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], row])
+  for (const row of waiting) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], row])
   for (const [domain, rows] of byDomain) {
-    session.entries.restoreUnread(domain, rows.filter(row => row.unchecked !== true))
+    if (domain === AUTHORITY_DOMAIN || session.domainSpecs.has(domain)) session.entries.restoreUnread(domain, rows.filter(row => row.unchecked !== true))
     await session.entries.take(domain, rows.filter(row => row.unchecked === true), 'store')
   }
   if (byDomain.size > 0) await session.entries.lookAgain()
@@ -158,7 +159,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
         if (d === AUTHORITY_DOMAIN) {
           const { registers, entryCount, inlineBodies, programBindings } = b.authority!
           await session.readyFor([], registers)
-          session.ensureAuthorityView().installBase({
+          session.startAuthority({
             throughMs: b.throughMs, entryCount, registers: AuthorityRegisters.fromRecord(registers),
             ...(inlineBodies !== undefined ? { inlineBodies } : {}),
             ...(Array.isArray(programBindings) ? { programBindings } : {}),

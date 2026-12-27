@@ -1,6 +1,6 @@
 # One tree
 
-A plan, written 2026-12-27. Step 1 is built, and of step 2 the relation `settings` with `rulesMs`. [TOPIC_TREE.md](TOPIC_TREE.md) says what is there today.
+A plan, written 2026-12-27. Step 1 is built, and step 2 but for the order of the rules. [TOPIC_TREE.md](TOPIC_TREE.md) says what is there today.
 
 **There is one kind of thing, a topic.** It has a name, which is its place in the tree, a reducer, a state, settings for what is below it, and topics below it. A log is the topic at the root. Domains, the authority and the page's
 settings are no things of their own any more.
@@ -65,9 +65,13 @@ and a device that had called it final takes it back and says so, as today where 
 
 ## Domains that begin later
 
-Domains are fixed when a log is made today. One can begin at any time: whoever may introduce topics below a name, and holds `order` there, introduces a topic with these settings. The rules record it, since every device and every signer has to
-know of it before it counts something there. It begins empty and stays where it is. Who orders it and who reads it can change. Whether it has an order of its own can't: what counted once there would otherwise count again elsewhere.
-Whoever wants topics elsewhere begins new ones with the state of the old.
+Built. A domain can begin at any time ([TOPIC_TREE.md](TOPIC_TREE.md#domains-that-begin-later)). The rules record it, since every device and every signer has to know of it before it counts something there. It begins empty and stays where it is.
+Who orders it and who reads it can change. Whether it has an order of its own can't: what counted once there would otherwise count again elsewhere. Whoever wants topics elsewhere begins new ones with the state of the old.
+
+The rules don't see a topic that a command made in a branch, so they can't refuse a name because of one. Beginning a domain waits for nobody all the same. **The position of the setting decides:** from there on the domain above takes nothing at or below that name.
+What it took before counts as it did, on every device, in whatever order things arrive. A topic that was made there just before stays where it is. It can be read, but no longer written to, and whoever wants to go on with it makes a new one in the new domain.
+
+[DomainBegins.tla](../specs/tla/DomainBegins.tla) is the model: no entry counts in two domains, devices with the same entries agree, and only a race leaves a topic behind.
 
 ## Seeing and sending
 
@@ -113,10 +117,10 @@ step deep: it writes.
 Each lands on main by itself, with its tests, documents and models, and leaves nothing of the old beside it.
 
 1. **Names.** Built. Settings by topic in the genesis, one lookup, calls without a domain, and batch programs below a name.
-2. **Rules.** The relation `settings` and `rulesMs` are built. Left are domains that begin later, and any order for the rules.
+2. **Rules.** The relation `settings`, `rulesMs` and domains that begin later are built. Left is any order for the rules.
 3. **Seeing and sending** by one address.
 4. **Guards,** those before the rules included. One has to be able to limit from which domains of the same log a proof is taken, since nothing else says that.
 5. **Asking another topic,** then the ledger's contracts as topics and process trees with an account.
 6. **Chronolog OS, Tendriller and the ledger** follow after steps 1 and 2 with one pin, and take up guards and asking after 4 and 5.
 
-TLA: the models of one domain stay as they are. New are OrderedRules (written, it holds) and one of a domain that begins while others write, and what a device does that hears of its entries before it hears of the setting.
+TLA: the models of one domain stay as they are. New are OrderedRules and DomainBegins, a domain that begins while others write, with devices that hear of its entries before they hear of the setting. Both hold.

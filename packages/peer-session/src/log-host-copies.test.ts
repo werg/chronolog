@@ -68,6 +68,30 @@ it('a host that is added fetches the page by itself, with its keys and all conte
   await expect.poll(async () => { await p.ada.sync(); await cy.sync(); return [cy.topic('a'), cy.topic('b')] }, SOON).toEqual([['open 1'], ['secret 1']])
 }, 90_000)
 
+it('a domain that begins later goes to both hosts, one that has begun before the second is there and one that begins after', async () => {
+  const p = await page(), module = `cas:sha256-${await p.ada.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...s, tx.payload] } }, query(s) { return s } }'), [], 'public')}`
+  const begin = async (topic: string) => {
+    p.clock.t += 10
+    await p.ada.setReducer({ topic, module, state: [], settings: { readers: 'public' }, then: [{ topic, command: 'add', input: `first in ${topic}` }] })
+    await settle(p.ada)
+  }
+  await begin('early')
+  expect(await p.ada.addHost(p.two.listed.address)).toBeNull()
+  await p.equal()
+  await p.ben.sync()
+  await begin('later')
+  const at = (host: TestHost) => Promise.all(['early', 'later'].map(async domain => {
+    const reader = signHostRequest({ to: host.service.address, action: 'read', logId: p.logId, body: null, issuedAtMs: p.now(), signer: p.owner })
+    return (await host.service.pullAfter(p.logId, domain, '', { reader })).entries.map(e => e.copy)
+  }))
+  const there = await at(p.one)
+  expect(there.map(copies => copies.length)).toEqual([1, 1])
+  await expect.poll(() => at(p.two).catch(() => []), SOON).toEqual(there)
+  // The second alone is enough
+  p.one.out = 'refuses'
+  await expect.poll(async () => { await p.ben.sync(); return [p.ben.topic('early'), p.ben.topic('later')] }, SOON).toEqual([['first in early'], ['first in later']])
+}, 90_000)
+
 describe.each<[Out]>([['refuses'], ['hangs']])('the first host %s for an hour', out => {
   it('what is written at either comes to the other, live and after a break', async () => {
     const p = await page()

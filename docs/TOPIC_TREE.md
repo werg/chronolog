@@ -10,7 +10,7 @@ everything below `games` without `games` itself. A right that is cut anywhere is
 
 ## Which domain a name is in
 
-A log's genesis has `settings`, by the topic's name. One with an `order` or `readers` begins a domain, which goes by that name and holds all that is below it, down to the next one that begins one:
+A log has `settings`, by the topic's name, from its genesis on or from [later](#domains-that-begin-later). One with an `order` or `readers` begins a domain, which goes by that name and holds all that is below it, down to the next one that begins one:
 
 ```ts
 await createLog(host, {
@@ -37,6 +37,26 @@ await createLog(host, {
 
 What a topic leaves out is that of the nearest name above it with settings. `authority` is no topic: its one setting, `order`, is that of the log's rules. No topic is called `authority` or `votes`, or stands below them.
 
+### Domains that begin later
+
+```ts
+await session.setReducer({ topic: 'team/ledger', settings: { order: sequencerPolicy(key) }, module, state, then })
+```
+
+This says the settings to the log's rules, and then introduces the topic in the new domain, with its first commands (`then`). It waits for nobody: this device sends what is at or below the name to the new domain at once. If the log
+refuses the settings, those writes come back (`UNKNOWN_DOMAIN`) and count nowhere. The relation `settings` alone begins a domain without a topic.
+
+- **Who may.** Whoever holds `govern`. Or the log has settings for `game/*` (one `*`, at the end): then whoever may introduce `game/7` begins it with `settings: {}`, and it takes what `game/*` says. Each such game is a domain of the log
+  once it was begun, and is listed (`session.domains`).
+- **Where nothing is yet.** A name with a topic at or below it begins no domain, since its history would be in two (`DOMAIN_NAME_TAKEN`). The rules refuse what they know of: bindings and other domains. The device that says the settings refuses what
+  it sees in the branch, with the names, and sends nothing.
+- **When somebody makes such a topic at the same time,** the position of the settings decides. After it the domain above refuses each command at or below the name with `TOPIC_IN_DOMAIN:<topic>:<domain>`, which names the domain that the topic is in
+  now. What came before counts as it did.
+- **A topic that was left behind** that way stays in the domain it was made in, with all that was written to it before. `query`, `queryFinal`, views and checkpoints go on giving it by its name, until the new domain has a topic of the same name. From then on
+  the name means the new one, and the old is read as of an earlier time (`readViewAt`) or shown from its own domain (`show('/', …)`). `domainOf(name)` says where the name is written, `readDomainOf(name)` where it is read.
+- **It never ends, and it can't take in what is above it.** Who orders it, who reads it and its limits change like those of any domain.
+- **An entry of a domain that a device hasn't heard of** is kept, and the device asks for the rules.
+
 ## A reducer of one's own
 
 Each topic has one reducer. Whoever holds `introduce` and `write` (writers do, unless the log takes it out of their role) gives a new topic a reducer of its own:
@@ -62,7 +82,7 @@ What stands beside an introduced topic (`OwnTopic`, under `own` in the domain's 
 
 - **Changing.** The owner, or whoever holds `bind`, sends `setReducer` again. It names the reducer that it replaces, so of two changes at once the second is refused (`REDUCER_STALE`).
 - **Below.** The nearest introduced topic above a name decides who may introduce there. Whoever does owns what they introduced.
-- **What nobody introduces.** A name that the log bound by its authority or gave settings in the genesis, or that is in another domain than the write (`REDUCER_IS_THE_LOGS`), and names by which a binding knows whose commands it takes
+- **What nobody introduces.** A name that the log bound by its authority or gave settings in the genesis (one that a member began is theirs to introduce) (`REDUCER_IS_THE_LOGS`), one that is in another domain than the write (`TOPIC_IN_DOMAIN`), and names by which a binding knows whose commands it takes
   (`takesFrom`, `takesOutboxFrom`), a bound family (`account/*`) or the log's votes. A family leaves its names free with `config.introduce: true`.
 - **`takesFrom` of an introduced reducer** names topics that are there or below it (`REDUCER_TAKES_UNKNOWN`). A topic that takes commands from a family takes those of an introduced one in it only for that one's owner.
 - **`bind`** still belongs to the log's administrators. It may take over an introduced topic, whose state stays.
@@ -73,7 +93,7 @@ A log that keeps reducers to its administrators redefines the `writer` role with
 
 Nothing below is built yet.
 
-**What of [ONE_TREE.md](ONE_TREE.md) isn't there yet.** A domain begins with the genesis and not later, and the outbox has an address of its own.
+**What of [ONE_TREE.md](ONE_TREE.md) isn't there yet.** The rules can't have every kind of order, and the outbox has an address of its own.
 What stays true: one write is atomic, and one program reads another's state, only within one order.
 
 **The root's reducer gives the rules.** It is the first program of a log and says which rights, reducers and settings hold below. It gives them as data. The fold looks them up at the place that

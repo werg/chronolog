@@ -59,7 +59,8 @@ These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL
 | `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality' \| 'rules' \| 'hook', name, ref, profile, body? }` | `registry:<name>` |
 | `authority_rules` | `{ rules: cas ref, source?, hooks? }` (§5) | `authority_rules` |
 
-`settings` names a topic that begins a domain, and what it leaves out stays as it is. `null` for `rulesMs`, `limits.fuel` or `limits.guests` takes back what the topic said itself, so that what is above counts again. It is one statement, but no one
+`settings` names a topic that begins a domain, and what it leaves out stays as it is. For another name it begins one ([topics as a tree](TOPIC_TREE.md#domains-that-begin-later)), and then has to come to an order or readers. For a name like `game/*` it
+says what each domain that begins right below goes on from, and `{ topic: 'game/7' }` alone, from whoever may introduce that topic, then begins one. `null` for `rulesMs`, `limits.fuel` or `limits.guests` takes back what the topic said itself, so that what is above counts again. It is one statement, but no one
 right: what needs more voices, waits or is sealed is each part by its name ([authority model](AUTHORITY_MODEL.md) §2.9), and a statement that names two has to meet both. A seal on a part of a domain's settings keeps what holds there, also
 where it came from a topic above: that one can still change, and it no longer reaches the sealed domain. Only less fuel, tighter guest limits or fewer names than a sealed domain below has are refused above it. `authority` takes an `order` and nothing else.
 

@@ -297,6 +297,14 @@ export class LogSessionStore {
     })
   }
 
+  /** `domain` began after the log did: `load` reads what is kept of it too. */
+  putDomain(domain: string): void {
+    if (this.#later.has(domain)) return
+    this.#later.add(domain)
+    this.#put(`dn/${nameInKey(domain)}`, true)
+  }
+  readonly #later = new Set<string>()
+
   putCheckpointBase(domain: string, record: CheckpointBaseRecord): void { this.#put(`cb/${nameInKey(domain)}`, record) }
   dropCheckpointBase(domain: string): void { this.#del(`sc/${nameInKey(domain)}`); this.#del(`cb/${nameInKey(domain)}`) }
   /** A published checkpoint kept as a starting point for reads of the past. */
@@ -692,6 +700,7 @@ export class LogSessionStore {
         case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), readCheckpointBaseRecord(value)); break
         case 'po': peerCheckpoints.set(decodeURIComponent(parts[1]!), value as LogCheckpoint); break
         case 'pc': pastCheckpoints.push({ domain: decodeURIComponent(parts[1]!), throughMs: Number(parts[2]), base: readCheckpointBaseRecord(value) }); break
+        case 'dn': this.#later.add(decodeURIComponent(parts[1]!)); break
         case 'gp': setAside.set(decodeURIComponent(parts[1]!), value as number); break
         case 'fs': foldSnapshots.set(decodeURIComponent(parts[1]!), value as LogFoldSnapshot); break
         case 'bg': begins = value as readonly GivenEntry[]; break
@@ -722,7 +731,7 @@ export class LogSessionStore {
     if (oldParts.length > 0 && !this.#closed) await this.#run(() => deleteBytesMany(this.#store, oldParts))
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
-    const names = domainsOf(genesis).all.map(d => d.domain)
+    const names = [...domainsOf(genesis).all.map(d => d.domain), ...this.#later]
     const ownBases = new Map(names.flatMap(domain => { const own = ownBaseOn(foldSnapshots.get(domain), this.#logId, domain, checkpointBases.get(domain)); return own === null ? [] : [[domain, own] as const] }))
     const from = after ?? ((domain: string) => {
       // The authority's history before its base is read along: it answers for the past

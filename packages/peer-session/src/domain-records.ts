@@ -8,8 +8,9 @@
  */
 import type { TopicIntroducer } from '@chronolog/kernel'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
-import type { FactLabel, GuestLimits, OutboxRow, ShownCheck } from '@chronolog/kernel'
-import { assertKnownOptions, compareBytes, domainLookup, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId } from '@chronolog/canonical'
+import { encodeKernelCbor, type FactLabel, type GuestLimits, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
+import { assertKnownOptions, compareBytes, domainLookup, equalBytes, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
+import type { FinalitySegment } from './datalog-authority.js'
 import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, parseGuestLimits } from './authority-values.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, resolveSettlement, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainPrivacy, DomainRecord, LogSettings, OrderingLane, TopicLimits, TopicOptions, TopicSettings, VerifierBinding } from './log-session-types.js'
@@ -149,6 +150,11 @@ export function settingsProblem(settings: unknown): string | null {
   return null
 }
 
+/** The name whose settings those of `name` go on from, where there are any: `game/*` for `game/7` (`TopicSettings`). */
+export const templateAbove = (name: string): string => `${name.slice(0, Math.max(0, name.lastIndexOf('/')))}/*`
+/** Whether settings can stand under `name`: a topic, or all right below one. */
+export const isSettingsName = (name: string): boolean => { const own = name.endsWith('/*') ? name.slice(0, -2) : name; return isTopicName(own) && !isTemplate(own) }
+
 /** Why these are not the settings that `name` can begin with, or null. */
 function topicSettingsProblem(name: string, settings: unknown): string | null {
   const problem = settingsProblem(settings)
@@ -160,7 +166,7 @@ function topicSettingsProblem(name: string, settings: unknown): string | null {
     // What a build allows by default changes with it, and a log's root goes by what it says itself
     return allows === undefined ? 'the root says what it allows' : null
   }
-  if (!isTopicName(name) || isTemplate(name)) return 'no topic can have this name'
+  if (!isSettingsName(name)) return 'no topic can have this name'
   return order === undefined && readers === undefined ? 'it sets an order or readers' : null
 }
 
@@ -192,14 +198,14 @@ export function widerProblem({ limits, allows }: TopicSettings, above: Pick<Doma
 
 /** What a log's settings come to. */
 export interface LogDomains {
-  /** Every domain once, that of the rules first and the root's after it. */
+  /** What each name with settings comes to, that of the rules first and the root's after it: every domain, and names like `game/*`. */
   readonly all: readonly DomainRecord[]
-  /** Those that hold topics: all but the rules'. */
+  /** The domains that hold topics: neither the rules nor `game/*`. */
   readonly records: readonly DomainRecord[]
   readonly get: (domain: string) => DomainRecord | undefined
   /** The domain that a name is in: the nearest name at or above it that begins one, else the root (`domainLookup`). */
   readonly of: (name: string) => string
-  /** What the settings of a topic other than the root leave out is that of this domain: the one that the name above it is in. */
+  /** What the settings of a topic other than the root leave out is that of `game/*` where the log says something for it, and else of the domain that the name above it is in. */
   readonly above: (name: string) => DomainRecord
 }
 const DOMAINS = new WeakMap<LogSettings, LogDomains>()
@@ -210,8 +216,8 @@ export function domainsOf({ settings }: { readonly settings: LogSettings }): Log
   if (made === undefined) {
     // A name stands before all below it, so what a topic goes by is there already
     const names = Object.keys(settings).filter(name => name !== ROOT_TOPIC && name !== AUTHORITY_DOMAIN).sort((a, b) => compareBytes(utf8(a), utf8(b)))
-    const of = domainLookup(new Set(names)), found = new Map<string, DomainRecord>()
-    const above = (name: string): DomainRecord => found.get(name === AUTHORITY_DOMAIN ? ROOT_TOPIC : of(name.slice(0, Math.max(0, name.lastIndexOf('/')))))!
+    const of = domainLookup(new Set(names.filter(name => !isTemplate(name)))), found = new Map<string, DomainRecord>()
+    const above = (name: string): DomainRecord => (isTemplate(name) ? undefined : found.get(templateAbove(name))) ?? found.get(name === AUTHORITY_DOMAIN ? ROOT_TOPIC : of(name.slice(0, Math.max(0, name.lastIndexOf('/')))))!
     const add = (domain: string, own: TopicSettings, over: Omit<DomainRecord, 'domain' | 'finality'> & { readonly finality?: VerifierBinding }, isRoot = false): DomainRecord => {
       const rulesMs = own.rulesMs ?? over.rulesMs
       const record = {
@@ -228,8 +234,13 @@ export function domainsOf({ settings }: { readonly settings: LogSettings }): Log
     const records = [add(ROOT_TOPIC, settings[ROOT_TOPIC]!, none, true)]
     // The rules may use what the root allows, and anybody can read who is on the log (`isOpen`)
     const rules = add(AUTHORITY_DOMAIN, settings[AUTHORITY_DOMAIN]!, { ...none, limits: records[0]!.limits, uses: records[0]!.uses })
-    for (const name of names) records.push(add(name, settings[name]!, above(name)))
-    DOMAINS.set(settings, made = { all: [rules, ...records], records, get: domain => found.get(domain), of, above })
+    const all = [rules, records[0]!]
+    for (const name of names) {
+      const record = add(name, settings[name]!, above(name))
+      all.push(record)
+      if (!isTemplate(name)) records.push(record)
+    }
+    DOMAINS.set(settings, made = { all, records, get: domain => found.get(domain), of, above })
   }
   return made
 }
@@ -312,22 +323,35 @@ const READERS_OPTIONS = optionKeys<Exclude<DomainPrivacy['content'], 'public'>>(
 const LIMITS_OPTIONS = optionKeys<TopicLimits>()(['fuel', 'guests'])
 
 /**
+ * Where the topic `name` is read: the nearest domain at or above it that has it. That is another than the one the name is in (`domainOf`) for a topic made
+ * while a domain began above it. It stays where it was made, and nothing is written there any more (docs/TOPIC_TREE.md). Undefined: no domain has it.
+ */
+export function domainWith(name: string, has: (domain: string) => boolean): string | undefined {
+  for (let at = name; at !== ''; at = at.slice(0, Math.max(0, at.lastIndexOf('/')))) if (has(at)) return at
+  return has(ROOT_TOPIC) ? ROOT_TOPIC : undefined
+}
+
+/** What the topic `name` sets, from an app's options for it. Refuses an option it does not know (`OPTION_UNKNOWN:<key>`), at each level. */
+export function topicSettingsOf(name: string, given: TopicOptions): TopicSettings {
+  const where = `settings of ${name}`
+  assertKnownOptions(given, TOPIC_OPTIONS, where)
+  const { order, ...own } = given
+  if (!isSequencePolicy(order)) assertSettlementOptions(order, `${where} order`)
+  assertKnownOptions(own.readers, READERS_OPTIONS, `${where} readers`)
+  assertKnownOptions(own.limits, LIMITS_OPTIONS, `${where} limits`)
+  return { ...own, ...(order === undefined ? {} : { order: finalityBinding(order) }) }
+}
+
+/**
  * A genesis's settings from `createLog`'s: the root and the rules under `finality` where they name no order, the root with all that it allows
- * said: unless it names that itself, `STANDARD_USES` and each verifier that a domain of the log starts under. Refuses an option it does not
- * know (`OPTION_UNKNOWN:<key>`), at each level.
+ * said: unless it names that itself, `STANDARD_USES` and each verifier that a domain of the log starts under.
  */
 export function settingsOf(options: Readonly<Record<string, TopicOptions>>, finality: SettlementPolicy): LogSettings {
   const out: [string, TopicSettings][] = [], verifiers = new Set(STANDARD_USES)
   for (const name of new Set([AUTHORITY_DOMAIN, ROOT_TOPIC, ...Object.keys(options).sort()])) {
-    const given = Object.hasOwn(options, name) ? options[name]! : {}, where = `settings of ${name}`
-    assertKnownOptions(given, TOPIC_OPTIONS, where)
-    if (!isSequencePolicy(given.order)) assertSettlementOptions(given.order, `${where} order`)
-    assertKnownOptions(given.readers, READERS_OPTIONS, `${where} readers`)
-    assertKnownOptions(given.limits, LIMITS_OPTIONS, `${where} limits`)
-    const { order = name === ROOT_TOPIC || name === AUTHORITY_DOMAIN ? finality : undefined, ...own } = given
-    const binding = order === undefined ? undefined : finalityBinding(order)
-    if (binding !== undefined) verifiers.add(binding.verifier)
-    out.push([name, { ...own, ...(binding === undefined ? {} : { order: binding }) }])
+    const given = Object.hasOwn(options, name) ? options[name]! : {}, own = topicSettingsOf(name, name === ROOT_TOPIC || name === AUTHORITY_DOMAIN ? { ...given, order: given.order ?? finality } : given)
+    if (own.order !== undefined) verifiers.add(own.order.verifier)
+    out.push([name, own])
   }
   return Object.fromEntries(out.map(([name, own]) => [name, name === ROOT_TOPIC && own.allows === undefined ? { ...own, allows: [...verifiers].sort() } : own]))
 }
@@ -394,3 +418,11 @@ export function segmentAt<S extends { readonly from: number }>(segments: readonl
 }
 
 export type { AnchorBinding, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding }
+
+export const equal = (a: unknown, b: unknown): boolean => a === b || equalBytes(encodeKernelCbor(a ?? null), encodeKernelCbor(b ?? null))
+/** The segment that a domain goes on with once it stands as the record says. `own`: what its topic says itself. */
+export const finalityFrom = ({ finality, rulesMs }: DomainRecord, own: TopicSettings, from: number, { number, hash }: StepName): FinalitySegment =>
+  ({ from, verifier: finality, step: { number, hash }, ...(rulesMs === undefined ? {} : { rulesMs }), ...(own.order === undefined ? {} : { own: true }) })
+/** How old the rules can be that a domain goes by under this order. */
+export const rulesAgeOf = ({ verifier: { policy }, rulesMs }: { readonly verifier: VerifierBinding; readonly rulesMs?: number }): number | undefined => rulesMs ?? (isSequencePolicy(policy) ? policy.windowMs : undefined)
+export const sameFinality = (a: FinalitySegment, b: FinalitySegment): boolean => a.own === b.own && rulesAgeOf(a) === rulesAgeOf(b) && equal(a.verifier, b.verifier)

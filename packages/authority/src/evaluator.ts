@@ -88,6 +88,8 @@ export interface AuthorityFacts {
   isBanned(subject: string): boolean
   /** The domain a name is in. */
   domainOf(name: string): string
+  /** Whether the log says what a topic sets, or what all right below one do (`game/*`). */
+  hasSettings(name: string): boolean
   /** Whether `target_policy(target, { inherit: false })` cuts inheritance below `target`. */
   isCut(target: string): boolean
   /** A role's capabilities, or undefined when the page defines no such role. */
@@ -197,7 +199,7 @@ function ancestry(state: AuthorityFacts, target: string): readonly (readonly [st
   const out: [string, boolean, boolean][] = []
   let above = false
   let aboveRead = false
-  for (let t: string | null = target; t !== null; t = targetParent(t, name => state.domainOf(name))) {
+  for (let t: string | null = target; t !== null; t = targetParent(t, name => state.domainOf(name), name => state.hasSettings(name))) {
     out.push([t, above, aboveRead])
     if (state.isCut(t)) {
       above = true

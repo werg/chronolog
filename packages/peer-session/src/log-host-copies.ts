@@ -210,8 +210,14 @@ class Carrier {
     return { reader: at.reader }
   }
 
-  /** The genesis' domains, and the authority. */
-  get #domains(): readonly string[] { return domainsOf(this.#genesis).records.map(d => d.domain) }
+  /** The log's domains but that of its rules, as this host knows them (`#heedDomains`). */
+  #domains: readonly string[] = []
+  /** Whether there are more than before. */
+  async #heedDomains(): Promise<boolean> {
+    const had = this.#domains.length
+    this.#domains = (await this.#o.service.hostsOf(this.#logId))?.domains ?? domainsOf(this.#genesis).records.map(d => d.domain)
+    return this.#domains.length > had
+  }
 
   /** At the start and after every break. A host that is new is given all of it first. */
   async #meet(): Promise<void> {
@@ -226,6 +232,7 @@ class Carrier {
   /** Compare what both have: one request where that is the same. Each is given what it lacks. */
   async #compare(): Promise<void> {
     const here = this.#here, there = this.#there
+    await this.#heedDomains()
     const domains = [AUTHORITY_DOMAIN, ...this.#domains].flatMap(d => [d, votesDomain(d)])
     type Messages = Parameters<LogServiceApi['compareCopies']>[1]
     const ask = (at: Side) => (messages: Messages) => at.api.compareCopies(this.#logId, messages, this.#reader(at))
@@ -245,6 +252,8 @@ class Carrier {
       here.cursors.set(domain, own.next)
       there.cursors.set(domain, next)
     }
+    // The other's rules named more of them
+    if (await this.#heedDomains()) return this.#compare()
     // Each has the entries now that the other had: so the one whose copy went less far back goes as far as the other
     for (const domain of this.#domains) {
       const from = own.since?.[domain] ?? -1, to = since[domain] ?? -1
@@ -294,7 +303,10 @@ class Carrier {
 
   /** All that came to `from` since it was last read goes to `to`. */
   async #carry(from: Side, to: Side, fills = false): Promise<void> {
+    // What the rules here name now goes there first, and what comes from there names more
+    if (to !== this.#here) await this.#heedDomains()
     await this.#carryDomain(from, to, AUTHORITY_DOMAIN, fills)
+    if (to === this.#here) await this.#heedDomains()
     const voted: string[] = [AUTHORITY_DOMAIN]
     for (const domain of this.#domains) if (await this.#carryDomain(from, to, domain, fills)) voted.push(domain)
     if (!fills) for (const domain of voted) await this.#carryCertificates(from, to, domain)

@@ -12,9 +12,9 @@ import { type LogRows, NO_LOG_ROWS } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { type ContentAddressedStore, contentResourceHashes, decodeCasNode, encodeCasNode } from '@chronolog/records'
-import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, type BindRegister } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, type BindRegister, type needsMore } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import type { LogAuthorityView } from './log-authority-view.js'
+import type { AuthorityCheckpointBase, LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import { loadAfter, type LogSessionStore } from './log-session-store.js'
 import type { BootCheckpoint, DomainRecord, DomainLogGenesis, SettledCommandRecord } from './log-session-types.js'
@@ -28,7 +28,7 @@ import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
   /** Loads what the folds of these, and of others onto such registers, need (`LogSession.#readyFor`). */
-  readyFor(entries: readonly LogEntry[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void>
+  readyFor(entries: readonly LogEntry[], registers?: Parameters<typeof needsMore>[0] & Pick<AuthorityRegisters, 'authorityRules'>): Promise<void>
   readonly prunedBehind: Set<string>
   lacksContent(domain: string): boolean
   readonly keyOf: KeyOf
@@ -42,7 +42,8 @@ export interface LogSessionCheckpointsAccess {
   readonly entries: EntryLogs
   readonly domainSpecs: Map<string, DomainRecord>
   authorityView: LogAuthorityView | null
-  ensureAuthorityView(): LogAuthorityView
+  /** Begin the authority with this state of it. */
+  startAuthority(base: AuthorityCheckpointBase): void
   rebuildDomainEngine(domain: string): Promise<void>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
   verifyForRelease(domain: string, release: 'final' | 'checkpoint'): Promise<boolean>
@@ -308,7 +309,7 @@ async function installAuthority(session: LogSessionCheckpointsAccess, genesis: D
   if (session.checkpointBases.has(AUTHORITY_DOMAIN) || [...(session.authorityView?.entries().values() ?? [])].some(entry => entry.head.at! <= named.cut.throughMs)) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
   const base = baseOf(session.logId, AUTHORITY_DOMAIN, named, { log: NO_LOG_ROWS, before, authority, signedBy })
   const { inlineBodies, programBindings, entryCount } = authority
-  session.ensureAuthorityView().installBase({
+  session.startAuthority({
     throughMs: base.throughMs, entryCount, registers,
     ...(inlineBodies !== undefined ? { inlineBodies } : {}), ...(programBindings !== undefined ? { programBindings } : {}),
   })

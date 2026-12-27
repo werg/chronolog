@@ -59,7 +59,7 @@ export class BatchCalls {
 
   async batchTopics(domain: string, template: string, at: 'live' | 'final' = 'live'): Promise<readonly string[]> {
     const { engine } = await this.#at(domain, template, at), prefix = template.split('*', 1)[0]!
-    return [...engine.topicStates().keys()].filter(topic => topic.startsWith(prefix) && (topic === template || templateOf(topic) === template)).sort()
+    return [...engine.topicStates().keys()].filter(topic => topic.startsWith(prefix) && (topic === template || templateOf(topic, domain) === template)).sort()
   }
 
   async changes(domain: string, topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: (topic: string, part: BatchChanges) => void): Promise<void> {
@@ -69,7 +69,7 @@ export class BatchCalls {
     if (before === undefined ? then?.bound(topic) === true : !isBatch(before) || before.binding.module !== program.binding.module) throw new Error('BATCH_CHANGES_OTHER_PROGRAM')
     const was = then === null || before === undefined ? new TopicState() : then.states, own = program.binding.topics
     for (const changed of [...now.states.changedSince(was)].sort()) {
-      if (!own.includes(changed) && !own.includes(templateOf(changed) ?? '')) continue
+      if (!own.includes(changed) && !own.includes(templateOf(changed, domain) ?? '')) continue
       const [a, b] = [was, now.states].map(states => treesIn(states)(changed)?.state ?? null) as [TreeState | null, TreeState | null]
       if (a === b || a !== null && b !== null && equalBytes(a.root, b.root)) continue
       for (const part of await program.changes(name, changed, a, b)) take(changed, part)
@@ -86,7 +86,7 @@ export class BatchCalls {
       states = held.states as TopicState
       programs = held.topicPrograms
     } else ({ states, programs } = (await this.access.states.reading(domain, at, tree => tree.open(at))).rows)
-    const hashOf = (topic: string) => programs.get(topic) ?? programs.get(templateOf(topic) ?? '')
+    const hashOf = (topic: string) => programs.get(topic) ?? programs.get(templateOf(topic, domain) ?? '')
     return { states, bound: topic => hashOf(topic) !== undefined, programOf: topic => { const hash = hashOf(topic); return hash === undefined ? undefined : this.access.programs.get(hash, domain) } }
   }
 

@@ -3,8 +3,8 @@ import { SET_REDUCER } from '@chronolog/kernel'
 import { CLAIMS_TOGETHER_MS } from './announced-runs.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
-import { operationError, SessionError } from './operation-error.js'
-import { domainLabel, domainsOf } from './domain-records.js'
+import { operationError } from './operation-error.js'
+import { domainLabel, domainsOf, domainWith, topicSettingsOf } from './domain-records.js'
 import type { LogTopicInterestsApi, TopicAffinityOptions } from './log-topic-affinity.js'
 import { observeOperation } from './operation-observer.js'
 /**
@@ -56,7 +56,7 @@ import type { ApprovalObject } from './approval.js'
 import { releaseDigest } from './named-bytes.js'
 import { personOf, workerOf, worksForPersonOf } from './authority-members.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, approverKey, MAX_PROPOSAL_TTL_MS, trusting, voterName, PROPOSAL_TTL_MS, type ApprovalRule, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type HistoryRetention, admitAs, admitKeyringAs, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, quorumThreshold, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister, memberIndex, type WorksFor, DEFAULT_GUEST_LIMITS, type RemovedKey } from './datalog-authority.js'
-import { authorityGenesisOf, genesisRecordOf, isOpen } from './log-session-genesis.js'
+import { authorityGenesisOf, domainRecordOf, isOpen } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import type { ShownBinding } from './shown-binding.js'
 import { openCell, sealCell } from './sealed-cell.js'
@@ -116,7 +116,7 @@ import {
 import type { IdleHandle } from './idle-prefetch.js'
 import type { ShowRow, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { RemovalStands } from './early-word.js'
-import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogCheckpoint, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey } from './log-session-types.js'
+import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogCheckpoint, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey, TopicOptions } from './log-session-types.js'
 import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
 import type { LogHost } from './log-hosts.js'
 import type { HostState } from './log-host-list.js'
@@ -1063,7 +1063,6 @@ const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
 ])
 const PEERS_RETRY_OPTIONS = optionKeys<NonNullable<LogPeersOptions['retry']>>()(['baseMs', 'maxMs'])
 const PRESENCE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['presence']>>()(['ttlMs', 'siblings'])
-const LOG_BRANCH_OPTIONS = optionKeys<LogBranchOptions>()(['topic', 'shared', 'scratchpad', 'persist', 'follow', 'at', 'onRebase'])
 
 /** Refuse `LogApplicationSession.open` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): void {
@@ -1594,7 +1593,7 @@ export class LogApplicationSession {
     session.checkEntries = options.checkpoints?.checkEntries ?? CHECK_ENTRIES
     this.#attests = attests
     const defaultGroup = (): string | undefined =>
-      domainLabel(domainsOf(options.genesis).records.find(d => domainLabel(d) !== 'public')) ?? this.session.authority?.latest().registers.groups.keys().next().value
+      domainLabel(this.session.domains.find(d => domainLabel(d) !== 'public')) ?? this.session.authority?.latest().registers.groups.keys().next().value
     const logId = options.genesis.logId
     this.#makeContent = async () => {
       const [[{ ApplicationContent: Content }, { casMirrorContentSource }], contentKey] = await Promise.all([contentCode(), importSigningPrivateKey(options.identity.signingSeed, false)])
@@ -1609,7 +1608,7 @@ export class LogApplicationSession {
           // content, a public checkpoint among it); private content still needs the group's key.
           // While starting from checkpoints the authority is not pulled yet: the group key the boot
           // answer's lockbox gave is what opens a private bundle
-          isReader: pk => this.isReader(pk) || this.#readingCheckpoints > 0 || domainsOf(options.genesis).records.some(d => domainLabel(d) === 'public'),
+          isReader: pk => this.isReader(pk) || this.#readingCheckpoints > 0 || this.session.domains.some(d => domainLabel(d) === 'public'),
           currentEpoch: group => {
             const g = group ?? defaultGroup()
             return g === undefined ? null : this.session.authority?.latest().registers.groups.get(g)?.currentEpoch ?? null
@@ -1649,7 +1648,7 @@ export class LogApplicationSession {
         this.#emitStatus()
       }
     }
-    const visibilityFor = (name = ROOT_TOPIC): 'public' | 'private' => domainLabel(genesisRecordOf(options.genesis, session.domainOf(name))) === 'public' ? 'public' : 'private'
+    const visibilityFor = (name = ROOT_TOPIC): 'public' | 'private' => domainLabel(session.peerDomain(session.domainOf(name))) === 'public' ? 'public' : 'private'
     // A new device has no state yet that says where the content lies: that comes with the first sync
     const whenNamed = async <T>(ask: () => Promise<T>, signal?: AbortSignal): Promise<T> => {
       try { return await ask() } catch (error) {
@@ -1777,7 +1776,7 @@ export class LogApplicationSession {
       if (changed !== undefined) for (const name of previous === undefined ? engine.topics : engine.changedSince(previous)) changed.add(name)
       observed.set(domain, engine.rows())
     }
-    for (const { domain } of domainsOf(options.genesis).records) observe(domain)
+    for (const { domain } of this.session.domains) observe(domain)
     session.keepsBundles((domain, bytes) => this.#keepBundle(domain, bytes))
     if (this.#firstQueries.length > 0) session.makesPictures(async (domain, throughMs) => {
       const picture = domain === AUTHORITY_DOMAIN ? null : (await session.exportCheckpoint(domain, { throughMs, firstQueries: this.#firstQueries }))?.picture ?? null
@@ -2143,7 +2142,8 @@ export class LogApplicationSession {
     let topics: readonly string[] | null = null
     const selfHex = this.id
     /** What the domain of a topic was, where the topic was there. */
-    const capturedAt = (topic: string) => { const captured = snapshot.domains.get(this.session.domainOf(topic)); return captured?.states.has(topic) === true ? captured : undefined }
+    const domainAt = (topic: string) => domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true)
+    const capturedAt = (topic: string) => snapshot.domains.get(domainAt(topic) ?? '')
     let released = false
     let events: readonly LogEvent[] | null = null
     const eventsOf = (): readonly LogEvent[] => (events ??= foldedEvents([...snapshot.domains.keys()].flatMap(d => this.session.foldedCommands(snapshot, d))))
@@ -2190,8 +2190,8 @@ export class LogApplicationSession {
         return executeReadOnlySqlJoin<T>(
           this.cas,
           snapshot,
-          topic => this.session.domainOf(topic),
-          d => domainLabel(domainsOf(this.genesis).get(d)!) === 'public' ? 'public' : 'private',
+          topic => domainAt(topic) ?? this.session.domainOf(topic),
+          d => domainLabel(this.session.peerDomain(d)!) === 'public' ? 'public' : 'private',
           sources,
           sql,
           params,
@@ -2206,10 +2206,10 @@ export class LogApplicationSession {
       },
       topicSource: (topic: string): ReadTopicSource | null => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        const here = capturedAt(topic)
+        const domain = domainAt(topic), here = domain === undefined ? undefined : snapshot.domains.get(domain)
         if (here === undefined) return null
         return {
-          domain: this.session.domainOf(topic),
+          domain: domain!,
           root: here.stateRoot,
           throughMs: here.evidence.ordering.finalThroughMs,
           program: here.programOf(topic)?.hash ?? null,
@@ -2256,7 +2256,7 @@ export class LogApplicationSession {
 
   /** A topic's current state (settled order, then this device's and peers' pending writes). */
   topic<T = unknown>(name: string): T | undefined {
-    return structuredClone(this.session.getEngine(name).getTopicState(name)) as T | undefined
+    return structuredClone(this.session.getEngine(this.session.readDomainOf(name) ?? name).getTopicState(name)) as T | undefined
   }
 
   /** What `topic`'s newest commands returned as their `result`, oldest first (`LogSession.results`). */
@@ -2363,12 +2363,12 @@ export class LogApplicationSession {
     if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
     const introduced = new Set(updates.filter(u => u.command === SET_REDUCER).map(u => u.topic)), topics = updates.map(u => u.topic), domain = this.session.domainOfAll(topics)
     const unknown = !this.session.readRules ? undefined : topics.find(topic => !introduced.has(topic) && !this.session.hasTopic(topic))
-    if (unknown !== undefined) throw new Error(`UNKNOWN_TOPIC:${unknown}`)
+    if (unknown !== undefined) throw new Error(this.session.readDomainOf(unknown) === undefined ? `UNKNOWN_TOPIC:${unknown}` : `TOPIC_IN_DOMAIN:${unknown}:${domain}`)
     return domain
   }
 
   async query<T = unknown>(topic: string, input: unknown): Promise<T> {
-    if (!this.session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+    if (this.session.readDomainOf(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
     return (await this.session.query(topic, input)) as T
   }
 
@@ -2470,7 +2470,7 @@ export class LogApplicationSession {
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
     // What a write is refused for may fall away again once it was written anew, and then both would count: so the log counts them once
     if (onLateRefusal === 'rebase' && request?.ends === undefined) request = { id: request?.id ?? bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), ends: authorTimeMs + MAX_REQUEST_MS }
-    const publicDomain = domainLabel(domainsOf(this.genesis).get(domain)) === 'public'
+    const publicDomain = domainLabel(this.session.peerDomain(domain)) === 'public'
     if (submission.target === 'family' && !publicDomain) {
       throw Object.assign(new Error(`FAMILY_WRITE_PRIVATE:${first.topic}`), { code: 'FAMILY_WRITE_PRIVATE' })
     }
@@ -2486,7 +2486,7 @@ export class LogApplicationSession {
       const ref = `cas:sha256-${await this.cas.put(bytes, [], 'public')}`
       preview = { topic, ref, bytes: bytes.byteLength, mediaType }
     }
-    const visibility: StoredOperation['visibility'] = domainLabel(domainsOf(this.genesis).get(domain)) === 'public' ? 'public' : 'encrypted'
+    const visibility: StoredOperation['visibility'] = domainLabel(this.session.peerDomain(domain)) === 'public' ? 'public' : 'encrypted'
     const recordOf = (entry: LogEntry): StoredOperation => ({
       domain,
       factId: entry.id,
@@ -2596,7 +2596,7 @@ export class LogApplicationSession {
       parts: commands.length,
       commandIds: commandIdsOf(entry),
       authorTimeMs: entry.head.at!,
-      visibility: domainLabel(domainsOf(this.genesis).get(domain)) === 'public' ? 'public' : 'encrypted',
+      visibility: domainLabel(this.session.peerDomain(domain)) === 'public' ? 'public' : 'encrypted',
     }
     this.#operations.set(operationId, record)
     await this.#followStored(operationId, record, entry, submission)
@@ -2755,7 +2755,7 @@ export class LogApplicationSession {
       parts: own.parts,
       commandIds: commandIdsOf(authored.entry),
       authorTimeMs,
-      visibility: known?.visibility ?? (domainLabel(domainsOf(this.genesis).get(domain)) === 'public' ? 'public' : 'encrypted'),
+      visibility: known?.visibility ?? (domainLabel(this.session.peerDomain(domain)) === 'public' ? 'public' : 'encrypted'),
       revisions: [...(known?.revisions ?? []), { factId: refused.factId, code: refused.code }],
     }
     this.#operations.set(own.operationId, record)
@@ -2786,7 +2786,7 @@ export class LogApplicationSession {
     const authorTimeMs = submission.authorTimeMs ?? this.session.nextAuthorTime(domain)
     const { outcomes, topicStates } = await this.session.simulateCommand({
       parts, request: request ?? { id: operationId }, authorTimeMs,
-      ...(this.#writeTarget === 'family' && domainLabel(domainsOf(this.genesis).get(domain)) === 'public'
+      ...(this.#writeTarget === 'family' && domainLabel(this.session.peerDomain(domain)) === 'public'
         ? { family: familyRootOf(this.genesis) } : {}),
       ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
@@ -2809,20 +2809,7 @@ export class LogApplicationSession {
   async forkSql(topic: string): Promise<LogSqlBranch<LogOperation>> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     if (!this.session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-    // Statements run as `chronolog/sql`'s `exec` on the topic's database: through the topic's own
-    // program when it is that module, else through the version of it the topic's binding imports
-    // (a program composed over it, such as a reviewed-SQL wrapper), with the binding's config
-    const binding = this.session.authority?.latest().registers.bindingOf(topic)
-    const sql = binding?.imports['chronolog/sql']
-    if (binding === undefined || sql === undefined) {
-      throw Object.assign(new Error(`SQL_BRANCH_UNSUPPORTED:${topic}`), { code: 'SQL_BRANCH_UNSUPPORTED' })
-    }
-    const own = binding.module === sql && binding.exportName === 'default'
-    const { openLogSqlBranch } = await import('./log-sql-branch.js')
-    const candidate = await this.session.openCandidate(topic, own ? {} : {
-      programs: { [topic]: { module: sql, exportName: 'default', imports: binding.imports, builtins: binding.builtins, config: binding.config } },
-    })
-    return openLogSqlBranch({ topic, candidate, cas: this.cas, session: { submit: submission => this.submit(submission) } })
+    return (await import('./log-sql-branch.js')).sqlBranchOf(this, topic)
   }
 
   /** A write relies only on topics of its own domain: not on what it cannot read. */
@@ -3241,7 +3228,7 @@ export class LogApplicationSession {
    */
   canPeerLink(principalHex: string = this.id): boolean {
     if (this.isReader(principalHex)) return true
-    if (domainLabel(genesisRecordOf(this.genesis, ROOT_TOPIC)) !== 'public') return false
+    if (domainLabel(domainRecordOf(this.genesis, ROOT_TOPIC)) !== 'public') return false
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) return false
     return guestMaySignal(regs, principalHex, this.session.signedInGuest(principalHex), (this.#openOptions.now ?? Date.now)())
@@ -3522,7 +3509,7 @@ export class LogApplicationSession {
 
   /** The key group a topic's domain is encrypted under (null for a public topic). */
   groupOfTopic(topic: string): string | null {
-    const label = domainLabel(genesisRecordOf(this.genesis, this.session.domainOf(topic))!)
+    const label = domainLabel(this.session.peerDomain(this.session.domainOf(topic))!)
     return label === 'public' ? null : label
   }
 
@@ -3663,7 +3650,7 @@ export class LogApplicationSession {
     // The log says of nobody that they were refused, so only who may start a key at any time does it here
     for (const [group, g] of at.registers.groups) if ((keyer || isCircle(group)) && this.#heldByRefused(group, g)) groups.add(group)
     if (keyer) {
-      for (const d of domainsOf(this.genesis).records) {
+      for (const d of this.session.domains) {
         if (domainLabel(d) !== 'public' && !at.registers.groups.has(domainLabel(d))) groups.add(domainLabel(d))
       }
     }
@@ -3943,7 +3930,7 @@ export class LogApplicationSession {
     await this.session.holdFact(factId)
     const held = this.session.heldAs(factId)
     if (held !== undefined) return held
-    const { get, records } = domainsOf(this.genesis), spec = topic === undefined ? records.length === 1 ? records[0] : undefined : get(this.session.domainOf(topic))
+    const { domains } = this.session, spec = topic === undefined ? domains.length === 1 ? domains[0] : undefined : this.session.peerDomain(this.session.domainOf(topic))
     if (spec === undefined) throw new Error(`FACT_NOT_HELD: ${factId}: name a topic of its domain`)
     // The service knows a sealed entry by an id only a device that holds it can tell
     if (domainLabel(spec) !== 'public') throw new Error(`FACT_NOT_HELD: ${factId} of the private domain ${spec.domain}`)
@@ -4098,7 +4085,7 @@ export class LogApplicationSession {
       }
       const plan = hasPendingOutbox(this, { ack: wantAck })
       const remainingOpen = wantAck
-        ? domainsOf(this.genesis).records.some(d => (this.session.settledEngine(d.domain)?.outboxRows().size ?? 0) > 0)
+        ? this.session.domains.some(d => (this.session.settledEngine(d.domain)?.outboxRows().size ?? 0) > 0)
         : false
       if (plan.pendingCount === 0 && (!wantAck || (plan.ackCount === 0 && !remainingOpen))) break
       if (Date.now() >= deadline) break
@@ -4444,9 +4431,12 @@ export class LogApplicationSession {
 
   /**
    * Give a topic a reducer of its own, or change, seal or hand on one that this member introduced (`LogSession.setReducer`, docs/TOPIC_TREE.md). `then`: commands
-   * that go into the same write, such as the topic's first. The write is taken whole or not at all.
+   * that go into the same write, such as the topic's first. The write is taken whole or not at all. With `settings` a new topic begins a domain of its own
+   * first, with what it says for all below it: `{}` where `game/*` says all of it, and otherwise at least an order or readers (needs `govern`). Refused
+   * (`DOMAIN_NAME_TAKEN`) where there is a topic at or below its name already. A name that is a domain stays as it is.
    */
-  async setReducer({ then = [], operationId, ...params }: SetReducerParams & { readonly then?: readonly LogTopicUpdate[]; readonly operationId?: string }): Promise<LogOperation> {
+  async setReducer({ then = [], operationId, settings, ...params }: SetReducerParams & { readonly settings?: TopicOptions; readonly then?: readonly LogTopicUpdate[]; readonly operationId?: string }): Promise<LogOperation> {
+    if (settings !== undefined && this.session.domainOf(params.topic) !== params.topic) await this.#authority([{ relation: 'settings', topic: params.topic, ...topicSettingsOf(params.topic, settings) }])
     const { topic, command, input, content } = await this.session.reducerCommand(params)
     return this.submit({ updates: [{ topic, command, input }, ...then], content, ...(operationId === undefined ? {} : { operationId }) })
   }
@@ -4926,9 +4916,16 @@ export class LogApplicationSession {
    */
   #holdEmptyDomains(): void {
     if (this.#checkpointTrust === 'none') return
-    for (const spec of this.session.peerDomains()) {
-      if (!this.session.holdsFacts(spec.domain) && this.session.checkpointBaseOf(spec.domain) === undefined) { this.session.holdForCheckpoint(spec.domain, true); perfCount('session.checkpoint.held') }
+    const hold = (domain: string): void => {
+      if (!this.session.holdsFacts(domain) && this.session.checkpointBaseOf(domain) === undefined) { this.session.holdForCheckpoint(domain, true); perfCount('session.checkpoint.held') }
     }
+    for (const { domain } of this.session.peerDomains()) hold(domain)
+    // One that the log began later shows with the rules, while the others still wait for theirs
+    this.signal.addEventListener('abort', this.session.onDomain(domain => {
+      if (!this.session.domains.some(d => this.session.heldForCheckpoint(d.domain))) return
+      hold(domain)
+      this.#startFromPeers()
+    }), { once: true })
   }
 
   /** A domain held for its checkpoint that this device reads now (its key arrived): boot again to try it. */
@@ -5764,7 +5761,7 @@ export class LogApplicationSession {
   } {
     const facts: { domain: string; factId: string; entry: GivenEntry }[] = []
     const next: Record<string, { authorTimeMs: number; factId: string }> = { ...after }
-    for (const { domain, privacy } of domainsOf(this.genesis).records) {
+    for (const { domain, privacy } of this.session.domains) {
       if (privacy.content !== 'public') continue
       const page = this.session.familyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
@@ -5786,7 +5783,7 @@ export class LogApplicationSession {
   }> {
     const facts: { domain: string; factId: string; entry: GivenEntry }[] = []
     const next: Record<string, { authorTimeMs: number; factId: string }> = { ...after }
-    for (const { domain, privacy } of domainsOf(this.genesis).records) {
+    for (const { domain, privacy } of this.session.domains) {
       if (privacy.content !== 'public') continue
       const page = await this.session.fetchFamilyFacts(domain, { ...(after[domain] !== undefined ? { after: after[domain] } : {}), limit })
       for (const f of page) {
@@ -6030,7 +6027,7 @@ export class LogApplicationSession {
   /** How soon the log's voters answer whoever waits for an entry (null: nothing here is ever final). */
   #quietMs(): number | null {
     let out: number | null = null
-    for (const d of domainsOf(this.genesis).all.map(x => x.domain)) {
+    for (const d of this.session.peerDomains().map(x => x.domain)) {
       const { policy, sequence } = this.session.finality(d)
       const quiet = policy?.quietMs ?? sequence?.policy?.windowMs
       if (quiet !== undefined) out = Math.min(out ?? quiet, quiet)
@@ -6139,7 +6136,7 @@ export class LogApplicationSession {
 
   /** How each host's copy stands to the others': whether it is whole, or what it lacks. */
   async hostStates(): Promise<readonly HostState[]> {
-    return (await import('./log-host-list.js')).hostStates(this.session, this.genesis, this.#firstHost(), this.#openOptions.hosts?.patienceMs)
+    return (await import('./log-host-list.js')).hostStates(this.session, this.#firstHost(), this.#openOptions.hosts?.patienceMs)
   }
 
   /**
@@ -7091,7 +7088,7 @@ export class LogApplicationSession {
     // not answer): it cannot know its own admission yet, so it announces itself; every receiver (and
     // the relay) judges its frames by its own authority, so a link that brings the authority starts
     if (author === this.id && !this.#serviceAnswered && (this.session.authority?.size ?? 0) === 0) return true
-    if (domainLabel(genesisRecordOf(this.genesis, ROOT_TOPIC)) !== 'public') return false
+    if (domainLabel(domainRecordOf(this.genesis, ROOT_TOPIC)) !== 'public') return false
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) return false
     return guestMaySignal(regs, author, this.session.signedInGuest(author), (this.#openOptions.now ?? Date.now)())
@@ -7099,7 +7096,7 @@ export class LogApplicationSession {
 
   /** The group a private log's signals are sealed under (those of the root), or null when public. */
   #signalGroup(): string | null {
-    const label = domainLabel(genesisRecordOf(this.genesis, ROOT_TOPIC)!)
+    const label = domainLabel(domainRecordOf(this.genesis, ROOT_TOPIC)!)
     return label === 'public' ? null : label
   }
 
@@ -7494,43 +7491,12 @@ export class LogApplicationSession {
    * log until `branch.publish()` promotes entries back.
    */
   async branch(options: LogBranchOptions = {}): Promise<LogBranch> {
-    assertKnownOptions(options, LOG_BRANCH_OPTIONS, 'LogApplicationSession.branch')
     if (this.#closed) throw new Error('SESSION_CLOSED')
-    const domain = this.session.domainOf(options.topic ?? ROOT_TOPIC)
-    // A branch from a past moment starts from that moment and stays there: following the log
-    // would rebase it onto now
-    if (options.at !== undefined && options.follow === true) throw new SessionError('BRANCH_AT_FOLLOW_UNSUPPORTED')
-    const at = options.at === undefined ? undefined : await this.session.branchBaseAt(domain, options.at)
-    if (options.shared === true) {
-      if (options.scratchpad === true) throw new SessionError('BRANCH_SCRATCHPAD_LOCAL_ONLY')
-      if (options.persist !== undefined) throw new SessionError('BRANCH_PERSIST_LOCAL_ONLY')
-      return (await sharedBranches()).openSharedBranch(this.#sharedBranchParent(), domain, at)
-    }
-
-    const persistId = options.persist
-    const journal = persistId === undefined ? undefined : new (await import('./branch-journal.js')).BranchJournal(this.#store, this.logId, domain, persistId)
-    if (journal && options.scratchpad) throw new SessionError('BRANCH_PERSIST_CONFLICTS_SCRATCHPAD')
-    if (journal && at) throw new SessionError('BRANCH_PERSIST_AT_UNSUPPORTED')
-    const follow = options.follow ?? (!options.scratchpad && !journal && !at)
-    const engine = await this.session.openBranch(domain, {
-      scratchpad: options.scratchpad === true,
-      isolateCas: true,
-      guestElevate: journal !== undefined,
-      ...(journal && { casPrefix: journal.casPrefix }),
-      ...(at && { base: at.engine }),
+    return (await import('./local-branch.js')).branchOf(this, options, {
+      store: this.#store, opened: this.#localBranches, closed: () => this.#closed,
+      shared: async (domain, at) => (await sharedBranches()).openSharedBranch(this.#sharedBranchParent(), domain, at),
+      checkExpectations: (domain, expects) => this.#checkExpectations(domain, expects),
     })
-    const branch = await (await import('./local-branch.js')).openLocalBranch(engine, {
-      journal, follow, onRebase: options.onRebase,
-      submit: options.scratchpad ? undefined : submission => this.submit(submission),
-      domainOf: topic => this.session.domainOf(topic),
-      checkExpectations: expects => this.#checkExpectations(domain, expects),
-      onChange: listener => this.onChange(listener),
-      closed: () => this.#closed,
-      release: handle => this.#localBranches.delete(handle),
-    })
-    if (this.#closed) { await branch.close(); throw new Error('SESSION_CLOSED') }
-    this.#localBranches.add(branch)
-    return branch
   }
 
   /** List locally persisted private branches stored in this device's `BytesStore` for this log. */

@@ -204,7 +204,7 @@ export class BatchBinding implements BatchDomainProgram {
    */
   async first({ topics, initialState, sinceMs }: Pick<BindRegister, 'topics' | 'initialState' | 'sinceMs'>): Promise<FirstStates | BatchRefused> {
     if (!topics.every(topic => topic.startsWith(this.#below))) return { refused: 'below' }
-    const first = await this.#begin(initialState, sinceMs), strange = 'refused' in first ? undefined : first.find(([name]) => ![name, templateOf(name)].some(t => topics.includes(t ?? '')))
+    const first = await this.#begin(initialState, sinceMs), strange = 'refused' in first ? undefined : first.find(([name]) => ![name, templateOf(name, this.#domain)].some(t => topics.includes(t ?? '')))
     return strange === undefined ? first : { refused: `topics:${strange[0]}` }
   }
 

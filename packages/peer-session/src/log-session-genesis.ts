@@ -3,7 +3,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { encodeEntry, GenesisError, type LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, type AuthorityGenesis, type GroupEpochRegister } from './datalog-authority.js'
-import { domainLabel, domainsOf } from './domain-records.js'
+import { domainLabel, domainsOf, type LogDomains } from './domain-records.js'
 import { signerKeys, votedOn, votesRecord } from './entry-log.js'
 import type { KeyOf } from './log-keys.js'
 import type { FamilyEntry } from './log-session-family.js'
@@ -140,18 +140,22 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
   return own
 }
 
-/** The initial record of `domain` as it follows from the genesis's settings (the authority domain's included), or as it follows from that for a domain of votes. */
-export function genesisRecordOf(genesis: Pick<DomainLogGenesis, 'settings'>, domain: string): DomainRecord | undefined {
-  const on = votedOn(domain), record = domainsOf(genesis).get(on ?? domain)
+/** The domains of a log: those it starts with, by its genesis, or all that have begun, by its rules (`AuthorityRegisters.began`). */
+type DomainsOf = Pick<DomainLogGenesis, 'settings'> | Pick<LogDomains, 'records' | 'get'>
+const domainsIn = (of: DomainsOf): Pick<LogDomains, 'records' | 'get'> => ('settings' in of ? domainsOf(of) : of)
+
+/** The record of `domain` as it began (that of the rules included), or as it follows from that for a domain of votes. */
+export function domainRecordOf(of: DomainsOf, domain: string): DomainRecord | undefined {
+  const on = votedOn(domain), record = domainsIn(of).get(on ?? domain)
   return on === null ? record : record && votesRecord(record)
 }
 
 /**
  * Whether anybody may read `domain`: a public one, and the rights (`authority`) of a log with a public domain. Where none is
- * public, who is on the log and what they may do is as private as what they write. The votes on a domain are as open as it is.
+ * public, who is on the log and what they may do is as private as what they write: no public domain begins in such a log. The votes on a domain are as open as it is.
  */
-export function isOpen(genesis: Pick<DomainLogGenesis, 'settings'>, domain: string = AUTHORITY_DOMAIN): boolean {
-  const on = votedOn(domain) ?? domain, { records, get } = domainsOf(genesis)
+export function isOpen(of: DomainsOf, domain: string = AUTHORITY_DOMAIN): boolean {
+  const on = votedOn(domain) ?? domain, { records, get } = domainsIn(of)
   return on === AUTHORITY_DOMAIN ? records.some(d => domainLabel(d) === 'public') : domainLabel(get(on)) === 'public'
 }
 

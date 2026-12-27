@@ -684,8 +684,12 @@ export class LogAuthorityView {
   }
 
   reservedTopic(name: string, cutTimeMs: number, placeMs?: number): boolean {
-    return this.atTime(cutTimeMs, placeMs).registers.bindingOf(name) !== undefined || Object.hasOwn(this.#genesis.settings, name)
+    const { registers } = this.atTime(cutTimeMs, placeMs), own = registers.settings.get(name)
+    return registers.bindingOf(name) !== undefined || (own !== undefined && own.by === undefined)
   }
+
+  /** The domain that `name` is in, or was at the place `placeMs` in the rules (docs/ONE_TREE.md). */
+  domainOf(name: string, placeMs?: number): string { return this.#latestRegisters().domainOf(name, placeMs) }
 
   /**
    * The bindings as of `cutTimeMs`. In a domain that settles each topic by itself, a program that takes the place of another does so with the first

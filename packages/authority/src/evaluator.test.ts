@@ -66,6 +66,7 @@ function stateOf(page: Page): AuthorityState {
   return {
     ...derivedFromResult(result),
     accountOf: d => accounts.get(d),
+    hasSettings: () => false,
     worksFor: s => page.worksFor?.[s],
     withheld: d => page.withheld?.[d] ?? null,
     domainsOf: group => page.keyDomains?.[group] ?? [],

@@ -1,3 +1,4 @@
+import { wholeCheck } from './authority-page.fixture.js'
 import { give } from './entries.fixture.js'
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { PAGE } from '@chronolog/authority'
@@ -37,7 +38,7 @@ function authority(genesis: ReturnType<typeof logOf>['genesis']) {
   const g = authorityGenesisOf(genesis)
   let regs = AuthorityRegisters.initial(g), at = T0
   const take = (fact: AuthoredEntry, t: number): string | null => {
-    const res = applyAuthorityEntry(g, regs, evaluateAuthority(g, regs), fact.said, t)
+    const res = applyAuthorityEntry(g, regs, evaluateAuthority(g, regs), fact.said, t, undefined, wholeCheck)
     if (res.ok) regs = res.registers
     return res.ok ? null : res.code
   }

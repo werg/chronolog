@@ -915,6 +915,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `ban`, and lifting one | `admit` or `moderate` (page) + D over the subject; for an account, over it and each of its devices not removed |
 | `group`, `group_member` | `admit` (page) + D over the group |
 | `role`, `capability`, `target_policy`, `quorum`, `issuers`, `source`, `guardians`, `history_retention`, `route`, `settings`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
+| `settings` with a topic alone, right below a name whose `*` has settings | `introduce` (that topic): it begins a domain ([topics as a tree](TOPIC_TREE.md#domains-that-begin-later)) |
 | `approval` | `govern` (page), and in a log of one owner a device of theirs. Once it is set, an approval ([approvals](APPROVALS.md)) |
 | `source` with a `domain` | `bind` (that domain) |
 | admission tightening | `admit` (page) |

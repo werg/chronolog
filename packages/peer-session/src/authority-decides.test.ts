@@ -236,7 +236,7 @@ describe('the standard rule with voices in the authority', () => {
     for (const kind of ['settings', 'settings.', 'settings.rulesMs', '.order', 'other.order']) expect([kind, log.setsQuorum({ gated: ['govern'], approvers: ALL, need: 1, kinds: { [kind]: { need: 2 } } })]).toEqual([kind, 'AUTHORITY_MALFORMED'])
     expect(log.setsQuorum({ gated: ['govern'], approvers: ALL, need: 1, kinds: { 'settings.order': { need: 3 }, 'settings.readers': { need: 2 } } })).toBe('ok')
     log.propose(ann, [change({ limits: { fuel: 800 } })])
-    expect(log.regs.domainLimits.get('/')).toEqual({ fuel: 800 })
+    expect(log.regs.domains.get('/')!.limits).toEqual({ fuel: 800 })
     const times = log.passes([ann], change({ authorTime: 'sealed' }))
     expect([log.regs.domainPrivacy.get('/')!.length, log.voice(ben, times), log.regs.domainPrivacy.get('/')!.length]).toEqual([1, 'ok', 2])
     // How old the rules can be belongs to who orders
@@ -244,7 +244,7 @@ describe('the standard rule with voices in the authority', () => {
       const id = log.passes([ann, ben], change(more))
       expect([stands(), log.voice(cem, id), stands()]).toEqual([false, 'ok', true])
     }
-    expect(log.regs.domainLimits.get('/')).toEqual({ fuel: 700 })
+    expect(log.regs.domains.get('/')!.limits).toEqual({ fuel: 700 })
     log.replays()
   })
 
