@@ -101,6 +101,7 @@ fn an_honest_run_holds_and_shows_only_what_it_did() {
     assert_eq!(
         run.shown,
         Shown {
+            listed: None,
             values: vec![(0, 5)]
         }
     );
@@ -109,10 +110,18 @@ fn an_honest_run_holds_and_shows_only_what_it_did() {
         &p,
         &run,
         &Shown {
+            listed: None,
             values: vec![(0, 4)]
         }
     ));
-    assert!(!holds(&p, &run, &Shown { values: vec![] }));
+    assert!(!holds(
+        &p,
+        &run,
+        &Shown {
+            listed: None,
+            values: vec![]
+        }
+    ));
 }
 
 /// The time says what all lines before have cost: by themselves, by a constant, and by what a slot has.
@@ -138,6 +147,7 @@ fn fuel_is_in_the_time() {
     let p = program(lines.clone(), 0);
     let run = p.run(&[], 10).unwrap();
     let says = |fuel: u64| Shown {
+        listed: None,
         values: vec![(1000, fuel << FUEL_BIT)],
     };
     assert_eq!(run.shown, says(1216));
@@ -197,6 +207,7 @@ fn a_cell_has_one_history() {
             &p,
             &run,
             &Shown {
+                listed: None,
                 values: vec![(0, 0)],
                 ..run.shown.clone()
             }
@@ -234,6 +245,7 @@ fn what_is_drawn_depends_on_what_is_shown() {
     assert!(
         proof
             != prove(&Shown {
+                listed: None,
                 values: vec![(0, 6)],
                 ..run.shown.clone()
             })
@@ -444,7 +456,9 @@ fn a_region_is_born_once() {
     let end = LAST_NUMBERS[1];
     let run = |numbers: &[u64]| {
         let program = births(numbers);
-        let run = program.passes(&[], 1 << 10, u64::MAX, Some(Lie::Twice), usize::MAX).unwrap();
+        let run = program
+            .passes(&[], 1 << 10, u64::MAX, Some(Lie::Twice), usize::MAX)
+            .unwrap();
         (program, run)
     };
     for numbers in [&[end][..], &[2, 3, 7, end]] {
@@ -482,6 +496,10 @@ fn a_region_is_born_once() {
         sorted.sort();
         let once = sorted.is_sorted_by(|a, b| a < b);
         let fine = once && sorted[0] > 1 && sorted.last() == Some(&end);
-        assert_eq!(holds(&program, &run, &run.shown), fine, "{numbers:?}, in order");
+        assert_eq!(
+            holds(&program, &run, &run.shown),
+            fine,
+            "{numbers:?}, in order"
+        );
     }
 }

@@ -9,6 +9,8 @@ use std::sync::LazyLock;
 use rand::CryptoRng;
 
 use crate::{
+    lower::open::Listed,
+    used::{self, Opened},
     bus::Boundary,
     chip::{Chip, Columns, Lin},
     float,
@@ -1211,6 +1213,8 @@ type Plan = std::sync::Arc<Vec<(u64, Vec<u64>)>>;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lie {
+    /// Without this chunk of the first program's file in the list.
+    LeftOut(u32),
     /// With what the other region has there when this one first uses it.
     Late(u64),
     /// As if nobody had ever used it.
@@ -1502,6 +1506,7 @@ fn file_cells(unit: &Unit) -> impl Iterator<Item = (u64, u64)> {
 }
 
 /// A run of cells in order.
+#[derive(Clone, Copy)]
 struct Span {
     start: u64,
     end: u64,
@@ -1539,10 +1544,16 @@ impl Runs for Program {
         };
         b.push.push((tag::STATE, vec![line as u64, frame, START]));
         b.pull.push((tag::END, vec![]));
-        for unit in known.iter().filter(|_| !self.pinned) {
-            for (line, i) in (unit.first_line..).zip(&unit.lines) {
-                b.push.push((tag::ROM, i.tuple(line, 0)));
-                b.pull.push((tag::ROM, i.tuple(line, TAKEN)));
+        let listed = shown.listed.as_deref();
+        let mut give = |line: u32, i: &Inst| {
+            b.push.push((tag::ROM, i.tuple(line, 0)));
+            b.pull.push((tag::ROM, i.tuple(line, TAKEN)));
+        };
+        if let Some(listed) = listed {
+            listed.lines.iter().for_each(|(line, i)| give(*line, i));
+        } else if !self.pinned {
+            for unit in &known {
+                (unit.first_line..).zip(&unit.lines).for_each(|(line, i)| give(line, i));
             }
         }
         if self.first.system.is_some() {
@@ -1551,7 +1562,7 @@ impl Runs for Program {
                 b.pull.push((tag::LINEAGE, vec![last]));
             }
         }
-        for s in self.spaces() {
+        for s in self.open_spaces(listed) {
             b.push.push((tag::CHAIN, vec![s.start - 1, 0]));
             if !s.by_file {
                 b.pull.push((tag::CHAIN, vec![s.end, 0]));
@@ -1562,12 +1573,12 @@ impl Runs for Program {
             b.push.push((tag::GROWN_CHAIN, vec![s.start - 1]));
             b.pull.push((tag::GROWN_CHAIN, vec![s.end]));
         }
-        let cells = known.iter().flat_map(|u| u.cells());
-        b.push.extend(
-            cells
-                .chain(self.facts.iter().copied())
-                .map(|(at, v)| (tag::IMAGE, vec![at, v])),
-        );
+        let mut cell = |(at, v): (u64, u64)| b.push.push((tag::IMAGE, vec![at, v]));
+        match listed {
+            Some(listed) => listed.cells.iter().copied().for_each(&mut cell),
+            None => known.iter().flat_map(|u| u.cells()).for_each(&mut cell),
+        }
+        self.facts.iter().copied().for_each(cell);
         b.pull
             .extend(shown.values.iter().map(|(k, v)| (tag::SHOWN, vec![*k, *v])));
         b
@@ -2064,15 +2075,17 @@ impl Pieces for Program {
 
     /// The rows of the cells, lines and births that a run leaves: the chip of each, and what it's made from.
     fn end(&self, state: &State, input: &[(u64, u64)], lie: Option<Lie>, mut row: impl FnMut(usize, &[u64])) {
+        let listed = state.shown.listed.as_deref();
         let State { m, reads, born, bears, .. } = state;
         let units = self.units();
         let image: std::collections::HashSet<u64> = self.image(input).into_iter().map(|(at, _)| at).collect();
         let memory = self.memory();
         for (k, (unit, reads)) in units.iter().zip(reads).enumerate() {
             let hidden = self.hidden && k == 1;
+            let all = !(self.pinned || hidden || listed.is_some());
             for (line, (i, reads)) in (unit.first_line..).zip(unit.lines.iter().zip(reads)) {
                 // Where the verifier gives the lines it takes all of them
-                if *reads > 0 || !(self.pinned || hidden) {
+                if *reads > 0 || all {
                     let mut words = [1; 8];
                     words[1..].copy_from_slice(&i.tuple(line, *reads));
                     row(LINES, &words);
@@ -2104,7 +2117,7 @@ impl Pieces for Program {
             let at = |to: u64| all.partition_point(|(at, _)| *at < to);
             &all[at(span.start)..at(span.end)]
         };
-        for span in self.spaces() {
+        for span in self.open_spaces(listed) {
             let Span { start, end, .. } = span;
             let (mut last, mut last_used) = (start - 1, 0);
             for (at, c) in within(&span) {
@@ -2178,6 +2191,9 @@ impl Passes for Program {
             bears[birth.counted] = birth.lookups;
         }
         let wanted = m.wanted();
+        if !quiet && !self.files.is_empty() {
+            state.shown.listed = Some(self.listed_by(&state)?.into());
+        }
         let (shown, steps, fuel) = (state.shown.clone(), state.steps, state.now >> FUEL_BIT);
         if quiet {
             let logs = vec![None; N_CHIPS];
@@ -2210,12 +2226,35 @@ impl Passes for Program {
 }
 
 trait Spaces {
+    fn listed_by(&self, state: &State) -> Result<Listed, Stop>;
     fn has_memory(&self) -> bool;
     fn memory(&self) -> Span;
     fn spaces(&self) -> Vec<Span>;
+    fn open_spaces(&self, listed: Option<&Listed>) -> Vec<Span>;
     fn lineages(&self) -> [[u64; 2]; 4];
 }
 impl Spaces for Program {
+    /// What a run that ended like this used of the files.
+    fn listed_by(&self, state: &State) -> Result<Listed, Stop> {
+        let cells = state.m.all();
+        let touched: Vec<u64> = cells.iter().filter(|(_, c)| c.time > 0).map(|(at, _)| *at).collect();
+        let each = self.units().into_iter().zip(&state.reads).zip(self.files.iter());
+        let mut used: Vec<_> = each
+            .map(|((unit, reads), file)| {
+                let read = |line: u32| reads[(line - unit.first_line) as usize] > 0;
+                used::chunks_of(file, &unit.place(), read, &touched)
+            })
+            .collect();
+        if let (Some(Lie::LeftOut(chunk)), Some(first)) = (state.m.lie, used.get_mut(1)) {
+            first.retain(|u| u.chunk != chunk);
+        }
+        let units = self.units().into_iter().zip(self.files.iter()).zip(&used);
+        let opened = units.map(|((unit, file), used)| Ok((Opened::of(file, used)?, unit.place())));
+        let opened = opened.collect::<Result<Vec<_>, _>>();
+        let listed = opened.and_then(|files| used::listed(&files, used.clone()));
+        listed.map_err(|_| Stop::Trap("a file that isn't the program's".into()))
+    }
+
     /// Whether there is a program, and not only what closes runs.
     fn has_memory(&self) -> bool {
         self.hidden || self.guest.is_some() || !self.first.own
@@ -2244,6 +2283,29 @@ impl Spaces for Program {
         let numbers = self.known().map(|u| (u.who & OWNER_MASK) >> OWNER);
         let least = numbers.max().unwrap_or(0).max(1);
         REGIONS.map(|(first, bit)| [least, NUMBERS - 1].map(|n| first ^ n << bit))
+    }
+
+    /// The same without what a run that says which chunks it used can't have.
+    fn open_spaces(&self, listed: Option<&Listed>) -> Vec<Span> {
+        let Some(listed) = listed else {
+            return self.spaces();
+        };
+        let mut all = vec![];
+        for s in self.spaces() {
+            let mut open = |start: u64, end: u64| {
+                if start < end {
+                    all.push(Span { start, end, ..s });
+                }
+            };
+            let mut start = s.start;
+            let first = listed.closed.partition_point(|[_, to]| *to <= start);
+            for [from, to] in listed.closed[first..].iter().take_while(|[from, _]| *from < s.end) {
+                open(start, *from);
+                start = *to;
+            }
+            open(start, s.end);
+        }
+        all
     }
 
     /// The first and the last cell, exclusive, of every space.

@@ -532,6 +532,9 @@ pub mod blake {
 /// What a hidden program is known by: the SHA-256 of this, a salt, its module's hash, and the BLAKE3 of its file.
 pub const COMMITMENT: &[u8; 32] = b"chronolog-wasm-native/program/v1";
 
+/// In the first word of a run's facts, beside how many modules there are: the proof names the lines that the run read, so it can have no salt.
+pub const NAMED: u64 = 1 << 32;
+
 /// Whose runs are proved.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
@@ -546,6 +549,8 @@ pub struct Program {
     pub facts: Vec<(u64, u64)>,
     /// Whether its known lines come from a pinned table and not from the verifier itself.
     pub pinned: bool,
+    /// The open files of all that has lines, for a run that is to say what it used of them ([`Shown::listed`]).
+    pub files: std::sync::Arc<Vec<Vec<u8>>>,
 }
 impl Program {
     /// What a verifier has of it.
@@ -568,4 +573,6 @@ impl Program {
 pub struct Shown {
     /// What the program showed, by key.
     pub values: Vec<(u64, u64)>,
+    /// What it used of the programs' files, if it says so and the verifier has no more of them than that.
+    pub listed: Option<std::sync::Arc<crate::open::Listed>>,
 }

@@ -108,13 +108,22 @@ pub fn program(module: &[u8]) -> Result<Program, Error> {
     })
 }
 
+pub(crate) fn system() -> &'static Unit {
+    static ONCE: OnceLock<Unit> = OnceLock::new();
+    ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"))
+}
+/// The modules that a run may start besides its program, by their hashes.
+pub(crate) fn in_order<'a>(module: &[u8], others: &[&'a [u8]]) -> Vec<&'a [u8]> {
+    let mut all: Vec<&[u8]> = others.iter().copied().filter(|m| *m != module).collect();
+    all.sort_by_cached_key(|m| blob_dag_hash(m));
+    all.dedup();
+    all
+}
+
 /// A program that all may know, with the system: its runs may use whatever the reference has for them. `others`: the modules that the run may start.
 pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
-    static ONCE: OnceLock<Unit> = OnceLock::new();
-    let first = ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"));
-    let mut all: Vec<&[u8]> = others.iter().copied().filter(|m| *m != module).collect();
-    all.sort_unstable();
-    all.dedup();
+    let first = system();
+    let all = in_order(module, others);
     let mut facts = Words::default();
     facts.word(all.len() as u64 + 1);
     let guest = known(module, Some(At::default()), &mut facts)?;
@@ -145,6 +154,7 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
         hidden: false,
         facts: cells.collect(),
         pinned: true,
+        ..Default::default()
     })
 }
 
@@ -162,6 +172,18 @@ impl Words {
             u64::from_le_bytes(word)
         }));
     }
+}
+
+/// Where the words about a module say its first line and frame. The word of its flags lies three before.
+pub(crate) const BEGINS: std::ops::Range<usize> = 7..9;
+/// The flag that says that it has lines.
+pub(crate) const HAS_LINES: u64 = 1 << 7;
+
+/// [`known`] by itself.
+pub(crate) fn known_at(module: &[u8], at: Option<At>) -> Result<(Option<Unit>, Vec<u64>), Error> {
+    let mut facts = Words::default();
+    let unit = known(module, at, &mut facts)?;
+    Ok((unit, facts.0))
 }
 
 /// Says what the system has to know of a module (`Facts::known` in `seal/system`). Its lines are there if there is a place for them.
@@ -373,14 +395,14 @@ fn with_rows(sizes: &[Option<usize>], seconds: &[(usize, usize)]) -> Vec<(Chip, 
 }
 
 /// All that proofs of a program's runs with tables of these sizes have in common.
-struct Setup<'a> {
-    system: Arc<System>,
+pub(crate) struct Setup<'a> {
+    pub(crate) system: Arc<System>,
     lines: Option<&'a KnownLines>,
     log_inverse_rate: usize,
 }
 
 impl<'a> Setup<'a> {
-    fn new(
+    pub(crate) fn new(
         program: &Program,
         lines: Option<&'a KnownLines>,
         sizes: &Sizes,

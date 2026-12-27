@@ -7,11 +7,13 @@ pub mod family;
 pub mod float;
 pub mod fold;
 pub mod machine;
+pub mod opened;
 pub mod opening;
 pub mod record;
 pub mod sizes;
 pub mod stated;
 pub mod system;
+pub mod used;
 pub mod wide;
 
 pub use chronolog_wasm_lower as lower;

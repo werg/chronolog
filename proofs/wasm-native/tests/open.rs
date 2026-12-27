@@ -38,8 +38,23 @@ fn everything(name: &str, module: &[u8]) -> bool {
         line: 3_000_001,
         entries: 0,
     };
-    for unit in [first, lower::beside(&m, beside).unwrap()] {
+    let all = [
+        (first, At::default()),
+        (lower::beside(&m, beside).unwrap(), beside),
+    ];
+    for (unit, at) in all {
         let place = unit.place();
+        // What a verifier has without lines and cells
+        let bare = Unit {
+            lines: vec![],
+            globals: vec![0; unit.globals.len()],
+            image: vec![],
+            entries: vec![],
+            missing: vec![],
+            ..unit.clone()
+        };
+        let outline = lower::outline(&head, at);
+        assert_eq!(format!("{outline:?}"), format!("{bare:?}"), "{name}");
         same_lines(name, &unit, &place, lines);
         same_cells(name, &unit, &place, &head, cells);
     }
@@ -85,7 +100,6 @@ fn same_cells(name: &str, unit: &Unit, place: &Place, head: &Head, chunks: &[&[u
     let end = |kind: Kind| ends.get(&(kind as u8)).copied().unwrap_or(0) as u64;
     assert_eq!(end(Kind::Memory), unit.memory_pages as u64 * 8192, "{name}");
     assert_eq!(end(Kind::Table), unit.table_len, "{name}");
-    assert_eq!(end(Kind::Entries), unit.table_len, "{name}");
     assert_eq!(Kind::Memory.first(of_memory, place), memory_of(unit.who));
 }
 
@@ -123,7 +137,9 @@ fn any_bytes_can_be_read() {
     let place = Place {
         first_line: 1 << 20,
         who: lower::who(1),
-        table: 0,
+        globals: 1 << 40,
+        memory: 1 << 41,
+        table: 1 << 42,
     };
     let mut taken = 0;
     for n in 0..20_000 {

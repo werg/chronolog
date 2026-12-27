@@ -1,0 +1,281 @@
+//! What a run says of the files that it used ([`lower::open`]), so that who checks it needs only these chunks of them.
+//!
+//! - **Lines.** The verifier puts the lines that were read on the bus, with what the file has for them. A line that the list leaves out isn't there, and a run that reads it has no proof.
+//! - **Cells.** A cell that the image leaves out is zero, so leaving one out says something. The chunks of a file speak for all cells that its program has at first, zero or not. Those of a chunk that isn't
+//!   listed are cut out of the chain of cells, and no run can have them, whatever it says of their value.
+
+use crate::{
+    content::{self, CHUNK, Missing},
+    lower::open::{Broken, Cells, Head, Kind, Lines, Listed, Place, Used},
+};
+
+/// Why a proof isn't taken, or nothing can be said of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// Content that a hash names isn't there: that is no verdict.
+    Missing,
+    /// The list is none of a run of these programs.
+    Refused,
+}
+impl From<Missing> for Why {
+    fn from(_: Missing) -> Self {
+        Self::Missing
+    }
+}
+/// Content under the right hash that is no file: whoever made the hash didn't lower a module.
+impl From<Broken> for Why {
+    fn from(_: Broken) -> Self {
+        Self::Refused
+    }
+}
+
+/// A file of which some chunks are there: all of the head, and those that a run used.
+pub struct Opened<'a> {
+    pub head: Head,
+    chunks: Vec<(&'a [u8], &'a Used)>,
+}
+
+/// So many bytes come before the chunks of each file: how many chunks it has.
+const COUNT: usize = 4;
+
+/// The chunks that a check of this list needs, in order: the head, and what there is of the others.
+fn wanted(head: usize, total: u32, used: &[Used]) -> Vec<u32> {
+    let head = head as u32;
+    let others = used
+        .iter()
+        .map(|u| u.chunk)
+        .filter(|c| (head..total).contains(c));
+    (0..head).chain(others).collect()
+}
+
+/// What [`Opened::check`] takes of a whole file.
+pub fn supply(file: &[u8], used: &[Used]) -> Vec<u8> {
+    let total = (file.len() / CHUNK) as u32;
+    let mut out = total.to_le_bytes().to_vec();
+    out.extend(content::supply(
+        file,
+        &wanted(Head::len(file).expect("a file"), total, used),
+    ));
+    out
+}
+
+impl<'a> Opened<'a> {
+    /// `supplied`: what whoever has the file gives of it. It is taken away from there.
+    pub fn check(hash: &[u8; 32], used: &'a [Used], supplied: &mut &'a [u8]) -> Result<Self, Why> {
+        if !used.is_sorted_by(|a, b| a.chunk < b.chunk) {
+            return Err(Why::Refused);
+        }
+        let (total, mut rest) = supplied.split_at_checked(COUNT).ok_or(Missing)?;
+        let total = u32::from_le_bytes(total.try_into().unwrap());
+        // Nothing of it is known yet. If the head has another length, then the hash doesn't fit either
+        let head = Head::len(rest).map_err(|_| Missing)?;
+        let wanted = wanted(head, total, used);
+        let chunks = content::check(hash, total, &wanted, &mut rest)?;
+        *supplied = rest;
+        if chunks.len() != head + used.len() {
+            // The list names the head, or what there isn't
+            return Err(Why::Refused);
+        }
+        let (first, chunks) = chunks.split_at(head);
+        let head = Head::read(&first.concat())?;
+        if head.total() != total as u64 {
+            return Err(Why::Refused);
+        }
+        Ok(Self {
+            head,
+            chunks: chunks.iter().copied().zip(used).collect(),
+        })
+    }
+
+    /// The same of a file that is there.
+    pub fn of(file: &'a [u8], used: &'a [Used]) -> Result<Self, Broken> {
+        let head = Head::read(file.get(..Head::len(file)? * CHUNK).ok_or(Broken)?)?;
+        let chunk = |u: &'a Used| Some((file.get(u.chunk as usize * CHUNK..)?.get(..CHUNK)?, u));
+        let chunks = used
+            .iter()
+            .map(chunk)
+            .collect::<Option<_>>()
+            .ok_or(Broken)?;
+        Ok(Self { head, chunks })
+    }
+
+    fn put(
+        &self,
+        place: &Place,
+        to: &mut Listed,
+        closed: &mut Vec<[u64; 2]>,
+    ) -> Result<(), Broken> {
+        let [head, lines, _] = self.head.chunks;
+        let of_memory = self.head.globals[0] as u64;
+        let mut open: Vec<[u64; 2]> = vec![];
+        for (chunk, used) in &self.chunks {
+            if (head..head + lines).contains(&used.chunk) {
+                let chunk = Lines::read(chunk)?;
+                let count = chunk.count as usize;
+                let bit = |i: usize| used.lines.get(i / 8).is_some_and(|b| b >> (i % 8) & 1 == 1);
+                // One list for what was read: some bit, none too many, and no zeros at the end
+                if used.lines.last().is_none_or(|b| *b == 0)
+                    || (count..used.lines.len() * 8).any(bit)
+                {
+                    return Err(Broken);
+                }
+                for (i, line) in chunk.at(place).enumerate() {
+                    let line = line?;
+                    if bit(i) {
+                        to.lines.push(line);
+                    }
+                }
+            } else {
+                let chunk = Cells::read(chunk)?;
+                if !used.lines.is_empty() || chunk.to as u64 > self.head.cells(chunk.kind) {
+                    return Err(Broken);
+                }
+                let first = chunk.kind.first(of_memory, place);
+                open.push([chunk.from, chunk.to].map(|at| first + at as u64));
+                to.cells.extend(chunk.at(of_memory, place)?);
+            }
+        }
+        open.sort_unstable();
+        for kind in Kind::ALL {
+            let first = kind.first(of_memory, place);
+            let (mut from, end) = (first, first + self.head.cells(kind));
+            for [start, to] in open.iter().filter(|[start, _]| (first..end).contains(start)) {
+                closed.push([from, *start]);
+                from = *to;
+            }
+            closed.push([from, end]);
+        }
+        Ok(())
+    }
+}
+
+/// What the list of a run says, by the files and where each lies. A list that isn't in its one form is refused.
+pub fn listed(files: &[(Opened, Place)], used: Vec<Vec<Used>>) -> Result<Listed, Broken> {
+    let mut all = Listed::default();
+    let mut closed = vec![];
+    for (file, place) in files {
+        file.put(place, &mut all, &mut closed)?;
+    }
+    closed.retain(|[from, to]| from < to);
+    closed.sort_unstable();
+    for [from, to] in closed {
+        match all.closed.last_mut() {
+            Some(last) if last[1] == from => last[1] = to,
+            _ => all.closed.push([from, to]),
+        }
+    }
+    // The chain before such a cell ends with what the one after it begins with. So the two are one, which can have the cell
+    if all.closed.iter().any(|[from, to]| to - from == 1) {
+        return Err(Broken);
+    }
+    all.used = used;
+    Ok(all)
+}
+
+/// The chunks of a file that a run used: `read` says which lines, and `touched` has the cells in order.
+pub fn chunks_of(
+    file: &[u8],
+    place: &Place,
+    read: impl Fn(u32) -> bool,
+    touched: &[u64],
+) -> Vec<Used> {
+    let head = Head::read(&file[..Head::len(file).unwrap() * CHUNK]).unwrap();
+    let of_memory = head.globals[0] as u64;
+    let [first, lines, _] = head.chunks;
+    let mut all = vec![];
+    for (n, chunk) in (0..).zip(file.chunks(CHUNK)).skip(first as usize) {
+        if n < first + lines {
+            let chunk = Lines::read(chunk).unwrap();
+            let mut bits = vec![0; (chunk.count as usize).div_ceil(8)];
+            for i in (0..chunk.count as usize)
+                .filter(|i| read(place.first_line + chunk.first + *i as u32))
+            {
+                bits[i / 8] |= 1 << (i % 8);
+            }
+            while bits.last() == Some(&0) {
+                bits.pop();
+            }
+            if !bits.is_empty() {
+                all.push(Used {
+                    chunk: n,
+                    lines: bits,
+                });
+            }
+        } else {
+            let chunk = Cells::read(chunk).unwrap();
+            let first = chunk.kind.first(of_memory, place);
+            let [from, to] = [chunk.from, chunk.to].map(|at| first + at as u64);
+            let at = touched.partition_point(|c| *c < from);
+            // One that speaks for a single cell can't be left out
+            if touched.get(at).is_some_and(|c| *c < to) || to - from == 1 {
+                all.push(Used {
+                    chunk: n,
+                    lines: vec![],
+                });
+            }
+        }
+    }
+    all
+}
+
+/// The part of a proof that says it: for each file how many chunks, then for each how many further it is than the one before, and how many bytes and which for its lines.
+pub fn write(used: &[Vec<Used>]) -> Vec<u8> {
+    let mut out = vec![];
+    let mut number = |mut n: u32, bytes: &[u8]| {
+        while n > 0x7f {
+            out.push(n as u8 | 0x80);
+            n >>= 7;
+        }
+        out.push(n as u8);
+        out.extend(bytes);
+    };
+    for file in used {
+        number(file.len() as u32, &[]);
+        let mut next = 0;
+        for u in file {
+            number(u.chunk - next, &[]);
+            number(u.lines.len() as u32, &u.lines);
+            next = u.chunk + 1;
+        }
+    }
+    out
+}
+/// So many files' lists, if these are all the bytes of what [`write`] gives.
+pub fn read(bytes: &[u8], files: usize) -> Option<Vec<Vec<Used>>> {
+    fn number(rest: &mut &[u8]) -> Option<u32> {
+        let mut n = 0;
+        for i in 0..5 {
+            let (b, tail) = rest.split_first()?;
+            *rest = tail;
+            n |= ((*b & 0x7f) as u64) << (7 * i);
+            if b & 0x80 == 0 {
+                // Written in one way only
+                return if i > 0 && *b == 0 {
+                    None
+                } else {
+                    n.try_into().ok()
+                };
+            }
+        }
+        None
+    }
+    let rest = &mut &bytes[..];
+    let mut all = vec![];
+    for _ in 0..files {
+        let mut file = vec![];
+        let mut next = 0u32;
+        for _ in 0..number(rest)? {
+            let chunk = next.checked_add(number(rest)?)?;
+            next = chunk.checked_add(1)?;
+            let bytes = number(rest)? as usize;
+            let (lines, tail) = rest.split_at_checked(bytes)?;
+            *rest = tail;
+            file.push(Used {
+                chunk,
+                lines: lines.to_vec(),
+            });
+        }
+        all.push(file);
+    }
+    rest.is_empty().then_some(all)
+}

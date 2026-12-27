@@ -26,13 +26,18 @@ fn written(m: &CompiledModule) -> BTreeSet<u32> {
     .collect()
 }
 
+/// How many references there are, with null.
+pub(super) fn references_of(m: &CompiledModule) -> u64 {
+    1 + m.func_type_indices.len() as u64
+}
+
 /// One for each table, if the module writes to any. `room` gives so many cells.
 pub(super) fn lists(m: &CompiledModule, mut room: impl FnMut(u64) -> u64) -> Vec<Lists> {
     let written = written(m);
     if written.is_empty() {
         return vec![];
     }
-    let references = 1 + m.func_type_indices.len() as u64;
+    let references = references_of(m);
     let of = |(i, t): (usize, &chronolog_wasm_compiler::ir::TableDef)| Lists {
         names: room(t.initial as u64),
         entries: written.contains(&(i as u32)).then(|| room(references)),

@@ -8,7 +8,9 @@ pub mod wire;
 use chronolog_wasm_native::{
     Error,
     machine::Program,
+    opened,
     stated::{self, Commitment, Proof},
+    used::Why,
 };
 use wire::With;
 
@@ -34,10 +36,10 @@ pub fn unpinned(program: Program) -> Program {
 }
 
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
-    let (Ok(run), Some((with, shards))) = (run.try_into(), wire::read(proof)) else {
+    let (Ok(run), Some((with, shards, _))) = (run.try_into(), wire::read(proof)) else {
         return false;
     };
-    if with == With::System {
+    if with != With::Names {
         return false;
     }
     match by {
@@ -63,6 +65,29 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
     }
 }
 
+/// The most that the chunks of a run's files may have.
+pub const MAX_CHUNKS_BYTES: usize = 32 * 1024 * 1024;
+
+/// What [`chronolog_zk_verify_file`] says. A run without the content that its files' hashes name isn't refused: with it there may be another answer.
+pub const REFUSED: u32 = 0;
+pub const HOLDS: u32 = 1;
+pub const MISSING: u32 = 2;
+
+/// Whether the program of the first of these files has a run with this name, in which it may start those of the others. `files`: their hashes. `chunks`: what `opened::supply` gives of them.
+pub fn holds_by_files(proof: &[u8], run: &[u8], files: &[u8], chunks: &[u8]) -> u32 {
+    let (Ok(run), Some((With::Files, shards, used))) = (run.try_into(), wire::read(proof)) else {
+        return REFUSED;
+    };
+    let (files, []) = files.as_chunks::<32>() else {
+        return REFUSED;
+    };
+    match opened::verify(&opened::SYSTEM, files, &opened::Proof { run, used, shards }, chunks) {
+        Ok(()) => HOLDS,
+        Err(Why::Missing) => MISSING,
+        Err(Why::Refused) => REFUSED,
+    }
+}
+
 /// Nothing here is random. Who asks for a number anyway gets none.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 #[unsafe(no_mangle)]
@@ -75,7 +100,7 @@ unsafe extern "Rust" fn __getrandom_v03_custom(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn chronolog_zk_alloc(len: usize) -> *mut u8 {
-    if len == 0 || len > wire::MAX_BYTES.max(MAX_MODULE_BYTES) {
+    if len == 0 || len > MAX_CHUNKS_BYTES {
         return core::ptr::null_mut();
     }
     Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8
@@ -149,4 +174,28 @@ pub unsafe extern "C" fn chronolog_zk_verify_module(
         )
     };
     u32::from(holds(proof, run, By::Module(module)))
+}
+
+/// By the hashes of files, 32 bytes for each. Another answer than 0 and 1: `chunks` isn't what those hashes name.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_file(
+    proof: *const u8,
+    proof_len: usize,
+    run: *const u8,
+    run_len: usize,
+    files: *const u8,
+    files_len: usize,
+    chunks: *const u8,
+    chunks_len: usize,
+) -> u32 {
+    let [proof, run, files, chunks] = [
+        (proof, proof_len),
+        (run, run_len),
+        (files, files_len),
+        (chunks, chunks_len),
+    ]
+    .map(|(at, len)| unsafe { bytes(at, len) });
+    holds_by_files(proof, run, files, chunks)
 }

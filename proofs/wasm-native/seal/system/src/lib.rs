@@ -18,7 +18,7 @@ use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{Border, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, MEMORY, MOST_ARGUMENTS, OWNER, OWNER_MASK};
+use chronolog_wasm_lower::program::{Border, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, MEMORY, MOST_ARGUMENTS, NAMED, OWNER, OWNER_MASK};
 use runtime::{bear, bytes, enter, give, must, no, number, room, say, see};
 
 const PAGE_SIZE: u64 = 65_536;
@@ -377,13 +377,16 @@ include!(concat!(env!("OUT_DIR"), "/job.rs"));
 #[no_mangle]
 pub extern "C" fn _start() {
     let mut facts = Facts(0);
-    let known: Vec<Known> = (0..facts.word()).map(|_| facts.known()).collect();
+    let first = facts.word();
+    let known: Vec<Known> = (0..first & !NAMED).map(|_| facts.known()).collect();
     // SAFETY: there is one thread
     unsafe { LAST = known.len() as u32 };
     let ctx = Rc::new(CoreCtx { known, programs: Default::default(), counters: Default::default() });
     let asked = bytes(Space::Request, 8, number(Space::Request, 0));
     let (inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());
     drop(asked);
+    // A proof that shows which lines ran has nothing to hide
+    must(first & NAMED == 0 || inv.salt == [0; 32]);
     // In place of a module stands its hash
     let root = |hash: &[u8]| Digest::try_from(hash).unwrap_or_else(|_| no());
     let id = ModuleIdentity { module: root(&module) };

@@ -1,6 +1,6 @@
 //! A proof as bytes. This is the one place that knows the form, and [`FORMAT`] changes with whatever changes a proof: chips, sizes, the closing module, rates, hashes.
 
-use chronolog_wasm_native::{sizes::Sizes, stated::Shards};
+use chronolog_wasm_native::{opened, sizes::Sizes, stated::Shards};
 
 /// What a proof begins with. The profile in `packages/materializer/src/wasi-process-verifier.ts` has the same name.
 pub const FORMAT: &[u8] = b"wasm-native/v1\0";
@@ -10,11 +10,19 @@ const NONE: u8 = u8::MAX;
 
 /// Which module of ours a proof is made with: the one that only names a run, or the system, which answers whatever a program calls (`stated::process`). A proof says so itself. That decides nothing about
 /// what it shows: either way the run is one of the program that the checker was given, and has the name that it was given.
-/// The checker doesn't take the second kind yet: its check needs too much memory as WebAssembly.
+/// The checker takes runs with the system only if they name what they used of their programs' files (`opened`): all lines of the programs need too much memory as WebAssembly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum With {
     Names = 0,
     System = 1,
+    Files = 2,
+}
+
+/// A proof that names what it used: that comes last.
+pub fn write_opened(proof: &opened::Proof) -> Vec<u8> {
+    let mut out = write(With::Files, &proof.shards);
+    out.extend(&proof.used);
+    out
 }
 
 pub fn write(with: With, shards: &Shards) -> Vec<u8> {
@@ -37,8 +45,8 @@ pub fn write(with: With, shards: &Shards) -> Vec<u8> {
     out
 }
 
-/// None unless these are all the bytes of a proof, written as [`write`] does.
-pub fn read(bytes: &[u8]) -> Option<(With, Shards)> {
+/// None unless these are all the bytes of a proof, written as [`write`] and [`write_opened`] do. The last part is what it used, and empty for the other kinds.
+pub fn read(bytes: &[u8]) -> Option<(With, Shards, Vec<u8>)> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -49,6 +57,7 @@ pub fn read(bytes: &[u8]) -> Option<(With, Shards)> {
     let with = match with {
         0 => With::Names,
         1 => With::System,
+        2 => With::Files,
         _ => return None,
     };
     let sizes = match kind {
@@ -70,7 +79,8 @@ pub fn read(bytes: &[u8]) -> Option<(With, Shards)> {
         let len = number(&mut rest)?;
         proofs.push(take(&mut rest, len)?.to_vec());
     }
-    rest.is_empty().then_some((with, Shards { sizes, proofs }))
+    let whole = with == With::Files || rest.is_empty();
+    whole.then(|| (with, Shards { sizes, proofs }, rest.to_vec()))
 }
 
 fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {

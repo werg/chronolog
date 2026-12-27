@@ -294,6 +294,9 @@ const SYSTEM: Place = Place {
     ..OWN
 };
 
+/// Frames of the system.
+const SYSTEM_STACK: (u64, u64) = (FRAME, OWN_FRAMES * FRAME);
+
 const LOW: u64 = 0xffff_ffff;
 fn cut(wide: bool, v: u64) -> u64 {
     if wide { v } else { v & LOW }
@@ -2432,6 +2435,31 @@ pub fn beside(m: &CompiledModule, at: At) -> Result<Unit, String> {
     placed(m, Role::Run, BRIDGE, at)
 }
 
+/// What a file's head says of a program that lies there: all but its lines and its cells.
+pub fn outline(head: &open::Head, at: At) -> Unit {
+    let system = head.system;
+    let (place, stack) = match system {
+        Some(_) => (SYSTEM, SYSTEM_STACK),
+        None => (Place { who: who(at.number), entries: at.entries, ..GUEST }, GUEST_STACK),
+    };
+    let [of_memory, own] = head.globals.map(|n| n as usize);
+    Unit {
+        first_line: if system.is_some() { 0 } else { at.line },
+        stack,
+        globals: vec![0; of_memory + own],
+        of_memory,
+        who: place.who,
+        first_global: place.globals,
+        own: system.is_some(),
+        system,
+        memory_pages: head.memory_pages,
+        max_pages: head.max_pages,
+        table_len: head.table_len,
+        first_entry: place.table() >> 3,
+        ..Default::default()
+    }
+}
+
 fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
@@ -2737,7 +2765,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         Role::Guest | Role::Run => GUEST_STACK,
         Role::Closing => (0, OWN_FRAMES * FRAME),
         // The first frame is that of its first line, wherever it stands itself
-        Role::System => (FRAME, OWN_FRAMES * FRAME),
+        Role::System => SYSTEM_STACK,
     };
     Ok(Unit {
         lines: out.lines,
@@ -2753,7 +2781,9 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         max_pages: most,
         table_len,
         first_entry: place.table() >> 3,
-        entries: l.tables.clone(),
+        entries: (l.tables.iter().copied())
+            .chain(l.lists.iter().filter_map(|l| Some((l.entries?, tables::references_of(m)))))
+            .collect(),
         image: image.into_iter().filter(|(_, v)| *v != 0).collect(),
         missing: out.missing,
     })
@@ -2978,7 +3008,7 @@ pub fn shown(said: &[u8]) -> Shown {
         w[..c.len()].copy_from_slice(c);
         values.push((SHOWN_OUTPUT[0] + i as u64, u64::from_le_bytes(w)));
     }
-    Shown { values }
+    Shown { values, listed: None }
 }
 
 /// The first values of what a run is given: its arguments and its standard input.
