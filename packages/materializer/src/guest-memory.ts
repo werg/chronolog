@@ -201,19 +201,21 @@ export function refusingCalls(calls: WebAssembly.ModuleImports, refusal: (error:
 
 /** `calls`, each as `wrap` gives it once somebody asks for it: a step of a program makes few of the many there are. */
 export function eachCall(calls: WebAssembly.ModuleImports, wrap: (call: (...args: unknown[]) => unknown, name: string) => (...args: unknown[]) => unknown): WebAssembly.ModuleImports {
-  const wrapped = new Map<string | symbol, unknown>()
-  return new Proxy({ ...calls }, {
+  const known = new Map<string | symbol, unknown>()
+  return new Proxy(calls, {
     get(target, name) {
+      let made = known.get(name)
+      if (made !== undefined) return made
       const call: unknown = Reflect.get(target, name)
       if (typeof call !== 'function' || !Object.hasOwn(target, name)) return call
-      let made = wrapped.get(name)
-      if (made === undefined) wrapped.set(name, made = wrap(call as (...args: unknown[]) => unknown, name as string))
+      known.set(name, made = wrap(call as (...args: unknown[]) => unknown, name as string))
       return made
     },
-    // What a caller puts there it finds there
+    // Another call in the place of one: `calls` keeps its own
     set(target, name, value) {
-      wrapped.set(name, value)
-      return Reflect.set(target, name, value)
+      if (!Object.hasOwn(target, name)) return false
+      known.set(name, value)
+      return true
     },
   })
 }

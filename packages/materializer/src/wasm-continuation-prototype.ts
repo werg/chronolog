@@ -601,6 +601,23 @@ export interface HeldContinuation {
   readonly absent: Uint8Array | undefined
 }
 
+/** `held` for another step: all pages count as untouched again. Its instance keeps those it has, and asks for none of them. */
+export function heldForStep({ at }: HeldContinuation): HeldContinuation {
+  if (at.unguarded) fail('HELD')
+  const absent = new Uint8Array(Math.ceil(at.memory.buffer.byteLength / WASM_CONTINUATION_RESIDENT_PAGE)).fill(1)
+  const map = new Uint8Array(memoryExport(at.instance, PAUSE_ABSENT).buffer)
+  map.fill(1, 0, absent.length)
+  // An access that begins in the last page of the address space ends in the first
+  map[map.length - 1] = 1
+  return { at, absent }
+}
+/** Puts back in the instance what it had earlier: `pages` by index, each of which it has loaded, and its globals. */
+export function putBackHeld({ at }: HeldContinuation, program: WasmContinuationProgram, pages: ReadonlyMap<number, Uint8Array>, globals: Uint8Array): void {
+  const memory = new Uint8Array(at.memory.buffer)
+  for (const [page, bytes] of pages) memory.set(bytes, page * WASM_CONTINUATION_RESIDENT_PAGE)
+  restoreGlobals(at.instance, program.globals, globals)
+}
+
 /** Each kept instance also holds address space and compiled code that its bytes do not say. */
 const MAX_WARM_INSTANCES = 16
 /** How long a program is kept after its last step while somebody looks at the page (`setWarmContinuationIdle`). */

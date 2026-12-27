@@ -96,6 +96,7 @@ import {
   type ContinuationNumericType,
   type ContinuationProfile,
   type ContinuationResidency,
+  type HeldContinuation,
   type LazyContinuationMemory,
   type WasmContinuationProgram,
   type WasmContinuationTransform,
@@ -2278,7 +2279,7 @@ function buildQuantumWasiHost(init: {
   }
   /** The HTTP requests that processes wait for the answers of, by id. */
   const requests = new Map(Object.entries(init.job?.requests ?? {}))
-  let latestFrame: JsonValue | null = init.state.frame ?? null
+  let latestFrame: JsonValue | null = init.state.frame ?? null, presented = false
   /** As the checkpoint has it. One that no checkpoint could hold stays as it is, and the step is refused. */
   const frame = (): JsonValue | null => {
     try { return latestFrame = settleJson(latestFrame) } catch (error) {
@@ -4186,6 +4187,7 @@ function buildQuantumWasiHost(init: {
       chargeCall(n)
       try {
         latestFrame = parseJson(readStr(ptr, n))
+        presented = true
         return n
       } catch {
         return -1
@@ -4551,6 +4553,8 @@ function buildQuantumWasiHost(init: {
       texts: { stdout: stdout.texts(true).all, stdoutDelta: stdout.texts(ended).added, stderr: stderr.texts(ended).all },
     }),
     latestFrame: frame,
+    /** It showed one in this step. */
+    presented: () => presented,
     remainingInbox: () => inbox.length,
     ttyMode: () => tty === undefined ? undefined
       : { ...(outside.has(ICANON) ? {} : { raw: true as const }), ...(outside.has(ECHO) ? { echo: true as const } : {}) },
@@ -4627,10 +4631,44 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly repeat: (step: ReplayStep, checkpointRoot: string, expect: string) => Promise<Pick<QuantumResult, 'output' | 'workingSet'>>
   /** This step is one made again: it saves its memory, and is refused unless it would give this checkpoint. */
   readonly expect?: string
+  /** This step is one of a live process (wasi-proc-v3-live.ts), and nothing of it is written down. */
+  readonly live?: LiveSlot
+}
+
+/** Where a live process stands between two steps: all that its checkpoint would save, apart from its memory. */
+export interface LivePosition { readonly at: KeptState; readonly contentLinks: readonly string[] }
+/** The memory of a live process as it stands. */
+export type LiveMemory = ReturnType<typeof lazyMerkleMemory>
+/** What a live process has instead of a checkpoint in the store, and what a step of it leaves there. */
+export interface LiveSlot {
+  /** Where it goes on from; null where it has not begun. An attempt that fails leaves its instance unusable, so `held` is given once. */
+  readonly from: () => { readonly position: LivePosition; readonly memory: LiveMemory; readonly held: HeldContinuation | undefined } | null
+  /** It has been opened from a checkpoint. `flat`: its memory, where no checkpoint that others know of has that. */
+  readonly opened: (position: LivePosition, program: WasmContinuationProgram, memory: LiveMemory | Uint8Array) => void
+  /** `touched`: by page of the memory the step began with, 0 where it may have changed; undefined where it began with none. */
+  readonly stopped: (position: LivePosition, program: WasmContinuationProgram, memory: Uint8Array, touched: Uint8Array | undefined, held: HeldContinuation | undefined) => void
+  readonly said: (output: LiveOutput) => void
+}
+/** What a step of a live process gave. */
+export interface LiveOutput {
+  /** `exited`: it has ended in this step, which left the live process where it was before: the end is for an ordinary step. */
+  readonly status: 'suspended' | 'exited'
+  readonly exitCode?: number
+  readonly waitReason?: WasiProcV3QuantumOutput['waitReason'] | undefined
+  readonly waitTimeoutMs?: number | null | undefined
+  /** All that the step wrote, of more than 4 MiB the last part. */
+  readonly stdoutDelta: string
+  /** What it showed in this step. */
+  readonly frame?: JsonValue
+  readonly fuelUsed: number
+}
+/** A live process did what only an ordinary step may do. */
+export class LiveProcessRefusedError extends Error {
+  constructor(readonly what: string) { super(`LIVE_PROCESS_REFUSED:${what}`) }
 }
 
 /** A checkpoint of one process as a device goes on from it: read, or kept with the instance. */
-interface Standing {
+export interface Standing {
   /** Absent: it is a job. */
   readonly image?: KeptImage
   readonly index: number
@@ -4642,7 +4680,7 @@ interface Standing {
   readonly links: readonly string[]
 }
 /** What a kept instance has beside it, so that the next step reads no checkpoint. */
-interface KeptState extends Standing {
+export interface KeptState extends Standing {
   readonly image: KeptImage
   readonly frames: Uint8Array
   /** Where the checkpoint saved no memory (`ReplayNote`): `image.memoryRoot` is the image that pages the program has not touched since are read from. */
@@ -4869,6 +4907,7 @@ interface LentMemory extends ReturnType<typeof lazyMerkleMemory> {
 type ProcessFrom =
   | { readonly kind: 'image'; readonly image: KeptImage; readonly links: readonly string[]; readonly key: string; readonly frames?: Uint8Array; readonly noted?: NotedImage }
   | { readonly kind: 'copy'; readonly of: StepProcess }
+  | { readonly kind: 'live'; readonly at: KeptState; readonly memory: LiveMemory; readonly held: HeldContinuation | undefined }
 
 /** Of a checkpoint that saved no memory: the one that did last, the steps since, and what is known of the memory between them. */
 interface NotedImage {
@@ -4955,6 +4994,25 @@ interface StepProcess {
   readonly close: () => void
 }
 
+/** The frames that a checkpoint names. */
+async function readFrames(cas: ContentAddressedStore, readPart: CasPartition | 'any', program: WasmContinuationProgram, ref: string): Promise<Uint8Array> {
+  const stackHash = parseCasRef(ref)
+  let frames: Uint8Array | null
+  try {
+    frames = await readBlobDag(cas, stackHash, readPart, { canonical: true, maxBytes: maxFrameBytes(program) })
+  } catch (error) {
+    if (error instanceof CasMissingNodeError) return missingInTree(stackHash)(error.hash)
+    if (error instanceof Error && /^CAS_BLOB_(CANONICAL_INVALID|READ_LIMIT_EXCEEDED)$/u.test(error.message)) throw new InvalidCheckpointError()
+    throw error
+  }
+  return frames ?? missingInTree(stackHash)(stackHash)
+}
+/** What the runtime goes on from. */
+const rowOf = (image: KeptImage, memory: Uint8Array, frames: Uint8Array, link?: Uint8Array): CborValue[] => [
+  WASM_CONTINUATION_CHECKPOINT, image.commitment, image.entry, image.args, image.fuelPolicy, BigInt(image.maxFuel), BigInt(image.quantumFuel),
+  BigInt(image.index), BigInt(image.cumulativeFuelUsed), memory, frames, image.globals, ...(link !== undefined ? [link] : []),
+]
+
 /**
  * One process of a step: it takes turns in its instance, and is saved once, when the step ends or its instance makes room for
  * others (docs/WASI_PROCESSES.md, "A long-running job").
@@ -4991,6 +5049,8 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
   let snapshotOf: 'resumed' | 'saved' | 'none' = 'resumed'
   let prevLink: Uint8Array | undefined
   let lent: LentMemory | undefined
+  /** The instance of a live process, for its first turn. */
+  let heldBefore: HeldContinuation | undefined
   const storedLibraries = new Map<string, WasmContinuationProgram>()
   /** The copies that read their memory here. */
   const loans = new Set<LentMemory>()
@@ -5015,6 +5075,13 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     if (lazily) lazyMemory = lent
     if (saved !== undefined) againstSaved = comparedToSaved(saved, true, lazyMerkleMemory(cas, saved.memoryRoot, saved.memoryBytes, partition, options.fetchNodes))
     snapshotOf = 'none'
+  } else if (from?.kind === 'live') {
+    const { image, frames } = from.at
+    ;({ memory: lazyMemory, held: heldBefore } = from)
+    resumedBytes = image.memoryBytes
+    current = host!.schedule.threadsOf(pid)[0]!
+    used = BigInt(image.cumulativeFuelUsed)
+    row = rowOf(image, NOTHING, frames)
   } else if (from !== null) {
     const { image, links, key, frames: kept, noted } = from
     if (!CAS_REF_RE.test(image.memoryRoot) || !CAS_REF_RE.test(image.stackRoot) || !Number.isSafeInteger(image.memoryBytes) || !/^[0-9]{1,20}$/u.test(image.cumulativeFuelUsed)) invalid()
@@ -5043,18 +5110,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
       const whole = memory
       prevMemory = { byteLength: whole.byteLength, image: whole, unchanged: (offset, page) => equalBytes(whole.subarray(offset, offset + page.length), page) }
     }
-    const framesAt = async (ref: string): Promise<Uint8Array> => {
-      const stackHash = parseCasRef(ref)
-      let frames: Uint8Array | null
-      try {
-        frames = await readBlobDag(cas, stackHash, readPart, { canonical: true, maxBytes: maxFrameBytes(program) })
-      } catch (error) {
-        if (error instanceof CasMissingNodeError) return missingInTree(stackHash)(error.hash)
-        if (error instanceof Error && /^CAS_BLOB_(CANONICAL_INVALID|READ_LIMIT_EXCEEDED)$/u.test(error.message)) return invalid()
-        throw error
-      }
-      return frames ?? missingInTree(stackHash)(stackHash)
-    }
+    const framesAt = async (ref: string): Promise<Uint8Array> => readFrames(cas, readPart, program, ref)
     const frames = kept ?? await framesAt(image.stackRoot)
     if (image.threads !== undefined) {
       const ids = host?.schedule.threadsOf(pid) ?? []
@@ -5087,12 +5143,8 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
         storedLibraries.set(side.sourceHash, side)
       }
     }
-    row = [
-      WASM_CONTINUATION_CHECKPOINT, image.commitment, image.entry, image.args, image.fuelPolicy, BigInt(image.maxFuel), BigInt(image.quantumFuel),
-      BigInt(image.index), used,
-      // A lazy resume fills memory from `lazyMemory` instead
-      memory ?? NOTHING, frames, image.globals, ...(prevLink !== undefined ? [prevLink] : []),
-    ]
+    // A lazy resume fills memory from `lazyMemory` instead
+    row = rowOf(image, memory ?? NOTHING, frames, prevLink)
     if (noted !== undefined) {
       // What the memory is saved against is the last saved image, not the one this step goes on from
       const pages = lazyMemory !== undefined && saved.memoryRoot === image.memoryRoot ? lazyMemory : lazyMerkleMemory(cas, saved.memoryRoot, saved.memoryBytes, partition, options.fetchNodes)
@@ -5103,7 +5155,8 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
   }
   // In a public domain the first steps stay in the checked form: the pages they touch are the advice
   // for the next device's cold start
-  const preferUnguardedWarm = resident && options.memory !== 'eager' && (partition !== 'public' || stepIndex >= 2)
+  // A live process stays there too: the checks say which pages a step touched
+  const preferUnguardedWarm = resident && options.live === undefined && options.memory !== 'eager' && (partition !== 'public' || stepIndex >= 2)
 
   const hasThreads = program.entries.some(({ name, params }) => name === THREAD_START && params.join() === 'i32,i32')
   let threadEnded = false
@@ -5128,11 +5181,14 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
   const run = async (tid: number, quantumFuel: number, taken: number): Promise<TurnResult> => {
     for (const loan of loans) loan.take()
     loans.clear()
-    let held: ReturnType<NonNullable<Extract<TurnResult, { status: 'suspended' }>['hold']>> | undefined
+    let held: HeldContinuation | undefined
     if (res?.status === 'suspended') {
       held = res.hold?.()
       if (held === undefined) throw new Error('WASI_PROC_V3_TURN')
       row = [...res.row.slice(0, 9), NOTHING, ...res.row.slice(10)]
+    } else {
+      held = heldBefore
+      heldBefore = undefined
     }
     if (lent !== undefined && !lazily && res === undefined) row![9] = lent.whole()
     if (tid !== current) {
@@ -5534,7 +5590,7 @@ class RunError extends Error {
 /** The checkpoint `ref`, what it saved last, and where its process goes on from. */
 async function readStanding(
   options: ExecuteWasiProcV3QuantumOptions, attempts: QuantumAttempts, program: WasmContinuationProgram, ref: string,
-): Promise<{ readonly at: Standing; readonly saved: SavedCheckpoint; readonly note: ReplayNote | undefined; readonly first: ProcessFrom | null }> {
+): Promise<{ readonly at: Standing; readonly saved: SavedCheckpoint; readonly note: ReplayNote | undefined; readonly first: ProcessFrom | null; readonly contentLinks?: readonly string[] }> {
   const { cas, partition } = options, readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const invalid = (): never => { throw new InvalidCheckpointError() }
   const node = async (ref: string): Promise<{ readonly bytes: Uint8Array; readonly links: readonly string[] }> => {
@@ -5544,7 +5600,7 @@ async function readStanding(
   }
   const top = await node(ref), key = `${partition}:${ref}`
   // Kept with the instance: nothing is read again. That this store has the checkpoint is asked all the same
-  const warm = program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS
+  const warm = program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM && options.live === undefined && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS
     ? peekWarmContinuationState(programCommitment(program), key) : undefined
   if (warm !== undefined) {
     const at = warm.state as KeptState, { image, links, frames, noted } = at
@@ -5587,8 +5643,9 @@ async function readStanding(
     index: Number(BigInt(header.index ?? '0')), used: BigInt(cumulativeFuelUsed), childFuel: BigInt(childFuel), links,
     ...(image === undefined ? {} : { image }), ...(read === null ? {} : { state: readHostState(read) }), ...(tmpRoot === undefined ? {} : { tmpRoot }),
   }
+  const parts = new Set([image?.memoryRoot, image?.stackRoot, image?.linkRoot, tmpRoot, header.wasiStateRoot].flatMap(root => root === undefined ? [] : [parseCasRef(root)]))
   return {
-    at, note: note ?? undefined, saved: saved ?? { ref, links: new Set(links), ...(tmpRoot === undefined ? {} : { tmpRoot }) },
+    at, note: note ?? undefined, contentLinks: links.filter(link => !parts.has(link)), saved: saved ?? { ref, links: new Set(links), ...(tmpRoot === undefined ? {} : { tmpRoot }) },
     first: image === undefined ? null : { kind: 'image', image, links, key: `${partition}:${standsAt}`, ...(noted === undefined ? {} : { noted }) },
   }
 }
@@ -5622,8 +5679,29 @@ async function runStep(
 
   // --- The checkpoint ---
   let saved: SavedCheckpoint | undefined, note: ReplayNote | undefined, first: ProcessFrom | null = null, at: Standing | undefined
+  const { live: slot } = options, stands = slot?.from() ?? null
+  if (slot !== undefined && (!useWasi || program.format !== WASM_CONTINUATION_RESIDENT_TRANSFORM)) throw new LiveProcessRefusedError('program')
   const ref = typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot) ? quantum.checkpointRoot : undefined
-  if (ref !== undefined) ({ at, saved, note, first } = await readStanding(options, attempts, program, ref))
+  if (stands !== null) {
+    at = stands.position.at
+    first = { kind: 'live', at: stands.position.at, memory: stands.memory, held: stands.held }
+  } else if (ref !== undefined) {
+    const read = await readStanding(options, attempts, program, ref)
+    if (slot !== undefined) {
+      const { image } = read.at
+      if (image === undefined || image.threads !== undefined) throw new LiveProcessRefusedError('processes')
+      if (image.linkRoot !== undefined) throw new LiveProcessRefusedError('libraries')
+      if (read.at.state === undefined || !CAS_REF_RE.test(image.memoryRoot) || !CAS_REF_RE.test(image.stackRoot) || !Number.isSafeInteger(image.memoryBytes) || !/^[0-9]{1,20}$/u.test(image.cumulativeFuelUsed) ||
+          [image.memoryRoot, image.stackRoot].some(root => !read.at.links.includes(parseCasRef(root)))) return invalid()
+      const frames = await readFrames(cas, readPart, program, image.stackRoot)
+      // Memory that this device made again is in no checkpoint that others know of, and its store may let go of it
+      const memory = read.note === undefined ? lazyMerkleMemory(cas, image.memoryRoot, image.memoryBytes, partition, options.fetchNodes)
+        : (await readMerkleMemory(cas, image.memoryRoot, image.memoryBytes, partition)).slice()
+      slot.opened({ at: { ...read.at, image, frames }, contentLinks: read.contentLinks ?? [] }, program, memory)
+      return { output: null, reads }
+    }
+    ({ at, saved, note, first } = read)
+  }
   const { index: stepIndex, used: usedFirst, childFuel: childFuelBefore, state } = at ?? { index: 0, used: 0n, childFuel: 0n }
   let childFuel = childFuelBefore
   const usedBefore = usedFirst + childFuel
@@ -5912,7 +5990,7 @@ async function runStep(
       const exitCode = typeof res.value === 'number' ? res.value : 0
       if (pid === 1) leader = { exitCode, ...(res.signal === undefined ? {} : { signal: res.signal }), value: serializeQuantumReturn(res.value) }
       // The memory of a program that ran by itself is part of what it did
-      if (pid === 1 && schedule.size === 1) {
+      if (pid === 1 && schedule.size === 1 && slot === undefined) {
         const memory = await proc.saveMemory()
         dirtyPages += memory.dirtyPages
         leader = { ...leader!, memoryRoot: memory.memoryRoot }
@@ -5998,6 +6076,37 @@ async function runStep(
     ...(host.ttyMode() !== undefined ? { tty: host.ttyMode()! } : {}),
   }
 
+  if (slot !== undefined) {
+    const refuse = (what: string): never => { throw new LiveProcessRefusedError(what) }, proc = live.get(1), res = proc?.result
+    const stdout = host!.streams(!jobGoesOn).texts.stdoutDelta.text, shown = host!.presented() ? { frame: host!.latestFrame() } : {}
+    if (!jobGoesOn) {
+      slot.said({ status: 'exited', exitCode: leader!.exitCode, stdoutDelta: stdout, fuelUsed: stepUsed, ...shown })
+      return { output: null, reads }
+    }
+    // What goes outside goes there once, in the log
+    if (host!.stagedCommands([]).commands.length > 0 || Object.keys(host!.writes).length > 0) refuse('writes')
+    if (res?.status !== 'suspended' || host!.schedule.nextPid !== (state?.nextPid ?? 2) || !host!.schedule.single() || host!.schedule.threadsOf(1).length !== 1) return refuse('processes')
+    if (res.row[12] instanceof Uint8Array) refuse('libraries')
+    const { waitReason, waitTimeoutMs, httpRequest } = waitOf(host!.schedule, options.timeMs ?? 0, id => host!.requestOf(id))
+    if (httpRequest !== undefined || host!.net.exchanges.listed(host!.schedule).length > 0) refuse('http')
+    const tmpRoot = await writeProcTmp(cas, host!.tmp(), partition)
+    if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
+    const snapshot = host!.snapshotState(true), content = host!.stateContent()
+    if (snapshot.processes !== undefined) refuse('processes')
+    assertStorable(snapshot.state)
+    // Its next step reads there what it has written to open files
+    for (const blob of content.blobs) await putStagedContent(cas, blob, partition)
+    const image = proc!.imageOf(res.row, undefined, '', '')
+    slot.stopped({
+      at: {
+        image, index: stepIndex + 1, used: BigInt(image.cumulativeFuelUsed), childFuel, frames: res.row[10] as Uint8Array, links: [],
+        ...(tmpRoot === undefined ? {} : { tmpRoot }), state: snapshot.state,
+      }, contentLinks: [...content.links],
+    }, program, res.memory, res.absent, res.hold?.())
+    slot.said({ status: 'suspended', waitReason, waitTimeoutMs, stdoutDelta: stdout, fuelUsed: stepUsed, ...shown })
+    return { output: null, reads }
+  }
+
   if (!jobGoesOn) {
     host?.endAll()
     const source: StagedContent[] = []
@@ -6034,7 +6143,7 @@ async function runStep(
   let checkpointRoot: string, memoryRoot: string | undefined, park: () => void
 
   if (plain) {
-    const proc = await load(1), { row, linkHash } = await proc.stopped(), childs = childFuel > 0n ? { childFuel: childFuel.toString() } : {}
+    const proc = await load(1), { row, linkHash } = await proc.stopped()
     /** Where it stands, for a step that goes on in its instance. */
     const standing = (image: KeptImage, links: readonly string[]): KeptState => ({
       image, index: stepIndex + 1, used: BigInt(image.cumulativeFuelUsed), childFuel, frames: row[10] as Uint8Array, links,
@@ -6070,14 +6179,12 @@ async function runStep(
         if (options.memory !== 'eager' && proc.lazy) proc.park(`${partition}:${checkpointRoot}`, { ...(keptImage === undefined ? {} : { snapshot: keptImage }), ...(snapshotHashes === undefined ? {} : { snapshotHashes }) }, kept)
       }
     } else {
-      const { image, links, ...memory } = await proc.save(), all = [...links, ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : []), ...content?.links ?? []]
+      const { image, links, ...memory } = await proc.save()
       memoryRoot = memory.memoryRoot
       dirtyPages += memory.dirtyPages
       ;({ workingSet } = proc)
-      checkpointRoot = await putCheckpoint(cas, partition, {
-        format: WASM_MERKLE_CHECKPOINT_FORMAT, ...storeImage(image), ...childs,
-        ...(tmpRoot !== undefined ? { tmpRoot } : {}), ...(snapshot !== undefined ? { wasiState: storeHostState(snapshot.state) } : {}),
-      }, all, content?.blobs ?? [])
+      const { ref, links: all } = await putPlainCheckpoint(cas, partition, { ...standing(image, links), childFuel }, content?.links ?? [], content?.blobs ?? [])
+      checkpointRoot = ref
       park = () => { proc.park(`${partition}:${checkpointRoot}`, memory, standing(image, all)) }
     }
   } else {
@@ -6155,6 +6262,31 @@ function waitOf(schedule: ProcessSchedule, timeMs: number, requestOf: (id: strin
     waitReason: until !== Infinity || others.length === 0 || others.some(({ event }) => event === true) ? 'input' : 'stdin',
     waitTimeoutMs: until === Infinity ? null : Math.max(1, until - timeMs), ...httpRequest,
   }
+}
+
+/** The checkpoint of a process by itself, whose parts `at.links` names. */
+async function putPlainCheckpoint(
+  cas: ContentAddressedStore, partition: CasPartition, { image, childFuel, tmpRoot, state, links }: KeptState, contentLinks: Iterable<string>, blobs: readonly StagedContent[],
+): Promise<{ readonly ref: string; readonly links: readonly string[] }> {
+  const all = [...links, ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : []), ...contentLinks]
+  const ref = await putCheckpoint(cas, partition, {
+    format: WASM_MERKLE_CHECKPOINT_FORMAT, ...storeImage(image), ...(childFuel > 0n ? { childFuel: childFuel.toString() } : {}),
+    ...(tmpRoot !== undefined ? { tmpRoot } : {}), ...(state !== undefined ? { wasiState: storeHostState(state) } : {}),
+  }, all, blobs)
+  return { ref, links: all }
+}
+/**
+ * The checkpoint that an ordinary step which saves its memory would have given where a live process stands. `memory` has at least the
+ * pages for which `unchanged` says no; the others are those of the memory at `before`.
+ */
+export async function putLiveCheckpoint(
+  cas: ContentAddressedStore, partition: CasPartition, { at, contentLinks }: LivePosition, memory: Uint8Array,
+  before: { readonly root: string; readonly bytes: number; readonly unchanged: (page: number) => boolean } | null,
+): Promise<{ readonly ref: string; readonly memoryRoot: string }> {
+  const { rootRef: memoryRoot } = await writeDirtyMerkleMemory(cas, before?.root ?? null,
+    before === null ? null : { byteLength: before.bytes, unchanged: offset => before.unchanged(offset / CHECKPOINT_PAGE_SIZE) }, memory, partition)
+  const { hash } = await putBlobDag(cas, at.frames, partition), image = { ...at.image, memoryRoot, stackRoot: casRef(hash) }
+  return { ref: (await putPlainCheckpoint(cas, partition, { ...at, image, links: [...new Set([parseCasRef(memoryRoot), hash])] }, contentLinks, [])).ref, memoryRoot }
 }
 
 async function putCheckpoint(cas: ContentAddressedStore, partition: CasPartition, header: StoredMerkleCheckpoint, links: string[], blobs: readonly StagedContent[]): Promise<string> {
