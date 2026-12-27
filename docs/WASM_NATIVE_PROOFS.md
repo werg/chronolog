@@ -26,7 +26,7 @@ What has no proof yet is refused, and never proved differently: instructions tha
 
 ## Checking one
 
-`packages/materializer/assets/wasm-native-checker.wasm` is the checker: WebAssembly without imports, metered like the other two, pinned by its hash and by that of its sources (`node tools/build-wasm-native-checker.ts`). `verifyWasiProcessProof`, `adoptWasiProcessProof` and a derivation table use it
+`packages/materializer/assets/wasm-native-checker.wasm` is the checker: WebAssembly without imports, metered like the other two, pinned by its hash and by that of its sources. `node tools/build-wasm-native.ts` is the one command after a change: it builds the modules inside of proofs, the checker, its pins and the example proofs, and runs their tests. `verifyWasiProcessProof`, `adoptWasiProcessProof` and a derivation table use it
 through the same functions and options as for the other profiles. A Worker gives it to `installReceiptVerifierModule(module, 'wasm-native/v1')`, from `@chronolog/peer-session/wasm-native-checker-metered.wasm`.
 
 - **A known program** (`engine: 'program'`). The run has to open `program`. The device reads the module by that hash, at most 2 MiB, and the checker lowers it itself. So a proof answers a derivation for a device that was told nothing, as long as the module that was proved is there: for a program that
@@ -38,8 +38,8 @@ through the same functions and options as for the other profiles. A Worker gives
 
 The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof, and with whether the system is a part of it. A proof of another version is refused.
 
-**What a check takes.** The module has 1.9 MB, or 2.8 MB metered and 0.7 MB packed; a page loads it with the first such proof. The four fixtures, on one thread of a busy laptop: 0.7 to 0.9 s once the engine has compiled the module (up to 1.5 s for the first), 423,000 to 438,000 of the
-4,000,000 units of fuel that one check may use (`ZK_VERIFY_BUDGET`), and 67 to 69 MB of memory, at most 96. A Worker has 128 MB for everything: one check at a time fits, two don't.
+**What a check takes.** The module has 2.3 MB, or 3.2 MB metered; a page loads it with the first such proof. The four fixtures, on one thread of a busy laptop: 1 to 1.5 s, about 440,000 of the 4,000,000 units of fuel that one check may use (`ZK_VERIFY_BUDGET`), and 80 MB of memory, at most 96. A Worker has
+128 MB for everything: one check at a time fits, two don't. The lines of the program aren't pinned in these proofs: the checker keeps nothing from one check to the next and would make the commitment to them each time, for more than twice the memory.
 
 ## Left before it is the default for private state
 

@@ -7,7 +7,7 @@ use chronolog_run_statement as statement;
 use chronolog_wasi_proof_core::request;
 use chronolog_wasm_native::stated::{self, Question};
 use chronolog_wasm_native_checker::{
-    By, holds, program,
+    By, holds, program, unpinned,
     wire::{self, With},
 };
 use rand::rng;
@@ -51,6 +51,7 @@ fn main() {
         };
         let known = program(&module).expect("a program");
         let (hidden, secret) = stated::hide(&module, PROGRAM_SALT).expect("a program");
+        let hidden = unpinned(hidden);
         let runs = [
             // The answer to a derivation: for no place, and nobody hides anything
             ("public", &known, None, of([0; 32], vec![])),
