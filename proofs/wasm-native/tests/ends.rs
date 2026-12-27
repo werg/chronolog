@@ -10,7 +10,7 @@ use chronolog_wasm_native::{
     bus::leftovers,
     lower,
     machine::{
-        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, FUEL_BIT, GUEST_CALLS, GUEST_STACK, Inst, LOAD_TRAPS, Program, Run, Runs, STORE_TRAPS, Space, WINDOW, chips,
+        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, FUEL_BIT, GLOBALS, GUEST_CALLS, GUEST_STACK, Inst, LOAD_TRAPS, Program, Run, Runs, STORE_TRAPS, Space, WINDOW, chips,
     },
     sizes::Sizes,
     stated::{self, Question},
