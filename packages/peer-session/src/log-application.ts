@@ -6436,7 +6436,7 @@ export class LogApplicationSession {
       await this.#hearFirst()
       // The stream tells of every change. But a connection can be dead without anybody noticing: now and then all is looked at
       if (asked || !this.#pushed || Date.now() - this.#lookedAt >= CHANGE_SYNC_LINKED_MS) { this.session.mayLack(); this.#lookedAt = Date.now() }
-      const keepBoxless = reusedBoot || this.#keepBoxlessOnce
+      const keepBoxless = reusedBoot || this.#keepBoxlessOnce || (this.#pushed && !asked)
       this.#keepBoxlessOnce = false
       let res = await this.session.syncWithHost(afterBoot, { told: true, keepBoxless })
       if (this.session.outside !== null) { this.#heardOutside(known); return }

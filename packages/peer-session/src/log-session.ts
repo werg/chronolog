@@ -4145,7 +4145,7 @@ export class LogSession {
       // A pack starts again from its root after a preemption, and does not stop at a limit
       && progress?.idlePriority !== 'content'
       && initialRoots.size > 0
-      && initialRoots.size <= 16
+      && initialRoots.size <= 4
     const packAttempted = new Set<string>()
     const rootCandidateLinks = new Map<string, readonly string[]>()
     // A fully warm root produces no progress. Inside a cold root the listener
