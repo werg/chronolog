@@ -197,6 +197,9 @@ Receipts and journals are public blob DAGs named by reference, so a certificate 
 }
 ```
 
+Our own proofs ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)) go by the same form and functions, with `profile: 'wasm-native/v1'`, and `engine: 'program'` (`image` is the program's hash, and a bundle has the program in it) or
+`'hidden-program'` (`image` is its commitment). A device takes the first without any option, the second only if `trustedJetImages` names the commitment.
+
 The certificate holds no journal: whoever checks it makes the name from the leaves. A public run is handed over with all fields open but `input`, which can be long and which an adopting replica has anyway.
 The certificates of a hidden run and of a public one have the same form.
 
@@ -261,6 +264,7 @@ proofs the run checked (`proofs`), and `chronolog-wasi-prover` checks each of th
 | RISC Zero, reference image | `upstream-claim` | its last proof has random rows (`risc0-circuit-recursion` 4.1.0, `witgen.rs`). Upstream says that it hides and that there is no written proof of that |
 | RISC Zero, jet | `upstream-claim`, if the run opens `program` and `limits` | the image is made for one program with one memory, and so names both. A run that doesn't open them is refused (`WASI_PROCESS_JET_MISMATCH`; the prover wants `--public-program`) |
 | SP1, compressed | refused | its provers put no random values into the trace. What the receipt opens are values of the run. Its guests refuse a salt (`SP1_PROOFS_DO_NOT_HIDE`) |
+| Wasm-native | `own-claim`, if the run opens `program` or its program is hidden, too | tables are masked and every number that the prover says is hidden under a random one. The construction is ours and nobody outside has reviewed it ([For reviewers](WASM_NATIVE_PROOFS.md#for-reviewers)) |
 
 A receipt also names its last recursion program. `chronolog-wasi-prover` cuts a hidden run into at least two segments, so that this is always the same one (`join`, or `resolve` after proofs inside of the run) and doesn't tell the size of a short run.
 Not hidden: that a run of these rules was proved, its `place`, and to whoever watches the prover, how long it took. The prover itself sees everything: a run stays hidden only from those it is not proved by.

@@ -1,6 +1,7 @@
-# Proofs of WebAssembly as WebAssembly (prototype)
+# Proofs of WebAssembly as WebAssembly
 
-Status: a prototype in `proofs/wasm-native`. **Nothing in Chronolog accepts its proofs.** Proofs that a log takes are those of [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md).
+Status: every device takes these proofs, as it takes those of RISC Zero and SP1 ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)): profile `wasm-native/v1`. The prover (`proofs/wasm-native`) is a program for the command line, which no log starts by itself yet. **The construction is ours, and
+nobody outside has reviewed it.** It is published and in use so that it can be reviewed: [For reviewers](#for-reviewers) says what we claim, on what it rests, and where to look.
 
 Today a run is proved by an interpreter (or a translated program) that itself runs on a RISC-V machine. Every WebAssembly instruction then costs many instructions of that machine. Here the instructions of WebAssembly are what is proved. The proof uses hashes and binary fields only, so a quantum computer doesn't break it.
 
@@ -21,12 +22,33 @@ A run may also trap, run out of fuel, or have too many calls in each other. Its 
 
 What has no proof yet is refused, and never proved differently: floating point, vectors, instructions that change a table, and every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
-Still missing before it can stand where the others do:
+## Checking one
 
-- **Runs with a drive, executables other than the program itself, or proofs inside of them** have no proof here.
-- **What hiding leaves open.** A hiding proof tells how large the run was, in four steps or fewer for each power of two, and nothing of what it did (*Sizes* below). For a hidden program, the translation tells how large the module is in the same way.
-- **Size.** About 1 MB, and no proof of proofs.
-- **A review.** The argument between the chips and the joint opening are our own (below).
+`packages/materializer/assets/wasm-native-checker.wasm` is the checker: WebAssembly without imports, metered like the other two, pinned by its hash and by that of its sources (`node tools/build-wasm-native-checker.ts`). `verifyWasiProcessProof`, `adoptWasiProcessProof` and a derivation table use it
+through the same functions and options as for the other profiles. A Worker gives it to `installReceiptVerifierModule(module, 'wasm-native/v1')`, from `@chronolog/peer-session/wasm-native-checker-metered.wasm`.
+
+- **A known program** (`engine: 'program'`). The run has to open `program`. The device reads the module by that hash, at most 2 MiB, and the checker lowers it itself. So a proof answers a derivation for a device that was told nothing, as long as the module that was proved is there: for a program that
+  the runtime lowers first (threads, exceptions), it is not in the program's package, and whoever proved it has to publish it.
+- **A hidden program** (`engine: 'hidden-program'`). `image` is its commitment. The proof of the run doesn't show that the commitment is of a real module, nor that this is the module that the run names: a prover could commit to other code beside the name of a known program. The translation shows that. No
+  certificate carries one yet, because it has 18 to 26 MB. So such a proof is refused (`WASI_PROCESS_JET_UNTRUSTED`) unless the device names the commitment in `trustedJetImages`, having checked its translation (`stated::verify_translation`).
+- **Nothing in a proof or its certificate chooses what is trusted.** The closing module, the chips, the classes of sizes, the rate and the number of queries are in the checker. A proof says only how large its tables are.
+- **The verdict** says `hiding: 'own-claim'`: we say why it hides, and nobody else has checked that.
+
+The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof. A proof of another version is refused.
+
+**What a check takes.** The module has 1.9 MB, or 2.7 MB metered and 0.7 MB packed; a page loads it with the first such proof. Six proofs, metered, on one thread of a laptop with much other work (load 35): 0.9 to 1.4 s, 585,000 to 673,000 of the 4,000,000 units of fuel that one check may use
+(`ZK_VERIFY_BUDGET`), and 67 to 84 MB of memory, at most 96. SIMD makes no difference (1% less fuel), so the checker does without. A Worker has 128 MB for everything: one check at a time fits, two don't.
+
+## Left before it is the default for private state
+
+What programs with private state need and don't have yet:
+
+1. **A prover that a session starts.** Proofs are made on the command line. `log-session.ts` has a client for SP1's prover and none for this.
+2. **Translations of hidden programs in a certificate**, folded to the size of one proof. Until then a hidden program is taken only by who checked its translation elsewhere. Programs that all may know, with hidden runs, don't need it.
+3. **Proofs inside of runs** (`given`). `private-history` checks another proof, and has no proof here. It needs folding, and `zk_verify` for this profile (next point).
+4. **`zk verify` in the OS.** `chronolog_proc.zk_verify` takes at most 1 MiB and an image of 32 bytes, and these proofs have 1.1 to 1.3 MB and need the module. It needs a call with the module's bytes, a larger limit, `zk` built again, and the same in the other provers' guests, which say what a run was told.
+5. **Runs with a drive, or that start other programs**, floating point and vectors.
+6. **A stable form.** Folding and floating point change the proof. Each change is a new version, and old proofs aren't taken after it.
 
 ## How it works
 
@@ -64,6 +86,56 @@ Still missing before it can stand where the others do:
 - `tests/cheats.rs`, `tests/bus.rs`: rows that a prover could make up, open and hiding.
 
 An independent reading of the code (2026-12-27) and our own found seven ways to prove something false, all closed: a cell with two histories, the end of a space used as a cell, random numbers that didn't depend on what is claimed, impossible lists of arguments, calls without a memory, a table's segment that reaches into the next table, and calls known only by half of their name. Each has a test, but for the last, which the compiler refuses before. A second reading the same day, of the lowering, the bus, the shards, hidden programs and the commitment, found two more, both in tables: an entry that a later segment takes back could still be called, and with more than 65,535 shapes of functions one passed for another. Nobody but us has read the wrapper that hides, the commitment, the rounds of SHA-256, shards and hidden programs.
+
+The checker has its own tests:
+
+- `checker/tests/refusals.rs`: four proofs hold (`fixtures/`: a public run, a hidden one and a hidden program of `private-balance`, and a public run of `private-notes`). Refused are: each with another run's name or another's proof; another program, also one that differs only in a section that does
+  nothing; a known program shown as a hidden one and the reverse; another commitment; every byte before the proof itself and 136 places in the proofs changed, by two bits each; cut, longer, and with another number of shards; each table larger, smaller, missing or added; every other class; another version.
+- `packages/materializer/src/wasi-process-wasm-native.test.ts`: the same as certificates, and as answers to derivations by a device without any option.
+- `node tools/test-receipt-verifier.ts`: the same verdict and fuel in Node, Chromium and workerd.
+- `node tools/make-wasm-native-proofs.ts` makes the fixtures again. A proof has random numbers in it, so its bytes differ each time.
+
+## For reviewers
+
+**What we claim**
+
+| Claim | Rests on | Code | Tests |
+| --- | --- | --- | --- |
+| *Soundness.* Who has a proof that the checker takes for a name and a known program knows a run of it that has this name, by the rules of the reference interpreter. | below, 1 to 5 | `src/stated.rs` (what is checked), `src/system.rs` (in which order numbers are drawn) | `tests/stated.rs`, `tests/ends.rs`, `tests/reference.rs`, `checker/tests/refusals.rs` |
+| The rows of a chip are what an instruction does. | that the constraints are right, which only reading shows | `src/machine.rs`, `src/arith.rs` | `tests/reference.rs`, `tests/cheats.rs` |
+| Chips fit to each other: one memory, one path through the program, each cell with one history. | 1, 3 | `src/bus.rs` | `tests/bus.rs`, `tests/cheats.rs` |
+| The lines that are proved are those of the module. | that compiler and lowering are right: they are trusted, and run in the checker | `lower/`, `proofs/wasi/compiler` | `tests/reference.rs` |
+| The name is that of the run. | 2, and the pinned `seal.wasm` | `seal/`, `rust/core/run-statement` | `tests/stated.rs` |
+| All tables are in one commitment, and what is opened is what was committed. | 1, 2, 4 | `src/wide.rs`, `src/opening.rs` | `src/wide.rs` |
+| *Hiding.* A proof of a hidden run tells its class of sizes, the number of shards, the program (or its commitment) and the name, and nothing else. | 2, 5, good random numbers of the prover's machine | `src/system.rs` (`Outer`), `src/wide.rs` (mask and random rows), `src/bus.rs` (blinds), `src/sizes.rs` | `tests/stated.rs` (equal sizes and lengths); **that nothing else shows has an argument and no test** |
+| With its translation, a hidden program's commitment is that of a module by the rules. | as for soundness | `seal/translate`, `stated::verify_translation` | `tests/stated.rs` |
+
+**What it rests on**
+
+1. Random numbers from GF(2^128) after everything they depend on is committed to or said (Fiat and Shamir's way). The transcript is upstream's; what comes first into it is in `System::about` and `System::shared`.
+2. SHA-256 and BLAKE3 as random oracles where numbers are drawn, and without collisions elsewhere.
+3. Two products of messages are equal only if the messages are the same, but for a chance of about the number of messages in 2^128.
+4. The code's distance, up to half of it, for which there are proofs: 232 queries at rate 1/2, so 2^-96 for each opening. Nothing is assumed beyond that half. All parts added up come to about 2^-95 for a proof. This is less than the 128 bits that is usual for signatures.
+5. Binius64 at the pinned revision (`Cargo.toml`): its fields, sumchecks, BaseFold, and Iron Spartan, by which the proof hides. We use its parts in our own order and read them; upstream makes no promise for this use.
+
+**Known limits**
+
+- Nothing here is proved by a machine, and there is no written proof of the whole. The paragraphs above and in *How it works* are the argument.
+- Whoever made a proof can't be made to forget: with good random numbers it hides, and there is no defence against a prover's machine that chooses bad ones.
+- A checker that takes long on a made-up proof is stopped by its fuel and its memory, and that is a refusal. A panic inside is one too.
+- The holes that were found before are listed at the end of *Checks*. The two places where the most were found are the bus and the lowering of tables. Shards, hidden programs and the wrapper that hides were read the least.
+
+**How to make one and check it**
+
+```sh
+node tools/make-wasm-native-proofs.ts                                             # proves two programs, checks each proof, and writes it to proofs/wasm-native/fixtures
+cd proofs/wasm-native && cargo test --release                                     # the prover's tests (1 to 3 GB)
+cd checker && cargo test --release                                                # what the checker refuses
+cd ../../.. && node tools/build-wasm-native-checker.ts && git diff --exit-code    # the shipped checker is the one of these sources (x86-64 Linux)
+node tools/test-receipt-verifier.ts                                               # three engines
+```
+
+A false proof that is taken is worth an issue, and so is a step towards one: a row that no execution has and the chips allow is enough.
 
 ## Measured
 

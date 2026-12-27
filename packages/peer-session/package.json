@@ -56,7 +56,8 @@
     "./run-axioms": "./src/run-axioms.ts",
     "./run-axioms.wasm": "./wasm/run-axioms.wasm",
     "./receipt-verifier-metered.wasm": "./wasm/receipt-verifier-metered.wasm",
-    "./sp1-receipt-verifier-metered.wasm": "./wasm/sp1-receipt-verifier-metered.wasm"
+    "./sp1-receipt-verifier-metered.wasm": "./wasm/sp1-receipt-verifier-metered.wasm",
+    "./wasm-native-checker-metered.wasm": "./wasm/wasm-native-checker-metered.wasm"
   },
   "dependencies": {
     "@chronolog/authority": "workspace:*",

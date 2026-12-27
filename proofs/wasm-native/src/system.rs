@@ -492,6 +492,10 @@ fn words(h: Sha256) -> [u64; 4] {
 }
 
 pub fn time<T>(what: &str, f: impl FnOnce() -> T) -> T {
+    // There is no clock there, and asking for one ends the program
+    if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+        return f();
+    }
     let start = std::time::Instant::now();
     let out = f();
     if std::env::var_os("WASM_NATIVE_TIMES").is_some() {
