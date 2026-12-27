@@ -1130,7 +1130,12 @@ impl Shared {
             if self.log_seen.len() > PROVEN_QUERIES {
                 return unsupported("more than 255 questions to the log");
             }
-            let digest = vfs::digest_str(&ans.canonical_string());
+            // The program gets the answer as it is written and the statement names it in canonical order: they are to be one
+            let said = ans.canonical_string();
+            if ans.stringify_string() != said {
+                return Err(Stop::Fault(alloc::format!("WITNESS_FORGED: an answer of {topic} in another order")));
+            }
+            let digest = vfs::digest_str(&said);
             self.log_reads.push(Json::Object(alloc::vec![
                 (String::from("topic"), Json::Str(String::from(topic))),
                 (String::from("query"), query),
