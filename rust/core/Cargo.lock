@@ -100,6 +100,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-rights"
+version = "0.1.0"
+
+[[package]]
 name = "chronolog-root-follows"
 version = "0.1.0"
 dependencies = [

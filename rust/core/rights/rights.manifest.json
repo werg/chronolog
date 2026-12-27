@@ -1,0 +1,17 @@
+{
+  "format": "chronolog-rights-wasm/v1",
+  "flags": "-C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=65536",
+  "sources": [
+    "rust/core/Cargo.toml",
+    "rust/core/rights/Cargo.toml",
+    "rust/core/rights/src/gained.rs",
+    "rust/core/rights/src/index.rs",
+    "rust/core/rights/src/lib.rs",
+    "rust/core/rights/src/may.rs",
+    "rust/core/rights/src/rows.rs",
+    "rust/core/rights/src/state.rs",
+    "rust/core/rights/src/wasm.rs"
+  ],
+  "sourceSha256": "cc9aa2224389b13dd4a3288bd947feb4a78abadc49bab02c6ad1706bef70b0db",
+  "wasmSha256": "1f10ab2094a54c9d9c4f2c89af1965f34124c1df17370200a5685b35e3fe008c"
+}
