@@ -232,6 +232,13 @@ memory and its tables go.
 - **Whoever checks has the list from himself or from where he trusts it, never from the proof.** With a wrong list anything can be proved, since anybody can commit to lines that no module has. The digest that he
   compares says which modules a proof relied on. Someone who wants to rely on few makes a list of just those.
 
+**What the prover chooses, the system has to stand.** Which modules of the list are in which places is the prover's secret, so none of these may give a run that the reference doesn't have:
+
+- A module that a run needs is left out: the system refuses the run. The program gets no error for it, since the reference would have gone on.
+- A module is there twice: the system refuses the run that looks it up. A library may be there in both of its forms, once each, and the system takes the one for the program that loads it.
+- The modules stand in another order: a program can't read the number of a module, so nothing that shows depends on it. This is by reading the code. *A test that shuffles the places (`stated::in_places`) is still to
+  be written.*
+
 A run that hides which modules it has still shows how many places its size has, so such a run takes at least two.
 
 Tests (`tests/known.rs`): modules in each other's places, another one of the list, a module hash, root, place or way that is changed, a right root listed for another form, and a run of a module that isn't on the list. In
@@ -239,7 +246,14 @@ the last one every proof inside holds, and the digest is the one thing that is w
 
 Proofs that aren't folded go by the same roots, which are open there: `src/modules.rs` has what a check knows besides, the *outline*. That is how the run begins, how many modules there are, and the size of each one's tables. The spaces that go by a module's place alone are the same for all programs, and those whose ends only a module knows are under its root.
 
-**What isn't there yet:** the sizes of runs with the system aren't chosen.
+**Runs with the system** are a third kind of folded proof (`What::Process` in `src/folded.rs`). One says the run's name and the digest of the list. The system's root is a constant of the circuit. `folded::process` puts
+a run's modules into places, the largest first, and fills them up with empty ones to a power of two. `folded::entries` makes what a list has of a module, and `folded::no_module` what every list has for empty places.
+
+- Tables of modules come in two sizes: for 344,000 lines and 118,000 cells that aren't zero (950 KB), and for 1,376,000 lines and 950,000 cells (7.6 MB), which CPython with its 1,025,000 lines needs.
+- There are two or four places, all small, in shards of 2^23 words, or with a large first one, in shards of 2^24 words: the commitment to a large module needs tables of that size beside it.
+
+*Written and not yet run: whether shards of these classes have room for the tables of that many modules, how large the circuits are, and which of our programs fit are all still to be measured.* Runs with more than four
+modules or with two large ones have no size yet, and a device's checker doesn't take this kind on its own yet, only in a batch, where whoever asks says which list he trusts.
 
 ## A proof inside of a run
 

@@ -29,9 +29,13 @@ fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
 
 fn prove(what: What, program: &Program, run: Run, says: &[u8]) {
     let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
-    let kind = if what == What::Run { Kind::Hidden } else { Kind::Translation };
+    let kind = match what {
+        What::Run => Kind::Hidden,
+        What::Translation => Kind::Translation,
+        What::Process => Kind::Known,
+    };
     println!("one shard: class {:?}", class_for(kind, &rows, 0, 1 << 29));
-    let size = what.size_for(&run).unwrap_or_else(|| panic!("no size is large enough: {:?}", run.n_rows()));
+    let size = what.size_for(program, &run).unwrap_or_else(|| panic!("no size is large enough: {:?}", run.n_rows()));
     println!("{what:?}: {} steps, {:?}", run.steps, what.sizes()[size]);
     let with = timed("set up", || SetUp::new(what, size).unwrap());
     let proof = timed("prove", || with.prove(program, run, says, rng()).unwrap());

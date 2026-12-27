@@ -20,7 +20,7 @@ fn a_folded_run_holds_for_its_name_alone() {
     let (run, name, known_by) = stated::run(&program, Some(&secret), &of, 1 << 24).unwrap();
     let known_by = known_by.unwrap();
     let says = |name: &[u8; 32], known_by: &[u8; 32]| [*name, *known_by].concat();
-    let size = What::Run.size_for(&run).unwrap();
+    let size = What::Run.size_for(&program, &run).unwrap();
     let with = SetUp::new(What::Run, size).unwrap();
     let sizes = What::Run.sizes().len();
     let proof = with.prove(&program, &run, &says(&name, &known_by), rng()).unwrap();
@@ -103,8 +103,8 @@ fn a_run_without_its_rows_folds_like_any_other() {
     let given = stated::given(Some(&secret), &of);
     let long = program.passes(&given, 1 << 24, of.max_fuel, None, Keep { rows: 0, snaps: 2 }).unwrap();
     assert_eq!((long.steps, long.n_rows()), (kept.steps, kept.n_rows()));
-    let size = What::Run.size_for(&long).unwrap();
-    assert_eq!(What::Run.size_for(&kept), Some(size));
+    let size = What::Run.size_for(&program, &long).unwrap();
+    assert_eq!(What::Run.size_for(&program, &kept), Some(size));
     let with = SetUp::new(What::Run, size).unwrap();
     let says = [name, known_by.unwrap()].concat();
     let proof = with.prove(&program, long, &says, rng()).unwrap();
@@ -117,8 +117,8 @@ fn a_translation_has_a_size() {
     for name in ["private-balance", "private-notes"] {
         let (module, _) = case(name);
         let (_, secret) = stated::hide(&module, [7; 32]).unwrap();
-        let (_, run, _) = stated::run_translation(&module, &secret, 1 << 28).unwrap();
-        let size = What::Translation.size_for(&run);
+        let (program, run, _) = stated::run_translation(&module, &secret, 1 << 28).unwrap();
+        let size = What::Translation.size_for(&program, &run);
         println!("{name}: {} steps, {size:?}", run.steps);
         assert!(size.is_some(), "{name}: {:?}", run.n_rows());
     }

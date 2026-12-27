@@ -105,6 +105,11 @@ impl List {
     pub fn digest(&self) -> [B128; 2] {
         record::path(&self.digests(), 0).1
     }
+    /// The same as bytes.
+    pub fn known_by(&self) -> [u8; 32] {
+        let [a, b] = self.digest().map(|half| u128::from(half).to_le_bytes());
+        [a, b].concat().try_into().expect("32 bytes")
+    }
 
     /// For modules of a run, by their places on the list, what a fold needs to show that they are there.
     pub fn show(&self, places: &[usize]) -> Result<Vec<Shown>, Error> {

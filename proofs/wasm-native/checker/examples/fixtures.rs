@@ -43,7 +43,7 @@ const FOLDED: &str = "private-balance";
 fn folded(out: &str, name: &str, module: &[u8], [public, secret]: [Question; 2]) {
     let write = |kind: &str, file: &str, what: What, program: &Program, run: &Run, says: &[u8], keep: &[(&str, &[u8])]| {
         let start = std::time::Instant::now();
-        let size = what.size_for(run).expect("a size that is large enough");
+        let size = what.size_for(program, run).expect("a size that is large enough");
         let with = SetUp::new(what, size).expect("a circuit that is in the list");
         let proof = with.prove(program, run, says, rng()).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
         let bytes = wire::write_folded(what, &proof);
