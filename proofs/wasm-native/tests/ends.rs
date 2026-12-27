@@ -612,11 +612,16 @@ fn a_run_ends_only_as_the_program_does() {
     });
     assert!(!holds(&beyond, &run_of(&larger)));
     // The row of a trap for an access that lies within the memory, in a run where all else is as if it had trapped: only that row's own condition isn't met
-    let further = change(&within, &|u| {
-        let loads = u.lines.iter_mut().filter(|i| i.class == Class::Load);
-        loads.for_each(|i| i.c[0] += 1)
-    });
-    let mut run = run_of(&further);
+    let further = |which: &dyn Fn(u64) -> bool| {
+        change(&within, &|u| {
+            let lines = (u.first_line as u64..).zip(&mut u.lines);
+            let loads = lines.filter(|(line, i)| i.class == Class::Load && which(*line));
+            loads.for_each(|(_, i)| i.c[0] += 1)
+        })
+    };
+    // The system's calls have loads as well, and those stay as they are
+    let traps = run_of(&further(&|_| true)).rows_of("fault")[1];
+    let mut run = run_of(&further(&|line| line == traps));
     assert_eq!(run.rows_of("fault").len(), 14);
     // Its address and the line that it is
     run.rows_of("fault")[6] -= 1;
