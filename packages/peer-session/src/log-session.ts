@@ -96,7 +96,7 @@ import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHos
 import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type UsageVector, type AuthorityOracle, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
+import { contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
 import { keysChanged } from './layered-map.js'
 import { isProposable, holdsOrder, needsMore, setsMore, setsOrder, type FoldsOnto, AuthorityRegisters, domainFactKey, domainUsesAt, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
@@ -3999,8 +3999,8 @@ export class LogSession {
   }
 
   /**
-   * Stream and verify an entire immutable CAS subgraph rooted at `rootHash` via `GET /getBlob?...&t=pack&e=gzip`,
-   * persisting only nodes not already held in `cas`, recording all verified hashes in `AtHost.holds`,
+   * Stream and verify an entire immutable CAS subgraph rooted at `rootHash` via `GET /getBlob?...&t=pack`,
+   * persisting only nodes not already held in `cas`, each as the host has it stored, recording all verified hashes in `AtHost.holds`,
    * and returning `null` cleanly on 404/unsupported/corrupt streams so `#fetchNodesInto` falls back
    * transparently to chunked `getContent` + peers. Whoever asks for the same root meanwhile takes part in the one request.
    */
@@ -4032,24 +4032,11 @@ export class LogSession {
   readonly #packsComing = new Map<string, PackComing>()
 
   async #fetchPack(cas: ContentAddressedStore, host: LogServiceApi, rootHash: PublicName, signal: AbortSignal, tell: (arrived: PackArrived) => void): Promise<PackFetched | null> {
-    const canGunzip = typeof DecompressionStream === 'function'
     try {
-      const response = await host.fetchBlob!(this.#unnamed.has(rootHash) && this.#at.givesContent ? null : this.logId, rootHash, {
-        mediaType: 'pack',
-        ...(canGunzip ? { encoding: 'gzip' as const } : {}),
-        signal,
-      })
+      const response = await host.fetchBlob!(this.#unnamed.has(rootHash) && this.#at.givesContent ? null : this.logId, rootHash, { mediaType: 'pack', signal })
       if (response === null) return null
-      const isGzip = response.headers.get(CAS_BLOB_ENCODING_HEADER) === 'gzip'
-      let bodyStream = response.body
-      if (bodyStream === null) {
-        bodyStream = new Response(await response.arrayBuffer()).body
-      }
+      const bodyStream = response.body ?? new Response(await response.arrayBuffer()).body
       if (bodyStream === null) return null
-      if (isGzip) {
-        if (!canGunzip) return null
-        bodyStream = bodyStream.pipeThrough(new DecompressionStream('gzip'))
-      }
       let fetchedCount = 0
       const decoded = await streamDecodeCasPack(bodyStream, {
         rootHash,
@@ -4072,7 +4059,7 @@ export class LogSession {
             nodes.push({ hash: node.hash, size: node.payloadBytes, links: node.links })
           }
           if (fresh.length > 0) {
-            await cas.putManyVerified(fresh)
+            await cas.putManyVerified(fresh, { soon: true })
             fetchedCount += fresh.length
           }
           tell({ newBytes, nodes })
@@ -4149,7 +4136,8 @@ export class LogSession {
     /** Stores nodes that somebody sent, and goes on to what they link. */
     const keep = async (nodes: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: 'public' }[]): Promise<void> => {
       if (nodes.length === 0) return
-      await cas.putManyVerified(nodes)
+      // Whoever waits for it reads it before it is stored; what names it to others waits for the store (`assertStored`)
+      await cas.putManyVerified(nodes, { soon: true })
       // Plain bytes, as a builtin's expected size counts them
       progress?.onBytes?.(nodes.reduce((n, node) => n + node.bytes.byteLength, 0))
       fetched += nodes.length

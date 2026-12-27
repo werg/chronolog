@@ -1650,7 +1650,7 @@ it('GET /getBlob?...&t=pack streams verified arbitrary CAS subgraphs and LogSess
     getBlobCalls = 0
     getContentCalls = 0
 
-    // Step 3b: Fault on `[firstFileHash, treeRoot]` -> should fire 1 GET /getBlob?...&t=pack&e=gzip and 0 getContent calls!
+    // Step 3b: Fault on `[firstFileHash, treeRoot]` -> should fire 1 GET /getBlob?...&t=pack and 0 getContent calls!
     const fetchedCount = await reader.session.fetchContent([firstFileHash, treeRoot])
     expect(getBlobCalls).toBe(1)
     expect(getContentCalls).toBe(0)
@@ -1765,8 +1765,8 @@ it('several graphs come as packs side by side, each node as the host stores it, 
   try { expect(await last.session.fetchContent(roots)).toBe(1) } finally { await last.close() }
 })
 
-it('GET /getBlob returns 404 while a multi-node root is incomplete, and publishContent uploads children before parents', async () => {
-  const { putBlobDag, CAS_BLOB_CHUNK_BYTES } = await import('@chronolog/records')
+it('GET /getBlob gives no file while a multi-node root is incomplete, a pack what is here, and publishContent uploads children before parents', async () => {
+  const { putBlobDag, CAS_BLOB_CHUNK_BYTES, CAS_PACK_MAGIC, streamDecodeCasPack } = await import('@chronolog/records')
   const owner = createLogIdentity()
   const store = new MemoryBytesStore()
   const host = openLogServiceHost({ origins: [HERE], identity: createLogIdentity(), store })
@@ -1794,7 +1794,15 @@ it('GET /getBlob returns 404 while a multi-node root is incomplete, and publishC
     fetch: async (input, init) => (await handler(new Request(input, init)))!,
   })
   expect(await client.fetchBlob!(genesis.logId, bigBlob.hash as PublicName)).toBeNull()
-  expect(await client.fetchBlob!(genesis.logId, bigBlob.hash as PublicName, { mediaType: 'pack' })).toBeNull()
+  // A pack brings what is here and says that it isn't all. Nobody keeps that answer
+  const some = (await client.fetchBlob!(genesis.logId, bigBlob.hash as PublicName, { mediaType: 'pack' }))!
+  expect(some.headers.get('cache-control')).toBe('no-store')
+  // Its nodes are compressed one by one, so it isn't compressed again, whoever asks for that
+  const zipped = (await client.fetchBlob!(genesis.logId, bigBlob.hash as PublicName, { mediaType: 'pack', encoding: 'gzip' }))!
+  expect([...new Uint8Array(await zipped.arrayBuffer()).slice(0, CAS_PACK_MAGIC.length)]).toEqual([...CAS_PACK_MAGIC])
+  const links = (await localCas.get(bigBlob.hash, 'public'))!.links
+  expect(await streamDecodeCasPack(some.body!, { rootHash: bigBlob.hash, maxBytes: 1 << 24, maxNodes: 100, maxNodeBytes: 1 << 21, onBatch: async () => {} }))
+    .toMatchObject({ complete: false, allHashes: [bigBlob.hash], frontier: links })
 
   // 2. publishContent uploads children before parents so a root never lands ahead of its subtree.
   const uploaded: string[] = []
@@ -1830,4 +1838,50 @@ it('GET /getBlob returns 404 while a multi-node root is incomplete, and publishC
   const ready = await client.fetchBlob!(genesis.logId, bigBlob.hash as PublicName)
   expect(ready).not.toBeNull()
   expect(new Uint8Array(await ready!.arrayBuffer())).toEqual(bigPayload)
+})
+
+it('content still on its way to the service comes in one pack to who asks for it, and what isn\'t there yet is asked for by itself', async () => {
+  const owner = createLogIdentity(), host = openLogServiceHost({ origins: [HERE], identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const genesis = await createLog(host.service, { creator: owner }), local = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const tree = async (name: string) => {
+    const pages: string[] = [], tops: string[] = []
+    for (let i = 0; i < 1_000; i++) pages.push(await local.put(utf8(`${name} page ${i} `.repeat(40)), [], 'public'))
+    for (let i = 0; i < 10; i++) tops.push(await local.put(utf8(`${name} ${i}`), pages.slice(100 * i, 100 * i + 100), 'public'))
+    const root = await local.put(utf8(name), tops, 'public')
+    return { root, all: [...pages, ...tops, root] }
+  }
+  // All nodes are there, and the last request, which names the root, isn't
+  const send = async (hashes: readonly string[]) => {
+    const nodes = await Promise.all(hashes.map(async hash => ({ hash, encoded: (await local.getRaw(hash, 'public'))!, partition: 'public' as const })))
+    await host.service.putContent(signHostRequest({ to: HERE, logId: genesis.logId, action: 'put_content', body: { nodes, roots: [] }, issuedAtMs: Date.now(), signer: owner }))
+  }
+  const handler = createLogServiceHandler(host), asked: string[] = []
+  const reader = await LogApplicationSession.open({ genesis, identity: owner, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false,
+    host: connectLogService('http://service.test/log', { signals: false, fetch: async (input, init) => {
+      const name = new URL(String(input)).pathname.split('/').at(-1)!
+      if (name === 'getBlob' || name === 'getContent') asked.push(name)
+      return (await handler(new Request(input, init)))!
+    } }) })
+  try {
+    const first = await tree('first')
+    await send(first.all)
+    expect((await host.service.holdsContent(genesis.logId, [first.root])).held).toEqual([])
+    // As a run's image: its top is here with the state that names it
+    await reader.session.fetchContent([first.root], undefined, { links: false })
+    asked.length = 0
+    expect(await reader.session.fetchContent([first.root])).toBe(first.all.length - 1)
+    expect(asked).toEqual(['getBlob'])
+    expect((await reader.cas.getMany(first.all, 'public')).filter(node => node === null)).toEqual([])
+    // Of the second one page hasn't come yet: the rest comes in the pack, and only the page is asked for again
+    const second = await tree('second'), [late, ...there] = second.all
+    await send(there)
+    await reader.session.fetchContent([second.root], undefined, { links: false })
+    asked.length = 0
+    await expect(reader.session.fetchContent([second.root])).rejects.toThrow('CONTENT_MISSING')
+    expect(asked.filter(name => name === 'getBlob')).toHaveLength(1)
+    expect((await reader.cas.getMany(there, 'public')).filter(node => node === null)).toEqual([])
+    await send([late!])
+    asked.length = 0
+    expect(await reader.session.fetchContent([second.root])).toBe(1)
+  } finally { await reader.close() }
 })

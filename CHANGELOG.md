@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **What a device fetches can be read before it is stored**, and is stored right after: joining a run no longer waits for the browser's store. Whoever names it to others waits, as before (`cas.assertStored`). `putManyVerified(nodes, { soon: true })`; from 32 MB on its way it waits.
+- **A pack of content that is still on its way to the service brings what is there** (`getBlob` with `t=pack`, `cache-control: no-store`), and says that it isn't all. It was refused, and a device that joined a run just then asked for thousands of nodes, 64 at a time.
+  A pack isn't compressed a second time any more: that took as long as sending it, for 0.3 % of its size.
 - **A new device answers by what the log says, or not yet.** While it was still taking up a checkpoint, a `query` failed with `SESSION_TOPIC_NOT_QUERYABLE`, and after a write of its own it answered as if nobody else had written; so did `simulate`, branches and `materialized()`.
   They wait for the checkpoint now. Sending and `sync()` don't, and views show what is there; `readView({ topics })` waits for the domains of these topics.
 
