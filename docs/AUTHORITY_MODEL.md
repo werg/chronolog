@@ -414,6 +414,9 @@ account's devices that hold `govern` do. A removed key neither opens nor drops a
 in, the one that made the page does too, for an owner who never opened it is not there to do it. What an owner's device holds beyond that
 copy it adds later.
 
+**A gated capability takes the quorum wherever it is held.** Also on a single topic, and also where it comes through a group somebody is put into, through a
+cut that is lifted, or goes with a person who is removed. Otherwise one holder alone could give by a detour what a grant leaves to the quorum.
+
 **What a quorum gates besides capabilities.** `gated` may also name people nobody lists: `@anyone`,
 `@signed-in`, one organization (`org:<kind>:<id>`), every one of them (`org:*`), and `@invite`, whoever
 takes an invitation. A fact that would give them more than they hold is then refused

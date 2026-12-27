@@ -515,6 +515,21 @@ export function checkGrant(
   return { ok: true }
 }
 
+/** What `subject` was given and where, by itself or through a group: each capability by its target. A cut may still keep some of it back below there. */
+export function givenTo(state: AuthorityState, subject: string, at: number): ReadonlyMap<string, ReadonlySet<string>> {
+  const held = new Map<string, Set<string>>()
+  for (const s of subjectsOf(state, subject, at)) {
+    authorityCounters.lookups += 1
+    for (const [cap, target, until] of state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s)) {
+      if (at > until || granteeOn(s, target) === null) continue
+      let caps = held.get(target)
+      if (caps === undefined) held.set(target, (caps = new Set()))
+      caps.add(cap)
+    }
+  }
+  return held
+}
+
 /**
  * The first capability `subject` holds anywhere at `at` that `author` does not hold on the same
  * target, or null when the author dominates it: what revoking a device, banning a principal or
@@ -522,19 +537,10 @@ export function checkGrant(
  * given on until then, so the author needs each that long too, or as long as the subject has it (else `ends`).
  */
 export function undominated(state: AuthorityState, author: string, subject: string, at: number, but?: ReadonlySet<string> | null, until = NOT_HELD): { readonly cap: string; readonly target: string; readonly ends?: true } | null {
-  const held = new Map<string, Set<string>>()
-  const subjects = subjectsOf(state, subject, at), less = lender(state, actsAs(state, subject)) !== undefined || state.withheld(subject) !== null
-  for (const s of subjects) {
-    authorityCounters.lookups += 1
-    for (const [cap, target, until] of state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s)) {
-      if (at > until || granteeOn(s, target) === null || but?.has(cap) === true) continue
-      let caps = held.get(target)
-      if (caps === undefined) held.set(target, (caps = new Set()))
-      caps.add(cap)
-    }
-  }
+  const held = givenTo(state, subject, at), less = lender(state, actsAs(state, subject)) !== undefined || state.withheld(subject) !== null
   for (const target of [...held.keys()].sort()) {
     for (const cap of [...held.get(target)!].sort()) {
+      if (but?.has(cap) === true) continue
       if (!can(state, author, cap, target, at) && (!less || can(state, subject, cap, target, at))) return { cap, target }
       if (rightUntil(state, author, cap, target) < Math.min(until, rightUntil(state, subject, cap, target))) return { cap, target, ends: true }
     }

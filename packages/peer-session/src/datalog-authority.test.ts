@@ -1421,6 +1421,19 @@ describe('quorum governance', () => {
     }
   })
 
+  it('takes a vote for what is given on a topic also through a group, by a cut that is lifted, or from somebody', () => {
+    const s = org(), dan = createLogIdentity(), mods = 'grp:mods', a = 'topic:a', b = 'topic:b'
+    expect(s.submit(s.owner, [{ relation: 'role', name: 'mod', label: 'Mod', caps: ['moderate', 'read'] }]).ok).toBe(true)
+    expect(s.submit(s.owner, [...admitAs(dan.id, 'reader', 'acct:dan'), grant(mods, 'mod', a), grant(account('acct:a'), 'mod', PAGE), { relation: 'target_policy', target: b, inherit: false }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['moderate'], need: 2, approvers: ['acct:owner', 'acct:a', 'acct:b'].map(account) } }]).ok).toBe(true)
+    const into: AuthorityAssertion = { relation: 'group_member', group: mods, member: account('acct:dan') }, lift: AuthorityAssertion = { relation: 'target_policy', target: b, inherit: true }
+    for (const alone of [grant(account('acct:dan'), 'mod', a), into, lift]) expect(s.submit(s.owner, [alone])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    const { id } = s.propose(s.owner, [into, lift], 500)
+    expect(s.endorse(s.a1, id).ok).toBe(true)
+    expect([s.can(dan, 'moderate', a), s.can(s.a1, 'moderate', b)]).toEqual([true, true])
+    expect(s.submit(s.owner, [{ ...into, remove: true }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+  })
+
   it('makes no device an approver of an account outside a proposal, except its own attested sign-in', () => {
     const s = org()
     // The approvers are a group: the owner's, a's and b's accounts, and v, y and z, who have no device yet

@@ -18,6 +18,7 @@ import {
   CONFIRMED_CAPABILITIES,
   derivedFromResult,
   directGrant,
+  givenTo,
   fromOf,
   fromSubject,
   governable,
@@ -4152,7 +4153,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const dominate = (subject: string, what: string, { judged = state, but, until }: { readonly judged?: AuthorityState; readonly but?: ReadonlySet<string> | null; readonly until?: number | undefined } = {}): AuthorityRejected | null => {
       const missing = undominated(judged, me, subject, at, but, until)
       if (missing !== null) return reject(refusal(missing.cap, missing.target), `${what} needs ${missing.cap}${missing.target === PAGE ? '' : ` on ${missing.target}`}${missing.ends ? ' for as long as it is given' : ''}, which ${subject} holds`)
-      for (const cap of gated) if (but?.has(cap) !== true && canOn(judged, subject, cap, PAGE, at)) { const r = need(cap, PAGE, what); if (r !== null) return r }
+      // What takes a vote takes it wherever they have it, as a grant there would
+      if (gated.length > 0) for (const [target, caps] of givenTo(judged, subject, at)) for (const cap of gated) if (caps.has(cap) && but?.has(cap) !== true && canOn(judged, subject, cap, target, at)) {
+        const r = need(cap, target, what)
+        if (r !== null) return r
+      }
       return null
     }
     /** What is given with no end takes a right that has none. */
@@ -4214,9 +4219,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       }
       for (const [cohort, caps] of given) for (const cap of caps) {
         const until = cohortUntil(open, cohort, [cap], target)
-        if (until >= at && until > cohortUntil(state, cohort, [cap], target) && rightUntil(state, me, cap, target) < until) {
-          return reject(refusal(cap, target), `lifting the cut on ${target} gives ${cap} there to all who have it above, and needs it there for as long`)
-        }
+        if (until < at || until <= cohortUntil(state, cohort, [cap], target)) continue
+        const what = `lifting the cut on ${target} gives ${cap} there to all who have it above, and`
+        const refused = need(cap, target, what) ?? (rightUntil(state, me, cap, target) >= until || (byQuorum && gated.includes(cap)) ? null : reject(refusal(cap, target), `${what} needs it there for as long`))
+        if (refused !== null) return refused
       }
       return null
     }
