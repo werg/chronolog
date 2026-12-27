@@ -125,7 +125,7 @@ again, for a node that is missing or for a fact that is run ahead.
   An `admit` that fails or needs more than its fuel has written nothing and says no. In a topic that begins with this fact nothing stays either, since then it has not begun.
 - **One no is enough,** whoever says it. The outcome has the code of whoever said it, and `at`, the topic. What fails or needs more than its own fuel has said no.
 - **`settle` is always called once nobody said no,** also where nobody below was asked. It gets everything at once.
-- **Each runs on its own fuel:** `fuel` in the ask is for everything that the one below does, its `bound` and its own asks included. The bound of the fact counts it whether it is used or not.
+- **Each runs on the fuel that its own `bound` says.** `fuel` in the ask has to cover that, its asks and what the runner takes for calling it (`boundBelow` gives the sum). With less it is a no, and more changes nothing: so what comes of a program doesn't depend on who asks it. The bound of the fact counts the ask whole, whether it is used or not.
 - **Nobody writes in the state of another.** A topic with a program of its own is written by that one alone. The one above may read it: it names the topic in its `uses`, as any other. In `admit` and `run` it sees what stood there before the one below did anything, in `settle` what that one left. One below reads and writes at its own name and below, and knows no other names. What else it has to know it is given.
 - **Names are put before names.** What stands at `book/deal-7` calls itself the topic with the empty name. Its parts are `x`, `y`. So a program is the same wherever it stands.
 
@@ -140,9 +140,14 @@ a second table. No row means that nothing began there. Who wants to know what st
 - *A program that has ended* keeps its row, so its name is never given again, and nothing below it can be asked.
 - *Another program goes on from the state as it is,* if its `about` says that it can (`adopts`, `same`) and it has all of its tables of amounts. The entry that announces it declares both modules. Else it is refused (`program:follows`). *Not in this step:* a conversion below a program.
 
-**A step can be judged at each layer.** `judge` runs the same functions over evidence. Whoever holds a judge for `book` alone can judge what the book and those below made of its `input`, and needs to know nothing of what stands above.
+**A step can be judged at each layer.** `judge` runs the same functions over evidence. Whoever holds a judge for `book` alone can judge what the book and those below made of its `input`, and needs to know nothing of what stands above:
 
-At most 16 asks in one program's bound, 4 layers, 1 MiB `given`, and 64 KiB for `note` and `up`. *Not in this step:* a verdict on a step of another log in which programs below were asked, messages between topics side by side during the work (`now` along arrows), and `later`.
+- *The step* has `given`, what the book was given, and `input` as its payload. All names are the book's own. A run with `traceAt: "book"` gives the evidence, the topics and `given`.
+- *Its own topic is among them,* with the row in it: a program or config that didn't stand there at that time gives `none`. So does the step in which it began.
+- *Not judged:* whether one above said no, so that nothing of it counts. The roots after the step say that.
+- This is for a program that the topmost one asks. Of one further below the notice in force and the number of layers depend on those above it.
+
+At most 16 asks in one program's bound, 4 layers, 1 MiB `given`, and 64 KiB for `note` and `up`. *Not in this step:* messages between topics side by side during the work (`now` along arrows), and `later`.
 
 ## In a log
 
@@ -324,8 +329,12 @@ fact for it. What a program lets others take counts whether they take it or not,
 other there is no verdict, and nobody looks for it. Otherwise one fact that names a module nobody has would stop the log for good. There is no verdict either
 if the content is no program.
 
-The other step's signatures count as the asking fact's: its `bound` has to name their signers. If the other module asks about one that it didn't name, there
-is no verdict, and never the verdict that the signature is wrong.
+**What the other log decided follows from the step alone,** and the asking fact only has to bring what is needed to see it:
+
+- *Signatures:* one by somebody whom the step's own `bound` doesn't name was none there, and is none here. For all others the `bound` of the asking fact has to name the signer too. If it doesn't, there is no verdict, and never the verdict that the signature is wrong.
+- *Programs below:* `content` in the `judge` message says what the step's entry declared, and whoever asks has to check that against the signed entry. A program that isn't in it was refused there (`program:none`), and so it is here.
+  The asking fact has to declare the others too, or there is no verdict. A message without `content` says nothing about it, and there is none either.
+- *Work:* `judgeFuel` is for all the programs of the step together.
 
 The suites of a program that asks play the log themselves: `other.verdict(message, host)` is what a log would have the asking one hear, with every signer taken for named.
 

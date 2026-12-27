@@ -12,7 +12,7 @@
 import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, joinBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits, type Step } from '@chronolog/canonical'
 import type { Given } from '@chronolog/kernel'
 import {
-  MAX_ADOPT_STEPS, MAX_BATCH_ASKS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, MAX_BELOW_CONFIG_BYTES, type BatchAbout, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBegins, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason, type BatchFunction, type BatchNext,
+  MAX_ADOPT_STEPS, MAX_BATCH_ASKS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, MAX_BELOW_CONFIG_BYTES, type BatchAbout, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBegins, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason, type BatchFunction, type BatchNext, type GivenBelow,
   type BatchOutcome, type BatchPlaceToGoOn, type BatchSignature, type BatchStep, type BatchUse, type BatchVerdict,
 } from './batch-types.js'
 
@@ -143,8 +143,6 @@ export function factMessages(module: string, context: Pick<BatchContext, 'config
   }
 }
 
-/** What the one above gave to a program: to all that it asked, and to this one. */
-export interface GivenBelow { readonly all?: Uint8Array; readonly each?: Uint8Array }
 /** What a program below said, for the `settle` of the one above. */
 export interface SaidBelow { readonly topic: string; readonly program: string; readonly answer: Uint8Array; readonly up?: Uint8Array }
 /** What `admit`, `run` and `settle` are told beside the fact. */
@@ -178,6 +176,7 @@ export const judgeMessage = (module: string, context: Pick<BatchContext, 'config
   ...('fact' in step ? { fact: factOf(step.fact) }
     : { adopt: record({ ...beforeOf(step.before), so: step.so && record({ root: step.so.root, at: step.so.at, left: BigInt(step.so.left) }) }) }),
   evidence: step.evidence, editKeys: step.editKeys, committed: step.committed,
+  ...('fact' in step ? { content: step.fact.content?.map(hexToBytes), given: step.given && record({ ...step.given }) } : {}),
 })
 /** What a module is told of another's step. */
 export const verdictMessage = (verdict: BatchVerdict): Uint8Array => message('verdict', verdict.says !== 'outcome' ? { says: verdict.says }
@@ -469,16 +468,19 @@ export function readJudge(module: string, bytes: Uint8Array): JudgeMessage | nul
       if (p.hex('module') !== module) throw new BatchMessageError(`${p.what}.module`)
       return { log: p.hash('log'), domain: p.text('domain'), creator: p.hash('creator') }
     })
-    const topics = r.maps('topics', t => ({ name: nameOf(t.text('name'), t.what), ...(t.has('root') ? { root: t.hash('root') } : {}) }), { max: MAX_BATCH_USES })
+    const content = r.has('content') ? r.list('content', (v, what) => { if (!(v instanceof Uint8Array) || v.length !== 32) throw new BatchMessageError(what); return bytesToHex(v) }) : undefined
+    const topics = r.maps('topics', t => ({ name: r.has('given') && t.as('name') === '' ? t.only('name', '') : nameOf(t.text('name'), t.what), ...(t.has('root') ? { root: t.hash('root') } : {}) }), { max: MAX_BATCH_USES })
     const about = r.has('adopt') ? r.map('adopt', a => ({
       before: { module: a.hex('from'), config: a.bytes('was') },
       ...(a.has('so') ? { so: a.map('so', s => ({ ...nextOf(s), ...(s.has('root') ? { root: s.hash('root') } : {}) })) } : {}),
     })) : { fact: r.map('fact', (f): BatchFact => {
       f.list('shown', (v, what) => { if (!(v instanceof Map)) throw new BatchMessageError(what) }, { optional: true })
       return {
-        id: f.hash('id'), atMs: f.whole('atMs'), payload: f.bytes('payload'), seal: f.bytes('seal'), ...(f.has('author') ? { author: f.hash('author') } : {}),
+        id: f.hash('id'), atMs: f.whole('atMs'), payload: f.bytes('payload'), seal: f.bytes('seal'), ...(f.has('author') ? { author: f.hash('author') } : {}), ...(content === undefined ? {} : { content }),
       }
-    }) }
+    }), ...(r.has('given') ? { given: r.map('given', g => ({
+      ...(g.has('all') ? { all: g.bytes('all', MAX_GIVEN_BYTES) } : {}), ...(g.has('each') ? { each: g.bytes('each', MAX_GIVEN_BYTES) } : {}),
+    })) } : {}) }
     const step = {
       ...about, topics, evidence: r.bytes('evidence'), ...(r.has('editKeys') ? { editKeys: r.bytes('editKeys') } : {}), ...(r.has('committed') ? { committed: r.hash('committed') } : {}),
     }

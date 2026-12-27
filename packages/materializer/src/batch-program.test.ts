@@ -1526,6 +1526,19 @@ describe('a judge', () => {
       for (const cuts of [[1, 1, 1, 1], [2, 2], [1, 3]]) for (const fresh of [true, false]) expect(recorded(inCuts(home, store.copy(), world, all, cuts, { ...PUBLIC, fresh }))).toEqual(recorded(whole))
     })
 
+    it('knows of no signature that the step kept quiet about, as its own log did, whoever names that signer here', async () => {
+      const [home, away] = [await load(WASM), await load(WASM, {}, OTHER)], seed = id(9, 1), signature = signMLDSA65Sync(seed, key('yes'))
+      const { store, world } = begin(home, people(5)), by = store.meets(mldsa65PublicKeyFromSeedSync(seed)), hushed = fact(1, unnamed(by, key('yes'), signature))
+      store.programs.set(OTHER, away)
+      const [there] = run(away, world, [hushed], store).outcomes
+      expect(there!.code).toBe('signature')
+      const step = judgeMessage(OTHER, PUBLIC, { topics: [], fact: hushed, evidence: encodeCanonicalCbor([]) })
+      for (const named of [[by], []]) {
+        const [told] = run(home, world, declaring(facts([judged(hexToBytes(OTHER), step, 'p1', ...named)]), OTHER), store).outcomes
+        expect(verdictIn(told!.answer)).toMatchObject({ code: 'signature' })
+      }
+    })
+
     it('is none if its content is no program', async () => {
       const home = await load(WASM), { store, world } = begin(home, people(5))
       const all = declaring(facts([judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, { topics: [], fact: fact(1, key('x')), evidence: key('x') }))]), OTHER)

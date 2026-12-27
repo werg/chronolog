@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs'
-import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, hexToBytes, type CborValue } from '@chronolog/canonical'
+import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, type CborValue } from '@chronolog/canonical'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { apart, placeIn } from './batch-below.js'
-import { BatchInterruptedError, MissingContentNodesError, type BatchAsk, type BatchContext, type BatchFact, type BatchOutcome, type BatchProgram } from './batch-program.js'
+import { judgeMessage, verdictMessage } from './batch-messages.js'
+import { BatchInterruptedError, MissingContentNodesError, type BatchAsk, type BatchContext, type BatchFact, type BatchOutcome, type BatchProgram, type BatchStep, type BatchJudged, type BatchVerdict } from './batch-program.js'
 import {
-  aboveOf, all, calls, cbor, declaring, fact, get, inCuts, key, load, MODULE, NOW, onto, patched, privately, PUBLIC, random, recorded, rootsOf, run, set, settle, spin, Store, topicOf, topsOf, type Says, type Setting, type World,
+  aboveOf, all, calls, cbor, config, declaring, fact, get, inCuts, judged, key, load, MODULE, NOW, onto, patched, privately, PUBLIC, random, recorded, rootsOf, run, set, settle, spin, Store, topicOf, topsOf, type Says, type Setting, type World,
 } from './batch-program.test-support.js'
 
 const WASM = new Uint8Array(readFileSync(new URL('./fixtures/batch-program/program.wasm', import.meta.url)))
@@ -21,12 +22,12 @@ beforeAll(async () => {
 
 interface More { begins?: { notice?: number; config?: Uint8Array }; fuel?: number; uses?: unknown[] | null; config?: Uint8Array }
 /** An ask as whoever writes the entry makes it: the program asked says what it needs. */
-function ask(topic: string, program: string, input: Uint8Array, { begins, fuel, uses, config = PUBLIC.config }: More = {}): CborValue {
-  const [says] = programs.get(program)!.bound({ ...PUBLIC, config, at: topic }, [{ payload: input, seal: NONE }])
+function ask(topic: string, program: string, input: Uint8Array, { begins, fuel, uses, config: under = PUBLIC.config }: More = {}): CborValue {
+  const says = programs.get(program)!.needs({ ...PUBLIC, config: under }, input)
   const word = (u: BatchAsk['uses'][number]): string => u.fixed ? 'fixed' : u.spends ? 'spend' : u.how
   const all = uses === null ? undefined : uses ?? says!.uses.map(u => [u.name, word(u), ...u.turn === undefined ? [] : [u.turn]])
   return cbor({
-    topic, program: hexToBytes(program), fuel: fuel ?? says!.fuel + 5_000, input, uses: all, begins: begins && { config: begins.config ?? PUBLIC.config, notice: begins.notice ?? 0 },
+    topic, program: hexToBytes(program), fuel: fuel ?? says!.fuel, input, uses: all, begins: begins && { config: begins.config ?? PUBLIC.config, notice: begins.notice ?? 0 },
   })
 }
 let count = 0
@@ -46,12 +47,40 @@ class Here {
     const [bound] = ran.bounds, { witness, keys, editKeys } = ran.traces![0]!
     if (bound != null) {
       const step = { topics: bound.uses.map(({ name }) => { const root = before.get(name)?.root; return { name, ...(root === undefined ? {} : { root }) } }), fact: one, evidence: witness!, ...(keys === undefined ? {} : { editKeys: keys, committed: editKeys! }) }
-      expect(above.judge(this.setting, step, this.store)).toEqual({ says: 'outcome', ...ran.outcomes[0]!, roots: bound.uses.map(({ name }) => ran.world.get(name)?.root ?? null) })
+      this.last = step
+      const verdict = above.judge(this.setting, step, this.store)
+      expect(verdict).toEqual({ says: 'outcome', ...ran.outcomes[0]!, roots: bound.uses.map(({ name }) => ran.world.get(name)?.root ?? null) })
+      // So does another log that hears it from this program
+      expect(above.verdict(judgeMessage(ABOVE, this.setting, step), this.store)).toEqual(verdictMessage(verdict))
+      for (const { topic, program } of ran.outcomes[0]!.code === 'accepted' ? bound.asks ?? [] : []) this.#alone(before, ran.world, one, topic, program)
     }
     this.world = ran.world
     this.done.push(one)
     return ran.outcomes[0]!
   }
+  /** Whoever knows nothing of what stands above `topic` comes to the same for it, and for all below. */
+  #alone(before: World, after: World, fact: BatchFact, at: string, program: string): void {
+    const { traces, bounds } = settle(above, before, [fact], this.store, { ...this.setting, trace: 'evidence', traceAt: at, neighbours: true, each: true }), { witness, keys, editKeys, topics, given } = traces![0]!
+    const { input, begins } = bounds[0]!.asks!.find(ask => ask.topic === at)!, whole = (name: string): string => name === '' ? at : `${at}/${name}`
+    const held = above.held(topicOf(this.setting, before, at), fact.atMs, this.store), { shown: _shown, ...plain } = fact
+    const step = {
+      topics: topics!.map(name => { const root = before.get(whole(name))?.root; return { name, ...(root === undefined ? {} : { root }) } }), fact: { ...plain, payload: input, seal: NONE }, evidence: witness!, given: given!,
+      ...(keys === undefined ? {} : { editKeys: keys, committed: editKeys! }),
+    }
+    const context = { place: this.setting.place, config: held?.config ?? PUBLIC.config }, judge = programs.get(program)!, verdict = judge.judge(context, step, this.store)
+    // It is held to the program that stood there: before it began there was none
+    if (begins !== undefined) { expect(verdict).toEqual({ says: 'none' }); return }
+    expect(verdict).toMatchObject({ says: 'outcome', code: 'accepted', roots: topics!.map(name => after.get(whole(name))?.root ?? null) })
+    expect(judge.verdict(judgeMessage(program, context, step), this.store)).toEqual(verdictMessage(verdict))
+    expect(judge.judge({ ...context, config: config({ split: 1n }) }, step, this.store)).toEqual({ says: 'none' })
+    this.alone++
+    this.layer = { program, context, step, roots: topics!.map(name => after.get(whole(name))?.root ?? null) }
+  }
+  /** How many steps were judged so. */
+  alone = 0
+  /** The last step as a whole, and of the program that it asked. */
+  last: BatchStep | undefined
+  layer: { readonly program: string; readonly context: Pick<BatchContext, 'config' | 'place'>; readonly step: BatchStep; readonly roots: readonly (Uint8Array | null)[] } | undefined
   /** How often each function of the program at `topic` counted. */
   counts(topic: string): string {
     const { program, at } = topic === 'top' ? { program: above, at: undefined } : { program: programs.get(this.held(topic)?.program ?? PLAIN)!, at: topic }
@@ -180,6 +209,7 @@ for (const [what, setting] of [['a public', PUBLIC], ['a private', privately(PUB
     }
     const outcomes = some.map((payload, i) => here.do(payload, NOW + i)), want = { roots: rootsOf(here.world), outcomes: recorded({ world: here.world, outcomes }).outcomes }
     expect(new Set(outcomes.map(o => o.code)).size).toBeGreaterThan(3)
+    expect(here.alone).toBeGreaterThan(5)
     for (const [cuts, forget] of [[[], false], [[7, 1, 13], false], [[20], true]] as const) {
       const { store, world } = fresh()
       expect(recorded(inCuts(above, store, world, here.done, cuts, { ...setting, fresh: forget }))).toEqual(want)
@@ -225,6 +255,112 @@ it('begins no topic where something stands already', async () => {
   // And what kept programs somewhere may not be followed by what doesn't
   expect(earlier.follows(PUBLIC, { module: BEFORE, config: PUBLIC.config }, above.about)).toEqual({ refused: 'below' })
   expect(above.follows(PUBLIC, { module: BEFORE, config: PUBLIC.config }, above.about)).toBe('same')
+})
+
+describe('a verdict on a step in which programs below were asked', () => {
+  /** What a fact of another log hears of it, if it declares these modules. */
+  const hears = (step: BatchStep, declared: readonly string[], store: Store, home = programs.get(PLAIN)!): string | undefined => {
+    const [outcome] = run(home, new Map(), declaring([fact(1, judged(hexToBytes(ABOVE), judgeMessage(ABOVE, PUBLIC, step), 'p1'))], ...declared), store).outcomes
+    return outcome!.code === 'accepted' ? (decodeCanonicalCbor(outcome!.answer, DEFAULT_DECODE_LIMITS) as ReadonlyMap<string, string>).get('code') : outcome!.code
+  }
+  const asked = (): Here => { const here = new Here(); here.do(deal(HELLO, { begins: {} })); expect(here.do(deal(HELLO)).code).toBe('accepted'); return here }
+
+  it('is there if the fact that asks for it declares each program too', () => {
+    const { last, store } = asked()
+    expect(hears(last!, [ABOVE, PLAIN], store)).toBe('accepted')
+    expect(hears(last!, [ABOVE], store)).toBe('no_verdict')
+    // One that heard it before changes nothing for another
+    expect([hears(last!, [ABOVE, PLAIN], store), hears(last!, [ABOVE], store)]).toEqual(['accepted', 'no_verdict'])
+    // One that isn't declared is waited for by nobody, or a name that leads nowhere would hold up the log
+    store.programs.delete(PLAIN)
+    const other = asked().last!
+    expect(hears(other, [ABOVE], store)).toBe('no_verdict')
+  })
+
+  it('goes by what the entry of the step declared, and there is none if the question keeps quiet about it', () => {
+    const { last, store } = asked(), { content: _content, ...quiet } = last!.fact
+    expect(hears({ ...last!, fact: quiet }, [ABOVE, PLAIN], store)).toBe('no_verdict')
+    // Its own log refused it, whatever is declared here
+    expect(hears({ ...last!, fact: { ...quiet, content: [ABOVE] } }, [ABOVE, PLAIN], store)).toBe('program:none')
+    expect(hears({ ...last!, fact: { ...quiet, content: [] } }, [ABOVE, PLAIN], store)).toBe('program:none')
+  })
+
+  it('takes no more work for all of them together than for one', async () => {
+    const here = new Here(), many = (n: number, input: Uint8Array, begins?: More['begins']) => all('top', {}, ...Array.from({ length: n }, (_, i) => ask(`deal/${i}`, PLAIN, input, begins === undefined ? {} : { begins })))
+    here.do(many(4, HELLO, {}))
+    const most = async (judgeFuel: number) => new Map([[ABOVE, await load(aboveOf(WASM), { judgeFuel }, ABOVE)], [PLAIN, await load(WASM, { judgeFuel }, PLAIN)]])
+    const said = async (n: number, judgeFuel: number) => {
+      expect(here.do(many(n, spin(60_000, 50_000))).code).toBe('accepted')
+      const some = await most(judgeFuel)
+      return some.get(ABOVE)!.verdict(judgeMessage(ABOVE, PUBLIC, here.last!), { ...here.store, node: here.store.node.bind(here.store), program: module => some.get(module) ?? null }) !== null
+    }
+    const { fuel } = here.do(many(1, spin(60_000, 50_000)))
+    expect([await said(1, fuel + 1_000), await said(2, fuel + 1_000), await said(4, fuel + 1_000), await said(4, 4 * fuel + 1_000)]).toEqual([true, false, false, true])
+  })
+
+  it('is given on one of them alone, by whoever knows nothing of those above', () => {
+    const here = asked(), { store } = here, whole = here.do(deal(HELLO)), { program, context, step, roots } = here.layer!, judge = (change: Partial<BatchStep>, by = program): BatchVerdict => programs.get(by)!.judge(context, { ...step, ...change }, store)
+    expect(judge({})).toMatchObject({ says: 'outcome', code: 'accepted', roots })
+    // All that it says too, though the row in its topic is there to be seen: nobody but the runner is told of that
+    expect(told(judge({}) as BatchOutcome)).toEqual((told(whole) as { below: { answer: unknown }[] }).below[0]!.answer)
+    // What it was given is part of it
+    expect(told(judge({}) as BatchOutcome).given).toEqual({ all: 'all top', each: 'book' })
+    expect(told(judge({ given: {} }) as BatchOutcome).given).toEqual({})
+    // Another program didn't stand there
+    expect(judge({}, BEFORE)).toEqual({ says: 'none' })
+    // Its own topic says which did
+    expect(step.topics[0]!.name).toBe('')
+    expect(judge({ topics: step.topics.slice(1), evidence: encodeCanonicalCbor((decodeCanonicalCbor(step.evidence, DEFAULT_DECODE_LIMITS) as readonly CborValue[]).slice(1)) })).toEqual({ says: 'none' })
+    // Also where it doesn't use that topic itself
+    here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: {} })))
+    here.do(all('top', {}, ask('deal/1', PLAIN, HELLO)))
+    const plain = here.layer!, [own, ...others] = plain.step.topics
+    expect([own!.name, others.map(t => t.name)]).toEqual(['', ['t0']])
+    expect(programs.get(PLAIN)!.judge(plain.context, { ...plain.step, topics: others, evidence: encodeCanonicalCbor((decodeCanonicalCbor(plain.step.evidence, DEFAULT_DECODE_LIMITS) as readonly CborValue[]).slice(1)) }, store)).toEqual({ says: 'none' })
+    // As the topmost one it would have other names
+    const { given: _given, ...top } = step
+    expect(programs.get(program)!.judge(context, top, store).says).not.toBe('outcome')
+  })
+
+  it('leaves nothing of what one did alone and then refused but what it admitted, as in its log', () => {
+    const { layer, store } = asked(), { step, context, roots } = layer!
+    const [run, settle, yes] = [{ no: 'run' }, { no: 'settle' }, {}].map(says => above.judge(context, { ...step, fact: { ...step.fact, payload: all('', says) } }, store) as BatchJudged)
+    expect([run!.code, settle!.code, yes!.code]).toEqual(['no', 'no', 'accepted'])
+    // It asked nobody. At the top both would have left what they wrote until then
+    expect(run!.roots).toEqual(settle!.roots)
+    for (const other of [yes!.roots, roots]) expect(run!.roots).not.toEqual(other)
+  })
+
+  it('holds one that is judged alone to its own notice, and to as many layers as its log allows', () => {
+    const here = new Here(), end = (ms: number): Uint8Array => all('', { changes: [{ topic: 'deal/7', from: NOW + ms, end: true }] })
+    here.do(deal(HELLO, { begins: { notice: 100 }, topBegins: { notice: 10 } }))
+    here.do(all('top', {}, ask('book', ABOVE, end(10))))
+    const { step, context } = here.layer!
+    const judge = (payload: Uint8Array): BatchVerdict => above.judge(context, { ...step, fact: { ...step.fact, payload } }, here.store)
+    expect(judge(end(10))).toMatchObject({ code: 'accepted' })
+    expect(judge(end(9))).toMatchObject({ code: 'program:early', at: 'deal/7' })
+    // A deal in a deal in a deal: with the book, and what stands above it, one too many
+    const chain = (n: number): Uint8Array => n === 0 ? HELLO : all('', {}, ask('deal/8', n === 1 ? PLAIN : ABOVE, chain(n - 1), { begins: {} }))
+    const deep = (n: number): string => {
+      const input = chain(n), names = new Set(['', ...step.topics.map(t => t.name), ...above.needs(context, input)!.uses.map(u => u.name)]), shown = decodeCanonicalCbor(step.evidence, DEFAULT_DECODE_LIMITS) as readonly CborValue[]
+      const topics = [...names].sort().map(name => step.topics.find(t => t.name === name) ?? { name })
+      const verdict = above.judge(context, { ...step, topics, fact: { ...step.fact, payload: input }, evidence: encodeCanonicalCbor(topics.map(t => shown[step.topics.indexOf(t)] ?? [null, []])) }, here.store) as BatchJudged
+      const whole = here.do(all('top', {}, ask('book', ABOVE, input)))
+      expect(whole.at).toBe(verdict.at === undefined ? undefined : `book/${verdict.at}`)
+      expect(whole.code).toBe(verdict.code)
+      return verdict.code
+    }
+    expect([deep(3), deep(2)]).toEqual(['program:work_limit', 'accepted'])
+  })
+})
+
+it('gives a program below what it says that it needs, however much more the ask brings', () => {
+  const here = new Here(), needs = (input: Uint8Array): number => programs.get(PLAIN)!.needs(PUBLIC, input)!.fuel, by = (input: Uint8Array, fuel: number) => here.do(all('top', {}, ask('deal/1', PLAIN, input, { fuel })))
+  here.do(all('top', {}, ask('deal/1', PLAIN, HELLO, { begins: {} })))
+  expect([by(HELLO, needs(HELLO) - 1).code, by(HELLO, needs(HELLO)).code]).toEqual(['program:work_limit', 'accepted'])
+  // It says 100 and works for 50,000
+  const short = spin(100, 50_000)
+  expect([by(short, needs(short)), by(short, 10 * needs(spin(60_000, 50_000)))]).toMatchObject([{ code: 'program:work_limit', at: 'deal/1' }, { code: 'program:work_limit', at: 'deal/1' }])
 })
 
 describe('what a fact may touch', () => {

@@ -24,8 +24,8 @@ it('a program below another is begun, asked, exchanged as announced, and asked b
   expect(await s.bindTopic({ topic: ['top', 'book', 'book/*', 'book/*/*', 'book/*/*/*', 'deal/*', 'deal/*/*'], module: `cas:sha256-${above!}`, interpreter: 'batch', config: batchConfig(config()), initialState: await putGenesis(cas, rows([])) })).toMatchObject({ ok: true })
 
   const ask = async (topic: string, input: Uint8Array, begins?: { notice: number }) => {
-    const says = (await s.boundBelow('top', { topic, module: `cas:sha256-${plain!}`, config: config(), input }))!
-    return cbor({ topic, program: hexToBytes(plain!), fuel: says.fuel + 5_000, input, uses: says.uses.map(u => [u.name, u.how]), begins: begins && { config: config(), ...begins } })
+    const says = (await s.boundBelow('top', { module: `cas:sha256-${plain!}`, config: config(), input }))!
+    return cbor({ topic, program: hexToBytes(plain!), fuel: says.fuel, input, uses: says.uses.map(u => [u.name, u.how]), begins: begins && { config: config(), ...begins } })
   }
   const send = async (says: Says, ...asks: Awaited<ReturnType<typeof ask>>[]): Promise<string> => {
     t += 1

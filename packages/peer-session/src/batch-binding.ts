@@ -441,12 +441,11 @@ export class BatchBinding implements BatchDomainProgram {
     return program === null ? null : { host: ready.host, program, context: { config: held.config, place: ready.context.place, at: this.#own(at.topic) } }
   }
   /** What a program says that is to be asked below this one, for whoever writes the ask. */
-  async boundBelow({ topic, module, config, input }: { readonly topic: string; readonly module: string; readonly config: Uint8Array; readonly input: Uint8Array }): Promise<BatchBoundBelow | null> {
+  async boundBelow({ module, config, input }: { readonly module: string; readonly config: Uint8Array; readonly input: Uint8Array }): Promise<BatchBoundBelow | null> {
     await this.ready()
     const ready = this.#now(), hash = MODULE.exec(module)?.[1], program = ready === null || hash === undefined ? null : await this.#modules.load(hash, ready.program.limits)
     if (ready === null || program === null) return null
-    const [bound] = program.bound({ config, place: ready.context.place, at: this.#own(topic) }, [{ payload: input, seal: NOTHING }])
-    return bound == null ? null : { fuel: bound.fuel, uses: bound.uses, signers: bound.signers }
+    return program.needs({ config, place: ready.context.place }, input)
   }
 
   async #offering(name: string, at?: PlaceBelow, stateOf?: StateOf): Promise<Ready> {

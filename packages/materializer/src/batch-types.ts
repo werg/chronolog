@@ -204,7 +204,7 @@ export interface BatchFact extends BatchBytes {
   /** The time that counts (ms): the one of its batch, for all its facts alike, where a log orders in batches; never the author's date there. */
   readonly atMs: number
   /**
-   * Content that its author declares, by hash: a log orders a fact once that is there. Only these modules may the fact ask for a verdict. For any other there is
+   * Content that its author declares, by hash: a log orders a fact once that is there. Only these modules may the fact ask, below it or for a verdict. For any other there is
    * none, without anybody looking for it, so a name that leads nowhere holds up no log. The id has to cover the list.
    */
   readonly content?: readonly string[]
@@ -242,7 +242,12 @@ export interface BatchTrace {
   /** With `evidence`: all that was read in its topics, and in a private log the keys of this one edit. */
   readonly witness?: Uint8Array
   readonly keys?: Uint8Array
+  /** With `traceAt`: the topics it is about, by the names there, and what the program there was given. Missing where it wasn't asked. */
+  readonly topics?: readonly string[]
+  readonly given?: GivenBelow
 }
+/** What a program gave to one below: to all that it asked, and to this one. */
+export interface GivenBelow { readonly all?: Uint8Array; readonly each?: Uint8Array }
 
 /** A new node, ready for `cas.putPrepared(node.prepared, partition)`. Its hash is `node.prepared.hash`. */
 export interface BatchNode extends CasNode {
@@ -313,6 +318,8 @@ export interface BatchRun {
   readonly each?: boolean
   /** Then every topic has to be given with its state. */
   readonly trace?: BatchTraceKind
+  /** A topic below that the facts ask: the trace is of what its program and those below that one did, by the names that it has for its topics. */
+  readonly traceAt?: string
   /** The witnesses of a private state may show the places of neighbouring rows. Without it `evidence` may end as the fault `neighbours`. */
   readonly neighbours?: boolean
 }
@@ -344,9 +351,14 @@ export interface BatchStep {
   /** In a private state: the keys of the edit, and the hash of them that the signer put into the step. */
   readonly editKeys?: Uint8Array
   readonly committed?: Uint8Array
+  /**
+   * The step is only what a program that the topmost one asked did, with those below it, and this is what it was given. All names are those that it has. Its own topic (the empty name) is among the topics, with
+   * the row that says it stands there, and there may be topics that it doesn't use. Whether anybody above said no isn't judged.
+   */
+  readonly given?: GivenBelow
 }
 /** One disputed step of a conversion. */
-export interface BatchAdoptStep extends Omit<BatchStep, 'fact'> {
+export interface BatchAdoptStep extends Omit<BatchStep, 'fact' | 'given'> {
   readonly before: BatchBefore
   /** Where the step begins, unless it is the first: what the step before it left. The one entry in `topics` is the topic as it was before all of them. */
   readonly so?: BatchPlaceToGoOn & { readonly root?: Uint8Array }
@@ -448,10 +460,14 @@ export interface BatchProgram {
   /**
    * What follows from each fact's bytes alone: the most fuel it may take, the topics it uses, and what it says as an entry of its own. Null
    * for one whose answer does not come in time: such a fact uses nothing and is refused
-   * with `program:work_limit`. Another config may give another answer. `stopped` hears why, which is for people alone and never an outcome. With `at` it is what an ask says of a
-   * program below: the names in `uses` are then its own.
+   * with `program:work_limit`. Another config may give another answer. `stopped` hears why, which is for people alone and never an outcome.
    */
-  bound(context: Pick<BatchContext, 'config' | 'place' | 'at'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[]
+  bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[]
+  /**
+   * What an ask of this program has to say (`BatchAsk`) if it stands below another one: `fuel` is what its `bound` says it may take, with its asks, and what the runner takes for calling it. Null: it would
+   * be refused. The names in `uses` are its own.
+   */
+  needs(context: Pick<BatchContext, 'config' | 'place'>, input: Uint8Array): Pick<BatchBound, 'fuel' | 'uses' | 'signers'> | null
   /** The first states. In a private log `keysOf` gives the keys of each topic's place, since only the program knows which topics there will be. */
   start(context: BatchContext, genesis: Uint8Array, host: BatchHost, keysOf?: (name: string) => readonly BatchKey[]): BatchStarted | BatchRefused
   run(context: BatchContext, run: BatchRun, host: BatchHost): BatchResult

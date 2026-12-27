@@ -3599,10 +3599,10 @@ export class LogSession {
   }
 
   /**
-   * What the program `ask.module` says of `ask.input` if it stands at `ask.topic`, below the batch program that runs `topic`: the `fuel`, `uses` and `signers` for the ask that an entry makes of it
+   * What the program `ask.module` says of `ask.input` if it stands below the batch program that runs `topic`: the `fuel`, `uses` and `signers` for the ask that an entry makes of it
    * (docs/BATCH_PROGRAMS.md, "Programs below a program"). Null as with `boundOf`.
    */
-  async boundBelow(topic: string, ask: { readonly topic: string; readonly module: string; readonly config: Uint8Array; readonly input: Uint8Array }): Promise<BatchBoundBelow | null> {
+  async boundBelow(topic: string, ask: { readonly module: string; readonly config: Uint8Array; readonly input: Uint8Array }): Promise<BatchBoundBelow | null> {
     this.#assertOpen()
     return (await this.#batchCalls()).boundBelow(this.domainOf(topic), topic, ask)
   }
