@@ -48,6 +48,7 @@ import { needsSources, logOf, type AuthorityCheck } from './authority-sources.js
 import { AuthorityRoots } from './authority-roots.js'
 import { earlyBetween, newsBetween, type EarlyAuthority, type SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
+import { SparedEntries } from './spared-entries.js'
 import { decodeTagMail, isTagMail, packTagMail, placeOf, sortTagMail, type TagMail } from './tag-mail.js'
 import { keysChanged } from './layered-map.js'
 import { signVote, type OwnVote } from './own-votes.js'
@@ -2688,8 +2689,10 @@ export class LogService {
     // guest budget); where only a topic is open it writes as a guest, within the domain's limits for guests.
     // Either way its execution claims need `decide`.
     let guest: { readonly account: string | null } | undefined
-    /** Its author's key has no right here: what comes of it only the programs say, and those run with the voters. */
+    /** Its author's key has no right here, or is a member's of whose entries too many wait: what comes of it only the programs say, and those run with the voters. */
     let unjudged = false
+    /** The member who wrote it for batch programs. */
+    let spares: string | null = null
     if (on !== null) {
       if (!await this.#mayVote(log, on, by) && !(on === AUTHORITY_DOMAIN && await this.#saysEarly(log, outer.entry, by))) return refuse('UNAUTHORIZED', `Principal ${by.slice(0, 12)} signs nothing for ${on}`)
     } else if (!hidden) {
@@ -2701,7 +2704,14 @@ export class LogService {
       // but those who may write there
       const free = said !== null && registers.programsDecide(domain, commandTopics(said)) && !said.notes.some(note => !GUEST_NOTES.has(note.relation))
       for (const writer of writers) {
-        if (isJoined(registers, writer.by) && this.#writesIn(log, registers, writer.by, row.at, domain)) continue
+        if (isJoined(registers, writer.by) && this.#writesIn(log, registers, writer.by, row.at, domain)) {
+          // Theirs is kept at once, but not without end: of so many nobody named any
+          if (free && writer.entry === said) {
+            spares = registers.accountOf(by) ?? by
+            if (this.#spared.spent(`${logId}/${domain}`, spares, row.at)) unjudged = true
+          }
+          continue
+        }
         if (free && writer.entry === said) { unjudged = true; continue }
         const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
         if (standing === undefined && await isNamed()) continue
@@ -2748,6 +2758,7 @@ export class LogService {
     }
     const wants: string[] = [], pending: PendingEntry = { pendingIndex: batch.size, row, said, keys, wants }
     batch.set(row.copy, pending)
+    if (spares !== null && !await isNamed()) this.#spared.note(`${logId}/${domain}`, spares, row.at, row.id)
     if (noted === true) this.#del(EntryKeys.named(logId, domain, row.id))
     if (on !== null && said !== null && this.#hasPrograms(log, on) && await this.#votesNow(log, on, by)) await this.#noteNamed(logId, on, (readVote(said.head, said.parts)?.list ?? []).map(l => bytesToHex(l.copy)), wants)
     if (on !== null && by === this.#voterKey(log).id) await this.#forgot(log, await this.#voterOf(log))
@@ -2768,6 +2779,7 @@ export class LogService {
 
   /** Votes or a certificate name these: those that aren't here (`wants`) are taken when somebody brings them, whoever wrote them. */
   async #noteNamed(logId: string, domain: string, ids: readonly string[], wants: string[]): Promise<void> {
+    this.#spared.came(`${logId}/${domain}`, ids)
     for (const id of await this.#absentEntries(logId, domain, ids)) { this.#put(EntryKeys.named(logId, domain, id), 1); wants.push(id) }
   }
 
@@ -2779,6 +2791,8 @@ export class LogService {
     return { wants, came: noted.filter(id => !wanted.has(id)) }
   }
 
+  /** The entries of members for batch programs that nobody named yet, in this service's memory. */
+  readonly #spared = new SparedEntries()
   /** What was handed on in this window, by caller ('' for all) and log. */
   readonly #handedOn = new Map<string, { sinceMs: number; entries: number; bytes: number }>()
   /** Callers go by another name to those who judge. */
@@ -2797,7 +2811,7 @@ export class LogService {
   }
 
   /**
-   * An entry of a key without a right that nobody named yet. This service runs no program, so it can't tell whether anything comes of it, and
+   * An entry of a key without a right, or of a member past `SPARED`, that nobody named yet. This service runs no program, so it can't tell whether anything comes of it, and
    * keeps none on its own account: it hands the entry on to the voters that listen (`takeOffers`), and takes it once one of them names it.
    * Null where the log has this service vote on the domain itself: what it stores is then what it votes for.
    */

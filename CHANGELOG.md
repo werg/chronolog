@@ -13,6 +13,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - `submit({ attest })` is `true` or `false`; `'deferred'` is gone. For a session `modules.derive.attest` is `false`, `'own'` or `'all'` (`true` before).
   - The `signal` of `submit` counts until the write is stored. For a run that a person may stop: `simulate` with the signal, then `submit({ ...asked, from })`, which runs once.
   - `ATTESTATION_REQUEST_CHANGED` and `LogSession.onOperationHint` are gone, and a write whose program is missing here is sent all the same: it folds when the program came.
+- **A member can't fill a log any more with what a batch program refuses for nothing.** Their entries are kept without a trial, so that a payment gets through while nobody is there to judge it, as long as no
+  more than 256 of one day came to nothing (`SPARED`). Past that each is tried first, as that of a key without a right, and the service hands it on to the voters
+  ([BATCH_PROGRAMS.md](docs/BATCH_PROGRAMS.md#what-members-send)).
 - **A long run holds up nothing but what rests on it**: other writes, syncs, entries of others, and members admitted meanwhile are taken while it goes on, and it still runs once (docs/PARALLEL_FOLDS.md).
 - **Others wait for the result of a long run instead of all running it**, and so does a device that would have to fetch the program first. A write says what computing its author expects, by what the
   program last took. Whoever trusts the author waits for a limited time and then runs it itself.
