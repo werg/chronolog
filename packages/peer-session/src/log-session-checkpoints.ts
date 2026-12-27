@@ -12,7 +12,7 @@ import { type LogRows, NO_LOG_ROWS } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { type ContentAddressedStore, contentResourceHashes, decodeCasNode, encodeCasNode } from '@chronolog/records'
-import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, type BindRegister, type needsMore } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, type BindRegister, type FoldsOnto } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import type { AuthorityCheckpointBase, LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
@@ -28,7 +28,7 @@ import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
   /** Loads what the folds of these, and of others onto such registers, need (`LogSession.#readyFor`). */
-  readyFor(entries: readonly LogEntry[], registers?: Parameters<typeof needsMore>[0] & Pick<AuthorityRegisters, 'authorityRules'>): Promise<void>
+  readyFor(entries: readonly LogEntry[], registers?: FoldsOnto): Promise<void>
   readonly prunedBehind: Set<string>
   lacksContent(domain: string): boolean
   readonly keyOf: KeyOf
@@ -110,13 +110,14 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     const decided = session.decide(AUTHORITY_DOMAIN)
     const finalMs = decided?.finalThroughMs ?? null
     if (decided === null || finalMs === null) return null
-    const throughMs = Math.min(finalMs, atMostMs)
+    // Where somebody orders the rules, it stands at the end of a batch
+    const { order } = view.latest().registers, throughMs = order === null ? Math.min(finalMs, atMostMs) : view.registersAt(Math.min(finalMs, atMostMs)).order?.atMs ?? Number.NEGATIVE_INFINITY
     // Behind the base this device started from: it has published or taken a later one
     if (throughMs < (view.base?.throughMs ?? session.genesis.createdAtMs)) return null
     const at = view.atTime(throughMs)
     if (at.registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') return null
     let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
-    for (const [id, entry] of view.entries()) if (entry.head.at! > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
+    for (const [id, entry] of view.entries()) if (view.positionOf(entry) > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
     if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.authority!.entryCount) return null
     const inlineBodies = view.programs.snapshot()

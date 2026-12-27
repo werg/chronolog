@@ -1,12 +1,11 @@
 /** What an entry of the log's authority changes, as the approval window shows it (docs/APPROVALS.md). One statement each: two would hide one behind the other. */
 import type { SignerChange } from '@chronolog/authority'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, bytesToHex, utf8 } from '@chronolog/canonical'
 import { decodeEntry, encodeKernelCbor, readEntry, type EntryStatement, type RootVote } from '@chronolog/kernel'
 import { casRef, computeBlobDagHash, computeCasHash, encodeTreeNode } from '@chronolog/records'
 import { MAX_APPROVAL_SKEW_MS, type EntryAsked, type EntryReader, type ReadWrite as Write } from './approval-entry.js'
 import type { ShownChange } from './approval-view.js'
 import { NotShown, type ObjectReader } from './approval-window.js'
-import { AUTHORITY_DOMAIN } from './authority-values.js'
 import { readStatement } from './authority-relations.js'
 import type { AuthorityAssertion } from './datalog-authority.js'
 import { deviceNumber, deviceNumberTopic } from './device-number.js'

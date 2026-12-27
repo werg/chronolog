@@ -661,8 +661,10 @@ come from the authority domain's final cut:
   orderer's: if that one is lost, a step names another first.
 - **Every segment of a finality names the log's last step** (`step`, by number and hash). Each step begins a new segment
   in every domain that has an order, also where the domain's finality stays the same.
-- The authority domain itself always folds in authored order under an anchor quorum. That is what lets
-  a rotation reach every other domain, whatever their lanes, at one position.
+- The authority domain has voters and authored order, or somebody who orders it, from the start of the log
+  ([ONE_TREE.md](ONE_TREE.md#who-orders-the-rules)). Either way each of its changes counts from one position that all devices know, and that is what lets
+  a rotation reach every other domain, whatever their lanes. Batches of the authority name their own time as `authorityMs`, and who judges the next one
+  stands in those below it.
 - A segment is known only once the authority domain is final through it (`signersKnownThrough`). A domain's cut never passes the authority domain's final cut (`ceiling`). So no
   replica can apply a rotation another replica has not decided yet.
 - Evidence about times in a segment is judged by that segment's verifier. A vote listing facts
@@ -717,6 +719,8 @@ stay opt-in.
 - `SettledSequence.tla`: one settled history, extended only by certificates the binding in force
   accepts, a shown decision never taken back, only held facts, and nothing dated after
   the batch.
+- `OrderedRules.tla`: changes of the rules in batches of whoever orders them. What a branch called final by them stays so, and only
+  the signers' step that names the batch to go on from takes a batch back.
 - `PrivacyRotation.tla`: a fact's exposure is fixed by the privacy segment at its author time,
   a later change never widens it, and an epoch rotation excludes removed members from later epochs.
 - `PageLogCheckpoint.tla`: a checkpoint carries the decision record (verifier state root).

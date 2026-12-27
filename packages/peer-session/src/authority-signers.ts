@@ -30,15 +30,15 @@ import {
   type SignersState,
   type SignersWord,
 } from '@chronolog/authority'
-import { bytesToHex, principalOf, hexToBytes, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, bytesToHex, principalOf, hexToBytes, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
 import { workerOf } from './authority-members.js'
 import type { LogSettings, TopicSettings, VerifierBinding } from './log-session-types.js'
-import { domainsOf, finalityFrom, hasOrder, sameFinality, settlesTopics, verifierBindingProblem, whoOrders, withSegment } from './domain-records.js'
+import { domainsOf, finalityFrom, hasOrder, LogDomains, sameFinality, settlesTopics, verifierBindingProblem, whoOrders, withSegment } from './domain-records.js'
 import { settlementOf } from './log-anchors.js'
 import { liarsAmong } from './member-draw.js'
-import { isSequencePolicy, sequenceMembers } from './settled-sequence.js'
+import { isSequencePolicy, sequenceGenesisHead, sequenceMembers } from './settled-sequence.js'
 
 /** What a log says at its start of whose keys change who signs. Every field is written; `createLog` fills in the usual ones. Keys by their ids. */
 export interface GenesisSigners {
@@ -191,7 +191,7 @@ export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<st
     if (whoOrders(order) === whoOrders(regs.domainFinality.get(topic)!.at(-1)!.verifier)) return refuse(`${topic} keeps who orders it: its times and formats change by \`settings\``)
     settings.set(topic, { ...own, order })
   }
-  for (const record of domainsOf({ settings: Object.fromEntries(settings) }).all) {
+  for (const record of new LogDomains(settings).all) {
     const { domain } = record, segments = regs.domainFinality.get(domain)!, last = segments.at(-1)!, next = finalityFrom(record, settings.get(domain)!, nowMs + 1, step)
     if (!sameFinality(last, next)) {
       // What goes back with a step may leave other times to be set again, and no seal keeps a thief in for that
@@ -208,14 +208,23 @@ export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<st
 }
 
 /**
- * The finality segments of each domain whose earlier voters are too few by now (`EndsNamed`), or why `step` can't name where it goes on. The
+ * The finality segments of each domain whose earlier voters are too few by now (`EndsNamed`), or why `step` can't name where it goes on. So for the rules, where
+ * somebody else orders them from now on: `made` is what `ordersAfter` gave, null while the step is only asked for. The
  * new segment is appended, so that whoever goes back over the step has the ones before it.
  */
-export function endsAfter(regs: AuthorityRegisters, { orders, goesOn }: { readonly orders: Readonly<Record<string, string>>; readonly goesOn: EndsNamed }, step: StepName, nowMs: number): ReadonlyMap<string, readonly FinalitySegment[]> | SignersRefusal {
+export function endsAfter(log: string, regs: AuthorityRegisters, made: ReadonlyMap<string, readonly FinalitySegment[]> | null, { orders, goesOn }: { readonly orders: Readonly<Record<string, string>>; readonly goesOn: EndsNamed }, step: StepName, nowMs: number): ReadonlyMap<string, readonly FinalitySegment[]> | SignersRefusal {
   const refuse = (reason: string): SignersRefusal => ({ code: 'SIGNERS_INVALID', reason }), out = new Map<string, readonly FinalitySegment[]>()
   for (const [domain, [atMs, votes]] of Object.entries(goesOn)) {
     const segments = regs.domainFinality.get(domain), last = segments?.at(-1)
     if (segments === undefined || last === undefined) return refuse(`no domain ${domain}`)
+    // Whoever orders the rules is replaced from the batch on that stands last in them
+    if (domain === AUTHORITY_DOMAIN && hasOrder([last])) {
+      if (!Object.hasOwn(orders, domain)) return refuse('the rules go on from a batch with another orderer')
+      if (votes.length !== 1 || (regs.order === null ? atMs !== 0 || votes[0] !== sequenceGenesisHead(log, domain) : atMs !== regs.order.atMs || votes[0] !== regs.order.head)) return refuse('the rules go on from their last batch')
+      const next = made?.get(domain)
+      if (next !== undefined) out.set(domain, [...next.slice(0, -1), { ...next.at(-1)!, goesOn: { votes, atMs: nowMs } }])
+      continue
+    }
     if (Object.hasOwn(orders, domain) || hasOrder([last])) return refuse(`${domain} goes on from its last batch`)
     const policy = settlementOf(last.verifier)
     if (policy === null || settlesTopics(segments[0]!.verifier) || policy.oneLiarIn !== null) return refuse(`the voters of ${domain} settle themselves where it goes on`)

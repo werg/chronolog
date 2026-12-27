@@ -70,6 +70,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - The template of a topic goes by its domain (`templateOf(topic, domain)`): in the domain `team/ledger`, `team/ledger/account/x` is one of `team/ledger/*/*`.
 - **A log with a topic that somebody introduced publishes checkpoints again.** The state named the interpreter as if it were content of the log, which nobody has, so each checkpoint was refused with `CONTENT_UNAVAILABLE`.
 - **`rulesMs`** says how old the rules can be that a domain with an order goes by, apart from how late an entry can come. Without it that is the order's `windowMs`, as before. The verifier `chronolog/finality/sequence` has a new ref.
+- **The rules of a log can have any order that a topic can have** ([ONE_TREE.md](docs/ONE_TREE.md#who-orders-the-rules)): `settings: { authority: { order: sequencerPolicy(…) } }` in the genesis, or a committee. Until now only voters could close them.
+  - A change counts from its date, or from the end of the last batch if that is later. So one that comes a little late counts a little later and isn't refused.
+  - `changeSigners([{ orders: { authority: … } }])` replaces whoever orders them, also one who is gone or works against the log. It names the last batch by itself, and what came after that falls away and is placed again (`givenUp('authority')`).
+  - Whether voters close the rules or somebody orders them stays as the log began.
+- **A log can have tens of thousands of domains.** Beginning or changing one costs by its own name and what lies above and below it, and voters pass over domains without anything new. In a log with 900 domains a service's vote after one write took 1.3 s and takes 30 ms;
+  with 10,000, folding a setting took 58 to 140 ms and takes under 1 ms (`bench/many-domains.bench.ts`).
+- Settings of `game/*` that change later also reach the domains there that began before.
 - **Breaking:** the protocol's number is 6.
 
 ### On-log modules

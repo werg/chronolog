@@ -213,7 +213,10 @@ export { signRight, type NamedRight } from './shown-rights.js'
 export { applySigners, genesisSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
 export type { GivenUp } from './contact-clock.js'
-export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
+export type { HeaderCheck, SequenceConflict, SequenceWait } from './sequence-runtime.js'
+import type { checkSequenceHeader as checkHeader } from './sequence-runtime.js'
+/** Whether a proof certifies a batch's header, from these bytes alone (docs/SOVEREIGN_DOMAINS.md §7). */
+export const checkSequenceHeader = async (...args: Parameters<typeof checkHeader>): ReturnType<typeof checkHeader> => (await import('./sequence-runtime.js')).checkSequenceHeader(...args)
 export {
   DEFAULT_MAX_ZK_PROOF_BYTES, DEFAULT_OPTIMISTIC_TIMING, MAX_ZK_PROOF_BYTES, OPTIMISTIC_FINALITY_PROFILE, PQ_STARK_PROOF_SYSTEMS, ZK_VALIDITY_FINALITY_PROFILE,
   OptimisticFinalityVerifier, ZkValidityFinalityVerifier, isOptimisticPolicy, isSovereignFinalityPolicy, isZkValidityPolicy,

@@ -14,7 +14,7 @@
  * (`SequencePolicy.stateBefore`) the header also names the application's state before the batch and the
  * authority's, so the same signatures prove both.
  */
-import { assertKnownOptions, bytesToHex, concatBytes, hexToBytes, optionKeys, sha256Sync, utf8, NO_STEP, type StepName } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, assertKnownOptions, bytesToHex, concatBytes, hexToBytes, optionKeys, sha256Sync, utf8, NO_STEP, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { check as checkTree, Tree, WitnessError } from '@chronolog/state-tree'
@@ -334,6 +334,8 @@ export function certificateProblem(c: unknown): string | null {
   if (batch === null || typeof batch !== 'object') return 'batch'
   const place = placeProblem(batch)
   if (place !== null) return place
+  // The rules go by themselves
+  if (domain === AUTHORITY_DOMAIN && batch.authorityMs !== batch.atMs) return 'authorityMs'
   if (!Array.isArray(batch.ids) || batch.ids.length > MAX_BATCH_FACTS || !batch.ids.every(id => typeof id === 'string' && HASH.test(id)) || new Set(batch.ids).size !== batch.ids.length) return 'ids'
   if (!(proof instanceof Uint8Array) || proof.length + 32 * batch.ids.length + 320 > MAX_CERTIFICATE_BYTES) return 'proof'
   return null

@@ -4,11 +4,10 @@
  */
 import { REGISTRY_NAME } from './program-registry.js'
 import { areSignerChanges, capabilityProblem, isUnboundedSubject, PAGE, readRules, subjectKind, targetKind } from '@chronolog/authority'
-import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
 import type { AuthorityAssertion, BranchPolicy, HistoryRetention, QuorumConfig } from './datalog-authority.js'
 import { MAX_WINDOW_MS, type GuestLimits } from '@chronolog/kernel'
 
-export const AUTHORITY_DOMAIN = 'authority' as const
 /** The most topics one binding names. */
 export const MAX_BIND_TOPICS = 64
 

@@ -722,9 +722,11 @@ the only device is lost, nobody closes that time any more. So the step names for
 - **What a device called final after T by other votes goes back.** It says so (`givenUp(domain)`, `onGivenUp`), and its own writes among it are written again. That happens where the one who is gone went on voting out of everybody's sight.
 - **A domain that isn't named closes the time up to the step by its own voters,** as after every removal. So a step names one only if too few of them are left, and no votes only if nothing was ever closed.
 - T is before the step and never before where the domain went on from earlier. Refused are also domains with an order, which goes on from its last batch, those settled by topics or by members who are present, and those whose orderer the same step names.
+- **Where somebody orders the authority itself, the step that replaces them names their last batch that counts** (`{ goesOn: { authority: [its time, [its digest]] } }` beside `orders`; time 0 and the chain's genesis head if there is none). It is judged by the registers right after that batch,
+  and needs nobody to place it. What came after that batch falls away, and the next orderer takes it in again ([ONE_TREE.md](ONE_TREE.md#who-orders-the-rules)). Without `goesOn` it is an ordinary change, which the present orderer places as the last thing they do.
 - In every other domain it counts once the step itself is final. In the authority it counts at once, and whoever votes after it decides about the step too: those before it could have closed its time without it.
 
-`changeSigners`, `removeDevice` and `removePerson` name all this by themselves: the time that is final on this device, after they asked the service for the votes it has. Where one key alone asks, and the step comes days later, they do so
+`changeSigners`, `removeDevice` and `removePerson` name all this by themselves: the time that is final (of ordered rules the last batch) on this device, after they asked the service for the votes it has. Where one key alone asks, and the step comes days later, they do so
 only if the log has waited for one of those who go for longer than `intervalMs`. If that one comes back in these days, stop the change and ask anew. `goOnWithout({ with })` is for a log that waits for somebody
 who is off the page already.
 

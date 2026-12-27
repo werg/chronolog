@@ -9,9 +9,9 @@
 import type { TopicIntroducer } from '@chronolog/kernel'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { encodeKernelCbor, type FactLabel, type GuestLimits, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
-import { assertKnownOptions, compareBytes, domainLookup, equalBytes, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, assertKnownOptions, compareBytes, domainLookup, equalBytes, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
 import type { FinalitySegment } from './datalog-authority.js'
-import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, parseGuestLimits } from './authority-values.js'
+import { DEFAULT_GUEST_LIMITS, parseGuestLimits } from './authority-values.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, resolveSettlement, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainPrivacy, DomainRecord, LogSettings, OrderingLane, TopicLimits, TopicOptions, TopicSettings, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
@@ -196,52 +196,85 @@ export function widerProblem({ limits, allows }: TopicSettings, above: Pick<Doma
   return looser === undefined ? null : `${above.domain} gives guests ${looser[0]} ${all[looser[0]]}`
 }
 
-/** What a log's settings come to. */
-export interface LogDomains {
-  /** What each name with settings comes to, that of the rules first and the root's after it: every domain, and names like `game/*`. */
-  readonly all: readonly DomainRecord[]
-  /** The domains that hold topics: neither the rules nor `game/*`. */
-  readonly records: readonly DomainRecord[]
-  readonly get: (domain: string) => DomainRecord | undefined
-  /** The domain that a name is in: the nearest name at or above it that begins one, else the root (`domainLookup`). */
-  readonly of: (name: string) => string
-  /** What the settings of a topic other than the root leave out is that of `game/*` where the log says something for it, and else of the domain that the name above it is in. */
-  readonly above: (name: string) => DomainRecord
+const place = (name: string): number => (name === AUTHORITY_DOMAIN ? 0 : name === ROOT_TOPIC ? 1 : 2)
+/** Names with settings in the one order that everybody goes through them: the rules, the root, and each before what is below it. */
+export const inOrder = (names: Iterable<string>): string[] => [...names].sort((a, b) => place(a) - place(b) || compareBytes(utf8(a), utf8(b)))
+
+/** Of names with settings those that begin a domain: not `game/*`. */
+export function* begun(names: Iterable<string>): Generator<string> { for (const name of names) if (!isTemplate(name)) yield name }
+
+/** Domains by name. A log can have very many, so each is looked at when it is asked for, and all of them only for who needs them all. */
+export class Domains {
+  readonly #names: () => Iterable<string>
+  readonly #find: (domain: string) => DomainRecord | undefined
+  readonly #found = new Map<string, DomainRecord>()
+  #all: readonly DomainRecord[] | undefined
+  #records: readonly DomainRecord[] | undefined
+  #open: boolean | undefined
+
+  constructor(names: () => Iterable<string>, find: (domain: string) => DomainRecord | undefined) {
+    this.#names = names
+    this.#find = find
+  }
+
+  get(domain: string): DomainRecord | undefined {
+    let record = this.#found.get(domain)
+    if (record === undefined && (record = this.#find(domain)) !== undefined) this.#found.set(domain, record)
+    return record
+  }
+  /** Every one of them, that of the rules first and the root's after it. */
+  get all(): readonly DomainRecord[] { return this.#all ??= inOrder(this.#names()).map(name => this.get(name)!) }
+  /** Those that hold topics: neither the rules nor `game/*`. */
+  get records(): readonly DomainRecord[] { return this.#records ??= this.among(inOrder(this.#names())) }
+  /** Those with these names that hold topics. */
+  among(names: Iterable<string>): DomainRecord[] { return [...names].flatMap(name => (holdsTopics(name) ? this.get(name) : undefined) ?? []) }
+  /** Whether anybody can read one that holds topics. */
+  get open(): boolean {
+    if (this.#open === undefined) {
+      this.#open = false
+      for (const name of this.#names()) if (holdsTopics(name) && this.get(name)!.privacy.content === 'public') { this.#open = true; break }
+    }
+    return this.#open
+  }
 }
+const holdsTopics = (name: string): boolean => name !== AUTHORITY_DOMAIN && !isTemplate(name)
+
+/** What a log's settings come to, by the names that have some: `all` has names like `game/*` too. */
+export class LogDomains extends Domains {
+  readonly #settings: Settings
+
+  constructor(settings: Settings) {
+    super(() => settings.keys(), domain => { const own = settings.get(domain); return own && this.#comesTo(domain, own) })
+    this.#settings = settings
+  }
+
+  /** The domain that a name is in: the nearest name at or above it that begins one, else the root (`domainLookup`). */
+  readonly of = domainLookup({ has: name => this.#settings.has(name) && !isTemplate(name) })
+  /** What the settings of a topic other than the root leave out is that of `game/*` where the log says something for it, and else of the domain that the name above it is in. */
+  above(name: string): DomainRecord { return (isTemplate(name) ? undefined : this.get(templateAbove(name))) ?? this.get(this.of(name.slice(0, Math.max(0, name.lastIndexOf('/')))))! }
+
+  #comesTo(domain: string, own: TopicSettings): DomainRecord {
+    const isRoot = domain === ROOT_TOPIC, none = { privacy: DEFAULT_DOMAIN_PRIVACY, limits: {}, uses: STANDARD_USES }
+    // The rules may use what the root allows, and anybody can read who is on the log (`isOpen`)
+    const over: Omit<DomainRecord, 'domain' | 'finality'> & { readonly finality?: VerifierBinding } = isRoot ? none
+      : domain === AUTHORITY_DOMAIN ? { ...none, limits: this.get(ROOT_TOPIC)!.limits, uses: this.get(ROOT_TOPIC)!.uses } : this.above(domain)
+    const rulesMs = own.rulesMs ?? over.rulesMs
+    return {
+      domain, finality: own.order ?? over.finality!,
+      privacy: { content: own.readers ?? over.privacy.content, authorTime: own.authorTime ?? over.privacy.authorTime },
+      limits: own.limits === undefined ? over.limits : isRoot ? own.limits : limitsWithin(own.limits, over.limits),
+      ...(rulesMs === undefined ? {} : { rulesMs }),
+      uses: own.allows === undefined ? over.uses : isRoot ? own.allows : own.allows.filter(name => over.uses.includes(name)),
+    }
+  }
+}
+type Settings = Pick<ReadonlyMap<string, TopicSettings>, 'get' | 'has' | 'keys'>
 const DOMAINS = new WeakMap<LogSettings, LogDomains>()
 
 /** The domains of a log with these settings, made once for each. */
 export function domainsOf({ settings }: { readonly settings: LogSettings }): LogDomains {
   let made = DOMAINS.get(settings)
-  if (made === undefined) {
-    // A name stands before all below it, so what a topic goes by is there already
-    const names = Object.keys(settings).filter(name => name !== ROOT_TOPIC && name !== AUTHORITY_DOMAIN).sort((a, b) => compareBytes(utf8(a), utf8(b)))
-    const of = domainLookup(new Set(names.filter(name => !isTemplate(name)))), found = new Map<string, DomainRecord>()
-    const above = (name: string): DomainRecord => (isTemplate(name) ? undefined : found.get(templateAbove(name))) ?? found.get(name === AUTHORITY_DOMAIN ? ROOT_TOPIC : of(name.slice(0, Math.max(0, name.lastIndexOf('/')))))!
-    const add = (domain: string, own: TopicSettings, over: Omit<DomainRecord, 'domain' | 'finality'> & { readonly finality?: VerifierBinding }, isRoot = false): DomainRecord => {
-      const rulesMs = own.rulesMs ?? over.rulesMs
-      const record = {
-        domain, finality: own.order ?? over.finality!,
-        privacy: { content: own.readers ?? over.privacy.content, authorTime: own.authorTime ?? over.privacy.authorTime },
-        limits: own.limits === undefined ? over.limits : isRoot ? own.limits : limitsWithin(own.limits, over.limits),
-        ...(rulesMs === undefined ? {} : { rulesMs }),
-        uses: own.allows === undefined ? over.uses : isRoot ? own.allows : own.allows.filter(name => over.uses.includes(name)),
-      }
-      found.set(domain, record)
-      return record
-    }
-    const none = { privacy: DEFAULT_DOMAIN_PRIVACY, limits: {}, uses: STANDARD_USES }
-    const records = [add(ROOT_TOPIC, settings[ROOT_TOPIC]!, none, true)]
-    // The rules may use what the root allows, and anybody can read who is on the log (`isOpen`)
-    const rules = add(AUTHORITY_DOMAIN, settings[AUTHORITY_DOMAIN]!, { ...none, limits: records[0]!.limits, uses: records[0]!.uses })
-    const all = [rules, records[0]!]
-    for (const name of names) {
-      const record = add(name, settings[name]!, above(name))
-      all.push(record)
-      if (!isTemplate(name)) records.push(record)
-    }
-    DOMAINS.set(settings, made = { all, records, get: domain => found.get(domain), of, above })
-  }
+  if (made === undefined) DOMAINS.set(settings, made = new LogDomains(new Map(Object.entries(settings))))
   return made
 }
 
@@ -290,12 +323,11 @@ export function genesisRecordsProblem(genesis: {
     const problem = topicSettingsProblem(name, own)
     if (problem !== null) return `SETTINGS_INVALID: ${name}: ${problem}`
   }
-  const { all, above } = domainsOf(genesis as { readonly settings: LogSettings }), [{ finality }] = all as readonly [DomainRecord]
+  const domains = domainsOf(genesis as { readonly settings: LogSettings }), { all } = domains, [{ finality }] = all as readonly [DomainRecord]
   for (const r of all) {
-    const problem = (r.domain === ROOT_TOPIC ? null : widerProblem((settings as LogSettings)[r.domain]!, above(r.domain))) ?? limitsTogetherProblem(r)
+    const problem = (r.domain === ROOT_TOPIC ? null : widerProblem((settings as LogSettings)[r.domain]!, domains.above(r.domain))) ?? limitsTogetherProblem(r)
     if (problem !== null) return `SETTINGS_INVALID: ${r.domain}: ${problem}`
   }
-  if (isSequencePolicy(finality.policy)) return `SETTINGS_INVALID: ${AUTHORITY_DOMAIN}: it stays in authored order`
   if (settlesTopics(finality)) return `SETTINGS_INVALID: ${AUTHORITY_DOMAIN}: it has no topics to settle`
   for (const r of all) {
     const binding = genesisBindingProblem(r.finality, r.uses)

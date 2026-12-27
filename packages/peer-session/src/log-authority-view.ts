@@ -1,12 +1,12 @@
 import { perfTime, setOwn } from '@chronolog/canonical'
 import { keysChanged } from './layered-map.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { compareAuthored, foldLogAuthority } from './log-entries.js'
+import { foldLogAuthority, inAuthoredOrder, placedAfter, type PlacedChange } from './log-entries.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { VotersThen } from './voting-periods.js'
 import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
-/** Replay verified entries of the authority in authored order (time, id); index registers by time. */
+/** Replay verified entries of the authority, each where it counts; index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
 import type { Ballot, GuestStanding, LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
@@ -42,6 +42,7 @@ import { domainFactKey, factsNamedIn, signedInAs, trusting,
   stopsVoting,
   votersFrom,
   type AuthorityFoldSession,
+  type RulesOrder,
   type BindRegister,
   type GuestEntry,
   domainSourceKey,
@@ -141,6 +142,15 @@ export class LogAuthorityView {
   #pastSnapshots: ReadonlyMap<number, AuthorityRegisters> | null = null
   /** Every authority entry this replica holds, by entry id. */
   readonly #entries = new Map<string, LogEntry>()
+  /** Up to when batches have placed all changes, where the rules have an order; the others count after that, in authored order. */
+  #closedMs = Number.NEGATIVE_INFINITY
+  /** By id, when a change counts that a batch placed. */
+  readonly #placed = new Map<string, number>()
+  /** The registers after each of these, the last with where the chain stands. */
+  readonly #settled = new Map<number, AuthorityRegisters>()
+  /** What is folded past them, and how many of these a batch placed since. */
+  #rows: PlacedChange[] = []
+  #done = 0
   /** Facts refused as late (`decideVotes`): never folded. */
   #excluded: ReadonlySet<string> = new Set()
   #timeline: ReturnType<typeof foldLogAuthority> | undefined
@@ -182,6 +192,7 @@ export class LogAuthorityView {
   installBase(base: AuthorityCheckpointBase): void {
     const before = { base: this.#base, past: [...this.#past], pastSnapshots: this.#pastSnapshots }
     this.#base = base
+    this.#unplaced()
     this.#past.clear()
     this.#pastSnapshots = null
     if (base.inlineBodies !== undefined) {
@@ -196,6 +207,7 @@ export class LogAuthorityView {
     }
     this.#orUndo(() => { this.#refold() }, () => {
       this.#base = before.base
+      this.#unplaced()
       this.#pastSnapshots = before.pastSnapshots
       for (const [id, fact] of before.past) this.#past.set(id, fact)
     })
@@ -226,12 +238,23 @@ export class LogAuthorityView {
   completeHistory(entries = this.pastEntries()): 'complete' | 'other' | 'wrong' {
     const base = this.#base
     if (base === null || this.#pastSnapshots !== null) return 'complete'
-    const history = foldLogAuthority(this.#genesis, entries, undefined, undefined, this.#check())
+    const history = foldLogAuthority(this.#genesis, placedAfter(Number.NEGATIVE_INFINITY, inAuthoredOrder(entries)), undefined, this.#check())
     if (history.registers.history !== base.registers.history) return 'other'
     if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return 'wrong'
     this.#past.clear()
     for (const entry of entries) { this.#past.set(entry.id, entry); this.#keepInlineBodies(entry) }
     this.#pastSnapshots = history.snapshots
+    this.#times.clear()
+    return 'complete'
+  }
+
+  /** The history the base stands for, where somebody orders the rules, as `read` has it from the start with every batch. */
+  completeFrom(read: LogAuthorityView): 'complete' | 'wrong' {
+    const { throughMs, registers } = this.#base!
+    if (authorityRegistersDigest(read.registersAt(throughMs)) !== authorityRegistersDigest(registers)) return 'wrong'
+    this.#past.clear()
+    for (const [id, entry] of read.#entries) if (read.#placed.has(id) && read.positionOf(entry) <= throughMs) { this.#past.set(id, entry); this.#keepInlineBodies(entry) }
+    this.#pastSnapshots = new Map([...read.snapshots()].filter(([ms]) => ms <= throughMs))
     this.#times.clear()
     return 'complete'
   }
@@ -266,7 +289,7 @@ export class LogAuthorityView {
   #extend(fresh: readonly LogEntry[]): boolean {
     const timeline = this.#timeline
     if (timeline === undefined) return false
-    const rows = fresh.filter(e => !this.#excluded.has(e.id)).map(entry => ({ entry, id: entry.id, t: entry.head.at! })).sort(compareAuthored)
+    const rows = this.#open(fresh)
     if (rows.length > 0 && rows[0]!.t <= timeline.latestTimeMs) return false
     const rules = authorityGenesisOf(this.#genesis)
     let { registers, evaluation, latestTimeMs } = timeline
@@ -282,11 +305,68 @@ export class LogAuthorityView {
       snapshots.set(t, registers)
     }
     if (fold !== undefined) evaluation = fold.snapshot()
+    this.#rows.push(...rows)
     this.#timeline = { registers, evaluation, latestTimeMs, snapshots, fold: fold! }
     this.#times.clear()
     this.#version++
     return true
   }
+
+  /** When `entry` counts: from its date on, or from later where a batch placed it so, or will. */
+  positionOf(entry: LogEntry): number { return this.#placed.get(entry.id) ?? Math.max(entry.head.at!, this.#closedMs + 1) }
+
+  /** Whether the state this view starts from has `entry`, or a time that is over for it. */
+  behindBase({ id, at }: { readonly id: string; readonly at: number | null }): boolean {
+    if (this.#base === null) return false
+    const { throughMs, registers: { order } } = this.#base
+    return order === null ? at! <= throughMs : at! < order.floorMs || order.recent.some(([one]) => one === id)
+  }
+
+  /** Those of `entries` that no batch placed and nothing refused, where they count. */
+  #open(entries: Iterable<LogEntry>): PlacedChange[] {
+    return placedAfter(this.#closedMs, inAuthoredOrder(entries).filter(e => !this.#excluded.has(e.id) && !this.#placed.has(e.id) && !this.behindBase({ id: e.id, at: e.head.at })))
+  }
+
+  /** Nothing is placed but by the state this view starts from. */
+  #unplaced(): void {
+    this.#placed.clear()
+    this.#settled.clear()
+    this.#closedMs = this.#base?.registers.order?.atMs ?? Number.NEGATIVE_INFINITY
+  }
+
+  /** The batches fell away that this view was told of (`place`). */
+  unplace(): void { this.#unplaced(); this.#refold() }
+
+  /** The registers after the last batch, and as they were after the one at `atMs`; undefined where none is known. */
+  settled(atMs = this.#closedMs): AuthorityRegisters | undefined { return this.#settled.get(atMs) ?? (atMs === (this.#base?.registers.order?.atMs ?? Number.NEGATIVE_INFINITY) ? this.#startRegisters() : undefined) }
+
+  /** The registers after each of `entries`, were they the next ones to count after the batch at `atMs`. */
+  * after(atMs: number, entries: readonly LogEntry[]): Iterable<AuthorityRegisters> {
+    const rows = placedAfter(atMs, entries), { snapshots } = foldLogAuthority(this.#genesis, rows, { throughMs: atMs, registers: this.settled(atMs)! }, this.#check())
+    for (const { t } of rows) yield snapshots.get(t)!
+  }
+
+  /** A batch places `ids`, in this order; the chain then stands at `order`. */
+  place(ids: readonly string[], order: Omit<RulesOrder, 'recent'>): void {
+    const rows = placedAfter(this.#closedMs, ids.flatMap(id => this.#entries.get(id) ?? [])), before = this.settled()!, next = this.#rows[this.#done + rows.length]
+    // Mostly the entries stand as they were folded on arrival
+    const asFolded = !this.#torn && rows.every(({ entry, t }, i) => { const is = this.#rows[this.#done + i]; return is?.entry.id === entry.id && is.t === t }) && (next === undefined || next.t > order.atMs)
+    const { snapshots } = asFolded ? this.#timeline! : foldLogAuthority(this.#genesis, rows, { throughMs: this.#closedMs, registers: before }, this.#check())
+    let registers = before
+    for (const { entry: { id }, t } of rows) { this.#placed.set(id, t); this.#settled.set(t, registers = snapshots.get(t)!) }
+    registers = registers.clone()
+    registers.order = { ...order, recent: [...before.order?.recent ?? [], ...rows.map(({ entry: { id, head } }) => [id, head.at!] as const)].filter(([, at]) => at >= order.floorMs) }
+    this.#settled.set(order.atMs, registers)
+    this.#closedMs = order.atMs
+    if (!asFolded) { this.#refold(); return }
+    this.#done += rows.length
+    if (next === undefined) this.#timeline = { ...this.#timeline!, registers }
+    this.#times.clear()
+    this.#version++
+  }
+
+  /** The changes that no batch has placed yet, as they would count now. */
+  unplaced(): readonly PlacedChange[] { return this.#rows.slice(this.#done) }
 
   /** The entries left out as refused. */
   get excluded(): ReadonlySet<string> { return this.#excluded }
@@ -327,9 +407,10 @@ export class LogAuthorityView {
   }
 
   /** The registers after each author time this view holds, oldest first: from the genesis, or from the base. */
-  *#snapshots(): Iterable<readonly [number, AuthorityRegisters]> {
+  * snapshots(): Iterable<readonly [number, AuthorityRegisters]> {
     if (this.#pastSnapshots !== null) yield* this.#pastSnapshots
-    if (this.#timeline !== undefined) yield* this.#timeline.snapshots
+    yield* this.#settled
+    if (this.#timeline !== undefined) for (const at of this.#timeline.snapshots) if (at[0] > this.#closedMs || this.#settled.size === 0) yield at
   }
 
   /** The registers after every entry this replica folded: each register's whole segment history. */
@@ -353,15 +434,16 @@ export class LogAuthorityView {
     return finality === undefined ? undefined : laneOfPolicy(finality.policy)
   }
 
+  /** How often the entries were folded from the start: each time what others folded on them may be another. */
+  refolds = 0
+
   #refold(): void {
-    const folded = perfTime('fold.authority', () => foldLogAuthority(
-      this.#genesis,
-      [...this.#entries.values()].filter(e => !this.#excluded.has(e.id)),
-      undefined,
-      this.#base ?? undefined,
-      this.#check(),
-    ))
+    this.refolds++
+    const rows = this.#open(this.#entries.values()), placed = this.#settled.size > 0 ? this.settled() : undefined
+    const folded = perfTime('fold.authority', () => foldLogAuthority(this.#genesis, rows, placed === undefined ? this.#base ?? undefined : { throughMs: this.#closedMs, registers: placed }, this.#check()))
     this.#timeline = folded
+    this.#rows = rows
+    this.#done = 0
     this.#fold = folded.fold
     this.#torn = false
     this.#times.clear()
@@ -374,8 +456,9 @@ export class LogAuthorityView {
    */
   stillSaid(entry: LogEntry): LogEntry['says'] {
     if (this.#base !== null && entry.head.at! <= this.#base.throughMs) return entry.says
-    const others = [...this.#entries.values()].filter(e => e.id !== entry.id && !this.#excluded.has(e.id))
-    const stateWith = (says: LogEntry['says']): string => whatItSays(foldLogAuthority(this.#genesis, says.length === 0 ? others : [...others, { ...entry, says }], undefined, this.#base ?? undefined, this.#check()).registers)
+    const placed = [...this.#placed.keys()].map(id => this.#entries.get(id)!), others = [...this.#entries.values()].filter(e => e.id !== entry.id && !this.#excluded.has(e.id) && !this.#placed.has(e.id))
+    const rows = (all: readonly LogEntry[]): PlacedChange[] => [...placed, ...inAuthoredOrder(all)].map(e => ({ entry: e, t: e.id === entry.id ? entry.head.at! : this.positionOf(e) })).sort((a, b) => a.t - b.t)
+    const stateWith = (says: LogEntry['says']): string => whatItSays(foldLogAuthority(this.#genesis, rows(says.length === 0 ? others : [...others, { ...entry, says }]), this.#base ?? undefined, this.#check()).registers)
     const today = stateWith(entry.says)
     return entry.says.filter(one => stateWith(entry.says.filter(s => s !== one)) !== today)
   }
@@ -388,7 +471,7 @@ export class LogAuthorityView {
 
   /** Why an entry that is held has no effect, by the rules and what stands before it; null: it has. */
   whyWithout(entry: LogEntry): { readonly code: string; readonly reason: string } | null {
-    const t = entry.head.at!
+    const t = this.positionOf(entry)
     if (t - 1 < this.startsAtMs) return null
     const before = this.atTime(t - 1), applied = applyAuthorityEntry(authorityGenesisOf(this.#genesis), before.registers, before.evaluation, entry, t, undefined, this.#check())
     return applied.ok ? null : { code: applied.code, reason: applied.reason }
@@ -397,11 +480,11 @@ export class LogAuthorityView {
   /** When `who` stopped reading the log by an entry held here, and by which: null, it reads, never did, or its time just ran out. */
   stoppedReading(who: PrincipalId): { readonly atMs: number; readonly by: readonly LogEntry[] } | null {
     const genesis = authorityGenesisOf(this.#genesis), reads = (regs: AuthorityRegisters, at: number): boolean => capable(genesis, regs, who, 'read', PAGE, at)
-    const states = [[Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0, this.#startRegisters()] as const, ...this.#snapshots()]
+    const states = [[Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0, this.#startRegisters()] as const, ...this.snapshots()]
     for (let i = states.length - 1; i >= 0; i--) {
       const [atMs, regs] = states[i]!
       if (reads(regs, atMs)) return null
-      if (i > 0 && reads(states[i - 1]![1], atMs)) return { atMs, by: [...this.#entries.values()].filter(e => e.head.at === atMs && !this.#excluded.has(e.id)) }
+      if (i > 0 && reads(states[i - 1]![1], atMs)) return { atMs, by: [...this.#entries.values()].filter(e => !this.#excluded.has(e.id) && this.positionOf(e) === atMs) }
     }
     return null
   }
@@ -434,7 +517,7 @@ export class LogAuthorityView {
     }
     const start = this.#startRegisters(), segments: SignerSegment[] = [setOf(start, Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0)]
     let before = [Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0, start] as const
-    for (const [ms, regs] of this.#snapshots()) {
+    for (const [ms, regs] of this.snapshots()) {
       const same = sameSigners(before[1], before[0], regs, ms)
       before = [ms, regs]
       if (same) continue
@@ -471,7 +554,7 @@ export class LogAuthorityView {
         else if (!may && open === undefined) stops.push({ signer, fromMs: atMs + 1 })
       }
     }
-    for (const [ms, regs] of this.#snapshots()) look(regs, ms)
+    for (const [ms, regs] of this.snapshots()) look(regs, ms)
     const [first, ...rest] = voters.map(({ from: since, groups, liars }) => ({ from: since, signers: groups[0]!, liars }))
     return withStops([{ ...first!, from: Number.NEGATIVE_INFINITY }, ...rest], stops)
   }
@@ -491,7 +574,7 @@ export class LogAuthorityView {
   registersAt(timeMs: number): AuthorityRegisters {
     if (timeMs < this.startsAtMs) throw new AuthorityBeforeBaseError(timeMs, this.startsAtMs)
     let registers = this.#startRegisters()
-    for (const [ms, snapshot] of this.#snapshots()) {
+    for (const [ms, snapshot] of this.snapshots()) {
       if (ms > timeMs) break
       registers = snapshot
     }
@@ -737,7 +820,7 @@ export class LogAuthorityView {
     const latest = find(this.#latestRegisters())
     if (latest !== undefined) return latest
     const snapshots: AuthorityRegisters[] = []
-    for (const [, registers] of this.#snapshots()) snapshots.push(registers)
+    for (const [, registers] of this.snapshots()) snapshots.push(registers)
     for (let i = snapshots.length - 1; i >= 0; i--) {
       const b = find(snapshots[i]!)
       if (b !== undefined) return b
@@ -756,7 +839,7 @@ export class LogAuthorityView {
     const out = new Map<string, BindRegister>()
     const take = (b: BindRegister) => { if (b.domain === domain) out.set(b.programHash, b) }
     for (const b of this.#base?.programBindings ?? []) if (bindingProgramHash(b) === b.programHash) take(b)
-    for (const [, registers] of this.#snapshots()) for (const b of registers.bindings.values()) take(b)
+    for (const [, registers] of this.snapshots()) for (const b of registers.bindings.values()) take(b)
     return [...out.values()]
   }
 

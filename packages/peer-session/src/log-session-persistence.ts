@@ -5,7 +5,7 @@ import type { DomainStates } from './log-session-states.js'
 import { keptEntry, type EntryLogs, type KeptEntry } from './entry-log.js'
 import type { SeatSecrets } from './seat-secrets.js'
 import type { LogEntry } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, type needsMore } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, type FoldsOnto } from './datalog-authority.js'
 import type { AuthorityCheckpointBase } from './log-authority-view.js'
 import { loadAfter, type AddedToRestored, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredRefusal } from './log-session-store.js'
 import type { ContactTime, GivenUp } from './contact-clock.js'
@@ -56,6 +56,8 @@ export interface LogSessionPersistenceAccess {
   /** Take certificates, settled batches and void entries this device's store kept, judged before they were written; returns the domains that took any. */
   /** The time in touch and the entries given up, as this device's store has them. */
   restoreOrderChanges(time: ContactTime | null, givenUp: readonly GivenUp[]): void
+  /** The code that takes those is here. */
+  readyOrders(): Promise<void>
   restoreLanes(certificates: readonly StoredCertificate[], batches: ReadonlyMap<string, readonly SettledBatch[]>, voided: ReadonlyMap<string, readonly string[]>): Set<string>
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
@@ -69,7 +71,7 @@ export interface LogSessionPersistenceAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
   /** Loads what the folds of these need (`LogSession.#readyFor`). */
-  readyFor(entries: readonly LogEntry[], registers?: Parameters<typeof needsMore>[0] & Pick<AuthorityRegisters, 'authorityRules'>): Promise<void>
+  readyFor(entries: readonly LogEntry[], registers?: FoldsOnto): Promise<void>
   readonly pendingOutbox: PendingOutboxItem[]
   /** Take over a sibling's unsent writes once it is gone (`OutboxWriters.watch`). */
   watchWriter(writer: string): void
@@ -175,6 +177,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       session.restoreLanes(of.flatMap(([, { certificates }]) => certificates), new Map(of.map(([d, { batches }]) => [d, batches])), new Map([...loaded.voidEntries].filter(([d]) => which(d))))
     }
     session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
+    if ([...loaded.domains.values()].some(d => d.certificates.length + d.batches.length > 0)) await session.readyOrders()
     // The authority first: which key a private state is written under is a number, and the authority says whose
     const isAuthority = (d: string): boolean => d === AUTHORITY_DOMAIN, first = loaded.checkpointBases.get(AUTHORITY_DOMAIN)
     if (first !== undefined) await startAt(AUTHORITY_DOMAIN, first)
@@ -246,6 +249,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     const rows = [...loaded.domains.values()]
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
     session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
+    if (rows.some(d => d.certificates.length > 0)) await session.readyOrders()
     const decided = session.restoreLanes(rows.flatMap(d => d.certificates), new Map(), loaded.voidEntries)
     const authority = await session.takeStoredAuthority(loaded.domains.get(AUTHORITY_DOMAIN)?.entries ?? [], made)
     // A sibling's cursors only page the service: take the further one's place (pulling again is

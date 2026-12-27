@@ -36,22 +36,25 @@ takes that guard away without asking it.
 
 ## Who orders the rules
 
-The rules can have only a notary or a committee today, whose votes say up to when nothing more comes in. They get every kind of order that a branch can have: one who orders, several that tolerate failures, or several that tolerate liars.
-`settings.authority.order` takes the same values as any other.
+Built. The rules have a notary or a committee, whose votes say up to when nothing more comes in, or any kind of order that a branch can have: one who orders, several that tolerate failures, or several that tolerate liars.
+`settings.authority.order` takes the same values as any other. Whether voters close the rules or somebody orders them is chosen with the log. Who that is can change at any time.
 
 **A change counts from its position.** That is its own date, but never before the end of the batch below it, and never before a change ahead of it in the chain. So:
 
 - Positions go up along the chain, and every device finds the same ones. What asks for the rules "as of" a time goes on asking that way, whoever orders them.
 - A batch dated T says that no change will ever count from T or earlier. That is what the voters say with a closing.
-- Who is let in needn't wait for the batch. What they write right away counts, since the change counts from its own date. A change that comes too late for that counts a little later. Today it is refused and has to be made again.
+- Who is let in needn't wait for the batch. What they write right away counts, since the change counts from its own date. A change that comes too late for that counts a little later, and with voters it is refused and has to be made again.
+  One older than the window of the order is refused here too.
 - A removal counts from the end of the batch below it at the latest.
+- Who judges the next batch stands in the batches below it, so a device takes them one by one.
 
-**Whoever orders the rules can't keep their own replacement out.** The log's signers replace them by a step, which its keys prove and no batch has to hold. It names the batch it goes on from. What the former orderer adds after that doesn't count,
-and a device that had called it final takes it back and says so, as today where a committee has lost too many voters.
+**Whoever orders the rules can't keep their own replacement out.** The log's signers replace them by a step, which its keys prove and no batch has to hold. It names the batch it goes on from (`goesOn`, [authority model](AUTHORITY_MODEL.md#211-who-signs-for-the-log)) and is judged by the rules as that batch left them.
+What the former orderer adds after that doesn't count. A device that had called it final takes it back at once and says so, in the rules and in the branches that went by it, as where a committee has lost too many voters. The changes themselves
+are not lost: the new orderer's first batch begins with the step and takes them in again. A signer who said yes to such a step takes no more batches of the one it replaces.
 
 **The clock.** Where a right ends or a wait is over, whoever orders makes a batch without a change in it, and also when a branch asks for one. Nothing is made where nobody waits.
 
-[OrderedRules.tla](../specs/tla/OrderedRules.tla) is the model: what a branch called final never changes, whatever the orderer places later.
+[OrderedRules.tla](../specs/tla/OrderedRules.tla) is the model: what a branch called final never changes, whatever the orderer places later, and only such a step takes back what was final. `ordered-rules.ts` is the code, which a page loads only for such a log.
 
 ### When a branch waits for the rules
 
@@ -117,7 +120,7 @@ step deep: it writes.
 Each lands on main by itself, with its tests, documents and models, and leaves nothing of the old beside it.
 
 1. **Names.** Built. Settings by topic in the genesis, one lookup, calls without a domain, and batch programs below a name.
-2. **Rules.** The relation `settings`, `rulesMs` and domains that begin later are built. Left is any order for the rules.
+2. **Rules.** Built. The relation `settings`, `rulesMs`, domains that begin later, and any order for the rules.
 3. **Seeing and sending** by one address.
 4. **Guards,** those before the rules included. One has to be able to limit from which domains of the same log a proof is taken, since nothing else says that.
 5. **Asking another topic,** then the ledger's contracts as topics and process trees with an account.
