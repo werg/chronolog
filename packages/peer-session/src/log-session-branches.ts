@@ -524,7 +524,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       const parentCas = session.modulePrograms?.options.cas
       const branchOverlay = overlayPrograms?.options.cas.overlayStore
       if (parentCas === undefined || branchOverlay == null) return 0
-      if (!await overlayPrograms!.options.cas.stored()) throw new Error('CONTENT_NOT_STORED')
+      await overlayPrograms!.options.cas.assertStored()
       return parentCas.promoteOverlay(branchOverlay)
     },
     clearOverlay: async (): Promise<void> => {

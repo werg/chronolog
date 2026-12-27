@@ -82,7 +82,7 @@ export function serveWasiRunWorker(port: ReducerWorkerPort, workers?: ProcessWor
         ...(workers !== undefined ? { workers } : {}),
       })
       await cas.flushBatch(batch)
-      await cas.looseSettled
+      await cas.assertStored()
       return { t: 'done', writes: store.takeWrites(), value }
     } catch (error) {
       cas.rollbackBatch(batch)

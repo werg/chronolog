@@ -143,12 +143,38 @@ describe('what a step stored', () => {
     for (const { hash } of durable) expect(await cold.getRaw(hash, 'public')).not.toBeNull()
   })
 
+  it('is waited for by whoever names it, and by whoever stores what names it, and by nobody else', async () => {
+    const store = new SlowStore(), cas = new ContentAddressedStore({ store })
+    let write!: () => void
+    store.gate = new Promise(resolve => { write = resolve })
+    const leaf = await cas.put(new Uint8Array([1]), [], 'public', { soon: true }), root = await cas.put(new Uint8Array([2]), [leaf], 'public', { soon: true })
+    const waits: string[] = [], note = (name: string, work: Promise<unknown>) => work.then(() => { waits.push(name) })
+    const all = [note('other', cas.assertStored(['a'.repeat(64)])), note('root', cas.assertStored([root])), note('leaf', cas.assertStored([leaf]))]
+    await all[0]
+    // One that is stored for good never names what isn't
+    all.push(note('above', cas.put(new Uint8Array([3]), [root], 'public')))
+    const batch = cas.beginBatch(), later = await cas.put(new Uint8Array([4]), [], 'public', { soon: true })
+    cas.putSync(new Uint8Array([5]), [later], 'public')
+    all.push(note('batch', cas.flushBatch(batch)))
+    await new Promise(resolve => { setTimeout(resolve, 20) })
+    expect(waits).toEqual(['other'])
+    expect(await store.keys('')).toEqual([])
+    write()
+    await Promise.all(all)
+    expect(waits.sort()).toEqual(['above', 'batch', 'leaf', 'other', 'root'])
+  })
+
   it('can still be read where it could not be stored, which whoever keeps it learns, and the next write brings it', async () => {
     const store = new SlowStore(), cas = new ContentAddressedStore({ store }), node = encodeCasNode(new Uint8Array(5000).fill(3), []), hash = hashCasNode(node)
+    const faults: Error[] = []
+    vi.stubGlobal('reportError', (error: Error) => { faults.push(error) })
     store.gate = Promise.reject(new Error('QUOTA'))
     store.gate.catch(() => {})
     cas.adopt([{ hash, bytes: node, partition: 'public' }])
     expect(await cas.stored()).toBe(false)
+    await expect(cas.assertStored([hash])).rejects.toMatchObject({ message: 'CONTENT_NOT_STORED', cause: { message: 'QUOTA' } })
+    // Said once, however often it is tried
+    expect(faults).toMatchObject([{ message: 'CONTENT_NOT_STORED', cause: { message: 'QUOTA' } }])
     expect(await cas.getRaw(hash, 'public')).toEqual(node)
     store.gate = Promise.resolve()
     await cas.put(new Uint8Array([1]), [], 'public', { soon: true })

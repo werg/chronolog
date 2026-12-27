@@ -574,6 +574,8 @@ it('resumes a process with a 30 MiB memory image from a cold store', async () =>
   })
   const first = (await run(cas, {})).output as { status: string; checkpointRoot: string }
   expect(first.status).toBe('suspended')
+  // Nobody else hears of the checkpoint before it is stored
+  await cas.assertStored()
   // Another process resumes it: no instance parked here, and a cold store, which holds the image
   // but has none of its 7,680 pages in memory.
   clearWarmContinuationInstances()

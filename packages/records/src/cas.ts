@@ -10,6 +10,7 @@ import {
   hashDomainSync,
   hexToBytes,
   perfCount,
+  reportFault,
   type CborValue,
 } from '@chronolog/canonical'
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
@@ -1375,6 +1376,7 @@ export class ContentAddressedStore {
     // A local hold spans all chunks. A surrounding publication additionally owns the result.
     let publication: CasPublication | null = null
     try {
+      if (this.#loose.size > 0) await this.#linksStored(items)
       publication = await this.beginPublication()
       // Reuse already verified immutable bytes, without re-encoding or hashing the staged graph.
       await this.#persistNodes(items, this.#publications.get(publication))
@@ -1443,14 +1445,46 @@ export class ContentAddressedStore {
   get storing(): boolean { return this.#loose.size > 0 }
 
   /**
-   * Once everything that can be read here now is stored. Whatever outlives this page and names content waits for it. False where
-   * it couldn't be stored: it can still be read here, and the next write tries it again.
+   * Once `roots` and all they name are stored, or everything that can be read here now. False where it couldn't be stored: it can
+   * still be read here, and whoever asks next, or writes next, has it tried again. What isn't here at all counts for nothing.
    */
-  async stored(): Promise<boolean> {
-    const waiting = [...this.#loose.keys()], left = (): boolean => waiting.some(hash => this.#loose.has(hash))
+  async stored(roots?: Iterable<string>): Promise<boolean> {
+    if (this.#loose.size === 0) return true
+    const waiting = roots === undefined ? [...this.#loose.keys()] : this.#looseUnder(roots), left = (): boolean => waiting.some(hash => this.#loose.has(hash))
+    if (left() && this.#looseWrite === null) this.#persistLoose()
     while (left() && this.#looseWrite !== null) await Promise.race([this.#looseWrite, this.#looseRound])
     return !left()
   }
+
+  /**
+   * What everybody awaits who names content to somebody else or in what outlives this page: an entry, a claim, a checkpoint, a
+   * record of this device. The person here is shown a result before that. Throws `CONTENT_NOT_STORED` where it can't be stored:
+   * then nothing that names it may go out, as this page may be the only one that has it.
+   */
+  async assertStored(roots?: Iterable<string>): Promise<void> {
+    if (!await this.stored(roots)) throw new Error('CONTENT_NOT_STORED', { cause: this.#looseFault })
+  }
+
+  /** Those of `roots` and of what they name that aren't stored yet. A node is stored after all that it names, so nothing is left under one that is. */
+  #looseUnder(roots: Iterable<string>): string[] {
+    const found = new Set<string>(), way = [...roots]
+    for (let hash = way.pop(); hash !== undefined; hash = way.pop()) {
+      const item = found.has(hash) ? undefined : this.#loose.get(hash)
+      if (item === undefined) continue
+      found.add(hash)
+      way.push(...item.node.links)
+    }
+    return [...found]
+  }
+
+  /** Before `nodes` are stored together: what they name besides each other and what isn't stored yet. */
+  async #linksStored(nodes: readonly { readonly hash: string; readonly node: CasNode }[]): Promise<void> {
+    const own = new Set(nodes.map(node => node.hash)), named = nodes.flatMap(({ node }) => node.links.filter(link => this.#loose.has(link) && !own.has(link)))
+    if (named.length > 0) await this.assertStored(named)
+  }
+
+  /** Why the last write of loose nodes failed, until one succeeds. */
+  #looseFault: unknown = null
 
   /** Write loose nodes durably, coalescing a reducer's synchronous puts into one write. */
   #persistLoose(): void {
@@ -1470,12 +1504,15 @@ export class ContentAddressedStore {
           for (const partition of item.partitions) this.#touchCache(hash, item.encoded, partition, true)
         }
         this.#rebuildStaged()
+        this.#looseFault = null
         const written = next
         this.#looseRound = new Promise(resolve => { next = resolve })
         written()
       }
-    })().catch(() => {
-      // Still staged: the next open batch copies them and persists them with its flush.
+    })().catch((error: unknown) => {
+      // Still staged: the next write tries it again, and whoever names them learns it (`assertStored`). Said once, as nobody else may ask
+      if (this.#looseFault === null) reportFault(new Error('CONTENT_NOT_STORED', { cause: error }))
+      this.#looseFault = error
     }).finally(() => { this.#looseWrite = null })
   }
 
@@ -1518,6 +1555,7 @@ export class ContentAddressedStore {
       this.#persistLoose()
       return hash
     }
+    if (this.#loose.size > 0) await this.#linksStored([{ hash, node }])
     await this.#persistOne({ hash, encoded, node, partition, ...(options.brief === true ? { body: encoded } : {}) }, publication)
     if (options.cache !== false) this.#touchCache(hash, encoded, partition, true)
     return hash
@@ -1544,6 +1582,7 @@ export class ContentAddressedStore {
     }
     if (node.bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const hash = prepared.hash
+    if (this.#loose.size > 0) await this.#linksStored([{ hash, node }])
     await this.#persistOne({ hash, encoded, node, partition }, publication)
     if (options.cache !== false) this.#touchCache(hash, encoded, partition, true)
     return hash

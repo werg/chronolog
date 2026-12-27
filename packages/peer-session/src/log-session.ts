@@ -9,7 +9,7 @@ import { domainCut, DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateRef } from './domain-tree.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { TopicAffinityController } from './log-topic-affinity.js'
-import { claimedContent, packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
+import { assertNamedStored, claimedContent, packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { exactNames, needsBindingSync, takesOver, syncBinding } from './binding-sync.js'
 import { type EntryOffer, LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
@@ -88,8 +88,7 @@ interface BodyPeer {
 import type { Approver } from './log-approver.js'
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { reportFault } from './report-fault.js'
-import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, principalOf, type PrincipalId, hexToBytes, ROOT_TOPIC, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
+import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, reportFault, sha256Sync, principalOf, type PrincipalId, hexToBytes, ROOT_TOPIC, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
@@ -1176,7 +1175,10 @@ export class LogSession {
           this.#derivationEvidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: claimed.outputRoot, executedOutputRoot: programRef, claimers: claimed.claimers })
         }
         this.#ownBuilds.set(key, programRef)
-        this.#store?.putBuild(key, programRef)
+        // The next page takes it from the store alone, so it has to be there. A failed write is said there
+        const keep = (): void => { if (this.#closing === null) this.#store?.putBuild(key, programRef) }, cas = this.#modulePrograms!.options.cas
+        if (cas.storing) void cas.stored([parseCasRef(programRef)]).then(kept => { if (kept) keep() })
+        else keep()
         if (this.#deriveOptions?.attest !== 'all' || domainLabel(this.#specOf(domain)) !== 'public') return
         this.#pendingBuildClaims.set(key, { domain, programRef, format })
         this.#claimsDue()
@@ -2545,6 +2547,8 @@ export class LogSession {
       }
       // This device's own folds are kept with its writes (`#saveFolds`), so a reopen folds only what is new
       await this.#saveFoldsWhole()
+      // What was shown and is still being stored: the caller closes the store after this. Where it fails, that is said (`reportFault`), and the next page computes it again
+      await this.#modulePrograms?.options.cas.stored()
       for (const branch of [...this.#openBranches]) branch.close()
       this.#openBranches.clear()
       this.#authorityRoots.close()
@@ -5448,6 +5452,7 @@ export class LogSession {
    */
   async #change(made: AuthoredEntry, { lockboxes = [], authorTimeMs, insteadOf }: SubmitAuthorityOptions = {}): Promise<AuthorityFactResult> {
     checkEntrySize(made.entry)
+    if (this.#modulePrograms !== null) await assertNamedStored(this.#modulePrograms.options.cas, made.said)
     if (this.#outside !== null) return this.#changeFromOutside(made, lockboxes)
     return this.#trackAuthorityWrite((async () => {
       const { said } = made, { id } = said, asks = this.#asksHost, { row } = entryRow(this.logId, this.#specOf(AUTHORITY_DOMAIN)!, made.entry)
@@ -14435,6 +14440,7 @@ export class LogSession {
       learnKey: publicKey => { this.keys.add(publicKey) },
       canIAttest: (...args) => this.#canIAttest(...args),
       claimed: this.#claimed,
+      claimFacts: this.#claimFacts,
       ranAlready: (domain, entry) => ranAlready(this.#derivationAccess, domain, entry),
       rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
       appendLive: (domain, entry) => this.#appendLive(domain, entry, entry.id),

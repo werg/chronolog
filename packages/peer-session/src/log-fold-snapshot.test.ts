@@ -114,10 +114,62 @@ describe('a device keeps its own fold across reopen', () => {
     await expect.poll(kept, { timeout: 5_000 }).toBeGreaterThan(before)
     expect(await new ContentAddressedStore({ store: content }).get(left, 'public')).not.toBeNull()
     // It can't be stored at all: said, and the page still closes
+    const faults = vi.fn()
+    vi.stubGlobal('reportError', faults)
+    context.onTestFinished(() => { vi.unstubAllGlobals() })
     stop = new Error('QUOTA')
     await cas.put(new Uint8Array(5000).fill(2), [], 'public', { soon: true })
     await app.write('counter', 'inc', { i: 'more' })
     await expect.poll(() => [...app.session.unsavedFolds.values()], { timeout: 5_000 }).toEqual(['CONTENT_NOT_STORED'])
+    expect(faults).toHaveBeenCalledOnce()
+  }, 60_000)
+
+  it('what a write names is stored before anybody else hears of the write, and a page that closes stores what it showed', async context => {
+    const { genesis, writer, host, now } = await page()
+    let held: Promise<void> = Promise.resolve()
+    class Content extends MemoryBytesStore {
+      override async conditionalBatch(...args: Parameters<MemoryBytesStore['conditionalBatch']>): Promise<boolean> {
+        await held
+        return super.conditionalBatch(...args)
+      }
+    }
+    const content = new Content(), cas = new ContentAddressedStore({ store: content }), store = new MemoryBytesStore()
+    const app = await LogApplicationSession.open({ genesis, identity: writer, host, store, cas, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } }), { session } = app
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    await cas.assertStored()
+    const count = async () => ((await session.query('counter', null)) as { n: number }).n
+    const shown = (n: number) => expect.poll(count, { timeout: 5_000 }).toBe(n)
+    const hold = () => { let end!: () => void; held = new Promise(resolve => { end = resolve }); return end }
+    const names = async (i: number) => session.authorCommand({ topic: 'counter', command: 'inc', input: { ref: `cas:sha256-${await cas.put(new Uint8Array(5000).fill(i), [], 'public', { soon: true })}` } })
+    // Held up: it shows here, and is in no outbox. One that names nothing goes meanwhile
+    let write = hold()
+    const heldUp = names(1)
+    await shown(1)
+    expect(session.pendingCount).toBe(0)
+    await session.authorCommand({ topic: 'counter', command: 'inc', input: {} })
+    expect([await count(), session.pendingCount]).toEqual([2, 1])
+    write()
+    await heldUp
+    expect(session.pendingCount).toBe(2)
+    // Not stored at all: whoever wrote it is told, nobody else ever hears of it, and it is nowhere here
+    const faults = vi.fn()
+    vi.stubGlobal('reportError', faults)
+    context.onTestFinished(() => { vi.unstubAllGlobals() })
+    held = Promise.reject(new Error('QUOTA'))
+    held.catch(() => {})
+    await expect(names(2)).rejects.toThrow('CONTENT_NOT_STORED')
+    expect([await count(), session.pendingCount, faults.mock.calls.length]).toEqual([2, 2, 1])
+    // The page closes right after something was shown
+    write = hold()
+    const last = await cas.put(new Uint8Array(5000).fill(3), [], 'public', { soon: true })
+    let closed = false
+    const closing = app.close().then(() => { closed = true })
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(closed).toBe(false)
+    write()
+    await closing
+    expect(await new ContentAddressedStore({ store: content }).get(last, 'public')).not.toBeNull()
   }, 60_000)
 
   it('reopens a live domain by digest, shares the first demand read and preserves a pinned cut across a write', async () => {

@@ -100,6 +100,8 @@ export class BatchCalls {
       return { kind: 'final', state, topicsRoot: root, cut, binding } as const
     })
     if (final.kind === 'pending') throw new Error(`SESSION_NOT_FINAL:${domain}:${final.reason}`)
+    // Its root goes out in what others are told of this state
+    await this.access.programs.options.cas.assertStored()
     const { kind: _, ...rest } = final
     return rest
   }

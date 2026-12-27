@@ -109,6 +109,7 @@ describe('programs a reducer runs', () => {
     const before = new Set(await env.store.keys(''))
     await env.table.resolve(env.request)
     expect(env.table.known(env.request)?.output).toEqual({ rejected })
+    await env.cas.assertStored() // it is known at once, and stored right after
     expect(await added(env.store, before)).toHaveLength(2) // the refusal and its reads
   })
 })

@@ -14,6 +14,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
 import { privateBelow } from './log-content-probe.js'
 import { declaredContent, sealedEntryContent } from './log-programs.js'
+import { assertNamedStored } from './log-result-nodes.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.js'
 import type { ApprovedSigner, Approver } from './log-approver.js'
@@ -121,6 +122,7 @@ export interface LogSessionAuthoringAccess {
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
   readonly claimed: LogSessionDerivationsAccess['claimed']
+  readonly claimFacts: LogSessionDerivationsAccess['claimFacts']
 }
 
 /**
@@ -395,14 +397,16 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     try {
       staged = await stageAuthored(session, domain, draft, { ...options, writing }, group)
       const origin = options.backdated ? null : staged.entry.head.at
-      const writer = session.outboxWriter
+      const writer = session.outboxWriter, cas = session.claimed.cas()
+      // Its programs run and its result shows meanwhile. But nobody hears of content that this device may not have a moment later
+      if (cas !== undefined) await assertNamedStored(cas, staged.entry)
       if (writer !== undefined) group.splice(0, group.length, ...group.map(item => ({ ...item, writer })))
       // Decided before it is stored: a mark missing there can never be given it later
       seqs = session.store?.putAuthored(group.map(item => session.writesUnsent(domain, item.entry) ? { ...item, row: { ...item.row, unsent: true } } : item), origin)
       await session.store?.flush()
     } catch (error) {
       if (group.length > 0) {
-        for (const item of group) { session.entries.drop(domain, item.factId); session.storing.delete(item.factId) }
+        for (const item of group) { session.entries.drop(domain, item.factId); session.storing.delete(item.factId); session.claimFacts.delete(item.factId) }
         await session.rebuildDomainEngine(domain)
       }
       throw error

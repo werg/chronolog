@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
 import {
   MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor, QuickJsSandbox,
@@ -51,8 +51,9 @@ function counting(sandbox: QuickJsSandbox): { readonly sandbox: ReducerSandbox; 
 }
 
 describe('chronolog:derive in a log session', () => {
-  it('an attester publishes what it ran for others, so a claims-only replica waits for it and then goes on', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  it('an attester publishes what it ran for others, so a claims-only replica waits for it and then goes on', async context => {
+    context.onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
     const quickjs = new QuickJsSandbox()
     try {
       const emulator = await cas.put(EMULATOR, [], 'public')
@@ -124,6 +125,38 @@ describe('chronolog:derive in a log session', () => {
 
       // What it already claimed is not claimed again
       expect(await attester.s.publishAttestations()).toBe(0)
+
+      // A result is shown before it is stored, and claimed only after: a claim names what every other device then asks this one for
+      let held: Promise<void> = Promise.resolve(), write = () => {}
+      const batch = store.conditionalBatch.bind(store), put = cas.put.bind(cas)
+      vi.spyOn(store, 'conditionalBatch').mockImplementation(async (...args) => { await held; return batch(...args) })
+      let next = () => new Promise<void>(resolve => { write = resolve })
+      vi.spyOn(cas, 'put').mockImplementation((bytes, links, partition, options) => {
+        if (options?.soon === true && !cas.storing) { held = next(); held.catch(() => {}) }
+        return put(bytes, links, partition, options)
+      })
+      await attester.s.syncWithHost()
+      const waits = attester.s.pendingCount
+      expect((await calc(attester.s, 7)).provisionalOutcome?.status).toBe('accepted')
+      let claims: number | null = null
+      const claiming = attester.s.publishAttestations().then(count => { claims = count })
+      await new Promise(resolve => setTimeout(resolve, 100))
+      expect([await out(attester.s), claims, attester.s.pendingCount]).toEqual([17, null, waits + 1])
+      write()
+      await claiming
+      expect([claims, attester.s.pendingCount]).toEqual([1, waits + 2])
+      // Where it can't be stored there is no claim. It follows once it can
+      const faults = vi.fn()
+      vi.stubGlobal('reportError', faults)
+      next = () => Promise.reject(new Error('QUOTA'))
+      expect((await calc(attester.s, 8)).provisionalOutcome?.status).toBe('accepted')
+      await expect(attester.s.publishAttestations()).rejects.toThrow('CONTENT_NOT_STORED')
+      expect([await out(attester.s), attester.s.pendingCount]).toEqual([18, waits + 3])
+      expect(faults).toHaveBeenCalled()
+      next = () => Promise.resolve()
+      held = Promise.resolve()
+      expect(await attester.s.publishAttestations()).toBe(1)
+      expect(attester.s.pendingCount).toBe(waits + 4)
     } finally {
       quickjs.dispose()
     }

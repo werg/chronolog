@@ -88,7 +88,8 @@ async function claimAll(session: LogSessionDerivationsAccess, runs: LogSessionDe
     const spec = session.domainSpecs.get(domain)
     if (spec === undefined) continue
     const label = domainLabel(spec)
-    const claimed = session.derivationClaims?.claims(a.keys.drvHash, label).some(c => c.signerHex === mine && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
+    // (One whose entry could not be stored is none)
+    const claimed = session.derivationClaims?.claims(a.keys.drvHash, label).some(c => c.signerHex === mine && session.claimFacts.has(c.factId) && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
     if (claimed) continue
     byDomain.set(domain, [...byDomain.get(domain) ?? [], ...await claimsFor(session, domain, [a], session.now(), factId)])
   }
@@ -96,7 +97,7 @@ async function claimAll(session: LogSessionDerivationsAccess, runs: LogSessionDe
   for (const [key, { domain, programRef, format }] of builds) {
     const spec = session.domainSpecs.get(domain)
     if (spec === undefined || domainLabel(spec) !== 'public') continue
-    if (session.derivationClaims?.claims(key, 'public').some(c => c.signerHex === mine && c.runtime === format && c.outputRoot === programRef) === true) continue
+    if (session.derivationClaims?.claims(key, 'public').some(c => c.signerHex === mine && session.claimFacts.has(c.factId) && c.runtime === format && c.outputRoot === programRef) === true) continue
     if (await claimable(session, domain, [parseCasRef(programRef)], session.claimAnySize ? Infinity : CLAIM_BUILD_BYTES, session.now()) === null) continue
     let notes = byDomain.get(domain)
     if (notes === undefined) byDomain.set(domain, notes = [])
