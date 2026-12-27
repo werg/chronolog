@@ -12,6 +12,7 @@
 
 - [Lifecycle of a write](authored-operation-set.md): what happens to a write on a page log, from authoring to a final outcome, with reactive views and checkpoints.
 - [Approvals](APPROVALS.md): what a log changes only when its owner agrees with a passkey, in a window that no page can reach.
+- [Apps with proofs](PROVABLE_APPS.md): an app in Lean that a log takes only with its proof, and a page where a command goes out only if its owner's words stood where somebody acted.
 - [Log templates](TEMPLATES.md): creating many page logs from one set of programs, and upgrading or freezing their bindings later.
 - [Forking](FORKS.md): local and settled forks of a page log, persistent child logs, and what a fork inherits.
 - [Going by another log](SHOWN.md): people from a team's log, a payment that counts elsewhere, and a page that follows a release line, with an example of each; then the exact form.

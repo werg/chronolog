@@ -3,6 +3,7 @@ import './lib/contain-tmp.ts'
 import { buildStandalonePackage, REPO_ROOT, type BuildStandaloneResult, type StandalonePackageSpec } from './lib/package-builder.ts'
 import { cargoNotices } from './lib/cargo-notices.ts'
 import { STANDALONE_PACKAGES } from './lib/packages.ts'
+import { UI_PACKAGE } from './lib/ui-package.ts'
 import { execFileSync } from 'node:child_process'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -322,6 +323,8 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       `)
     },
   },
+
+  ui: UI_PACKAGE,
 }
 
 const isMain = process.argv[1] !== undefined && join(process.argv[1]) === join(import.meta.filename)

@@ -88,6 +88,36 @@ describe('exact-byte CAS verification reuse', () => {
     expect(await new ContentAddressedStore({ store }).get(hash, 'private')).toEqual({ bytes: original, links: expectedLinks })
   })
 
+  // The store, its cache and the memo of verified bytes share one buffer for a node: what they give away and what they are given must not be it
+  it('hands out nodes that may be changed, and keeps its own as they were', async () => {
+    const store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store })
+    const texts = ['short', 'compressible '.repeat(400)], hashes: string[] = []
+    for (const text of texts) for (const partition of ['public', 'private'] as const) {
+      const encoded = encodeCasNode(utf8(`${partition} ${text}`)), hash = computeCasHash(utf8(`${partition} ${text}`))
+      hashes.push(hash)
+      if (text === 'short') await writer.putRaw(hash, encoded, partition)
+      else await writer.putManyVerified([{ hash, bytes: encoded, partition }])
+      encoded.fill(0) // what was given
+    }
+    const reads: readonly ((cas: ContentAddressedStore, hash: string) => Promise<Uint8Array>)[] = [
+      async (cas, hash) => (await cas.get(hash))!.bytes,
+      async (cas, hash) => (await cas.get(hash, 'any', { cache: false }))!.bytes,
+      async (cas, hash) => (await cas.getMany([hash]))[0]!.bytes,
+      async (cas, hash) => (await cas.getMany([hash], 'any', { cache: false }))[0]!.bytes,
+      async (cas, hash) => (await cas.getRaw(hash))!,
+      async (cas, hash) => (await cas.getRawMany([{ hash, partition: 'any' }]))[0]!,
+    ]
+    for (const cas of [writer, new ContentAddressedStore({ store })]) {
+      for (const hash of hashes) for (const read of reads) (await read(cas, hash)).fill(0)
+      for (const hash of hashes) {
+        const { bytes } = (await cas.get(hash))!
+        expect(computeCasHash(bytes)).toBe(hash)
+        expect(hashCasNode((await cas.getRaw(hash))!)).toBe(hash)
+        expect((await new ContentAddressedStore({ store }).get(hash))!.bytes).toEqual(bytes)
+      }
+    }
+  })
+
   it('still validates canonical structure after an exact hash match', async () => {
     const hashA = '11'.repeat(32), hashB = '22'.repeat(32)
     const unsorted = encodeCanonicalCbor([utf8('unordered links'), [hexToBytes(hashB), hexToBytes(hashA)]])

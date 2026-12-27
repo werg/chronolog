@@ -68,7 +68,7 @@ const openHere = async (app: LogApplicationSession, hashes: readonly string[]) =
 
 it('a package that a write names by its own hash runs for the members, and nobody else hears of it', async () => {
   const p = await boxPage(), { app } = p, made = await secret(app.cas, 'private')
-  const trial = await app.simulate({ updates: [{ topic: 'box', command: 'do', input: { install: made.ref } }], content: [made.hash] })
+  const trial = await app.simulate({ updates: [{ topic: 'box', command: 'do', input: { install: made.ref } }], content: [made.hash], states: ['box'] })
   expect(trial).toMatchObject({ outcomes: [{ outcome: 'accepted' }], states: { box: { tool: made.ref } } })
   expect(await say(p, app, { install: made.ref }, [made.hash])).toMatchObject({ outcome: 'accepted' })
   await p.settle(app)

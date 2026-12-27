@@ -153,6 +153,19 @@ export const WORKSPACE_PACKAGES: readonly WorkspacePackage[] = [
     evidenceDir: 'standalone/derivations',
   },
 
+  {
+    id: 'ui',
+    name: '@chronolog/ui',
+    dir: 'packages/ui',
+    manifest: 'packages/ui/package.json',
+    kind: 'standalone',
+    publishable: true,
+    coordinatedVersion: true,
+    slug: 'chronolog-ui',
+    artifactDir: 'artifacts/standalone/ui',
+    evidenceDir: 'standalone/ui',
+  },
+
   // Internal-only unpublished packages (bundled into peer-session / standalone archives)
   {
     id: 'authority',
@@ -219,7 +232,7 @@ export const WORKSPACE_PACKAGES: readonly WorkspacePackage[] = [
   },
 ]
 
-/** All packages published to npm (11 total). */
+/** All packages published to npm (12 total). */
 export const PUBLISHABLE_PACKAGES: readonly WorkspacePackage[] = WORKSPACE_PACKAGES.filter(pkg => pkg.publishable)
 
 /** Standalone building-block packages built by `tools/package-standalone.ts`. */

@@ -25,10 +25,13 @@ export interface StandalonePackageSpec {
   readonly workspacePackageJson: string
   readonly readmePath: string
   readonly entries: Readonly<Record<string, string>>
+  /** Of `entries`: files that the package loads by itself. They have no export. */
+  readonly innerEntries?: readonly string[]
   readonly binEntries?: Readonly<Record<string, string>>
   readonly bin?: Readonly<Record<string, string>>
   readonly portableEntries?: readonly string[]
   readonly platform?: Platform
+  /** `name/*` for a package of which paths are imported too. What is external is so in the types as well if `allowedTypeImports` has it. */
   readonly externals?: readonly string[]
   readonly dynamicExternals?: readonly string[]
   readonly allowedTypeImports?: readonly string[]
@@ -116,6 +119,8 @@ export async function buildStandalonePackage(
     absWorkingDir: REPO_ROOT,
     external: externalList,
     outExtension: { '.js': '.mjs' },
+    jsx: 'automatic',
+    loader: { '.css': 'text' },
     chunkNames: 'chunk-[name]-[hash]',
   })
 
@@ -160,8 +165,9 @@ export async function buildStandalonePackage(
         isNode || isAllowed,
         `${spec.name}: unexpected external import "${imp.path}"`,
       )
+      const dependency = imp.path.split('/').slice(0, imp.path.startsWith('@') ? 2 : 1).join('/')
       assert(
-        isNode || imp.path in (spec.dependencies ?? {}),
+        isNode || dependency in (spec.dependencies ?? {}) || dependency in (spec.peerDependencies ?? {}),
         `${spec.name}: external import "${imp.path}" is not a declared dependency`,
       )
       assert(
@@ -242,8 +248,9 @@ export async function buildStandalonePackage(
     files.set(relPath, content)
   }
   for (const [name, relSource] of Object.entries(spec.entries)) {
+    if (spec.innerEntries?.includes(name)) continue
     const typeTarget = relSource.replace(/\.ts$/u, '.js')
-    files.set(`dist/${name}.d.ts`, `export * from '../types/${typeTarget}';\n`)
+    files.set(`dist/${name}.d.ts`, `export * from '${'../'.repeat(name.split('/').length)}types/${typeTarget}';\n`)
   }
   for (const asset of assetEntries) {
     files.set(asset.dest, await readFile(join(REPO_ROOT, asset.src)))
@@ -258,8 +265,8 @@ export async function buildStandalonePackage(
   files.set('README.md', await readFile(join(REPO_ROOT, spec.readmePath)))
 
   const exportsMap = {
-    ...Object.fromEntries(Object.keys(spec.entries).map(name => [
-      name === 'index' ? '.' : `./${name}`,
+    ...Object.fromEntries(Object.keys(spec.entries).filter(name => !spec.innerEntries?.includes(name)).map(name => [
+      name === 'index' ? '.' : `./${name.replace(/\/index$/u, '')}`,
       { types: `./dist/${name}.d.ts`, import: `./dist/${name}.mjs` },
     ])),
     ...(spec.extraExports ?? {}),
@@ -284,9 +291,7 @@ export async function buildStandalonePackage(
       'LICENSE',
       'THIRD_PARTY_NOTICES.txt',
       'README.md',
-      'dist',
-      'types',
-      ...(assetEntries.length > 0 ? [...new Set(assetEntries.map(a => a.dest.split('/')[0]!))] : []),
+      ...new Set(['dist', 'types', ...assetEntries.map(a => a.dest.split('/')[0]!)]),
       'provenance.json',
     ],
     dependencies: spec.dependencies ?? {},
@@ -392,12 +397,13 @@ function emitSelfContainedDeclarations(
   const allowedTypeSet = new Set(allowedExternalTypes)
   const files = new Map<string, string>()
   const inputs = new Set<string>()
-  const result = compiler.emit(undefined, (path, content, _bom, _error, sourceFiles) => {
+  const write: ts.WriteFileCallback = (path, content, _bom, _error, sourceFiles) => {
     if (!path.endsWith('.d.ts')) return
     for (const file of sourceFiles ?? []) {
       inputs.add(relative(REPO_ROOT, file.fileName).replaceAll('\\', '/'))
     }
-    const rewritten = content.replace(/(['"])(@chronolog\/[^'"]+|chronolog-db)\1/gu, (_match, quote: string, name: string) => {
+    const rewritten = content.replace(/(['"])(@chronolog\/[^'"]+|chronolog-db)\1/gu, (match, quote: string, name: string) => {
+      if (allowedTypeSet.has(name)) return match
       const sourcePath = parsed.options.paths?.[name]?.[0]
       assert(sourcePath, `Missing declaration alias for "${name}"`)
       const destination = join(out, sourcePath.replace(/\.ts$/u, '.js'))
@@ -405,19 +411,28 @@ function emitSelfContainedDeclarations(
       if (!local.startsWith('.')) local = `./${local}`
       return `${quote}${local}${quote}`
     })
-    const imports = ts.preProcessFile(rewritten, true).importedFiles.map(value => value.fileName)
-    assert(
-      imports.every(name => name.startsWith('.') || allowedTypeSet.has(name)),
-      `Declarations must be self-contained: ${relative(REPO_ROOT, path)} -> ${imports.join(', ')}`,
-    )
     files.set(relative(packageRoot, path).replaceAll('\\', '/'), rewritten)
-  })
-  if (result.emitSkipped || result.diagnostics.length) {
-    throw new Error(ts.formatDiagnosticsWithColorAndContext(result.diagnostics, {
+  }
+  // An imported JSON file has no declarations, and TypeScript calls that a failure of the whole
+  const results = compiler.getSourceFiles().filter(file => !file.isDeclarationFile && !file.fileName.endsWith('.json')).map(file => compiler.emit(file, write))
+  const failures = results.flatMap(result => result.diagnostics)
+  if (failures.length || results.some(result => result.emitSkipped)) {
+    throw new Error(ts.formatDiagnosticsWithColorAndContext(failures, {
       getCurrentDirectory: () => REPO_ROOT,
       getCanonicalFileName: name => name,
       getNewLine: () => '\n',
     }) || 'Declaration emit failed')
   }
-  return { files, inputs: [...inputs] }
+  // What an allowed import brought along is that package's own
+  const foreign: string[] = [], reached = new Set<string>(), reach = (file: string): void => {
+    const content = files.get(file)
+    if (content === undefined || reached.has(file)) return
+    reached.add(file)
+    const imports = ts.preProcessFile(content, true).importedFiles.map(value => value.fileName)
+    foreign.push(...imports.filter(name => !name.startsWith('.') && !allowedTypeSet.has(name)).map(name => `${file} -> ${name}`))
+    for (const fileName of imports) if (fileName.startsWith('.')) reach(join(dirname(file), fileName).replaceAll('\\', '/').replace(/\.jsx?$/u, '.d.ts'))
+  }
+  for (const entry of entryPoints) reach(join('types', relative(REPO_ROOT, entry)).replaceAll('\\', '/').replace(/\.tsx?$/u, '.d.ts'))
+  assert(!foreign.length, `Declarations must be self-contained:\n${foreign.join('\n')}`)
+  return { files: new Map([...files].filter(([file]) => reached.has(file))), inputs: [...inputs] }
 }

@@ -56,12 +56,47 @@ const NODE: &[u8; 21] = b"\0\0\0\x10chronolog/cas/v1\0";
 /// What stands before a page's bytes: that, a list of two, and in it 4096 bytes. After the page comes [`PAGE_END`], the empty list of what it links to.
 pub const PAGE_HEAD: &[u8; 25] = b"\0\0\0\x10chronolog/cas/v1\0\x82\x59\x10\0";
 pub const PAGE_END: [u8; 1] = [0x80];
+/// Whether these are zeros only, 64 at a time: a proof has steps for each look.
+pub fn is_zero(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<8>();
+    let any = |some: &[[u8; 8]]| some.iter().fold(0, |all, w| all | u64::from_le_bytes(*w)) != 0;
+    let (eights, few) = words.as_chunks::<8>();
+    !eights.iter().any(|e| any(e)) && !any(few) && rest.iter().all(|b| *b == 0)
+}
 /// What a page hashes to, or a hole.
 pub fn page(hash: Hash, bytes: &[u8; PAGE]) -> Digest {
-    if bytes.iter().all(|b| *b == 0) {
+    if is_zero(bytes) {
         return HOLE;
     }
     hash(&[PAGE_HEAD, bytes, &PAGE_END])
+}
+
+/// In the message that a page is hashed as, its bytes begin at the second one of this word.
+pub const PAGE_AT: usize = PAGE_HEAD.len() / 8;
+/// How many words they and all after them take.
+pub const PAGE_WORDS: usize = PAGE / 8 + 1;
+/// Writes a page there, with what stands before and after it in its first and last word: copying it to an odd place takes ten times as long. The last word has the byte after which nothing of a
+/// message comes any more.
+pub fn put_page(to: &mut [u64; PAGE_WORDS], bytes: &[u8; PAGE]) {
+    let mut before = PAGE_HEAD[8 * PAGE_AT] as u64;
+    let (words, _) = bytes.as_chunks::<8>();
+    let (last, to) = to.split_last_mut().expect("a word");
+    let mut one = |to: &mut u64, from: &[u8; 8]| {
+        let word = u64::from_le_bytes(*from);
+        *to = before | word << 8;
+        before = word >> 56;
+    };
+    for (to, from) in to
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(words.as_chunks::<8>().0)
+    {
+        for i in 0..8 {
+            one(&mut to[i], &from[i]);
+        }
+    }
+    *last = before | (PAGE_END[0] as u64) << 8 | 0x80 << 16;
 }
 
 fn links(out: &mut Vec<u8>, all: &[Digest]) {

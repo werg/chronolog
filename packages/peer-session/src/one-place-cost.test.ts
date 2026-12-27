@@ -13,18 +13,18 @@ const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5), LIST = 'export 
 /** Every step with its requests in order, and the most bytes up and down, in hundreds. `COST=1` prints what they are now. */
 const COST: Readonly<Record<string, readonly [requests: string, up: number, down: number]>> = {
   'open the first time': ['boot getContent submitEntries submitEntries', 146, 224],
-  'write': ['submitEntries pullAfter pullAfter pullAfter', 102, 11],
-  'write in private': ['submitEntries pullAfter pullAfter pullAfter', 103, 11],
-  'sync with nothing new': ['pullAfter pullAfter pullAfter', 59, 7],
-  'let a device in': ['submitEntries', 41, 9],
+  'write': ['submitEntries newsSince pullAfter', 102, 8],
+  'write in private': ['submitEntries newsSince pullAfter', 103, 8],
+  'sync with nothing new': ['newsSince', 59, 3],
+  'let a device in': ['submitEntries', 41, 8],
   'that device opens': ['boot getContent submitEntries submitEntries', 166, 438],
-  'give it the keys': ['pullAfter pullAfter pullAfter lockboxPresence storeLockboxes', 188, 115],
-  'it reads': ['pullAfter pullAfter fetchLockbox boot pullAfter pullAfter', 118, 171],
-  'make an invitation': ['submitEntries', 60, 9],
-  'join with it': ['selfAdmit boot getContent pullAfter pullAfter fetchLockbox', 220, 765],
+  'give it the keys': ['newsSince pullAfter lockboxPresence storeLockboxes', 188, 115],
+  'it reads': ['newsSince fetchLockbox boot pullAfter', 118, 168],
+  'make an invitation': ['submitEntries', 60, 8],
+  'join with it': ['selfAdmit boot getContent newsSince fetchLockbox', 220, 756],
   'change a role': ['submitEntries lockboxPresence storeLockboxes', 170, 113],
-  'remove a device': ['submitEntries', 57, 9],
-  'open again': ['boot pullAfter pullAfter pullAfter lockboxPresence', 177, 77],
+  'remove a device': ['submitEntries', 57, 8],
+  'open again': ['boot pullAfter newsSince lockboxPresence', 177, 67],
 }
 
 it('opening, writing, letting in, joining and removing', async () => {
@@ -64,10 +64,10 @@ it('opening, writing, letting in, joining and removing', async () => {
   }
   const store = new MemoryBytesStore(), device = createLogIdentity(), guest = createLogIdentity()
   let a = await cost('open the first time', async () => { const app = await open(owner, store); app.session.setGroupKey(GROUP, KEY); await app.caughtUp(); return app })
-  // A write goes out by itself, and what it came to at the service is read with it: a sync after it would be the step after these
+  // A write goes out by itself, and what it came to at the service is read with it: a sync after it would be the step after these. Asked is only where something is new
   const write = async (topic: string) => {
     await a.write(topic, 'add', 'x'.repeat(500))
-    await vi.waitFor(() => { expect(calls.filter(c => c.method === 'pullAfter')).toHaveLength(3) }, { timeout: 10_000, interval: 5 })
+    await vi.waitFor(() => { expect(calls.filter(c => c.method === 'pullAfter')).toHaveLength(1) }, { timeout: 10_000, interval: 5 })
     await a.session.foldsHeld()
   }
   await cost('write', () => write('a'))

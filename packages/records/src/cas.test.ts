@@ -409,6 +409,28 @@ describe('ContentAddressedStore.hydrateTree retained bound', () => {
     expect(reader.cacheBytes).toBeLessThanOrEqual(8 * MiB)
   })
 
+  it('a store that is slow to answer is asked for four batches at once, and their nodes come in the order asked for', async () => {
+    const store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store })
+    const hashes = await Promise.all(Array.from({ length: 1000 }, (_, i) => writer.put(new TextEncoder().encode(`node ${i}`), [], 'public')))
+    let under = 0, most = 0, batches = 0
+    const slow = Object.assign(Object.create(store) as MemoryBytesStore, { getMany: async (keys: readonly string[]) => {
+      most = Math.max(most, under += 1)
+      // The first to be asked is the last to answer
+      await new Promise(resolve => setTimeout(resolve, 20 - 2 * batches++))
+      under -= 1
+      return Promise.all(keys.map(key => store.get(key)))
+    } })
+    const text = (nodes: readonly ({ readonly bytes: Uint8Array } | null)[]) => nodes.map(node => node === null ? null : new TextDecoder().decode(node.bytes))
+    const absent = 'f'.repeat(64), asked = [...hashes.slice(0, 500), absent, ...hashes.slice(500)]
+    const wanted = [...Array.from({ length: 500 }, (_, i) => `node ${i}`), null, ...Array.from({ length: 500 }, (_, i) => `node ${500 + i}`)]
+    expect(text(await new ContentAddressedStore({ store: slow }).getMany(asked, 'public'))).toEqual(wanted)
+    expect([batches, most]).toEqual([8, 4])
+    batches = 0
+    const stored = await new ContentAddressedStore({ store: slow }).getStoredMany(asked.map(hash => ({ hash, partition: 'public' as const })))
+    expect(stored.map(body => body !== null)).toEqual(wanted.map(node => node !== null))
+    expect([batches, most]).toEqual([8, 4])
+  })
+
   it('content deleted while a reader held it is not in the cache after it', async () => {
     const { reader, leaves, run } = await stored(4, 1024)
     const release = reader.retainReads({ wholeTrees: true })

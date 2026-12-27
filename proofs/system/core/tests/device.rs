@@ -31,6 +31,11 @@ fn an_answer_has_its_fields_in_their_order() {
     let fields = |names: [&str; 2]| Json::Object(vec![("value".into(), Json::Object(names.map(|name| (name.into(), Json::Null)).to_vec()))]);
     assert!(run(NAME, &args, |inv| inv.answers[0].1 = fields(["a", "b"])).unwrap().0.contains("{\"a\":null,\"b\":null}"));
     refused(NAME, &args, |inv| inv.answers[0].1 = fields(["b", "a"]), "WITNESS_FORGED");
+    // JavaScript lists numbers first, by what they are, wherever canonical text has them
+    for [first, second] in [["9", "10"], ["1", "$a"], ["4294967294", "4294967295"], ["1", "01"]] {
+        refused(NAME, &args, |inv| inv.answers[0].1 = fields([second, first]), "WITNESS_FORGED");
+        assert!(run(NAME, &args, |inv| inv.answers[0].1 = fields([first, second])).unwrap().0.contains(&format!("{{\"{first}\":null,\"{second}\":null}}")));
+    }
 }
 
 /// A prover hands over a text, and the program gets the bytes that the statement names: never the prover's own.
@@ -53,4 +58,12 @@ fn an_answer_is_its_canonical_text() {
         assert!(run(text).is_none_or(|other| other == honest), "{text}");
     }
     assert_ne!(run("{\"value\":{\"one\":2}}").unwrap(), honest);
+}
+
+/// A run in a private domain hears that the sealed content isn't there, while the domain itself would answer: the statement doesn't tell the two.
+#[test]
+fn sealed_content_is_no_answer_of_the_log() {
+    let ask = "w:{\"call\":\"log_query\",\"topic\":\"$content\"}\n";
+    let answers = |inv: &mut Invocation| inv.answers = vec![("[\"$content\",null]".into(), Json::Object(vec![("value".into(), Json::Str("sealed".into()))]))];
+    refused(NAME, &["/dev/chronolog", ask, "r:"], answers, "a question for sealed content");
 }

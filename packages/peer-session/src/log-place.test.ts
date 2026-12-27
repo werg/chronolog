@@ -10,7 +10,7 @@ import { createLog, createLogIdentity, LogService } from './log-session.js'
 const LIST = `export default {
   reduce(state, tx) {
     const items = state?.items ?? [];
-    if (tx.command === 'last') return { ok: true, keep: true, result: items.at(-1) ?? null };
+    if (tx.intent === 'last') return { ok: true, keep: true, result: items.at(-1) ?? null };
     return { ok: true, state: { items: [...items, tx.payload] } };
   },
   query(state) { return state?.items ?? []; },

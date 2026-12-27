@@ -470,7 +470,8 @@ describe('one signed read request serves for the log until it is five minutes ol
     for (let i = 0; i < 4; i++) await app.sync()
     expect(calls).toContain('boot')
     expect(new Set(shown.map(r => bytesToHex(r.signature))).size).toBe(1)
-    expect(shown.length).toBeGreaterThan(4)
+    // Each sync asks once for all domains
+    expect(shown.length).toBeGreaterThanOrEqual(4)
     const kept = textOf(await Promise.all((await store.keys('')).map(key => store.get(key))))
     for (const r of shown) expect(kept).not.toContain(bytesToHex(r.signature).slice(0, 64))
   })

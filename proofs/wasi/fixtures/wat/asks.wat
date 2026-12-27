@@ -1,0 +1,40 @@
+;; `asks <n>` asks the topic `t` `{"n":10000}` and the next n - 1, `asks 0 <n>` one string of n letters. Prints how long the answers were.
+(module
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "chronolog_proc" "log_query" (func $ask (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 18 18)
+  (data (i32.const 256) "t{\22n\22:00000}")
+  (func $digits (param $n i32) (param $at i32) (param $count i32)
+    (loop $next
+      (local.set $count (i32.sub (local.get $count) (i32.const 1)))
+      (i32.store8 (i32.add (local.get $at) (local.get $count)) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+      (local.set $n (i32.div_u (local.get $n) (i32.const 10)))
+      (br_if $next (local.get $count))))
+  (func $number (param $at i32) (result i32) (local $n i32) (local $c i32)
+    (loop $next
+      (if (local.tee $c (i32.load8_u (local.get $at))) (then
+        (local.set $n (i32.add (i32.mul (local.get $n) (i32.const 10)) (i32.sub (local.get $c) (i32.const 48))))
+        (local.set $at (i32.add (local.get $at) (i32.const 1)))
+        (br $next))))
+    (local.get $n))
+  (func (export "_start") (local $n i32) (local $i i32) (local $sum i32)
+    (drop (call $sizes (i32.const 0) (i32.const 4)))
+    (drop (call $args (i32.const 16) (i32.const 64)))
+    (local.set $n (call $number (i32.load (i32.const 20))))
+    (if (local.get $n)
+      (then (loop $next
+        (call $digits (i32.add (i32.const 10000) (local.get $i)) (i32.const 262) (i32.const 5))
+        (local.set $sum (i32.add (local.get $sum) (call $ask (i32.const 256) (i32.const 1) (i32.const 257) (i32.const 11) (i32.const 512) (i32.const 256))))
+        (br_if $next (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n)))))
+      (else
+        (local.set $n (call $number (i32.load (i32.const 24))))
+        (memory.fill (i32.const 65536) (i32.const 97) (i32.add (local.get $n) (i32.const 1)))
+        (i32.store8 (i32.const 65536) (i32.const 34))
+        (i32.store8 (i32.add (i32.const 65537) (local.get $n)) (i32.const 34))
+        (local.set $sum (call $ask (i32.const 256) (i32.const 1) (i32.const 65536) (i32.add (local.get $n) (i32.const 2)) (i32.const 512) (i32.const 256)))))
+    (call $digits (local.get $sum) (i32.const 1024) (i32.const 6))
+    (i32.store8 (i32.const 1030) (i32.const 10))
+    (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const 7))
+    (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 0)))))

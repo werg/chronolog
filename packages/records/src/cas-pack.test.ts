@@ -87,6 +87,33 @@ describe('CLPK v1 streaming CAS subgraph pack', () => {
     expect(received.map(n => n.hash)).toEqual([hashRoot, hashMid])
   })
 
+  it('reads and checks the next batch while one is taken, no more than that, and ends once all are taken', async () => {
+    // A root and 1023 leaves: four batches of 256 nodes
+    const leaves = Array.from({ length: 1023 }, (_, i) => utf8(`leaf ${i}`)), links = leaves.map(leaf => computeCasHash(leaf, [])).sort()
+    const top = encodeCasNode(utf8('top'), links), rootHash = computeCasHash(utf8('top'), links)
+    const frames = [top, ...leaves.map(leaf => encodeCasNode(leaf, []))].map(encodeCasPackFrame)
+    const decode = (onBatch: (nodes: readonly VerifiedPackNode[]) => Promise<void>) => {
+      let sent = 0
+      const parts = [CAS_PACK_MAGIC, ...frames, encodeCasPackEnd(true)]
+      const stream = new ReadableStream<Uint8Array>({ pull: c => { const part = parts[sent]; if (part === undefined) c.close(); else { sent++; c.enqueue(part) } } }, { highWaterMark: 0 })
+      return { ended: streamDecodeCasPack(stream, { rootHash, maxBytes: 1024 * 1024, maxNodes: 2000, maxNodeBytes: 64 * 1024, onBatch }), sent: () => sent }
+    }
+    const idle = () => new Promise(resolve => setTimeout(resolve, 50))
+    const taken: number[] = [], gates: (() => void)[] = []
+    let ended = false
+    const slow = decode(nodes => { taken.push(nodes.length); return new Promise(resolve => { gates.push(resolve) }) })
+    void slow.ended.then(() => { ended = true })
+    await idle()
+    // The first is being taken, the second is checked and waits, the third isn't read
+    expect([taken, slow.sent()]).toEqual([[256], 1 + 512])
+    for (let i = 0; i < 4; i++) { expect(ended).toBe(false); gates[i]!(); await idle() }
+    expect([taken, ended]).toEqual([[256, 256, 256, 256], true])
+    // One that cannot be taken ends it: whoever asked hears why, and gets no further batch
+    let calls = 0
+    await expect(decode(async () => { if (++calls === 2) throw new Error('store is full') }).ended).rejects.toThrow('store is full')
+    expect(calls).toBe(2)
+  })
+
   it('rejects tampered bytes, unlinked nodes, incomplete PACK_COMPLETE, truncation, and budget overflow', async () => {
     const opts = {
       rootHash: hashRoot,

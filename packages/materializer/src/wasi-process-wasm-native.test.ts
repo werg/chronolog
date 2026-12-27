@@ -37,8 +37,7 @@ async function certified(name: string, run: WasiProcessRun, o: { readonly cas?: 
   const cas = o.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() }), { program, receipt } = fixture(name)
   await putBlobDag(cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name.replace(/-(?:public|hidden).*/u, '')).module}`)), 'public')
   const by = program === undefined ? { engine: 'program', image: module(run) } as const : { engine: 'hidden-program', image: program } as const
-  // The native prover takes no proofs into a run, so its journal is the run's name alone
-  const proof = await putWasiProcessProof(cas, { profile: 'wasm-native/v1', ...by, receipt: o.receipt ?? receipt, run: { ...run, journal: run.stated.run }, ...(o.open === undefined ? {} : { open: o.open }) })
+  const proof = await putWasiProcessProof(cas, { profile: 'wasm-native/v1', ...by, receipt: o.receipt ?? receipt, run, ...(o.open === undefined ? {} : { open: o.open }) })
   return { cas, proof }
 }
 const table = (st: Awaited<ReturnType<typeof scenarioStore>>, proof: WasiProcessProof, rejected: unknown[] = []) => new DerivationTable({
@@ -111,7 +110,7 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     await expect(verifyWasiProcessProof(cas, { ...proof, by: WASI_PROCESS_REFERENCE_IMAGE_ID })).rejects.toThrow('WASI_PROCESS_REFERENCE_MISMATCH')
     // Without the program there is nothing to check a proof against
     const bare = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const lone = await putWasiProcessProof(bare, { profile: 'wasm-native/v1', engine: 'program', image: module(run), receipt: fixture('private-balance-public').receipt, run: { ...run, journal: run.stated.run } })
+    const lone = await putWasiProcessProof(bare, { profile: 'wasm-native/v1', engine: 'program', image: module(run), receipt: fixture('private-balance-public').receipt, run })
     await expect(verifyWasiProcessProof(bare, lone)).rejects.toThrow('MISSING_DEPENDENCY')
     // A bundle has all that a check needs
     expect(Object.keys((await wasiProcessProofBundle(cas, proof)).blobs).sort()).toEqual([proof.proof.receiptRef, proof.runRef, run.module].sort())

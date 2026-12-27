@@ -47,6 +47,7 @@ const STANDALONE_SLUGS: Readonly<Record<string, string>> = {
   'sqlite-cas': 'chronolog-db',
   materializer: '@chronolog/materializer',
   derivations: '@chronolog/derivations',
+  ui: '@chronolog/ui',
 }
 
 async function latestTarball(dir: string): Promise<string> {

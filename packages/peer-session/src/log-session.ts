@@ -227,6 +227,7 @@ import {
   type DerivationModule, commandsOf, commandTopics } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { MAX_WITHDRAWN_SEALINGS } from './authority-relations.js'
+import { SharedRequest } from './shared-request.js'
 import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow, bootFirstPage, bootFromHost, selfAdmit } from './log-session-authority.js'
 import type { LogSessionRecoveryAccess } from './log-session-recovery.js'
 import type { AuthorityHistoryAccess } from './authority-history.js'
@@ -830,6 +831,17 @@ interface PackFetched {
   readonly allHashes: readonly string[]
   readonly frontier: readonly string[]
 }
+/** Nodes of a pack that came and are stored: of how many bytes were new here, and what each holds and links. */
+interface PackArrived { readonly newBytes: number; readonly nodes: readonly { readonly hash: string; readonly size: number; readonly links: readonly string[] }[] }
+/** A pack on its way into `cas`. */
+interface PackComing { readonly cas: ContentAddressedStore; readonly host: LogServiceApi; readonly request: SharedRequest<PackFetched | null, PackArrived> }
+/** What a run computed, where it says so. */
+function fuelRun({ usage, output }: DerivationAnswer): number | undefined {
+  const used = usage ?? (output as { readonly usage?: UsageVector } | null)?.usage
+  return used === undefined ? undefined : computingFuel(meteredUsage(used), DEFAULT_COST_SCHEDULE)
+}
+/** How long changes to a fold are gathered before it is saved. */
+const SAVE_FOLD_MS = 1_000
 /** Packs that one read has under way at once: connections to a host over HTTP/1 are few, and other reads need theirs. */
 const PACKS_AT_ONCE = 3
 
@@ -1338,11 +1350,22 @@ export class LogSession {
   /** What the programs of these topics are expected to compute, by what they last did here or where it was claimed; 0 where nobody knows. */
   #expectedFuel(domain: string, topics: readonly string[]): number {
     const bound = new Set(this.bindings().filter(b => b.domain === domain && b.topics.some(topic => topics.includes(topic))).flatMap(b => bindingDerivations(b) ?? []))
-    for (const [fn, { usage, output }] of [...this.#latestAnswers].reverse()) {
-      const used = usage ?? (output as { readonly usage?: UsageVector } | null)?.usage
-      if (bound.has(fn) && used !== undefined) return computingFuel(meteredUsage(used), DEFAULT_COST_SCHEDULE)
+    for (const [fn, answer] of [...this.#latestAnswers].reverse()) {
+      const fuel = fuelRun(answer)
+      if (bound.has(fn) && fuel !== undefined) return fuel
     }
     return 0
+  }
+
+  /** What the runs of the last `entries` final entries of `domain` computed: what a device that starts before them computes again. Of those this device folded since it opened. */
+  tailFuel(domain: string, entries: number): number {
+    if (entries <= 0) return 0
+    let fuel = 0
+    for (const { factId } of (this.#settledHistory.get(domain) ?? []).slice(-entries)) for (const execKey of this.#factSteps.get(factId)?.keys() ?? []) {
+      const answer = this.#derivationAnswers.get(execKey)
+      if (answer !== undefined) fuel += fuelRun(answer) ?? 0
+    }
+    return fuel
   }
 
   /** Resolve pending steps whose time passed (`deferUnclaimedMs`), and those a lease acts on, on sync and when it passes. */
@@ -3948,25 +3971,42 @@ export class LogSession {
    * Stream and verify an entire immutable CAS subgraph rooted at `rootHash` via `GET /getBlob?...&t=pack&e=gzip`,
    * persisting only nodes not already held in `cas`, recording all verified hashes in `AtHost.holds`,
    * and returning `null` cleanly on 404/unsupported/corrupt streams so `#fetchNodesInto` falls back
-   * transparently to chunked `getContent` + peers.
+   * transparently to chunked `getContent` + peers. Whoever asks for the same root meanwhile takes part in the one request.
    */
-  async #tryFetchPackInto(
-    cas: ContentAddressedStore,
-    host: LogServiceApi,
-    rootHash: PublicName,
-    shown: ContentReadProgress | null,
-    progress?: {
-      readonly onBytes?: (bytes: number) => void
-      readonly signal?: AbortSignal
-    },
-  ): Promise<PackFetched | null> {
+  async #tryFetchPackInto(cas: ContentAddressedStore, host: LogServiceApi, rootHash: PublicName, shown: ContentReadProgress | null, progress?: NodeFetchOptions): Promise<PackFetched | null> {
     if (host.fetchBlob === undefined) return null
+    progress?.signal?.throwIfAborted()
+    // What comes into the device's store a branch over it reads too
+    const own = this.#modulePrograms?.options.cas, under = this.#packsComing.get(rootHash)
+    let coming = under
+    if (coming === undefined || coming.host !== host || coming.request.left || (coming.cas !== cas && coming.cas !== own)) {
+      const pack: PackComing = { cas, host, request: new SharedRequest((signal, tell) => this.#fetchPack(cas, host, rootHash, signal, tell)
+        .finally(() => { if (this.#packsComing.get(rootHash) === pack) this.#packsComing.delete(rootHash) })) }
+      coming = pack
+      if (under === undefined || under.request.left || cas === own) this.#packsComing.set(rootHash, pack)
+    }
+    const arrived = coming.request.join(progress?.signal, ({ newBytes, nodes }) => {
+      for (const node of nodes) shown?.node(node.hash, node.size, node.links, true)
+      if (newBytes > 0) progress?.onBytes?.(newBytes)
+      shown?.flush()
+    })
+    if (progress?.idle === true) return arrived
+    // Somebody waits for it: what is only fetched ahead steps aside, unless it is this very pack
+    this.#demandReads++
+    this.#idle?.preempt()
+    try { return await arrived } finally { if (--this.#demandReads === 0) this.#idle?.poke() }
+  }
+
+  /** The packs on their way, by root. */
+  readonly #packsComing = new Map<string, PackComing>()
+
+  async #fetchPack(cas: ContentAddressedStore, host: LogServiceApi, rootHash: PublicName, signal: AbortSignal, tell: (arrived: PackArrived) => void): Promise<PackFetched | null> {
     const canGunzip = typeof DecompressionStream === 'function'
     try {
-      const response = await host.fetchBlob(this.#unnamed.has(rootHash) && this.#at.givesContent ? null : this.logId, rootHash, {
+      const response = await host.fetchBlob!(this.#unnamed.has(rootHash) && this.#at.givesContent ? null : this.logId, rootHash, {
         mediaType: 'pack',
         ...(canGunzip ? { encoding: 'gzip' as const } : {}),
-        ...(progress?.signal !== undefined ? { signal: progress.signal } : {}),
+        signal,
       })
       if (response === null) return null
       const isGzip = response.headers.get(CAS_BLOB_ENCODING_HEADER) === 'gzip'
@@ -3985,26 +4025,26 @@ export class LogSession {
         maxBytes: 64 * 1024 * 1024,
         maxNodes: 32_768,
         maxNodeBytes: cas.maxChunkBytes + 65_536,
-        ...(progress?.signal !== undefined ? { signal: progress.signal } : {}),
+        signal,
         onBatch: async batch => {
           const existing = await cas.getMany(batch.map(n => n.hash), 'public', { view: true })
           const fresh: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
-          let freshBytes = 0
+          const nodes: PackArrived['nodes'][number][] = []
+          let newBytes = 0
           for (let i = 0; i < batch.length; i++) {
             const node = batch[i]!
             this.#at.holds.add(node.hash)
             this.#unnamed.learn(node.hash, node.links)
             if (existing[i] !== null) continue
             fresh.push({ hash: node.hash, bytes: node.encoded, partition: 'public' })
-            freshBytes += node.encoded.byteLength
-            shown?.node(node.hash, node.payloadBytes, node.links, true)
+            newBytes += node.encoded.byteLength
+            nodes.push({ hash: node.hash, size: node.payloadBytes, links: node.links })
           }
           if (fresh.length > 0) {
             await cas.putManyVerified(fresh)
             fetchedCount += fresh.length
-            progress?.onBytes?.(freshBytes)
           }
-          shown?.flush()
+          tell({ newBytes, nodes })
         },
       })
       return {
@@ -4014,7 +4054,7 @@ export class LogSession {
         frontier: decoded.frontier,
       }
     } catch (err) {
-      if (progress?.signal?.aborted === true) throw err
+      if (signal.aborted) throw err
       return null
     }
   }
@@ -4407,6 +4447,9 @@ export class LogSession {
           }
         }
         if (missing.size > 0 && progress?.bestEffort !== true) {
+          // One that nobody has takes nothing from the others that came
+          await keep(nodes)
+          stored()
           // Set by the workers above, which flow analysis does not see
           const failure = hostError as Error | null
           if (failure !== null) throw failure
@@ -4648,7 +4691,7 @@ export class LogSession {
   contentAbsent(hash: string): boolean { return this.#contentAbsent.has(hash) }
 
   /** Content requests in flight, by node: a second reader of a node waits for the first one's answer. */
-  readonly #contentInFlight = new Map<string, Promise<ContentAnswer>>()
+  readonly #contentInFlight = new Map<string, SharedRequest<ContentAnswer>>()
 
   /**
    * Ask the log for `hashes`, sharing the requests already in flight for any of them: concurrent
@@ -4663,42 +4706,45 @@ export class LogSession {
     const host = this.host
     if (host === null) return Promise.reject(new Error('SESSION_NO_HOST'))
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
-    const joined = new Set<Promise<ContentAnswer>>()
+    const joined = new Set<SharedRequest<ContentAnswer>>()
     const fresh: PublicName[] = []
     for (const h of hashes) {
       const inFlight = this.#contentInFlight.get(h)
-      if (inFlight !== undefined) joined.add(inFlight)
+      if (inFlight?.left === false) joined.add(inFlight)
       else if (!fresh.includes(h)) fresh.push(h)
     }
-    let own: Promise<ContentAnswer> | null = null
+    let own: SharedRequest<ContentAnswer> | null = null
     if (fresh.length > 0) {
       // Idle fetches stay registered in `#contentInFlight` without mid-flight HTTP abort so a
       // foreground fold/run that needs the same hash joins the in-flight request instead of
       // fetching it twice; serial concurrency=1 and 8-hash slices ensure at most one small
       // request is ever in flight when preempted.
-      const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(!idle && signal !== undefined ? { signal } : {}) }
-      if (idle) this.#idleRequests.add(options)
-      const request = this.#askContent(host, fresh, options).then(answer => {
-        // What a host leaves out is asked for again: one that leaves out everything would be asked forever
-        if (answer.nodes.length === 0 && answer.absent.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
-        this.#contentHeard(answer)
-        for (const n of answer.nodes) {
-          if (n.partition === 'public') this.#at.holds.add(n.hash)
-        }
-        return answer
+      const mayLeave = !idle && signal !== undefined
+      const request = new SharedRequest<ContentAnswer>(async stop => {
+        const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(mayLeave ? { signal: stop } : {}) }
+        if (idle) this.#idleRequests.add(options)
+        try {
+          const answer = await this.#askContent(host, fresh, options)
+          // What a host leaves out is asked for again: one that leaves out everything would be asked forever
+          if (answer.nodes.length === 0 && answer.absent.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
+          this.#contentHeard(answer)
+          for (const n of answer.nodes) {
+            if (n.partition === 'public') this.#at.holds.add(n.hash)
+          }
+          const came = new Set<string>(untilStored === undefined ? [] : answer.nodes.map(n => n.hash))
+          done(fresh.filter(h => !came.has(h)))
+          untilStored?.(() => { done(fresh) })
+          return answer
+        } catch (error) { done(fresh); throw error }
       })
+      const done = (of: readonly string[]) => { for (const h of of) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
       own = request
       for (const h of fresh) this.#contentInFlight.set(h, request)
-      const done = (of: readonly string[]) => { for (const h of of) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
-      request.then(({ nodes }) => {
-        if (untilStored === undefined) return done(fresh)
-        const came = new Set<string>(nodes.map(n => n.hash))
-        done(fresh.filter(h => !came.has(h)))
-        untilStored(() => done(fresh))
-      }, () => done(fresh))
     }
-    if (joined.size === 0) return own!
-    return Promise.all([own ?? Promise.resolve(null), ...joined]).then(([mine, ...others]) => {
+    // An idle fetch lets its request go on, for whoever needs the same: they are small, and one at a time
+    const wait = (request: SharedRequest<ContentAnswer>): Promise<ContentAnswer> => request.join(idle ? undefined : signal)
+    if (joined.size === 0) return wait(own!)
+    return Promise.all([own === null ? null : wait(own), ...[...joined].map(wait)]).then(([mine, ...others]) => {
       const wanted = new Set<string>(hashes)
       const seen = new Set<string>()
       const keep = (n: ContentAnswer['nodes'][number]) => !seen.has(n.hash) && seen.add(n.hash) !== undefined
@@ -7936,18 +7982,19 @@ export class LogSession {
     while (at.unsure && host !== null && at.restored === null) {
       at.unsure = false
       const reached: Record<string, DomainReached> = {}
-      let reader: LogReader = {}
+      let read: string | undefined
       for (const [domain, entries] of at.cursors) {
         const tip = at.tips.get(domain)
-        if (at.atEnd.has(domain) || this.#heldForCheckpoint.has(domain) || (tip === undefined && this.#laneSegments(domain) !== null)) continue
+        // Where this device handed something in there is something past its cursor: that is read without asking
+        if (at.atEnd.has(domain) || at.handedIn.has(domain) || this.#heldForCheckpoint.has(domain) || (tip === undefined && this.#laneSegments(domain) !== null)) continue
         reached[domain] = { entries, votes: at.voteCursors.get(domain) ?? '', ...(tip == null ? {} : { head: tip.head }) }
-        if (reader.reader === undefined) reader = this.#reader(domain)
+        if (this.#reader(domain).reader !== undefined) read = domain
         // What is said of it from here on counts, the answer may be older
         at.atEnd.add(domain)
       }
       if (Object.keys(reached).length === 0) return
       // Without an answer each domain is asked, and says why
-      try { for (const domain of await this.#withHostClock(() => host.newsSince(this.logId, reached, reader))) at.atEnd.delete(domain) } catch (error) {
+      try { for (const domain of await this.#withHostClock(() => host.newsSince(this.logId, reached, read === undefined ? {} : this.#reader(read)))) at.atEnd.delete(domain) } catch (error) {
         throwHostFault(error)
         at.atEnd.clear()
       }
@@ -12021,11 +12068,11 @@ export class LogSession {
     return { settled, applied, ...(live !== undefined ? { live } : {}) }
   }
 
-  /** Save this domain's fold shortly (`#saveFolds`): a rebuild or a write changed it. */
-  #captureFold(domain: string): void {
+  /** Save this domain's fold shortly (`#saveFolds`): a rebuild or a write changed it. The longer it `took`, the sooner: a page that ends before folds it again. */
+  #captureFold(domain: string, tookMs = 0): void {
     if (this.#store === null || this.#authorityView === null) return
     this.#foldCaptures.add(domain)
-    this.#due.in('save', 1_000, () => { this.#saveFolds() })
+    this.#due.in('save', Math.max(0, SAVE_FOLD_MS - tookMs), () => { this.#saveFolds() })
   }
 
   /**
@@ -12041,8 +12088,11 @@ export class LogSession {
       if (cas?.storing === true) {
         // It names results that are shown already and still being stored. If the page ends before, they are computed again
         const storing = cas.stored().then(whole => {
-          if (whole) this.#captureFold(domain)
-          else { perfCount('session.fold-snapshot.content-missing'); this.#noteUnsaved(domain, 'CONTENT_NOT_STORED') }
+          if (whole) {
+            this.#foldCaptures.add(domain)
+            // It waited already. One that closes saves them itself
+            if (this.#closing === null) this.#saveFolds()
+          } else { perfCount('session.fold-snapshot.content-missing'); this.#noteUnsaved(domain, 'CONTENT_NOT_STORED') }
         }).finally(() => { this.#placing.delete(storing) })
         this.#placing.add(storing)
         continue
@@ -13060,6 +13110,7 @@ export class LogSession {
     }
     this.#folding.add(domain)
     this.#idle?.preempt('all', 'finish')
+    const beganMs = performance.now()
     try {
       const final = rows.slice(0, finalCount)
       const fresh = async () => {
@@ -13187,7 +13238,7 @@ export class LogSession {
         this.#engines.set(domain, going.engine)
         this.#keepLive(domain, going.engine, going.items.slice(0, going.committed), copies, settled, going)
         this.#tailOf(domain).only(new Set(going.items.slice(settled.applied).map(r => r.id)))
-        this.#captureFold(domain)
+        this.#captureFold(domain, performance.now() - beganMs)
         const known = this.#entries.known.get(domain)!
         this.#shownFolds.set(domain, { decided, settled: records, settledCount: settled.applied, provisional: going.items.slice(finalCount, going.committed).flatMap(r => known.get(r.id) ?? []) })
         if (going.items.length === rows.length) this.#rest(domain, this.#entries.known.get(domain)!.size, settled.applied, decided)

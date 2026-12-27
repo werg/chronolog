@@ -16,6 +16,7 @@
     "noImplicitOverride": true,
     "useUnknownInCatchVariables": true,
     "verbatimModuleSyntax": true,
+    "jsx": "react-jsx",
     "esModuleInterop": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
@@ -293,6 +294,9 @@
       ],
       "@chronolog/verify/lean": [
         "./packages/verify/src/lean.ts"
+      ],
+      "@chronolog/verify/lean-checkers": [
+        "./packages/verify/src/lean-checkers.ts"
       ]
     }
   }

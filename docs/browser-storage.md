@@ -6,7 +6,7 @@ A browser profile keeps its records in one IndexedDB database, and the pictures 
 
 | Database | Contents | Opened by |
 | --- | --- | --- |
-| `chronolog-data:<name>` | `IndexedDbBytesStore`: values, an atomic delta changelog, and per-tab changelog cursors | `IndexedDbBytesStore.open(name)` |
+| `chronolog-data:<name>` | `IndexedDbBytesStore`: values, and how many writes touched content bodies (it empties the read caches of other tabs) | `IndexedDbBytesStore.open(name)` |
 | `chronolog-views:<name>` | Per log and account, answers to the queries the page asked first ([Pictures](ARCHITECTURE.md#pictures)) | `openPictures({ profileId, logId, account })` |
 
 `wipeBrowserProfile(name)` deletes both, with or without a session open. Open Chronolog connections close themselves on the deletion.
@@ -19,10 +19,9 @@ Every value is wrapped in a bounded, checksummed record envelope. Writes default
 
 Each tab runs its own dedicated Worker over the shared databases (`connectTabWorkerOwner` on the page, `serveTabWorkerOwner` in the Worker):
 
-1. A Worker that writes facts appends to the record store's changelog and broadcasts `facts-updated` on a `BroadcastChannel`. It does not rebroadcast facts it ingested from the store itself; those carry the source tag `FACTS_SOURCE_STORE`.
-2. Sibling Workers react by calling `session.syncFromStore()`, which reads changelog entries after their own cursor (`readChangesSince`) and merges them. Syncs coalesce: at most one runs and one is queued.
-3. The changelog is pruned on every read. Entries that every live tab has acknowledged are deleted, and at most `changelogWindow` entries (default 65,536) are kept behind the latest sequence number. A tab whose cursor fell below the pruned floor (window overflow, or a tab frozen longer than `cursorTtlMs`, default 24 h) receives `reset: true` and rescans the store.
-4. Networking is per tab. Every tab's Worker runs its own host sync and peer links under the shared device key; there is no network leader and no follower state. The embedding gives each tab its own connection instance, so a host or peer sees several tabs of one device as several ordinary connections. Facts one tab stores reach its siblings through the store, as above.
+1. A Worker that stored facts broadcasts `facts-updated` on a `BroadcastChannel`. It does not rebroadcast facts it ingested from the store itself; those carry the source tag `FACTS_SOURCE_STORE`.
+2. Sibling Workers react by calling `session.syncFromStore()`, which reads what each domain's store holds after the checkpoint this session stands on, and merges it. Syncs coalesce: at most one runs and one is queued.
+3. Networking is per tab. Every tab's Worker runs its own host sync and peer links under the shared device key; there is no network leader and no follower state. The embedding gives each tab its own connection instance, so a host or peer sees several tabs of one device as several ordinary connections. Facts one tab stores reach its siblings through the store, as above.
 
 `connectTabWorkerOwner` never requests persistent storage; call `requestPersistentStorage()` on app install or the first undeliverable write, and read `persistentStorageState()` for diagnostics. It starts optional tab-side services through `onWorker` before the Worker boots, and on a non-persisted `pagehide` closes those services and retires the Worker (`pagehide: 'retire'`, the default). A document that starts the Worker itself (so its module loads during the page's own boot) passes it as `worker` (also on `createTabWorkerIdentity`); the attachment then boots and terminates that Worker instead of constructing one from `workerUrl`.
 

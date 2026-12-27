@@ -16,5 +16,8 @@ export {
   compareBytes,
   equalBytes,
   principalOf,
+  compileWasm,
+  compileWasmSync,
+  instantiateWasm,
 } from '@chronolog/canonical'
 export type { CborValue, CborMapKey, DecodeLimits, KeyHex, PrincipalId } from '@chronolog/canonical'

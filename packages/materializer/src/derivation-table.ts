@@ -1138,9 +1138,8 @@ export class DerivationTable implements DeriveHost {
     const partition = this.partition
     const readPart = this.#readPartition
     const unheld = async (hashes: Iterable<string>): Promise<string[]> => {
-      const out: string[] = []
-      for (const h of new Set(hashes)) if ((await cas.get(h, readPart)) === null) out.push(h)
-      return out
+      const named = [...new Set(hashes)], held = await cas.getMany(named, readPart, { view: true })
+      return named.filter((_, i) => held[i] === null)
     }
     const program = async (): Promise<void> => {
       const progHash = parseCasRef(d.program)
@@ -1647,8 +1646,7 @@ export class DerivationTable implements DeriveHost {
       const h = CAS_REF.exec(r)?.[1]
       return h !== undefined && !this.#hintsRead.has(h) ? [h] : []
     }).slice(0, HOT_PAGES_NODES_PER_RUN)
-    const absent: string[] = []
-    for (const h of unread) if (await this.#options.cas.get(h, partition) === null) absent.push(h)
+    const here = await this.#options.cas.getMany(unread, partition, { view: true }), absent = unread.filter((_, i) => here[i] === null)
     if (absent.length > 0) await fetch(absent).catch(() => {})
     for (const h of unread) {
       remember(this.#hintsRead, h, true)
