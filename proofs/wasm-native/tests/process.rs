@@ -247,6 +247,19 @@ fn files_are_those_under_the_root() {
     }
 }
 
+/// The system has 32 bits for a size, and the runtime 64: neither a place past 4 GiB nor a sum that is as large is cut off there.
+#[test]
+fn sizes_past_4_gib_are_the_runtimes() {
+    let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
+    let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
+    for name in ["shared-from-4-gib", "far-sums", "folder-of-a-child"] {
+        let (module, of) = case(name);
+        let (_, said) = stated::run_process(&program(&module, &of), &module, of, MOST).unwrap();
+        let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["journal"].as_str().unwrap();
+        assert_eq!(said.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
+    }
+}
+
 /// The limit may be as large as the rules let it be: only what was used has to fit into the time.
 #[test]
 fn a_limit_may_be_beyond_what_the_time_holds() {

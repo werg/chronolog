@@ -3063,6 +3063,6 @@ pub fn output(shown: &Shown, which: usize) -> Vec<u8> {
     let mut out: Vec<u8> = (0..n.div_ceil(8))
         .flat_map(|i| find(SHOWN_OUTPUT[which] + i).to_le_bytes())
         .collect();
-    out.truncate(n as usize);
+    out.truncate(usize::try_from(n).expect("what is shown fits into memory"));
     out
 }

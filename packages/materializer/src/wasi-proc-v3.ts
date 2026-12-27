@@ -2460,6 +2460,11 @@ interface ProcessLaunch {
   readonly cwd: string
 }
 
+/** A program that is given no `PWD` has its folder there, and hands it on like one that it was given: a proof's statement can't tell the two apart. */
+function startingIn(cwd: string, env: ProcessLaunch['env']): Pick<ProcessLaunch, 'cwd' | 'env'> {
+  return { cwd, env: { PWD: cwd, ...env } }
+}
+
 /** What a process has besides its memory. A fork starts with a copy. */
 interface ProcessState {
   readonly table: ExtDescriptors<OpenFd>
@@ -2616,7 +2621,7 @@ function buildProcessHost(
     }) as ChronologDeviceAnswer
   }
 
-  const envList = Object.entries({ PWD: invocation.cwd, ...invocation.env })
+  const envList = Object.entries(invocation.env)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${k}=${v}`)
   const argBytes = invocation.args.map(a => utf8(a))
@@ -3347,7 +3352,7 @@ function buildProcessHost(
       shared.stacked.push(frameUnits)
       try {
         ended = finishNow(runJob(shared, childExec, {
-          args: childArgs, env: { ...childExec.defaults, ...baseEnv }, cwd: typeof req.cwd === 'string' ? guestString(req.cwd) : invocation.cwd, stdin: childStdin,
+          args: childArgs, ...startingIn(typeof req.cwd === 'string' ? guestString(req.cwd) : invocation.cwd, { ...childExec.defaults, ...baseEnv }), stdin: childStdin,
         }, level + 1, budget, leastFuel(childExec.maxFuel, maxFuel)))
       } finally {
         shared.stacked.pop()
@@ -3578,7 +3583,7 @@ function* runJob(
           if (typeof started === 'number') return started
           if (started.mod.stoppable === undefined && stackFull(shared)) return ERRNO_AGAIN
           host.started()
-          const launch = { args, env: { ...started.defaults, ...(options.env ?? given.env) }, cwd: options.cwd ?? given.cwd }
+          const launch = { args, ...startingIn(options.cwd ?? given.cwd, { ...started.defaults, ...(options.env ?? given.env) }) }
           const its = within(budget, leastFuel(started.maxFuel, options.maxFuel))
           if (replaces) {
             turn.replacement = { program: started, launch, budget: its, table: child }
@@ -4573,13 +4578,13 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0], 'root')
-          const variables = { ...exec.defaults, ...env }
+          const variables = startingIn(cwd, { ...exec.defaults, ...env }).env
           shared.superuser = variables.UID === '0'
           for (const hash of contentResourceHashes([args, Object.values(variables), Object.values(effectivePackages)])) admittedCas.add(hash)
           let res: JobEnd
           try {
             // The root program and those the top of the job starts are compiled before they run, not by stopping the run
-            const job = runJob(shared, exec, { args, env: variables, cwd, stdin }, 0, RUN_BUDGET, exec.maxFuel)
+            const job = runJob(shared, exec, { args, cwd, env: variables, stdin }, 0, RUN_BUDGET, exec.maxFuel)
             let step = job.next()
             for (; step.done !== true; step = job.next()) await (step.value instanceof Promise ? step.value : compileV3Async(step.value))
             res = step.value

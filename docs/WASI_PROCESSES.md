@@ -47,7 +47,7 @@ The descriptor links its program, so whoever keeps the descriptor keeps the code
 | Input | Meaning |
 | --- | --- |
 | `args` | The complete argv, including argv[0]. |
-| `env` | The complete environment. Nothing is inherited, except what a package sets for its program. `PWD` is always the start directory. |
+| `env` | The complete environment. Nothing is inherited, except what a package sets for its program. `PWD` is the start directory if none is given, and a child without an environment of its own inherits it as it is, wherever it starts. |
 | `cwd` | The absolute directory the program starts in, `/mnt` if left out. |
 | `stdin`, `stdinBase64` or `stdinRef` | Standard input: text, bytes, or a blob in the content store (`cas:sha256-…`, for example `chronolog:cas.put`'s or an earlier run's `stdoutRef`), at most 4 MiB. `stdinRef` goes before `stdinBase64`, and that before `stdin`. |
 | `timeMs` | What the clock shows, 0 if left out: `tx.clockMs`, see [below](#a-run-that-takes-long). |
