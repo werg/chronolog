@@ -1881,7 +1881,7 @@ impl Passes for Program {
                     debug_assert_eq!(head.len(), 6);
                     row!(class, i.c, due);
                     later += k2;
-                    let turns = rows[class].len() / (6 + 3 + 2);
+                    let turns = rows[class].len() / (6 + 3 + 2) - 1;
                     if (later >= due[0]) != (lie == Some(Lie::Turn(turns))) {
                         next ^= k1 as u32;
                     }
