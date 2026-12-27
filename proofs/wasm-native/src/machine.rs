@@ -1791,10 +1791,16 @@ impl Resting {
     }
 }
 impl State {
+    /// From which cell to which nobody opens any, as the program's own lines say, in order.
+    fn at_rest(&self) -> Vec<[u64; 2]> {
+        let rows = self.rests.chunks(Resting::ROW);
+        let mut all: Vec<_> = rows.map(|r| [r[Resting::FIRST], r[Resting::LAST]]).collect();
+        all.sort_unstable();
+        all
+    }
     /// Pages of 4 KiB, by their first cells, in which a cell was used though the program's own lines say that nobody opens it.
     fn opened_at_rest(&self) -> std::collections::BTreeSet<u64> {
-        let mut ranges: Vec<[u64; 2]> = self.rests.chunks(Resting::ROW).map(|r| [r[Resting::FIRST], r[Resting::LAST]]).collect();
-        ranges.sort_unstable();
+        let ranges = self.at_rest();
         let mut out = std::collections::BTreeSet::new();
         for (n, place) in self.m.places.iter().filter(|_| !ranges.is_empty()) {
             let first = n * BLOCK as u64;
@@ -2524,7 +2530,11 @@ impl Passes for Program {
             let logs = vec![None; N_CHIPS];
             return Ok((Run { shown, claims, steps, fuel, rows, long: None, logs, end: state.into() }, wanted));
         }
-        if lie != Some(Lie::Opened) && !state.opened_at_rest().is_empty() {
+        // A cell of the image is opened whether anybody uses it or not
+        let ranges = state.at_rest();
+        let rests = |at: u64| ranges[..ranges.partition_point(|r| r[0] <= at)].last().is_some_and(|r| at <= r[1]);
+        let opened = || !state.opened_at_rest().is_empty() || self.image(input).iter().any(|(at, _)| rests(*at));
+        if lie != Some(Lie::Opened) && !state.rests.is_empty() && opened() {
             return Err(Stop::Trap("a cell is opened that nobody was to open".into()));
         }
         past.flush(&mut state);

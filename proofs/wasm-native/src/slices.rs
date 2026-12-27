@@ -63,9 +63,9 @@ impl Nodes for Tree {
 impl Kept {
     /// Its memory as the runtime's tree.
     pub fn pages(&self) -> Pages {
-        self.tree().0
+        self.tree().expect("pages in order").0
     }
-    fn tree(&self) -> (Pages, Tree) {
+    fn tree(&self) -> Result<(Pages, Tree), Error> {
         let page = |(number, bytes): (&u32, &Vec<u8>)| Page {
             number: *number,
             was: HOLE,
@@ -79,7 +79,7 @@ impl Kept {
         let bytes = self.memory_pages as u64 * 65536;
         let mut tree = Tree::default();
         let pages = state::follow(sha256, &nothing, bytes, &all, &mut tree);
-        (pages.expect("pages in order"), tree)
+        Ok((pages.map_err(|e| format!("no memory: {e:?}"))?, tree))
     }
 
     /// What the runtime calls its memory.
@@ -127,7 +127,7 @@ fn sized(out: &mut Vec<u8>, bytes: &[u8]) {
     padded(out, bytes);
 }
 /// What the system reads (`seal/system/src/slices.rs`). `of`: the invocation. `looked`: which pages of the memory it brings along, or has to look at after the slice.
-fn asked(of: &[u8], slice: &Slice, looked: &BTreeSet<u32>) -> Vec<u8> {
+fn asked(of: &[u8], slice: &Slice, looked: &BTreeSet<u32>) -> Result<Vec<u8>, Error> {
     let mut out = vec![];
     sized(&mut out, of);
     out.extend(slice.quantum.to_le_bytes());
@@ -136,7 +136,7 @@ fn asked(of: &[u8], slice: &Slice, looked: &BTreeSet<u32>) -> Vec<u8> {
         out.extend(0u64.to_le_bytes());
         out.extend((looked.len() as u64).to_le_bytes());
         looked.iter().for_each(|n| out.extend(((*n as u64) << 1).to_le_bytes()));
-        return out;
+        return Ok(out);
     };
     out.extend(1u64.to_le_bytes());
     out.extend(was.salt);
@@ -145,7 +145,7 @@ fn asked(of: &[u8], slice: &Slice, looked: &BTreeSet<u32>) -> Vec<u8> {
     }
     sized(&mut out, &was.frames);
     sized(&mut out, &was.globals);
-    let (memory, mut tree) = was.tree();
+    let (memory, mut tree) = was.tree()?;
     out.extend(memory.bytes.to_le_bytes());
     out.extend(memory.root);
     out.extend((looked.len() as u64).to_le_bytes());
@@ -161,9 +161,9 @@ fn asked(of: &[u8], slice: &Slice, looked: &BTreeSet<u32>) -> Vec<u8> {
     }
     // How far the memory grows makes no difference to which nodes of the tree before are asked for
     let least = looked.last().map_or(0, |n| (*n as u64 + 1) * PAGE as u64);
-    state::follow(sha256, &memory, memory.bytes.max(least), &same, &mut tree).expect("its own pages");
+    state::follow(sha256, &memory, memory.bytes.max(least), &same, &mut tree).map_err(|e| format!("no memory: {e:?}"))?;
     tree.asked.iter().flatten().for_each(|child| out.extend(child));
-    out
+    Ok(out)
 }
 
 /// Runs a slice: its rows, its name, what it came to, and what the job goes on from if it hasn't ended.
@@ -174,30 +174,51 @@ pub fn run(
     slice: &Slice,
     max_steps: u64,
 ) -> Result<(Run, Digest, Came, Option<Kept>), Error> {
-    let whole = slice.from.map_or(&of.stdin, |was| &was.unread).clone();
-    of.stdin.clone_from(&whole);
-    let of = of.encode(&blob_dag_hash(module));
+    if let Some(was) = slice.from {
+        of.stdin.clone_from(&was.unread);
+    }
+    let looked = looks(program, module, &of, slice, max_steps)?;
+    run_looking(program, module, of, slice, &looked, max_steps)
+}
+
+/// The pages of 4 KiB that a slice has to look at: those that it uses, and those with what the program itself begins with. `of` has only the input that wasn't read yet.
+#[doc(hidden)]
+pub fn looks(program: &Program, module: &[u8], of: &Invocation, slice: &Slice, max_steps: u64) -> Result<BTreeSet<u32>, Error> {
     let guest = program.guest.as_ref().ok_or("no program")?;
     let first = memory_of(ALONE);
     let number = |cell: u64| u32::try_from((cell - first) >> 9).expect("a page of the memory");
-    // What the program itself begins with is always looked at. Which others the slice uses, a run finds out in which all of them are simply there
+    // Which others the slice uses, a run finds out in which all of them are simply there
     let cells = guest.cells().filter(|(at, _)| at >> 53 == first >> 53);
     let mut looked: BTreeSet<u32> = cells.map(|(at, _)| number(at)).collect();
-    let mut given = lower::request(&asked(&of, slice, &looked));
+    let mut given = lower::request(&asked(&of.encode(&blob_dag_hash(module)), slice, &looked)?);
     let memory = slice.from.into_iter().flat_map(|was| &was.memory);
     for (n, page) in memory.filter(|(n, _)| !looked.contains(n)) {
         let words = page.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w));
         given.extend((first + ((*n as u64) << 9)..).zip(words).filter(|(_, w)| *w != 0));
     }
-    let no = |e| format!("no proof: {e:?}");
-    let (once, _) = program.pass(&given, max_steps, u64::MAX, None, None, Default::default()).map_err(no)?;
+    let once = program.pass(&given, max_steps, u64::MAX, None, None, Default::default());
+    let (once, _) = once.map_err(|e| format!("no proof: {e:?}"))?;
     looked.extend(once.opened_at_rest().into_iter().map(number));
-    drop(once);
-    let given = lower::request(&asked(&of, slice, &looked));
-    let run = program.run_within(&given, max_steps, u64::MAX).map_err(no)?;
+    Ok(looked)
+}
+
+/// The run of a slice that looks at these pages, and shows that it opens no others. `of`: as for [`looks`].
+#[doc(hidden)]
+pub fn run_looking(
+    program: &Program,
+    module: &[u8],
+    of: Invocation,
+    slice: &Slice,
+    looked: &BTreeSet<u32>,
+    max_steps: u64,
+) -> Result<(Run, Digest, Came, Option<Kept>), Error> {
+    let given = lower::request(&asked(&of.encode(&blob_dag_hash(module)), slice, looked)?);
+    let run = program
+        .run_within(&given, max_steps, u64::MAX)
+        .map_err(|e| format!("no proof: {e:?}"))?;
     let name = lower::output(&run.shown, 0);
     let name = name.try_into().map_err(|_| "a slice without a name")?;
-    let kept = left(&run, slice, &looked, &whole);
+    let kept = left(&run, slice, looked, &of.stdin);
     let mut came = came(&run);
     came.state = kept.as_ref().map(Kept::name);
     Ok((run, name, came, kept))

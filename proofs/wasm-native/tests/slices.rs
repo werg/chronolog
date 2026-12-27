@@ -569,3 +569,48 @@ fn a_hidden_slice_is_proved() {
     assert_eq!(job.now, Ok(kept.unwrap().name()));
     assert!(slices::verify(&program, &module, &asked(INPUT), &[told]).is_err());
 }
+
+/// A slice looks at the pages that it uses, and shows of all others that nobody opened them: of those that the module begins with in one chain, and of those that came later in the other.
+#[test]
+fn a_slice_shows_which_pages_it_leaves_alone() {
+    let module = wat::parse_str(JOB).unwrap();
+    let program = slices::program(&module).unwrap();
+    let all = Slices::of(&program, &module, INPUT, 1000);
+    let mut seen = std::collections::BTreeSet::new();
+    for (n, from) in all.from.iter().enumerate() {
+        let of = || asked(from.as_ref().map_or(INPUT, |was| &was.unread));
+        let slice = Slice { from: from.as_ref(), quantum: 1000, salt: [n as u8; 32] };
+        let looked = slices::looks(&program, &module, &of(), &slice, MOST).unwrap();
+        let run = |looked: &std::collections::BTreeSet<u32>| slices::run_looking(&program, &module, of(), &slice, looked, MOST);
+        let (mut rows, name, came, kept) = run(&looked).unwrap();
+        assert_eq!((name, &came), (all.names[n], &all.came[n].1));
+        // Its one page of 64 KiB at first, and the one that it adds
+        let pages = 16 * kept.as_ref().or(from.as_ref()).map_or(1, |k| k.memory_pages);
+        let mut whose: Vec<u32> = looked.iter().copied().collect();
+        let chip = chronolog_wasm_native::machine::chips().into_iter().find(|c| c.name == "rest").unwrap();
+        for row in rows.rows_of("rest").chunks(chip.n_inputs) {
+            let page = |cell: u64| (cell - chronolog_wasm_native::machine::memory_of(chronolog_wasm_native::machine::ALONE)) as u32 / 512;
+            let (first, last) = (page(row[7]), page(row[9]));
+            assert_eq!((row[7] % 512, row[9] % 512), (0, 511));
+            assert_eq!((first >= 16, last >= 16), (row[11] == 1, row[11] == 1), "slice {n}: {first} to {last}");
+            whose.extend(first..=last);
+        }
+        whose.sort_unstable();
+        assert_eq!(whose, (0..pages).collect::<Vec<_>>(), "slice {n}");
+        // Without any one of them there is no run, and with one more it is the same slice
+        for page in &looked {
+            let mut fewer = looked.clone();
+            fewer.remove(page);
+            assert!(run(&fewer).is_err(), "slice {n} without page {page}");
+            seen.insert(*page);
+        }
+        let more = (0..pages).find(|p| !looked.contains(p)).unwrap();
+        let more = looked.iter().copied().chain([more]).collect();
+        let (_, name, again, _) = run(&more).unwrap();
+        assert_eq!((name, &again), (all.names[n], &came));
+        // No page that there isn't
+        assert!(run(&looked.iter().copied().chain([pages]).collect()).is_err());
+    }
+    // Pages of both kinds are used
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 15, 17]);
+}
