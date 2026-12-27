@@ -290,11 +290,15 @@ describe('a run\'s package faults', () => {
     const { expected, cold, requests, gate, packages, unread } = await packageLog(context,
       names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])
     const tasks: (() => void)[] = []
+    // What runs idle jobs loads with the first one: here already, so that it starts at once
+    await import('./idle-prefetch-run.js')
     const reader = await cold({ sync: false, idlePrefetch: { schedule: work => { tasks.push(work) }, saveData: false, storageFree: async () => undefined } })
     const roots = Object.values(packages).map(ref => ref.slice('cas:sha256-'.length))
     // The page asks for the first package whole while idle; its request goes out (before the
     // catch-up open started on a timer folds anything) and waits
     reader.session.prefetch([packages.lib0!])
+    for (let i = 0; i < 1000 && tasks.length === 0; i++) await Promise.resolve()
+    for (const task of tasks.splice(0)) task()
     gate.arm(r => r.closure && r.hashes.includes(roots[0]!))
     try {
       await vi.waitFor(() => {

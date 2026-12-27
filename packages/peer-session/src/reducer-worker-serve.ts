@@ -9,7 +9,6 @@
 import { createProcessWorkers, serveProcessWorker } from '@chronolog/materializer/process-workers'
 import type { ReducerWorkerEndpoint } from '@chronolog/materializer/reducer-host'
 import { serveReducerWorker, type ReducerWorkerPort } from '@chronolog/materializer/reducer-worker'
-import { serveWasiRunWorker } from '@chronolog/materializer/wasi-run-lane'
 import { browserReducerEndpoint } from './reducer-endpoints.js'
 
 /** The lane name a run-lane worker is started with. */
@@ -21,7 +20,13 @@ export const PROCESS_LANE = 'process'
 export function serveReducerWorkerPort(port: ReducerWorkerPort, lane?: string, again?: (lane: string) => ReducerWorkerEndpoint, most?: number): void {
   if (lane === PROCESS_LANE) { serveProcessWorker(port); return }
   const processWorkers = again === undefined ? undefined : createProcessWorkers(() => again(PROCESS_LANE), most === undefined ? {} : { most })
-  if (lane === RUN_LANE) { serveWasiRunWorker(port, processWorkers); return }
+  if (lane === RUN_LANE) {
+    // Nothing is posted here before this lane says it is ready. Code that did not load ends the worker, which fails its run
+    void import('../../materializer/src/wasi-run-serve.js').then(
+      ({ serveWasiRunWorker }) => { serveWasiRunWorker(port, processWorkers) },
+      (error: unknown) => { setTimeout(() => { throw error }, 0) })
+    return
+  }
   serveReducerWorker(port, {
     ...(processWorkers === undefined ? {} : { processWorkers }),
     async loadSqliteDriver(module) {

@@ -3,7 +3,7 @@
  * It isn't trusted: every node is checked against its name by whoever takes it.
  */
 import { ContentAddressedStore, decodeCasNode, plainCasTransferBody, type BytesStore, type CasCompression, type TransferBody, type TransferOutcome } from '@chronolog/records'
-import { casNodeNamed } from './content-fetch.js'
+import { casNodeNamed } from './content-limits.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import { publicNames } from './public-name.js'
 import { errorMessage, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'

@@ -201,7 +201,7 @@ import type { BlobAsked, ProcessPrefetch } from './process-prefetch.js'
 import { publicNames, type PublicName } from './public-name.js'
 import type * as LogContentProbe from './log-content-probe.js'
 import type { ContentToSend, walkContent as WalkContentFn } from './log-content-probe.js'
-import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
+import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, type ContentFetchLimits } from './content-limits.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
 import {
   type LogSessionDerivationsAccess, type OwnDraft,
@@ -3885,7 +3885,9 @@ export class LogSession {
     if (limits !== undefined) {
       if (cas === undefined) throw new Error('CONTENT_FETCH_UNAVAILABLE')
       const host = this.host
-      return fetchBoundedContent(cas, hashes, limits, host === null ? undefined : requested => this.#askContentNamed(requested))
+      // As asked now: what the caller changes while the code loads changes nothing
+      const roots: readonly string[] = Array.isArray(hashes) ? (hashes as readonly string[]).slice() : hashes, within = { ...limits }
+      return import('./content-fetch.js').then(({ fetchBoundedContent }) => fetchBoundedContent(cas, roots, within, host === null ? undefined : requested => this.#askContentNamed(requested)))
     }
     return cas === undefined ? 0 : this.#fetchContentInto(cas, hashes, progress)
   }
@@ -6047,7 +6049,7 @@ export class LogSession {
           remainingTrees.push(...trees)
         }
         if (!loaded && cas && host && remainingTrees.length > 0) {
-          loaded = await fetchBoundedContent(cas, remainingTrees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
+          loaded = await import('./content-fetch.js').then(({ fetchBoundedContent }) => fetchBoundedContent(cas, remainingTrees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
             scratch?.signal.throwIfAborted()
             const answer = await this.#askContent(host, publicNames(hashes), { encodings: ['deflate-raw'], closure: true })
             this.#contentHeard(answer)
@@ -6061,7 +6063,7 @@ export class LogSession {
               shown?.node(h, bytes, links, fetched)
             },
             ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
-          }).then(() => true, () => false)
+          })).then(() => true, () => false)
         }
         if (!loaded && cas && host && this.#hasContentFallback()) {
           loaded = await this.#fetchNodesInto(cas, host, publicNames(remainingTrees), shown, scratch ? { signal: scratch.signal } : undefined).then(() => true, () => false)

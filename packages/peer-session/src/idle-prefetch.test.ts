@@ -26,6 +26,7 @@ function harness(options: Partial<IdlePrefetcherOptions> & { bytesPerRequest?: n
   /** Run everything scheduled, and the timers due by `until`, until nothing is left. */
   const settle = async (until = now): Promise<void> => {
     for (let i = 0; i < 1000; i++) {
+      await vi.dynamicImportSettled()
       await new Promise(resolve => setTimeout(resolve, 0))
       const task = tasks.shift()
       if (task !== undefined) { task(); continue }
@@ -130,5 +131,87 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     expect(rounds).toBe(5)
     expect(tree.prefetcher.spent).toBe(3000)
     expect(tree.prefetcher.queued).toEqual([])
+  })
+
+  /** A prefetcher whose runner comes when the test says so. */
+  function loading(options: Partial<IdlePrefetcherOptions> = {}) {
+    const h = harness(options)
+    const loads: { come: () => void; fail: (error: Error) => void }[] = []
+    const ran: string[] = []
+    const prefetcher = new IdlePrefetcher({
+      fetch: async hashes => { ran.push(...hashes) },
+      schedule: work => { setTimeout(work, 0) },
+      busy: () => false,
+      saveData: () => false,
+      storageFree: () => Promise.resolve(undefined),
+      ...options,
+    }, () => new Promise((resolve, reject) => {
+      loads.push({ come: () => { resolve(import('./idle-prefetch-run.js')) }, fail: reject })
+    }))
+    const done = async (): Promise<void> => { await vi.waitFor(() => expect(prefetcher.queued).toEqual([])) }
+    return { prefetcher, loads, ran, done, job: h.job }
+  }
+
+  it('takes jobs before its runner is loaded, keeping order, duplicates and `replace`', async () => {
+    const l = loading()
+    const released: string[] = []
+    const cancelled = l.prefetcher.enqueue(l.job('cancelled', 'explicit'))
+    cancelled.onRelease!(() => released.push('cancelled'))
+    l.prefetcher.enqueue(l.job('first', 'advice')).onRelease!(() => released.push('first'))
+    const duplicate = l.prefetcher.enqueue(l.job('first', 'advice', 5))
+    duplicate.onRelease!(() => released.push('duplicate'))
+    duplicate.cancel()
+    l.prefetcher.enqueue(l.job('second', 'advice'))
+    l.prefetcher.enqueue(l.job('replaced', 'content')).onRelease!(() => released.push('replaced'))
+    l.prefetcher.enqueue(l.job('replaced', 'content', 2), { replace: true })
+    cancelled.cancel()
+    expect(released).toEqual(['duplicate', 'replaced', 'cancelled'])
+    expect(l.prefetcher.queued).toEqual(['first', 'second', 'replaced'])
+    expect(l.loads).toHaveLength(1)
+    l.loads[0]!.come()
+    await l.done()
+    expect(l.ran).toEqual(['first:0', 'second:0', 'replaced:0', 'replaced:1'])
+    expect(released).toEqual(['duplicate', 'replaced', 'cancelled', 'first'])
+    // A handle taken before the runner came still drops its job afterwards
+    const later = l.prefetcher.enqueue(l.job('later', 'explicit'))
+    later.cancel()
+    expect(l.prefetcher.queued).toEqual([])
+    expect(l.loads).toHaveLength(1)
+  })
+
+  it('closed while its runner loads, releases every job and starts nothing', async () => {
+    const onError = vi.fn()
+    const l = loading({ onError })
+    const released = vi.fn()
+    l.prefetcher.enqueue(l.job('a', 'explicit')).onRelease!(released)
+    l.prefetcher.close()
+    expect(released).toHaveBeenCalledTimes(1)
+    l.loads[0]!.come()
+    await vi.dynamicImportSettled()
+    await new Promise(resolve => setTimeout(resolve, 5))
+    expect(l.ran).toEqual([])
+    expect(l.prefetcher.queued).toEqual([])
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('reports a runner that does not load, releases the waiting jobs and asks again with the next', async () => {
+    const onError = vi.fn()
+    const l = loading({ onError })
+    const released = vi.fn()
+    l.prefetcher.enqueue(l.job('a', 'explicit')).onRelease!(released)
+    const failure = new Error('offline')
+    l.loads[0]!.fail(failure)
+    await vi.waitFor(() => expect(released).toHaveBeenCalledTimes(1))
+    expect(onError).toHaveBeenCalledWith(failure)
+    expect(l.prefetcher.queued).toEqual([])
+    l.prefetcher.enqueue(l.job('b', 'explicit'))
+    expect(l.loads).toHaveLength(2)
+    l.loads[1]!.come()
+    await l.done()
+    expect(l.ran).toEqual(['b:0'])
+  })
+
+  it('refuses a bad budget at once', () => {
+    expect(() => harness({ budget: { totalBytes: -1 } })).toThrow('IDLE_PREFETCH_BUDGET_INVALID')
   })
 })

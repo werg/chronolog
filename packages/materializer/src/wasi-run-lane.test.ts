@@ -2,7 +2,8 @@ import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putPackageDag, type CasPartition } from '@chronolog/records'
 import { clearPureWasiProcV3Memo, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
-import { createWasiRunLane, serveWasiRunWorker } from './wasi-run-lane.js'
+import { createWasiRunLane } from './wasi-run-lane.js'
+import { serveWasiRunWorker } from './wasi-run-serve.js'
 
 // A run lane's runs share the content its worker loaded (docs/WASI_PROCESSES.md): a one-shot
 // program that reads a 20 MB package runs again without the worker fetching or checking any of it

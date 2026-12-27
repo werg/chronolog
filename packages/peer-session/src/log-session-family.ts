@@ -10,6 +10,7 @@ import { familyListing, familyRootOf } from './log-session-genesis.js'
 import { LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
+import type { LogApplicationSession } from './log-application.js'
 
 export interface LogSessionFamilyAccess {
   submitEntries(domain: string, items: readonly GivenEntry[]): Promise<readonly SubmitEntryResult[]>
@@ -224,4 +225,24 @@ async function admitImportedAuthors(
     if (res.ok) continue
     for (const index of indexes) results[index] = { factId: results[index]!.factId, ok: false, code: res.code, reason: res.reason }
   }
+}
+
+/** `LogApplicationSession.importFamilyFacts`: each entry goes to the domain of its topic here. */
+export async function importByDomain(log: Pick<LogApplicationSession, 'session' | 'sync'>, given: readonly GivenEntry[], options?: { readonly admitAuthors?: string }): Promise<readonly { readonly factId: string; readonly ok: boolean; readonly known?: boolean; readonly importId?: string; readonly code?: string; readonly reason?: string }[]> {
+  const byDomain = new Map<string, { index: number; entry: GivenEntry }[]>()
+  const results = Array.from<unknown, { factId: string; ok: boolean; known?: boolean; importId?: string; code?: string; reason?: string }>(given, () => ({ factId: '', ok: false }))
+  given.forEach((entry, index) => {
+    const topic = readEntry(decodeEntry(entry.entry)).commands[0]?.topic
+    const domain = topic === undefined ? undefined : log.session.domainOfTopic(topic)
+    if (domain === undefined) { results[index] = { factId: '', ok: false, code: 'FAMILY_IMPORT_TOPIC', reason: 'no domain of this log has its topic' }; return }
+    const list = byDomain.get(domain) ?? []
+    list.push({ index, entry })
+    byDomain.set(domain, list)
+  })
+  for (const [domain, list] of byDomain) {
+    const out = await log.session.importFamilyFacts(domain, list.map(l => l.entry), options)
+    out.forEach((res, i) => { results[list[i]!.index] = { ...res } })
+  }
+  await log.sync()
+  return results
 }
