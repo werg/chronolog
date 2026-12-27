@@ -1274,12 +1274,14 @@ export class LogSession {
   }
 
   /** `LogSessionAuthoringAccess.expectedRuns`. */
-  #expectedRuns(domain: string, topics: readonly string[]): number | null {
+  #expectedRuns(domain: string, topics: readonly string[]): { readonly fuel: number; readonly claimed: boolean } | null {
     const bound = new Set(this.bindings().filter(b => b.domain === domain && b.topics.some(topic => topics.includes(topic))).flatMap(b => bindingDerivations(b) ?? []))
     if (bound.size === 0) return null
     // What somebody else claimed says nothing of it
-    const last = [...this.#latestAnswers].findLast(([fn, answer]) => bound.has(fn) && answer.usage !== undefined)?.[1]
-    return last === undefined ? 0 : computingFuel(meteredUsage(last.usage!), DEFAULT_COST_SCHEDULE)
+    const last = [...this.#latestAnswers].findLast(([fn, answer]) => bound.has(fn) && answer.usage !== undefined)
+    if (last === undefined) return { fuel: 0, claimed: true }
+    const fuel = computingFuel(meteredUsage(last[1].usage!), DEFAULT_COST_SCHEDULE)
+    return { fuel, claimed: isLong(fuel) || !this.#leftUnclaimed.has(last[0]) }
   }
 
   /** Resolve pending steps whose time passed (`deferUnclaimedMs`), and those a lease acts on, on sync and when it passes. */
@@ -1330,6 +1332,8 @@ export class LogSession {
   #sp1ProverClosed = false
   /** Per domain, how many bytes the runs were worth that this device left unclaimed since its last claim. */
   readonly #worthLeft = new Map<string, number>()
+  /** The programs whose last run here wrote more than a claim of it was worth. */
+  readonly #leftUnclaimed = new Set<string>()
   /** Own writes whose runs this device claims, once they are folded. */
   readonly #toClaim = new Map<string, number>()
   /** Non-zero while folding an unpublished local branch (cache answers, never queue parent attestations). */
@@ -12527,6 +12531,9 @@ export class LogSession {
     return run !== undefined && run.visible && run.waiting.size > 0 && run.engine.restsOn(new Set(run.waiting.keys()))
   }
 
+  /** Domains whose fold made way for another that did not start yet: what is shown lacks writes held before now. */
+  readonly #stoppedShort = new Set<string>()
+
   /**
    * For what the fold going on in `domain` cannot take: resolves once it is over. Where nothing is left of it but long runs of this
    * device it stops there, and the fold after it takes what those come to: they go on meanwhile, each once.
@@ -12537,6 +12544,7 @@ export class LogSession {
     await this.#foldedBesideOwn(domain, run.over)
     if (this.#runs.get(domain) !== run) return
     run.halted = true
+    this.#stoppedShort.add(domain)
     run.engine.halt()
     await run.over
   }
@@ -12562,7 +12570,7 @@ export class LogSession {
       const engine = () => this.#engines.get(domain)!
       return { outcomes: run !== undefined ? this.#outcomeIn(domain, run, factId) : done.then(() => commandTopics(entry).flatMap((_, i) => engine().ahead.getOutcome(factId, i) ?? [])) }
     }
-    if (this.#deferredFoldDomains.has(domain)) return refold()
+    if (this.#deferredFoldDomains.has(domain) || this.#stoppedShort.has(domain)) return refold()
     const held = this.#liveFolds.get(domain)
     if (held === undefined || this.#interrupted.has(domain)) return refold()
     const last = held.items[held.items.length - 1]
@@ -12744,6 +12752,7 @@ export class LogSession {
       })
       return { done, held: () => this.#foldedThrough(domain, going, done) }
     }
+    this.#stoppedShort.delete(domain)
     // One that comes while this folds counts for none of it: the fold after it starts over
     const tip = this.#liveFolds.get(domain), drops = this.#foldDrops(domain), withdrawn = this.#withdrawnNow(domain)
     // A withdrawal takes an entry out of the final prefix too, whenever it came
@@ -13766,6 +13775,7 @@ export class LogSession {
       claimed: this.#claimed,
       claimAnySize: this.#deriveOptions?.claimAnySize === true,
       worthLeft: this.#worthLeft,
+      leftUnclaimed: this.#leftUnclaimed,
       abortable: this.#abortable,
       fold: (...args) => this.#fold(...args),
       makeAuthorityOracle: (...args) => this.#makeAuthorityOracle(...args),

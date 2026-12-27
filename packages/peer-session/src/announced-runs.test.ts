@@ -81,6 +81,19 @@ it('a run that was announced as long is claimed whatever it wrote, one that was 
   }
 })
 
+it('nobody is told to wait for a claim where the last result was not worth sending, until one is claimed again', async () => {
+  const p = await page(OWN, [writes('/src/a', 'a'), fills('/src/f', 16, 60 * 1024), writes('/src/b', 'b')], false, { ...LONG, open: true })
+  const announced: boolean[] = []
+  for (const program of [0, 1, 2, 0]) {
+    const known = new Set(p.a.session.heldEntries('os')!.map(({ said }) => said.id))
+    await p.run(p.a, { program, commit: false })
+    const written = p.a.session.heldEntries('os')!.find(({ said }) => !known.has(said.id) && said.commands.length > 0)!
+    announced.push(written.said.notes.some(note => note.relation === 'runs'))
+    await p.a.sync()
+  }
+  expect(announced).toEqual([true, true, false, true])
+})
+
 it('says how long to wait: nothing for a short run whose program is here, and never for ever', () => {
   expect(waitsForRuns(0, false)).toBe(0)
   expect(waitsForRuns(0, true)).toBeGreaterThan(1_500)

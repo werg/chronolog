@@ -2,7 +2,7 @@
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { connectLogService, createLogServiceHandler, openLogServiceHost } from './log-service.js'
 import { sharedPolicy } from './log-anchors.js'
@@ -64,8 +64,14 @@ it('opening, writing, letting in, joining and removing', async () => {
   }
   const store = new MemoryBytesStore(), device = createLogIdentity(), guest = createLogIdentity()
   let a = await cost('open the first time', async () => { const app = await open(owner, store); app.session.setGroupKey(GROUP, KEY); await app.caughtUp(); return app })
-  await cost('write', async () => { await a.write('a', 'add', 'x'.repeat(500)); await a.sync() })
-  await cost('write in private', async () => { await a.write('b', 'add', 'x'.repeat(500)); await a.sync() })
+  // A write goes out by itself, and what it came to at the service is read with it: a sync after it would be the step after these
+  const write = async (topic: string) => {
+    await a.write(topic, 'add', 'x'.repeat(500))
+    await vi.waitFor(() => { expect(calls.filter(c => c.method === 'pullAfter')).toHaveLength(3) }, { timeout: 10_000, interval: 5 })
+    await a.session.foldsHeld()
+  }
+  await cost('write', () => write('a'))
+  await cost('write in private', () => write('b'))
   await cost('sync with nothing new', () => a.sync())
   await cost('let a device in', () => a.admitMember({ principalHex: device.id, role: 'writer' }))
   const b = await cost('that device opens', async () => { const app = await open(device); await app.caughtUp(); return app })

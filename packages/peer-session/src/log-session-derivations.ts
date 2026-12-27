@@ -67,6 +67,8 @@ export interface LogSessionDerivationsAccess {
   readonly claimAnySize: boolean
   /** Per domain, how many bytes the runs were worth that nobody claimed since the last claim (`claimsFor`). */
   readonly worthLeft: Map<string, number>
+  /** The programs whose last run here wrote more than a claim of it was worth: nobody is told to wait for the next. */
+  readonly leftUnclaimed: Set<string>
   commitAuthored(domain: string, draft: OwnDraft, options: { readonly attest: boolean }): Promise<{
     readonly entry: LogEntry
     readonly factId: string
