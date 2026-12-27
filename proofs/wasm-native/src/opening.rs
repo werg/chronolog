@@ -4,7 +4,8 @@
 //! verifier does that with 128 numbers and as many Frobenius maps of each, too much inside of another proof to do it for every claim. So claims come together before: a sumcheck over the seven
 //! coordinates within an element brings all claims to the same ones, and a second one, over the whole array, to the same place in it. That one claim is switched, and a third sumcheck leaves the point.
 
-use binius_alloc::{Allocator, VecLike};
+use binius_alloc::{Allocator, GlobalAllocator, VecLike};
+use binius_core::{ValueTable, Word};
 use binius_field::{
     Field, PackedField, WideMul,
     field::FieldOps,
@@ -19,6 +20,7 @@ use binius_ip_prover::{
     channel::IPProverChannel,
     sumcheck::{bivariate_product_prover, common::SumcheckProver},
 };
+use binius_m4_prover::pack_table;
 use binius_math::{
     FieldBuffer, FieldSlice, FieldSliceMut, FieldVec,
     multilinear::{
@@ -328,27 +330,20 @@ fn add_eq<P: PackedField<Scalar = B128>>(
         });
 }
 
-/// `tables`: for each chip its packed table. Returns where the array is to be opened.
-pub fn prove<P, A, C>(
-    claims: &[Claim<B128>],
-    tables: &[FieldSlice<'_, P>],
-    shape: &Shape,
-    committed: &Committed<P, A>,
-    pinned: Option<&Pinned<P>>,
-    channel: &mut C,
-    alloc: &A,
-) -> At<B128>
+/// Elements of a table when it is packed, as a power of two.
+fn log_len(table: &ValueTable<&[Word]>) -> usize {
+    table.as_words().len().div_ceil(2).next_power_of_two().ilog2() as usize
+}
+
+/// What each claim is made of: its 128 parts, one for each bit of an element. `tables`: for each chip its table, which is packed only while it is read. Nobody needs it afterwards.
+pub fn bits<P>(claims: &[Claim<B128>], tables: &[ValueTable<&[Word]>]) -> Vec<Vec<B128>>
 where
-    P: PackedField<Scalar = B128> + WideMul,
-    <P as WideMul>::Output: Send,
-    A: Allocator,
-    C: IPProverChannel<B128>,
+    P: PackedField<Scalar = B128>,
 {
-    // What each claim is made of: its 128 parts, one for each bit of an element
     let factors: Vec<_> = claims
         .iter()
         .map(|c| {
-            let (high, surplus) = c.point[LOW..].split_at(tables[c.chip].log_len());
+            let (high, surplus) = c.point[LOW..].split_at(log_len(&tables[c.chip]));
             let (lo, hi) = high.split_at(high.len().min(LOW));
             (
                 eq_ind_partial_eval::<B128>(lo),
@@ -363,11 +358,31 @@ where
             continue;
         }
         let factors: Vec<_> = on.iter().map(|i| &factors[*i]).collect();
-        for (i, sums) in on.iter().zip(fold_bits(table, &factors)) {
+        let table = pack_table::<P, _, _>(table, &GlobalAllocator);
+        for (i, sums) in on.iter().zip(fold_bits(&table.as_view(), &factors)) {
             bits[*i] = sums;
         }
     }
+    bits
+}
 
+/// `bits`: of each claim. Returns where the array is to be opened.
+pub fn prove<P, A, B, C>(
+    claims: &[Claim<B128>],
+    bits: Vec<Vec<B128>>,
+    shape: &Shape,
+    committed: &Committed<P, B>,
+    pinned: Option<&Pinned<P>>,
+    channel: &mut C,
+    alloc: &A,
+) -> At<B128>
+where
+    P: PackedField<Scalar = B128> + WideMul,
+    <P as WideMul>::Output: Send,
+    A: Allocator,
+    B: Allocator,
+    C: IPProverChannel<B128>,
+{
     let by = powers(&channel.sample(), claims.len());
     let mut left = bits;
     let mut weights: Vec<Vec<B128>> = claims

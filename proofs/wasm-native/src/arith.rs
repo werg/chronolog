@@ -156,29 +156,32 @@ impl Setup {
         ))
     }
 
-    pub fn prove<P, A, C>(
+    /// `alloc` is the channel's. What only this needs comes from `own`.
+    pub fn prove<P, A, B, C>(
         &self,
         chip: usize,
         keys: &KeyCollection,
         table: &ValueTable<&[Word]>,
         channel: &mut C,
         alloc: &A,
+        own: &B,
     ) -> Claim<B128>
     where
         P: PackedField<Scalar = B128>,
         A: Allocator,
+        B: Allocator,
         C: IOPProverChannel<P, A>,
     {
         let cs = &self.cs;
         // Products come before the conjunctions: what they claim of single bits is said before the number is drawn that brings those together
         let mul = (!cs.imul_constraints.is_empty()).then(|| {
-            let columns = OperandColumns::build(table, &cs.constants, &cs.imul_constraints, alloc);
+            let columns = OperandColumns::build(table, &cs.constants, &cs.imul_constraints, own);
             let out = intmul::prove::<_, _, P, _>(columns.as_slices(), channel, alloc)
                 .expect("columns of the same length");
             (columns, out)
         });
         let field = (!cs.bmul_constraints.is_empty()).then(|| {
-            let columns = OperandColumns::build(table, &cs.constants, &cs.bmul_constraints, alloc);
+            let columns = OperandColumns::build(table, &cs.constants, &cs.bmul_constraints, own);
             let out = binmul::prove::<_, B128, P, _>(columns.as_slices(), channel, alloc);
             (columns, out)
         });
@@ -195,8 +198,8 @@ impl Setup {
             z_challenge,
             rerand,
         } = {
-            let columns = OperandColumns::build(table, &cs.constants, &cs.and_constraints, alloc);
-            bitand::prove::<_, B128, P, _, _>(columns.as_slices(), &operands, channel, alloc)
+            let columns = OperandColumns::build(table, &cs.constants, &cs.and_constraints, own);
+            bitand::prove::<_, B128, P, _, _>(columns.as_slices(), &operands, channel, own)
         };
         let r_rho = rerand.eval_point[..self.log_rows].to_vec();
         let claims = OperandClaims::from_rerand(cs, self.log_rows, z_challenge, &rerand, || {
@@ -204,15 +207,15 @@ impl Setup {
         });
 
         let folder = WordAxisFolder::<B128>::new(&r_rho);
-        let folded: A::Vec<FoldedWord<B128>> = table
+        let folded: B::Vec<FoldedWord<B128>> = table
             .as_words()
             .par_chunks(1 << self.log_rows)
             .map(|column| folder.fold(column))
-            .collect_into_alloc_vec(alloc);
-        let mut constants = alloc.alloc::<Word>(cs.constants.len());
+            .collect_into_alloc_vec(own);
+        let mut constants = own.alloc::<Word>(cs.constants.len());
         constants.extend_from_slice(&cs.constants);
 
-        let out = shifts::<P, _, _>(keys, &constants, &folded, claims, channel, alloc);
+        let out = shifts::<P, _, _>(keys, &constants, &folded, claims, channel, own);
         let challenges = &out.sumcheck.challenges;
         let (r_j, r_y) = (
             &challenges[..Word::LOG_BITS],

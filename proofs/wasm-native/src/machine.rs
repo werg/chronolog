@@ -1260,7 +1260,7 @@ pub struct Keep {
 impl Default for Keep {
     /// 128 MB of rows, which are about a million steps.
     fn default() -> Self {
-        Self { rows: 1 << 24, snaps: 512 }
+        Self { rows: 1 << 22, snaps: 512 }
     }
 }
 
