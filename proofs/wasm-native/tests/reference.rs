@@ -420,6 +420,26 @@ fn a_call_after_much_fuel() {
     agree(&wat(items, &body, 8), &[], &[], true);
 }
 
+/// Whether there is a reference, wherever it comes from.
+#[test]
+fn references() {
+    let items = r#"
+  (table $t 4 funcref) (elem (table $t) (i32.const 1) func $put)
+  (global $none funcref (ref.null func)) (global $some funcref (ref.func $put))
+  (func $null (param funcref) (result i64) (i64.extend_i32_u (ref.is_null (local.get 0))))"#;
+    let mut body = String::from("(local $l funcref)");
+    let mut n = 0;
+    for r in ["local.get $l", "ref.null func", "ref.func $put", "global.get $none", "global.get $some"]
+        .into_iter()
+        .map(|r| format!("({r})"))
+        .chain((0..4).map(|i| format!("(table.get $t (i32.const {i}))")))
+    {
+        body += &format!("(call $put (call $null {r}))");
+        n += 8;
+    }
+    agree(&wat(items, &body, n), &[], &[], true);
+}
+
 /// A table whose functions take more or less of the stack, called by one that goes on using its own slots, also from within each other.
 #[test]
 fn a_table_of_large_and_small_frames() {

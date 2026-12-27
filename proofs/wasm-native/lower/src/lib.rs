@@ -746,8 +746,9 @@ fn constant(c: &ConstExpr, globals: &[u64]) -> Result<u64, String> {
         ConstExpr::F32(v) => *v as u64,
         ConstExpr::F64(v) => *v,
         ConstExpr::GlobalGet(g) => globals[*g as usize],
-        ConstExpr::RefNull(_) => u64::MAX,
-        ConstExpr::RefFunc(f) => *f as u64,
+        // Of a reference a program sees only whether there is one
+        ConstExpr::RefNull(_) => 0,
+        ConstExpr::RefFunc(f) => *f as u64 + 1,
         ConstExpr::V128(_) => return Err("a vector constant".into()),
     })
 }
@@ -1047,6 +1048,16 @@ impl Lower<'_> {
                     bytes,
                     traps: true,
                 });
+            }
+            Op::ConstRef(d, _, f) => g.mov(d, K(f.map_or(0, |f| f as u64 + 1))),
+            Op::RefIsNull { dst, src } => return self.set(g, Cc::Eq, true, dst, R(src), K(0)),
+            Op::TableGet { dst, table, idx } => {
+                let (first, len) = self.tables[table as usize];
+                let trap = g.trap("an entry that a table doesn't have");
+                g.check(Cc::Lt, R(idx), K(len), trap);
+                let at = g.shift(Sh::Shl, true, R(idx), K(3));
+                let entry = g.load(at, self.place.table.base() + 8 * first, 8);
+                g.mov(dst, entry);
             }
             Op::MemorySize(d) => g.i(I::Get(d, self.of_memory(PAGES))),
             Op::MemoryGrow { dst, delta } => {
