@@ -11,6 +11,7 @@
 import type { EntryExpectation } from '@chronolog/kernel'
 import { parseCasRef, diffMerklePageRoots, type ContentAddressedStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
+import type { LogApplicationSession, LogOperation } from './log-application.js'
 import type { CandidateState, DomainCandidate } from './log-session.js'
 import { EMPTY_TABLE, diffTableRows, sqlRowGuards, type SqlBranchDiff, type SqlTableSnapshot, type TableRowDiff } from './sql-diff.js'
 
@@ -92,7 +93,7 @@ export function sqlExecUpdate(topic: string, statements: readonly SqlStatement[]
 }
 
 /** Open a branch of `topic` on `candidate` (its domain's isolated candidate). */
-export function openLogSqlBranch<Operation>(params: {
+function openLogSqlBranch<Operation>(params: {
   readonly topic: string
   readonly candidate: DomainCandidate
   readonly cas: Pick<ContentAddressedStore, 'getSync'>
@@ -194,4 +195,21 @@ export function openLogSqlBranch<Operation>(params: {
       closed = true
     },
   }
+}
+
+/** `LogApplicationSession.forkSql`. */
+export async function sqlBranchOf(app: LogApplicationSession, topic: string): Promise<LogSqlBranch<LogOperation>> {
+  // Statements run as `chronolog/sql`'s `exec` on the topic's database: through the topic's own
+  // program when it is that module, else through the version of it the topic's binding imports
+  // (a program composed over it, such as a reviewed-SQL wrapper), with the binding's config
+  const binding = app.session.authority?.latest().registers.bindingOf(topic)
+  const sql = binding?.imports['chronolog/sql']
+  if (binding === undefined || sql === undefined) {
+    throw Object.assign(new Error(`SQL_BRANCH_UNSUPPORTED:${topic}`), { code: 'SQL_BRANCH_UNSUPPORTED' })
+  }
+  const own = binding.module === sql && binding.exportName === 'default'
+  const candidate = await app.session.openCandidate(topic, own ? {} : {
+    programs: { [topic]: { module: sql, exportName: 'default', imports: binding.imports, builtins: binding.builtins, config: binding.config } },
+  })
+  return openLogSqlBranch({ topic, candidate, cas: app.cas, session: { submit: submission => app.submit(submission) } })
 }

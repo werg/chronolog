@@ -14,7 +14,7 @@ it('forwards from a read whose facts are not final yet, each delivery saying whe
     const read = await session.readView()
     const release = vi.fn(() => read.release())
     // A read resting on a fact not final yet: apps never wait for finality, and neither does an export
-    const app = read.evidenceForDomain('app')!
+    const app = read.evidenceForDomain()!
     const evidence = { ...app, ordering: { ...app.ordering, state: 'provisional' as const, provisional: 1 } }
     vi.spyOn(session, 'readView').mockResolvedValueOnce({ ...read, evidenceForDomain: () => evidence, release })
     const stop = new AbortController()

@@ -13,7 +13,7 @@ import type { HostRequestAction, SignedHostRequest } from './datalog-authority.j
 import {SUBMIT_BATCH_ENTRIES} from './log-session-wire-limits.js'
 import { entriesNamed, type NamedEntries } from './log-session-reconcile.js'
 import { entryRow, votesDomain, votesRecord } from './entry-log.js'
-import { genesisRecordOf } from './log-session-genesis.js'
+import { domainRecordOf } from './log-session-genesis.js'
 import type { GivenEntry, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import { encodeCheckpointBundle, type LogCheckpointBase } from './log-session-checkpoint-format.js'
 import { rootNamed, rootsList, showRoot, signersOf } from './signed-root.js'
@@ -26,9 +26,8 @@ import type { KeyOf } from './log-keys.js'
 
 export interface LogSessionRecoveryAccess {
   readonly store: LogSessionStore | null
-  readonly genesis: DomainLogGenesis | null
   readonly host: LogSession['host']
-  logGenesis(): Promise<DomainLogGenesis>
+  readonly genesis: DomainLogGenesis
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
   readonly keyOf: KeyOf
@@ -109,10 +108,7 @@ async function offerStart(session: LogSessionRecoveryAccess, registers: Authorit
 export async function exportHistory(session: LogSessionRecoveryAccess, request: LogHistoryRequest): Promise<LogHistoryExport> {
   const store = session.store
   if (store === null) throw historyFailure('notHeld', 'no device store keeps this log\'s history')
-  // The genesis, checked against the log id, once this device took it (from its service if not yet)
-  let genesis = session.genesis
-  if (genesis === null && session.host !== null) genesis = await session.logGenesis().catch(() => null)
-  if (genesis === null) throw historyFailure('notHeld', 'this device holds no genesis of the log yet: sync with its service first')
+  const { genesis } = session
   await store.flush()
   const loaded = await wholeLog(session, store)
   if (!loaded) throw historyFailure('notHeld','no local history')
@@ -138,7 +134,8 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
   }
   const domains = new Set(entries.map(e=>e.domain))
   const votes = [...new Set([AUTHORITY_DOMAIN, ...domains])].flatMap(d => loaded.votes.get(d) ?? [])
-  return {format:LOG_HISTORY_FORMAT,genesis,facts,keys:signerKeys([...entries.map(e => e.entry!), ...facts.map(f => f.entry), ...votes], session.keyOf),runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain).map(asSent)})),...(votes.length > 0 ? {votes} : {})}
+  const later = [...new Set([...domains, ...facts.map(f => f.domain)])].filter(d => domainRecordOf(genesis, d) === undefined).map(d => [d, session.domainSpecs.get(d)!.privacy.content] as const)
+  return {format:LOG_HISTORY_FORMAT,genesis,facts,...later.length > 0 ? { readers: Object.fromEntries(later) } : {},keys:signerKeys([...entries.map(e => e.entry!), ...facts.map(f => f.entry), ...votes], session.keyOf),runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain).map(asSent)})),...(votes.length > 0 ? {votes} : {})}
 }
 
 /** Only signed declarations authorize republication. A cached root alone does not mean this replica has its public DAG. */
@@ -226,8 +223,8 @@ function copiesHere(session: LogSessionRecoveryAccess, genesis: DomainLogGenesis
   return out
 }
 
-const voteRows = ({ logId }: LogSessionRecoveryAccess, genesis: DomainLogGenesis, domain: string, votes: readonly Uint8Array[]): StoredLogEntry[] => {
-  const records = votesRecord(genesisRecordOf(genesis, domain)!)
+const voteRows = ({ logId, domainSpecs }: LogSessionRecoveryAccess, genesis: DomainLogGenesis, domain: string, votes: readonly Uint8Array[]): StoredLogEntry[] => {
+  const records = votesRecord(domainSpecs.get(domain) ?? domainRecordOf(genesis, domain)!)
   return votes.map(entry => entryRow(logId, records, entry).row)
 }
 
@@ -254,7 +251,7 @@ function compareWithHost(session: LogSessionRecoveryAccess, copies: ReadonlyMap<
  */
 export async function meetHost(session: LogSessionRecoveryAccess): Promise<boolean> {
   const { store, genesis } = session
-  if (store === null || genesis === null) return false
+  if (store === null) return false
   await store.flush()
   const loaded = await wholeLog(session, store)
   if (loaded === null) return false
@@ -278,7 +275,7 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
   const { host, store, genesis, logId } = session
   if (host === null) throw new Error('SESSION_NO_HOST')
   const mayGive = session.mayRestore(), knowsMe = missing === null && session.reads()
-  if (store === null || genesis === null || (!mayGive && !knowsMe)) return null
+  if (store === null || (!mayGive && !knowsMe)) return null
   await store.flush()
   const loaded = await wholeLog(session, store)
   if (loaded === null) return null
@@ -287,7 +284,7 @@ async function giveHeld(session: LogSessionRecoveryAccess, missing: DomainLogGen
   // What all that is held here says: a session beside this one may have noted a withdrawal that this one hasn't read
   const authority = held(AUTHORITY_DOMAIN).flatMap(e => e.entry === undefined ? [] : [readEntry(decodeEntry(e.entry))])
   await prepareAuthorityHooks({ entries: authority })
-  const { registers } = evaluateLogAuthority(genesis, authority, undefined, { ...shownCheck(session.keyOf), decides: await import('./authority-decides.js') }), gone = new Set([...registers.withdrawn.keys(), ...registers.hidden.keys()])
+  const { registers } = evaluateLogAuthority(genesis, authority, { ...shownCheck(session.keyOf), decides: await import('./authority-decides.js') }), gone = new Set([...registers.withdrawn.keys(), ...registers.hidden.keys()])
   await session.syncClock()
   const sign: CopyRequest = step => session.request('give_copy', logId, step)
   // What a session found as it met this host is known already (`meetHost`)

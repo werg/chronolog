@@ -9,7 +9,7 @@
  * - `proof`: pinned proof verifiers (the sequence verifier, the Lean kernel checker);
  * - `interpreter`, `rules`, `hook`: program runtimes, authority rule sets and their hooks.
  *
- * A domain lists the names it uses (`DomainRecord.uses`, rotated by `domain_uses`; default every
+ * A domain lists the names it uses (`DomainRecord.uses`, what its topics allow; default every
  * standard name): a replica loads only those programs, and a binding may name only a listed one.
  */
 import { utf8 } from '@chronolog/canonical'

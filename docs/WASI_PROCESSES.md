@@ -755,8 +755,8 @@ commands to topics alike. The step's fact names none of them: `chronolog/proc-tr
 step, as its author ([derived applies](PARALLEL_FOLDS.md#derived-applies)). None of them is left in the tree's state. The
 drive and each such topic name the tree in their binding (`config: { takesFrom: ['procs'] }`), or the step is refused
 with `APPLY_NOT_TAKEN:<topic>`. A
-topic that refuses a write (its reason, then the topic's name), one the log does not have
-(`UNKNOWN_TOPIC_IN_DOMAIN:<topic>`) or has bound to nothing yet (`TOPIC_UNBOUND_AT_TIME:<topic>`), and one the author may not write to (`UNAUTHORIZED_WRITE:<topic>`)
+topic that refuses a write (its reason, then the topic's name), one that
+nothing is bound to at that time (`TOPIC_UNBOUND_AT_TIME:<topic>`), and one the author may not write to (`UNAUTHORIZED_WRITE:<topic>`)
 refuse the whole step: the process stands where it was before it, so it
 never goes on as if it had written, and the refusal is the caller's to see, not the program's. The
 commands of one sync are one transaction, also when they were written over several steps: a process
@@ -773,7 +773,7 @@ process sends as it ends is not refused, though the step is, as any whose output
 
 A process that changed as many paths of the drive as one fact can pay for goes on in a next step the
 same way, so unpacking a large archive is several steps. The fold applies a step's changes in one call
-with the fuel of its domain (`factFuel`), and the process tree allows a path for each 200 of it: 5,000
+with the fuel of its domain (`limits.fuel`), and the process tree allows a path for each 200 of it: 5,000
 by default, which is also the most. What counts is each file written, linked or removed, each directory made, and
 two for each entry a rename moves. A directory that holds more than one step may move is not renamed:
 `path_rename` answers `EXDEV`, as between two file systems, and `mv` copies it file by file.

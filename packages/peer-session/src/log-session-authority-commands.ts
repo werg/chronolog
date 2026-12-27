@@ -4,7 +4,7 @@ import { AUTHORITY_DOMAIN, createAuthorityEntry, type AuthorityAssertion, admitA
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, CreateDomainLogOptions, EntryReceipt } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
-import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
+import { assertGenesisRecords, settingsOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, forkBaseThroughMs, type GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -27,13 +27,13 @@ async function settleAuthority(
 }
 
 /**
- * Build a log's genesis and the creator's first entries of the authority, with no service: its domain
- * records, its rule set, a fresh seed and the log id over all of it. `issuerPublicKeyHex` is the default trusted
+ * Build a log's genesis and the creator's first entries of the authority, with no service: what its topics
+ * set, its rule set, a fresh seed and the log id over all of it. `issuerPublicKeyHex` is the default trusted
  * guest-attestation issuer. Members pass the genesis to `LogSession` (`genesis`) and exchange the
  * entries over the peer fabric (`ingestPeerEntries`), or open it on a service (`openLog`).
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
-  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'domains', 'signals', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
+  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'settings', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'signers',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
@@ -56,11 +56,6 @@ export function buildLogGenesis(
   assertKnownOptions(info, GENESIS_INFO_OPTIONS, 'buildLogGenesis info')
   assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
-  const finality = options.finality ?? DEFAULT_SETTLEMENT
-  const wanted = options.domains ?? [{ domain: 'public', topics: ['app'] }]
-  // An only domain is the default without saying so
-  const domains = wanted.map(d => domainRecordOf(wanted.length === 1 ? { isDefaultDomain: true, ...d } : d, finality))
-    .sort((a, b) => a.domain < b.domain ? -1 : 1)
   const body: Omit<DomainLogGenesis, 'logId'> = {
     seed: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))),
     creator: options.creator.id,
@@ -69,16 +64,14 @@ export function buildLogGenesis(
     roles: STANDARD_ROLES_REF,
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
     signers: genesisSigners(options.creator.publicKeyHex, info.voterId, options.signers),
-    authorityFinality: anchorBinding(finality),
-    domains,
-    signals: options.signals ?? domains.find(d => d.isDefaultDomain)?.domain ?? '',
+    settings: settingsOf(options.settings ?? {}, options.finality ?? DEFAULT_SETTLEMENT),
     trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
     ...(options.creatorAccountId !== undefined ? { creatorAccountId: options.creatorAccountId } : {}),
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
     ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
     ...(options.origin !== undefined ? { origin: options.origin } : {}),
   }
-  assertGenesisRecords(body, AUTHORITY_DOMAIN)
+  assertGenesisRecords(body)
   assertForkBaseBeforeGenesis(body)
   // As every device reads it, its fields in the same order: what is derived from it is the same bytes on all of them
   const genesis = readGenesis(genesisBytes(body))
@@ -93,7 +86,7 @@ export function buildLogGenesis(
 }
 
 /**
- * Create a log on `service`: build its genesis here (its domain records and finality, a fresh seed, the log
+ * Create a log on `service`: build its genesis here (its settings by topic, a fresh seed, the log
  * id over all of it), sign the creator's entry for its first key groups, and open it. The service is
  * only a store: it votes only if the policy names its key (`notaryPolicy(info.voterId)`).
  */

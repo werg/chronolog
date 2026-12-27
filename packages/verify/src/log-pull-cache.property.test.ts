@@ -15,7 +15,7 @@ import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records
 import { admitAs, createAuthorityEntry, createLog, createLogIdentity, publicNames } from '@chronolog/peer-session'
 import { connectLogService, createLogServiceHandler, encodeLogWire, LOG_CHANGED_SIGNAL, openLogServiceHost, signHostRequest, type RelayedSignal } from '@chronolog/peer-session/log-service'
 
-type Domain = 'app' | 'authority'
+type Domain = '/' | 'authority'
 type Step =
   | { readonly kind: 'settle'; readonly n: number }
   | { readonly kind: 'admit' }
@@ -28,7 +28,7 @@ const step: fc.Arbitrary<Step> = fc.oneof(
   fc.record({ kind: fc.constant('admit' as const) }),
   fc.record({ kind: fc.constant('withdraw' as const), pick: fc.nat() }),
   fc.record({ kind: fc.constant('signal' as const) }),
-  fc.record({ kind: fc.constant('pull' as const), domain: fc.constantFrom<Domain>('app', 'authority'), from: fc.integer({ min: 0, max: 8 }) }),
+  fc.record({ kind: fc.constant('pull' as const), domain: fc.constantFrom<Domain>('/', 'authority'), from: fc.integer({ min: 0, max: 8 }) }),
 )
 
 /** A pushed signal stream as a page host relays it: each frame the service's `signalListener` reports. */
@@ -104,17 +104,16 @@ describe('Layer 3: cached public pulls after notices', () => {
         const owner = createLogIdentity()
         const genesis = await createLog(service, {
           creator: owner,
-          domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }],
         })
         const logId = genesis.logId
         let n = 0
         const settled: string[] = []
-        const cursors: Record<Domain, string[]> = { app: [''], authority: [''] }
+        const cursors: Record<Domain, string[]> = { '/': [''], authority: [''] }
         const authority = async (...assertions: Parameters<typeof createAuthorityEntry>[0]['assertions'][number][]) => {
           const res = await handIn(service, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: owner, authorTimeMs: genesis.createdAtMs + n++, assertions }) })
           expect(res.ok).toBe(true)
         }
-        const fact = () => written(owner, { logId, domain: 'app', at: genesis.createdAtMs + n++, commands: [{ topic: 't', command: 'c', input: { n } }] })
+        const fact = () => written(owner, { logId, domain: '/', at: genesis.createdAtMs + n++, commands: [{ topic: 't', command: 'c', input: { n } }] })
         const handler = createLogServiceHandler(host, { prefix: '/log' })
         const cache = new Map<string, Response>()
         const streams = pushedStreams()
@@ -143,15 +142,15 @@ describe('Layer 3: cached public pulls after notices', () => {
             if (s.kind === 'settle' || s.kind === 'admit' || s.kind === 'withdraw' && settled.length) ms++
             if (s.kind === 'settle') {
               for (let i = 0; i < s.n; i++) {
-                const res = await handIn(service, logId, { domain: 'app', ...fact() })
+                const res = await handIn(service, logId, { domain: '/', ...fact() })
                 expect(res.ok).toBe(true)
               }
-              settled.splice(0, settled.length, ...(await service.pullAfter(logId, 'app', '')).entries.map(e => e.id))
+              settled.splice(0, settled.length, ...(await service.pullAfter(logId, '/', '')).entries.map(e => e.id))
             } else if (s.kind === 'admit') {
               await authority(...admitAs(createLogIdentity().publicKeyHex, 'reader'))
             } else if (s.kind === 'withdraw') {
               // The service drops the withdrawn body: a pull's answer changes once the withdrawal is stored
-              if (settled.length > 0) await authority({ relation: 'withdraw', domain: 'app', factIds: [settled[s.pick % settled.length]!] })
+              if (settled.length > 0) await authority({ relation: 'withdraw', domain: '/', factIds: [settled[s.pick % settled.length]!] })
             } else if (s.kind === 'signal') {
               // A participant's signal moves the ring's cursor
               ringSeq += 1
@@ -174,8 +173,8 @@ describe('Layer 3: cached public pulls after notices', () => {
         }
       }),
       { numRuns: 25, examples: [
-        [[{ kind: 'settle', n: 1 }, { kind: 'pull', domain: 'app', from: 0 }, { kind: 'settle', n: 1 }, { kind: 'pull', domain: 'app', from: 0 }]],
-        [[{ kind: 'settle', n: 2 }, { kind: 'pull', domain: 'app', from: 0 }, { kind: 'withdraw', pick: 0 }, { kind: 'pull', domain: 'app', from: 0 }]],
+        [[{ kind: 'settle', n: 1 }, { kind: 'pull', domain: '/', from: 0 }, { kind: 'settle', n: 1 }, { kind: 'pull', domain: '/', from: 0 }]],
+        [[{ kind: 'settle', n: 2 }, { kind: 'pull', domain: '/', from: 0 }, { kind: 'withdraw', pick: 0 }, { kind: 'pull', domain: '/', from: 0 }]],
         [[{ kind: 'pull', domain: 'authority', from: 0 }, { kind: 'admit' }, { kind: 'pull', domain: 'authority', from: 0 }]],
       ] },
     )

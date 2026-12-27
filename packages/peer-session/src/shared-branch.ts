@@ -24,7 +24,7 @@ export async function openSharedBranch(parent: SharedBranchParent, domain: strin
   // send this device's writes first, so every participant can fetch the facts it names
   await app.sync()
   const forked = await app.session.fork({
-    domain,
+    topic: domain,
     lifetime: 'ephemeral',
     ...(at !== undefined ? { at } : {}),
   })
@@ -37,7 +37,6 @@ export async function openSharedBranch(parent: SharedBranchParent, domain: strin
     for (const [topic, b] of [...bindings.values()].flatMap(b => b.domain === domain ? b.topics.map(t => [t, b] as const) : [])) {
       const state = isTemplate(topic) ? undefined : forked.engine.getTopicState(topic)
       const res = await child.session.bindTopic({
-        domain,
         topic,
         module: b.module,
         exportName: b.exportName,

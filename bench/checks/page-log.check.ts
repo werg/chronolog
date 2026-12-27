@@ -55,14 +55,13 @@ async function makePage(before: number) {
   const genesis = await createLog(service, {
     creator: owner,
     finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(COUNTER), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
   await setup.close()
   const app = await LogApplicationSession.open({ genesis, identity: owner, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
   /** Let the open windows pass and close them: what the service holds turns final. */
@@ -79,10 +78,10 @@ async function makePage(before: number) {
     for (let i = 0; i < facts; i++) await app.write('counter', 'inc', { i: written++ })
     await settle()
     clock.offsetMs++
-    expect((await app.publishCheckpoint('app')).length).toBe(1)
+    expect((await app.publishCheckpoint('/')).length).toBe(1)
     for (let i = 0; i < TAIL; i++) await app.write('counter', 'inc', { i: written++ })
     await settle()
-    expect(app.session.unfinalFacts('app')).toBe(0)
+    expect(app.session.unfinalFacts()).toBe(0)
   }
   await goOn(before)
   const watchers = pushHub(service)

@@ -6,7 +6,7 @@ import { accountSubject, askNow, CONFIRMED_CAPABILITIES, fromOf, standsAlone, su
 import { bytesToHex, decodeUtf8, principalOf, utf8, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import type { BytesStore } from '@chronolog/records'
-import { admitKeyringAs, confirmersOf, deviceSubjectOf, inviteAccountDigest, inviteIdOf, isKeyringScope, type AuthorityAssertion, type AuthorityGenesis, type AuthorityRegisters, type JoinRequest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitKeyringAs, confirmersOf, deviceSubjectOf, inviteAccountDigest, inviteIdOf, isKeyringScope, type AuthorityAssertion, type AuthorityGenesis, type AuthorityRegisters, type JoinRequest } from './datalog-authority.js'
 import type { ConfirmNeeds, TakenOver } from './device-confirm.js'
 import type { Comparing } from './device-number.js'
 import type { KeyringEnrollment, LogApplicationSession, LogInvitation, RemovalOptions, Removed, SeatOfPerson } from './log-application.js'
@@ -350,11 +350,12 @@ export async function changeSigners(desk: DeviceActsDesk, changes: readonly Sign
 
 async function withEnds(desk: DeviceActsDesk, changes: readonly SignerChange[], by: readonly OwnersKey[]): Promise<readonly SignerChange[]> {
   const regs = desk.regs(), gone = by[0] === undefined ? null : letGo(regs, changes, 'id' in by[0] ? by[0].id : '')
-  return gone === null ? changes : [...changes, ...await endsWithout(desk, gone, !stepAtOnce(regs, by))]
+  const rules = changes.some(c => 'orders' in c && Object.hasOwn(c.orders, AUTHORITY_DOMAIN)) && !changes.some(c => 'goesOn' in c)
+  return gone === null && !rules ? changes : [...changes, ...await endsWithout(desk, gone ?? NO_ONE, { silent: !stepAtOnce(regs, by), rules })]
 }
 
-async function endsWithout({ app }: DeviceActsDesk, gone: ReadonlySet<string>, silent = false): Promise<readonly SignerChange[]> {
-  const goesOn = await app.session.endsWithout(gone, silent)
+async function endsWithout({ app }: DeviceActsDesk, gone: ReadonlySet<string>, how?: Parameters<LogSession['endsWithout']>[1]): Promise<readonly SignerChange[]> {
+  const goesOn = await app.session.endsWithout(gone, how)
   return Object.keys(goesOn).length === 0 ? [] : [{ goesOn }]
 }
 

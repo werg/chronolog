@@ -284,11 +284,11 @@ async function gamePage(n: number): Promise<{ page: Page; apps: LogApplicationSe
   // (A topic bound anew before its first write starts otherwise on a cold device than where the first binding was seen)
   await (await owner.write('feed', 'add', 1)).materialized()
   const module = `cas:sha256-${await owner.cas.put(utf8(REDUCER), [], 'public')}`
-  expect((await owner.session.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: null })).ok).toBe(true)
+  expect((await owner.session.bindTopic({ topic: 'feed', module, initialState: null })).ok).toBe(true)
   for (const app of page.apps) await app.sync()
   return { page, apps: page.apps }
 }
-const stateOf = (app: LogApplicationSession): Game => app.session.getEngine('feed').getTopicState('feed') as Game
+const stateOf = (app: LogApplicationSession): Game => app.session.getEngine().getTopicState('feed') as Game
 const accepted = async (app: LogApplicationSession, input: unknown) => (await (await app.write('feed', 'live', input)).materialized())
 
 describe('a live run on a log', () => {
@@ -378,7 +378,7 @@ describe('a live run on a log', () => {
   it('drives a reducer that declares its commands, here and in a worker', async () => {
     const { apps } = await gamePage(1), [a] = apps as [LogApplicationSession]
     const named = REDUCER.replace('reduce(before, tx, ctx) {', "reduce(before, { payload, ...rest }, ctx) {\n    if (payload.command !== 'live') return { ok: false, code: 'command:unknown' }\n    const tx = { ...rest, payload: payload.arguments }")
-    expect((await a.session.bindTopic({ domain: 'feed', topic: 'feed', module: `cas:sha256-${await a.cas.put(utf8(named), [], 'public')}` })).ok).toBe(true)
+    expect((await a.session.bindTopic({ topic: 'feed', module: `cas:sha256-${await a.cas.put(utf8(named), [], 'public')}` })).ok).toBe(true)
     expect((await accepted(a, { sit: 0 })).outcome).toBe('rejected')
     expect((await accepted(a, { command: 'live', arguments: { sit: 0 } })).outcome).toBe('accepted')
     const { port1, port2 } = new MessageChannel()

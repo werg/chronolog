@@ -39,7 +39,7 @@ const TRUST = { mode: 'trust', trustedSigners: '*', threshold: 1 } as const
 async function page(context: TestContext, pins?: (main: WasmContinuationProgram) => Record<string, WasmContinuationProgram>) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'd', isDefaultDomain: true, topics: ['proc'] }] })
+  const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner' }), { logId } = genesis
   const sandboxes: QuickJsSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device with its own content store and local store, and the builds it kept there */
@@ -48,7 +48,7 @@ async function page(context: TestContext, pins?: (main: WasmContinuationProgram)
     const sandbox = new QuickJsSandbox()
     sandboxes.push(sandbox)
     const { bytes, cas } = stores
-    const session = await LogSession.open({ logId, domains, identity, host, store: bytes, modules: { cas, sandbox, derive } })
+    const session = await LogSession.open({ logId, genesis, identity, host, store: bytes, modules: { cas, sandbox, derive } })
     await session.bootFromHost()
     await session.syncWithHost()
     const kept = async () => {
@@ -81,7 +81,7 @@ async function page(context: TestContext, pins?: (main: WasmContinuationProgram)
   }, 'public')
   const reducer = await putPackageDag(a.cas, { name: 'test/side-builds', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' },
     files: { 'index.mjs': REDUCER }, builtins: ['chronolog:derive'] }, 'public')
-  expect((await a.session.bindTopic({ domain: 'd', topic: 'proc', module: reducer.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'proc', module: reducer.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await a.session.syncWithHost()
   let runs = 0
   /** Run the process on `s` with `stdin` (a step of its own: no claim answers it), as a fresh process would (no build in memory, no result memo) */
@@ -89,9 +89,9 @@ async function page(context: TestContext, pins?: (main: WasmContinuationProgram)
     if (!warm) clearSideBuilds()
     clearPureWasiProcV3Memo()
     resetPerfCounters()
-    await s.authorCommand({ domain: 'd', topic: 'proc', command: 'run', input: { stdin, run: String(++runs) } })
+    await s.authorCommand({ topic: 'proc', command: 'run', input: { stdin, run: String(++runs) } })
     await s.syncWithHost()
-    return (await s.query('d', 'proc', null) as string[]).at(-1)
+    return (await s.query('proc', null) as string[]).at(-1)
   }
   const buildOf = (name: string) => compileWasmContinuationSide(main, fixture(name))
   const keyOf = (name: string) => sideBuildKey(main, buildOf(name).sourceHash)
@@ -99,8 +99,8 @@ async function page(context: TestContext, pins?: (main: WasmContinuationProgram)
   const claim = async (identity: ReturnType<typeof createLogIdentity>, key: string, program: WasmContinuationProgram) => {
     const ref = await putWasmContinuationProgram(a.cas, program, 'public')
     await a.session.publishContent([ref.slice('cas:sha256-'.length)])
-    const fact = written(identity, { logId, domain: 'd', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: key, outputRoot: ref, runtime: WASM_CONTINUATION_BUILD_FORMAT })] })
-    expect(await handIn(host, logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
+    const fact = written(identity, { logId, domain: '/', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: key, outputRoot: ref, runtime: WASM_CONTINUATION_BUILD_FORMAT })] })
+    expect(await handIn(host, logId, { domain: '/', ...fact })).toMatchObject({ ok: true })
     return ref
   }
   return { host, logId, owner, main, a, device, writer, run, buildOf, keyOf, claim, pinned }
@@ -147,7 +147,7 @@ describe('program builds as claimed derivations', () => {
     expect(await b.kept()).toEqual([keyOf('liba.so'), keyOf('libb.so')].sort())
     const right = await putWasmContinuationProgram(b.cas, buildOf('libb.so'), 'public')
     expect(b.session.derivationEvidence).toEqual([{
-      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: keyOf('libb.so'), claimedOutputRoot: wrong, executedOutputRoot: right,
+      kind: 'overturn', domain: '/', topic: 'proc', drvHash: keyOf('libb.so'), claimedOutputRoot: wrong, executedOutputRoot: right,
       claimers: [mallory.id],
     }])
   }, 120_000)
@@ -212,14 +212,14 @@ describe('program builds as claimed derivations', () => {
     expect(counted()).toEqual([2, 0])
     const key = liar.keyOf('liba.so')
     expect(c.session.derivationEvidence).toEqual([{
-      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: key, claimedOutputRoot: liar.pinned[key],
+      kind: 'overturn', domain: '/', topic: 'proc', drvHash: key, claimedOutputRoot: liar.pinned[key],
       executedOutputRoot: await putWasmContinuationProgram(c.cas, liar.buildOf('liba.so'), 'public'), claimers: [], pinned: true,
     }])
   }, 120_000)
 
   it('builds a main program through the session: own build, then trusted claims, verified or reopened', async context => {
     const { owner, a, device, writer } = await page(context)
-    const at = { domain: 'd', topic: 'proc' }
+    const at = 'proc'
     const source = fixture('main.wasm')
     const io = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true, polls: 'io' } as const
     const first = await a.session.buildContinuation(at, source, io)
@@ -243,7 +243,7 @@ describe('program builds as claimed derivations', () => {
   }, 120_000)
 
   it('claims no build that takes longer to send than to make', async context => {
-    const { a, device, writer } = await page(context), at = { domain: 'd', topic: 'proc' }
+    const { a, device, writer } = await page(context), at = 'proc'
     const io = { maxMemoryBytes: 64 * 1024 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true, polls: 'io' } as const
     const u32 = (n: number): number[] => n < 0x80 ? [n] : [(n & 0x7f) | 0x80, ...u32(n >>> 7)]
     /** A program with so many bytes of data, no two parts of them alike. */

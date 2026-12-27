@@ -5,14 +5,12 @@ import type { DomainStates } from './log-session-states.js'
 import { keptEntry, type EntryLogs, type KeptEntry } from './entry-log.js'
 import type { SeatSecrets } from './seat-secrets.js'
 import type { LogEntry } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
-import type { LogAuthorityView } from './log-authority-view.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, type FoldsOnto } from './datalog-authority.js'
+import type { AuthorityCheckpointBase } from './log-authority-view.js'
 import { loadAfter, type AddedToRestored, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredRefusal } from './log-session-store.js'
 import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
-import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
-import { assertGenesis } from './log-session-genesis.js'
-import { isGenesisOf } from './genesis-parts.js'
+import type { DomainRecord, LogChangeSource, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 import { readableFoldSnapshot, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 
@@ -58,12 +56,14 @@ export interface LogSessionPersistenceAccess {
   /** Take certificates, settled batches and void entries this device's store kept, judged before they were written; returns the domains that took any. */
   /** The time in touch and the entries given up, as this device's store has them. */
   restoreOrderChanges(time: ContactTime | null, givenUp: readonly GivenUp[]): void
+  /** The code that takes those is here. */
+  readyOrders(): Promise<void>
   restoreLanes(certificates: readonly StoredCertificate[], batches: ReadonlyMap<string, readonly SettledBatch[]>, voided: ReadonlyMap<string, readonly string[]>): Set<string>
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
-  genesis: DomainLogGenesis | null
   begins: LoadedSessionState['begins']
-  ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
+  /** Begin the authority with this state of it. */
+  startAuthority(base: AuthorityCheckpointBase): void
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<string, Uint8Array>>
   readonly seatSecrets: SeatSecrets
@@ -71,7 +71,7 @@ export interface LogSessionPersistenceAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
   /** Loads what the folds of these need (`LogSession.#readyFor`). */
-  readyFor(entries: readonly LogEntry[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void>
+  readyFor(entries: readonly LogEntry[], registers?: FoldsOnto): Promise<void>
   readonly pendingOutbox: PendingOutboxItem[]
   /** Take over a sibling's unsent writes once it is gone (`OutboxWriters.watch`). */
   watchWriter(writer: string): void
@@ -115,9 +115,9 @@ async function holdStored(session: LogSessionPersistenceAccess, domain: string, 
 /** Take up what a session over this store couldn't check or read yet. */
 async function takeWaiting(session: LogSessionPersistenceAccess, waiting: readonly KeptEntry[]): Promise<void> {
   const byDomain = new Map<string, KeptEntry[]>()
-  for (const row of waiting) if (row.domain === AUTHORITY_DOMAIN || session.domainSpecs.has(row.domain)) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], row])
+  for (const row of waiting) byDomain.set(row.domain, [...byDomain.get(row.domain) ?? [], row])
   for (const [domain, rows] of byDomain) {
-    session.entries.restoreUnread(domain, rows.filter(row => row.unchecked !== true))
+    if (domain === AUTHORITY_DOMAIN || session.domainSpecs.has(domain)) session.entries.restoreUnread(domain, rows.filter(row => row.unchecked !== true))
     await session.entries.take(domain, rows.filter(row => row.unchecked === true), 'store')
   }
   if (byDomain.size > 0) await session.entries.lookAgain()
@@ -131,10 +131,7 @@ function queueStored(session: LogSessionPersistenceAccess, { domain, factId, seq
 export async function restore(session: LogSessionPersistenceAccess): Promise<void> {
   const loaded = await session.store?.load()
   if (loaded === undefined || loaded === null) return
-  const { genesis } = loaded
-  if (genesis.logId !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
-  assertGenesis(genesis, session.logId)
-  session.genesis = genesis
+  if (loaded.genesis.logId !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   session.begins = loaded.begins
   for (const [key, programRef] of loaded.builds) session.ownBuilds.set(key, programRef)
   for (const k of loaded.groupKeys) {
@@ -164,7 +161,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
         if (d === AUTHORITY_DOMAIN) {
           const { registers, entryCount, inlineBodies, programBindings } = b.authority!
           await session.readyFor([], registers)
-          session.ensureAuthorityView(genesis).installBase({
+          session.startAuthority({
             throughMs: b.throughMs, entryCount, registers: AuthorityRegisters.fromRecord(registers),
             ...(inlineBodies !== undefined ? { inlineBodies } : {}),
             ...(Array.isArray(programBindings) ? { programBindings } : {}),
@@ -180,6 +177,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       session.restoreLanes(of.flatMap(([, { certificates }]) => certificates), new Map(of.map(([d, { batches }]) => [d, batches])), new Map([...loaded.voidEntries].filter(([d]) => which(d))))
     }
     session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
+    if ([...loaded.domains.values()].some(d => d.certificates.length + d.batches.length > 0)) await session.readyOrders()
     // The authority first: which key a private state is written under is a number, and the authority says whose
     const isAuthority = (d: string): boolean => d === AUTHORITY_DOMAIN, first = loaded.checkpointBases.get(AUTHORITY_DOMAIN)
     if (first !== undefined) await startAt(AUTHORITY_DOMAIN, first)
@@ -247,11 +245,11 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   const changed: string[] = []
   session.changeSource = 'store'
   try {
-    session.genesis ??= loaded.genesis
-    if (!isGenesisOf(session.genesis, session.logId)) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
+    if (loaded.genesis.logId !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
     const rows = [...loaded.domains.values()]
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
     session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
+    if (rows.some(d => d.certificates.length > 0)) await session.readyOrders()
     const decided = session.restoreLanes(rows.flatMap(d => d.certificates), new Map(), loaded.voidEntries)
     const authority = await session.takeStoredAuthority(loaded.domains.get(AUTHORITY_DOMAIN)?.entries ?? [], made)
     // A sibling's cursors only page the service: take the further one's place (pulling again is

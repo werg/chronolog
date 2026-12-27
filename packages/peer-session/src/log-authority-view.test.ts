@@ -12,7 +12,7 @@ describe('the authority view', () => {
   it('folds a fact dated after the others onto the end: the registers of a full fold, the same work at 5 and 45 facts', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const genesis = await createLog(service, { creator: owner })
     const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => said(e.entry) ?? [])
     let t = Math.max(Date.now(), ...base.map(f => f.head.at ?? 0))
     const admission = (authorTimeMs: number): LogEntry => createAuthorityEntry({
@@ -54,7 +54,7 @@ describe('the authority view', () => {
   })
   it('answers for the time asked, whichever time was asked first: a role with an end, a membership with an end', () => {
     const owner = createLogIdentity(), [ada, ben] = [createLogIdentity(), createLogIdentity()], t = 1_800_000_000_000
-    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: t, grants: [], domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: t, grants: [] })
     const facts = [
       [...admitAs(ada.publicKeyHex, 'reader'), ...admitAs(ben.publicKeyHex, 'reader')],
       [{ relation: 'grant' as const, subject: deviceSubjectOf(ada.publicKeyHex), role: 'admin', target: 'page', untilMs: t + 100 }],
@@ -79,7 +79,7 @@ describe('the authority view', () => {
   it('two acts by one key at the same moment both count, and come to the same in either order of arrival', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), added = createLogIdentity(), member = added.publicKeyHex, other = createLogIdentity().publicKeyHex
-    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const genesis = await createLog(service, { creator: owner })
     const base = (await service.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '')).entries.flatMap(e => said(e.entry) ?? [])
     const at = Math.max(Date.now(), ...base.map(f => f.head.at ?? 0)) + 1
     const act = (assertions: Parameters<typeof createAuthorityEntry>[0]['assertions']) => createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: at, assertions }).said

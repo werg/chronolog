@@ -36,15 +36,15 @@ it.each([
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 10_000 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'], ...(open ? {} : { privacy: { content: { group } } }) }],
+    settings: { '/': { ...(open ? {} : { readers: { group } }) } },
     ...(open ? {} : { initialGroups: [groupEpoch(group, key)] }),
   })
   const others = Array.from({ length: devices - 1 }, () => createLogIdentity())
   for (const other of others) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: other.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
-  expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: null })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'notes', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: null })).ok).toBe(true)
   await setup.close()
   clock.t += 100
   const device = (identity: ReturnType<typeof createLogIdentity>, at: LogServiceApi = host) =>

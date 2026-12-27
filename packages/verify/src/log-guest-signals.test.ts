@@ -61,13 +61,13 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   const now = () => clock.t
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), stranger = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
+  const genesis = await createLog(host, { creator: owner, grants: [] })
   const logId = genesis.logId
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId, identity: owner, host, now, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId, identity: owner, host, now, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(BOOK), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'book', module, initialState: { n: 0 } })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'book', module, initialState: { n: 0 } })).ok).toBe(true)
   const open = async (identity: LogPrincipalIdentity) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
@@ -125,7 +125,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
 it('a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member\'s device drops its presence', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoVote: false })
   const owner = createLogIdentity(), visitor = createLogIdentity(), other = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, grants: [], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }] })
+  const genesis = await createLog(host, { creator: owner, grants: [] })
   const logId = genesis.logId
   const open = async (identity: LogPrincipalIdentity) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -169,10 +169,7 @@ it.each([false, true])('batched push matches individual checks before and after 
   const options = { identity: createLogIdentity(), store: new MemoryBytesStore() }
   const host = new LogService(options)
   const owner = createLogIdentity(), member = createLogIdentity(), guest = createLogIdentity()
-  const { logId } = await createLog(host, { creator: owner, grants: [], domains: [
-    { domain: 'feed', topics: ['feed'], isDefaultDomain: true,
-      ...(privateLog ? { privacy: { content: { group: 'default' } } } : {}) },
-  ] })
+  const { logId } = await createLog(host, { creator: owner, grants: [], settings: { '/': { ...(privateLog ? { readers: { group: 'default' } } : {}) } } })
   await admitPrincipal(host, logId, { admitter: owner, principalHex: member.id, role: 'reader' })
   const listeners = [member.id, guest.id, owner.id, member.id]
   const signal = { topic: 'ping', from: 'sender', to: null, seq: 1, sentAtMs: 1, payload: 'hello' }

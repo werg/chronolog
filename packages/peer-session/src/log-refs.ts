@@ -92,7 +92,7 @@ async function expandWildcardPaths(source: LogApplicationSession, domain: string
   if (basePath[0] === 'topic' && typeof basePath[1] === 'string') {
     target = walk(engine.getTopicState(basePath[1]), basePath.slice(2))
   } else if (basePath[0] === 'export' && typeof basePath[1] === 'string' && typeof basePath[2] === 'string') {
-    const exported = await source.session.readExport(domain, basePath[1], basePath[2])
+    const exported = await source.session.readExport(basePath[1], basePath[2])
     target = walk(exported, basePath.slice(3))
   } else if (basePath[0] === 'out' && typeof basePath[1] === 'string' && typeof basePath[2] === 'string') {
     const row = engine.outboxRows().get(basePath[1])?.get(basePath[2])

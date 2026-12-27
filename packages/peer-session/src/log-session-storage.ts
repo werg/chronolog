@@ -1,42 +1,41 @@
+import { nameInKey } from '@chronolog/canonical'
 import { protocolMismatch } from '@chronolog/protocol'
 import { decodeLogValue, encodeLogValue } from './log-wire.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import { readGenesis } from './genesis-parts.js'
-
-/** Where a log service keeps each record in its `BytesStore`. */
-const seg = (part: string): string => encodeURIComponent(part)
 
 const pad = (n: number): string => String(n).padStart(15, '0')
 
 /** Most entries one checkpoint's retention pass drops the bodies of (`#pruneHistory`). */
 export const PRUNE_BATCH_ENTRIES = 2_000
 
+/** Where a log service keeps each record in its `BytesStore`. */
 export const LogStoreKeys = {
   log: (logId: string) => `log/${logId}/`,
   /** A domain's persistent Negentropy index (`NegentropyIndex`); rebuilt, never transferred. */
-  negentropy: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}/n/`,
+  negentropy: (logId: string, domain: string) => `log/${logId}/d/${nameInKey(domain)}/n/`,
   meta: (logId: string) => `log/${logId}/meta`,
   auth: (logId: string) => `log/${logId}/auth`,
   /** One row of the authority registers (`registerRowPath`): a fact rewrites only the rows it changed. */
   authorityRow: (logId: string, path: string) => `log/${logId}/ar/${path}`,
   authorityRows: (logId: string) => `log/${logId}/ar/`,
   ingress: (logId: string) => `log/${logId}/ingress`,
-  domain: (logId: string, domain: string) => `log/${logId}/d/${seg(domain)}`,
-  fact: (logId: string, domain: string, factId: string) => `log/${logId}/d/${seg(domain)}/f/${factId}`,
+  domain: (logId: string, domain: string) => `log/${logId}/d/${nameInKey(domain)}`,
+  fact: (logId: string, domain: string, factId: string) => `log/${logId}/d/${nameInKey(domain)}/f/${factId}`,
   lockbox: (logId: string, group: string, epoch: string, recipientHex: string) =>
-    `log/${logId}/lb/${seg(group)}/${epoch}/${recipientHex}`,
+    `log/${logId}/lb/${nameInKey(group)}/${epoch}/${recipientHex}`,
   /** Which lockbox came when, kept only where the log has another host, which reads by it. */
   lockboxCame: (logId: string, seq = '') => `log/${logId}/lba/${seq}`,
   lockboxes: (logId: string) => `log/${logId}/lb/`,
   recipientLockboxes: (logId: string, recipientHex: string) => `log/${logId}/lbr/${recipientHex}/`,
   recipientLockbox: (logId: string, recipientHex: string, group: string, epoch: string) =>
-    `log/${logId}/lbr/${recipientHex}/${seg(group)}/${epoch}`,
+    `log/${logId}/lbr/${recipientHex}/${nameInKey(group)}/${epoch}`,
   /** The key behind an id (`LogKeys`), as long as the log is here. */
   key: (logId: string, id: string) => `log/${logId}/id/${id}`,
-  view: (logId: string, viewName: string, cutTimeMs: number) => `log/${logId}/xv/${seg(viewName)}/${pad(cutTimeMs)}`,
-  latestView: (logId: string, viewName: string) => `log/${logId}/xvl/${seg(viewName)}`,
-  nonce: (key: string) => `nonce/${seg(key)}`,
-  nonceExpiry: (staleAt: number, key: string) => `nonce-expiry/${pad(staleAt)}/${seg(key)}`,
+  view: (logId: string, viewName: string, cutTimeMs: number) => `log/${logId}/xv/${nameInKey(viewName)}/${pad(cutTimeMs)}`,
+  latestView: (logId: string, viewName: string) => `log/${logId}/xvl/${nameInKey(viewName)}`,
+  nonce: (key: string) => `nonce/${nameInKey(key)}`,
+  nonceExpiry: (staleAt: number, key: string) => `nonce-expiry/${pad(staleAt)}/${nameInKey(key)}`,
   /** A public content node a log holds (`ContentMark`): served to anyone who reads the log. By node first, so the logs holding one stand together. */
   content: (logId: string, hash: string) => `content/${hash}/${logId}`,
   contentHolders: (hash: string) => `content/${hash}/`,
@@ -67,9 +66,9 @@ export const contentNamer = {
   entry: (factId: string) => `e/${factId}`,
   /** What an entry's claims name, which may come after it. */
   results: (copy: string) => `r/${copy}`,
-  state: (domain: string) => `s/${seg(domain)}`,
-  checkpoints: (domain: string) => `cp/${seg(domain)}/`,
-  checkpoint: (domain: string, throughMs: number) => `cp/${seg(domain)}/${pad(throughMs)}`,
+  state: (domain: string) => `s/${nameInKey(domain)}`,
+  checkpoints: (domain: string) => `cp/${nameInKey(domain)}/`,
+  checkpoint: (domain: string, throughMs: number) => `cp/${nameInKey(domain)}/${pad(throughMs)}`,
 } as const
 
 /** What a log has of a content node. `LEAF` and `WHOLE`: everything under it too; a leaf links nothing. */

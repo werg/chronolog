@@ -16,7 +16,7 @@ import {
   type AuthorityAssertion, type HostRequestAction, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
 } from './index.js'
 
-const GROUP = 'b2'.repeat(32), DOMAIN = 'payroll'
+const GROUP = 'b2'.repeat(32), DOMAIN = '/'
 const LIST = 'export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'
 
 const opened: LogApplicationSession[] = []
@@ -29,8 +29,7 @@ async function page(options: { readonly grants?: readonly { readonly subject: st
   const [owner, ben, helper] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(service, {
     creator: owner, creatorAccountId: 'acct:ada-lovelace', trustedIssuers: [service.identity.publicKeyHex], grants: options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: 'page' }],
-    domains: [{ domain: DOMAIN, privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['salaries'] },
-      ...(options.open !== undefined ? [{ domain: options.open, topics: ['news'] }] : [])],
+    settings: { [DOMAIN]: { readers: { group: GROUP } }, ...(options.open !== undefined ? { [options.open]: { readers: 'public' as const } } : {}) },
     initialGroups: [groupEpoch(GROUP, key)],
   })
   const { logId } = genesis
@@ -57,7 +56,7 @@ async function page(options: { readonly grants?: readonly { readonly subject: st
   const a = await open(owner)
   a.session.setGroupKey(GROUP, key)
   const module = `cas:sha256-${await a.cas.put(utf8(LIST), [], 'public')}`
-  expect((await a.session.bindTopic({ domain: DOMAIN, topic: 'salaries', module, initialState: [] })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'salaries', module, initialState: [] })).ok).toBe(true)
   await a.setDisplayName('Ada Lovelace')
   await a.admitMember({ principalHex: ben.id, role: 'writer', accountId: 'acct:ben-franklin', wrapKeyHex: bytesToHex(ben.wrapPublicKey) })
   expect((await (await a.write('salaries', 'add', { text: 'before you came' })).materialized()).outcome).toBe('accepted')
@@ -242,7 +241,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
       while (device.id < p.ben.id !== lower) device = createLogIdentity()
       await p.a.admitMember({ principalHex: device.id, role: 'reader', wrapKeyHex: bytesToHex(device.wrapPublicKey) })
       await member.sync()
-      const fresh = new LogSession({ logId: p.logId, genesis: p.genesis, identity: device, domains: p.genesis.domains })
+      const fresh = new LogSession({ logId: p.logId, genesis: p.genesis, identity: device })
       await reconcilePeerSessions(member.session, fresh, { signal: AbortSignal.timeout(10_000) })
       expect([...fresh.authority!.latest().registers.devices], String(lower)).toEqual(expect.arrayContaining(known))
       await fresh.close()
@@ -254,7 +253,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     for (const lower of [true, false]) {
       let device = createLogIdentity()
       while (device.id < p.owner.id !== lower) device = createLogIdentity()
-      const stranger = new LogSession({ logId: p.logId, genesis: p.genesis, identity: device, domains: p.genesis.domains })
+      const stranger = new LogSession({ logId: p.logId, genesis: p.genesis, identity: device })
       // It ends by itself, not by the limit
       const limit = AbortSignal.timeout(10_000)
       await reconcilePeerSessions(p.a.session, stranger, { signal: limit })
@@ -487,7 +486,7 @@ describe('one signed read request serves for the log until it is five minutes ol
   it('is taken by the service it was made for, and by no other that has the log', async () => {
     const store = new MemoryBytesStore(), owner = createLogIdentity(), HERE = 'https://pages.test', THERE = 'https://elsewhere.test'
     const [here, there] = [HERE, THERE].map(origin => new LogService({ identity: createLogIdentity(), store, origins: [origin] })) as [LogService, LogService]
-    const { logId } = await createLog(here, { creator: owner, domains: [{ domain: DOMAIN, privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['salaries'] }] })
+    const { logId } = await createLog(here, { creator: owner, settings: { '/': { readers: { group: GROUP } } } })
     const ask = (service: LogService, to: string, change: Partial<SignedHostRequest> = {}) =>
       answerOf(() => service.pullAfter(logId, DOMAIN, '', { reader: { ...signHostRequest({ action: 'read', to, logId, body: null, issuedAtMs: Date.now(), signer: owner }), ...change } as never }))
     expect(await ask(here, HERE)).toMatch(/^answered/u)

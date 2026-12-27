@@ -7,7 +7,7 @@
 import { NEVER, accountSubject, directCohort, isOwnCohort, isSomebody, jobCohort, keyringSubject, orgSubject, type Until } from '@chronolog/authority'
 import type { AuthorityRegistersRecord, WorksFor } from './datalog-authority.js'
 import type { PrincipalId } from '@chronolog/canonical'
-import { deviceSubjectOf, principalOfSubject } from './datalog-authority.js'
+import { deviceSubjectOf, principalOfSubject } from './authority-values.js'
 import { keysChanged, LayeredMap } from './layered-map.js'
 
 /** The registers that say who is where. */

@@ -12,7 +12,8 @@
 //! `u8 1, chain`, a chain being `u64 height, [32] head, i64 atMs, i64 authorityMs, i64 floorMs, u32 stateKey`.
 //!
 //! Context: `u8 kind (0 sequencer, 1 bft-qc, 2 crash-quorum), u8 state (1: headers carry it), [32] stateFormat (only when state is 1),
-//! [32] sequence, u32 step, [32] stepHash, i64 epoch, i64 windowMs, chain start, u32 n, n * ([1952] ML-DSA-65 public key, u64 weight)`.
+//! [32] sequence, u32 step, [32] stepHash, i64 epoch, i64 windowMs, i64 rulesMs, chain start, u32 n,
+//! n * ([1952] ML-DSA-65 public key, u64 weight)`.
 //!
 //! Header: `u64 height, [32] prev, u32 step, [32] stepHash, i64 atMs, i64 authorityMs, [32] programs, u32 count, [32] ids, u8 hasState`, and only
 //! when that is 1 `[32] stateFormat, [32] root, u32 key, [32] authority`; 161 or 261 bytes.
@@ -45,7 +46,7 @@
 //!
 //! Rules. A certificate extends the chain only at `height + 1`, over the current head, with an `atMs`
 //! past the last one's, an `authorityMs` not before it, distinct ids and a valid proof; anything else changes
-//! nothing. Its `authorityMs` is not before the binding itself (`epoch - 1`), and one that names ids is at most `windowMs` behind its
+//! nothing. Its `authorityMs` is not before the binding itself (`epoch - 1`), and one that names ids is at most `rulesMs` behind its
 //! `atMs`: whoever makes batches cannot go by an authority from long ago. Its ids are the header's: as many, under its root. It carries a state exactly when the
 //! context says so. The ceiling is the authority domain's final cut: a batch whose `authorityMs` is past it
 //! waits. A batch raises the floor to `atMs - windowMs` (it never falls, whatever window a later
@@ -103,6 +104,8 @@ pub struct Context<'a> {
     pub step: Step,
     pub epoch: i64,
     pub window: i64,
+    /// How far behind its own time a batch that names ids may have its authority cut.
+    pub rules: i64,
     pub start: Chain,
     pub members: Vec<Member<'a>>,
 }
@@ -148,9 +151,10 @@ impl<'a> Context<'a> {
         let step = Step::read(&mut r);
         let epoch = r.i64();
         let window = r.i64();
+        let rules = r.i64();
         let start = Chain::read(&mut r);
         let n = r.count(PUBLIC_KEY_BYTES + 8);
-        if window < 0 || n == 0 || n > MAX_MEMBERS || (kind == Kind::Sequencer && n != 1) {
+        if window < 0 || rules < 0 || n == 0 || n > MAX_MEMBERS || (kind == Kind::Sequencer && n != 1) {
             trap()
         }
         let mut members = Vec::with_capacity(n);
@@ -166,7 +170,7 @@ impl<'a> Context<'a> {
             members.push(Member { key, weight });
         }
         r.done();
-        Context { kind, state_format, sequence, step, epoch, window, start, members }
+        Context { kind, state_format, sequence, step, epoch, window, rules, start, members }
     }
 
     /// The least weight that certifies a batch.
@@ -269,11 +273,11 @@ impl Header {
     }
 
     /// Whether the header is well formed on its own, under the context.
-    fn well_formed(&self, ctx: &Context) -> bool {
+    pub fn well_formed(&self, ctx: &Context) -> bool {
         self.height > 0
             && self.step == ctx.step
             && self.authority >= add(ctx.epoch, -1)
-            && (self.count == 0 || self.authority >= add(self.at, -ctx.window))
+            && (self.count == 0 || self.authority >= add(self.at, -ctx.rules))
             && self.count as usize <= MAX_BATCH
             && self.state.as_ref().map(|s| s.format) == ctx.state_format
     }
@@ -314,7 +318,7 @@ impl<'a> Certificate<'a> {
     }
 
     /// Whether the header is well formed and `ids` are the ones it commits to, each once (the proof aside).
-    fn well_formed(&self, ctx: &Context) -> bool {
+    pub fn well_formed(&self, ctx: &Context) -> bool {
         self.header.well_formed(ctx)
             && self.ids.iter().collect::<BTreeSet<_>>().len() == self.ids.len()
             && ids_root(&self.ids) == self.header.ids

@@ -40,10 +40,10 @@ describe('multi-replica DST over page logs', () => {
         creator: admin!, creatorAccountId: 'acct:dst-admin',
         createdAtMs: cluster.virtualTimeMs + Math.min(...Object.values(skews)),
         initialGroups: [groupEpoch(group, key)],
-        domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['counter'] }],
+        settings: { '/': { readers: { group } } },
       })
       for (const id of [peerB!, peerC!]) await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.id, role: 'writer' })
-      const base = { host, genesis, programs: [COUNTER], initialBindings: [{ domain: 'app', topic: 'counter', programHash: COUNTER.hash, initialState: 10 }] }
+      const base = { host, genesis, programs: [COUNTER], initialBindings: [{ topic: 'counter', programHash: COUNTER.hash, initialState: 10 }] }
       const keys = [[group, key]] as const
       await cluster.addPeer({ ...base, id: 'admin', identity: admin!, groupKeys: keys, clockSkewMs: skews.admin })
       await cluster.addPeer({ ...base, id: 'peerB', identity: peerB!, groupKeys: keys, clockSkewMs: skews.peerB })
@@ -58,7 +58,7 @@ describe('multi-replica DST over page logs', () => {
       cluster.network.partition('blind', 'peerB')
 
       const write = async (peerId: string, delta: number, skewMs = 0) => {
-        await cluster.peers.get(peerId)!.session.authorCommand({ domain: 'app', topic: 'counter', command: 'add', input: { delta }, authorTimeMs: cluster.peerTime(peerId) + skewMs })
+        await cluster.peers.get(peerId)!.session.authorCommand({ topic: 'counter', command: 'add', input: { delta }, authorTimeMs: cluster.peerTime(peerId) + skewMs })
       }
       for (let i = 0; i < 6; i++) {
         const peerId = cluster.rng.pick(['admin', 'peerB', 'peerC'] as const)
@@ -78,13 +78,13 @@ describe('multi-replica DST over page logs', () => {
       await cluster.healAndConverge(4)
       cluster.assertPartitionParity()
 
-      const values = ['admin', 'peerB', 'peerC'].map(id => cluster.peers.get(id)!.session.getEngine('app').getTopicState('counter'))
+      const values = ['admin', 'peerB', 'peerC'].map(id => cluster.peers.get(id)!.session.getEngine().getTopicState('counter'))
       expect(new Set(values).size).toBe(1)
       expect(typeof values[0] === 'number' && values[0] >= 0).toBe(true)
       // Peers send a private domain only to readers: the blind peer is not on the log, and holds nothing of the app nor of the rights
-      const held = (await cluster.factsOf('peerB')).find(d => d.domain === 'app')!
+      const held = (await cluster.factsOf('peerB')).find(d => d.domain === '/')!
       expect(held.entries.length).toBeGreaterThan(0)
-      const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
+      const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === '/')
       expect(blindHeld?.entries.length ?? 0).toBe(0)
       const rights = (id: string) => cluster.peers.get(id)!.session.authority?.entries().size ?? 0
       expect([rights('blind'), rights('admin')]).toEqual([0, 3])

@@ -36,12 +36,15 @@ describe('a genesis and its parts', () => {
     expect(genesisLogId({ ...b, seed: a.seed })).toBe(a.logId)
   })
 
-  it('has its domains by name, however they were given, and no more than 1,000', () => {
-    const many = (n: number) => Array.from({ length: n }, (_, i) => ({ domain: `d${i}`, topics: [`t${i}`], isDefaultDomain: i === 0 }))
-    const genesis = made({ domains: many(12) })
-    expect(genesis.domains.map(d => d.domain)).toEqual([...genesis.domains.map(d => d.domain)].sort())
-    expect(isGenesisOf({ ...genesis, domains: [...genesis.domains].reverse() }, genesis.logId)).toBe(false)
-    expect(made({ domains: many(1000) }).domains).toHaveLength(1000)
-    expect(() => made({ domains: many(1001) })).toThrow('at most 1000 domains')
+  it('has its settings by topic, in whatever order they were given, and reads them back in that of their names', () => {
+    const names = Array.from({ length: 12 }, (_, i) => `d${i}`), of = (list: readonly string[]) => Object.fromEntries(list.map(name => [name, { readers: 'public' as const }]))
+    const genesis = made({ settings: of(names) }), { settings } = genesis
+    expect(Object.keys(readGenesis(genesisBytes(genesis)).settings)).toEqual(['/', 'authority', ...names].sort())
+    expect(isGenesisOf({ ...genesis, settings: Object.fromEntries(Object.entries(settings).reverse()) }, genesis.logId)).toBe(true)
+    expect(isGenesisOf({ ...genesis, settings: { ...settings, d3: { readers: { group: 'default' } } } }, genesis.logId)).toBe(false)
+    const { d3: _d3, ...fewer } = settings
+    expect(isGenesisOf({ ...genesis, settings: fewer }, genesis.logId)).toBe(false)
+    expect(Object.keys(made({ settings: of(Array.from({ length: 1000 - 2 }, (_, i) => `t${i}`)) }).settings)).toHaveLength(1000)
+    expect(() => made({ settings: of(Array.from({ length: 1001 - 2 }, (_, i) => `t${i}`)) })).toThrow('at most 1000 topics')
   })
 })

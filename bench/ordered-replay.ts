@@ -37,7 +37,6 @@ for (let run = 0; run < repeats; run++) {
   const genesis = await createLog(host, {
     creator: owner,
     finality: 'none',
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['journal'] }],
     initialAuthority: [tailAuthor, lateAuthor].flatMap(a => admitAs(a.publicKeyHex, 'writer')),
   })
   const open = (identity: LogPrincipalIdentity) => LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -48,7 +47,7 @@ for (let run = 0; run < repeats; run++) {
     const imports = await seedStandardModules(base.cas)
     const sqlModule = imports['chronolog/sql']
     assert.ok(sqlModule, 'chronolog/sql module missing')
-    assert.ok((await base.session.bindTopic({ domain: 'app', topic: 'journal', module: sqlModule, imports })).ok)
+    assert.ok((await base.session.bindTopic({ topic: 'journal', module: sqlModule, imports })).ok)
     const t0 = Date.now() + 1
     async function write(peer: LogApplicationSession, time: number, command: string, input: unknown) {
       const op = await peer.write('journal', command, input, { authorTimeMs: t0 + time })
@@ -75,14 +74,14 @@ for (let run = 0; run < repeats; run++) {
       ? [['halfway', late, middle.id], ['append', tail, last.id]]
       : [['append', tail, last.id], ['halfway', late, middle.id]]
     for (const [label, author, id] of order) {
-      const { entries, keys } = await author.session.peerEntries('app', [id])
+      const { entries, keys } = await author.session.peerEntries('/', [id])
       assert.equal(entries.length, 1)
       const observer = await open(createLogIdentity())
       try {
         await observer.sync()
         observer.setOnline(false)
         const start = performance.now()
-        const { accepted } = await observer.session.ingestPeerEntries('app', entries.map(e => e.entry), { keys })
+        const { accepted } = await observer.session.ingestPeerEntries('/', entries.map(e => e.entry), { keys })
         assert.ok(accepted.includes(id))
         const rows = (await observer.query('journal', COUNT) as CountResult).rows
         samples[label].push(performance.now() - start)

@@ -98,14 +98,14 @@ async function teamLog() {
     creator: owner, creatorAccountId: 'acct:owner',
     // The service anchors alone with a short window: keys go out once admissions are final
     finality: notaryPolicy(host.info().voterId, { quietMs: 300, intervalMs: 0 }),
-    domains: [{ domain: 'notes', privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['notes'] }],
+    settings: { '/': { readers: { group: GROUP } } },
     initialGroups: [groupEpoch(GROUP, key)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
   return { host, owner, admin, key, genesis }
 }
 

@@ -1,9 +1,9 @@
-import { perfCount } from '@chronolog/canonical'
+import { perfCount, nameInKey } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, type DomainFoldEngine } from '@chronolog/kernel'
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { checkpointBaseRecord, type CheckpointBaseRecord, type LogBase, unsigned } from './log-session-checkpoint-format.js'
-import { gapPrefix, loadAfter, type LoadAfter, type LogSessionStore, pad, placeOf, seg } from './log-session-store.js'
+import { gapPrefix, loadAfter, type LoadAfter, type LogSessionStore, pad, placeOf } from './log-session-store.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 import type { FoldItem, OwnBase } from './log-session-fold-snapshot.js'
@@ -168,8 +168,8 @@ async function standOn(main: OwnReadingAccess, domain: string, base: LogBase, { 
 
 // ── In the store ──
 
-const recordsOf = (logId: string, domain: string, kinds: readonly string[]): string[] => kinds.map(kind => `ls/${logId}/${kind}/${seg(domain)}`)
-const logOf = (logId: string, domain: string): string => `le/${logId}/${seg(domain)}/`
+const recordsOf = (logId: string, domain: string, kinds: readonly string[]): string[] => kinds.map(kind => `ls/${logId}/${kind}/${nameInKey(domain)}`)
+const logOf = (logId: string, domain: string): string => `le/${logId}/${nameInKey(domain)}/`
 
 /** What a session knows whatever domain it reads: keys, programs, the log's genesis. */
 const SHARED = new Set(['g', 'k', 'id', 'ss', 'b', 'dc', 'ct'])

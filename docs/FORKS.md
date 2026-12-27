@@ -1,12 +1,12 @@
 # Forking a page log
 
-`LogSession.fork(options)` branches one domain of a page log (the first domain unless `domain` names
-another). The result carries a `DomainFoldEngine` holding the fork's state, a descriptor of the fork
+`LogSession.fork(options)` branches one domain of a page log: the one that `topic` is in, by default the
+root's. The result carries a `DomainFoldEngine` holding the fork's state, a descriptor of the fork
 and, for a fork that became a new log, the child's genesis.
 
 ```ts
 const result = await session.fork({
-  domain: 'app',
+  topic: 'games',
   lifetime: 'persistent',  // 'in-memory' | 'ephemeral' | 'persistent'
   forkMode: 'full-history',
 })

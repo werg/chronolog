@@ -27,7 +27,7 @@ export async function linkedSessions(n: number, others = 0, linked: (a: number, 
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t,
     ...(roots ? { signers: { roots: { keys: k.map(x => x.id), quorum: 'majority' } } } : {}),
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
+    settings: { '/': { order: committeePolicy(ids, 'majority', { settles: 'topics' }) } },
     initialAuthority: [
       ...k.flatMap((x, i) => [...admitAs(x.publicKeyHex, 'writer', `voter-${i}`), { relation: 'member_wrap_key' as const, principalHex: x.publicKeyHex, wrapKeyHex: bytesToHex(x.wrapPublicKey) }]),
       ...extra.flatMap((x, i) => [...admitAs(x.publicKeyHex, 'reader', `reader-${i}`), { relation: 'member_wrap_key' as const, principalHex: x.publicKeyHex, wrapKeyHex: bytesToHex(x.wrapPublicKey) }]),
@@ -37,8 +37,8 @@ export async function linkedSessions(n: number, others = 0, linked: (a: number, 
   const sent: { readonly from: Identity; readonly to: Identity; readonly message: PeerFactMessage; readonly bytes: number }[] = []
   const open = async (identity: Identity, store = new MemoryBytesStore()): Promise<Device> => {
     const session = await LogSession.open({
-      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store, ...sessionOptions, now: clock.now, after: clock.after, engine: loadCommitteeEngine,
-      initialBindings: genesis.domains.flatMap(d => d.topics.map(topic => ({ domain: d.domain, topic, programHash: LIST.hash, initialState: [] }))),
+      logId: genesis.logId, genesis, identity, programs: [LIST], store, ...sessionOptions, now: clock.now, after: clock.after, engine: loadCommitteeEngine,
+      initialBindings: topics.map(topic => ({ topic, programHash: LIST.hash, initialState: [] })),
     })
     return { identity, store, session, stops: new Map() }
   }
@@ -83,14 +83,14 @@ export async function linkedSessions(n: number, others = 0, linked: (a: number, 
       for (const d of devices) await d.session.publishVotes()
       await quiet()
     }
-    throw new Error(`not in ${turns} turns: ${JSON.stringify(devices.map(({ session: s }) => [s.finality('authority').finalThroughMs, s.finality('notes').finalThroughMs, s.votingError]))}`)
+    throw new Error(`not in ${turns} turns: ${JSON.stringify(devices.map(({ session: s }) => [s.finality('authority').finalThroughMs, s.finality().finalThroughMs, s.votingError]))}`)
   }
   const cost = (t: PeerFactMessage['t']) => sent.filter(m => m.message.t === t)
   return { clock, owner, entries, devices, open, link, quiet, until, sent, cost }
 }
-export const write = async (d: Device, topic: string, text: string): Promise<string> => (await d.session.authorCommand({ domain: 'notes', topic, command: 'add', input: text })).factId
+export const write = async (d: Device, topic: string, text: string): Promise<string> => (await d.session.authorCommand({ topic, command: 'add', input: text })).factId
 /** Whether `ids` came so far with all of them; what is final was accepted. */
-export const all = (devices: readonly Device[], at: 'accepted' | 'final', ...ids: string[]) => () => devices.every(({ session }) => ids.every(id => { const is = session.factStatus('notes', id); return is === at || is === 'final' }))
-export const states = (d: Device) => ['one', 'two'].map(t => d.session.getEngine('notes').getTopicState(t))
+export const all = (devices: readonly Device[], at: 'accepted' | 'final', ...ids: string[]) => () => devices.every(({ session }) => ids.every(id => { const is = session.factStatus('/', id); return is === at || is === 'final' }))
+export const states = (d: Device) => ['one', 'two'].map(t => d.session.getEngine().getTopicState(t))
 export const unsigned = (entry: Uint8Array): boolean => decodeAnyEntry(entry).seal === null
 

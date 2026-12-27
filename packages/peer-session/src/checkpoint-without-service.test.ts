@@ -25,26 +25,26 @@ it.each([['refuses at once', 0], ['hangs', 2_200]])('two signers who are only li
   for (const [app, v] of [[a, 'one'], [b, 'two'], [a, 'three']] as const) await app.write('feed', 'add', v)
   await vi.waitFor(async () => {
     for (const app of [a, b]) await app.session.publishVotes()
-    expect([a, b].map(app => app.session.finality('feed').finalCount)).toEqual([3, 3])
+    expect([a, b].map(app => app.session.finality().finalCount)).toEqual([3, 3])
   }, { timeout: 30_000, interval: 200 })
   // One signature is too few
-  expect(await a.publishCheckpoint('feed')).toEqual([])
-  expect(await a.session.peerCheckpoint('feed', 1 << 30)).toBeNull()
+  expect(await a.publishCheckpoint('/')).toEqual([])
+  expect(await a.session.peerCheckpoint('/', 1 << 30)).toBeNull()
   // The other finds the root right by its own entries, and says so
-  const offered = await vi.waitFor(async () => { const got = await a.session.peerCheckpoint('feed', 1 << 30); expect(got).not.toBeNull(); return got!.checkpoint }, { timeout: 30_000, interval: 200 })
+  const offered = await vi.waitFor(async () => { const got = await a.session.peerCheckpoint('/', 1 << 30); expect(got).not.toBeNull(); return got!.checkpoint }, { timeout: 30_000, interval: 200 })
   expect(offered.votes).toHaveLength(2)
   expect(offered.picture).toBeDefined()
 
   await page.apps[2]!.close()
   page.stores[2] = new MemoryBytesStore()
   const fresh = await page.open(2, true, { serviceWaitMs: 100 })
-  await vi.waitFor(() => { expect(fresh.session.checkpointBaseOf('feed')?.entryCount).toBe(3) }, { timeout: 30_000, interval: 100 })
+  await vi.waitFor(() => { expect(fresh.session.checkpointBaseOf('/')?.entryCount).toBe(3) }, { timeout: 30_000, interval: 100 })
   expect([...await query(fresh, 'feed')].sort()).toEqual(['one', 'three', 'two'])
 
-  expect(await page.service.getLatestCheckpoint(logId, 'feed')).toBeNull()
+  expect(await page.service.getLatestCheckpoint(logId, '/')).toBeNull()
   for (const gate of page.gates) gate.off = false
   await a.sync()
-  expect(await page.service.getLatestCheckpoint(logId, 'feed')).toMatchObject({ throughMs: offered.throughMs })
+  expect(await page.service.getLatestCheckpoint(logId, '/')).toMatchObject({ throughMs: offered.throughMs })
   // Nothing is left to hand in
   page.gates[0]!.requests.length = 0
   await a.sync()
@@ -53,15 +53,15 @@ it.each([['refuses at once', 0], ['hangs', 2_200]])('two signers who are only li
 
 it('the service takes a whole checkpoint only', async () => {
   const page = await pair(), { service, identities: [a] } = page, { logId } = page.apps[0]!.session
-  const one = await rootSaidBy(a!, service.address, { logId, domain: 'feed', throughMs: Date.now(), root: 'ab'.repeat(32) })
+  const one = await rootSaidBy(a!, service.address, { logId, domain: '/', throughMs: Date.now(), root: 'ab'.repeat(32) })
   await expect(service.publishCheckpoint(logId, one)).rejects.toThrow('PATH_TOO_FEW')
-  expect(await service.getLatestCheckpoint(logId, 'feed')).toBeNull()
+  expect(await service.getLatestCheckpoint(logId, '/')).toBeNull()
 }, 60_000)
 
 it('a checkpoint that waits for the service keeps its state, however much is written meanwhile', async () => {
   const clock = { t: 1_000_000 }, now = () => clock.t, notary = createLogIdentity(), owner = createLogIdentity()
   const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(service, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+  const genesis = await createLog(service, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }) })
   let full = false
   // It takes entries, but nothing big
   const host = new Proxy(service, { get(target, name) {
@@ -76,7 +76,7 @@ it('a checkpoint that waits for the service keeps its state, however much is wri
   }
   const app = await open(owner)
   const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return (state ?? []).length } }'), [], 'public')}`
-  expect((await app.session.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)
   const settle = async () => {
     for (let i = 0; i < 2; i++) { await app.sync(); await service.vote(); clock.t += 1_100 }
     await app.sync()
@@ -84,18 +84,18 @@ it('a checkpoint that waits for the service keeps its state, however much is wri
   for (let i = 0; i < 3; i++) await app.write('feed', 'add', `${i} ${'x'.repeat(4_000)}`)
   await settle()
   full = true
-  await expect(app.publishCheckpoint('feed')).rejects.toThrow('SERVICE_FULL')
-  const through = app.session.finality('feed').finalThroughMs!
+  await expect(app.publishCheckpoint('/')).rejects.toThrow('SERVICE_FULL')
+  const through = app.session.finality().finalThroughMs!
   for (let round = 0; round < 12; round++) {
     for (let i = 0; i < 10; i++) await app.write('feed', 'add', `${round} ${i} ${String(i).repeat(4_000)}`)
     await settle()
   }
   full = false
   await app.sync()
-  expect((await service.getLatestCheckpoint(genesis.logId, 'feed'))?.throughMs).toBeLessThanOrEqual(through)
+  expect((await service.getLatestCheckpoint(genesis.logId, '/'))?.throughMs).toBeLessThanOrEqual(through)
   const fresh = await open(createLogIdentity())
   await fresh.sync()
-  await vi.waitFor(() => { expect(fresh.session.checkpointBaseOf('feed')?.entryCount).toBe(3) }, { timeout: 10_000 })
+  await vi.waitFor(() => { expect(fresh.session.checkpointBaseOf('/')?.entryCount).toBe(3) }, { timeout: 10_000 })
   // What came after that state shows as it is folded
   await fresh.caughtUp()
   expect(await fresh.query('feed', null)).toBe(123)

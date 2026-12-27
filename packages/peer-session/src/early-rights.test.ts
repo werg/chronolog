@@ -54,7 +54,7 @@ it('of three devices only the third is there, which signs nothing: whom it remov
   const late = await a.write('notes', 'add', { text: 'still here' }).catch(() => null)
   await a.sync().catch(() => undefined)
   await b.sync()
-  expect(late === null ? undefined : b.session.knownFact('app', late.id)).toBeUndefined()
+  expect(late === null ? undefined : b.session.knownFact('/', late.id)).toBeUndefined()
 }, 60_000)
 
 it('whoever signs takes somebody out by one call, though nothing syncs after it', async () => {

@@ -439,7 +439,7 @@ export function openOwn(session: Pick<LogSessionAuthoringAccess, 'domainSpecs' |
 }
 
 /** Whoever takes an entry needs the keys of all whom it names, so its author has to have them first. */
-async function haveKeys(session: LogSessionAuthoringAccess, ids: readonly Uint8Array[]): Promise<void> {
+export async function haveKeys(session: Pick<LogSessionAuthoringAccess, 'keyOf' | 'wantKeys'>, ids: readonly Uint8Array[]): Promise<void> {
   const lacking = () => ids.filter(id => session.keyOf(id) === null).map(bytesToHex)
   if (lacking().length > 0) await session.wantKeys(lacking())
   const [missing] = lacking()

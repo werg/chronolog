@@ -112,11 +112,11 @@ const counter = {
 const t = await createLogSessionTest({
   peers: ['alice', 'bob'],
   programs: [counter],
-  bindings: [{ domain: 'public', topic: 'counter', programHash: hash, initialState: 0 }],
+  bindings: [{ topic: 'counter', programHash: hash, initialState: 0 }],
 })
-await t.command({ domain: 'public', topic: 'counter', command: 'add', input: 3, as: 'alice' })
+await t.command({ topic: 'counter', command: 'add', input: 3, as: 'alice' })
 await t.syncAll()
-assert.equal(t.assertConverged('public', 'counter'), 3)
+assert.equal(t.assertConverged('counter'), 3)
 ```
 
 ---
@@ -133,7 +133,7 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, and Shamir secret sharing (`./shamir`). |
 | `@chronolog/records` | Yes (`./native` is Node) | Merkle-DAG `ContentAddressedStore`, `MemoryBytesStore`, `NativeBytesStore` (`node:sqlite`), `IndexedDbBytesStore`, CAS maps/blobs/trees/packages, framed channels. |
 | `@chronolog/prolly` | Yes | History-independent Prolly Merkle search trees with O(Δ) diffs and compact inclusion/absence proofs (`./proof`). |
-| `@chronolog/datalog` | Yes | Biscuit-style stratifiable Datalog authority, SQL/DBSP evaluator, and all 7 presets. |
+| `@chronolog/datalog` | Yes | The [rule language](DATALOG_SPEC.md) that rights are written in, and its incremental engine. |
 | `@chronolog/kernel` | Yes | The page-log domain fold (`DomainFoldEngine`), sovereign 3-layer fuel, compute pool, and content-intrinsic Negentropy reconciliation. |
 | `chronolog-db` | Yes | Deterministic Merkle-paged SQLite + FTS5 + `sqlite-vec` WebAssembly database over CAS. |
 | `@chronolog/materializer` | Yes | `QuickJsSandbox`, `WasmSandbox`, reducer hosts, `DerivationTable`, standard modules, and derivation evaluator for custom runtimes. Ships the Raft (`raft-rs`) and BFT (Malachite) step reactor as `./engine.wasm`, read and compiled only by `createWasiProtocolEngine` (`./protocol-wasi`). |

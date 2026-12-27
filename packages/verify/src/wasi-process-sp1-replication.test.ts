@@ -145,12 +145,12 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       creator: admin!, creatorAccountId: 'acct:sp1-admin',
       createdAtMs: cluster.virtualTimeMs,
       initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vk-registry'] }],
+      settings: { '/': { readers: { group } } },
     })
     for (const id of [secondAdmin!, proverPeer!, verifierPeer!]) {
       await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.id, role: 'writer' })
     }
-    const base = { host, genesis, programs: [PROOF_REGISTRY], initialBindings: [{ domain: 'app', topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: { vkWords: [] } }] }
+    const base = { host, genesis, programs: [PROOF_REGISTRY], initialBindings: [{ topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: { vkWords: [] } }] }
     const keys = [[group, key]] as const
     await cluster.addPeer({ ...base, id: 'admin', identity: admin!, groupKeys: keys })
     await cluster.addPeer({ ...base, id: 'secondAdmin', identity: secondAdmin!, groupKeys: keys })
@@ -197,10 +197,10 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     cluster.network.partition('admin', 'verifier')
     for (const sp1 of allSp1) {
       await cluster.peers.get('admin')!.session.authorCommand({
-        domain: 'app', topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1 as unknown as JsonValue },
+        topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1 as unknown as JsonValue },
       })
       await cluster.peers.get('secondAdmin')!.session.authorCommand({
-        domain: 'app', topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1 as unknown as JsonValue },
+        topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1 as unknown as JsonValue },
       })
       await cluster.gossip('admin', 'prover')
       await cluster.gossip('secondAdmin', 'prover')
@@ -210,9 +210,9 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     cluster.assertPartitionParity()
 
     // The blind peer can't see the words in the private domain; the verifier sees all 10.
-    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
+    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === '/')
     expect(blindHeld?.entries.length ?? 0).toBe(0)
-    const verifierState = cluster.peers.get('verifier')!.session.getEngine('app').getTopicState('vk-registry') as ProofRegistryState
+    const verifierState = cluster.peers.get('verifier')!.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
     const { vkWords } = verifierState
     expect(vkWords).toHaveLength(10)
 
@@ -342,7 +342,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       creator: owner!, creatorAccountId: 'acct:sp1-owner',
       createdAtMs: cluster.virtualTimeMs,
       initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vk-registry'] }],
+      settings: { '/': { readers: { group } } },
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner!, principalHex: adminA!.id, role: 'admin' })
     await admitPrincipal(host, genesis.logId, { admitter: owner!, principalHex: adminB!.id, role: 'admin' })
@@ -353,7 +353,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       host,
       genesis,
       programs: [PROOF_REGISTRY],
-      initialBindings: [{ domain: 'app', topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: EMPTY_REGISTRY }],
+      initialBindings: [{ topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: EMPTY_REGISTRY }],
     }
     const keys = [[group, key]] as const
     await cluster.addPeer({ ...base, id: 'owner', identity: owner!, groupKeys: keys })
@@ -396,10 +396,10 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
 
 
     const { factId: factIdA } = await cluster.peers.get('adminA')!.session.authorCommand({
-      domain: 'app', topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1A as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1A as unknown as JsonValue },
     })
     const { factId: factIdB } = await cluster.peers.get('adminB')!.session.authorCommand({
-      domain: 'app', topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1B as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1B as unknown as JsonValue },
     })
     await cluster.healAndConverge(4)
     cluster.assertPartitionParity()
@@ -408,9 +408,9 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     const ownerAuthBefore = cluster.peers.get('owner')!.session.authority!
     expect(ownerAuthBefore.canDecideDerivation(adminA!.id, Number.MAX_SAFE_INTEGER)).toBe(true)
     expect(ownerAuthBefore.canDecideDerivation(adminB!.id, Number.MAX_SAFE_INTEGER)).toBe(true)
-    expect(ownerAuthBefore.withdrawn('app', factIdA)).toBe(false)
-    expect(ownerAuthBefore.withdrawn('app', factIdB)).toBe(false)
-    const beforeState = cluster.peers.get('owner')!.session.getEngine('app').getTopicState('vk-registry') as ProofRegistryState
+    expect(ownerAuthBefore.withdrawn('/', factIdA)).toBe(false)
+    expect(ownerAuthBefore.withdrawn('/', factIdB)).toBe(false)
+    const beforeState = cluster.peers.get('owner')!.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
     expect(beforeState.vkWords).toHaveLength(2)
     const beforeDeciders = new Set([owner!.id, adminA!.id, adminB!.id].filter(id => ownerAuthBefore.canDecideDerivation(id, Number.MAX_SAFE_INTEGER)))
     expect(isTrustedSp1Build(sp1A, { vkWords: beforeState.vkWords, trustedVkSigners: beforeDeciders })).toBe(true)
@@ -427,7 +427,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       { relation: 'grant', subject: `pid:${adminA!.id}`, role: 'reader', target: PAGE },
     ])).toMatchObject({ ok: true })
     expect(await ownerSession.submitAuthority([
-      { relation: 'withdraw', domain: 'app', factIds: [factIdB] },
+      { relation: 'withdraw', domain: '/', factIds: [factIdB] },
     ])).toMatchObject({ ok: true })
 
     await cluster.gossip('owner', 'relay')
@@ -444,17 +444,17 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     cluster.assertPartitionParity()
 
     // Blind peer still sees zero entries on the private domain.
-    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
+    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === '/')
     expect(blindHeld?.entries.length ?? 0).toBe(0)
 
     const coldAuth = coldNode.session.authority!
     expect(coldAuth.canDecideDerivation(adminA!.id, Number.MAX_SAFE_INTEGER)).toBe(false)
     expect(coldAuth.canDecideDerivation(adminB!.id, Number.MAX_SAFE_INTEGER)).toBe(true)
-    expect(coldAuth.withdrawn('app', factIdA)).toBe(false)
-    expect(coldAuth.withdrawn('app', factIdB)).toBe(true)
+    expect(coldAuth.withdrawn('/', factIdA)).toBe(false)
+    expect(coldAuth.withdrawn('/', factIdB)).toBe(true)
 
     // Withdrawn entry `factIdB` is absent from the cold replica's folded topic state; only revoked `adminA`'s claim remains.
-    const coldState = coldNode.session.getEngine('app').getTopicState('vk-registry') as ProofRegistryState
+    const coldState = coldNode.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
     expect(coldState.vkWords).toHaveLength(1)
     expect(coldState.vkWords[0]!.signerHex).toBe(adminA!.id)
 
@@ -469,7 +469,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     ]
     const coldAllowed = outOfBandEntries
       .filter(({ factId, word }) =>
-        !coldAuth.withdrawn('app', factId) &&
+        !coldAuth.withdrawn('/', factId) &&
         coldAuth.canDecideDerivation(word.signerHex, Number.MAX_SAFE_INTEGER))
       .map(({ word }) => word)
     expect(coldAllowed).toHaveLength(0)
@@ -490,11 +490,11 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
 
     await ownerSession.authorCommand({
-      domain: 'app', topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1A as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1A as unknown as JsonValue },
     })
     await cluster.healAndConverge(4)
     cluster.assertPartitionParity()
-    const coldUpdatedState = coldNode.session.getEngine('app').getTopicState('vk-registry') as ProofRegistryState
+    const coldUpdatedState = coldNode.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
     const adopted = await adoptWasiProcessProof(notesSt.cas, 'public', notesSt.descriptor, notesSt.inputs, notesProof, {
       vkWords: coldUpdatedState.vkWords,
       trustedVkSigners: coldActiveDeciders,
@@ -512,7 +512,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       creator: owner!, creatorAccountId: 'acct:sp1-compile-owner',
       createdAtMs: cluster.virtualTimeMs,
       initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vk-registry'] }],
+      settings: { '/': { readers: { group } } },
     })
     for (const id of [proverPeer!, verifierPeer!]) {
       await admitPrincipal(host, genesis.logId, { admitter: owner!, principalHex: id.id, role: 'writer' })
@@ -521,7 +521,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       host,
       genesis,
       programs: [PROOF_REGISTRY],
-      initialBindings: [{ domain: 'app', topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: EMPTY_REGISTRY }],
+      initialBindings: [{ topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: EMPTY_REGISTRY }],
     }
     const keys = [[group, key]] as const
     await cluster.addPeer({ ...base, id: 'owner', identity: owner!, groupKeys: keys })
@@ -567,20 +567,20 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     // Partition prover from verifier while publishing compile + process certificates through owner relay.
     cluster.network.partition('prover', 'verifier')
     await cluster.peers.get('prover')!.session.authorCommand({
-      domain: 'app', topic: 'vk-registry', command: 'publish_compile', input: { cert: compileCert as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_compile', input: { cert: compileCert as unknown as JsonValue },
     })
     await cluster.peers.get('prover')!.session.authorCommand({
-      domain: 'app', topic: 'vk-registry', command: 'publish_process', input: { proof: notesProof as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_process', input: { proof: notesProof as unknown as JsonValue },
     })
     await cluster.gossip('prover', 'owner')
     await cluster.stepNetwork()
     await cluster.healAndConverge(6)
     cluster.assertPartitionParity()
 
-    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
+    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === '/')
     expect(blindHeld?.entries.length ?? 0).toBe(0)
 
-    const verifierState = cluster.peers.get('verifier')!.session.getEngine('app').getTopicState('vk-registry') as ProofRegistryState
+    const verifierState = cluster.peers.get('verifier')!.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
     expect(verifierState.compileProofs).toHaveLength(1)
     expect(verifierState.processProofs).toHaveLength(1)
     const replicatedCompile = verifierState.compileProofs[0]!
@@ -654,7 +654,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       creator: owner!, creatorAccountId: 'acct:sp1-chain-owner',
       createdAtMs: cluster.virtualTimeMs,
       initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vk-registry'] }],
+      settings: { '/': { readers: { group } } },
     })
     for (const id of [proverPeer!, verifierPeer!]) {
       await admitPrincipal(host, genesis.logId, { admitter: owner!, principalHex: id.id, role: 'writer' })
@@ -663,7 +663,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       host,
       genesis,
       programs: [PROOF_REGISTRY],
-      initialBindings: [{ domain: 'app', topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: EMPTY_REGISTRY }],
+      initialBindings: [{ topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: EMPTY_REGISTRY }],
     }
     const keys = [[group, key]] as const
     await cluster.addPeer({ ...base, id: 'owner', identity: owner!, groupKeys: keys })
@@ -686,17 +686,17 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     // Partition prover from verifier while publishing the 3-step quantum chain certificate.
     cluster.network.partition('prover', 'verifier')
     await cluster.peers.get('prover')!.session.authorCommand({
-      domain: 'app', topic: 'vk-registry', command: 'publish_chain', input: { cert: chainCert as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_chain', input: { cert: chainCert as unknown as JsonValue },
     })
     await cluster.gossip('prover', 'owner')
     await cluster.stepNetwork()
     await cluster.healAndConverge(6)
     cluster.assertPartitionParity()
 
-    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
+    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === '/')
     expect(blindHeld?.entries.length ?? 0).toBe(0)
 
-    const verifierState = cluster.peers.get('verifier')!.session.getEngine('app').getTopicState('vk-registry') as ProofRegistryState
+    const verifierState = cluster.peers.get('verifier')!.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
     expect(verifierState.chainProofs).toHaveLength(1)
     const replicatedChain = verifierState.chainProofs[0]!
 

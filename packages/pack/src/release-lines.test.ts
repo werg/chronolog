@@ -8,7 +8,7 @@ import {
 } from '@chronolog/peer-session'
 import { approvedBy } from '@chronolog/peer-session/testing'
 import { afterEach, describe, expect, it } from 'vitest'
-import { createReleaseChannelLog, RELEASE_DOMAIN, RELEASE_STREAMS, ReleaseChannelClient, type StageEntryInput } from './index.js'
+import { createReleaseChannelLog, RELEASE_STREAMS, ReleaseChannelClient, type StageEntryInput } from './index.js'
 
 const open: LogApplicationSession[] = []
 afterEach(async () => { for (const app of open.splice(0)) await app.close() })
@@ -49,7 +49,6 @@ async function world(signers?: Parameters<typeof createLog>[1]['signers']) {
   const lineGenesis = await createReleaseChannelLog(host, { creator: maker, finality }), line = await session(lineGenesis, maker), channel = await ReleaseChannelClient.bind(line)
   const genesis = await createLog(host, {
     creator: owner, finality, trustedIssuers: [host.identity.publicKeyHex], ...(signers === undefined ? {} : { signers }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
   })
   const page = await session(genesis, owner)
   const says = async (app: LogApplicationSession, ...a: AuthorityAssertion[]) => { const res = await app.session.submitAuthority(a); await app.sync(); return res }
@@ -62,8 +61,8 @@ async function world(signers?: Parameters<typeof createLog>[1]['signers']) {
     await until(() => channel.sign(), true)
   }
   const converts = async (from: readonly string[], to: number, body?: string) => ({ stateSchemaVersion: String(to), migrationProgram: { pkgRef: await store(line, converter(to, body)), profile: 'quickjs-inline', fromSchemaVersions: from, toSchemaVersion: String(to) } } as const)
-  await page.setSource('desk', { logId: lineGenesis.logId, domain: RELEASE_DOMAIN, topics: ['releases'] })
-  await page.bindTopic({ domain: 'app', topic: 'notes', module: await store(page, notes(1)), config: { kept: true }, initialState: null, follows: { source: 'desk', path, seq: 0, stateSchemaVersion: '1' } })
+  await page.setSource('desk', { logId: lineGenesis.logId, domain: '/', topics: ['releases'] })
+  await page.bindTopic({ topic: 'notes', module: await store(page, notes(1)), config: { kept: true }, initialState: null, follows: { source: 'desk', path, seq: 0, stateSchemaVersion: '1' } })
   const write = async (app: LogApplicationSession, text: string, form?: number) => {
     const op = await app.submit({ updates: [{ topic: 'notes', command: 'add', input: { text, ...(form === undefined ? {} : { form }) } }] })
     // Final: one that came too late for its date is out for a moment, until it is written again
@@ -89,7 +88,7 @@ describe('a binding that follows a release line', () => {
     const { module: _, programHash: was, ...rest } = before, { module, programHash, ...now } = a.session.authority!.latest().registers.bindings.get('notes')!
     expect(a.topic('notes')).toEqual({ form: 1, notes: ['one', 'two!'] })
     expect([module === before.module, programHash === was]).toEqual([false, false])
-    expect(now).toMatchObject({ topics: rest.topics, domain: 'app', config: { kept: true }, builtins: rest.builtins, interpreter: rest.interpreter, interpreterRef: rest.interpreterRef, revision: 1 })
+    expect(now).toMatchObject({ topics: rest.topics, domain: '/', config: { kept: true }, builtins: rest.builtins, interpreter: rest.interpreter, interpreterRef: rest.interpreterRef, revision: 1 })
     expect(a.followedReleases()).toMatchObject([{ topics: ['notes'], line: { source: 'desk', seq: 1, stateSchemaVersion: '1' }, withdrawn: null, refused: null, waits: null }])
     const late = await w.session(w.genesis, w.reader)
     expect(late.topic('notes')).toEqual(a.topic('notes'))
@@ -136,7 +135,7 @@ describe('a binding that follows a release line', () => {
     await w.write(a, 'one')
     expect(a.topic('notes')).toEqual({ form: 1, notes: ['one!'] })
     await w.page.sync()
-    const mine = { topic: 'notes', module: await w.store(w.page, notes(1, ' (mine)')), config: { kept: true } }, elsewhere = { logId: 'ab'.repeat(32), domain: RELEASE_DOMAIN, topics: ['releases'] }
+    const mine = { topic: 'notes', module: await w.store(w.page, notes(1, ' (mine)')), config: { kept: true } }, elsewhere = { logId: 'ab'.repeat(32), domain: '/', topics: ['releases'] }
     await expect(w.page.rebindTopic(mine)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
     await expect(w.page.setSource('desk', elsewhere)).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
     await w.page.setSource('desk', elsewhere, { approved })

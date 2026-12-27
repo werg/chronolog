@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { admitAs, createAuthorityEntry, domainFactKey, signHostRequest } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
-import type { DomainOptions } from './log-session-types.js'
+import type { TopicSettings } from './log-session-types.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { sequencerPolicy } from './settled-sequence.js'
 
@@ -23,8 +23,8 @@ const GROUP = '7'.repeat(64), KEY = generateEpochKey()
 const SLACK = 1_000, WINDOW = 1_000
 const FINALITY = { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 } as const
 
-async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
-  const sealed = domain !== 'authored' && domain.privacy !== undefined
+async function page(root: Pick<TopicSettings, 'readers'> | 'authored' = {}) {
+  const sealed = root !== 'authored' && root.readers !== undefined
   const clock = { ms: 1_700_000_000_000 }, now = () => clock.ms
   const owner = createLogIdentity(), writer = createLogIdentity()
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
@@ -32,10 +32,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
     creator: owner, creatorAccountId: 'acct:owner', createdAtMs: clock.ms, finality: FINALITY,
     initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     ...(sealed ? { initialGroups: [groupEpoch(GROUP, KEY)] } : {}),
-    domains: [{
-      domain: 'notes', isDefaultDomain: true, topics: ['list'],
-      ...(domain === 'authored' ? {} : { finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, { windowMs: WINDOW, intervalMs: 0 }), ...domain }),
-    }],
+    settings: { '/': root === 'authored' ? {} : { order: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, { windowMs: WINDOW, intervalMs: 0 }), ...root } },
   })
   const open = async (identity: LogPrincipalIdentity, extra: { host?: LogServiceApi; trust?: 'none' } = {}) => {
     const a = await LogApplicationSession.open({
@@ -48,7 +45,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
   const app = await open(owner)
   await app.sync()
   const module = `cas:sha256-${await app.cas.put(utf8(LENGTHS), [], 'public')}`
-  expect(await app.session.bindTopic({ domain: 'notes', topic: 'list', module, initialState: [] })).toMatchObject({ ok: true })
+  expect(await app.session.bindTopic({ topic: 'list', module, initialState: [] })).toMatchObject({ ok: true })
   /** Let the windows pass, so that what was written settles. */
   const settle = async (...apps: LogApplicationSession[]) => {
     for (let i = 0; i < 3; i++) { clock.ms += WINDOW + 10; for (const a of [app, ...apps]) await a.sync() }
@@ -59,11 +56,11 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
     await a.sync()
     return op.id
   }
-  const state = (a: LogApplicationSession) => a.session.getEngine('notes').getTopicState('list')
-  const entries = async () => (await service.pullAfter(genesis.logId, 'notes', '', { limit: 100,
+  const state = (a: LogApplicationSession) => a.session.getEngine().getTopicState('list')
+  const entries = async () => (await service.pullAfter(genesis.logId, '/', '', { limit: 100,
     ...(sealed ? { reader: signHostRequest({ to: service.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: clock.ms, signer: owner }) } : {}) })).entries
   const stored = async (id: string) => (await entries()).find(e => e.id === id)
-  const listed = (a: LogApplicationSession) => a.session.finalCommands('notes', { limit: 100 }).map(c => [c.factId, c.hidden === true, c.parts[0]?.outcome, (c.parts[0] as { input?: { text: string } }).input?.text])
+  const listed = (a: LogApplicationSession) => a.session.finalCommands('/', { limit: 100 }).map(c => [c.factId, c.hidden === true, c.parts[0]?.outcome, (c.parts[0] as { input?: { text: string } }).input?.text])
   return { clock, now, owner, writer, service, genesis, open, app, settle, write, state, entries, stored, listed }
 }
 
@@ -76,7 +73,7 @@ const without = (answer: unknown, id: string): unknown =>
       : answer
 
 /** `whenFinal` returns, in a test whose clock stands still. */
-const isFinal = (a: LogApplicationSession) => a.whenFinal('notes', { signal: AbortSignal.timeout(5_000) })
+const isFinal = (a: LogApplicationSession) => a.whenFinal('/', { signal: AbortSignal.timeout(5_000) })
 
 describe('hidden content', () => {
   it('leaves the service and the links, while the fact keeps its place, its outcome and what it did', async () => {
@@ -88,7 +85,7 @@ describe('hidden content', () => {
     await settle(w)
     expect([state(app), state(w)]).toEqual([[10, 2], [10, 2]])
     expect((await service.getContent(genesis.logId, [blob])).absent).toEqual([])
-    const head = app.session.finality('notes').sequence!, count = app.session.finality('notes').finalCount
+    const head = app.session.finality().sequence!, count = app.session.finality().finalCount
 
     await app.hide([x])
     expect((await stored(x))!.entry).toBeUndefined()
@@ -98,9 +95,9 @@ describe('hidden content', () => {
     for (const a of [app, w]) {
       expect(listed(a)).toEqual([[x, true, 'accepted', undefined], [y, false, 'accepted', 'yy']])
       expect(state(a)).toEqual([10, 2])
-      expect(a.session.finality('notes')).toMatchObject({ finalCount: count, sequence: { height: head.height, head: head.head } })
-      expect([a.session.factStatus('notes', x), a.session.unfinalFacts('notes')]).toEqual(['final', 0])
-      expect((await given(a.session, 'notes', [x, y])).map(f => f.said.id)).toEqual([y])
+      expect(a.session.finality()).toMatchObject({ finalCount: count, sequence: { height: head.height, head: head.head } })
+      expect([a.session.factStatus('/', x), a.session.unfinalFacts()]).toEqual(['final', 0])
+      expect((await given(a.session, '/', [x, y])).map(f => f.said.id)).toEqual([y])
       await expect(a.session.exportHistory({ factIds: [x] })).rejects.toThrow(/LOG_HISTORY_NOT_HELD/u)
       const exported = await a.session.exportHistory({ factIds: [y] })
       expect(JSON.stringify(exported, (_k, v: unknown) => v instanceof Uint8Array ? Buffer.from(v).toString('utf8') : typeof v === 'bigint' ? String(v) : v)).not.toContain('x marks it')
@@ -110,13 +107,13 @@ describe('hidden content', () => {
     const n = await open(createLogIdentity())
     await n.caughtUp()
     expect(state(n)).toEqual([10, 2])
-    expect(n.session.checkpointBaseOf('notes')).toMatchObject({ entryCount: 2 })
-    expect(n.session.unfinalFacts('notes')).toBe(0)
+    expect(n.session.checkpointBaseOf('/')).toMatchObject({ entryCount: 2 })
+    expect(n.session.unfinalFacts()).toBe(0)
     await isFinal(n)
     const z = await write(app, 'zzz')
     await settle(w, n)
     expect([state(app), state(w), state(n)]).toEqual([[10, 2, 3], [10, 2, 3], [10, 2, 3]])
-    expect(n.session.factStatus('notes', z)).toBe('final')
+    expect(n.session.factStatus('/', z)).toBe('final')
     await isFinal(n)
     await Promise.all([app.close(), w.close(), n.close()])
   }, 60_000)
@@ -130,7 +127,7 @@ describe('hidden content', () => {
     const replaying = await open(createLogIdentity(), { trust: 'none' })
     await replaying.sync().catch(() => undefined)
     expect(state(replaying) ?? []).toEqual([])
-    expect(replaying.session.prunedBehind()).toEqual(['notes'])
+    expect(replaying.session.prunedBehind()).toEqual(['/'])
     expect(replaying.status.syncError).toMatch(/^HISTORY_PRUNED/u)
     await Promise.all([app.close(), replaying.close()])
   }, 60_000)
@@ -153,28 +150,28 @@ describe('hidden content', () => {
       } }) as unknown as LogServiceApi
       const n = await open(createLogIdentity(), { host, trust: 'none' })
       await n.sync()
-      expect(n.session.finality('notes').sequence!.waiting).toMatchObject({ kind: 'facts', missing: [x] })
-      expect(n.session.finalCommands('notes')).toEqual([])
+      expect(n.session.finality().sequence!.waiting).toMatchObject({ kind: 'facts', missing: [x] })
+      expect(n.session.finalCommands('/')).toEqual([])
       if (outcome === 'hidden') await app.hide([x])
       kept = false
       if (outcome === 'comes') {
         // A peer brings what the service left out
-        const facts = await given(app.session, 'notes', [x])
-        await give(n.session, 'notes', facts)
+        const facts = await given(app.session, '/', [x])
+        await give(n.session, '/', facts)
         await n.sync()
         expect(state(n)).toEqual([1, 2])
         expect(listed(n)).toEqual(listed(app))
-        expect([n.session.factStatus('notes', x), n.session.unfinalFacts('notes')]).toEqual(['final', 0])
+        expect([n.session.factStatus('/', x), n.session.unfinalFacts()]).toEqual(['final', 0])
         await isFinal(n)
       } else {
         await n.sync().catch(() => undefined)
-        expect(n.session.prunedBehind()).toEqual(['notes'])
+        expect(n.session.prunedBehind()).toEqual(['/'])
         expect(state(n)).not.toEqual([1, 2])
         // One that starts from checkpoints is brought past it
         const m = await open(createLogIdentity(), { host })
         await m.caughtUp()
         expect(state(m)).toEqual([1, 2])
-        expect(m.session.unfinalFacts('notes')).toBe(0)
+        expect(m.session.unfinalFacts()).toBe(0)
         await isFinal(m)
         await m.close()
       }
@@ -188,16 +185,16 @@ describe('hidden content', () => {
     const w = await open(writer)
     await w.sync()
     const x = await write(w, 'x')
-    await give(app.session, 'notes', await given(w.session, 'notes', [x]))
+    await give(app.session, '/', await given(w.session, '/', [x]))
     await expect(app.hide([x])).rejects.toThrow(/HIDE_NOT_SETTLED/u)
     await expect(app.withdraw([x])).rejects.toThrow(/AUTHORITY_WITHDRAW_ORDERED/u)
     // A moderator that names a height that did not settle it takes nothing from the service
-    const forced = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.ms += 1, assertions: [{ relation: 'hide', domain: 'notes', height: 1, factIds: [x] }] })
+    const forced = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.ms += 1, assertions: [{ relation: 'hide', domain: '/', height: 1, factIds: [x] }] })
     expect(await handIn(service, genesis.logId, { domain: 'authority', ...forced })).toMatchObject({ ok: true })
     expect((await stored(x))!.entry).toBeDefined()
     // Once the batch at that height settles it, the content goes
     await settle()
-    const height = app.session.settledHeight('notes', [x])
+    const height = app.session.settledHeight('/', [x])
     expect(height).toBe(1)
     expect((await stored(x))!.entry).toBeUndefined()
     await Promise.all([app.close(), w.close()])
@@ -210,7 +207,7 @@ describe('hidden content', () => {
   }, 60_000)
 
   it('goes from the sealed entries of a private domain too, by the ids the service knows them by', async () => {
-    const { writer, open, app, settle, write, state, entries, listed } = await page({ privacy: { content: { group: GROUP } } })
+    const { writer, open, app, settle, write, state, entries, listed } = await page({ readers: { group: GROUP } })
     const w = await open(writer)
     await app.sync()
     await w.sync()
@@ -222,11 +219,11 @@ describe('hidden content', () => {
     await w.sync()
     for (const a of [app, w]) {
       expect(listed(a)).toEqual([[x, true, 'accepted', undefined], [y, false, 'accepted', 'yy']])
-      expect(a.session.authority!.latest().registers.hidden.get(domainFactKey('notes', x))).toBe(a.session.settledHeight('notes', [x]))
+      expect(a.session.authority!.latest().registers.hidden.get(domainFactKey('/', x))).toBe(a.session.settledHeight('/', [x]))
     }
     await settle(w)
     for (const a of [app, w]) {
-      const { hidden, withdrawn } = a.session.takenBack('notes')
+      const { hidden, withdrawn } = a.session.takenBack()
       expect([hidden.has(x), hidden.has(y), withdrawn.size]).toEqual([true, false, 0])
     }
     await Promise.all([app.close(), w.close()])
@@ -240,8 +237,8 @@ describe('hidden content', () => {
     expect(listed(copy).map(c => c[0])).toEqual([x, y])
     // While the copy is away: one withdrawn, and more written since
     await app.withdraw([x])
-    expect(app.session.takenBack('notes').withdrawn.size).toBe(0)
-    const seen: number[] = [], stop = app.session.onChange(() => { seen.push(app.session.takenBack('notes').withdrawn.size) })
+    expect(app.session.takenBack().withdrawn.size).toBe(0)
+    const seen: number[] = [], stop = app.session.onChange(() => { seen.push(app.session.takenBack().withdrawn.size) })
     const z = await write(app, 'zzz')
     await settle()
     stop()
@@ -254,10 +251,11 @@ describe('hidden content', () => {
     for (const a of [app, copy]) expect(listed(a).map(c => c[0])).toEqual([y, z])
     expect(state(fresh)).toEqual([2, 3])
     for (const a of [app, copy, fresh]) {
-      expect([...a.session.takenBack('notes').withdrawn]).toEqual([x])
-      expect(a.session.takenBack('notes').hidden.size).toBe(0)
+      expect([...a.session.takenBack().withdrawn]).toEqual([x])
+      expect(a.session.takenBack().hidden.size).toBe(0)
     }
-    expect(() => app.session.takenBack('nowhere')).toThrow(/SESSION_UNKNOWN_DOMAIN/u)
+    // Any name in the domain asks for it
+    expect([...app.session.takenBack('list/any').withdrawn]).toEqual([x])
     await Promise.all([app.close(), copy.close(), fresh.close()])
   }, 60_000)
 })

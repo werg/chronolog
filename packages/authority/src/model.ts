@@ -137,15 +137,13 @@ export const MAX_GROUP_DEPTH = 4
 // ---------------------------------------------------------------------------------------------
 // Targets
 
-export type TargetKind = 'page' | 'domain' | 'keys' | 'branch' | 'topic'
+export type TargetKind = 'page' | 'keys' | 'branch' | 'topic'
 
 export const PAGE = 'page'
-const DOMAIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u
 const KEY_GROUP = /^(?:default|[0-9a-f]{64})$/u
 const BRANCH = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/u
 const TOPIC = /^[^\s\0]{1,256}$/u
 
-export const domainTarget = (domain: string): string => `domain:${domain}`
 export const topicTarget = (topic: string): string => `topic:${topic}`
 export const keysTarget = (group: string): string => `keys:${group}`
 export const branchTarget = (branch: string): string => `branch:${branch}`
@@ -158,7 +156,6 @@ export function targetKind(target: unknown): TargetKind | null {
   if (colon < 0) return null
   const rest = target.slice(colon + 1)
   switch (target.slice(0, colon)) {
-    case 'domain': return DOMAIN_NAME.test(rest) ? 'domain' : null
     case 'keys': return KEY_GROUP.test(rest) ? 'keys' : null
     case 'branch': return BRANCH.test(rest) ? 'branch' : null
     case 'topic': return TOPIC.test(rest) ? 'topic' : null
@@ -171,17 +168,20 @@ export const targetName = (target: string): string => (target === PAGE ? PAGE : 
 
 /**
  * A target's parent: the page has none, a topic's is the name above it, and every other target's is the page. Above `games/duel/board`
- * stand `games/duel/*`, `games/duel`, `games/*` and `games`, then its domain (the page when the topic is in none): what somebody may do on
+ * stand `games/duel/*`, `games/duel`, `games/*`, `games` and the root `/`: what somebody may do on
  * a topic they may do on all below it, `games/*` is what is below without `games` itself, and a cut anywhere cuts for all below. A name
- * that is in another domain passes nothing on.
+ * that is in another domain passes nothing on: above the topic that begins a domain stands the page, or `games/*` where the log has settings for
+ * all right below `games`: whoever may do something there may do it in each of those domains.
  */
-export function targetParent(target: string, domainOfTopic: (topic: string) => string | undefined): string | null {
+export function targetParent(target: string, domainOf: (name: string) => string, hasSettings: (name: string) => boolean): string | null {
   if (target === PAGE) return null
   if (target.startsWith('topic:')) {
-    const topic = target.slice(6), domain = domainOfTopic(topic), all = topic.endsWith('/*'), end = all ? topic.length - 2 : topic.lastIndexOf('/')
+    const topic = target.slice(6), domain = domainOf(topic)
+    const beside = `${topic.slice(0, Math.max(0, topic.lastIndexOf('/')))}/*`
+    if (topic === domain) return hasSettings(beside) ? topicTarget(beside) : PAGE
+    const all = topic.endsWith('/*'), end = all ? topic.length - 2 : topic.lastIndexOf('/')
     const above = end <= 0 ? undefined : all ? topic.slice(0, end) : `${topic.slice(0, end)}/*`
-    if (above !== undefined && domainOfTopic(above) === domain) return topicTarget(above)
-    return domain === undefined ? PAGE : domainTarget(domain)
+    return topicTarget(above !== undefined && domainOf(above) === domain ? above : domain)
   }
   return PAGE
 }
