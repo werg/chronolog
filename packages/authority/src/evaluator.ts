@@ -295,6 +295,18 @@ export function rightUntil(state: AuthorityState, principal: string, cap: string
   return lender(state, who) !== undefined ? lentUntil(state, who!, [cap], target) : throughCohorts(state, principal, cap, target)
 }
 
+/**
+ * Until when `principal` holds `cap` on `target` by what no cut below there stops, or `NOT_HELD`: the same group or role that gives it, there or
+ * above, governs the page too (`heldAt`).
+ */
+export function pastCutsUntil(state: AuthorityState, principal: string, cap: string, target: string): number {
+  if (state.withheld(principal)?.has(cap)) return NOT_HELD
+  const steps = ancestry(state, target), who = actsAs(state, principal), person = lender(state, who)
+  const best = (subject: string): number => latest(cohortsOf(state, subject).flatMap(([c, end]) =>
+    reach(state, c).flatMap(([s, until]) => steps.map(([t]) => Math.min(end, until, heldAt(state, s, cap, [t, true, true]))))))
+  return person === undefined ? best(principal) : person === null ? NOT_HELD : Math.min(best(who!), best(accountSubject(person)))
+}
+
 /** Until when `principal` holds `cap` on `domain` or on something in it, or `NOT_HELD`: `holdsWithin` says yes exactly until then. */
 export function withinUntil(state: AuthorityState, principal: string, cap: string, domain: string): number {
   const there = cohortsOf(state, principal).flatMap(([s]) => [...state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s)].flatMap(([c, target]) => (c === cap && domainOf(state, target) === domain ? [target] : [])))

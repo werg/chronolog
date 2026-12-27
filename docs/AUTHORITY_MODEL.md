@@ -72,7 +72,7 @@ holding `govern` on `page`. This covers "private machine, only people added here
 Lifting a cut gives all of them what it kept back, so it takes `govern` and each of those capabilities on `T`,
 for as long as they were given; program capabilities are excepted, since whoever governs can give those.
 The same holds for whatever else reaches past a cut: a grant to a group that governs, a role that has `govern` beside others, or somebody put into such a group
-takes who has those capabilities behind the cut, and not only above it.
+takes who has those capabilities behind the cut, and not only above it; such a grant takes `admit` there too.
 
 A read restriction without encryption would be a lie, because anyone holding the domain's data
 can read it. So "only people added here can read" needs a private domain (`DomainPrivacy.content`
@@ -600,7 +600,8 @@ not write there. The same goes for any change that would leave too few. What rem
 - *What it can do:* more than two thirds of them can put themselves in the place of the approvers, with the standard rule, and nothing else (`propose(…, { fallback: true })`).
 - *How long it takes:* the notice and 30 days more, and until somebody carries it out the program in force can withdraw it.
 
-**Letting people in.** Where the approvers are `@signed-in` or `holders:<cap>`, letting somebody in by hand gives them a voice, so it takes a decision. Signing in does not. Where they are a group or a list of names, neither does.
+**Letting people in.** Where the approvers are `@signed-in` or `holders:<cap>`, letting somebody in by hand gives them a voice, so it takes a decision. Signing in does not. Where they are a group or a list of names, neither does. Making an account an approver by a grant or a group takes one in any case, also before they have a
+device here, and once their time has ended also to bring them back.
 
 #### Who confirms accounts
 
