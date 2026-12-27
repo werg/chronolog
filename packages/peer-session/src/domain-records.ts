@@ -6,6 +6,7 @@
  * `domain_privacy`, `authority_rules`). This module holds the shapes' checks, shared by `createLog`,
  * the genesis check and the authority fold, so that all three refuse the same records.
  */
+import type { TopicIntroducer } from '@chronolog/kernel'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
 import { assertKnownOptions, optionKeys, principalOf, type PrincipalId } from '@chronolog/canonical'
@@ -343,6 +344,7 @@ export function foldEngineOptionsOf(record: DomainRecord, log: {
   readonly logId: string
   readonly familyRootLogId?: string
   readonly shown?: ShownCheck
+  readonly introducer?: TopicIntroducer
   readonly privateOutboxMarks?: (domain: string, receiver: string, id: string, row: OutboxRow, targetTopic: string, ownLog: Uint8Array) => readonly Uint8Array[]
 }): {
   readonly domain: string
@@ -365,6 +367,7 @@ export function foldEngineOptionsOf(record: DomainRecord, log: {
     logId: log.logId,
     ...(log.familyRootLogId !== undefined ? { familyRootLogId: log.familyRootLogId } : {}),
     ...(log.shown !== undefined ? { shown: log.shown } : {}),
+    ...(log.introducer !== undefined ? { introducer: log.introducer } : {}),
     ...(privMarks !== undefined ? {
       privateOutboxMarks: (receiver, id, row, targetTopic, ownLog) => privMarks(record.domain, receiver, id, row, targetTopic, ownLog),
     } : {}),

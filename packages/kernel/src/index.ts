@@ -9,6 +9,7 @@ export { ALLOWANCE_BYTES, guestLeft, MAX_WINDOW_MS, spend, spendGuest, type Allo
 export * from './contracts.js'
 export * from './fuel.js'
 export * from './domain-fold.js'
+export * from './own-topics.js'
 export { SharedMap, SharedSet } from './shared-map.js'
 export { EntryHistory, type FoldedEntry, partOutcome, type PartOutcome } from './entry-history.js'
 export { markName, markPath, OnceMarks, type MarkChange, type OnceMark, type StoredMarks } from './once-marks.js'

@@ -1,0 +1,80 @@
+# Topics as a tree
+
+A topic's name is its place in a tree: `games/duel/board` is below `games/duel`, which is below `games`. Rights go down the tree. State, programs and lookups don't: every topic
+is found by its full name, and nothing above it is read or run when it changes.
+
+## What goes down
+
+A right on a name holds for everything below it. Above `games/duel/board` stand, in this order, `games/duel/*`, `games/duel`, `games/*`, `games`, the domain and the page. `games/*` is
+everything below `games` without `games` itself. A right that is cut anywhere is cut for all below. A name that is in another domain passes nothing on.
+
+A name that nothing says anything of is in the domain of the nearest name above it that something does, and otherwise in the default domain.
+
+## A reducer of one's own
+
+Each topic has one reducer. Whoever holds `introduce` and `write` (writers do, unless the log takes it out of their role) gives a new topic a reducer of its own:
+
+```ts
+await session.setReducer({ topic: 'games/duel', module, state: { round: 0 } })
+```
+
+This is an ordinary command, `setReducer`, in the topic's own domain. The fold carries it out and no program sees it. It adds nothing to the log's authority, nobody is asked, and
+topics are introduced side by side: two introductions meet only where they name the same topic. Then the domain's order picks one on every device, and the other is refused
+(`TOPIC_EXISTS`). The introduction and the first commands to the new topic may stand in one write, which is taken whole or not at all.
+
+What stands beside an introduced topic (`OwnTopic`, under `own` in the domain's state tree):
+
+| Field | Says |
+| --- | --- |
+| `programHash`, `program` | The reducer, as a `bind` names one |
+| `owner` | The person who may change it: whoever introduced it, or whom they handed it to |
+| `with` | The key it was introduced with, where that key doesn't speak for all of its person (an agent's, a device that only signed in). It may change this topic and none of their others |
+| `revision` | How often the reducer was replaced |
+| `sealed` | Nobody replaces it any more, the owner of the log included |
+| `below` | Who may introduce topics right below: `owner` (the default) or `writers` |
+
+- **Changing.** The owner, or whoever holds `bind`, sends `setReducer` again. It names the reducer that it replaces, so of two changes at once the second is refused (`REDUCER_STALE`).
+- **Below.** The nearest introduced topic above a name decides who may introduce there. Whoever does owns what they introduced.
+- **What nobody introduces.** A name that the log bound by its authority or listed at the start (`REDUCER_IS_THE_LOGS`), and names by which a binding knows whose commands it takes
+  (`takesFrom`, `takesOutboxFrom`), a bound family (`account/*`) or the log's votes. A family leaves its names free with `config.introduce: true`.
+- **`takesFrom` of an introduced reducer** names topics that are there or below it (`REDUCER_TAKES_UNKNOWN`). A topic that takes commands from a family takes those of an introduced one in it only for that one's owner.
+- **`bind`** still belongs to the log's administrators. It may take over an introduced topic, whose state stays.
+
+A log that keeps reducers to its administrators redefines the `writer` role without `introduce`. What writers introduced before stays, and is no longer theirs to change.
+
+## Where this goes
+
+Nothing below is built yet.
+
+**A domain becomes a topic with an order of its own.** Besides its list of topics a domain has an order with its finality, readers, interpreters and verifiers, limits, and the domains it
+may refer to. Each of these can be a setting of a topic that holds for everything below it. Then the page is the root topic, a domain is a topic that says "from here down my own order", and domain names,
+rights on domains and the second way to send between domains (the outbox) go. What stays true, whatever it is called: one write is atomic, and one program reads another's state, only within one order.
+
+**The root's reducer gives the rules.** It is the first program of a log and says which rights, reducers and settings hold below. It gives them as data. The fold looks them up at the place that
+an entry names, as it does with the authority's registers today, and runs the root only when a rule changes. A root that was called for each command would put every write of the log
+in one line behind it.
+
+**Layers.** What a topic sets for everything below it is a layer that each write to a topic below goes through, from the root down. There are two kinds.
+
+- **Settings**, which the kernel carries out: rights, order and finality, readers, limits, allowed interpreters. They are data. All layers above a topic are put together into one plan when one of them changes, so depth costs
+  nothing per write.
+- **Guards**, which are programs: moderation, a schema, an audit, approvals of one's own. Each one costs a call. One without a state of its own leaves everything below it side by side. One that writes its state on every write puts
+  everything below it in one line, and has to say that it does.
+
+An operating system on a log uses the same layers for a branch of processes. Settings: its mounts, the paths, topics and hosts that it may use (each level may only tighten them), a share of fuel and storage for each child
+(a share keeps children side by side, one exact counter for all would not), and an overlay for what it writes, kept or dropped as a whole. Guards: approval of risky actions, a policy on requests that leave the device,
+an audit. A guard stands where a process writes, sends or starts something, never at each system call.
+
+Encryption is a setting: "what is below is sealed for these readers". Who they are and which key is in force is state of the topic that says so, and its reducer decides about it. Sealing and opening is the
+kernel's, on the devices of readers; no reducer sees a key, and a service sees sealed bytes. Three rules follow:
+
+- What others need to carry and order a write stands outside the seal: where the sealed branch begins, the place in the order, the author's proof. Names below it stay inside.
+- A sealed branch has a fold of its own, even where it shares an order with others. Who can't read it can't tell what came of a write in it, so nothing outside may depend on that, unless the write shows a proof.
+- Words go from a wider audience to a narrower one by themselves, and the other way only when somebody sends them.
+
+**Side by side.** Topics of one order run at once where they touch different states ([PARALLEL_FOLDS.md](PARALLEL_FOLDS.md)). Topics with orders of their own share nothing but the root's rules.
+
+**A reducer for each process.** Each process has its own state, rights and program. The processes of a pipeline are a group: they run together and what came of them is written down once, since one more
+topic in a write costs about 1 ms (measured 2026-12-27, under load: 13.6 ms with none, 29.5 ms with 16), too much for each turn of a pipe. Processes that only read and write blocking pipes give the same
+result whatever order they run in, so they may use several cores. Those that poll, share memory or write the same files keep one schedule. A topic that is called in a write can't call another
+today (`APPLY_NOT_FINAL`); this needs a bounded depth instead.

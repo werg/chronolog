@@ -266,7 +266,7 @@ describe('authority as signed facts', () => {
   it('lifting a ban needs dominance over the banned principal, as banning does', () => {
     const s = setup()
     const [mod, admin, writer] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    expect(s.submit(s.owner, [{ relation: 'role', name: 'mod', label: 'Moderator', caps: ['decide', 'moderate', 'read', 'write'] }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'role', name: 'mod', label: 'Moderator', caps: ['decide', 'introduce', 'moderate', 'read', 'write'] }]).ok).toBe(true)
     expect(s.submit(s.owner, [
       ...admitAs(mod.publicKeyHex, 'mod'),
       ...admitAs(admin.publicKeyHex, 'admin'),
@@ -290,8 +290,8 @@ describe('authority as signed facts', () => {
     const s = setup()
     const [mod, host, co, laptop, old, guest] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     expect(s.submit(s.owner, [
-      { relation: 'role', name: 'mod', label: 'Moderator', caps: ['decide', 'moderate', 'read', 'write'] },
-      { relation: 'role', name: 'host', label: 'Host', caps: ['admit', 'decide', 'read', 'write'] },
+      { relation: 'role', name: 'mod', label: 'Moderator', caps: ['decide', 'introduce', 'moderate', 'read', 'write'] },
+      { relation: 'role', name: 'host', label: 'Host', caps: ['admit', 'decide', 'introduce', 'read', 'write'] },
     ])).toMatchObject({ ok: true })
     expect(s.submit(s.owner, [
       ...admitAs(mod.publicKeyHex, 'mod'), ...admitAs(host.publicKeyHex, 'host'),
@@ -1834,7 +1834,7 @@ describe('the decide capability', () => {
     // An open page: @anyone's writer grant decides for any key, whose first write joins as a writer
     expect(s.submit(s.owner, [grant(ANYONE, 'writer')]).ok).toBe(true)
     expect(decides(anon)).toBe(true)
-    expect(guestStanding(s.genesis, s.regs(), written(anon, { logId: LOG, domain: 'notes', at: 1_000 }).said, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'read', 'write'] } })
+    expect(guestStanding(s.genesis, s.regs(), written(anon, { logId: LOG, domain: 'notes', at: 1_000 }).said, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'introduce', 'read', 'write'] } })
     expect(s.submit(s.owner, [revokeGrant(ANYONE, 'writer')]).ok).toBe(true)
     expect(decides(anon)).toBe(false)
 
@@ -1863,7 +1863,7 @@ describe('the decide capability', () => {
     const s = setup({ grants: OPEN })
     const guest = createLogIdentity()
     const fact = written(guest, { logId: LOG, domain: 'notes', at: 1_000 }).said
-    expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'read', 'write'] } })
+    expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toEqual({ account: null, joins: { caps: ['decide', 'introduce', 'read', 'write'] } })
     expect(s.submit(s.owner, [{ relation: 'ban', subject: `pid:${guest.id}`, banned: true }]).ok).toBe(true)
     expect(guestStanding(s.genesis, s.regs(), fact, 'notes', 1_000)).toBeUndefined()
   })

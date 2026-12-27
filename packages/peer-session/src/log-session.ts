@@ -1,4 +1,6 @@
 import type { JsonValue } from '@chronolog/protocol'
+import { namesAbove, SET_REDUCER, type DomainProgram, type TopicIntroducer } from '@chronolog/kernel'
+import { bindingOfOwn, topicIntroducer, type SetReducerInput } from './introduced-topics.js'
 import { type DomainFoldHeads, type DomainRows, type SharedMap, TopicPageMiss, decodeAnyEntry, draftOf, flowRulePermitsRead, isZkShownProof } from '@chronolog/kernel'
 import type { ZkSeatRuntime } from '@chronolog/zk-seat'
 import type { DomainReadSnapshot } from '@chronolog/materializer'
@@ -48,7 +50,7 @@ import { type OwnStanding, type OwnWrite, LATE_HOLD_MS, latestOut, writesFollowi
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, type Rush, rushed, voteDueAt } from './vote-due.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF } from './program-registry.js'
 import { programRef } from './program-bodies.js'
 import type { ExportCache, ExportCacheStats } from './domain-exports.js'
 
@@ -87,7 +89,7 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
+import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
@@ -694,6 +696,11 @@ const NO_IDS: ReadonlySet<string> = new Set()
 const NO_TIMES: ReadonlySet<number> = new Set()
 /** Whether an entry says what its author's run found. */
 const claimed = ({ notes }: LogEntry): boolean => notes.some(({ relation }) => relation === 'claim')
+
+/** What `setReducer` takes: the program as `bindTopic` does, and whose the topic is. Without a `module` the program stays. */
+export interface SetReducerParams extends Partial<Pick<BindTopicParams, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreter' | 'domain'>>, Pick<SetReducerInput, 'state' | 'sealed' | 'owner' | 'below'> {
+  readonly topic: string
+}
 
 /** What `bindTopic` and `bindTopics` take for each topic. */
 export interface BindTopicParams {
@@ -2907,9 +2914,9 @@ export class LogSession {
     // Brought there before: only a topic that runs another program since can need anything
     const last = engine.broughtTo as BroughtTo | undefined
     const asBefore = last !== undefined && last.bindings === bindingsAtCut && last.programs === programs
-    const exact = exactNames(bindingsAtCut.values())
     const pending = [...asBefore ? bindingsOf(engine.topicPrograms().changedSince(last.ran), bindingsAtCut) : bindingsAtCut.values()].filter(b =>
       b.domain === domain && needsBindingSync(engine, b))
+    const exact = pending.length === 0 ? new Set<string>() : exactNames(bindingsAtCut.values())
     // Coalesce cold module reads. Registration and migrations still run in binding order.
     // On partial availability let programFor attribute the interruption to the right topic.
     if (pending.length > 1) {
@@ -5005,6 +5012,40 @@ export class LogSession {
   }
 
   /**
+   * Give a topic a reducer of its own, or change, seal or hand on one that this member introduced (docs/TOPIC_TREE.md). It is an ordinary write in the topic's
+   * domain: needs `introduce` and `write` there, nobody is asked, and topics are introduced side by side. A new topic begins with `state`. For one that
+   * is there already this names the reducer it has now (`from`), so of two changes at once one is refused (`REDUCER_STALE`).
+   */
+  async setReducer(params: SetReducerParams): Promise<AuthoredWrite> {
+    return this.authorCommand(await this.reducerCommand(params))
+  }
+
+  /** The domain where a topic is, or will be once somebody introduces it: that of the nearest name above it, else the default one. */
+  domainForTopic(topic: string): string | undefined {
+    const found = this.domainOfTopic(topic)
+    if (found !== undefined) return found
+    for (const name of namesAbove(topic)) { const domain = this.domainOfTopic(name); if (domain !== undefined) return domain }
+    return this.domains.find(d => d.isDefaultDomain && d.domain !== AUTHORITY_DOMAIN)?.domain
+  }
+
+  /** The command of `setReducer`, for a write that has others too. The content it names is on its way to the service. */
+  async reducerCommand({ domain, topic, state, sealed, owner, below, ...program }: SetReducerParams): Promise<{ readonly domain: string; readonly topic: string; readonly command: string; readonly input: SetReducerInput; readonly content: readonly string[] }> {
+    this.#assertOpen()
+    assertBindConfig(program)
+    const at = domain ?? this.domainForTopic(topic)
+    if (at === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
+    const was = this.getEngine(at).ownTopic(topic), { module } = program
+    const input: SetReducerInput = {
+      ...(module === undefined ? {} : { program: { module, exportName: program.exportName ?? 'default', imports: program.imports ?? {}, builtins: program.builtins ?? {}, interpreter: program.interpreter ?? DEFAULT_INTERPRETER, ...(program.config === undefined || program.config === null ? {} : { config: program.config }) } }),
+      ...(module === undefined || was === undefined ? {} : { from: { programHash: was.programHash, revision: was.revision } }),
+      ...(state === undefined ? {} : { state }), ...(sealed === undefined ? {} : { sealed }), ...(owner === undefined ? {} : { owner }), ...(below === undefined ? {} : { below }),
+    }
+    const content = contentResourceHashes([input])
+    if (content.length > 0) await this.#contentAhead(content)
+    return { domain: at, topic, command: SET_REDUCER, input, content }
+  }
+
+  /**
    * Publish content for new and changed bindings together. Pack assertions in
    * input order into as few authority entries as fit. Each entry succeeds or fails
    * atomically. Unchanged, permitted bindings need no submission.
@@ -6603,6 +6644,9 @@ export class LogSession {
   #makeAuthorityOracle(placeMs?: number): AuthorityOracle {
     return {
       reservedTopic: (name, position) => this.#authorityView?.reservedTopic(name, position, placeMs) ?? false,
+      introduces: (author, account, topic, domain, position) => this.#authorityView?.introduces(author, account, topic, domain, position, placeMs) ??
+        { holds: true, free: true, binds: false, owner: account === null ? deviceSubjectOf(author) : `acct:${account}`, trusted: true, key: deviceSubjectOf(author) },
+      interpreter: (name, domain, position) => (this.#authorityView === null ? name === DEFAULT_INTERPRETER ? QUICKJS_INTERPRETER_REF : null : this.#authorityView.interpreter(name, domain, position, placeMs)),
       can: (principalHex, action, resource, position) => {
         // The log's own authority at the statement's linked height. A session that has not read
         // the authority yet (simulation, offline peers reconciling directly) decides nothing: what
@@ -7953,6 +7997,12 @@ export class LogSession {
   async #registerStatePrograms(engine: DomainFoldEngine, domain: string, programs = this.#modulePrograms): Promise<void> {
     const view = this.#authorityView
     if (view === null || programs === null) return
+    for (const own of engine.ownTopics().values()) {
+      if (engine.hasProgram(own.programHash)) continue
+      const binding = bindingOfOwn(own, domain)
+      if (bindingDerivations(binding) !== null) await this.#ensureDerivations()
+      engine.registerProgram(await programs.prepare(binding))
+    }
     const hashes = new Set<string>()
     for (const hash of engine.topicPrograms().values()) if (!engine.hasProgram(hash)) hashes.add(hash)
     for (const hash of hashes) {
@@ -8062,10 +8112,18 @@ export class LogSession {
   }
 
   /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
+  #introducerMade: TopicIntroducer | null = null
+  /** Decides about `setReducer`, and makes the programs it names. */
+  get #introducer(): TopicIntroducer | null {
+    if (this.#introducerMade === null && this.#modulePrograms !== null) this.#introducerMade = topicIntroducer(binding => this.#modulePrograms!.forBinding(binding) as DomainProgram)
+    return this.#introducerMade
+  }
+
   #foldLog(): Parameters<typeof foldEngineOptionsOf>[1] {
     return {
       logId: this.logId,
       shown: this.#sources,
+      ...(this.#introducer === null ? {} : { introducer: this.#introducer }),
       ...(this.#genesis === null ? {} : { familyRootLogId: familyRootOf(this.#genesis) }),
       privateOutboxMarks: (domain, receiver, id, row, targetTopic, ownLog) => this.privateOutboxMarks(domain, receiver, id, row, targetTopic, ownLog),
     }

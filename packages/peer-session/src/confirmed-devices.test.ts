@@ -25,7 +25,7 @@ describe('a device that only signed in', () => {
   it("reads and writes as its owner, and does nothing else of theirs until their other device says yes", () => {
     const p = page(), phone = key(), guest = key()
     expect(code(p.join(phone, 'owner'))).toBe('ok')
-    expect(caps(p, phone)).toEqual(['decide', 'read', 'write'])
+    expect(caps(p, phone)).toEqual(['decide', 'introduce', 'read', 'write'])
     for (const what of [admit(guest), grant(pid(guest), 'reader'), { relation: 'revoke_device', principalHex: p.owner.id }, { relation: 'approval_scope', scope: 'every' }, { relation: 'seal', action: 'govern', resource: 'page' }, grant('acct:owner', 'reader')] as AuthorityAssertion[]) {
       expect([what.relation, code(p.submit(phone, [what]))]).toEqual([what.relation, 'AUTHORITY_UNCONFIRMED'])
     }
@@ -69,15 +69,15 @@ describe('a device that only signed in', () => {
   it("stays unconfirmed where a keyring lets it in whose secret a host has, and that keyring doesn't govern either", () => {
     const p = page(), [home, phone, other] = [key(), key(), key()]
     p.ok(p.owner, admitKeyringAs(home.publicKeyHex, 'owner', 'home'))
-    expect(caps(p, home)).toEqual(['admit', 'courier', 'decide', 'read', 'write'])
+    expect(caps(p, home)).toEqual(['admit', 'courier', 'decide', 'introduce', 'read', 'write'])
     p.ok(home, [admit(phone, 'owner')])
-    expect(caps(p, phone)).toEqual(['decide', 'read', 'write'])
+    expect(caps(p, phone)).toEqual(['decide', 'introduce', 'read', 'write'])
     for (const what of [{ relation: 'revoke_device', principalHex: p.owner.id }, grant(pid(other), 'owner'), grant(pid(other), 'admin')] as AuthorityAssertion[]) expect(code(p.submit(home, [what]))).not.toBe('ok')
     // Another keyring of which it says that no host has it: that is its word, too
     p.ok(home, admitKeyringAs(other.publicKeyHex, 'reader', 'recovery', false))
     expect(p.regs().keyringOwners.get(other.id)?.hostHeld).toBeUndefined()
     expect(code(p.submit(other, [admit(phone, 'owner')]))).not.toBe('ok')
-    expect(caps(p, phone)).toEqual(['decide', 'read', 'write'])
+    expect(caps(p, phone)).toEqual(['decide', 'introduce', 'read', 'write'])
     expectReplay(p)
   })
 })
@@ -90,7 +90,7 @@ describe('nobody has to confirm', () => {
     expect(caps(p, ann)).toContain('admit')
     // Their next device came with a sign-in, whichever link it holds
     expect(code(by(second, 'ann', admins))).toBe('ok')
-    expect(caps(p, second)).toEqual(['decide', 'read', 'write'])
+    expect(caps(p, second)).toEqual(['decide', 'introduce', 'read', 'write'])
     // Somebody who wrote here already is made an administrator by a link
     const vic = key()
     p.join(vic, 'vic')
@@ -98,10 +98,10 @@ describe('nobody has to confirm', () => {
     expect(caps(p, vic)).toContain('admit')
     // A service that says of whoever holds a reader's link, or an administrator's, that the owner does
     expect(code(by(false1, 'owner', readers))).toBe('ok')
-    expect(caps(p, false1)).toEqual(['decide', 'read', 'write'])
+    expect(caps(p, false1)).toEqual(['decide', 'introduce', 'read', 'write'])
     const false2 = key()
     by(false2, 'owner', admins)
-    expect(caps(p, false2)).toEqual(['decide', 'read', 'write'])
+    expect(caps(p, false2)).toEqual(['decide', 'introduce', 'read', 'write'])
   })
 
   it('the first device of whom a page was made for, and only while nobody ever governed it', () => {
@@ -111,7 +111,7 @@ describe('nobody has to confirm', () => {
     // Where whoever made it governs it, they confirm her
     expect(caps(p, first).includes('govern')).toBe(!governs)
     p.join(next, 'ann'); p.join(bens, 'ben')
-    for (const who of [next, bens]) expect(caps(p, who)).toEqual(['decide', 'read', 'write'])
+    for (const who of [next, bens]) expect(caps(p, who)).toEqual(['decide', 'introduce', 'read', 'write'])
   })
 })
 

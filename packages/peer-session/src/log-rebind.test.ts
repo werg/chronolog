@@ -311,11 +311,11 @@ describe('bind on a bound topic', () => {
     expect(again.every(r => r.ok)).toBe(true)
     expect(calls.get('submitEntries') ?? 0).toBe(0)
 
-    // A writer may not bind: the one fact carrying both is refused, and neither is bound
+    // A writer may introduce the one and not rebind the other: the one fact carrying both is refused, and neither changes
     const w = await device(host, genesis, writer)
     const refused = await w.session.bindTopics([
       { domain: 'board', topic: 'x1', module: v1, initialState: [] },
-      { domain: 'board', topic: 'x2', module: v1, initialState: [] },
+      { domain: 'board', topic: 'board', module: v1 },
     ])
     expect(refused.map(r => r.ok)).toEqual([false, false])
     expect(refused[0]).toEqual(refused[1])

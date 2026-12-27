@@ -1,4 +1,5 @@
 import { rootNamed, type WrongRoot } from './signed-root.js'
+import { SET_REDUCER } from '@chronolog/kernel'
 import { CLAIMS_TOGETHER_MS } from './announced-runs.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
@@ -85,6 +86,7 @@ import {
   lockboxTag,
   NOTICE_TAG_HEX,
   LogSession,
+  type SetReducerParams,
   type FactAttestation,
   familyRootOf,
   createPseudonym,
@@ -2395,6 +2397,16 @@ export class LogApplicationSession {
     return this.session.interests
   }
 
+  /** The one domain of a write. A topic that isn't there needs a command in the write that introduces it. */
+  #domainOfWrite(updates: readonly LogTopicUpdate[]): string {
+    if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
+    const introduced = new Set(updates.filter(u => u.command === SET_REDUCER).map(u => u.topic)), first = updates[0]!.topic
+    const domainOf = (topic: string) => introduced.has(topic) ? this.session.domainForTopic(topic) : this.session.domainOfTopic(topic), domain = domainOf(first)
+    if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${first}`)
+    for (const { topic } of updates) if (domainOf(topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first},${topic}`)
+    return domain
+  }
+
   async query<T = unknown>(topic: string, input: unknown): Promise<T> {
     const domain = this.session.domainOfTopic(topic)
     if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
@@ -2477,11 +2489,7 @@ export class LogApplicationSession {
     if (submission.rebaseOn !== undefined && (!Array.isArray(submission.rebaseOn) || submission.rebaseOn.some(c => typeof c !== 'string' || c.length === 0))) {
       throw Object.assign(new Error('REBASE_ON_INVALID'), { code: 'REBASE_ON_INVALID' })
     }
-    const domain = this.session.domainOfTopic(first.topic)
-    if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${first.topic}`)
-    for (const u of rest) {
-      if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
-    }
+    const domain = this.#domainOfWrite(submission.updates)
     this.#checkExpectations(domain, submission.expects)
     // A member writes only to the groups it holds (others' keys never reach it)
     const group = this.groupOfTopic(first.topic)
@@ -2814,13 +2822,7 @@ export class LogApplicationSession {
     if (submission.operationId !== undefined && !OPERATION_ID.test(submission.operationId)) {
       throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
     }
-    const [first, ...rest] = submission.updates
-    if (first === undefined) throw new Error('SUBMIT_EMPTY')
-    const domain = this.session.domainOfTopic(first.topic)
-    if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${first.topic}`)
-    for (const u of rest) {
-      if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${first.topic},${u.topic}`)
-    }
+    const domain = this.#domainOfWrite(submission.updates)
     this.#checkExpectations(domain, submission.expects)
     const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input }))
     const request = this.#requestOf(submission)
@@ -4593,6 +4595,15 @@ export class LogApplicationSession {
     const res = await this.session.bindTopic({ ...params, domain })
     if (!res.ok) throw Object.assign(new ChangeRefused(res.code, 'reason' in res ? String(res.reason) : ''), 'assertions' in res ? { assertions: res.assertions } : {})
     this.#emitStatus()
+  }
+
+  /**
+   * Give a topic a reducer of its own, or change, seal or hand on one that this member introduced (`LogSession.setReducer`, docs/TOPIC_TREE.md). `then`: commands
+   * that go into the same write, such as the topic's first. The write is taken whole or not at all.
+   */
+  async setReducer({ then = [], operationId, ...params }: SetReducerParams & { readonly then?: readonly LogTopicUpdate[]; readonly operationId?: string }): Promise<LogOperation> {
+    const { topic, command, input, content } = await this.session.reducerCommand(params)
+    return this.submit({ updates: [{ topic, command, input }, ...then], content, ...(operationId === undefined ? {} : { operationId }) })
   }
 
   /**

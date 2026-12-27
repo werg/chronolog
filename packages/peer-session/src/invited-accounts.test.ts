@@ -93,7 +93,7 @@ describe('an accepted invitation is the account\'s', () => {
       expect(p.caps(phone)).toEqual(roleCaps(role))
       // from here on nobody but the person signs anything
       expect(p.submit(laptop, [p.join(laptop, 'ann')])).toBe('ok')
-      expect(p.caps(laptop)).toEqual(role === 'admin' ? ['decide', 'read', 'write'] : roleCaps(role))
+      expect(p.caps(laptop)).toEqual(role === 'admin' ? ['decide', 'introduce', 'read', 'write'] : roleCaps(role))
       if (role === 'admin') expect(p.submit(phone, [{ relation: 'admit', principalHex: laptop.id, accountId: 'ann' }])).toBe('ok')
       expect(p.caps(laptop)).toEqual(roleCaps(role))
       expect([p.member(phone), p.member(laptop)]).toEqual([true, true])

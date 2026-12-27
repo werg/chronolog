@@ -148,9 +148,9 @@ describe('rule sets', () => {
 describe('can', () => {
   it('derives capabilities from roles: owner all, admin no govern, writer writes, courier couriers but does not write', () => {
     const s = stateOf(basePage)
-    expect(capsOf(s, owner, PAGE, 0)).toEqual(['admit', 'anchor', 'bind', 'courier', 'decide', 'govern', 'moderate', 'read', 'seal', 'write'])
-    expect(capsOf(s, admin, PAGE, 0)).toEqual(['admit', 'anchor', 'bind', 'courier', 'decide', 'read', 'write'])
-    expect(capsOf(s, writer, 'topic:chat', 0)).toEqual(['decide', 'read', 'write'])
+    expect(capsOf(s, owner, PAGE, 0)).toEqual(['admit', 'anchor', 'bind', 'courier', 'decide', 'govern', 'introduce', 'moderate', 'read', 'seal', 'write'])
+    expect(capsOf(s, admin, PAGE, 0)).toEqual(['admit', 'anchor', 'bind', 'courier', 'decide', 'introduce', 'read', 'write'])
+    expect(capsOf(s, writer, 'topic:chat', 0)).toEqual(['decide', 'introduce', 'read', 'write'])
     expect(capsOf(s, courier, PAGE, 0)).toEqual(['courier', 'read'])
     expect(can(s, courier, 'write', 'topic:chat', 0)).toBe(false)
     expect(capsOf(s, stranger, PAGE, 0)).toEqual([])
@@ -268,7 +268,7 @@ describe('can', () => {
     expect([guest, member].map(d => can(s, d, 'write', 'topic:plan', 0))).toEqual([false, true])
     // Past its end the grant still names the account: nobody becomes a writer by the clock
     expect(capsOf(s, guest, PAGE, 101)).toEqual([])
-    expect(capsOf(s, member, PAGE, 101)).toEqual(['decide', 'read', 'write'])
+    expect(capsOf(s, member, PAGE, 101)).toEqual(['decide', 'introduce', 'read', 'write'])
     // A grant below the page, or a role in a group, names nobody
     const below = stateOf({ ...open, grants: [...open.grants!, ['acct:member', 'reader', 'topic:plan']], members: [['grp:readers', 'acct:alone']] })
     expect([member, alone].map(d => can(below, d, 'write', PAGE, 0))).toEqual([true, true])
@@ -318,11 +318,11 @@ describe('can', () => {
     const s = stateOf({ grants: [[phone, 'admin', PAGE], ['acct:ada', 'writer', PAGE], [key, 'reader', PAGE], ['org:github-org:acme', 'writer', 'topic:vm/box']],
       accounts: [[phone, 'ada'], [laptop, 'ada']], orgs: [['ada', 'github-org:acme', 100]], topics: { 'vm/box': 'machines' } })
     for (const device of [phone, laptop]) {
-      expect(capsOf(s, device, PAGE, 0)).toEqual(['decide', 'read', 'write'])
+      expect(capsOf(s, device, PAGE, 0)).toEqual(['decide', 'introduce', 'read', 'write'])
       expect(subjectsOf(s, device, 0)).toEqual(['acct:ada', SIGNED_IN, 'org:github-org:acme', directCohort('writer', PAGE), ANYONE])
       expect(subjectsOf(s, device, 101)).toEqual(['acct:ada', SIGNED_IN, directCohort('writer', PAGE), ANYONE])
     }
-    expect(capsOf(s, 'acct:ada', PAGE, 0)).toEqual(['decide', 'read', 'write'])
+    expect(capsOf(s, 'acct:ada', PAGE, 0)).toEqual(['decide', 'introduce', 'read', 'write'])
     expect([actsAs(s, phone), actsAs(s, key), actsAs(s, 'acct:ada')]).toEqual(['acct:ada', key, 'acct:ada'])
     // Removing one device leaves the other; removing the person leaves none
     const one = stateOf({ grants: [['acct:ada', 'writer', PAGE]], accounts: [[phone, 'ada'], [laptop, 'ada']], revoked: [phone] })
@@ -454,8 +454,8 @@ describe('what works for somebody', () => {
 
   it('holds the lesser of what it was given and what its person holds, until the earlier end', () => {
     const state = lentTo({})
-    expect([capsOf(state, key, PAGE, 50), capsOf(state, key, PAGE, 101)]).toEqual([['decide', 'read', 'write'], []])
-    expect(capsOf(state, writer, PAGE, 50)).toEqual(['decide', 'read', 'write'])
+    expect([capsOf(state, key, PAGE, 50), capsOf(state, key, PAGE, 101)]).toEqual([['decide', 'introduce', 'read', 'write'], []])
+    expect(capsOf(state, writer, PAGE, 50)).toEqual(['decide', 'introduce', 'read', 'write'])
     // Through a group too, and only where the group leads
     expect([can(state, other, 'read', 'topic:chat', 50), can(state, other, 'write', 'topic:chat', 50), can(state, other, 'read', PAGE, 50)]).toEqual([true, false, false])
     expect(holders(state, 'write', PAGE, 50).principals).toEqual([writer, key].sort())
@@ -467,7 +467,7 @@ describe('what works for somebody', () => {
 
   it('holds nothing for being signed in, and nothing once nobody answers for it', () => {
     const none = lentTo({ grants: [[SIGNED_IN, 'writer', PAGE]] })
-    expect([capsOf(none, writer, PAGE, 50), capsOf(none, key, PAGE, 50)]).toEqual([['decide', 'read', 'write'], []])
+    expect([capsOf(none, writer, PAGE, 50), capsOf(none, key, PAGE, 50)]).toEqual([['decide', 'introduce', 'read', 'write'], []])
     expect(capsOf(lentTo({ worksFor: { [key]: null } }), key, PAGE, 50)).toEqual([])
   })
 

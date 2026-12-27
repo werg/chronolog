@@ -1,4 +1,5 @@
 import { perfTime, setOwn } from '@chronolog/canonical'
+import { keysChanged } from './layered-map.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { AuthorityCheck } from './authority-sources.js'
@@ -20,6 +21,11 @@ import { domainFactKey, factsNamedIn, signedInAs, trusting,
   mayVoice,
   voterName,
   authorityPrincipals,
+  authorityRulesOf,
+  interpreterRefusal,
+  registryAt,
+  introducing,
+  endsOf,
   authorityStateOf,
   canDecideDerivation,
   capable,
@@ -81,6 +87,27 @@ function wordsOf(caps: readonly string[], account: string | undefined, declared:
   if (words.length > 0 && /^agent:./u.test(account ?? '')) words.push('agent')
   if (words.length > 0 && confirmed) words.push('confirmed')
   return [...words, ...caps.filter(c => declared.has(c))]
+}
+
+/** What a fact may change without changing who holds what on the page under the standard rules. Anything not named here counts as if it might. */
+const NO_SAY: ReadonlySet<string> = new Set(['bindings', 'timeMs', 'history', 'seals', 'withdrawn', 'withdrawnCopies', 'withdrawnRequests', 'hidden', 'displayNames', 'wrapKeys', 'releases'])
+const SAME_SIGNERS = new WeakMap<AuthorityRegisters, { readonly before: AuthorityRegisters; readonly same: boolean }>()
+/**
+ * Whether the same keys sign after `next` as after `before`, with nothing worked out: only what has no say in it changed, and no right ran out
+ * in between. A log with many topics has a fact for each, and who signs is asked for all of its history.
+ */
+function sameSigners(before: AuthorityRegisters, beforeMs: number, next: AuthorityRegisters, nextMs: number): boolean {
+  const held = SAME_SIGNERS.get(next)
+  if (held?.before === before) return held.same
+  const [a, b] = [before, next] as unknown as readonly Record<string, unknown>[]
+  const keyed = (v: unknown): v is ReadonlyMap<unknown, unknown> => v instanceof Map || v instanceof Set
+  const rules = authorityRulesOf(next)
+  const same = !rules.inputs.has('target_parent') && rules.ref === authorityRulesOf(before).ref && Object.keys(b!).every(field => {
+    const [was, is] = [a![field], b![field]]
+    return NO_SAY.has(field) || was === is || (keyed(was) && keyed(is) && [...keysChanged(was, is)].length === 0)
+  }) && !endsOf(next).some(end => end >= beforeMs && end < nextMs)
+  SAME_SIGNERS.set(next, { before, same })
+  return same
 }
 
 export interface AuthorityCheckpointBase {
@@ -405,8 +432,12 @@ export class LogAuthorityView {
       for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, at)) out.add(p)
       return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy)
     }
-    const segments: SignerSegment[] = [setOf(this.#startRegisters(), Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0)]
+    const start = this.#startRegisters(), segments: SignerSegment[] = [setOf(start, Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0)]
+    let before = [Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0, start] as const
     for (const [ms, regs] of this.#snapshots()) {
+      const same = sameSigners(before[1], before[0], regs, ms)
+      before = [ms, regs]
+      if (same) continue
       const { signers, weights } = setOf(regs, ms)
       const last = segments.at(-1)!
       if (signers.length === last.signers.length && signers.every((s, i) => s === last.signers[i])) continue
@@ -641,6 +672,17 @@ export class LogAuthorityView {
     return this.atTime(cutTimeMs, placeMs).registers.isSealed(action, resource)
   }
 
+  /** `AuthorityOracle.introduces`. */
+  introduces(author: string, account: string | null, topic: string, domain: string, cutTimeMs: number, placeMs?: number): ReturnType<typeof introducing> {
+    return introducing(authorityGenesisOf(this.#genesis), this.atTime(cutTimeMs, placeMs).registers, author, account, topic, domain, cutTimeMs)
+  }
+
+  /** The interpreter that `domain` lists under `name`, by its ref; null: none. */
+  interpreter(name: string, domain: string, cutTimeMs: number, placeMs?: number): string | null {
+    const regs = this.atTime(cutTimeMs, placeMs).registers
+    return interpreterRefusal(regs, name, domain, cutTimeMs + 1) === null ? registryAt(regs, name, cutTimeMs + 1)?.ref ?? null : null
+  }
+
   reservedTopic(name: string, cutTimeMs: number, placeMs?: number): boolean {
     return this.atTime(cutTimeMs, placeMs).registers.bindingOf(name) !== undefined || this.#genesis.domains.some(d => d.topics.includes(name))
   }
@@ -653,7 +695,9 @@ export class LogAuthorityView {
   bindings(cutTimeMs: number, nowMs = cutTimeMs): ReadonlyMap<string, BindRegister> {
     const { bindings, domainFinality } = this.atTime(cutTimeMs).registers
     const singly = (domain: string) => { const first = domainFinality.get(domain)?.[0]; return first !== undefined && settlesTopics(first.verifier) }
-    if (![...bindings.values()].some(b => b.revision > 0 && singly(b.domain))) return bindings
+    let waits = this.#waits.get(bindings)
+    if (waits?.under !== domainFinality) this.#waits.set(bindings, waits = { under: domainFinality, any: [...bindings.values()].some(b => b.revision > 0 && singly(b.domain)) })
+    if (!waits.any) return bindings
     const held = [...bindings.values()].map(b => b.revision > 0 && singly(b.domain) ? this.#heldBy(b, nowMs) : b), key = held.map(b => `${b.domain}/${b.topics[0]!}/${b.revision}`).join('\n')
     const of = this.#holding.get(bindings) ?? new Map<string, ReadonlyMap<string, BindRegister>>()
     this.#holding.set(bindings, of)
@@ -661,6 +705,8 @@ export class LogAuthorityView {
     if (out === undefined) of.set(key, out = new Map(held.map(b => [b.topics[0]!, b])))
     return out
   }
+  /** Whether any of the bindings changed in a domain that settles each topic by itself. */
+  readonly #waits = new WeakMap<object, { readonly under: unknown; readonly any: boolean }>()
   readonly #holding = new WeakMap<object, Map<string, ReadonlyMap<string, BindRegister>>>()
   readonly #held = new Map<string, BindRegister>()
   /** Of `last` and all it replaced, the one that holds at `ms`. The first one holds from its own date on. */

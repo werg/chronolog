@@ -11,7 +11,7 @@ Summary:
 
 - **Principals**: device keys, accounts, pseudonyms and named groups, plus three built-in sets
   (`@anyone`, `@signed-in`, attested organization groups).
-- **Capabilities**: ten runtime capabilities the kernel enforces, plus program capabilities that
+- **Capabilities**: eleven runtime capabilities the kernel enforces, plus program capabilities that
   programs declare (`os.login`, `escrow.arbiter`).
 - **Roles**: named capability sets, declared as data. The standard roles ship as data too. One
   role is stronger than another when its set contains the other's. No rank table.
@@ -58,7 +58,9 @@ not revoked. Agent is a kind of principal, not a capability: `ctx.principal(p).k
 ### 2.2 Targets
 
 A target is `page`, `domain:<d>`, `keys:<group>` (a key group), `branch:<b>` or `topic:<t>`.
-Every target has one parent: a topic's parent is its domain, and the parent of a domain, key
+Every target but the page has one parent. A topic's is the name above it: above `games/duel/board`
+stand `games/duel/*`, `games/duel`, `games/*` and `games`, then its domain, then the page
+([TOPIC_TREE.md](TOPIC_TREE.md)). The parent of a domain, key
 group or branch is `page`. A grant on a target applies to its descendants. A machine is its
 topic (`topic:vm/<name>`). A ledger contract is its topic. No other target kinds are needed. A
 program that needs finer scoping (a document, a method) checks that itself after `ctx.can`.
@@ -92,7 +94,7 @@ and nothing needs one today.
 
 ### 2.3 Capabilities
 
-There are ten runtime capabilities, and the kernel enforces each one. The coordinator's starting
+There are eleven runtime capabilities, and the kernel enforces each one. The coordinator's starting
 set was read, write, change authority, courier keys, seal and sign anchors. I added `admit`,
 `bind`, `decide` and `moderate`. Each one corresponds to a distinct decision today that a page
 gives to different people. Merging any of them would force a page to over-grant.
@@ -101,6 +103,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 |---|---|---|---|
 | `read` | domain, key group, branch | key delivery (lockboxes), lockbox fetch, branch reads, `display_name`/`handle` for oneself, `wrap_key` | action `read` |
 | `write` | domain, topic | authoring facts there | action `write` |
+| `introduce` | page, domain, topic | giving a new topic a reducer of its own, and changing or sealing that one later ([TOPIC_TREE.md](TOPIC_TREE.md)) | |
 | `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
 | `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
 | `bind` | page, domain, topic | `bind`, `release`, `unrelease`, and which other logs' rows a domain's programs get (`source` with a `domain`) | action `bind` |
@@ -120,6 +123,11 @@ executing replica computes the same output without it. The cost is liveness: aft
 claims-only replica answers `DERIVATION_AWAITING_ATTESTATION` until a current decider attests
 again. Ingress agrees with this rule. It keeps a member's command whatever its claims, and it
 refuses a claim only from a key that has not joined and may not sign it.
+
+**`introduce` creates, `bind` replaces.** Whoever may write may by default give a new topic a reducer
+of its own. That is an ordinary command in the topic's domain and no word of the authority's
+([TOPIC_TREE.md](TOPIC_TREE.md)). `bind`, `rebind` and `seal` here are for holders of `bind` and
+`seal`. A log keeps reducers to its administrators by taking `introduce` out of its `writer` role.
 
 **Program capabilities** are dotted names `<ns>.<name>`, declared by a `capability` fact:
 
@@ -152,10 +160,10 @@ so every page starts with the same five roles:
 
 | Role | Label | Caps |
 |---|---|---|
-| `owner` | Owner | all ten runtime caps |
-| `admin` | Administrator | `read`, `write`, `decide`, `courier`, `admit`, `bind`, `anchor` |
+| `owner` | Owner | all eleven runtime caps |
+| `admin` | Administrator | `read`, `write`, `introduce`, `decide`, `courier`, `admit`, `bind`, `anchor` |
 | `courier` | Key courier | `read`, `courier` |
-| `writer` | Can edit | `read`, `write`, `decide` |
+| `writer` | Can edit | `read`, `write`, `introduce`, `decide` |
 | `reader` | Can read | `read` |
 
 These reproduce today's chain: owner > admin > key-courier > writer > reader, with `admin`

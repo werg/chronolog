@@ -1,6 +1,7 @@
 import { bindingProgramHash, proposalBytes, releaseDigest } from './named-bytes.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
+import { VOTES_TOPICS } from './votes-binding.js'
+import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName, isTemplate } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   accountSubject,
@@ -71,7 +72,7 @@ import {
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import type { GivenEntry } from './log-session-types.js'
-import { SOURCE_TOPICS, encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits, type WholeKey, copyBySealing, type EntrySealing } from '@chronolog/kernel'
+import { type AuthorityOracle, SOURCE_TOPICS, encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits, type WholeKey, copyBySealing, type EntrySealing } from '@chronolog/kernel'
 import type { LogHost } from './log-hosts.js'
 import {
   GENESIS_POSITION,
@@ -136,6 +137,11 @@ export interface BindRegister {
   readonly imports: Readonly<Record<string, string>>
   readonly builtins: Readonly<Record<string, string>>
   readonly initialState: unknown
+  /**
+   * What the topics began with that were bound before a rebind recorded another `initialState`. A topic keeps its state then, also one that nobody has
+   * written to yet, so a device that comes later has to begin it with the same.
+   */
+  readonly beganWith?: Readonly<Record<string, unknown>>
   /** The binding's configuration (a JSON value), deep-frozen into the program's `ctx.config`; absent: `null`. */
   readonly config?: unknown
   /** The 'interpreter' registry name the program runs under (`DEFAULT_INTERPRETER` unless the fact names another). */
@@ -178,6 +184,13 @@ export function earlierBindings(bound: BindRegister, next: Pick<BindRegister, 'i
   const same = !singly && !batch && next.takes !== undefined && last.takes !== undefined && form(next) === form(last) && form(last) === form(earlier.at(-1)) &&
     (last.takes.migrationProgram === null || sameValue(last.takes, next.takes))
   return { earlier: same ? earlier : [...earlier, last] }
+}
+
+/** `BindRegister.beganWith` once a rebind says `initialState` (or nothing of it). */
+function beganWith(bound: BindRegister, { initialState }: { readonly initialState?: unknown }): Pick<BindRegister, 'beganWith'> {
+  const before = bound.beganWith
+  if (initialState === undefined || sameValue(initialState, bound.initialState)) return before === undefined ? {} : { beganWith: before }
+  return { beganWith: Object.fromEntries(bound.topics.filter(t => !isTemplate(t)).map(t => [t, before !== undefined && Object.hasOwn(before, t) ? before[t] : bound.initialState])) }
 }
 
 const sameNames = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((name, i) => name === b[i])
@@ -541,6 +554,21 @@ function visitorState(regs: AuthorityRegisters, state: AuthorityState, device: s
   }
 }
 
+/** What somebody may do with reducers that aren't the log's own (`AuthorityOracle.introduces`). */
+export function introducing(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string, account: string | null, topic: string, domain: string, at: number): NonNullable<ReturnType<NonNullable<AuthorityOracle['introduces']>>> {
+  const joined = authorityStateOf(genesis, regs), key = deviceSubjectOf(principalHex), member = isJoined(regs, principalHex)
+  const state = member ? joined : visitorState(regs, joined, key, account, at), target = topicTarget(topic)
+  const person = member ? actsAs(joined, key) : account === null ? key : accountSubject(account)
+  // What a key introduces that works for somebody is theirs
+  const boss = member ? joined.worksFor(key) ?? (person === null ? undefined : joined.worksFor(person)) : undefined
+  const family = templateOf(topic), bound = family === undefined ? undefined : regs.bindingOf(family), listed = (genesis.domains ?? []).some(d => d.topics.includes(topic) || (family !== undefined && d.topics.includes(family)))
+  const free = !listed && !VOTES_TOPICS.some(name => name === family) && !regs.isClaimed(topic, domain) && (bound === undefined || (bound.config as { readonly introduce?: unknown } | null | undefined)?.introduce === true)
+  return {
+    holds: canOn(state, key, 'introduce', target, at), free, binds: canOn(state, key, 'bind', target, at),
+    owner: boss ? accountSubject(boss) : person ?? key, trusted: member && !boss && joined.withheld(key) === null, key,
+  }
+}
+
 /** What of an entry decides whether somebody who has not joined may write it. */
 export type GuestEntry = Pick<LogEntry, 'by' | 'head' | 'notes' | 'family'>
 
@@ -844,8 +872,7 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'group_pseudonyms'; readonly group: string; readonly epoch: string; readonly pseudonyms: readonly string[] }
   /**
-   * Bind `topics` in `domain` to a pinned program (needs `bind` on each; refused once `bind` on one is
-   * sealed). A name like `account/*` binds every topic a command makes there, so none of those can be
+   * Bind `topics` in `domain` to a pinned program (needs `bind` on each; refused once `bind` on one is sealed). A name like `account/*` binds every topic a command makes there, so none of those can be
    * bound by itself any more (`AUTHORITY_BIND_EXISTS`). What is bound together changes together: a
    * program over several topics needs that. `module` is a content address (`cas:sha256-<hex>`) resolved against `imports`;
    * `initialState` is the topic's state before its first command. `bind` only creates a topic: on a
@@ -1850,8 +1877,9 @@ export interface BranchPolicy {
  * Topic to domain, from the genesis's domain records. A topic no record lists is the application's
  * default domain's (never the authority domain, whose record is marked default too).
  */
-const TOPIC_DOMAINS = new WeakMap<object, (topic: string) => string | undefined>()
-function topicDomainsOf(genesis: Pick<AuthorityGenesis, 'domains'>): (topic: string) => string | undefined {
+interface ListedTopics { readonly listed: (topic: string) => string | undefined; readonly fallback: string | undefined }
+const TOPIC_DOMAINS = new WeakMap<object, ListedTopics>()
+function topicDomainsOf(genesis: Pick<AuthorityGenesis, 'domains'>): ListedTopics {
   let f = TOPIC_DOMAINS.get(genesis)
   if (f === undefined) {
     const byTopic = new Map<string, string>()
@@ -1860,7 +1888,7 @@ function topicDomainsOf(genesis: Pick<AuthorityGenesis, 'domains'>): (topic: str
       for (const t of d.topics) byTopic.set(t, d.domain)
       if (d.isDefaultDomain && d.domain !== AUTHORITY_DOMAIN) fallback = d.domain
     }
-    f = topic => byTopic.get(topic) ?? byTopic.get(templateOf(topic) ?? '') ?? fallback
+    f = { listed: topic => byTopic.get(topic) ?? byTopic.get(templateOf(topic) ?? ''), fallback }
     TOPIC_DOMAINS.set(genesis, f)
   }
   return f
@@ -1871,19 +1899,27 @@ function topicDomainsOf(genesis: Pick<AuthorityGenesis, 'domains'>): (topic: str
  * that a command made where its template is; otherwise the genesis records decide.
  */
 function topicDomains(genesis: AuthorityGenesis, regs: AuthorityRegisters): (topic: string) => string | undefined {
-  const listedIn = topicDomainsOf(genesis)
+  const { listed: listedIn, fallback } = topicDomainsOf(genesis)
   return topic => {
-    const bound = boundIn(regs)
-    return bound.get(topic) ?? bound.get(templateOf(topic) ?? '') ?? listedIn(topic)
+    // A name that nothing says anything of is where the name above it is
+    for (let name = topic; ;) {
+      const domain = (regs.bindingOf(name) ?? regs.bindingOf(templateOf(name) ?? ''))?.domain ?? listedIn(name)
+      if (domain !== undefined) return domain
+      const end = name.lastIndexOf('/')
+      if (end <= 0) return fallback
+      name = name.slice(0, end)
+    }
   }
 }
-const BOUND_IN = new WeakMap<object, ReadonlyMap<string, string>>()
-/** The domain of everything a binding names. The registers change while a fact is applied, so it is kept by what they hold. */
-function boundIn(regs: AuthorityRegisters): ReadonlyMap<string, string> {
-  const of = layersNow(regs.bindings) as object
-  let domains = BOUND_IN.get(of)
-  if (domains === undefined) BOUND_IN.set(of, (domains = new Map([...regs.bindings.values()].flatMap(b => b.topics.map(t => [t, b.domain] as const)))))
-  return domains
+
+/** The names from which a binding takes commands, `name:` in its own domain and `from:` by outbox, `from-all:` a whole domain: nobody introduces a topic there to send some. */
+function claimsOf(b: BindRegister): string[] {
+  const { takesFrom, takesOutboxFrom } = (b.config ?? {}) as { readonly takesFrom?: unknown; readonly takesOutboxFrom?: unknown }
+  const names = (list: unknown): string[] => (Array.isArray(list) ? (list as readonly unknown[]).filter((v): v is string => typeof v === 'string') : [])
+  return [...names(takesFrom).map(name => `name:${name}`), ...names(takesOutboxFrom).flatMap(from => {
+    const [, domain, name] = /^(?:self:)?([^:/]+)\/(.+)$/u.exec(from) ?? []
+    return name === undefined ? [] : [name === '*' ? `from-all:${domain}` : `from:${domain}/${name}`]
+  })]
 }
 
 /** What an agent's account looks like: its issuer names it `agent:` or `mcp:` (a hosted connection). */
@@ -1915,7 +1951,7 @@ function setGrants(regs: MemberRegisters): readonly (readonly [string, string, s
 
 const ENDS = new WeakMap<ReadonlyMap<number, number>, readonly number[]>()
 /** Every end of a grant or membership, sorted. */
-function endsOf(regs: MemberRegisters): readonly number[] {
+export function endsOf(regs: MemberRegisters): readonly number[] {
   const { ends } = memberIndex(regs)
   let sorted = ENDS.get(ends)
   if (sorted === undefined) ENDS.set(ends, (sorted = [...ends.keys()].sort((a, b) => a - b)))
@@ -2651,6 +2687,8 @@ export class AuthorityRegisters {
       this.groups.set(k, { currentEpoch: v.currentEpoch, startedMs: v.startedMs, left: v.left, epochs: new Map(v.epochs), pseudonyms: new Map(v.pseudonyms) })
     }
     this.bindings = cloneMap(src.bindings)
+    this.#boundBy = new LayeredMap(src.#boundBy)
+    this.#claims = new LayeredMap(src.#claims)
     this.seals = cloneSet(src.seals)
     this.wrapKeys = cloneMap(src.wrapKeys)
     this.invites = cloneMap(src.invites)
@@ -2707,14 +2745,45 @@ export class AuthorityRegisters {
     return this.isSealed('bind', name) || this.isSealed('bind', templateOf(name) ?? '')
   }
 
+  /** What each bound name is bound by: the key of its binding in `bindings`. A log may have very many, so nothing looks through all of them. */
+  #boundBy = new LayeredMap<string, string>()
+  /** How many bindings have each claim (`claimsOf`). */
+  #claims = new LayeredMap<string, number>()
+
+  /** Take `binding` in, in place of the one with its key. */
+  setBinding(binding: BindRegister): void {
+    const key = binding.topics[0]!, was = this.bindings.get(key)
+    if (was !== undefined) this.#index(was, -1)
+    this.bindings.set(key, binding)
+    this.#index(binding, 1)
+  }
+
+  dropBinding(binding: BindRegister): void {
+    if (this.bindings.delete(binding.topics[0]!)) this.#index(binding, -1)
+  }
+
+  #index(binding: BindRegister, by: 1 | -1): void {
+    for (const t of binding.topics) if (by === 1) this.#boundBy.set(t, binding.topics[0]!); else this.#boundBy.delete(t)
+    for (const claim of claimsOf(binding)) {
+      const count = (this.#claims.get(claim) ?? 0) + by
+      if (count > 0) this.#claims.set(claim, count); else this.#claims.delete(claim)
+    }
+  }
+
+  /** Whether a binding goes by the name `topic` of `domain` for who sends it commands. */
+  isClaimed(topic: string, domain: string): boolean {
+    return this.#claims.has(`name:${topic}`) || this.#claims.has(`from:${domain}/${topic}`) || this.#claims.has(`from-all:${domain}`)
+  }
+
   /** The binding that names `name`: a topic, or `account/*`. One that a command made is in its template's (`templateOf`). */
   bindingOf(name: string): BindRegister | undefined {
-    return this.bindingsOf([name])[0]
+    const key = this.#boundBy.get(name)
+    return key === undefined ? undefined : this.bindings.get(key)
   }
 
   /** Every binding that names any of `names`. */
   bindingsOf(names: readonly string[]): readonly BindRegister[] {
-    return [...this.bindings.values()].filter(b => b.topics.some(t => names.includes(t)))
+    return [...new Set(names.flatMap(name => this.bindingOf(name) ?? []))]
   }
 
   /**
@@ -2722,8 +2791,8 @@ export class AuthorityRegisters {
    * so neither the log's `write` nor its guest limits judge it. `null`: the topics are sealed, and the domain has such a program.
    */
   programsDecide(domain: string, topics: readonly string[] | null): boolean {
-    const bound = [...this.bindings.values()].filter(b => b.domain === domain && b.interpreterRef === BATCH_INTERPRETER_REF).flatMap(b => b.topics)
-    return topics === null ? bound.length > 0 : topics.length > 0 && topics.every(topic => bound.includes(topic) || bound.includes(templateOf(topic) ?? topic))
+    const batch = (b: BindRegister | undefined): boolean => b?.domain === domain && b.interpreterRef === BATCH_INTERPRETER_REF
+    return topics === null ? [...this.bindings.values()].some(batch) : topics.length > 0 && topics.every(topic => batch(this.bindingOf(topic)) || batch(this.bindingOf(templateOf(topic) ?? topic)))
   }
 
   /** The registers a genesis seeds: its creator's key, role definitions and grants. */
@@ -2869,7 +2938,7 @@ export class AuthorityRegisters {
     r.timeMs = record.timeMs
     r.history = record.history
     for (const [k, v] of record.groups) r.groups.set(k, v)
-    for (const [k, v] of record.bindings) r.bindings.set(k, v)
+    for (const v of record.bindings.values()) r.setBinding(v)
     for (const v of record.seals) r.seals.add(v)
     for (const [k, v] of record.wrapKeys) r.wrapKeys.set(k, v)
     for (const [k, v] of record.invites) r.invites.set(k, v)
@@ -3142,7 +3211,8 @@ export function authorityEvaluationInput(
     roles: [...regs.roleDefs.values()],
     groupMembers: [...leading.keys()].flatMap(set => (memberOf.get(set) ?? []).map(([group, until]) => [group, set, until] as const)),
     cuts: [...regs.cuts],
-    targetParents: targetParentsOf(genesis, regs),
+    // Every topic is one, and the standard rules read none
+    targetParents: rules.inputs.has('target_parent') ? targetParentsOf(genesis, regs) : [],
   }
   return { program: rules.analyzed, facts: authorityInputFacts(data, rules.inputs) }
 }
@@ -3266,7 +3336,7 @@ function registryNameRefusal(regs: AuthorityRegisters, name: string, kind: Regis
  * Why a binding in `domain` cannot run under interpreter `name` at `position`, or null: it must be an
  * 'interpreter' entry (`REGISTRY_NAME_UNKNOWN`) the domain lists (`REGISTRY_NAME_UNLISTED`).
  */
-function interpreterRefusal(regs: AuthorityRegisters, name: string, domain: string, position: number): AuthorityRejected | null {
+export function interpreterRefusal(regs: AuthorityRegisters, name: string, domain: string, position: number): AuthorityRejected | null {
   return registryNameRefusal(regs, name, 'interpreter', position) ?? usesRefusal(domainUsesAt(regs, domain, position), name, domain)
 }
 
@@ -4594,11 +4664,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           break
         }
         case 'bind': {
+          const held = next.bindingsOf(a.topics)
           const refused = mayBind(a.topics)
           if (refused !== null) return refused
           // A rebind keeps the domain, so refusing it here is enough: this one's state is the authority itself
           if (a.domain === AUTHORITY_DOMAIN) return reject('AUTHORITY_MALFORMED', 'the authority domain has no topics')
-          const held = next.bindingsOf(a.topics)
           const elsewhere = held.find(b => b.domain !== a.domain)
           if (elsewhere !== undefined) return reject('AUTHORITY_MALFORMED', `${elsewhere.topics.join(', ')} is bound in domain ${elsewhere.domain}`)
           // The interpreter as its name resolves here: its ref is part of the program hash
@@ -4612,7 +4682,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (made !== null) return made
           const named = interpreterRefusal(next, interpreter, a.domain, nowMs + 1) ?? unknownLine(a)
           if (named !== null) return named
-          next.bindings.set(a.topics[0]!, {
+          next.setBinding({
             topics: a.topics,
             domain: a.domain,
             module: a.module,
@@ -4634,9 +4704,9 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         case 'rebind': {
           // Judged by what the entry shows (`installRelease`)
           if (a.release !== undefined) break
+          const held = next.bindingsOf(a.topics), bound = held[0]
           const refused = mayBind(a.topics)
           if (refused !== null) return refused
-          const held = next.bindingsOf(a.topics), bound = held[0]
           if (bound === undefined) return reject('AUTHORITY_REBIND_UNBOUND', `${a.topics.join(', ')} is not bound`)
           if (held.length > 1) return reject('AUTHORITY_BIND_EXISTS', `${held.map(b => b.topics.join(', ')).join(' and ')} are bound apart from each other`)
           const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
@@ -4653,8 +4723,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (made !== null) return made
           const named = interpreterRefusal(next, interpreter, bound.domain, nowMs + 1) ?? unknownLine(a)
           if (named !== null) return named
-          next.bindings.delete(bound.topics[0]!)
-          next.bindings.set(a.topics[0]!, {
+          next.dropBinding(bound)
+          next.setBinding({
             topics: a.topics,
             domain: bound.domain,
             module: a.module,
@@ -4662,6 +4732,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             imports: a.imports,
             builtins: a.builtins,
             initialState: a.initialState === undefined ? bound.initialState : a.initialState,
+            ...beganWith(bound, a),
             ...(a.config === undefined || a.config === null ? {} : { config: a.config }),
             interpreter,
             interpreterRef,
@@ -5507,7 +5578,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const unlike = notReleased(a, release, line, taken?.values)
     if (unlike !== null) return reject('AUTHORITY_RELEASE', unlike)
     if (bindingProgramHash({ ...a, interpreterRef: bound.interpreterRef }) !== programHash || a.interpreter !== bound.interpreter || a.initialState !== undefined || a.follows !== undefined) return reject('AUTHORITY_RELEASE', 'a release changes the program and nothing else')
-    const put = (more: Partial<BindRegister>): void => { next.bindings.set(bound.topics[0]!, { ...bound, ...more }) }
+    const put = (more: Partial<BindRegister>): void => { next.setBinding({ ...bound, ...more }) }
     if (withdrawn !== null) {
       if (!runs) return reject('AUTHORITY_RELEASE', `${names} does not run what the line took back`)
       put({ follows: { ...stands, seq: release.seq, withdrawn } })
@@ -5518,7 +5589,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const { compatibleSchemaVersions, migrationProgram, stateSchemaVersion } = release, follows = { ...stands, seq: release.seq, stateSchemaVersion }
     if (runs && stateSchemaVersion === line.stateSchemaVersion) { put({ follows }); return null }
     const { earlier: _before, ...rest } = bound, made = { ...rest, module, exportName, imports, programHash, follows, takes: { compatibleSchemaVersions, migrationProgram }, revision: bound.revision + 1, sinceMs: nowMs }
-    next.bindings.set(bound.topics[0]!, { ...made, ...earlierBindings(bound, made, settlesSingly(next, bound.domain)) })
+    next.setBinding({ ...made, ...earlierBindings(bound, made, settlesSingly(next, bound.domain)) })
     return null
   }
   /** Whether whoever is in this audience of a source reads the page. */

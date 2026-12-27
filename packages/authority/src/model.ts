@@ -5,13 +5,13 @@
  * Pure data and checks: no Node or DOM imports, so it runs in browsers, Workers, Node and the
  * kernel worker alike.
  */
-import { encodeCanonicalCbor, templateOf, utf8 } from '@chronolog/canonical'
+import { encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import { casRef, computeBlobDagHash } from '@chronolog/records'
 
-/** The ten capabilities the runtime enforces (§2.3). Runtime names have no dot. */
+/** The eleven capabilities the runtime enforces (§2.3). Runtime names have no dot. */
 export const RUNTIME_CAPABILITIES = Object.freeze([
-  'read', 'write', 'admit', 'courier', 'bind', 'govern', 'seal', 'anchor', 'decide', 'moderate',
+  'read', 'write', 'introduce', 'admit', 'courier', 'bind', 'govern', 'seal', 'anchor', 'decide', 'moderate',
 ] as const)
 export type RuntimeCapability = (typeof RUNTIME_CAPABILITIES)[number]
 const RUNTIME_SET: ReadonlySet<string> = new Set(RUNTIME_CAPABILITIES)
@@ -170,16 +170,17 @@ export function targetKind(target: unknown): TargetKind | null {
 export const targetName = (target: string): string => (target === PAGE ? PAGE : target.slice(target.indexOf(':') + 1))
 
 /**
- * A target's parent: a topic's is its domain (the page when the topic is in none), every other
- * target's is the page, and the page has none. Between `account/7f` and its domain stands
- * `account/*`, where that is in the same domain: what somebody may do there, they may do on every
- * topic of that kind, and a cut there cuts for all of them.
+ * A target's parent: the page has none, a topic's is the name above it, and every other target's is the page. Above `games/duel/board`
+ * stand `games/duel/*`, `games/duel`, `games/*` and `games`, then its domain (the page when the topic is in none): what somebody may do on
+ * a topic they may do on all below it, `games/*` is what is below without `games` itself, and a cut anywhere cuts for all below. A name
+ * that is in another domain passes nothing on.
  */
 export function targetParent(target: string, domainOfTopic: (topic: string) => string | undefined): string | null {
   if (target === PAGE) return null
   if (target.startsWith('topic:')) {
-    const topic = target.slice(6), domain = domainOfTopic(topic), template = templateOf(topic)
-    if (template !== undefined && domainOfTopic(template) === domain) return topicTarget(template)
+    const topic = target.slice(6), domain = domainOfTopic(topic), all = topic.endsWith('/*'), end = all ? topic.length - 2 : topic.lastIndexOf('/')
+    const above = end <= 0 ? undefined : all ? topic.slice(0, end) : `${topic.slice(0, end)}/*`
+    if (above !== undefined && domainOfTopic(above) === domain) return topicTarget(above)
     return domain === undefined ? PAGE : domainTarget(domain)
   }
   return PAGE
@@ -231,9 +232,9 @@ const role = (name: string, label: string, caps: readonly string[]): RoleDefinit
  */
 export const STANDARD_ROLES: readonly RoleDefinition[] = Object.freeze([
   role('owner', 'Owner', RUNTIME_CAPABILITIES),
-  role('admin', 'Administrator', ['read', 'write', 'decide', 'courier', 'admit', 'bind', 'anchor']),
+  role('admin', 'Administrator', ['read', 'write', 'introduce', 'decide', 'courier', 'admit', 'bind', 'anchor']),
   role('courier', 'Key courier', ['read', 'courier']),
-  role('writer', 'Can edit', ['read', 'write', 'decide']),
+  role('writer', 'Can edit', ['read', 'write', 'introduce', 'decide']),
   role('reader', 'Can read', ['read']),
 ])
 

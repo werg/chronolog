@@ -1,4 +1,5 @@
 import { SharedMap, SharedSet } from './shared-map.js'
+import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './own-topics.js'
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchDomainProgram, type TreeState } from './topic-tree.js'
@@ -76,6 +77,8 @@ export interface FactChange {
   /** The topics that are there from now on, and the programs topics run from now on. */
   readonly topics: ReadonlySet<string>
   readonly bindings: ReadonlyMap<string, string>
+  /** What stands beside topics that somebody introduced (`setReducer`). */
+  readonly own?: ReadonlyMap<string, OwnTopic>
   readonly results: readonly { readonly topic: string; readonly keep: number; readonly record: WriteResult }[]
   /** The family fact it takes over. */
   readonly importedId: string | null
@@ -218,6 +221,7 @@ const ABSENT = Symbol('absent')
 const HEADS = '\0heads', NAMES = '\0names', PROGRAMS = '\0programs', GUESTS = '\0guests'
 const headKey = (topic: string): string => `${topic}\0head`
 const programKey = (topic: string): string => `${topic}\0program`
+const ownKey = (topic: string): string => `${topic}\0own`
 const authorKey = (principal: string): string => `${principal}\0author`
 const importKey = (factId: string): string => `${factId}\0import`
 const onceKey = (name: string): string => `${name}\0once`
@@ -230,6 +234,7 @@ const keysOf = (change: FactChange | undefined): readonly string[] => change ===
   ...change.states.keys(), ...change.adds?.keys() ?? [],
   ...(change.author !== null ? [...change.written.map(headKey), authorKey(change.author), HEADS] : []),
   ...(change.bindings.size > 0 ? [...[...change.bindings.keys()].map(programKey), PROGRAMS] : []),
+  ...[...change.own?.keys() ?? []].map(ownKey),
   ...(change.topics.size > 0 ? [NAMES] : []),
   ...(change.importedId !== null ? [importKey(change.importedId)] : []),
   ...(change.guests !== undefined ? [GUESTS] : []),
@@ -256,6 +261,8 @@ export interface DomainRows {
   readonly unmerged: SharedSet
   /** By topic, and by the name of every template and of every binding of a batch program. */
   readonly programs: SharedMap<string>
+  /** By topic: what stands beside those that somebody introduced (`setReducer`). */
+  readonly own: SharedMap<OwnTopic>
   /** Each written topic's last accepted write. */
   readonly writes: SharedMap<string>
   /** Each author's last accepted write, by principal id. */
@@ -278,9 +285,9 @@ export interface DomainRows {
   readonly out: SharedMap<ReadonlyMap<string, OutboxRow>>
 }
 /** The rows of a domain that begins. */
-export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), once: new OnceMarks(), results: new SharedMap(), history: EntryHistory.none(), deadlines: new SharedMap(), exports: new SharedMap(), out: new SharedMap() })
+export const noRows = (): DomainRows => ({ topics: new SharedSet(), states: new TopicState(), unmerged: new SharedSet(), programs: new SharedMap(), own: new SharedMap(), writes: new SharedMap(), authors: new SharedMap(), imported: new SharedSet(), guests: new SharedMap(), once: new OnceMarks(), results: new SharedMap(), history: EntryHistory.none(), deadlines: new SharedMap(), exports: new SharedMap(), out: new SharedMap() })
 const copyRows = (cut: DomainRows): DomainRows => ({
-  topics: cut.topics.copy(), states: cut.states.snapshot(), unmerged: cut.unmerged.copy(), programs: cut.programs.copy(),
+  topics: cut.topics.copy(), states: cut.states.snapshot(), unmerged: cut.unmerged.copy(), programs: cut.programs.copy(), own: cut.own.copy(),
   writes: cut.writes.copy(), authors: cut.authors.copy(), imported: cut.imported.copy(), guests: cut.guests.copy(), once: cut.once.copy(), results: cut.results.copy(), history: cut.history.copy(), deadlines: cut.deadlines.copy(), exports: cut.exports.copy(), out: cut.out.copy(),
 })
 /** The state of a batch program's topic. One with nothing in it is as one that never was. */
@@ -300,6 +307,7 @@ function applyTo(cut: DomainRows, change: FactChange): void {
   }
   for (const [t, added] of change.adds ?? []) setTree(cut, t, treeAt(cut, t).with(added))
   for (const [t, hash] of change.bindings) cut.programs.set(t, hash)
+  for (const [t, own] of change.own ?? []) cut.own.set(t, own)
   for (const t of change.written) cut.writes.set(t, change.head.opId)
   if (change.author !== null) cut.authors.set(change.author, change.head)
   if (change.importedId !== null) cut.imported.add(change.importedId)
@@ -343,6 +351,7 @@ function valueIn(cut: DomainRows, key: string): unknown {
   switch (key.slice(at)) {
     case '\0head': return cut.writes.get(name) ?? null
     case '\0program': return cut.programs.get(name) ?? null
+    case '\0own': return cut.own.get(name)
     case '\0author': return cut.authors.get(name)?.opId ?? null
     case '\0import': return cut.imported.has(name)
     case '\0once': return cut.once.peek(name)
@@ -633,6 +642,13 @@ export interface Ballot {
 export interface AuthorityOracle {
   /** Whether a binding or the genesis names it exactly, in any domain: then no template makes it. */
   reservedTopic?(name: string, position: number): boolean
+  /**
+   * What `author` may do with the reducer of `topic` in `domain` at `position`: whether they hold `introduce` there, whether the log leaves that name
+   * free, whether they may replace anybody's (`bind`), and whom what they introduce belongs to. `trusted`: the key speaks for all of that person.
+   */
+  introduces?(author: string, account: string | null, topic: string, domain: string, position: number): { readonly holds: boolean; readonly free: boolean; readonly binds: boolean; readonly owner: string; readonly trusted: boolean; readonly key: string }
+  /** The interpreter that `domain` lists under this name at `position`. */
+  interpreter?(name: string, domain: string, position: number): string | null
   can(principalHex: string, action: string, resource: string, position: number): boolean
   isSealed(capability: string, resource: string, position: number): boolean
   /** The rule by which `domain` goes by another log under this name, as the log's authority says it. Null: it doesn't. Undefined where nothing of the authority is known yet. */
@@ -1057,6 +1073,8 @@ export interface DomainFoldState {
   readonly imported?: readonly string[]
   /** `[who, row]`: what guests have spent (`DomainRows.guests`; absent when nothing). */
   readonly guests?: readonly (readonly [string, Uint8Array])[]
+  /** `[topic, what stands beside it]` (`DomainRows.own`; absent when nothing). */
+  readonly own?: readonly (readonly [string, OwnTopic])[]
   /** `[map, [mark, entry id][]]`: what counted once, by the map it stands in (absent when there is none). */
   readonly once?: readonly (readonly [string, readonly (readonly [string, string])[]])[]
   /** `[topic, results]`: the results each topic keeps, oldest first, by topic (absent when none does). */
@@ -1099,6 +1117,7 @@ export class DomainFoldEngine {
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
   readonly #costSchedule: CostSchedule
   readonly #shown: ShownCheck | undefined
+  readonly #introducer: TopicIntroducer | undefined
   readonly #privateOutboxMarks: ((receiver: string, id: string, row: OutboxRow, targetTopic: string, ownLog: Uint8Array) => readonly Uint8Array[]) | undefined
 
   constructor(options: {
@@ -1110,6 +1129,8 @@ export class DomainFoldEngine {
     readonly costSchedule?: CostSchedule
     /** Without it an entry that shows something stops the fold: this host cannot judge it. */
     readonly shown?: ShownCheck
+    /** Decides who may give a topic a reducer of its own. Without it nobody may. */
+    readonly introducer?: TopicIntroducer
     /** Candidate dual-blind salt-derived `once` marks for private outbox rows (`docs/PROOFS_BY_DESIGN.md §3.3`). */
     readonly privateOutboxMarks?: (receiver: string, id: string, row: OutboxRow, targetTopic: string, ownLog: Uint8Array) => readonly Uint8Array[]
   }) {
@@ -1120,6 +1141,7 @@ export class DomainFoldEngine {
     this.familyRootLogId = options.familyRootLogId
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
     this.#shown = options.shown
+    this.#introducer = options.introducer
     this.#privateOutboxMarks = options.privateOutboxMarks
     this.#programs.set(SOURCE_PROGRAM.hash, SOURCE_PROGRAM)
   }
@@ -1218,7 +1240,7 @@ export class DomainFoldEngine {
     this.#left.clear()
     this.#at.programs.set(template, programHash)
     if (before !== undefined) for (const topic of [...this.topicsOf(template)]) {
-      if (this.#at.programs.get(topic) !== before || exact.has(topic)) continue
+      if (this.#at.programs.get(topic) !== before || exact.has(topic) || this.#at.own.has(topic)) continue
       this.#at.programs.set(topic, programHash)
     }
   }
@@ -1242,6 +1264,7 @@ export class DomainFoldEngine {
     if (this.#at.programs.get(topic) !== programHash) this.#left.clear()
     if (!this.hasTopic(topic)) this.#at.topics.add(topic)
     this.#at.programs.set(topic, programHash)
+    this.#at.own.delete(topic)
     if (!this.#at.states.has(topic)) this.#at.states.set(topic, firstState(initialState))
   }
 
@@ -1264,6 +1287,10 @@ export class DomainFoldEngine {
   topicStates(copyValues = false): TopicState {
     return this.#at.states.snapshot(copyValues)
   }
+
+  /** What stands beside a topic that somebody introduced, and all of those. */
+  ownTopic(topic: string): OwnTopic | undefined { return this.#at.own.get(topic) }
+  ownTopics(): ReadonlyMap<string, OwnTopic> { return this.#at.own.copy() }
 
   getBinding(topic: string): string | undefined {
     return this.#at.programs.get(topic)
@@ -1370,6 +1397,7 @@ export class DomainFoldEngine {
       lastOps: [...this.#at.writes],
       authorLastOps: this.#authorHeadEntries(),
       ...(this.#at.imported.size > 0 ? { imported: [...this.#at.imported] } : {}),
+      ...(this.#at.own.size > 0 ? { own: [...this.#at.own] } : {}),
       ...(this.#at.guests.size > 0 ? { guests: [...this.#at.guests] } : {}),
       ...(this.#at.once.size > 0 ? { once: [...this.#at.once.entries()].map(([map, marks]) => [map, [...marks]] as const) } : {}),
       ...(this.#at.results.size > 0 ? { results: [...this.#at.results].map(([topic, results]) => [topic, residentValue(results)] as const) } : {}),
@@ -1430,6 +1458,7 @@ export class DomainFoldEngine {
       if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: imported lists fact ids')
       this.#at.imported.add(id)
     }
+    for (const [topic, own] of state.own ?? []) this.#at.own.set(topic, own)
     for (const [who, row] of state.guests ?? []) this.#at.guests.set(who, row)
     for (const [, marks] of state.once ?? []) for (const [name, entry] of marks) this.#at.once.set(name, entry)
     for (const [topic, tree, waiting] of state.trees ?? []) this.#at.states.set(topic, new TopicTree(tree, waiting))
@@ -2171,6 +2200,7 @@ export class DomainFoldEngine {
         // rolls back earlier ones atomically (zero partial state or binding commits).
         const stagedState = new Map<string, unknown>()
         const stagedBindings = new Map<string, string>()
+        const stagedOwn = new Map<string, OwnTopic>()
         const stagedDynamicTopics = new Set<string>()
         const stagedOutbox: OutboxRow[] = []
         const stagedAckOutbox: { readonly receiver: string; readonly id: string }[] = []
@@ -2278,6 +2308,28 @@ export class DomainFoldEngine {
           return null
         }
 
+        const getOwn = (topic: string): OwnTopic | undefined => { note(ownKey(topic)); return stagedOwn.get(topic) ?? this.#at.own.get(topic) }
+        /** Gives `topic` the reducer that is asked for, or says why not. It reads what stands beside the topic and those above it, and writes that of the topic alone. */
+        const setReducer = (topic: string, input: unknown, author: string, account: string | null): string | null => {
+          if (this.#introducer === undefined) return `TOPIC_NOT_INTRODUCED:${topic}`
+          note(topic)
+          let above: OwnTopic | undefined
+          for (const name of namesAbove(topic)) if ((above = getOwn(name)) !== undefined) break
+          const was = getOwn(topic)
+          const decided = this.#introducer.decide({ topic, domain: this.domain, input, author, account, position: row.authorityPosition, authority: row.authority, there: there(topic), has: name => { note(name); return there(name) }, was, above })
+          if ('refused' in decided) return `${decided.refused}:${topic}`
+          const { own, state } = decided
+          if (!this.#programs.has(own.programHash)) this.#programs.set(own.programHash, this.#introducer.program(own, this.domain))
+          stagedOwn.set(topic, own)
+          stagedBindings.set(topic, own.programHash)
+          if (there(topic)) kept.add(topic)
+          else {
+            stagedDynamicTopics.add(topic)
+            stagedState.set(topic, state)
+          }
+          return null
+        }
+
         for (const [index, { topic, command, input, fuel }] of writing.commands.entries()) {
           if (factFailed) {
             stagedOutcomes.push({
@@ -2293,7 +2345,7 @@ export class DomainFoldEngine {
           }
 
           note(programKey(topic))
-          const closed = command === APPLY ? `APPLY_ONLY_BY_FOLD:${topic}` : openTopic(topic, command)
+          const closed = command === APPLY ? `APPLY_ONLY_BY_FOLD:${topic}` : command === SET_REDUCER ? null : openTopic(topic, command)
           if (closed !== null) {
             stagedOutcomes.push({ factId, index, topic, status: 'rejected', reason: closed, usage: ZERO_USAGE, totalFuel: 0 })
             factFailed = true
@@ -2323,6 +2375,13 @@ export class DomainFoldEngine {
               totalFuel: 0,
             })
             factFailed = true
+            continue
+          }
+
+          if (command === SET_REDUCER) {
+            const reason = setReducer(topic, input, authorHex, account ?? null)
+            stagedOutcomes.push({ factId, index, topic, status: reason === null ? 'accepted' : 'rejected', ...(reason === null ? {} : { reason }), usage: ZERO_USAGE, totalFuel: 0 })
+            if (reason !== null) factFailed = true
             continue
           }
 
@@ -2587,7 +2646,9 @@ export class DomainFoldEngine {
               if (targetProg.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${target}`)
               // A topic says whose writes it takes: the author's rights alone would let any program they run write anywhere
               const taken = targetProg.takesFrom, sender = templateOf(topic)
-              if (taken?.includes(topic) !== true && (sender === undefined || taken?.includes(sender) !== true)) throw new ProgramRejectedError(`APPLY_NOT_TAKEN:${target}`, `from ${topic}`)
+              // The program of a family is known. One that somebody introduced writes elsewhere only for its owner, or where it is named itself
+              const ownSender = getOwn(topic), ofFamily = ownSender === undefined || row.authority.introduces?.(authorHex, account ?? null, topic, this.domain, row.authorityPosition).owner === ownSender.owner
+              if (taken?.includes(topic) !== true && (!ofFamily || sender === undefined || taken?.includes(sender) !== true)) throw new ProgramRejectedError(`APPLY_NOT_TAKEN:${target}`, `from ${topic}`)
               const before = getStagedState(target)
               const applyInput = { command: APPLY, arguments: { commands } }
               applyUpdates.push({ topic: target, command: APPLY, input: applyInput })
@@ -2682,7 +2743,7 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }), ...(stagedDeadlines.size === 0 ? {} : { deadlines: stagedDeadlines }), ...(stagedOutbox.length === 0 ? {} : { outbox: stagedOutbox }), ...(stagedAckOutbox.length === 0 ? {} : { ackOutbox: stagedAckOutbox }) }
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, ...(stagedOwn.size > 0 ? { own: stagedOwn } : {}), results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }), ...(stagedDeadlines.size === 0 ? {} : { deadlines: stagedDeadlines }), ...(stagedOutbox.length === 0 ? {} : { outbox: stagedOutbox }), ...(stagedAckOutbox.length === 0 ? {} : { ackOutbox: stagedAckOutbox }) }
           run.writes = keysOf(run.change)
         } else if (guests !== undefined) {
           run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: [], guests }
@@ -2743,6 +2804,7 @@ export class DomainFoldEngine {
       ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,
       ...(this.#shown !== undefined ? { shown: this.#shown } : {}),
+      ...(this.#introducer !== undefined ? { introducer: this.#introducer } : {}),
       ...(this.#privateOutboxMarks !== undefined ? { privateOutboxMarks: this.#privateOutboxMarks } : {}),
     })
     for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)

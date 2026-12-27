@@ -7,6 +7,7 @@
  * | `tree` | by topic of a batch program: its state, a tree of its own that hangs here by its root. No topic stands here and under `topic` too |
  * | `waiting` | by topic of a batch program: what was added and the program could not put in, in the order of the log. Only where there is any |
  * | `program` | by topic, and by the name with a `*` that topics are made by: the hash of the program bound to it |
+ * | `own` | by topic that somebody introduced: its reducer and whose it is (`OwnTopic`) |
  * | `results` | by topic: the results it keeps, by their numbers |
  * | `last` | by author (principal id): id and time of the last accepted write |
  * | `history` | what came of every entry: `list`, the root of a list of its own, and `edge`, what its next item needs (domain-history.ts). Not there before the first |
@@ -23,7 +24,7 @@ import { bytesToHex, concatBytes, equalBytes, hexToBytes, isTemplate, sha256Sync
 import { aes256GcmOpenSync, aes256GcmSealSync, epochKeyCommitment, hkdfSha256, throwHostFault } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer/state-node'
 import { contentMaps, contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
-import { ALLOWANCE_BYTES, EntryHistory, markPath, noRows, OnceMarks, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type OutboxRow, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
+import { ALLOWANCE_BYTES, EntryHistory, markPath, noRows, OnceMarks, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type OutboxRow, type OwnTopic, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
 import { type HistoryEnd, historyAfter, historyLength, outcomeRoot } from './domain-history.js'
 import type { ChainRow, LogRows } from './log-rows.js'
 import { changes, check, type Edit, type NewPart, type NotShown, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
@@ -65,7 +66,7 @@ const NONCE = new Uint8Array(12)
 /** A key for each part and the places of the content it leads to: they say all that is sealed, so none ever seals two things. */
 const partKey = (key: StateKey, digest: Uint8Array, places: readonly string[]): Uint8Array => hkdfSha256(key.seal, digest, concatBytes(utf8('part'), ...places.map(hexToBytes)), 32)
 
-const EMPTY = { topic: {}, tree: {}, waiting: {}, program: {}, write: {}, results: {}, last: {}, imported: {}, guests: {}, once: {} }
+const EMPTY = { topic: {}, tree: {}, waiting: {}, program: {}, own: {}, write: {}, results: {}, last: {}, imported: {}, guests: {}, once: {} }
 const NOTHING = noRows()
 
 const resultRow = (r: WriteResult): unknown => [hexToBytes(r.factId), r.operationId, hexToBytes(r.authorHex), r.timeMs, r.result]
@@ -111,6 +112,13 @@ function readLog(value: unknown): LogRows {
   }
 }
 
+function readOwn(value: unknown): OwnTopic {
+  const { programHash, program, owner, with: key, revision, sealed, below, ...more } = value as Record<string, unknown>
+  if (typeof programHash !== 'string' || typeof owner !== 'string' || !(key === null || typeof key === 'string') || !Number.isSafeInteger(revision) || typeof sealed !== 'boolean' ||
+    (below !== 'owner' && below !== 'writers') || Object.keys(more).length > 0) throw damaged('whose a topic is')
+  return { programHash, program, owner, with: key, revision: revision as number, sealed, below }
+}
+
 function readHistory(value: unknown): EntryHistory {
   if (value === null) return EntryHistory.none()
   const { list, edge } = value as { readonly list?: unknown; readonly edge?: unknown }
@@ -136,6 +144,10 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
   for (const [at, was, now] of [['program', before.programs, after.programs], ['write', before.writes, after.writes]] as const) for (const key of now.changedSince(was)) {
     const id = now.get(key)
     out.push(id === undefined ? { path: [at, key], gone: true } : { path: [at, key], value: hexToBytes(id) })
+  }
+  for (const topic of after.own.changedSince(before.own)) {
+    const own = after.own.get(topic)
+    out.push(own === undefined ? { path: ['own', topic], gone: true } : { path: ['own', topic], value: own })
   }
   for (const topic of after.results.changedSince(before.results)) {
     const now = after.results.get(topic), was = before.results.get(topic)
@@ -370,9 +382,9 @@ export class DomainTree {
     this.#tops.set(ref.root, ref)
     const tree = this.#parts.open(hexToBytes(ref.root))
     return this.#reading(tree, async () => {
-      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log, history, deadlines, exportKeys, outReceivers] = await Promise.all([
+      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log, history, deadlines, exportKeys, outReceivers, own] = await Promise.all([
         this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['tree'], 'keys'), this.#at(tree, ['waiting']), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']), this.#at(tree, ['guests']), this.#marksOf(tree),
-        this.#at(tree, ['log'], 'whole', null), this.#at(tree, ['history'], 'whole', null), this.#at(tree, ['deadlines'], 'whole', null), this.#at(tree, ['export'], 'keys', null), this.#at(tree, ['out'], 'keys', null),
+        this.#at(tree, ['log'], 'whole', null), this.#at(tree, ['history'], 'whole', null), this.#at(tree, ['deadlines'], 'whole', null), this.#at(tree, ['export'], 'keys', null), this.#at(tree, ['out'], 'keys', null), this.#at(tree, ['own']),
       ])
       if ((trees as string[]).length > 0) await this.#topics.ready()
       const states = new TopicState()
@@ -385,7 +397,7 @@ export class DomainTree {
       }
       const ids = (value: unknown) => new SharedMap(entriesOf(value).map(([topic, id]) => [topic as string, hexOf(id)]))
       const rows: DomainRows = {
-        topics: new SharedSet(names as string[]), states, unmerged: new SharedSet(), programs: ids(programs), writes: ids(writes),
+        topics: new SharedSet(names as string[]), states, unmerged: new SharedSet(), programs: ids(programs), own: new SharedMap(entriesOf(own).map(([topic, value]) => [topic as string, readOwn(value)])), writes: ids(writes),
         results: new SharedMap((results as string[]).map(topic => [topic, this.#page(tree, ['results', topic], rows => rows.results.get(topic), value => readResults(topic, value))])),
         authors: new SharedMap(entriesOf(last).map(([author, head]): [string, DomainAuthorHead] => {
           const [id, time] = Array.isArray(head) ? head as unknown[] : []
@@ -720,11 +732,11 @@ export class DomainTree {
     const { of, roots: last } = this.#topicRoots, roots = last.copy(), { tree } = this.#point(rows)
     const programs = [...rows.programs.changedSince(of.programs)], names = programs.filter(isTemplate)
     const under = names.length === 0 ? [] : [...rows.states.keys()].filter(topic => !rows.programs.has(topic) && names.includes(templateOf(topic) ?? ''))
-    for (const topic of new Set([...rows.states.changedSince(of.states), ...rows.results.changedSince(of.results), ...programs, ...under, ...rows.writes.changedSince(of.writes)])) {
+    for (const topic of new Set([...rows.states.changedSince(of.states), ...rows.results.changedSince(of.results), ...programs, ...under, ...rows.own.changedSince(of.own), ...rows.writes.changedSince(of.writes)])) {
       if (!rows.states.has(topic)) { roots.delete(topic); continue }
       // A batch program is bound to the name with the `*`, and its topics have no row of their own
       const own = rows.states.raw(topic) instanceof TopicTree, bound = own && !rows.programs.has(topic) ? templateOf(topic) ?? topic : topic
-      const digests = (own ? [['tree', topic], ['waiting', topic], ['program', bound], ['write', topic]] : [['topic', topic], ['results', topic], ['program', topic], ['write', topic]]).map(path => {
+      const digests = (own ? [['tree', topic], ['waiting', topic], ['program', bound], ['write', topic]] : [['topic', topic], ['results', topic], ['program', topic], ['own', topic], ['write', topic]]).map(path => {
         const digest = this.#parts.digest(tree, path)
         if (digest !== null && 'found' in digest) throw damaged('a part on the way was not loaded')
         return digest ?? new Uint8Array(32)

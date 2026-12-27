@@ -205,6 +205,6 @@ function bindModule(engine: DomainFoldEngine, binding: BindRegister, exact: Pick
   for (const name of binding.topics) {
     if (engine.getBinding(name) === binding.programHash) continue
     if (isTemplate(name)) engine.bindTemplate(name, binding.programHash, exact)
-    else engine.rebind(name, binding.programHash, binding.initialState)
+    else engine.rebind(name, binding.programHash, binding.beganWith !== undefined && Object.hasOwn(binding.beganWith, name) ? binding.beganWith[name] : binding.initialState)
   }
 }

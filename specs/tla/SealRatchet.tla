@@ -16,6 +16,9 @@
 \* - registry_entry: refused on a sealed entry, else the entry's ref changes.
 \* Any author may submit any fact, in any order; a rebind's `from` is any program hash and revision
 \* the topic has had (`history`): a stale view or a replay, from before an A -> B -> A round trip too.
+\* A topic's own reducer (`setReducer`, docs/TOPIC_TREE.md) goes by the same rule in its domain's order: the first
+\* introduction is the bind, a change names the program hash and revision it replaces, and a seal ends it. Who may
+\* do so has no states here: it only refuses what the model lets everybody send.
 \*
 \* `fresh` records whether every accepted change named the exact current program hash and revision
 \* as its `from`: no stale fact applies, even one whose program hash is current again.
