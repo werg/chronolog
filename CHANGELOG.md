@@ -8,6 +8,17 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: a batch program no longer keeps the state's nodes, and the runner counts its fuel** ([BATCH_PROGRAMS.md](docs/BATCH_PROGRAMS.md#the-words)). It is called with one fact and asks by words that it imports from `state`: `get`, `has`, `size`,
+  `list`, `set`, `drop`, `add`, `at_most`, `move`, `offer`, `soon`, `signed`, `ask`, `verdict`. Every call begins with the memory that the module was compiled with. A warm and a cold device come to the same answers, reasons and fuel, and what is missing ends the call instead of being absent.
+  - Gone are the messages `needs`, `more`, `next`, `merge` and `judge` to the program, `guard` in `about`, `room` in `bound`, `alone` of a run and `waiting` of a topic: what is added to a topic that the fact doesn't write can't fail any more. What is an amount says its name ([Amounts](docs/BATCH_PROGRAMS.md#amounts)): `amount('balances', 'gold')` is another key than a row of the same text, nothing else ever stands there, `offer` leaves a plain row, and a program that follows another can `move` amounts but not lose any. A unit of `fuel` is 10,000 instructions, and so is one of `judgeFuel`.
+  - Every program has to be built anew, and the root of every domain changes. What changes for a program: [For the ledger](docs/BATCH_PROGRAMS.md#for-the-ledger).
+
+### On-log modules
+
+## [0.10.0] - 2026-12-27
+
+### Outer shell
+
 - **Nodes are read and stored with fewer copies.** What a store fetched or received itself is hashed and decoded where it lies; only what it hands out is copied. Compressed nodes get buffers of their size instead of 16 KB each, and nodes below 32 KiB
   deflate at level 3. For 4 KiB nodes storing takes about 30 % less time, and a cold read holds a third of the memory. Which bytes a node hashes to is unchanged.
 - **Breaking: `IndexedDbBytesStore` keeps no changelog.** Each write stored a second row for every value, so a new device waited about twice as long until its content was kept. Nothing read those rows, and nothing pruned them.
@@ -86,10 +97,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: nobody passes on a right for longer than they have it** ([AUTHORITY_MODEL.md](docs/AUTHORITY_MODEL.md#25-grants)). Whoever is an admin until Friday grants until Friday at the latest. An invitation, an approval with a role, a key bound by hand and a
   capability added to a role give without an end, so they take a right that has none.
 - `ctx.can` asks only about the person asked for: with 10,000 people the first question after a change of rights took 238 ms and takes 3 ms.
-- **Breaking: a batch program no longer keeps the state's nodes, and the runner counts its fuel** ([BATCH_PROGRAMS.md](docs/BATCH_PROGRAMS.md#the-words)). It is called with one fact and asks by words that it imports from `state`: `get`, `has`, `size`,
-  `list`, `set`, `drop`, `add`, `at_most`, `move`, `offer`, `soon`, `signed`, `ask`, `verdict`. Every call begins with the memory that the module was compiled with. A warm and a cold device come to the same answers, reasons and fuel, and what is missing ends the call instead of being absent.
-  - Gone are the messages `needs`, `more`, `next`, `merge` and `judge` to the program, `guard` in `about`, `room` in `bound`, `alone` of a run and `waiting` of a topic: what is added to a topic that the fact doesn't write can't fail any more. What is an amount says its name ([Amounts](docs/BATCH_PROGRAMS.md#amounts)): `amount('balances', 'gold')` is another key than a row of the same text, nothing else ever stands there, `offer` leaves a plain row, and a program that follows another can `move` amounts but not lose any. A unit of `fuel` is 10,000 instructions, and so is one of `judgeFuel`.
-  - Every program has to be built anew, and the root of every domain changes. What changes for a program: [For the ledger](docs/BATCH_PROGRAMS.md#for-the-ledger).
 - A write no longer copies its topic's whole state, nor looks through what stayed as it was: with 1,000 records it took 8 ms and takes 2.6 ms where the state is changed in place. What a
   built-in program's `reduce` gets as `state` is the fold's own object: it must not change it, and returns a new one.
 - **Breaking: topics are one tree, and a topic's name says which domain it is in** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#which-domain-a-name-is-in)).
