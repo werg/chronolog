@@ -215,8 +215,10 @@ fn files_are_those_under_the_root() {
     assert!(nodes > 0);
     for i in 0..nodes {
         let mut of = case("drive-cat").1;
-        let node = of.drive.nodes.values_mut().nth(i).unwrap();
+        let (hash, node) = of.drive.nodes.iter().nth(i).unwrap();
+        let (hash, mut node) = (*hash, node.clone());
         *node.bytes.last_mut().unwrap() ^= 1;
+        of.drive.nodes.insert(hash, node);
         assert!(stated::run_process(&program, &module, of, MOST).is_err());
     }
     // One of another size or time is another file, which the run says that it has read

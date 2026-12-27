@@ -104,7 +104,7 @@ fn asked(args: &[String]) -> Result<(Vec<u8>, Question), Error> {
 /// Rows of a run, chip by chip, and what they come to. Returns the class and the number of shards.
 fn say(run: &Run, kind: Kind, most: usize) -> Result<(usize, usize), Error> {
     let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
-    let (class, shards) = class_for(kind, &rows, 1 << most)?;
+    let (class, shards) = class_for(kind, &rows, 0, 1 << most)?;
     println!(
         "{:>16} {:>9} {:>7} {:>5} {:>5} {:>4} {:>6} {:>11} {:>11} {:>5}",
         "", "rows", "a step", "words", "ands", "muls", "tuples", "words", "of table", "full"
@@ -181,7 +181,7 @@ fn main() -> Result<(), Error> {
                 .zip(&rows)
                 .map(|(c, n)| c.n_words() * n)
                 .sum();
-            let (class, shards) = class_for(Kind::Known, &rows, 1 << most)?;
+            let (class, shards) = class_for(Kind::Known, &rows, 0, 1 << most)?;
             println!(
                 "{name}, {times}, {}, {}, {words}, {class}, {shards}",
                 run.fuel, run.steps
