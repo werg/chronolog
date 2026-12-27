@@ -87,7 +87,7 @@ fn case(name: &str) -> (Vec<u8>, Invocation, String) {
 #[test]
 fn a_library_is_called_as_by_the_reference() {
     let mut wrong = vec![];
-    for name in ["libraries-called", "libraries-missing", "libraries-trapping", "libraries-atomics", "libraries-atomics-all", "libraries-waits", "libraries-threads"] {
+    for name in ["libraries-called", "libraries-missing", "libraries-trapping", "libraries-atomics", "libraries-atomics-all", "libraries-waits", "libraries-threads", "libraries-throw", "libraries-uncaught", "libraries-throw-cxx"] {
         let (module, of, theirs) = case(name);
         let program = program(&module, &of);
         match stated::run_process(&program, &module, of, MOST) {

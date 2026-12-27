@@ -25,6 +25,7 @@ pub mod cbor;
 pub mod content;
 mod device;
 pub mod dylink;
+pub mod exceptions;
 pub mod host;
 pub mod json;
 pub mod log;

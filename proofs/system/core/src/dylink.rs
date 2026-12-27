@@ -9,7 +9,7 @@
 //!   main instance's linear memory, `__indirect_function_table`, and `__chronolog_{fuel,depth,grow_refused}`
 //!   globals, with exact VFS read recording and fuel parity.
 
-use crate::meter::{dl_function_arity, encode_u32, Reader, Rejected};
+use crate::meter::{dl_function_arity, encode_u32, LinkingMode, Reader, Rejected};
 use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -654,378 +654,16 @@ pub enum Unloadable {
     Unlike(String),
 }
 
-/// What the runtime meters of a library (`sideBuild` in `wasi-proc-v3.ts`): `prepared` without its atomic instructions. `exceptions`:
-/// whether the program has the global by which functions say that they threw.
+/// What the runtime meters of a library (`sideBuild` in `wasi-proc-v3.ts`): `prepared` without its atomic instructions, and without its
+/// exceptions. `exceptions`: whether the program has the global by which functions say that they threw. One without has no proof with a library that throws or catches.
 pub fn lower_side(prepared: &[u8], exceptions: bool) -> Result<Vec<u8>, Unloadable> {
-    let plain = if exceptions { lower_side_exceptions(prepared).map_err(Unloadable::Unlike)? } else { prepared.to_vec() };
-    crate::side_atomics::lower_side_atomics(plain).map_err(|why| {
+    let lower = || crate::exceptions::lower_exceptions(prepared, LinkingMode::Side).map_err(|Rejected(why)| Unloadable::Unlike(why));
+    let plain = if exceptions { lower()?.into_owned() } else { prepared.to_vec() };
+    crate::side_atomics::lower_side_atomics(plain).map_err(|why| match (why, lower()) {
         // The runtime lowers exceptions first for every program, and may have refused it there
-        match (why, lower_side_exceptions(prepared)) {
-            (Unloadable::Refused(why), Err(_)) => Unloadable::Unlike(why),
-            (why, _) => why,
-        }
+        (Unloadable::Refused(why), Err(_)) => Unloadable::Unlike(why),
+        (why, _) => why,
     })
-}
-
-/// Lower a plain (exception-free) `dylink.0` side module identically to
-/// `lowerWasmExceptions(prepared, 'side')` in `packages/materializer/src/wasm-exception-lowering.ts`:
-/// imports `(import "env" "__chronolog_exn" (global (mut i64)))` after the last global import,
-/// shifts defined globals up by 1, appends 1 `i64` scratch local per function, and inserts
-/// `global.get $__chronolog_exn; i64.const 0; i64.ne; br_if $escape` after calls that may throw
-/// (`env.*` imports, `call_indirect`, and transitive callers).
-pub fn lower_side_exceptions(prepared: &[u8]) -> Result<Vec<u8>, String> {
-    let all = read_sections(prepared)?;
-    let mut types: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut func_types: Vec<u32> = Vec::new();
-    let mut imported_funcs: u32 = 0;
-    let mut imported_globals: u32 = 0;
-    let mut last_global_import: i32 = -1;
-    let mut env_functions: BTreeSet<u32> = BTreeSet::new();
-    let mut bodies: Vec<&[u8]> = Vec::new();
-
-    for s in &all {
-        let mut r = Reader::new(s.body);
-        match s.id {
-            1 => {
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                for _ in 0..n {
-                    if r.byte().map_err(|_| String::from("malformed module"))? != 0x60 {
-                        return Err("exception_type_form".into());
-                    }
-                    let params = r.vector().map_err(|_| String::from("malformed module"))?.to_vec();
-                    let results = r.vector().map_err(|_| String::from("malformed module"))?.to_vec();
-                    types.push((params, results));
-                }
-            }
-            2 => {
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                for i in 0..n {
-                    let module = r.name().map_err(|_| String::from("malformed module"))?;
-                    let name = r.name().map_err(|_| String::from("malformed module"))?;
-                    let kind = r.byte().map_err(|_| String::from("malformed module"))?;
-                    match kind {
-                        0 => {
-                            if module == "env" {
-                                env_functions.insert(imported_funcs);
-                            }
-                            func_types.push(r.u32().map_err(|_| String::from("malformed module"))?);
-                            imported_funcs += 1;
-                        }
-                        1 => {
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            let flags = r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                            if flags & 1 != 0 {
-                                r.u32().map_err(|_| String::from("malformed module"))?;
-                            }
-                        }
-                        2 => {
-                            let flags = r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                            if flags & 1 != 0 {
-                                r.u32().map_err(|_| String::from("malformed module"))?;
-                            }
-                        }
-                        3 => {
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            if module == "env" && name == WASM_EXCEPTION_GLOBAL {
-                                return Err("exception_global_import".into());
-                            }
-                            imported_globals += 1;
-                            last_global_import = i as i32;
-                        }
-                        _ => return Err("exception_tag_import".into()),
-                    }
-                }
-            }
-            3 => {
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                for _ in 0..n {
-                    func_types.push(r.u32().map_err(|_| String::from("malformed module"))?);
-                }
-            }
-            10 => {
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                for _ in 0..n {
-                    let size = r.u32().map_err(|_| String::from("malformed module"))? as usize;
-                    let start = r.pos;
-                    r.skip(size).map_err(|_| String::from("malformed module"))?;
-                    bodies.push(&s.body[start..r.pos]);
-                }
-            }
-            13 => return Err("exception_tag_defined".into()),
-            _ => {}
-        }
-    }
-
-    // Scan bodies to build `may_throw` fixpoint (`env` function imports, `call_indirect`, and callers).
-    let total_funcs = func_types.len();
-    let mut callers: Vec<Vec<u32>> = alloc::vec![Vec::new(); total_funcs];
-    let mut may_throw: BTreeSet<u32> = BTreeSet::new();
-    let mut pending: Vec<u32> = Vec::new();
-    for (i, body) in bodies.iter().enumerate() {
-        let f = imported_funcs + i as u32;
-        let mut r = Reader::new(body);
-        let groups = r.u32().map_err(|_| String::from("malformed module"))?;
-        for _ in 0..groups {
-            r.u32().map_err(|_| String::from("malformed module"))?;
-            r.byte().map_err(|_| String::from("malformed module"))?;
-        }
-        let mut throws = false;
-        while !r.done() {
-            let op = r.byte().map_err(|_| String::from("malformed module"))?;
-            match op {
-                0x10 => {
-                    let callee = r.u32().map_err(|_| String::from("malformed module"))?;
-                    if (callee as usize) < callers.len() && callers[callee as usize].last() != Some(&f) {
-                        callers[callee as usize].push(f);
-                    }
-                    if env_functions.contains(&callee) {
-                        throws = true;
-                    }
-                }
-                0x11 => {
-                    r.u32().map_err(|_| String::from("malformed module"))?;
-                    r.u32().map_err(|_| String::from("malformed module"))?;
-                    throws = true;
-                }
-                _ => {
-                    crate::side_atomics::skip_any(&mut r, op).map_err(|Rejected(why)| why)?;
-                }
-            }
-        }
-        if throws {
-            may_throw.insert(f);
-            pending.push(f);
-        }
-    }
-    while let Some(f) = pending.pop() {
-        for &caller in &callers[f as usize] {
-            if may_throw.insert(caller) {
-                pending.push(caller);
-            }
-        }
-    }
-
-    let exn_global = imported_globals;
-    let mut exn_import = Vec::new();
-    exn_import.push(3);
-    exn_import.extend_from_slice(b"env");
-    encode_u32(&mut exn_import, WASM_EXCEPTION_GLOBAL.len() as u32);
-    exn_import.extend_from_slice(WASM_EXCEPTION_GLOBAL.as_bytes());
-    exn_import.extend_from_slice(&[3, 0x7e, 0x01]);
-
-    let mut exn_global_leb = Vec::new();
-    encode_u32(&mut exn_global_leb, exn_global);
-
-    let emit_zeros = |out: &mut Vec<u8>, results: &[u8]| {
-        for &t in results {
-            match t {
-                0x7f => out.extend_from_slice(&[0x41, 0x00]),
-                0x7e => out.extend_from_slice(&[0x42, 0x00]),
-                0x7d => out.extend_from_slice(&[0x43, 0, 0, 0, 0]),
-                0x7c => out.extend_from_slice(&[0x44, 0, 0, 0, 0, 0, 0, 0, 0]),
-                0x7b => {
-                    out.extend_from_slice(&[0xfd, 0x0c]);
-                    out.extend_from_slice(&[0u8; 16]);
-                }
-                _ => out.extend_from_slice(&[0xd0, t]),
-            }
-        }
-    };
-
-    let mut out = Vec::with_capacity(prepared.len() + 256);
-    out.extend_from_slice(&prepared[0..8]);
-    let mut emitted_imports = false;
-
-    for s in &all {
-        if !emitted_imports && s.id > 2 {
-            let mut body = alloc::vec![1u8];
-            body.extend_from_slice(&exn_import);
-            out.push(2);
-            encode_u32(&mut out, body.len() as u32);
-            out.extend_from_slice(&body);
-            emitted_imports = true;
-        }
-        match s.id {
-            2 => {
-                let mut r = Reader::new(s.body);
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                let mut body = Vec::with_capacity(s.body.len() + exn_import.len() + 4);
-                encode_u32(&mut body, n + 1);
-                for i in 0..n {
-                    let start = r.pos;
-                    r.name().map_err(|_| String::from("malformed module"))?;
-                    r.name().map_err(|_| String::from("malformed module"))?;
-                    let kind = r.byte().map_err(|_| String::from("malformed module"))?;
-                    match kind {
-                        0 => {
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                        }
-                        1 => {
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            let flags = r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                            if flags & 1 != 0 {
-                                r.u32().map_err(|_| String::from("malformed module"))?;
-                            }
-                        }
-                        2 => {
-                            let flags = r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.u32().map_err(|_| String::from("malformed module"))?;
-                            if flags & 1 != 0 {
-                                r.u32().map_err(|_| String::from("malformed module"))?;
-                            }
-                        }
-                        3 => {
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                            r.byte().map_err(|_| String::from("malformed module"))?;
-                        }
-                        _ => return Err("exception_tag_import".into()),
-                    }
-                    body.extend_from_slice(&s.body[start..r.pos]);
-                    if kind == 3 && i as i32 == last_global_import {
-                        body.extend_from_slice(&exn_import);
-                    }
-                }
-                if imported_globals == 0 {
-                    body.extend_from_slice(&exn_import);
-                }
-                out.push(2);
-                encode_u32(&mut out, body.len() as u32);
-                out.extend_from_slice(&body);
-                emitted_imports = true;
-            }
-            7 => {
-                let mut r = Reader::new(s.body);
-                let n = r.u32().map_err(|_| String::from("malformed module"))?;
-                let mut body = Vec::with_capacity(s.body.len() + 8);
-                encode_u32(&mut body, n);
-                for _ in 0..n {
-                    let name_start = r.pos;
-                    r.name().map_err(|_| String::from("malformed module"))?;
-                    let name_end = r.pos;
-                    let kind = r.byte().map_err(|_| String::from("malformed module"))?;
-                    let index = r.u32().map_err(|_| String::from("malformed module"))?;
-                    let target = if kind == 3 && index >= imported_globals { index + 1 } else { index };
-                    body.extend_from_slice(&s.body[name_start..name_end]);
-                    body.push(kind);
-                    encode_u32(&mut body, target);
-                }
-                out.push(7);
-                encode_u32(&mut out, body.len() as u32);
-                out.extend_from_slice(&body);
-            }
-            10 => {
-                let mut content = Vec::with_capacity(s.body.len() * 2);
-                encode_u32(&mut content, bodies.len() as u32);
-                for (i, body) in bodies.iter().enumerate() {
-                    let ty = &types[func_types[imported_funcs as usize + i] as usize];
-                    let escapes = ty.1.len() <= 1;
-                    let mut r = Reader::new(body);
-                    let groups = r.u32().map_err(|_| String::from("malformed module"))?;
-                    let mut locals = Vec::new();
-                    encode_u32(&mut locals, groups + 1);
-                    for _ in 0..groups {
-                        let cnt = r.u32().map_err(|_| String::from("malformed module"))?;
-                        let val_ty = r.byte().map_err(|_| String::from("malformed module"))?;
-                        encode_u32(&mut locals, cnt);
-                        locals.push(val_ty);
-                    }
-                    locals.extend_from_slice(&[1, 0x7e]); // 1 i64 scratch local (matching lowerBody)
-
-                    let mut code_out = Vec::with_capacity(body.len() + 32);
-                    let mut depth: u32 = 1;
-                    let mut escaped = false;
-                    while !r.done() {
-                        let start = r.pos;
-                        let op = r.byte().map_err(|_| String::from("malformed module"))?;
-                        match op {
-                            0x02..=0x04 => {
-                                crate::side_atomics::skip_any(&mut r, op).map_err(|Rejected(why)| why)?;
-                                code_out.extend_from_slice(&body[start..r.pos]);
-                                depth += 1;
-                            }
-                            0x0b => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    if escaped {
-                                        code_out.extend_from_slice(&[0x0b, 0x0f, 0x0b]);
-                                        emit_zeros(&mut code_out, &ty.1);
-                                    }
-                                    code_out.push(0x0b);
-                                } else {
-                                    code_out.push(0x0b);
-                                }
-                            }
-                            0x10 => {
-                                let callee = r.u32().map_err(|_| String::from("malformed module"))?;
-                                // The linker leaves long numbers, and the runtime's pass writes short ones
-                                code_out.push(op);
-                                encode_u32(&mut code_out, callee);
-                                if may_throw.contains(&callee) || env_functions.contains(&callee) {
-                                    code_out.push(0x23);
-                                    code_out.extend_from_slice(&exn_global_leb);
-                                    code_out.extend_from_slice(&[0x42, 0x00, 0x52]);
-                                    if escapes {
-                                        escaped = true;
-                                        code_out.push(0x0d);
-                                        encode_u32(&mut code_out, depth);
-                                    } else {
-                                        code_out.extend_from_slice(&[0x04, 0x40]);
-                                        emit_zeros(&mut code_out, &ty.1);
-                                        code_out.extend_from_slice(&[0x0f, 0x0b]);
-                                    }
-                                }
-                            }
-                            0x11 => {
-                                crate::side_atomics::skip_any(&mut r, op).map_err(|Rejected(why)| why)?;
-                                code_out.extend_from_slice(&body[start..r.pos]);
-                                code_out.push(0x23);
-                                code_out.extend_from_slice(&exn_global_leb);
-                                code_out.extend_from_slice(&[0x42, 0x00, 0x52]);
-                                if escapes {
-                                    escaped = true;
-                                    code_out.push(0x0d);
-                                    encode_u32(&mut code_out, depth);
-                                } else {
-                                    code_out.extend_from_slice(&[0x04, 0x40]);
-                                    emit_zeros(&mut code_out, &ty.1);
-                                    code_out.extend_from_slice(&[0x0f, 0x0b]);
-                                }
-                            }
-                            0x23 | 0x24 => {
-                                let idx = r.u32().map_err(|_| String::from("malformed module"))?;
-                                code_out.push(op);
-                                encode_u32(&mut code_out, if idx >= imported_globals { idx + 1 } else { idx });
-                            }
-                            _ => {
-                                crate::side_atomics::skip_any(&mut r, op).map_err(|Rejected(why)| why)?;
-                                code_out.extend_from_slice(&body[start..r.pos]);
-                            }
-                        }
-                    }
-                    let mut fn_bytes = Vec::with_capacity(locals.len() + code_out.len() + 4);
-                    fn_bytes.extend_from_slice(&locals);
-                    if escaped {
-                        let res_bt = ty.1.first().copied().unwrap_or(0x40);
-                        fn_bytes.extend_from_slice(&[0x02, 0x40, 0x02, res_bt]);
-                    }
-                    fn_bytes.extend_from_slice(&code_out);
-                    encode_u32(&mut content, fn_bytes.len() as u32);
-                    content.extend_from_slice(&fn_bytes);
-                }
-                out.push(10);
-                encode_u32(&mut out, content.len() as u32);
-                out.extend_from_slice(&content);
-            }
-            _ => {
-                out.extend_from_slice(&prepared[s.start..s.end]);
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// Validate a side module through the full `dylink.0` + metering + engine limits pipeline.
@@ -1034,7 +672,7 @@ pub fn admit_side_module(bytes: &[u8], max_memory_bytes: u64) -> Result<(SideMod
     let metered = crate::meter::instrument_with(
         &lower_side(&side.prepared, false).map_err(|why| format!("{why:?}"))?,
         max_memory_bytes,
-        crate::meter::LinkingMode::Side,
+        LinkingMode::Side,
         crate::meter::validate,
     )
     .map_err(|Rejected(why)| format!("refused ({why})"))?;
@@ -1907,7 +1545,7 @@ pub(crate) mod runtime {
             let metered = match crate::meter::instrument_with(
                 to_meter,
                 dl.max_memory_bytes,
-                crate::meter::LinkingMode::Side,
+                LinkingMode::Side,
                 crate::meter::validate,
             ) {
                 Ok(m) => m,
@@ -1921,7 +1559,7 @@ pub(crate) mod runtime {
                 return Err(unlike::<T>(&p.path, &format!("{stop:?}")));
             }
             let asks = crate::stops::asks(to_meter, crate::meter::LinkingMode::Side)
-                .and_then(|asks| crate::meter::instrument_asking(to_meter, dl.max_memory_bytes, crate::meter::LinkingMode::Side, &asks).map_err(|Rejected(why)| why));
+                .and_then(|asks| crate::meter::instrument_asking(to_meter, dl.max_memory_bytes, LinkingMode::Side, &asks).map_err(|Rejected(why)| why));
             let metered = match asks {
                 Ok(m) => m,
                 Err(why) => {
