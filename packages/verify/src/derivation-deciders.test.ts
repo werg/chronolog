@@ -61,7 +61,7 @@ async function setup(context: TestContext) {
     host,
     store: new MemoryBytesStore(),
     syncIntervalMs: 0,
-    derive: { policy: { mode: 'execute' }, attest: 'all' },
+    derive: { policy: { mode: 'execute' } },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -141,7 +141,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => anonApp.close())
     await anonApp.sync()
@@ -171,7 +171,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => writerApp.close())
     await writerApp.sync()
@@ -217,21 +217,22 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await app.grant({ subject: '@signed-in', role: 'writer', target: 'topic:process' })
     await app.grant({ subject: `acct:${accountId}`, role: 'writer' })
     const botApp = await LogApplicationSession.open({ genesis, host, identity: bot, store: new MemoryBytesStore(),
-      syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: 'all' },
+      syncIntervalMs: 0, derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => botApp.close())
     botApp.writeAsGuest({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: bot.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
     await botApp.sync()
     const updates = [{ topic: 'process', command: 'run', input: { stdin: 'repeatable', stable: true } }]
     expect(await (await botApp.submit({ updates })).finalized()).toMatchObject({ outcome: 'accepted' })
+    await botApp.session.publishAttestations()
+    await botApp.sync()
     // Warm on both reducer paths: the pooled host's derive read resolves before it answers; a bare
     // sandbox asks the table's answer first, so its own quorum check is all that refuses a stale claim
     const warm = await openClaimsReader(context, fixture)
     const warmInProcess = await openClaimsReader(context, fixture, new MemoryBytesStore(), new QuickJsSandbox())
     const settled = { count: 1, text: 'echo\0repeatable' }
     for (const app of [warm, warmInProcess]) expect(await app.query('process', null)).toEqual(settled)
-    // The owner decides too, so from here it acts from a session that executes without attesting
-    // (the attesting one would claim the bot's derivation as it folds it): no current decider claims it
+    // The owner decides too, and may ban. It claims nothing so soon after a run, and at its close only what nobody claimed: no current decider claims this
     const quiet = await LogApplicationSession.open({ genesis, host, identity: fixture.owner, store: new MemoryBytesStore(),
       syncIntervalMs: 0, derive: { policy: { mode: 'execute' } },
     })
@@ -267,7 +268,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => botApp.close())
     const att = host.issueJoinAttestation(genesis.logId, {
@@ -284,6 +285,8 @@ describe('who decides derivations (the decide capability), end to end', () => {
     })
     await botApp.sync()
     expect((await botOp.finalized()).outcome).toBe('accepted')
+    await botApp.session.publishAttestations()
+    await botApp.sync()
 
     const reader1 = await openClaimsReader(context, fixture)
     expect(reader1.session.interruptedFolds.size).toBe(0)
@@ -327,7 +330,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all' },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => anonApp.close())
     await anonApp.sync()
@@ -337,6 +340,8 @@ describe('who decides derivations (the decide capability), end to end', () => {
     })
     await anonApp.sync()
     expect((await anonOp.finalized()).outcome).toBe('accepted')
+    await anonApp.session.publishAttestations()
+    await anonApp.sync()
 
     await coldFromCheckpoint.caughtUp()
     expect(coldFromCheckpoint.session.interruptedFolds.size).toBe(0)

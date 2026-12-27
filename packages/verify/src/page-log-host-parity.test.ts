@@ -636,7 +636,7 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
     const files = `cas:sha256-${await s.cas.put(utf8(keep), [], 'public')}`
     const writerSandbox = new QuickJsSandbox()
     sandboxes.push(writerSandbox)
-    const writer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas: s.cas, sandbox: writerSandbox, derive: { policy: { mode: 'execute' }, attest: false } } })
+    const writer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas: s.cas, sandbox: writerSandbox, derive: { policy: { mode: 'execute' } } } })
     await writer.bootFromHost()
     for (const [topic, module, config] of [['kv', kv, {}], ['files', files, {}], ['calc', s.deriver.module, { derive: { descriptors: [s.descriptor] } }], ['reader', s.reader.module, {}]] as const) {
       expect((await writer.bindTopic({ topic, module, imports: {}, config })).ok, topic).toBe(true)
@@ -656,7 +656,7 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
     const sandbox = host.sandbox({})
     sandboxes.push(sandbox)
     const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host: service, genesis,
-      modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox, derive: { policy: { mode: 'execute' }, attest: false } } })
+      modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox, derive: { policy: { mode: 'execute' } } } })
     await reader.bootFromHost()
     await reader.syncWithHost()
     const onWorker = reader.getEngine()

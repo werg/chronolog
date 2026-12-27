@@ -8,7 +8,7 @@ import { DomainStates } from './log-session-states.js'
 import { caught, copies, GROUP, KEYS, page, writes } from './runs.fixture.js'
 import { LogSession, type LogPrincipalIdentity, type LogService } from './log-session.js'
 
-const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: 'all' } as const
+const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 } } as const
 /** Keeps texts as content, and reads them by the name it gave them or by what it is told. */
 const NOTES = `
 import { get, put } from 'chronolog:cas';

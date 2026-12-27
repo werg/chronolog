@@ -99,6 +99,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
   const { topic, command = 'live', named, hz = 30, worker, program: own, onFault, signal, ...rest } = options
   const { session } = app, domain = session.domainOf(topic)
   if (!session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+  await session.arrived([domain], signal)
   const maxFuel = session.factFuel(domain), segment = options.segment ?? 600
   const runOptions: LiveRunOptions = { ...rest, self: app.id }, now = (): number => performance.now()
   /** The topic's state as a query sees it, which a device that has just opened may still have to load. */

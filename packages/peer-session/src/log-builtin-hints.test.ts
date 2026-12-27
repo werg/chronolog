@@ -73,7 +73,6 @@ async function hintsFor(options: {
   cas?: ContentAddressedStore
   store?: MemoryBytesStore
   policy?: 'execute' | 'trust' | 'claims-only'
-  attest?: boolean
   saveData?: boolean
   prefetch?: readonly string[] | false
   clock?: () => number
@@ -89,7 +88,7 @@ async function hintsFor(options: {
   const policy = options.policy === undefined || options.policy === 'execute' ? { mode: 'execute' as const } : { mode: options.policy, trustedSigners: new Set<string>(), threshold: 1 }
   const hints = new LogBuiltinHints({
     logId: LOG, session, builtins, cas, store: options.store ?? new MemoryBytesStore(),
-    derive: { policy, ...(options.attest === true ? { attest: 'all' as const } : {}) }, now: options.clock ?? Date.now,
+    derive: { policy }, now: options.clock ?? Date.now,
     ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
   })
   await hints.open()
@@ -192,8 +191,8 @@ describe('page-log builtin hints', () => {
     expect(fetchedRoots(fetched)).toEqual(machines)
   })
 
-  it('a run in the boot tail fetches the images when this device executes, not under trust even when it attests', async () => {
-    for (const [options, expected] of [[{}, [DESCRIPTOR, IMAGE]], [{ policy: 'trust' as const, attest: true }, []], [{ policy: 'trust' as const }, []]] as const) {
+  it('a run in the boot tail fetches the images when this device executes, not under trust', async () => {
+    for (const [options, expected] of [[{}, [DESCRIPTOR, IMAGE]], [{ policy: 'trust' as const }, []]] as const) {
       const { hints, fetched } = await hintsFor({ bindings: [vmBinding], states: { vm: vmState }, ...options })
       hints.bootAnswer(tail('vm'))
       hints.afterSync()

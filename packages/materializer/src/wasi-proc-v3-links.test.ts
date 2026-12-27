@@ -218,7 +218,7 @@ it('keeps the links of a job on the drive from step to step, for every device', 
     finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'npm',
   })
   const open = async (who: typeof identity) => {
-    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: 'own' } })
+    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
     context.onTestFinished(() => app.close())
     await app.sync()
     return app

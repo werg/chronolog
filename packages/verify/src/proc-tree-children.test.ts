@@ -126,7 +126,7 @@ async function fixture(context: TestContext) {
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-    derive: { policy: { mode: 'execute' }, attest: 'all' },
+    derive: { policy: { mode: 'execute' } },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -190,7 +190,7 @@ async function fixture(context: TestContext) {
   async function reopen(mode: 'execute' | 'trust') {
     const replica = await LogApplicationSession.open({
       genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 }, attest: false },
+      derive: { policy: mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 } },
     })
     context.onTestFinished(() => replica.close())
     await replica.sync()

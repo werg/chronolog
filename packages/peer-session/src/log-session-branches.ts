@@ -87,7 +87,6 @@ export interface LogSessionBranchesAccess {
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
   /** Writes this device prepares that an abort may stop, by id. */
   readonly abortable: Map<string, AbortSignal>
-  suppressPendingAttestations: number
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
   foldRows(engine: DomainFoldEngine, domain: string, rows: readonly { readonly id: string; readonly entry: LogEntry; readonly t: number }[]): Promise<readonly CommandOutcomeRecord[]>
   makeAuthorityOracle(): AuthorityOracle
@@ -170,7 +169,6 @@ async function foldIsolated(
   if (isPublic && scratch === undefined) await refusePrivate(session.claimed, declaredContent(entry, 'public'))
   await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
-  if (!scratch) session.suppressPendingAttestations++
   try {
     const outcomes = await session.fold(engine, [{ entry, authorityPosition: Number.MAX_SAFE_INTEGER, authority: policy.authority, applies: true }], undefined, scratch)
     signal?.throwIfAborted()
@@ -181,7 +179,6 @@ async function foldIsolated(
     throw error
   } finally {
     if (signal && session.abortable.get(factId) === signal) session.abortable.delete(factId)
-    if (!scratch) session.suppressPendingAttestations--
   }
 }
 

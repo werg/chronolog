@@ -8,6 +8,35 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: a log can carry the interpreter of its JavaScript reducers** ([SOVEREIGN_DOMAINS.md](docs/SOVEREIGN_DOMAINS.md#interpreters-of-javascript-reducers)). A binding pinned to a build that a device wasn't built with was refused there. Now the device fetches that build by its hash, checks it and runs it,
+  and waits while it can't be had. A shared branch takes the interpreters of its topics along. An interpreter's ref is the hash of QuickJS's bytes with the prelude and the name of the host bridge, no longer of a build's name, so every binding has another program hash. `DEFAULT_RUNTIME_MANIFEST.js` names the host bridge (`quickjs-bridge@1`).
+  - The genesis names the interpreter (`interpreter`), and a genesis without one is refused. Every new log also carries it, 0.5 MB as stored compressed: a device with that build puts it there in the background, once. Nothing waits for that.
+  - A machine's descriptor names the interpreter of its device host (`host.interpreter`, filled in by `putMachineDescriptor`), so descriptors have other refs. A converter of a release line runs under the interpreter of the binding.
+  - `@chronolog/peer-session/quickjs-interpreter` has `interpreterBody`, which makes an interpreter from a build of QuickJS.
+- **Functions made in a loop see the variables of their own turn.** In a reducer, a turn that ended with `continue`, or with an exception that left a `try`, shared its variables with the next one: `for (let i = 0; i < 3; i++) { made.push(() => i); continue }` gave functions that all answer 3, for 0, 1, 2.
+  A function in a block no longer takes a name that a block around it declares, and assigning to a `const` before its declaration is a `ReferenceError`. That is what the language says. Programs that ran into one of these now give another result.
+- **Breaking: Chronolog brings its own build of QuickJS** (`packages/materializer/wasm/quickjs.wasm`). `@jitl/quickjs-ng-wasmfile-release-sync` is no dependency any more. Whoever serves the files of `@chronolog/peer-session` themselves serves `wasm/quickjs.wasm` in place of `emscripten-module.wasm`.
+  - It is quickjs-ng 0.19.0, for 0.12.1. New in reducers: `using` with `DisposableStack`, `AsyncDisposableStack` and `SuppressedError`, `Iterator.prototype.join`, `includes`, `chunks` and `windows`, `JSON.rawJSON`, `atob` and `btoa`. Positions in the `stack` of an error are other ones by some characters, and a program's fuel can differ a little.
+  - `packages/materializer/quickjs/build.sh` makes these bytes from pinned sources ([how to put in another](docs/SOVEREIGN_DOMAINS.md)).
+- **No call of a reducer sees what an earlier one left in the engine's memory.** Each runs in the instance of its depth, whose memory is written whole before it. An interpreter that a log carries may keep nothing beside that memory, or it is refused.
+- **Breaking:** `setVmImageBudget`, `vmImageBudget` and `DEFAULT_VM_IMAGE_BUDGET_BYTES` are gone, and `vmImages` and `nestedQueryMemo` of a reducer host. Nobody set them.
+- **Breaking:** the protocol's number is 7.
+- **What a device fetches can be read before it is stored**, and is stored right after: joining a run no longer waits for the browser's store. Whoever names it to others waits, as before (`cas.assertStored`). `putManyVerified(nodes, { soon: true })`; from 32 MB on its way it waits.
+- **A pack of content that is still on its way to the service brings what is there** (`getBlob` with `t=pack`, `cache-control: no-store`), and says that it isn't all. It was refused, and a device that joined a run just then asked for thousands of nodes, 64 at a time.
+  A pack isn't compressed a second time any more: that took as long as sending it, for 0.3 % of its size.
+- **A new device answers by what the log says, or not yet.** While it was still taking up a checkpoint, a `query` failed with `SESSION_TOPIC_NOT_QUERYABLE`, and after a write of its own it answered as if nobody else had written; so did `simulate`, branches and `materialized()`.
+  They wait for the checkpoint now. Sending and `sync()` don't, and views show what is there; `readView({ topics })` waits for the domains of these topics.
+- **Breaking: a session's options no longer say how and when something goes out.** Gone from `LogApplicationSession.open`: `derive.attest`, `derive.deferUnclaimedMs`, `derive.claimAnySize`, `outboxCourier` (each session delivers), `deferInitialSync`, and of `peers`
+  `maxNeighbours`, `maxGroupNeighbours`, `maxLinks` and `dialConcurrency`. Gone from the session: `deliverOutbox`, `ackOutbox` and `drainOutbox` (also in `/testing`).
+- **Every device claims by one rule** ([who claims, and when](docs/DERIVATIONS.md#where-derivations-appear)). Where somebody waits, the author claims at once, else the next of those who are there. While others are online and nobody waits, nobody claims, so an operation costs one signed entry.
+  The last one there claims the rest in one entry, for others' runs as for its own. A device that takes claims only says so when it asks, and gets them at any size. A build of a program is claimed up to 4 MiB, 32 MiB before, and only along with runs.
+
+### On-log modules
+
+## [0.10.0] - 2026-12-27
+
+### Outer shell
+
 - **Nodes are read and stored with fewer copies.** What a store fetched or received itself is hashed and decoded where it lies; only what it hands out is copied. Compressed nodes get buffers of their size instead of 16 KB each, and nodes below 32 KiB
   deflate at level 3. For 4 KiB nodes storing takes about 30 % less time, and a cold read holds a third of the memory. Which bytes a node hashes to is unchanged.
 - **Breaking: `IndexedDbBytesStore` keeps no changelog.** Each write stored a second row for every value, so a new device waited about twice as long until its content was kept. Nothing read those rows, and nothing pruned them.
@@ -117,18 +146,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   with 10,000, folding a setting took 58 to 140 ms and takes under 1 ms (`bench/many-domains.bench.ts`).
 - Settings of `game/*` that change later also reach the domains there that began before.
 - **A trial of a command that somebody else has to sign is no longer refused.** `openCandidate().simulate` (and a branch) left the other signers' names out of the entry, so a batch program answered `ENTRY_NEEDS_KEY`. As a write, it needs their keys (`ENTRY_KEY_UNKNOWN`).
-- **Breaking: a log can carry the interpreter of its JavaScript reducers** ([SOVEREIGN_DOMAINS.md](docs/SOVEREIGN_DOMAINS.md#interpreters-of-javascript-reducers)). A binding pinned to a build that a device wasn't built with was refused there. Now the device fetches that build by its hash, checks it and runs it,
-  and waits while it can't be had. A shared branch takes the interpreters of its topics along. An interpreter's ref is the hash of QuickJS's bytes with the prelude and the name of the host bridge, no longer of a build's name, so every binding has another program hash. `DEFAULT_RUNTIME_MANIFEST.js` names the host bridge (`quickjs-bridge@1`).
-  - The genesis names the interpreter (`interpreter`), and a genesis without one is refused. Every new log also carries it, 0.5 MB as stored compressed: a device with that build puts it there in the background, once. Nothing waits for that.
-  - A machine's descriptor names the interpreter of its device host (`host.interpreter`, filled in by `putMachineDescriptor`), so descriptors have other refs. A converter of a release line runs under the interpreter of the binding.
-  - `@chronolog/peer-session/quickjs-interpreter` has `interpreterBody`, which makes an interpreter from a build of QuickJS.
-- **Functions made in a loop see the variables of their own turn.** In a reducer, a turn that ended with `continue`, or with an exception that left a `try`, shared its variables with the next one: `for (let i = 0; i < 3; i++) { made.push(() => i); continue }` gave functions that all answer 3, for 0, 1, 2.
-  A function in a block no longer takes a name that a block around it declares, and assigning to a `const` before its declaration is a `ReferenceError`. That is what the language says. Programs that ran into one of these now give another result.
-- **Breaking: Chronolog brings its own build of QuickJS** (`packages/materializer/wasm/quickjs.wasm`). `@jitl/quickjs-ng-wasmfile-release-sync` is no dependency any more. Whoever serves the files of `@chronolog/peer-session` themselves serves `wasm/quickjs.wasm` in place of `emscripten-module.wasm`.
-  - It is quickjs-ng 0.19.0, for 0.12.1. New in reducers: `using` with `DisposableStack`, `AsyncDisposableStack` and `SuppressedError`, `Iterator.prototype.join`, `includes`, `chunks` and `windows`, `JSON.rawJSON`, `atob` and `btoa`. Positions in the `stack` of an error are other ones by some characters, and a program's fuel can differ a little.
-  - `packages/materializer/quickjs/build.sh` makes these bytes from pinned sources ([how to put in another](docs/SOVEREIGN_DOMAINS.md)).
-- **No call of a reducer sees what an earlier one left in the engine's memory.** Each runs in the instance of its depth, whose memory is written whole before it. An interpreter that a log carries may keep nothing beside that memory, or it is refused.
-- **Breaking:** `setVmImageBudget`, `vmImageBudget` and `DEFAULT_VM_IMAGE_BUDGET_BYTES` are gone, and `vmImages` and `nestedQueryMemo` of a reducer host. Nobody set them.
 - **Breaking:** the protocol's number is 6.
 - **A step of a program with much memory no longer reads that memory to publish it.** The store remembers which nodes link nothing, and their size (`ContentAddressedStore.leafSize`), so
   the walks before a write or a claim, and the fetch of a checkpoint that is here already, leave the pages of its memory unread. Of `npm install` with 60 MB in use, the small steps

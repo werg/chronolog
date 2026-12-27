@@ -40,7 +40,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
         ` }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
       const owner = createLogIdentity(), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const genesis = await createLog(host, { creator: owner })
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' }, attest: 'own' } } })
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
       await writer.bootFromHost()
       expect((await writer.bindTopic({ topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       const writes = await Promise.all(Array.from({ length: 4 }, (_, n) => writer.authorCommand({
@@ -81,7 +81,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
       const owner = createLogIdentity(), key = generateEpochKey(), group = 'a1'.repeat(32)
       const store = new MemoryBytesStore(), host = new LogService({ identity: createLogIdentity(), store })
       const genesis = await createLog(host, { creator: owner, settings: { private: { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' }, attest: 'own' } } })
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
       await writer.bootFromHost(); writer.setGroupKey(group, key)
       for (const domain of privateFirst ? ['private', 'public'] : ['public', 'private']) {
         expect((await writer.bindTopic({ topic: domain, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
@@ -131,7 +131,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
             return sandbox.invoke(input)
           },
         }
-        const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: gated, derive: { policy: { mode: 'execute' }, attest: 'own' } } })
+        const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: gated, derive: { policy: { mode: 'execute' } } } })
         await writer.bootFromHost()
         for (const topic of ['left', 'right']) expect((await writer.bindTopic({ topic, module: module.ref, imports: {},
           config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)

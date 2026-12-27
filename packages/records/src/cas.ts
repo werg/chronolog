@@ -173,6 +173,8 @@ const MAX_WHOLE = 16_384
 const CAS_GET_MANY_CHUNK = 128
 /** What `getMany` reads side by side. Who reads a graph level by level asks for so many at a time: with fewer, each batch waits for the one before. */
 export const CAS_NODES_AT_ONCE = CAS_READS_AT_ONCE * CAS_GET_MANY_CHUNK
+/** Most bytes of nodes from elsewhere that are read from memory while the store takes them in (`putManyVerified` with `soon`): from there on whoever brings more waits. */
+export const CAS_ARRIVED_BYTES = 32 * 1024 * 1024
 
 /** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. `own`: as `hashAgainstExpected`'s. */
 async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[], own = false): Promise<void> {
@@ -550,6 +552,9 @@ export class ContentAddressedStore {
    * durable store then missed them (MISSING_DEPENDENCY).
    */
   readonly #loose = new Map<string, StagedNode>()
+  /** Those of them that came from elsewhere, a node before what it names (`putManyVerified` with `soon`), and their bytes. */
+  readonly #arrived = new Set<string>()
+  #arrivedBytes = 0
   /** Ends when those written now are stored. */
   #looseRound: Promise<void> = Promise.resolve()
   #looseWrite: Promise<void> | null = null
@@ -1481,9 +1486,12 @@ export class ContentAddressedStore {
     if (!await this.stored(roots)) throw new Error('CONTENT_NOT_STORED', { cause: this.#looseFault })
   }
 
-  /** Those of `roots` and of what they name that aren't stored yet. A node is stored after all that it names, so nothing is left under one that is. */
+  /**
+   * Those of `roots` and of what they name that aren't stored yet. A node made here is stored after all that it names, so nothing is left under one that is.
+   * One that came from elsewhere may be stored before what it names, so all that came counts.
+   */
   #looseUnder(roots: Iterable<string>): string[] {
-    const found = new Set<string>(), way = [...roots]
+    const found = new Set<string>(this.#arrived), way = [...roots]
     for (let hash = way.pop(); hash !== undefined; hash = way.pop()) {
       const item = found.has(hash) ? undefined : this.#loose.get(hash)
       if (item === undefined) continue
@@ -1516,7 +1524,10 @@ export class ContentAddressedStore {
         // Whoever writes something else meanwhile waits for one transaction, not for all
         for (const chunk of this.#writeChunks(items)) await this.#persistNodes(chunk)
         for (const [hash, item] of taken) {
-          if (this.#loose.get(hash) === item) this.#loose.delete(hash)
+          if (this.#loose.get(hash) === item) {
+            this.#loose.delete(hash)
+            if (this.#arrived.delete(hash)) this.#arrivedBytes -= item.encoded.byteLength
+          }
           for (const partition of item.partitions) this.#touchCache(hash, item.encoded, partition, true)
         }
         this.#rebuildStaged()
@@ -1667,13 +1678,17 @@ export class ContentAddressedStore {
    * Batched put for peer/host CAS sync (single putMany per 128 chunks instead of N transactions).
    * Each item is a canonical node, its compressed transfer body (`encodeCasBody`), or a bare leaf;
    * whichever it is, the hash is checked over the canonical bytes before anything is stored.
+   * `soon`: resolves once they can be read here, and they are stored right after (`stored`). Whoever brings more than
+   * `CAS_ARRIVED_BYTES` waits for the store, and so does whoever comes after a write that failed.
    */
   putManyVerified(
     items: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[],
-  ): Promise<number> { return this.#putManyVerified(items) }
+    options: { readonly soon?: boolean } = {},
+  ): Promise<number> { return this.#putManyVerified(items, undefined, options.soon === true) }
   async #putManyVerified(
     items: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[],
     publication?: PublicationData,
+    soon = false,
   ): Promise<number> {
     const stagedMeta: WriteNode[] = []
     const budget = { inflated: 0 }
@@ -1719,11 +1734,26 @@ export class ContentAddressedStore {
       const body = frame !== undefined && compressedCasBodyPlainLength(frame) === encoded.byteLength ? { body: frame } : {}
       stagedMeta.push({ hash: item.hash, encoded, node, partition: item.partition, ...body })
     }
+    if (soon && publication === undefined && this.#looseFault === null) return this.#arrive(stagedMeta)
     const written = await this.#persistNodes(stagedMeta, publication)
     for (const meta of stagedMeta) {
       this.#touchCache(meta.hash, meta.encoded, meta.partition, true)
     }
     return written
+  }
+
+  /** Checked nodes from elsewhere: here at once, and stored right after. */
+  async #arrive(nodes: readonly WriteNode[]): Promise<number> {
+    let fresh = 0
+    for (const { hash, node, encoded, partition, body } of nodes) {
+      if (this.#persisted(hash, partition) || isIn(this.#loose.get(hash), partition)) continue
+      if (!this.#loose.has(hash)) { this.#arrived.add(hash); this.#arrivedBytes += encoded.byteLength }
+      this.#stageLoose(hash, node, encoded, partition, body)
+      fresh++
+    }
+    if (this.#loose.size > 0) this.#persistLoose()
+    while (this.#arrivedBytes > CAS_ARRIVED_BYTES && this.#looseWrite !== null) await Promise.race([this.#looseWrite, this.#looseRound])
+    return fresh
   }
 
   /** Fault a known-on-disk CAS node back into the synchronous RAM LRU (demand paging for >16 MiB DBs). */

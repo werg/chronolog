@@ -58,7 +58,7 @@ async function pageLog(context: TestContext, reducer: string, descriptorOf: (app
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner' })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-    derive: { ...EXECUTE, attest: 'all' }, ...(ownerSandbox === undefined ? {} : { sandbox: ownerSandbox }) })
+    derive: EXECUTE, ...(ownerSandbox === undefined ? {} : { sandbox: ownerSandbox }) })
   context.onTestFinished(() => app.close())
   await app.sync()
   const descriptor = await descriptorOf(app)
@@ -622,6 +622,7 @@ describe('lazy against eager replicas', () => {
       expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
       ids.push(op.id)
     }
+    await app.session.publishAttestations()
     await app.sync()
     const lazy = await open(TRUST)(new MemoryBytesStore())
     const { serveLogApplication, connectLogApplication } = await import('./log-owner.js')
@@ -684,6 +685,7 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     for (const stdin of ['one', 'two']) {
       expect(await (await log.app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(attachment.hash) } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
+    await log.app.session.publishAttestations()
     await log.app.sync()
     return { ...log, programHash, attachmentHash: attachment.hash }
   }
@@ -735,6 +737,7 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
       for (let at = 0; at < size; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
       hash = (await putBlobDag(app.cas, bytes, 'public')).hash
       expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin: 'three', attachment: casRef(hash) } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
+      await app.session.publishAttestations()
       await app.sync()
     }
     const slow = slowHost(host)
@@ -761,6 +764,7 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     const { hash } = await putBlobDag(app.cas, bytes, 'public')
     const run = async (stdin: string) => {
       expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(hash) } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
+      await app.session.publishAttestations()
       await app.sync()
     }
     const store = new MemoryBytesStore(), identity = createLogIdentity(), fetched: number[] = []

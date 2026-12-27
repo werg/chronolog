@@ -1,11 +1,13 @@
 import { blake3Sync, bytesToHex, utf8 } from '@chronolog/canonical'
 import { ACK_OUTBOX, APPLY_OUTBOX, decodeOutboxHead, encodeKernelCbor, OUTBOX_NO_END, outboxReceiverKey } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
 import { ackDeliveredOutbox, deliverPendingOutbox } from './outbox-courier.js'
+
+vi.mock('./outbox-pending.js', async real => (await import('./courier.fixture.js')).withHeldCourier(await real()))
 
 const TEAM = '55'.repeat(32)
 const EXEC = '66'.repeat(32)
@@ -60,7 +62,7 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
       initialGroups: [groupEpoch(TEAM, teamKey), groupEpoch(EXEC, execKey)],
     })
 
-    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     open.push(app)
     app.session.setGroupKey(TEAM, teamKey)
     app.session.setGroupKey(EXEC, execKey)

@@ -95,7 +95,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
         const owner = createLogIdentity()
         const genesis = await createLog(host, { creator: owner })
         const warm = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-          modules: { cas, sandbox, derive: { policy: { mode: 'execute' }, attest: false } },
+          modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } },
         })
         await warm.bootFromHost()
         expect((await warm.bindTopic({ topic: 'process', module: module.ref, imports: {},
@@ -103,7 +103,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
         await warm.syncWithHost()
         const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheEntries: 1 })
         const cold = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-          modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'execute' }, attest: 'own' } },
+          modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'execute' } } },
         })
         await cold.bootFromHost()
         await cold.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })

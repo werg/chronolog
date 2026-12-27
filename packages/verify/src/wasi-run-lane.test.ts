@@ -91,7 +91,7 @@ async function fixture(context: TestContext, onStart?: () => void) {
   const store = new MemoryBytesStore()
   const app = await LogApplicationSession.open({
     genesis, identity, host, store, syncIntervalMs: 0,
-    derive: { policy: { mode: 'execute' }, attest: 'all', runLane: counted },
+    derive: { policy: { mode: 'execute' }, runLane: counted },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -111,7 +111,7 @@ async function fixture(context: TestContext, onStart?: () => void) {
     app.submit({ updates: updates(key, which), ...(from === undefined ? {} : { operationId: from.operationId }) })
   const reopen = async () => {
     const replica = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: false } })
+      derive: { policy: { mode: 'execute' } } })
     context.onTestFinished(() => replica.close())
     await replica.sync()
     return replica

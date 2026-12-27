@@ -986,12 +986,6 @@ export interface LogSessionOptions {
      */
     readonly derive?: {
       readonly policy: DerivePolicy
-      /**
-       * Claim what this device runs, for others to take. The claims go in an entry of their own (docs/DERIVATIONS.md, "Where derivations appear"):
-       * - `'own'`: what it ran for its own writes, once somebody waits for it or it is quiet.
-       * - `'all'`: also what it ran while it folded the writes of others, each shortly after it ran: for a device that computes for others.
-       */
-      readonly attest?: false | 'own' | 'all'
       /** Which jet images this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
       readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
       /**
@@ -1003,22 +997,6 @@ export interface LogSessionOptions {
        * (`derivationEvidence`) and the domain folds again. Display never waits on verification.
        */
       readonly verify?: VerifySetting
-      /**
-       * `trust` only: how long a derivation of another device's fact that nobody has claimed yet
-       * stays unexecuted here (the late-claim grace). Meanwhile the domain's fold stops before that
-       * fact (`interruptedFolds`, reason `derivation-pending`; `pendingDerivations`): it is shown as
-       * pending, never refused, and the reducer never sees it. The fold goes on from that fact when
-       * a claim for it arrives, when the time passes (checked on sync), when this device writes to
-       * the domain, on `resolvePending`, or before a release. Omitted: it runs at once.
-       * `Infinity`: only on need. Never applies to this device's own facts, or to
-       * a `claims-only` replica (which waits instead).
-       */
-      readonly deferUnclaimedMs?: number
-      /**
-       * Claim every run this device executes. Otherwise it leaves out one whose content is new to the others and larger than the run was long: fetching it would take
-       * them longer than running it. For a log where some never run anything (`claims-only`): until somebody claims such a run, or a checkpoint has it, they wait.
-       */
-      readonly claimAnySize?: boolean
       /**
        * Where a write this device prepares with an `AbortSignal` runs its one-shot derivations
        * (`createWasiRunLane`): on a thread an abort ends at once. Without it such a run finishes

@@ -336,7 +336,7 @@ it('commits a suspended save and reopens the externally edited file', async cont
     creator: identity, creatorAccountId: 'editor',
   })
   const app = await LogApplicationSession.open({
-    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
+    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -941,7 +941,7 @@ it('applies a link with the step that made it, and the next step reads the files
     creator: identity, creatorAccountId: 'installer',
   })
   const app = await LogApplicationSession.open({
-    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
+    genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -982,7 +982,7 @@ it('gives a process that sets no budget more than 20 steps, and one with a budge
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'worker' })
-  const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+  const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
   context.onTestFinished(() => app.close())
   await app.sync()
   const loop = wat(`(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1)

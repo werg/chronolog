@@ -45,9 +45,6 @@ const joined = await new LogEntrance({ host, logId, identity }).join(how, seat)
 if (joined.genesis !== null) app = await LogApplicationSession.open({ ...joined, identity, host, store })
 ```
 
-A device that opens a private log first and calls `app.join()` then passes `deferInitialSync: true` to `open`. The first
-sync would only be refused.
-
 More in [the authority model](../../docs/AUTHORITY_MODEL.md), chapter 11.
 
 **A page can begin without a service.** `createLog` asks the service for its keys and its time. Without a connection, build the

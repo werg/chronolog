@@ -325,7 +325,7 @@ it('replicates identical wasi_ext outputs, fuel and state roots on independent e
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, accountId: 'bob', role: 'writer' })
   const open = async (identity: typeof alice) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
-      syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+      syncIntervalMs: 0, derive: { policy: { mode: 'execute' } } })
     context.onTestFinished(() => app.close())
     await app.sync()
     return app

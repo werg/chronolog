@@ -38,9 +38,9 @@ async function page(context: TestContext, limit: { readonly clockBehindMs?: numb
   const clock = { t: T0 }, now = () => clock.t, ada = createLogIdentity(), ben = createLogIdentity()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: ada, creatorAccountId: 'ada', createdAtMs: T0, finality: notaryPolicy(host.info().voterId, { quietMs: WINDOW, intervalMs: 0 }) })
-  const open = async (identity: LogPrincipalIdentity, attest = false) => {
+  const open = async (identity: LogPrincipalIdentity, runs = false) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 },
-      derive: { policy: attest ? { mode: 'execute' } : { mode: 'claims-only', trustedSigners: '*', threshold: 1 }, attest: attest ? 'all' : false } })
+      derive: { policy: runs ? { mode: 'execute' } : { mode: 'claims-only', trustedSigners: '*', threshold: 1 } } })
     context.onTestFinished(() => app.close())
     await app.caughtUp()
     return app

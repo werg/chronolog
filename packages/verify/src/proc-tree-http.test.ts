@@ -71,7 +71,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-    derive: { policy: { mode: 'execute' }, attest: 'all' },
+    derive: { policy: { mode: 'execute' } },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -119,7 +119,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     await admitPrincipal(host, genesis.logId, { admitter: identity, principalHex: who.id, role: 'writer', accountId })
     const replica = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: 'all', claimAnySize: true },
+      derive: { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => replica.close())
     await replica.sync()
@@ -133,7 +133,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   async function reopen(mode: 'execute' | 'trust') {
     const replica = await LogApplicationSession.open({
       genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 }, attest: false },
+      derive: { policy: mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 } },
     })
     context.onTestFinished(() => replica.close())
     await replica.sync()

@@ -13,7 +13,6 @@ const app = await LogApplicationSession.open({
     ice: () => fetchIce(),           // the page's ICE input: an RTCConfiguration, or a function returning one per dial
     // createPeerConnection,         // Node (werift) or a test network; default: globalThis.RTCPeerConnection
     // endpoint,                     // a session in a Worker: the Worker's end of the page channel
-    // maxNeighbours: 8, maxGroupNeighbours: 8, maxLinks: 16, dialConcurrency: 3,
     // timeoutMs: 30_000, retry: { baseMs: 1_000, maxMs: 60_000 }, lingerMs: 10_000,
   },
   presence: { ttlMs: 30_000 },       // optional
@@ -41,9 +40,9 @@ A session in a browser Worker has no `RTCPeerConnection`. Pass `peers: { endpoin
 | `diagnostics()` | `{ dials, answered, failed }`: dials this device started, dials in answer to a peer's hello, dials that failed |
 | `setIce(ice)` | Replace the ICE input for the dials from now on (renewed TURN credentials) |
 
-**Who is linked.** Discovery comes from presence. Each device links its ring neighbourhood among the online readers, ordered by key (`wantedNeighbours`). It takes ring neighbours at geometric distances in both directions, at most `maxNeighbours`. While there are at most `maxNeighbours + 1` online readers, every pair is linked. For each topic the device joined it adds the same neighbourhood among that topic's members (at most `maxGroupNeighbours`), then the peers asked for with `connect`. At most `maxLinks` links are held. The relation is symmetric for a shared view of presence, so both ends dial each other.
+**Who is linked.** Discovery comes from presence. Each device links its ring neighbourhood among the online readers, ordered by key (`wantedNeighbours`). It takes ring neighbours at geometric distances in both directions, at most 8. While there are at most nine online readers, every pair is linked. For each topic the device joined it adds the same neighbourhood among that topic's members (at most 8), then the peers asked for with `connect`. At most 16 links are held. The relation is symmetric for a shared view of presence, so both ends dial each other.
 
-**Dialing.** Up to `dialConcurrency` dials run at once, nearest ring neighbours first. A failed dial waits a jittered, doubling delay before it is retried. A closed link is redialled while it is still wanted. A link to a peer that is no longer a reader closes at once. A link the neighbourhood no longer wants closes after `lingerMs`. A link the peer dialed waits three times as long, since the peer normally closes it first. A device answers a peer's rendezvous hello when the peer is a reader and it has room. A peer that sends invalid facts, or breaks the protocol, loses its link and is held back for the backoff of five failed dials (about 32 s at the defaults), whichever end dialed.
+**Dialing.** Up to three dials run at once, nearest ring neighbours first. A failed dial waits a jittered, doubling delay before it is retried. A closed link is redialled while it is still wanted. A link to a peer that is no longer a reader closes at once. A link the neighbourhood no longer wants closes after `lingerMs`. A link the peer dialed waits three times as long, since the peer normally closes it first. A device answers a peer's rendezvous hello when the peer is a reader and it has room. A peer that sends invalid facts, or breaks the protocol, loses its link and is held back for the backoff of five failed dials (about 32 s at the defaults), whichever end dialed.
 
 ## `app.signals`
 

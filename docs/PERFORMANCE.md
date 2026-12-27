@@ -356,7 +356,7 @@ From strongest to weakest:
    - **Code:** a builtin used on this log within 14 days is prefetched at the next open.
    - **Machine images:** images are prefetched only for a vm topic this device will run soon. That
      holds when this device authored a command on the topic within 14 days, or when its policy
-     runs machines (`execute`, or `attest` on) and the boot answer's tail holds a command on the
+     runs machines (`execute`) and the boot answer's tail holds a command on the
      topic (public domains: facts after the checkpoints, not yet folded here). Images are never
      prefetched because the topic is merely bound, or because someone else ran it (a claim).
      Priority is high under `execute` and low otherwise.

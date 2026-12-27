@@ -234,7 +234,7 @@ it('a drive takes the pages a run recorded, and a peer that joins later reads th
   const join = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: 'own', claimAnySize: true },
+      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' } },
     })
     context.onTestFinished(() => app.close())
     await app.sync()
@@ -250,6 +250,8 @@ it('a drive takes the pages a run recorded, and a peer that joins later reads th
   const operation = await app.submit({ updates: [
     update('procs', 'spawn', { pid: 'disk', capabilities: { vfsAllow: ['/mnt'] }, spec: { format: 'chronolog-proc-spec/v1', program: { descriptor, entry: '_start' } }, halt: { mode: 'runToCompletion', maxFuel: 50_000_000 } }),
   ] })
+  // The image is more than others would fetch for a claim, unless they run nothing themselves
+  app.session.claimsAsked(identity.id, { runs: false, signers: 1, of: null })
   await app.session.publishAttestations()
   await app.sync()
   expect(await operation.finalized()).toMatchObject({ outcome: 'accepted' })

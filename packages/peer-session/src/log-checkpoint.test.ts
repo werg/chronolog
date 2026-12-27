@@ -5,12 +5,13 @@ import { bytesToHex, perfCounters, resetPerfCounters } from '@chronolog/canonica
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { decodeStateNode, QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { handedOver, lyingAbout, offerSaid, saidBy } from './checkpoint-state-fixture.js'
 import { stateRootOf } from './domain-tree.js'
 import * as checkpointInstaller from './log-session-checkpoints.js'
 import { CHECKPOINT_RENEW_MS, DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession } from './log-application.js'
 import type { StoredLogEntry } from './log-session-types.js'
+import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { checkpointWhole, rootNamed } from './signed-root.js'
 import { notaryPolicy } from './log-anchors.js'
 import { AUTHORITY_DOMAIN, deviceSubjectOf } from './datalog-authority.js'
@@ -519,6 +520,80 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     expect(perfCounters()['session.checkpoint.replayFromGenesis'] ?? 0).toBe(0)
     expect(reduces()).toBeLessThan(15)
   }, 120_000)
+
+  describe('what a new device is asked while its checkpoint is still coming', () => {
+    /** A log of 45 commands with a checkpoint, and a new device that has synced. The bundle is held back until `goOn`; `lost`: then it doesn't come. */
+    async function coming(context: Pick<TestContext, 'onTestFinished'>, lost = false) {
+      const { host, owner, writer, genesis, now, settle } = await publicPage()
+      const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 20 } })
+      context.onTestFinished(() => app.close())
+      for (let i = 0; i < 45; i++) await app.write('counter', 'inc', { i })
+      await settle(app)
+      const bundle = JSON.stringify((await host.getLatestCheckpoint(genesis.logId, '/'))!.bundle!.refs[0])
+      const device = await LogApplicationSession.open({ genesis, identity: writer, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+      let goOn!: () => void
+      const held = new Promise<void>(resolve => { goOn = resolve }), get = device.content.get.bind(device.content)
+      vi.spyOn(device.content, 'get').mockImplementation(async (...args) => {
+        if (JSON.stringify(args[0]) !== bundle) return get(...args)
+        await held
+        return lost ? null : get(...args)
+      })
+      context.onTestFinished(async () => { goOn(); await device.close() })
+      await device.sync()
+      expect(device.status.arriving).toEqual(['/'])
+      return { app, device, goOn }
+    }
+    type Count = { n: number }
+
+    for (const lost of [false, true]) it(`is answered by what the log says, once the checkpoint ${lost ? 'is lost, and it reads every entry' : 'comes'}`, async context => {
+      const { app, device, goOn } = await coming(context, lost)
+      const { port1, port2 } = new MessageChannel(), stop = serveLogApplication(device, port1), remote = await connectLogApplication(port2)
+      context.onTestFinished(() => { remote.close(); stop(); port1.close(); port2.close() })
+      const one = { updates: [{ topic: 'counter', command: 'inc', input: {} }], states: ['counter'] }, ended: string[] = []
+      const ask = async <T>(name: string, answer: Promise<T>): Promise<T> => { const found = await answer; ended.push(name); return found }
+      const asked = Promise.all([
+        ask('query', device.query<Count>('counter', null)),
+        ask('from a page', remote.query<Count>('counter', null)),
+        ask('view', device.readView({ topics: ['counter'] }).then(view => view.query<Count>('counter', null))),
+        ask('view from a page', remote.readView({ topics: ['counter'] }).then(view => view.query<Count>('counter', null))),
+        ask('trial', device.simulate(one).then(({ states }) => ({ n: (states['counter'] as Count).n - 1 }))),
+        ask('branch', device.branch({ follow: false }).then(branch => branch.query<Count>('counter', null))),
+      ])
+      // A view that names nothing shows what is there
+      const now = await device.readView()
+      expect(now.topics).not.toContain('counter')
+      await new Promise(done => setTimeout(done, 50))
+      expect(ended).toEqual([])
+      goOn()
+      expect((await asked).map(({ n }) => n)).toEqual([45, 45, 45, 45, 45, 45])
+      expect(await app.query('counter', null)).toEqual(await device.query('counter', null))
+    }, 120_000)
+
+    it('a write is sent at once, and what it came to is said when that is known', async context => {
+      const { app, device, goOn } = await coming(context), op = await device.write('counter', 'inc', { mine: true }), stop = new AbortController()
+      let outcome: string | undefined
+      const came = op.materialized().then(found => { outcome = found.outcome }), left = op.materialized({ signal: stop.signal })
+      await device.sync()
+      await app.sync()
+      expect(await app.query<Count>('counter', null)).toMatchObject({ n: 46 })
+      expect(outcome).toBeUndefined()
+      stop.abort(new Error('NOT_ANY_MORE'))
+      await expect(left).rejects.toThrow('NOT_ANY_MORE')
+      // The device's own write is no state to answer by
+      const asked = device.query<Count>('counter', null)
+      goOn()
+      expect((await asked).n).toBe(46)
+      await came
+      expect(outcome).toBe('accepted')
+    }, 120_000)
+
+    it('hears that the session is closed, if it is before', async context => {
+      const { device, goOn } = await coming(context), asked = device.query('counter', null).catch((error: Error) => error.message), closing = device.session.close()
+      expect(await asked).toContain('SESSION_CLOSED')
+      goOn()
+      await closing
+    }, 120_000)
+  })
 
   it('a sync that runs while a new device takes up the checkpoint never reads what lies under it', async context => {
     const { host, owner, writer, genesis, now, settle } = await publicPage()
