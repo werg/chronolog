@@ -478,6 +478,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-run-statement"
+version = "0.1.0"
+
+[[package]]
 name = "chronolog-wasi-proof-core"
 version = "0.1.0"
 dependencies = [
@@ -525,6 +529,7 @@ dependencies = [
  "binius-transcript",
  "binius-utils",
  "binius-verifier",
+ "chronolog-run-statement",
  "chronolog-wasi-proof-core",
  "chronolog-wasm-compiler",
  "chronolog-wasm-lower",

@@ -1,97 +1,107 @@
-//! Closes a run that is proved as WebAssembly: this module begins where the program ended, in a memory of its own, and says the sealed journal that the reference guest would.
+//! Closes a run that is proved as WebAssembly: this module begins where the program ended, in a memory of its own, and says the run's name (docs/RUN_STATEMENT.md).
 //!
-//! What it finds is what the machine kept of the run: arguments, input, both outputs, exit code, fuel and pages. What the prover adds (salt, purpose, limits, context) only goes into the journal. Where
-//! the reference would have done anything else than what the machine did, this traps, and then there is no proof.
+//! What it finds is what the machine kept of the run: arguments, input, both outputs, exit code, fuel and pages. What the prover adds (salt, limits, environment, place) only goes into the name: the
+//! program can't have seen it. A run with grants, effects or anything read besides its input has no proof here, so those fields are empty.
 
-use chronolog_wasi_proof_core::{
-    json::decode_utf8,
-    statement::{self, Invocation, ModuleIdentity, Outcome, RunResult},
-};
+use chronolog_run_statement::{End, FIELDS, Field, PROCESS_RULES, head, key, names, outcome};
 use chronolog_wasm_lower::program::{GUEST_LINES, HEADER, LINE, Space};
-use runtime::{Hash, bytes, commitment, must, no, number, say};
+use runtime::{Hash, Message, bytes, commitment, must, number, say};
 
-fn text(bytes: &[u8]) -> String {
-    String::from(decode_utf8(bytes).unwrap_or_else(|| no()))
+type Digest = [u8; 32];
+
+fn hash(parts: &[&[u8]]) -> Digest {
+    Message::of(parts).hash()
 }
-/// The arguments as the program could read them: how many, how many bytes, where each begins, and all of them with a zero after each.
-fn args() -> Vec<String> {
-    let (count, all) = (number(Space::Args, 0) as u32, number(Space::Args, 8) as u32);
-    let list = bytes(Space::Args, 16, count as u64 * 4);
-    let whole = bytes(Space::Args, 16 + 4 * count, all as u64);
-    let mut at = 0;
-    let out = list.chunks(4).map(|begin| {
-        must(begin == (at as u32).to_le_bytes());
-        let n = whole[at..]
-            .iter()
-            .position(|b| *b == 0)
-            .unwrap_or_else(|| no());
-        at += n + 1;
-        text(&whole[at - n - 1..at - 1])
-    });
-    let out = out.collect();
-    must(at == whole.len());
-    out
+/// A field, put where it is hashed. Nothing holds all of a long input twice.
+fn leaf(salt: &Digest, field: Field, len: u32, put: impl FnOnce(&mut Message)) -> Digest {
+    let mut all = Message::new(64 + len as usize);
+    all.at(0, 64)
+        .copy_from_slice(&head(&key(hash, salt, field), field, len as usize));
+    put(&mut all);
+    all.hash()
+}
+fn short(n: u64) -> u32 {
+    must(n < 1 << 28);
+    n as u32
+}
+
+/// The arguments as the program could read them: how many, how many bytes, where each begins, and all of them with a zero after each. There is nothing else that they could be.
+fn args(salt: &Digest) -> Digest {
+    let (count, len) = (short(number(Space::Args, 0)), short(number(Space::Args, 8)));
+    leaf(salt, Field::Args, len, |to| {
+        to.take(64, Space::Args, 16 + 4 * count, len);
+        let begins = bytes(Space::Args, 16, count as u64 * 4);
+        let mut begins = begins.chunks_exact(4);
+        let mut begin = 0u32;
+        for (i, b) in to.at(64, len as usize).iter().enumerate() {
+            if *b == 0 {
+                must(begins.next().is_some_and(|b| b == begin.to_le_bytes()));
+                begin = i as u32 + 1;
+            }
+        }
+        must(begin == len && begins.next().is_none());
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() {
     let [fuel, code, stdout, stderr, pages, end] =
         core::array::from_fn(|i| number(Space::Facts, 8 * i as u32));
-    let mut request = bytes(Space::Request, 8, number(Space::Request, 0));
-    // A hidden program: its salt and its module's hash come from the prover, and what is shown ties them down
-    let hidden = number(Space::Facts, 96) == 1;
-    let salt: [u8; 32];
-    let module: [u8; 32];
-    if hidden {
-        must(request.len() >= 64);
-        let rest = request.split_off(64);
-        salt = request[..32].try_into().unwrap_or_else(|_| no());
-        module = request[32..].try_into().unwrap_or_else(|_| no());
-        request = rest;
-    } else {
-        salt = [0; 32];
-        module = bytes(Space::Facts, 64, 32)
-            .try_into()
-            .unwrap_or_else(|_| no());
-    }
-    let (mut inv, _) = Invocation::decode(&request).unwrap_or_else(|| no());
-    // They come from where the program had them
-    must(inv.args.is_empty() && inv.stdin.is_empty() && inv.salt != [0; 32]);
-    inv.args = args();
-    inv.stdin = bytes(Space::Stdin, 8, number(Space::Stdin, 0));
-    // Other rules for processes, and programs that could be started, have no proof here. An executable's module is given by its hash
-    must(inv.processes.is_none() && inv.executables.iter().all(|e| e.module == module));
-    must(fuel <= inv.max_fuel && inv.program_limits.max_fuel.is_none_or(|most| fuel <= most));
-    // The machine's memory ends where the module says. If it stayed within the limit, then the limit refused nothing
-    must(pages * 65536 <= inv.program_memory());
-    let header = inv.header_by(&|module| module.try_into().unwrap_or_else(|_| no()));
-    let run = RunResult {
-        outcome: Outcome::Exit(code as u32 as i32),
-        signal: None,
-        stdout: text(&bytes(Space::Stdout, 0, stdout)),
-        stderr: text(&bytes(Space::Stderr, 0, stderr)),
-        cwd: None,
-        commands: vec![],
-        writes: vec![],
-        wasm_ops: 0,
-        fuel_used: fuel,
-        reads: statement::reads_json(
-            &Default::default(),
-            &Default::default(),
-            &[],
-            &Default::default(),
-        ),
+    // What the prover adds: the run's salt, a hidden program's salt and its module's hash, and the rest of the question
+    let from_prover = |at: u32| -> Digest {
+        let mut out = [0; 32];
+        out.copy_from_slice(&bytes(Space::Request, 8 + at, 32));
+        out
     };
-    let output = statement::output_json(&run).unwrap_or_else(|| no());
-    let mut journal = statement::journal(&header, &ModuleIdentity { module }, &run, &output);
+    let [most_fuel, most_memory, environment, place] =
+        core::array::from_fn(|i| number(Space::Request, 104 + 8 * i as u32));
+    let (environment, place) = (short(environment), short(place));
+    must(number(Space::Request, 0) == 128 + environment as u64 + place as u64);
+    let salt = from_prover(0);
+    let hidden = number(Space::Facts, 96) == 1;
+    let module = if hidden {
+        // Who can try a program can see whether it is this one
+        must(salt != [0; 32]);
+        from_prover(64)
+    } else {
+        let mut out = [0; 32];
+        out.copy_from_slice(&bytes(Space::Facts, 64, 32));
+        out
+    };
+    must(fuel <= most_fuel);
+    // The machine's memory ends where the module says. If it stayed within the limit, then the limit refused nothing
+    must(pages * 65536 <= most_memory);
+    let from = |field, space, at, n| leaf(&salt, field, n, |to| to.take(64, space, at, n));
+    let own = |field, bytes: &[u8]| {
+        leaf(&salt, field, bytes.len() as u32, |to| {
+            to.at(64, bytes.len()).copy_from_slice(bytes)
+        })
+    };
+    let leaves = FIELDS.map(|field| match field {
+        Field::Program => own(field, &module),
+        Field::Rules => own(field, PROCESS_RULES.as_bytes()),
+        Field::Args => args(&salt),
+        Field::Input => from(field, Space::Stdin, 8, short(number(Space::Stdin, 0))),
+        Field::Environment => from(field, Space::Request, 136, environment),
+        Field::Limits => from(field, Space::Request, 104, 16),
+        Field::Place => from(field, Space::Request, 136 + environment, place),
+        Field::Outcome => own(field, &outcome(End::Exit, code as u32 as i32, 0)),
+        Field::Stdout => from(field, Space::Stdout, 0, short(stdout)),
+        Field::Stderr => from(field, Space::Stderr, 0, short(stderr)),
+        Field::Fuel => own(field, &fuel.to_le_bytes()),
+        Field::Grants | Field::Effects | Field::Reads | Field::State | Field::Given => {
+            own(field, &[])
+        }
+    });
+    let mut shown = names(hash, &leaves).run.to_vec();
     if hidden {
-        journal.extend(commitment(&salt, &module, &file(end)));
+        shown.extend(commitment(&from_prover(32), &module, &file(end)));
     }
-    say(journal);
+    say(shown);
 }
 
 /// The hash of the hidden program's file, of which every line is one that the run had. Words that aren't in the header or in a row for a line or a cell are zero, since no other place has a value for them.
-fn file(end: u64) -> [u8; 32] {
+fn file(end: u64) -> Digest {
     let [lines, cells] = [0, 8].map(|at| number(Space::Lines, at));
     must(end.checked_sub(GUEST_LINES as u64) == Some(lines));
     let mut hash = Hash::new();

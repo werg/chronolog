@@ -1,15 +1,16 @@
-//! Proofs of sealed runs: that a program has a run whose sealed journal (`chronolog-wasi-process-sealed/v1`) is this one. The journal is made inside of the proof by the code that the reference guest
-//! makes it with (`seal/`), so arguments, input, outputs, exit code, fuel and limits are bound to it and stay hidden.
+//! Proofs of runs by their names (docs/RUN_STATEMENT.md): that a program has a run whose name is this one. The name is made inside of the proof (`seal/`), so arguments, input, outputs, exit code, fuel
+//! and limits are bound to it and stay hidden. Whoever checks a proof has its fields opened to them that they want to know.
 //!
 //! The program is given in the open, or it is hidden too. Then the proof of a run shows what the program is known by: a salted hash of its module and of what that is lowered to. That the one comes from
 //! the other is shown by a [`Translation`], which is proved once for each program and holds for all of its runs.
 
 use std::sync::OnceLock;
 
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, statement::Invocation};
+use chronolog_run_statement::{Digest, limits};
+use chronolog_wasi_proof_core::cas::blob_dag_hash;
 use chronolog_wasm_compiler::{TargetArch, compile_module};
 use rand::CryptoRng;
-use sha2::{Digest, Sha256};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     Error,
@@ -21,15 +22,16 @@ use crate::{
 /// Made by `seal/build.sh`.
 const SEAL: &[u8] = include_bytes!("../seal.wasm");
 const TRANSLATE: &[u8] = include_bytes!("../translate.wasm");
-/// The memory that a module can have at most, so that only what it says itself keeps it from growing. A run that went over its limit isn't sealed.
+/// The memory that a module can have at most, so that only what it says itself keeps it from growing. A run that went over its limit has no proof.
 const ALL_MEMORY: u64 = 1 << 32;
 
 /// What a hidden program is known by.
-pub type Commitment = [u8; 32];
+pub type Commitment = Digest;
 
 #[derive(Clone, Debug)]
 pub struct Proof {
-    pub journal: Vec<u8>,
+    /// The run's name.
+    pub run: Digest,
     /// Of a hidden program.
     pub program: Option<Commitment>,
     pub shards: Shards,
@@ -47,6 +49,19 @@ pub struct Shards {
     /// How many rows each chip has in every shard, as a power of two. It is in the open, and so is the number of shards.
     pub sizes: Vec<Option<usize>>,
     pub proofs: Vec<Vec<u8>>,
+}
+
+/// What a run is asked, but for its program.
+#[derive(Clone, Debug, Default)]
+pub struct Question {
+    /// Zero for a public run.
+    pub salt: Digest,
+    pub args: Vec<Vec<u8>>,
+    pub input: Vec<u8>,
+    pub environment: Vec<u8>,
+    pub place: Vec<u8>,
+    pub max_fuel: u64,
+    pub max_memory: u64,
 }
 
 /// What only the prover has of a hidden program.
@@ -148,32 +163,42 @@ fn system(program: &Program, sizes: &[Option<usize>], shards: usize) -> Result<S
     ))
 }
 
-/// The run of `program` that `inv` asks for: its rows, and what it shows. A hidden program comes with its secret.
+/// The run of `program` that `of` asks for: its rows, its name, and what a hidden program is known by. A hidden program comes with its secret.
 pub fn run(
     program: &Program,
     secret: Option<&Secret>,
-    mut inv: Invocation,
+    of: &Question,
     max_steps: u64,
-) -> Result<(Run, Vec<u8>), Error> {
+) -> Result<(Run, Digest, Option<Commitment>), Error> {
     if program.hidden != secret.is_some() {
         return Err("only a hidden program has a secret".into());
     }
-    let (args, stdin) = (
-        std::mem::take(&mut inv.args),
-        std::mem::take(&mut inv.stdin),
-    );
-    for e in &mut inv.executables {
-        e.module = blob_dag_hash(&e.module).to_vec();
-    }
-    let args: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
-    let mut request = secret.map_or(vec![], |s| [s.salt, s.module].concat());
-    request.extend(inv.encode(&[]));
-    let given = [lower::input(&args, &stdin), lower::request(&request)].concat();
+    let args: Vec<&[u8]> = of.args.iter().map(|a| &a[..]).collect();
+    let (salt, module) = secret.map_or(([0; 32], [0; 32]), |s| (s.salt, s.module));
+    let len = |field: &[u8]| (field.len() as u64).to_le_bytes();
+    let request = [
+        &of.salt[..],
+        &salt,
+        &module,
+        &limits(of.max_fuel, of.max_memory),
+        &len(&of.environment),
+        &len(&of.place),
+        &of.environment,
+        &of.place,
+    ];
+    let given = [
+        lower::input(&args, &of.input),
+        lower::request(&request.concat()),
+    ]
+    .concat();
     let run = program
         .run(&given, max_steps)
         .map_err(|e| format!("no proof: {e:?}"))?;
     let shown = lower::output(&run.shown, 0);
-    Ok((run, shown))
+    let (name, known_by) = shown.split_at_checked(32).ok_or("a run without a name")?;
+    let name = name.try_into()?;
+    let known_by = secret.map(|_| known_by.try_into()).transpose()?;
+    Ok((run, name, known_by))
 }
 
 fn prove_run(
@@ -200,24 +225,16 @@ fn prove_run(
 pub fn prove(
     program: &Program,
     secret: Option<&Secret>,
-    inv: Invocation,
+    of: &Question,
     max_steps: u64,
     most_words: usize,
     rng: impl CryptoRng,
 ) -> Result<Proof, Error> {
-    let (run, mut journal) = run(program, secret, inv, max_steps)?;
-    let shards = prove_run(program, &run, most_words, rng)?;
-    let known_by = match secret {
-        None => None,
-        Some(_) => {
-            let at = journal.len() - 32;
-            Some(journal.split_off(at).try_into().expect("32 bytes"))
-        }
-    };
+    let (run, name, known_by) = run(program, secret, of, max_steps)?;
     Ok(Proof {
-        journal,
+        run: name,
         program: known_by,
-        shards,
+        shards: prove_run(program, &run, most_words, rng)?,
     })
 }
 
@@ -259,24 +276,20 @@ fn holds(program: &Program, shows: &[u8], shards: &Shards) -> Result<(), Error> 
     )
 }
 
-/// Whether this program has a run with this journal.
+/// Whether this program has a run with this name.
 pub fn verify(program: &Program, proof: &Proof) -> Result<(), Error> {
     if program.hidden || proof.program.is_some() {
         return Err("a proof about a hidden program".into());
     }
-    holds(program, &proof.journal, &proof.shards)
+    holds(program, &proof.run, &proof.shards)
 }
 
-/// Whether the program of this translation has a run with this journal. The translation holds for every run, so its check is one of its own ([`verify_translation`]), done once.
+/// Whether the program of this translation has a run with this name. The translation holds for every run, so its check is one of its own ([`verify_translation`]), done once.
 pub fn verify_hidden(known_by: &Commitment, proof: &Proof) -> Result<(), Error> {
     if proof.program.as_ref() != Some(known_by) {
         return Err("a proof about another program".into());
     }
-    holds(
-        &hidden(),
-        &[&proof.journal, &known_by[..]].concat(),
-        &proof.shards,
-    )
+    holds(&hidden(), &[proof.run, *known_by].concat(), &proof.shards)
 }
 
 pub fn verify_translation(of: &Translation) -> Result<(), Error> {

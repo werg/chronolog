@@ -3,7 +3,7 @@ pub mod bus;
 pub mod chip;
 pub mod machine;
 pub mod opening;
-pub mod sealed;
+pub mod stated;
 pub mod system;
 
 pub use chronolog_wasm_lower as lower;

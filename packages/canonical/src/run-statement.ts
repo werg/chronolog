@@ -1,0 +1,98 @@
+/**
+ * One statement about a run (docs/RUN_STATEMENT.md): 16 fields of bytes, a leaf for each, and a name over the leaves.
+ * `rust/core/run-statement` has the same for the programs that are proved.
+ */
+import { utf8 } from './bytes.js'
+import { CanonicalError } from './errors.js'
+import { sha256Sync } from './sync-hash.js'
+
+/** The first eight are the question, the others the answer. */
+export const RUN_FIELDS = ['program', 'rules', 'args', 'input', 'environment', 'grants', 'limits', 'place', 'outcome', 'stdout', 'stderr', 'effects', 'reads', 'state', 'fuel', 'given'] as const
+export type RunField = (typeof RUN_FIELDS)[number]
+/** The `rules` of a process. */
+export const PROCESS_RULES = 'wasi-proc-v3 chronolog-wasm-rules/v3'
+/** The salt of a public run: everybody has its keys. */
+export const PUBLIC_RUN: Uint8Array = new Uint8Array(32)
+
+/** A run by its name, and by the names of its question and of its answer. */
+export interface RunNames { readonly question: Uint8Array; readonly answer: Uint8Array; readonly run: Uint8Array }
+export interface StatedRun extends RunNames { readonly leaves: readonly Uint8Array[] }
+/** What opens one field, and says nothing of the others. */
+export interface OpenField { readonly key: Uint8Array; readonly bytes: Uint8Array }
+
+const FORM = utf8('chronolog/run/v1')
+const concat = (parts: readonly Uint8Array[]): Uint8Array => {
+  const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0))
+  let at = 0
+  for (const part of parts) {
+    out.set(part, at)
+    at += part.length
+  }
+  return out
+}
+const u64 = (...values: readonly number[]): Uint8Array => {
+  const out = new Uint8Array(8 * values.length), view = new DataView(out.buffer)
+  values.forEach((value, i) => {
+    if (!Number.isSafeInteger(value) || value < 0) throw new CanonicalError('INVALID_RUN', 'A run has only whole numbers from zero on')
+    view.setBigUint64(8 * i, BigInt(value), true)
+  })
+  return out
+}
+const same = (a: Uint8Array, b: Uint8Array): boolean => a.length === b.length && a.every((byte, i) => byte === b[i])
+
+export const runKey = (salt: Uint8Array, field: RunField): Uint8Array => sha256Sync(concat([salt, u64(RUN_FIELDS.indexOf(field))]))
+const leafOf = (field: RunField, { key, bytes }: OpenField): Uint8Array => sha256Sync(concat([key, FORM, u64(RUN_FIELDS.indexOf(field), bytes.length), bytes]))
+function namesOf(leaves: readonly Uint8Array[]): RunNames {
+  const question = sha256Sync(concat(leaves.slice(0, 8))), answer = sha256Sync(concat(leaves.slice(8)))
+  return { question, answer, run: sha256Sync(concat([question, answer])) }
+}
+
+/** Names a run. A field that isn't given is empty. `salt`: 32 random bytes, new for each run, or `PUBLIC_RUN`. */
+export function stateRun(salt: Uint8Array, fields: Readonly<Partial<Record<RunField, Uint8Array>>>): StatedRun {
+  if (salt.length !== 32) throw new CanonicalError('INVALID_RUN', 'A salt has 32 bytes')
+  const leaves = RUN_FIELDS.map(field => leafOf(field, { key: runKey(salt, field), bytes: fields[field] ?? new Uint8Array() }))
+  return { leaves, ...namesOf(leaves) }
+}
+
+/** The fields that are opened, if they are those of `run`. Null: something here isn't. */
+export function openRun(run: Uint8Array, leaves: readonly Uint8Array[], open: Readonly<Partial<Record<RunField, OpenField>>>): Partial<Record<RunField, Uint8Array>> | null {
+  if (leaves.length !== 16 || leaves.some(leaf => leaf.length !== 32) || !same(namesOf(leaves).run, run)) return null
+  const out: Partial<Record<RunField, Uint8Array>> = {}
+  for (const [name, opened] of Object.entries(open)) {
+    const field = name as RunField, leaf = leaves[RUN_FIELDS.indexOf(field)]
+    if (leaf === undefined || opened.key.length !== 32 || !same(leafOf(field, opened), leaf)) return null
+    out[field] = opened.bytes
+  }
+  return out
+}
+
+function text(value: string): Uint8Array {
+  if (value.includes('\0')) throw new CanonicalError('INVALID_RUN', 'A program gets no text with a zero in it')
+  return utf8(`${value}\0`)
+}
+/** `args`, as a program gets them. */
+export const runArgs = (args: readonly string[]): Uint8Array => concat(args.map(text))
+/** `environment`: the time, then the id that random numbers come from, the folder, and each variable, all with a zero after them. The names are in the order of their bytes. */
+export function runEnvironment(timeMs: number, id: string, folder: string, variables: Readonly<Record<string, string>>): Uint8Array {
+  const sorted = Object.entries(variables).map(([name, value]) => {
+    if (name.includes('=')) throw new CanonicalError('INVALID_RUN', 'A variable has no = in its name')
+    return { name: utf8(name), all: text(`${name}=${value}`) }
+  }).sort((a, b) => {
+    const at = a.name.findIndex((byte, i) => byte !== b.name[i])
+    return at < 0 ? a.name.length - b.name.length : a.name[at]! - (b.name[at] ?? -1)
+  })
+  return concat([u64(timeMs), text(id), text(folder), ...sorted.map(v => v.all)])
+}
+export const runLimits = (fuel: number, memoryBytes: number): Uint8Array => u64(fuel, memoryBytes)
+export const runFuel = (fuel: number): Uint8Array => u64(fuel)
+
+/** How a run ended, by its number. */
+export const RUN_ENDS = ['exit', 'signal', 'trapped', 'fuel_exhausted', 'stack_exhausted', 'module_rejected', 'deadlock'] as const
+/** `outcome`. Code and signal are zero where a run had none. */
+export function runOutcome(end: (typeof RUN_ENDS)[number], code = 0, signal = 0): Uint8Array {
+  const out = new Uint8Array(6)
+  out[0] = RUN_ENDS.indexOf(end)
+  new DataView(out.buffer).setInt32(1, code, true)
+  out[5] = signal
+  return out
+}

@@ -1,0 +1,56 @@
+# One statement about a run
+
+"This program, given this, did that" is said in many places: a derivation and its claim, the journal of a public process proof and that of a sealed one, the answers of programs that check other runs, and a batch program's verdict. Each has its own fields, its own encoding, and its own words for what stands behind it. This is the one statement that takes their place.
+
+Status: the form is built in Rust (`rust/core/run-statement`) and TypeScript (`@chronolog/canonical`), and the prototype of Wasm-native proofs ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)) makes it. **The log, RISC Zero and SP1 still go by the older ones**; the last section says in what order they follow.
+
+## The form
+
+A run has 16 fields. Each becomes a leaf. The first eight are the question, the others the answer, and the hash over both is the run's name.
+
+| | Field | Its bytes |
+| --- | --- | --- |
+| 0 | `program` | the module's hash, 32 bytes |
+| 1 | `rules` | the interpreter and the version of its rules, as text: `wasi-proc-v3 chronolog-wasm-rules/v3` for a process |
+| 2 | `args` | each argument and a zero after it, as the program gets them |
+| 3 | `input` | standard input as it is |
+| 4 | `environment` | the time in milliseconds (8 bytes, lowest first), the id that random numbers come from, the folder, and each variable as `name=value`; a zero after each text. Variables are in the order of their names' bytes |
+| 5 | `grants` | what it may start, read and write besides. Empty: nothing |
+| 6 | `limits` | the most fuel and the most bytes of memory, 8 bytes each, lowest first |
+| 7 | `place` | what it is for: a log and a topic, for instance |
+| 8 | `outcome` | how it ended (1 byte: `RUN_ENDS`), the exit code (4) and the signal (1) |
+| 9 | `stdout` | as it is, text or not |
+| 10 | `stderr` | |
+| 11 | `effects` | what it asks the log to do. Empty: nothing |
+| 12 | `reads` | what it read of drives, logs and accounts. Empty: nothing |
+| 13 | `state` | what it left behind for the next run. Empty: nothing |
+| 14 | `fuel` | what it took, 8 bytes, lowest first |
+| 15 | `given` | other runs that it took as shown, and by what. Empty: none |
+
+- **A leaf** is the SHA-256 of a block of 64 bytes and then the field's bytes. The block has a key of 32 bytes, `chronolog/run/v1`, the field's number and its length (8 bytes each, lowest first). So no field can pass for another, and none for a longer one.
+- **A key** is the SHA-256 of the run's salt and the field's number. The salt of a public run is zero, so everybody has its keys. Any other salt hides all fields: whoever has one field's key and bytes can check that field and learns nothing of the others.
+- **There is no public and no sealed form.** A public run is one whose fields are all open.
+- **The question** is the SHA-256 of the first eight leaves, **the answer** that of the others, and **the run's name** the SHA-256 of these two. Two devices that answer the same public question compare answers.
+- **A proof shows the name and nothing else.** Whoever checks it has the 16 leaves too, and has those fields opened that matter to them: `place` always, or the proof could have been made for another use.
+
+The fields hold bytes that a program can hash as they lie there. The form before this one is JSON with hex inside, and a proof of a small run spent 90% of its steps on writing it. `private-balance` with its journal took 173,804 steps, with its name 32,319.
+
+## What stands behind it
+
+A statement says nothing about why to believe it. That comes beside it, and always by name:
+
+| | |
+| --- | --- |
+| `again` | this device ran it itself |
+| `word` | members said so, by ordinary commands. Whose word counts, and how many, is for the reader's policy |
+| `proof` | a proof system, its version or image, and the proof. Whether it hides anything belongs to the name |
+
+Nothing takes the place of another by itself. Who asks for a `proof` gets a proof or a refusal. A run that took other runs as shown says so in `given`, so a word can't hide inside of a proof.
+
+## The order
+
+1. The form, and Wasm-native proofs that show it.
+2. The processes' rules (`proofs/wasi/core`), the runtime's statement and both older proof systems. All images change, so this needs a full round of proofs.
+3. The log: derivations, claims and challenges name a question and an answer. The signed attestation beside the log (`chronolog-attestation/v1`) goes; members speak by commands.
+4. Programs that check other runs (`run-axioms`, `private-history`, `root-follows`, `kept-code`, `bound-code`, `private-state`) take statements.
+5. Steps of batch programs, contracts and reducers: the entry is `input`, what they read is `reads`, the new root is `state`.

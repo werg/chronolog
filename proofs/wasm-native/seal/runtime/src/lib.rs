@@ -3,7 +3,6 @@
 use std::alloc::{GlobalAlloc, Layout};
 
 use chronolog_wasm_lower::program::{Block, COMMITMENT, Space};
-use sha2::{Digest, Sha256};
 
 // The compiler takes in only modules whose calls are among Chronolog's, so these go by the names of others
 #[link(wasm_import_module = "chronolog_proc")]
@@ -152,6 +151,9 @@ impl Hash {
         last.0[0] = 0x80;
         last.0[7] = (self.blocks * 512).swap_bytes();
         self.own(&[last]);
+        self.bytes()
+    }
+    fn bytes(&self) -> [u8; 32] {
         let mut out = [0; 32];
         for (o, w) in out.chunks_mut(4).zip(self.state.0) {
             o.copy_from_slice(&w.to_be_bytes());
@@ -160,11 +162,51 @@ impl Hash {
     }
 }
 
+/// A message that is put together where it is hashed.
+pub struct Message {
+    blocks: Vec<Block>,
+    len: usize,
+}
+impl Message {
+    /// Of `len` bytes, all zero.
+    pub fn new(len: usize) -> Self {
+        let mut blocks = vec![Block::default(); (len + 9).div_ceil(64)];
+        blocks[len / 64].0[len % 64 / 8] = 0x80 << (len % 8 * 8);
+        if let Some(last) = blocks.last_mut() {
+            last.0[7] = (len as u64 * 8).swap_bytes();
+        }
+        Self { blocks, len }
+    }
+    pub fn of(parts: &[&[u8]]) -> Self {
+        let mut out = Self::new(parts.iter().map(|p| p.len()).sum());
+        let mut at = 0;
+        for p in parts {
+            out.at(at, p.len()).copy_from_slice(p);
+            at += p.len();
+        }
+        out
+    }
+    pub fn at(&mut self, from: usize, n: usize) -> &mut [u8] {
+        must(from.checked_add(n).is_some_and(|to| to <= self.len));
+        // SAFETY: the blocks have at least `len` bytes, one after the other
+        unsafe {
+            core::slice::from_raw_parts_mut(self.blocks.as_mut_ptr().cast::<u8>().add(from), n)
+        }
+    }
+    /// Puts bytes there that the run left, or was given.
+    pub fn take(&mut self, to: usize, space: Space, from: u32, n: u32) {
+        let to = self.at(to, n as usize).as_mut_ptr();
+        // SAFETY: it writes these bytes and no others
+        unsafe { take(space as u32, from, to, n) };
+    }
+    pub fn hash(&self) -> [u8; 32] {
+        let mut hash = Hash::new();
+        hash.own(&self.blocks);
+        hash.bytes()
+    }
+}
+
 /// What a hidden program is known by.
 pub fn commitment(salt: &[u8; 32], module: &[u8; 32], file: &[u8; 32]) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    for part in [COMMITMENT, salt, module, file] {
-        hash.update(part);
-    }
-    hash.finalize().into()
+    Message::of(&[COMMITMENT, salt, module, file]).hash()
 }
