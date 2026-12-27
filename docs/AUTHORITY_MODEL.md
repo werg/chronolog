@@ -71,6 +71,8 @@ so on). Below the cut, grants on ancestors of `T` give those capabilities on `T`
 holding `govern` on `page`. This covers "private machine, only people added here" (`os.login`).
 Lifting a cut gives all of them what it kept back, so it takes `govern` and each of those capabilities on `T`,
 for as long as they were given; program capabilities are excepted, since whoever governs can give those.
+The same holds for whatever else reaches past a cut: a grant to a group that governs, a role that has `govern` beside others, or somebody put into such a group
+takes who has those capabilities behind the cut, and not only above it.
 
 A read restriction without encryption would be a lie, because anyone holding the domain's data
 can read it. So "only people added here can read" needs a private domain (`DomainPrivacy.content`

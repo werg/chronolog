@@ -48,6 +48,7 @@ import {
   subjectsOf,
   sv,
   targetParent,
+  UNNAMED,
   asksForItself,
   standsAlone,
   takesOver,
@@ -4150,12 +4151,34 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     // is a proposal's (`holds` says so), even for a holder
     const gated = regs.quorum === null ? [] : gatedCaps(regs.quorum)
     /** What `subject` holds is taken away, or, with `until`, given on until then (`undominated`). */
+    /**
+     * What is given above a cut reaches past it with `govern` on the page, for as long as `until` says. Whoever gives that has it there: a right on
+     * the page is not enough, which for somebody without `govern` in the same role ends at the cut.
+     */
+    const beyond = (caps: readonly string[], target: string, what: string, until: (cap: string, cut: string) => number): AuthorityRejected | null => {
+      for (const cut of next.cuts) {
+        const up = (t: string): string | null => targetParent(t, name => state.domainOf(name), name => state.hasSettings(name))
+        let above = up(cut)
+        while (above !== null && above !== target) above = up(above)
+        if (above !== null) for (const cap of caps) {
+          const ends = isRuntimeCapability(cap) ? until(cap, cut) : NOT_HELD
+          if (ends < at || (byQuorum && gated.includes(cap))) continue
+          const refused = need(cap, cut, what) ?? (rightUntil(state, me, cap, cut) >= ends ? null : reject(refusal(cap, cut), `${what} needs ${cap} on ${cut} for as long as it is given`))
+          if (refused !== null) return refused
+        }
+      }
+      return null
+    }
     const dominate = (subject: string, what: string, { judged = state, but, until }: { readonly judged?: AuthorityState; readonly but?: ReadonlySet<string> | null; readonly until?: number | undefined } = {}): AuthorityRejected | null => {
       const missing = undominated(judged, me, subject, at, but, until)
       if (missing !== null) return reject(refusal(missing.cap, missing.target), `${what} needs ${missing.cap}${missing.target === PAGE ? '' : ` on ${missing.target}`}${missing.ends ? ' for as long as it is given' : ''}, which ${subject} holds`)
       // What takes a vote takes it wherever they have it, as a grant there would
       if (gated.length > 0) for (const [target, caps] of givenTo(judged, subject, at)) for (const cap of gated) if (caps.has(cap) && but?.has(cap) !== true && canOn(judged, subject, cap, target, at)) {
         const r = need(cap, target, what)
+        if (r !== null) return r
+      }
+      if (next.cuts.size > 0 && canOn(judged, subject, 'govern', PAGE, at)) for (const [target, caps] of givenTo(judged, subject, at)) {
+        const r = beyond([...caps].filter(cap => but?.has(cap) !== true), target, what, (cap, cut) => (canOn(judged, subject, cap, cut, at) ? Math.min(until ?? at, rightUntil(judged, subject, cap, cut)) : NOT_HELD))
         if (r !== null) return r
       }
       return null
@@ -4170,6 +4193,14 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       const verdict = checkGrant(state, me, grant, at, { revoke, lent: lending })
       if (!verdict.ok) return reject(verdict.code === 'AUTHORITY_ROLE_UNKNOWN' ? 'AUTHORITY_MALFORMED' : verdict.code === 'AUTHORITY_UNAUTHORIZED' ? refusal('admit', grant.target) : verdict.code, verdict.reason)
       for (const cap of [...(lending ? [] : ['admit']), ...state.roleCaps(grant.role) ?? []]) if (gated.includes(cap)) { const r = need(cap, grant.target, what); if (r !== null) return r }
+      if (revoke || lending || next.cuts.size === 0) return null
+      const caps = state.roleCaps(grant.role) ?? [], until = grant.untilMs ?? NEVER, governs = grant.target === PAGE && caps.includes('govern')
+      // Somebody passes a cut by a role that governs, and a group by any that it has
+      const group = isSomebody(grant.subject) || grant.subject === INVITEE ? null : grant.subject === SIGNED_IN && grant.target === PAGE ? UNNAMED : grant.subject
+      const held = group === null ? NOT_HELD : cohortUntil(state, group, ['govern'], PAGE)
+      const past = beyond(caps, grant.target, what, () => Math.min(until, Math.max(held, governs ? until : NOT_HELD)))
+      if (past !== null || !governs || group === null) return past
+      for (const [target, had] of givenTo(state, grant.subject, at)) { const r = beyond([...had], target, what, () => until); if (r !== null) return r }
       return null
     }
     /**
@@ -4213,7 +4244,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     const opens = (target: string): AuthorityRejected | null => {
       const open: AuthorityState = { ...state, isCut: t => t !== target && state.isCut(t) }, given = new Map<string, Set<string>>()
       for (const g of next.grants.values()) {
-        const cohort = isSomebody(g.subject) ? directCohort(g.role, g.target) : g.subject, caps = given.get(cohort) ?? new Set()
+        const cohort = isSomebody(g.subject) ? directCohort(g.role, g.target) : g.subject === SIGNED_IN && g.target === PAGE ? UNNAMED : g.subject, caps = given.get(cohort) ?? new Set()
         for (const cap of state.roleCaps(g.role) ?? []) if (isRuntimeCapability(cap)) caps.add(cap)
         given.set(cohort, caps)
       }
@@ -4500,6 +4531,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             const missing = next.roleDefs.get(a.name)?.caps.includes(cap) ? need(cap, PAGE, `a role with ${cap}`) : forGood(cap, `a role with ${cap}`)
             if (missing !== null) return missing
           }
+          const past = a.caps.includes('govern') ? beyond(a.caps, PAGE, `a role with govern and ${a.caps.filter(cap => cap !== 'govern').join(', ')}`, () => NEVER) : null
+          if (past !== null) return past
           next.roleDefs.set(a.name, { name: a.name, label: a.label, caps: [...a.caps].sort() })
           break
         }

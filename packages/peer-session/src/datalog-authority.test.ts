@@ -1911,9 +1911,34 @@ describe('grants, cuts and seals', () => {
     expect(s.can(dan, 'write', vault)).toBe(false)
     expect(s.submit(s.owner, [lift]).ok).toBe(true)
     expect(s.can(dan, 'write', vault)).toBe(true)
+    // What everybody signed in has on the page is kept back too
+    expect(s.submit(s.owner, [revokeGrant(pidOf(dan), 'writer'), { ...lift, inherit: false }]).ok).toBe(true)
+    expect(s.submit(head, [lift])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     // A cut that keeps nothing back from anybody is the head's to lift
-    expect(s.submit(s.owner, [revokeGrant(pidOf(dan), 'writer'), revokeGrant(SIGNED_IN, 'writer')]).ok).toBe(true)
+    expect(s.submit(s.owner, [lift, revokeGrant(SIGNED_IN, 'writer')]).ok).toBe(true)
     expect(s.submit(head, [{ ...lift, inherit: false }, lift]).ok).toBe(true)
+  })
+
+  it('gives past a cut only what whoever gives it has there: by a group that governs, by one role in place of two, or by a role that comes to govern', () => {
+    const s = setup(), [ann, dan] = [createLogIdentity(), createLogIdentity()], vault = 'topic:vault', heads = 'grp:heads'
+    const role = (name: string, ...caps: string[]): AuthorityAssertion => ({ relation: 'role', name, label: name, caps })
+    expect(s.submit(s.owner, [role('gov', 'govern', 'read'), role('both', 'govern', 'read', 'write'), role('pen', 'read', 'write')]).ok).toBe(true)
+    expect(s.submit(s.owner, [...admitAs(ann.id, null, 'acct:ann'), ...admitAs(dan.id, null, 'acct:dan'), grant(account('acct:ann'), 'admin'), grant(heads, 'gov'),
+      { relation: 'target_policy', target: vault, inherit: false }]).ok).toBe(true)
+    const refused = { ok: false, code: 'AUTHORITY_UNAUTHORIZED' }, into: AuthorityAssertion = { relation: 'group_member', group: heads, member: account('acct:dan') }
+    expect(s.submit(ann, [grant(account('acct:dan'), 'writer', vault)])).toMatchObject(refused)
+    // The heads govern, so what they have on the page they have in the vault
+    expect(s.submit(ann, [grant(heads, 'writer')])).toMatchObject(refused)
+    // Ann governs now, and writes on the page: by two roles, and so not in the vault
+    expect(s.submit(s.owner, [grant(account('acct:ann'), 'gov')]).ok).toBe(true)
+    expect(s.can(ann, 'write', vault)).toBe(false)
+    for (const past of [grant(account('acct:dan'), 'both'), role('pen', 'govern', 'read', 'write'), { relation: 'invite' as const, publicKeyHex: createLogIdentity().publicKeyHex, role: 'both', maxUses: 1, expiresAtMs: 5_000 }]) expect(s.submit(ann, [past])).toMatchObject(refused)
+    expect(s.submit(ann, [grant(account('acct:dan'), 'gov')]).ok).toBe(true)
+    // Whom somebody puts into a group gets it there too
+    expect(s.submit(s.owner, [grant(heads, 'writer')]).ok).toBe(true)
+    expect(s.submit(ann, [into])).toMatchObject(refused)
+    expect(s.submit(s.owner, [into]).ok).toBe(true)
+    expect(s.can(dan, 'write', vault)).toBe(true)
   })
 
   it('takes the last role on the page from somebody only for who has what everybody signed in has there', () => {
