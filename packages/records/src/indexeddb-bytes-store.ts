@@ -201,11 +201,12 @@ export class IndexedDbBytesStore implements BytesStore {
     return this.#decodeRead(key, raw)
   }
 
-  #decodeRead(key: string, raw: unknown): Uint8Array | null {
+  /** `lease`: the one it was read under. What another tab may have changed since isn't kept. */
+  #decodeRead(key: string, raw: unknown, lease = this.#releaseLease): Uint8Array | null {
     if (raw === undefined) return null
     if (!(raw instanceof Uint8Array) || raw.length > MAX_RECORD_ENVELOPE_BYTES) throw new Error('INDEXEDDB_VALUE_CORRUPT')
     const value = decodeRecordValueSync(key, raw, 'INDEXEDDB_VALUE_CORRUPT')
-    if (this.#releaseLease === undefined || !this.#cacheable(key)) return value
+    if (lease === undefined || lease !== this.#releaseLease || !this.#cacheable(key)) return value
     this.#cacheValue(key, value)
     return value.slice()
   }
@@ -239,9 +240,9 @@ export class IndexedDbBytesStore implements BytesStore {
     if (captured.length > 128) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
     for (const key of captured) assertRecordKey(key)
     if (captured.length === 0) return Promise.resolve([])
-    return this.#enqueue(async () => {
-      const hasCacheable = this.#readCacheBytes > 0 && captured.some(k => this.#cacheable(k))
-      if (hasCacheable && this.#releaseLease !== undefined) {
+    return this.#beside(async () => {
+      const hasCacheable = this.#readCacheBytes > 0 && captured.some(k => this.#cacheable(k)), lease = this.#releaseLease
+      if (hasCacheable && lease !== undefined) {
         const missingIndices: number[] = []
         const out: (Uint8Array | null)[] = Array.from({ length: captured.length }, () => null)
         for (let i = 0; i < captured.length; i++) {
@@ -262,7 +263,7 @@ export class IndexedDbBytesStore implements BytesStore {
         })
         for (let j = 0; j < missingIndices.length; j++) {
           const idx = missingIndices[j]!
-          out[idx] = this.#decodeRead(captured[idx]!, raw[j])
+          out[idx] = this.#decodeRead(captured[idx]!, raw[j], lease)
         }
         return out
       }
@@ -662,7 +663,7 @@ export class IndexedDbBytesStore implements BytesStore {
   close(): Promise<void> {
     if (this.#closing !== undefined) return this.#closing
     this.#closed = true
-    this.#closing = this.#pending.then(async () => {
+    this.#closing = this.#pending.then(() => Promise.allSettled(this.#reading)).then(async () => {
       this.#releaseLease?.()
       this.#clearCache()
       // Release this tab's changelog cursor so it no longer holds back pruning.
@@ -679,13 +680,27 @@ export class IndexedDbBytesStore implements BytesStore {
   }
 
   #enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const task = this.#afterPending(work)
+    this.#pending = task.then(() => undefined, () => undefined)
+    return task
+  }
+
+  #afterPending<T>(work: () => Promise<T>): Promise<T> {
     if (this.#closed) return Promise.reject(new Error('INDEXEDDB_STORE_CLOSED'))
     if (this.#invalid !== undefined) return Promise.reject(this.#invalid)
-    const task = this.#pending.then(() => {
+    return this.#pending.then(() => {
       if (this.#invalid !== undefined) throw this.#invalid
       return work()
     })
-    this.#pending = task.then(() => undefined, () => undefined)
+  }
+
+  /** The reads under way that nothing waits for but `close`. */
+  readonly #reading = new Set<Promise<unknown>>()
+  /** Read after what was asked before, and side by side with other reads: a thread that is busy gets to each answer late, and thousands of nodes come in many. */
+  #beside<T>(read: () => Promise<T>): Promise<T> {
+    const task = this.#afterPending(read), over = (): void => { this.#reading.delete(task) }
+    this.#reading.add(task)
+    task.then(over, over)
     return task
   }
 

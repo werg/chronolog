@@ -163,6 +163,8 @@ function hashAgainstExpected(expected: string, encoded: Uint8Array, own = false)
   return own ? hashFreshCasNode(encoded) : hashCasNode(encoded)
 }
 
+/** So many of those are under way at once: a store answers one after a round trip, on a thread that has other things to do. */
+const CAS_READS_AT_ONCE = 4
 /** Bytes of nodes that one transaction writes, beyond its first node. */
 const CAS_WRITE_BYTES = 8 * 1024 * 1024
 /** Trees known to be whole that are kept in mind (`isWhole`), 100 bytes each. */
@@ -2136,21 +2138,12 @@ export class ContentAddressedStore {
     for (const partition of partitions) {
       if (remaining.length === 0) break
       const nextRemaining: string[] = []
-      for (let at = 0; at < remaining.length; at += CAS_GET_MANY_CHUNK) {
-        const chunk = remaining.slice(at, at + CAS_GET_MANY_CHUNK)
-        const stored = await readBytesMany(this.#store, chunk.map(h => this.#key(partition, h)))
-        if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
-        const raws = await Promise.all(chunk.map((hash, i) => {
-          const bytes = stored[i] ?? null
-          return bytes === null ? Promise.resolve(null) : this.#readBodyAsync(bytes, partition, hash)
-        }))
-        if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
-        for (let i = 0; i < chunk.length; i++) {
-          const hash = chunk[i]!
-          const raw = raws[i] ?? null
-          if (raw === null) nextRemaining.push(hash)
-          else fetched.push({ hash, partition, raw })
-        }
+      const raws = await this.#readBodies(remaining, partition, epoch, true)
+      if (raws === null) return this.getMany(hashes, allowedPartition, options)
+      for (const [i, hash] of remaining.entries()) {
+        const raw = raws[i] ?? null
+        if (raw === null) nextRemaining.push(hash)
+        else fetched.push({ hash, partition, raw })
       }
       remaining = nextRemaining
     }
@@ -2198,6 +2191,23 @@ export class ContentAddressedStore {
     return this.#readMany(requests, false)
   }
 
+  /** What the store has of `hashes` in `partition`, in their order, `opened` or as it is stored. Null where a sweep came between: to be read again. */
+  async #readBodies(hashes: readonly string[], partition: CasPartition, epoch: bigint, opened: boolean): Promise<readonly (Uint8Array | null)[] | null> {
+    const out = new Array<Uint8Array | null>(hashes.length).fill(null)
+    let next = 0
+    const read = async (): Promise<void> => {
+      while (next < hashes.length && epoch === this.#sweepEpoch) {
+        const at = next, chunk = hashes.slice(at, next += CAS_GET_MANY_CHUNK)
+        const stored = await readBytesMany(this.#store, chunk.map(hash => this.#key(partition, hash)))
+        if (epoch !== this.#sweepEpoch) return
+        const bodies = opened ? await Promise.all(chunk.map(async (hash, i) => stored[i] ? this.#readBodyAsync(stored[i], partition, hash) : null)) : stored
+        for (const [i, body] of bodies.entries()) out[at + i] = body ?? null
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(CAS_READS_AT_ONCE, Math.ceil(hashes.length / CAS_GET_MANY_CHUNK)) }, read))
+    return epoch === this.#sweepEpoch ? out : null
+  }
+
   /** `asStored`: a public node that has to be read comes as it is stored, and unchecked (`getStoredMany`). */
   async #readMany(requests: readonly { readonly hash: string; readonly partition: CasPartition | 'any' }[], asStored: boolean): Promise<(Uint8Array | null)[]> {
     for (const req of requests) assertHashHex(req.hash)
@@ -2226,18 +2236,14 @@ export class ContentAddressedStore {
     for (const [from, found] of [['public', byPublic], ['private', byPrivate]] as const) {
       const hashes = [...new Set(missingIndices.map(i => requests[i]!).filter(({ hash, partition }) => partition === from || (partition === 'any' && !byPublic.has(hash))).map(({ hash }) => hash))]
       const opened = from === 'private' || !asStored
-      for (let at = 0; at < hashes.length; at += CAS_GET_MANY_CHUNK) {
-        const chunk = hashes.slice(at, at + CAS_GET_MANY_CHUNK)
-        const stored = await readBytesMany(this.#store, chunk.map(h => this.#key(from, h)))
-        const raws = opened ? await Promise.all(chunk.map(async (hash, i) => stored[i] ? this.#readBodyAsync(stored[i], from, hash) : null)) : stored
-        if (epoch !== this.#sweepEpoch) return this.#readMany(requests, asStored)
-        chunk.forEach((hash, i) => {
-          const raw = raws[i]
-          if (!raw) return
-          found.set(hash, raw)
-          if (opened) fetched.push({ hash, partition: from, raw })
-        })
-      }
+      const raws = await this.#readBodies(hashes, from, epoch, opened)
+      if (raws === null) return this.#readMany(requests, asStored)
+      hashes.forEach((hash, i) => {
+        const raw = raws[i]
+        if (!raw) return
+        found.set(hash, raw)
+        if (opened) fetched.push({ hash, partition: from, raw })
+      })
     }
     if (fetched.length > 0) {
       await assertCasHashesMatch(fetched)

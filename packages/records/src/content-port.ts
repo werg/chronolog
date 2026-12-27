@@ -19,7 +19,8 @@ interface Fails { readonly contentGive: number; readonly error: string }
 
 /** An answer goes on its way once it has this much: the asker works on it meanwhile, and neither side holds more than one twice. */
 export const CONTENT_ANSWER_BYTES = 4 * 1024 * 1024
-const READ_AT_ONCE = 128
+/** Read together, which the store does side by side. */
+const READ_AT_ONCE = 512
 const KEY = /^cas\/(pub|priv)\/([0-9a-f]{64})$/u
 
 const contentKey = (key: string): { readonly partition: CasPartition; readonly hash: string } | null => {

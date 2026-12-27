@@ -405,6 +405,21 @@ describe('IndexedDbBytesStore', () => {
     } finally { await store.close() }
   })
 
+  it('reads begin without waiting for each other, after the writes asked for before them, and closing waits for them', async () => {
+    const store = await IndexedDbBytesStore.open('side-by-side'), keys = ['a', 'b', 'c'].map(c => casKey(c))
+    const begun = vi.spyOn(FakeDatabase.prototype, 'transaction')
+    const written = store.putMany(keys.map((key, i) => ({ key, value: bytes(i) })))
+    const reads = keys.map(key => store.getMany([key]))
+    await written
+    // Nothing answered yet
+    await Promise.resolve().then(() => undefined)
+    expect(begun.mock.calls.length).toBe(1 + keys.length)
+    const closed = store.close()
+    expect(await Promise.all(reads)).toEqual([[bytes(0)], [bytes(1)], [bytes(2)]])
+    await closed
+    await expect(store.getMany(keys)).rejects.toThrow('INDEXEDDB_STORE_CLOSED')
+  })
+
   it('applies a batch without a condition, any number of changes at once, all or none', async () => {
     const store = await IndexedDbBytesStore.open('batch-without-condition')
     try {
