@@ -5,7 +5,7 @@ use std::{path::Path, time::Instant};
 
 use chronolog_wasi_proof_core::request;
 use chronolog_wasm_native::{lower::open::CHUNK, opened, stated, used};
-use chronolog_wasm_native_checker::{HOLDS, holds_by_files, wire};
+use chronolog_wasm_native_checker::{HOLDS, file_hash, holds_by_files, wire};
 use rand::rng;
 
 const MOST_STEPS: u64 = 1 << 30;
@@ -42,6 +42,11 @@ fn main() {
     let proof = opened::prove(&program, &module, of, MOST_STEPS, MOST_WORDS, rng()).expect("a proof");
     println!("{} shards proved in {:?}", proof.shards.proofs.len(), start.elapsed());
     let hashes = opened::hashes(&program).concat();
+    if let Some(hash) = file_hash(&module) {
+        assert_eq!(hash, hashes[..32], "the hash that a device makes itself");
+        std::fs::create_dir_all(&args[3]).expect("a directory");
+        std::fs::write(Path::new(&args[3]).join("module.bin"), &module).expect("written");
+    }
     let chunks = opened::supply(&proof, &files).expect("a list");
     let bytes = wire::write_opened(&proof);
     let start = Instant::now();

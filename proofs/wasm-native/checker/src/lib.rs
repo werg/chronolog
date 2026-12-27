@@ -73,6 +73,14 @@ pub const REFUSED: u32 = 0;
 pub const HOLDS: u32 = 1;
 pub const MISSING: u32 = 2;
 
+/// The hash of a module's open file, for who has the module.
+pub fn file_hash(module: &[u8]) -> Option<[u8; 32]> {
+    if module.len() > MAX_MODULE_BYTES {
+        return None;
+    }
+    opened::file_of(module).ok().map(|file| opened::hash_of(&file))
+}
+
 /// Whether the program of the first of these files has a run with this name, in which it may start those of the others. `files`: their hashes. `chunks`: what `opened::supply` gives of them.
 pub fn holds_by_files(proof: &[u8], run: &[u8], files: &[u8], chunks: &[u8]) -> u32 {
     let (Ok(run), Some((shards, used))) = (run.try_into(), wire::read_opened(proof)) else {
@@ -175,6 +183,25 @@ pub unsafe extern "C" fn chronolog_zk_verify_module(
         )
     };
     u32::from(holds(proof, run, By::Module(module)))
+}
+
+/// Writes the hash by which [`chronolog_zk_verify_file`] knows this module, 32 bytes, and says 1. 0: it is no module by the rules, or too large to be lowered here.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_file_hash(
+    module: *const u8,
+    module_len: usize,
+    out: *mut u8,
+) -> u32 {
+    if module.is_null() || out.is_null() {
+        return 0;
+    }
+    let Some(hash) = file_hash(unsafe { bytes(module, module_len) }) else {
+        return 0;
+    };
+    unsafe { core::ptr::copy_nonoverlapping(hash.as_ptr(), out, hash.len()) };
+    1
 }
 
 /// By the hashes of files, 32 bytes for each. Another answer than 0 and 1: `chunks` isn't what those hashes name.

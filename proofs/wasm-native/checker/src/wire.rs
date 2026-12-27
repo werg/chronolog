@@ -15,7 +15,8 @@ const NONE: u8 = u8::MAX;
 pub enum With {
     Names = 0,
     System = 1,
-    Files = 2,
+    /// 2, 4 and 5 are those of folded proofs.
+    Files = 3,
 }
 
 /// A proof that names what it used: that comes last.
@@ -66,7 +67,7 @@ fn parts(bytes: &[u8]) -> Option<(With, Shards, &[u8])> {
     let with = match with {
         0 => With::Names,
         1 => With::System,
-        2 => With::Files,
+        3 => With::Files,
         _ => return None,
     };
     let sizes = match kind {
