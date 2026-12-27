@@ -473,6 +473,51 @@ fn a_trap_has_no_proof() {
     }
 }
 
+/// A later segment takes back what an earlier one put into the table: a call to it traps by the reference.
+#[test]
+fn an_entry_that_is_taken_back_is_not_called() {
+    let module = |later: &str| {
+        let items = format!(
+            "(table 2 funcref) (elem (i32.const 0) $number $number) {later} (func $number (result i32) (i32.const 7))"
+        );
+        let body =
+            "(call $put (i64.extend_i32_u (call_indirect (result i32) (i32.const 1))))";
+        wat(&items, body, 8)
+    };
+    agree(&module(""), &[], &[], false);
+    let wasm = module("(elem (i32.const 1) funcref (ref.null func))");
+    assert!(!reference(&wasm, &[], &[]).0.contains("\"exitCode\":0"));
+    let compiled = compile_module(&wasm, 1 << 26, false, TargetArch::PortableIr).unwrap();
+    let program = lower::lower(&compiled).unwrap();
+    assert!(program.run(&lower::input(&[], &[]), 1 << 22).is_err());
+}
+
+/// An entry of a table has 16 bits for its function's type. With more shapes than that the last would pass for the first.
+#[test]
+fn more_types_than_a_table_can_tell_apart_have_no_program() {
+    let module = |others: usize| {
+        let others: String = (0..others)
+            .map(|n| {
+                let one = |i: usize| ["i32", "i64", "f32", "f64"][n >> (2 * i) & 3];
+                let all: Vec<_> = (0..8).map(one).collect();
+                format!("(type (func (param {})))", all.join(" "))
+            })
+            .collect();
+        let text = format!(
+            r#"(module (type $first (func (result i32))) {others} (type $last (func (result i64)))
+              (memory 1) (table 1 funcref) (elem (i32.const 0) $f)
+              (func $f (type $last) (i64.const 7))
+              (func (export "_start") (drop (call_indirect (type $first) (i32.const 0)))))"#
+        );
+        let wasm = wat::parse_str(text).unwrap();
+        compile_module(&wasm, 1 << 26, false, TargetArch::PortableIr).unwrap()
+    };
+    // The last one has the number 65,537; `_start` has one of its own
+    assert!(lower::lower(&module(65_535)).is_err());
+    let few = lower::lower(&module(100)).unwrap();
+    assert!(few.run(&lower::input(&[], &[]), 1 << 22).is_err());
+}
+
 /// Modules that the reference never starts, or whose calls it refuses, aren't lowered.
 #[test]
 fn what_the_reference_does_not_start_has_no_program() {

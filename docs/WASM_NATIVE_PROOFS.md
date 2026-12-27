@@ -53,7 +53,7 @@ Still missing before it can stand where the others do:
 - `src/wide.rs`: what was committed opens. Another array, other leaves, another point, other weights or another value don't.
 - `tests/cheats.rs`, `tests/bus.rs`: rows that a prover could make up, open and hiding.
 
-An independent reading of the code (2026-12-27) and our own found seven ways to prove something false, all closed: a cell with two histories, the end of a space used as a cell, random numbers that didn't depend on what is claimed, impossible lists of arguments, calls without a memory, a table's segment that reaches into the next table, and calls known only by half of their name. Each has a test, but for the last, which the compiler refuses before. The wrapper that hides, the commitment, the rounds of SHA-256, shards and hidden programs weren't part of that reading.
+An independent reading of the code (2026-12-27) and our own found seven ways to prove something false, all closed: a cell with two histories, the end of a space used as a cell, random numbers that didn't depend on what is claimed, impossible lists of arguments, calls without a memory, a table's segment that reaches into the next table, and calls known only by half of their name. Each has a test, but for the last, which the compiler refuses before. A second reading the same day, of the lowering, the bus, the shards, hidden programs and the commitment, found two more, both in tables: an entry that a later segment takes back could still be called, and with more than 65,535 shapes of functions one passed for another. Nobody but us has read the wrapper that hides, the commitment, the rounds of SHA-256, shards and hidden programs.
 
 ## Measured
 

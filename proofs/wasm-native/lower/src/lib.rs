@@ -646,6 +646,9 @@ fn constant(c: &ConstExpr, globals: &[u64]) -> Result<u64, String> {
     })
 }
 
+/// The largest number that a type can have in an entry of a table. None has 0, which is an entry without a function.
+const KINDS: u64 = 0xffff;
+
 struct Lower<'m> {
     m: &'m CompiledModule,
     place: Place,
@@ -861,7 +864,7 @@ impl Lower<'_> {
                 let entry = g.load(at, self.place.table.base() + 8 * first, 8);
                 // line(24) | type(16) | frame(24)
                 let kind = g.shift(Sh::ShrU, true, entry, K(24));
-                let kind = g.alu(Alu::And, true, kind, K(0xffff));
+                let kind = g.alu(Alu::And, true, kind, K(KINDS));
                 let trap = g.trap("a call to another type");
                 g.check(Cc::Eq, kind, K(self.types[type_idx as usize]), trap);
                 // The arguments go where all frames of a table's functions are: as far as their weight says
@@ -2059,7 +2062,11 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         }) as u64
             + 1
     };
-    let types = m.types.iter().map(&mut kind).collect();
+    let types: Vec<u64> = m.types.iter().map(&mut kind).collect();
+    // An entry of a table has 16 bits for it
+    if types.iter().any(|t| *t > KINDS) {
+        return Err("more shapes of functions than a table can tell apart".into());
+    }
     let mut table_len = 0;
     let mut table = |n: u64| {
         table_len += n;
@@ -2173,7 +2180,16 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
             return Err("elements outside of the table".into());
         }
         for (i, f) in e.items.iter().enumerate() {
-            let Some(f) = f else { continue };
+            let at = place.table.base() + 8 * (l.tables[t as usize].0 + at + i as u64);
+            let mut put = |entry: u64| {
+                let bytes = entry.to_le_bytes().into_iter().enumerate();
+                bytes.for_each(|(k, b)| put(at + k as u64, b));
+            };
+            let Some(f) = f else {
+                // It takes back what an earlier segment put there
+                put(0);
+                continue;
+            };
             let type_of = m.func_type_indices[*f as usize] as usize;
             let kind = l.types[type_of];
             let (entry, step) = (entries[l.callee(*f)], l.step(*f));
@@ -2185,13 +2201,11 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
                     out.bridge(entry, step, t.params.len() as Reg, t.results.len() as Reg)
                 })
             };
-            let entry = entry as u64 | kind << 24 | l.table_steps[t as usize] << 40;
-            let at = place.table.base() + 8 * (l.tables[t as usize].0 + at + i as u64);
-            entry
-                .to_le_bytes()
-                .into_iter()
-                .enumerate()
-                .for_each(|(k, b)| put(at + k as u64, b));
+            let far = l.table_steps[t as usize];
+            if far >> 24 != 0 {
+                return Err("a function with too large a frame".into());
+            }
+            put(entry as u64 | kind << 24 | far << 40);
         }
     }
     // Every number of a line has one meaning
