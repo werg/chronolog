@@ -143,6 +143,27 @@ describe('application submissions whose runs are claimed', () => {
     expect(await app.session.publishAttestations()).toBe(0)
   })
 
+  it('a draft runs once on each device, and the entry it becomes runs no more', async context => {
+    const fixture = await setup(context), { app } = fixture, other = await coldWriter(context, fixture)
+    await other.query('process', null)
+    const run = vi.spyOn(wasi, 'executeWasiProcV3')
+    context.onTestFinished(() => { run.mockRestore() })
+    const draft = app.draft({ updates: updates('typed') }), says = (await app.drafts.list())[0]!
+    const seen = await app.drafts.query('process')
+    expect(seen).toMatchObject({ count: 1, text: 'echo\0typed' })
+    expect(run).toHaveBeenCalledTimes(1)
+    const there = await other.session.withDrafts('/', [{ by: app.id, says: { domain: '/', request: draft.operationId, atMs: says.atMs, commands: says.updates, notes: [], expects: [], content: [], family: false } }])
+    expect(await there.query('process', null)).toEqual(seen)
+    expect(run).toHaveBeenCalledTimes(2)
+    const written = await draft.end()
+    expect(await written.materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(await app.query('process', null)).toEqual(seen)
+    await app.sync()
+    await other.sync()
+    expect(await other.query('process', null)).toEqual(seen)
+    expect(run).toHaveBeenCalledTimes(2)
+  })
+
   it('reuses one Wasm execution across a matching explicit simulation and attested submit', async context => {
     const { app } = await setup(context)
     const run = vi.spyOn(wasi, 'executeWasiProcV3')

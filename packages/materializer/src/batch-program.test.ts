@@ -68,7 +68,7 @@ describe('a program', () => {
   it('says what it is', () => {
     expect(program.about).toEqual({
       interfaces: ['fixture/read/1', 'fixture/rows/1'], approves: false,
-      adopts: [{ module: '11'.repeat(32), how: 'same', moves: [] }, { module: '22'.repeat(32), how: 'converts', moves: [] }], amounts: ['money'],
+      adopts: [{ module: '11'.repeat(32), how: 'same', moves: [] }, { module: '22'.repeat(32), how: 'converts', moves: [] }], amounts: ['money'], functions: ['run'], below: [],
     })
   })
 
@@ -463,7 +463,7 @@ describe('following another program', () => {
   const last = (steps: readonly (BatchAdopted | BatchRefused)[]): BatchState => taken(steps.at(-1)!).state!
 
   it('says how, and whether it takes the config', () => {
-    const tables = ['money']
+    const tables = { amounts: ['money'], below: [] }
     expect(program.follows(PUBLIC, from('11'), tables)).toBe('same')
     expect(program.follows(PUBLIC, OLD, tables)).toBe('converts')
     expect(program.follows(PUBLIC, from('33'), tables)).toEqual({ refused: 'module' })
@@ -476,12 +476,12 @@ describe('following another program', () => {
 
     it('is refused if it has a table less and does not say that it moves it', async () => {
       const [forgets, moves] = await Promise.all([load(withTables(WASM, 'funds'), {}, 'c2'.repeat(32)), load(withTables(WASM, 'funds', 'money'), {}, 'c3'.repeat(32))])
-      for (const module of ['11', '22']) expect(forgets.follows(PUBLIC, from(module), ['money'])).toEqual({ refused: 'amounts' })
-      expect(moves.follows(PUBLIC, OLD, ['money'])).toBe('converts')
+      for (const module of ['11', '22']) expect(forgets.follows(PUBLIC, from(module), { amounts: ['money'], below: [] })).toEqual({ refused: 'amounts' })
+      expect(moves.follows(PUBLIC, OLD, { amounts: ['money'], below: [] })).toBe('converts')
       // As its states are it moves nothing
-      expect(moves.follows(PUBLIC, from('11'), ['money'])).toEqual({ refused: 'amounts' })
-      expect(moves.follows(PUBLIC, OLD, ['money', 'fees'])).toEqual({ refused: 'amounts' })
-      expect(program.follows(PUBLIC, OLD, [])).toBe('converts')
+      expect(moves.follows(PUBLIC, from('11'), { amounts: ['money'], below: [] })).toEqual({ refused: 'amounts' })
+      expect(moves.follows(PUBLIC, OLD, { amounts: ['money', 'fees'], below: [] })).toEqual({ refused: 'amounts' })
+      expect(program.follows(PUBLIC, OLD, { amounts: [], below: [] })).toBe('converts')
     })
 
     it('keeps them, renames their table and adds up several, and nothing is lost', async () => {
@@ -1524,6 +1524,19 @@ describe('a judge', () => {
       expect(whole.outcomes.map(o => o.code)).toEqual(codes)
       expect(verdictIn(whole.outcomes[1]!.answer)).toMatchObject({ code: 'accepted' })
       for (const cuts of [[1, 1, 1, 1], [2, 2], [1, 3]]) for (const fresh of [true, false]) expect(recorded(inCuts(home, store.copy(), world, all, cuts, { ...PUBLIC, fresh }))).toEqual(recorded(whole))
+    })
+
+    it('knows of no signature that the step kept quiet about, as its own log did, whoever names that signer here', async () => {
+      const [home, away] = [await load(WASM), await load(WASM, {}, OTHER)], seed = id(9, 1), signature = signMLDSA65Sync(seed, key('yes'))
+      const { store, world } = begin(home, people(5)), by = store.meets(mldsa65PublicKeyFromSeedSync(seed)), hushed = fact(1, unnamed(by, key('yes'), signature))
+      store.programs.set(OTHER, away)
+      const [there] = run(away, world, [hushed], store).outcomes
+      expect(there!.code).toBe('signature')
+      const step = judgeMessage(OTHER, PUBLIC, { topics: [], fact: hushed, evidence: encodeCanonicalCbor([]) })
+      for (const named of [[by], []]) {
+        const [told] = run(home, world, declaring(facts([judged(hexToBytes(OTHER), step, 'p1', ...named)]), OTHER), store).outcomes
+        expect(verdictIn(told!.answer)).toMatchObject({ code: 'signature' })
+      }
     })
 
     it('is none if its content is no program', async () => {

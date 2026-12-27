@@ -1,6 +1,6 @@
 # Everything that is generated from proofs/wasm-native, made anew: the trusted modules, the checker with its pins, the prover of a session and
 # the example proofs, with all tests that take these (tools/build-wasm-native.ts). Push what they are to be made of to the branch
-# `build/wasm-native`. The artifact `wasm-native` holds a patch to apply and commit, also if a test failed:
+# `build/wasm-native`, or to one whose name begins like that. The artifact `wasm-native` holds a patch to apply and commit, also if a test failed:
 #
 #   gh run download <run> -n wasm-native && git apply --index wasm-native.patch
 name: Build of Wasm-native proofs
@@ -8,7 +8,7 @@ name: Build of Wasm-native proofs
 on:
   workflow_dispatch:
   push:
-    branches: [build/wasm-native]
+    branches: ["build/wasm-native*"]
 
 permissions:
   contents: read

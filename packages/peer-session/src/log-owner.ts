@@ -8,9 +8,10 @@
  */
 import type { WriteResult } from '@chronolog/kernel'
 import { branchWrite } from './branch-write.js'
+import type { LogDraft, LogDraftsApi, LogDraftText } from './log-drafts.js'
 import { errorDetails, operationError, SessionError } from './operation-error.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
-import { assertKnownOptions, domainLookup, optionKeys, ROOT_TOPIC, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, domainLookup, optionKeys, ROOT_TOPIC, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { grantsHeld } from './grants-held.js'
 import type { BlobReference } from './content.js'
 import type {
@@ -175,7 +176,7 @@ const READ_METHODS = new Set(['whoSigns', 'snapshot', 'query', 'readView.open', 
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'signals.send', 'signals.subscribe', 'deviceNumbers', 'unsubscribe',
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.state', 'presence.list', 'presence.members', 'peers.list',
-  'exportHistory', 'simulate', 'call.abort',
+  'exportHistory', 'simulate', 'call.abort', 'drafts.list', 'drafts.query', 'drafts.topic', 'drafts.watch',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
   'branch.open', 'branch.submit', 'branch.query', 'branch.topic', 'branch.content.put', 'branch.content.get', 'branch.content.has', 'branch.simulate', 'branch.rebase', 'branch.rollback', 'branch.reset', 'branch.exportCas', 'branch.close', 'branch.destroy',
   'branch.preview.open', 'branch.preview.submit', 'branch.preview.close',
@@ -185,7 +186,7 @@ const READ_METHODS = new Set(['whoSigns', 'snapshot', 'query', 'readView.open', 
   'prefetch', 'prefetch.cancel', 'prefetch.wasi',
 ])
 /** What 'write' may call beyond that. Two plain lists: a bundler leaves them out of a page, which only calls. */
-const WRITE_METHODS = new Set(['submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'network.pause', 'network.resume', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
+const WRITE_METHODS = new Set(['submit', 'draft.open', 'draft.amend', 'draft.end', 'draft.drop', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'network.pause', 'network.resume', 'sqlBranch.merge', 'branch.join', 'branch.publish'])
 
 function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Record<string, string | null> {
   const out: Record<string, string | null> = {}
@@ -259,6 +260,18 @@ function unapproved<T extends object>(submission: T): T {
   return submission
 }
 
+/** Each time a draft changes, or once for several times that nobody waited for. */
+async function* changesOf(drafts: LogDraftsApi, signal: AbortSignal): AsyncGenerator<true> {
+  let changed = false, wake = () => {}
+  const note = () => { changed = true; wake() }, stop = drafts.onChange(note)
+  signal.addEventListener('abort', note, { once: true })
+  try {
+    while (!signal.aborted) {
+      if (changed) { changed = false; yield true } else await new Promise<void>(resolve => { wake = resolve })
+    }
+  } finally { stop() }
+}
+
 /** Serve `session` on `port` until the returned function runs (or the session closes). */
 export function serveLogApplication(
   session: LogApplicationSession,
@@ -295,6 +308,8 @@ export function serveLogApplication(
     })()
     subscriptions.set(subscription, { stop, done })
   }
+  /** The drafts this attachment opened. One whose tab goes away ends like any that nobody changes. */
+  const drafts = new Map<string, LogDraft<LogOperation>>()
   /** Topics this attachment joined (released when it detaches). */
   const joins = new Map<string, number>()
   /** Topic affinity leases this attachment joined (released when it detaches). */
@@ -595,6 +610,20 @@ export function serveLogApplication(
       const made: LogOperation | LogAnswer = await session.submit({ ...unapproved(submission), ...signal })
       return made.stored ? wire(made) : made
     }),
+    // Answers when it has ended. What is done with it meanwhile names it
+    'draft.open': async (text: LogDraftText & { readonly operationId: string }) => {
+      if (drafts.has(text.operationId)) throw new SessionError('DRAFT_OPEN')
+      const draft = session.draft(text)
+      drafts.set(draft.operationId, draft)
+      try { return wire(await draft.ended) } finally { drafts.delete(draft.operationId) }
+    },
+    'draft.amend': (operationId: string, text: LogDraftText) => drafts.get(operationId)?.amend(text) ?? false,
+    'draft.end': (operationId: string) => { drafts.get(operationId)?.end().catch(() => undefined) },
+    'draft.drop': (operationId: string) => { drafts.get(operationId)?.drop() },
+    'drafts.list': () => session.drafts.list(),
+    'drafts.query': (topic: string, input: unknown) => session.drafts.query(topic, input),
+    'drafts.topic': (name: string) => session.drafts.topic(name),
+    'drafts.watch': (subscription: number) => sendEach(subscription, signal => changesOf(session.drafts, signal)),
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
     'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
@@ -874,6 +903,9 @@ export interface RemoteLogApplication extends Omit<PlainCalls, 'results' | 'crea
   submit(submission: LogSubmission): Promise<RemoteLogOperation>
   write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once' | 'authorTimeMs' | 'target' | 'refs' | 'shown'>): Promise<RemoteLogOperation>
   sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>>
+  /** `LogApplicationSession.draft`. Where the owner refuses it, `ended` says so. */
+  draft(draft: LogDraftText & { readonly operationId?: string }): LogDraft<RemoteLogOperation>
+  readonly drafts: LogDraftsApi
   readonly operations: {
     get(operationId: string): Promise<RemoteLogOperation | null>
     retry(operationId: string): Promise<RemoteLogOperation | null>
@@ -1501,6 +1533,32 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       } finally {
         view.release()
       }
+    },
+    draft: ({ operationId = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), ...text }) => {
+      const ended = call<WireOperation | null>('draft.open', { ...text, operationId }).then(operation).catch((error: unknown) => { throw operationError(error, operationId, 'submit') })
+      ended.catch(() => undefined)
+      return {
+        operationId,
+        ended,
+        amend: next => call('draft.amend', operationId, next),
+        end: async () => {
+          call('draft.end', operationId).catch(() => undefined)
+          const made = await ended
+          if (made === null) throw Object.assign(new Error('DRAFT_DROPPED'), { code: 'DRAFT_DROPPED' })
+          return made
+        },
+        drop: () => { call('draft.drop', operationId).catch(() => undefined) },
+      }
+    },
+    drafts: {
+      list: () => call('drafts.list'),
+      query: (topic, input = null) => call('drafts.query', topic, input),
+      topic: name => call('drafts.topic', name),
+      onChange: listener => {
+        const stop = new AbortController()
+        void (async () => { for await (const _ of eachNext(stop.signal, 'drafts.watch')) listener() })().catch(() => undefined)
+        return () => { stop.abort() }
+      },
     },
     operations: {
       get: async operationId => operation(await call('operation.get', operationId)),

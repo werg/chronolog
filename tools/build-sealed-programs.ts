@@ -3,7 +3,8 @@
 // a checker of a proof knows them by their hash.
 //
 //   node tools/build-sealed-programs.ts --check    rebuild and compare with what is committed
-//   node tools/build-sealed-programs.ts --update   rebuild and replace it
+//   node tools/build-sealed-programs.ts --update   rebuild and replace it, and renew the cases that run one (proofs/system/cases.json). The reference has to agree
+//                                                  with those: cargo test --release --features reference --test cases, in proofs/system/core
 //
 // It writes them to packages/peer-session/wasm, and their refs to packages/peer-session/src/sealed-programs.generated.ts.
 // On another system than the bytes are built on (tools/lib/built-on.ts) `--check` compares only the refs with the committed modules, and says so.
@@ -65,6 +66,8 @@ for (const { file, crate, bin, constant, what, features, stack } of PROGRAMS) {
 const generated = join(root, 'packages/peer-session/src/sealed-programs.generated.ts')
 if (mode === '--update') {
   await writeFile(generated, refs)
+  // The shared cases that run one of them name it by its bytes
+  execFileSync(process.execPath, ['--import', 'tsx', 'tools/wasi-process-proof.ts', 'fixtures'], { cwd: root, stdio: 'inherit' })
   if (!builtHere) console.warn(NOT_TO_COMMIT)
 } else if (await readFile(generated, 'utf8').catch(() => '') !== refs) problems.push('sealed-programs.generated.ts has other refs')
 if (problems.length > 0) {

@@ -55,6 +55,7 @@ Next steps:
 - [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restarts and the admission trace.
 - [Building on Chronolog](docs/EXTERNAL_DX.md): the `chronolog` CLI (`npx --package @chronolog/pack chronolog init my-app --template counter`), TypeScript reducer types, npm dependencies and multi-peer tests.
 - [Session API](packages/peer-session/README.md): reads, writes, waits, named commands and queries.
+- [Drafts](docs/DRAFTS.md): what somebody types, seen by the others before it is written.
 
 ## The reservation demo
 

@@ -32,7 +32,7 @@ const result = program.run(context, { topics, sinceMs, facts, bounds }, host)   
 - **The program stores nothing.** The caller stores `nodes` and then records the states and the outcomes, or drops all three.
 - **`each: true` also gives the states after each fact**: of the topics it wrote, and with `trace` of those it only added to as well. It costs more, since
   the nodes in between are made too. A caller that settles by batches does not need it.
-- **A refused fact may change a state.** A ledger takes its fee. Only `program:work_limit` never changes anything.
+- **A refused fact may change a state.** A ledger takes its fee. `program:work_limit` changes nothing but what an `admit` had written before ([Programs below a program](#programs-below-a-program)).
 - **Sign and compare only a state's `root`.** `top` says where this device finds the state. Two devices may have cut the same state into other nodes.
 - **`atMs` is the time that counts.** Where a log orders in batches, that is the time of the batch for all its facts, never the date their author gave
   them. Otherwise an old date would revive what has run out. `sinceMs` is the `atMs` of the fact before the first one, whatever came of it. Time never
@@ -93,6 +93,62 @@ and neither ever stands in the other's place. Whether something may be added the
   makes the amount anew, from nothing. So nobody drops more than they saw. `drop` of a table of amounts needs an empty one. `move` needs no look, since nothing gets lost by it.
 - **Reading.** `list` gives the keys with their marks, and `has` and `size` take any path. `get` gives one amount, never a whole table of them or a whole topic.
 
+## Programs below a program
+
+*The rules are those of `specs/tla/WritePhases.tla`, `SideBySide.tla`, `ProgramTable.tla` and `ProgramNotice.tla`.*
+
+A topic below a batch program can have a program and a state of its own. The program above decides what gets there and what comes out of it, and never writes in its state.
+A ledger holds contracts this way, a contract its parts, and each can be held the same way by whoever stands above it.
+
+```text
+admit    ledger ─► book ─► contract with parts          from the top down, one layer after the other
+run                          ├─ part    ├─ part         each on the state that `admit` left, none hears another
+settle   ledger ◄─ book ◄─ contract with parts          up again, with all that was said below
+```
+
+**A program has up to three functions,** and says in `about` which (`functions`, only `run` where nothing is said). *The runner calls them, and no program calls another.* So a call can always be thrown away and made
+again, for a node that is missing or for a fact that is run ahead.
+
+| Function | It is told | It says |
+|---|---|---|
+| `admit` | the fact; what the one above gave it | no, or yes with what those below are given: one part for `all` of them, one for `each`; and a `note` for its own `settle` |
+| `run` | the fact; what the one above gave it | its outcome, and `up`: what it has to say to the one above |
+| `settle` | the fact, its `note`, and of each below: the topic, the program, the answer and its `up` | its outcome, and its own `up` |
+
+- **Whom a fact asks, and all that comes of it, follows from its bytes.** `bound` names them: `asks: [{ topic, program, fuel, input, uses?, signers?, begins? }]`, in the order of the topics, each once. `input` is the part of the payload
+  that is for that one. `uses` and `signers` are for all that happens below, in the same form as in `bound`, by the names that the one below has for its topics; without `uses` it writes its own topic. *So nobody needs the module of the one below,
+  or the state, to know what a fact may touch and cost.* Whoever writes the entry asks that program for its `bound` and puts the answer in.
+- **Once it runs, a program below is asked for its own `bound` of its `input`,** and held to what the ask said: a use, a signer or an ask beyond it is a no.
+- **The programs asked are content that the entry declares,** as those that are asked for a verdict. So whoever gets the entry can get them, and a name that leads nowhere holds up no log (`program:none`).
+- **Where a program keeps others it says in `about`:** `below: ["book", "deal/*"]`, where `*` is one name. It asks nobody elsewhere, and writes nothing there itself. So a look at the names shows whose state a topic is.
+- **What `admit` wrote stays, always.** What the work and the settlements wrote counts together or not at all. (Where a fact asks nobody, there is no work of others to undo: then what the program wrote counts as it says, also with a no.) A no in `admit` ends the way down after its layer. So whoever makes others compute can be made to pay for it, whatever comes of it.
+  An `admit` that fails or needs more than its fuel has written nothing and says no. In a topic that begins with this fact nothing stays either, since then it has not begun.
+- **One no is enough,** whoever says it. The outcome has the code of whoever said it, and `at`, the topic. What fails or needs more than its own fuel has said no.
+- **`settle` is always called once nobody said no,** also where nobody below was asked. It gets everything at once.
+- **Each runs on the fuel that its own `bound` says.** `fuel` in the ask has to cover that, its asks and what the runner takes for calling it (`boundBelow` gives the sum). With less it is a no, and more changes nothing: so what comes of a program doesn't depend on who asks it. The bound of the fact counts the ask whole, whether it is used or not.
+- **Nobody writes in the state of another.** A topic with a program of its own is written by that one alone. The one above may read it: it names the topic in its `uses`, as any other. In `admit` and `run` it sees what stood there before the one below did anything, in `settle` what that one left. One below reads and writes at its own name and below, and knows no other names. What else it has to know it is given.
+- **Names are put before names.** What stands at `book/deal-7` calls itself the topic with the empty name. Its parts are `x`, `y`. So a program is the same wherever it stands.
+
+**Which program a topic has stands in its own state,** under the empty text, a key that no word of a program takes and no list names: `{ program, config, notice, next? }`. So one witness shows the program with the state, and nowhere is there
+a second table. No row means that nothing began there. Who wants to know what stands below a topic asks the runner of this device, which looks at the rows.
+
+- *A topic begins* by an ask with `begins: { config, notice }`, and only where nothing stands: its row is written if the fact counts. Else the fact is refused (`program:begun`). Without `begins` there has to be a row with this program (`program:other`).
+- *Another program, another config, a shorter notice and the end* are for the one above to say, in `settle`: `changes: [{ topic, from, program?, config?, notice?, end? }]`. It names the topic in its `uses` as `write`, which gives it the row and nothing of the state.
+  Each is announced first, as `next`. The runner takes none whose `from` is earlier than the fact's time and the notice in force (`program:early`). From `from` on it holds without anybody doing anything: whoever asks names the new program. What counts is the
+  time of the fact that asks, never a clock. Another announcement takes the place of the one before and begins the time anew; `{ topic, stays: true }` takes it back; `{ topic, notice }` makes the notice longer at once.
+- *The notice in force* is the smallest of those on the way down from below the topmost program. The end of a topic takes along all below it, and nobody can promise more than what stands above does.
+- *A program that has ended* keeps its row, so its name is never given again, and nothing below it can be asked.
+- *Another program goes on from the state as it is,* if its `about` says that it can (`adopts`, `same`) and it has all of its tables of amounts. The entry that announces it declares both modules. Else it is refused (`program:follows`). *Not in this step:* a conversion below a program.
+
+**A step can be judged at each layer.** `judge` runs the same functions over evidence. Whoever holds a judge for `book` alone can judge what the book and those below made of its `input`, and needs to know nothing of what stands above:
+
+- *The step* has `given`, what the book was given, and `input` as its payload. All names are the book's own. A run with `traceAt: "book"` gives the evidence, the topics and `given`.
+- *Its own topic is among them,* with the row in it: a program or config that didn't stand there at that time gives `none`. So does the step in which it began.
+- *Not judged:* whether one above said no, so that nothing of it counts. The roots after the step say that.
+- This is for a program that the topmost one asks. Of one further below the notice in force and the number of layers depend on those above it.
+
+At most 16 asks in one program's bound, 4 layers, 1 MiB `given`, and 64 KiB for `note` and `up`. *Not in this step:* messages between topics side by side during the work (`now` along arrows), and `later`.
+
 ## In a log
 
 A log runs one under the interpreter `batch`. All topics of the program are bound together:
@@ -118,6 +174,7 @@ await session.query('bank/account/*', { name: 'ledger/read/1', ask })        // 
 | `refusedPrograms` | The bindings in the log whose program couldn't take over, why, and which program goes on instead |
 | `openCandidate` with `after` | What a change would do before anybody carries it out: a copy of the domain that goes on as if these `bind`s and `rebind`s had just been carried out, such as those of a proposal that waits. `simulate` tries commands on it and `query` reads it. `CANDIDATE_BIND_REFUSED` if the program can't take over |
 | `boundOf` | The topics a payload uses, its fuel, and `signers`: whose signatures it holds. `null`: it would be refused with `program:work_limit`. `BATCH_PROGRAM_FAULT`: the module broke the interface, and says how |
+| `boundBelow` | What a program says of an `input` if it stands below the bound one: `fuel`, `uses` and `signers` for the ask |
 | `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers |
 | `batchTopics` | The names of the topics that have something in them |
 | `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
@@ -272,8 +329,12 @@ fact for it. What a program lets others take counts whether they take it or not,
 other there is no verdict, and nobody looks for it. Otherwise one fact that names a module nobody has would stop the log for good. There is no verdict either
 if the content is no program.
 
-The other step's signatures count as the asking fact's: its `bound` has to name their signers. If the other module asks about one that it didn't name, there
-is no verdict, and never the verdict that the signature is wrong.
+**What the other log decided follows from the step alone,** and the asking fact only has to bring what is needed to see it:
+
+- *Signatures:* one by somebody whom the step's own `bound` doesn't name was none there, and is none here. For all others the `bound` of the asking fact has to name the signer too. If it doesn't, there is no verdict, and never the verdict that the signature is wrong.
+- *Programs below:* `content` in the `judge` message says what the step's entry declared, and whoever asks has to check that against the signed entry. A program that isn't in it was refused there (`program:none`), and so it is here.
+  The asking fact has to declare the others too, or there is no verdict. A message without `content` says nothing about it, and there is none either.
+- *Work:* `judgeFuel` is for all the programs of the step together.
 
 The suites of a program that asks play the log themselves: `other.verdict(message, host)` is what a log would have the asking one hear, with every signer taken for named.
 

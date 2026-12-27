@@ -100,6 +100,8 @@ export interface BatchCommand {
 export interface BatchCommandDone {
   readonly code: string
   readonly stage: string
+  /** The topic whose program said no, if it stands below the one that was called. */
+  readonly at?: string
   readonly fuel: number
   readonly answer: Uint8Array
   /** The topics it wrote, as they are after it. */
