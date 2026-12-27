@@ -4,7 +4,7 @@ use chronolog_wasi_proof_core::statement::Invocation;
 use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
 use chronolog_wasm_native::{
     float, lower,
-    machine::{Class, Program, Run, Runs, Stop, chips, floats::*},
+    machine::{Program, Run, Runs, Stop, chips, floats::*},
     stated::{self, Question},
     system::System,
 };
