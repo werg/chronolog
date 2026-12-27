@@ -3,4 +3,4 @@ rustflags = ["-C", "target-cpu=native"]
 
 # A proof takes gigabytes: one test at a time
 [env]
-RUST_TEST_THREADS = "1"
+RUST_TEST_THREADS = { value = "1", force = true }
