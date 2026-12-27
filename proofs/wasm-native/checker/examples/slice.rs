@@ -47,7 +47,7 @@ fn write(dir: &str, with: With, beside: Beside, program: &Program, run: &Run, na
     let shards = stated::prove_run(program, run, true, 1 << 25, rng()).expect("a proof");
     let bytes = wire::write(with, &shards);
     println!("{dir}: {} steps, {} shards, {} bytes", run.steps, shards.proofs.len(), bytes.len());
-    let root = Listed { beside, root: stated::rooted(beside, module).expect("a root") };
+    let root = Listed { beside, root: stated::rooted(beside, module, false).expect("a root") };
     let start = std::time::Instant::now();
     assert!(holds(&bytes, &name, By::Roots(&[root])));
     println!("checked in {:?}", start.elapsed());

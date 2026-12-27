@@ -23,7 +23,7 @@ export const WASI_PROCESS_MAX_RECEIPT_BYTES: Readonly<Record<WasiProcessProofPro
 }
 
 /** The largest program that the checker of `'wasm-native/v1'` takes (`MAX_MODULE_BYTES` in proofs/wasm-native/checker). */
-export const WASM_NATIVE_MAX_MODULE_BYTES = 2 * 1024 * 1024
+export const WASM_NATIVE_MAX_MODULE_BYTES = 1_000_000
 
 const ready: Partial<Record<WasiProcessProofProfile, WasiProcessReceiptVerifier>> = {}
 const loading: Partial<Record<WasiProcessProofProfile, Promise<WasiProcessReceiptVerifier>>> = {}

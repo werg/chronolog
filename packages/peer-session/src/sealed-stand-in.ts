@@ -10,6 +10,7 @@ export const standInVerifier = (real: typeof Verifier): typeof Verifier => {
     verify: ({ receipt, journal, image }: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }) => {
       if (bytesToHex(receipt) !== bytesToHex(standInReceipt(journal, image))) throw new Error('WASI_PROCESS_PROOF_INVALID')
     },
+    root: (): Uint8Array => { throw new Error('WASI_PROCESS_PROOF_MODULE_REFUSED') },
   }
   return { ...real, loadedReceiptVerifier: () => checker, wasiProcessReceiptVerifier: () => Promise.resolve(checker) }
 }

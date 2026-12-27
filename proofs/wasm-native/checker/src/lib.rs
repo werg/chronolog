@@ -15,8 +15,9 @@ use chronolog_wasm_native::{
 };
 use wire::{Read, With};
 
-/// The largest module that is taken.
-pub const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
+/// The largest module that is taken. There is no room to lower a larger one, and that ends the checker anyway, on every device alike, for they all give it the same memory. How much room a module takes hangs on
+/// its code: ordinary programs of 640 KB fit. Whoever has the root of a larger one from a list needs no room for it.
+pub const MAX_MODULE_BYTES: usize = 1_000_000;
 
 /// By whom the run is.
 pub enum By<'a> {
@@ -63,7 +64,7 @@ fn shards_hold(beside: Beside, shards: Shards, run: [u8; 32], by: By) -> bool {
     };
     match by {
         // Of our own modules there are only constants here, so all that is lowered is the caller's
-        By::Module(module) => stated::rooted(beside, module)
+        By::Module(module) => stated::rooted(beside, module, false)
             .is_ok_and(|root| stated::verify_by(&stated::checked_by(beside, &[root]), &proof).is_ok()),
         By::Roots(all) => {
             // Only beside the system there can be others
@@ -236,6 +237,30 @@ pub unsafe extern "C" fn chronolog_zk_verify_roots(
 ) -> u32 {
     let (proof, run, roots) = unsafe { (bytes(proof, proof_len), bytes(run, run_len), bytes(roots, roots_len)) };
     u32::from(wire::read_roots(roots).is_some_and(|roots| holds(proof, run, By::Roots(&roots))))
+}
+
+/// Writes to `to` what [`chronolog_zk_verify_roots`] takes for this module, 35 bytes. `beside`: 1 for a run that only has a name, 2 for one with the system, 3 for a slice; `exceptions`: 1 for a library of programs
+/// with exceptions, else 0. 0 if there are no such proofs of this module.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_root(module: *const u8, module_len: usize, beside: u32, exceptions: u32, to: *mut u8) -> u32 {
+    let beside = match beside {
+        1 => Beside::Nothing,
+        2 => Beside::System,
+        3 => Beside::Slices,
+        _ => return 0,
+    };
+    let module = unsafe { bytes(module, module_len) };
+    if exceptions > 1 || module.len() > MAX_MODULE_BYTES || to.is_null() {
+        return 0;
+    }
+    let Ok(root) = stated::rooted(beside, module, exceptions == 1) else {
+        return 0;
+    };
+    let root = wire::write_root(&Listed { beside, root });
+    unsafe { core::ptr::copy_nonoverlapping(root.as_ptr(), to, root.len()) };
+    1
 }
 
 /// By this module.

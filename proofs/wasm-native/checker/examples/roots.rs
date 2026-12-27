@@ -1,4 +1,4 @@
-//! `roots <nothing|system|slices> <module>...`: for each module its hash and its root beside that, as the checker takes it (`wire::write_root`). A module that no run can begin with, or that has no proof, is named on stderr.
+//! `roots <nothing|system|slices> <module>...`: for each module its hash, whether that root is for programs with exceptions, which only makes a difference for a library, and its root beside that, as the checker takes it (`wire::write_root`). A module that no run can begin with, or that has no proof, is named on stderr.
 //!
 //! This is what a list of the modules of an OS image is made of. Whoever checks by such a list trusts it like the checker itself.
 
@@ -17,9 +17,17 @@ fn main() {
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
     for file in &args[1..] {
         let module = std::fs::read(file).expect("a module");
-        match stated::rooted(beside, &module) {
-            Ok(root) => println!("{} {}", hex(&blob_dag_hash(&module)), hex(&wire::write_root(&Listed { beside, root }))),
-            Err(why) => eprintln!("{file}: {why}"),
+        let of = |exceptions| stated::rooted(beside, &module, exceptions).map(|root| wire::write_root(&Listed { beside, root }));
+        let hash = hex(&blob_dag_hash(&module));
+        match (of(false), of(true)) {
+            (Ok(one), Ok(other)) => {
+                println!("{hash} 0 {}", hex(&one));
+                // Only a library has another
+                if other != one {
+                    println!("{hash} 1 {}", hex(&other));
+                }
+            }
+            (Err(why), _) | (_, Err(why)) => eprintln!("{file}: {why}"),
         }
     }
 }

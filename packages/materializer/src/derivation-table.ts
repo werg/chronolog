@@ -244,7 +244,7 @@ export interface DerivationTableOptions {
   /** Live on-log `chronolog-wasi-sp1-compile-proof/v1` certificates indexed by `DerivationClaimIndex` (merged with `processProofs.compileProofs`). */
   readonly compileProofs?: () => readonly WasiSp1CompileProof[]
   /** Which jet images, words on SP1 builds and compile proofs this replica trusts when it adopts `proofs`. */
-  readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkWords' | 'trustedVkSigners' | 'vkThreshold' | 'compileProofs' | 'trustedVkBindings'>
+  readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkWords' | 'trustedVkSigners' | 'vkThreshold' | 'compileProofs' | 'trustedVkBindings' | 'moduleRoots'>
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
   readonly onProofRejected?: (drvHash: string, error: unknown) => void
   /**

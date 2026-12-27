@@ -4,6 +4,7 @@ import type { EntryStatement } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, deflateRawDeterministic, putBlobDag, readBlobDag, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
+import { type ModuleRoots, moduleRoots, type RunModule } from './module-roots.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_MAX_RECEIPT_BYTES, WASI_PROCESS_VERIFIER_MEMORY, WASM_NATIVE_MAX_MODULE_BYTES, type WasiProcessProofProfile } from './wasi-process-verifier.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
@@ -125,8 +126,11 @@ export type WasiProcessEngine =
   /** A translated program. Its image names the program and its memory, so the run has to open both. */
   | { readonly profile: 'risc0-wasi/v1'; readonly engine: 'jet'; readonly image: string; readonly jet: WasiProcessJetBuild }
   | { readonly profile: 'sp1-rv64-wasi/v1'; readonly engine: 'aot'; readonly image: string; readonly sp1: WasiProcessSp1Build }
-  /** Our own proof of a program that all may know. `image`: its hash, which the run has to open. The checker reads the program and works out by itself what a proof of it has to say. */
-  | { readonly profile: 'wasm-native/v1'; readonly engine: 'program'; readonly image: string }
+  /**
+   * Our own proof of a program that all may know. `image`: its hash, which the run has to open. The checker goes by the program's root, which it makes itself or has from a list (`moduleRoots`).
+   * `modules`: of a run with files or other programs, those that it knows beside the program, in the order of their places in the proof. One too many changes nothing, and with one missing there is no proof.
+   */
+  | { readonly profile: 'wasm-native/v1'; readonly engine: 'program'; readonly image: string; readonly modules?: readonly RunModule[] }
   /**
    * The same of a program that stays hidden. `image`: what it is known by. That this is of a real module, and of the one that the run names, is another proof (`verify_translation`), so whoever checks the
    * run has to have it already (`trustedJetImages`).
@@ -179,7 +183,7 @@ async function bundled(cas: ContentAddressedStore, refs: Iterable<string>): Prom
 }
 /** A certificate with the blobs it names (base64), for `zk verify`, which checks every blob against its reference. */
 export async function wasiProcessProofBundle(cas: ContentAddressedStore, certificate: WasiProcessProof): Promise<{ readonly certificate: WasiProcessProof; readonly blobs: Readonly<Record<string, string>> }> {
-  return { certificate, blobs: await bundled(cas, [certificate.proof.receiptRef, certificate.runRef, ...(certificate.proof.engine === 'program' ? [casRef(certificate.proof.image)] : [])]) }
+  return { certificate, blobs: await bundled(cas, [certificate.proof.receiptRef, certificate.runRef, ...(certificate.proof.engine === 'program' ? [casRef(certificate.proof.image), ...(certificate.proof.modules ?? []).map(m => m.module)] : [])]) }
 }
 
 /** Put a proof's blobs and build its certificate. `open`: see `showWasiProcessRun`; the owner of a hidden run says which. */
@@ -224,12 +228,23 @@ function isOf(image: string, run: HandedRun): void {
   const program = run.open.program?.bytes
   if (program === undefined || !HEX64.test(image) || bytesToHex(program) !== image) throw new Error('WASI_PROCESS_IMAGE_MISMATCH')
 }
+/** So many modules a run can know (`MOST_MODULES` in proofs/wasm-native). */
+const MOST_RUN_MODULES = 510
+/** What a proof of a program that all may know is checked against: roots, or the program itself for one that is folded. Which it is stands behind the form's name (`With` in proofs/wasm-native/checker/src/wire.rs). */
+async function byModules(cas: ContentAddressedStore, receipt: Uint8Array, modules: readonly RunModule[], roots: ModuleRoots | undefined, fuel: FuelMeter): Promise<{ readonly module: Uint8Array } | { readonly roots: Uint8Array }> {
+  const [first, ...others] = modules, system = receipt[15] === 1
+  if (!system && others.length > 0) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  if (!system && receipt[15] !== 0) return { module: await readProofBlob(cas, first!.module, WASM_NATIVE_MAX_MODULE_BYTES, fuel) }
+  return { roots: await moduleRoots(cas, modules, system ? 2 : 1, { ...(roots === undefined ? {} : { roots }), fuel }) }
+}
 /** What a receipt is checked against, once the caller trusts it for this run. Nothing: the verifier's own image. */
-async function trustedImage(cas: ContentAddressedStore, by: WasiProcessEngine, run: HandedRun, options: Omit<WasiProcessProofOptions, 'verifiedBatches'>, fuel: FuelMeter): Promise<{ readonly image?: Uint8Array; readonly module?: Uint8Array }> {
+async function trustedImage(cas: ContentAddressedStore, by: WasiProcessEngine, run: HandedRun, options: Omit<WasiProcessProofOptions, 'verifiedBatches'>, fuel: FuelMeter): Promise<{ readonly image?: Uint8Array; readonly modules?: readonly RunModule[] }> {
   if (by.profile === 'wasm-native/v1') {
     if (by.engine === 'program') {
       isOf(by.image, run)
-      return { module: await readProofBlob(cas, casRef(by.image), WASM_NATIVE_MAX_MODULE_BYTES, fuel) }
+      const others: unknown = by.modules ?? []
+      if (!Array.isArray(others) || others.length >= MOST_RUN_MODULES || !others.every(m => isRecord(m) && typeof m.module === 'string' && CAS_REF_RE.test(m.module) && ['undefined', 'boolean'].includes(typeof m.exceptions))) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+      return { modules: [{ module: casRef(by.image) }, ...others as readonly RunModule[]] }
     }
     if (by.engine !== 'hidden-program') throw new Error('WASI_PROCESS_PROOF_FORMAT')
     if (options.trustedJetImages?.has(by.image) !== true || !HEX64.test(by.image)) throw new Error('WASI_PROCESS_JET_UNTRUSTED')
@@ -269,7 +284,7 @@ export interface VerifyWasiProcessProofOptions extends Omit<WasiProcessProofOpti
 }
 const VERIFY_WASI_PROCESS_RECEIPT_OPTIONS = optionKeys<VerifyWasiProcessReceiptOptions>()(['fuel', 'profile'])
 const VERIFY_WASI_PROCESS_PROOF_OPTIONS = optionKeys<VerifyWasiProcessProofOptions>()([
-  'fuel', 'trustedJetImages', 'vkWords', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings', 'expect', 'place',
+  'fuel', 'trustedJetImages', 'vkWords', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings', 'moduleRoots', 'expect', 'place',
 ])
 
 /**
@@ -308,10 +323,11 @@ export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: 
   if (options.expect !== undefined && !Object.entries(options.expect).every(([field, bytes]) => (RUN_FIELDS as readonly string[]).includes(field) && bytes instanceof Uint8Array)) throw new Error('WASI_PROCESS_EXPECT_INVALID')
   if (options.expect !== undefined && !has(run, options.expect)) throw new Error('WASI_PROCESS_RUN_MISMATCH')
   if (proof.by !== undefined && (profile !== 'risc0-wasi/v1' || proof.by !== WASI_PROCESS_REFERENCE_IMAGE_ID)) throw new Error('WASI_PROCESS_REFERENCE_MISMATCH')
-  const against = await trustedImage(cas, proof.proof, run, options, fuel)
+  const { modules, ...image } = await trustedImage(cas, proof.proof, run, options, fuel)
   // Bindings first (cheap); the metered receipt check last
   const receipt = await readProofBlob(cas, proof.proof.receiptRef, WASI_PROCESS_MAX_RECEIPT_BYTES[profile], fuel)
   const journal = runJournal(run.run, proof.by === undefined ? undefined : hexToBytes(proof.by))
+  const against = modules === undefined ? image : await byModules(cas, receipt, modules, options.moduleRoots, fuel)
   await verifyWasiProcessReceipt({ receipt, journal, ...against }, { profile, fuel })
   return { run, open, hiding: WASI_PROCESS_PROOF_HIDING[profile] }
 }
@@ -322,13 +338,11 @@ export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: 
  * (already trusted) jet / SP1 Mode B verifying key image.
  */
 export async function verifyWasiProcessReceipt(
-  input: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array; readonly module?: Uint8Array },
+  input: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array; readonly module?: Uint8Array; readonly roots?: Uint8Array },
   options: VerifyWasiProcessReceiptOptions = {},
 ): Promise<void> {
   assertKnownOptions(options, VERIFY_WASI_PROCESS_RECEIPT_OPTIONS, 'verifyWasiProcessReceipt')
   const profile = options.profile ?? 'risc0-wasi/v1'
-  // `With::System` in proofs/wasm-native/checker/src/wire.rs
-  if (profile === 'wasm-native/v1' && input.receipt[15] === 1) throw new Error('WASI_PROCESS_PROOF_WITH_FILES: no device checks proofs of runs with files yet')
   const verifier = await wasiProcessReceiptVerifier(profile)
   verifier.verify(input, {
     ...(options.fuel === undefined ? {} : { fuel: options.fuel }),
@@ -514,6 +528,8 @@ export interface WasiProcessProofOptions {
   readonly compileProofs?: readonly WasiSp1CompileProof[]
   /** Trusted `stampedElfSha256 -> vkHash` bindings (e.g., from local `wasi-sp1-prover vk` or verified VK setup). */
   readonly trustedVkBindings?: ReadonlyMap<string, string>
+  /** Roots of modules, for our own proofs (`parseModuleRoots`): of those that the checker has no room to lower itself. Trusted like the checker. */
+  readonly moduleRoots?: ModuleRoots
   readonly fuel?: FuelMeter
   /** Optional per-table cache of already-verified recursive batch STARK receipts (`receiptRef:batchJournalRef:aggregatorVk -> statement`). */
   readonly verifiedBatches?: Map<string, WasiProcessBatchStatement>
