@@ -28,6 +28,8 @@ A proof counts if the run is by `program`, ended well, and was made **for this t
 the head has moved on, or the notes have their marks. For `advance` the head has to be the one the run began with (`private-state:stale`). For `spend` any root that the topic ever had will do, since a proof takes
 minutes and others go on meanwhile.
 
+The program can be hidden as well, and be held to axioms that everybody sees: [HIDDEN_CODE.md](HIDDEN_CODE.md#axioms-of-a-hidden-programs-runs).
+
 A program of one's own imports `sealedRun`, `advance` and `spend` from `chronolog/private-state` and decides what follows from what a run says, for example that `taken` is paid out in another topic (`applies`).
 
 ## Without a proof

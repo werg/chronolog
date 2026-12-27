@@ -1,0 +1,109 @@
+/** Axioms of runs by a hidden program (docs/HIDDEN_CODE.md). The hidden one here does whatever it is asked, so nothing but the axioms holds it back. */
+import binaryen from 'binaryen'
+import { utf8 } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
+import { describe, expect, it } from 'vitest'
+import { openWasiProcessFields, readWasiProcessOpenings } from '../../materializer/src/wasi-process-proof.js'
+import { privateHead } from './private-state.js'
+import { ANN, BEN, CHECKER, h, topicOf } from './private-state-fixture.js'
+import { privateAxiomsArgs, privateCode, privateJson, readRunAxioms, type RunAxiom, RUN_AXIOMS_READS, runAxiomsArgs, runAxiomsInput } from './run-axioms.js'
+import { PRIVATE_BALANCE_REF } from './sealed-programs.generated.js'
+
+/** Prints what stands between `{"asks":` and `,` before the first line's end: the next state and what it says, as they were asked for. */
+const obeys = (mark = '') => binaryen.parseText(`(module
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1) (data (i32.const 32) "${mark}")
+  (func (export "_start") (local $at i32)
+    (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 60000)) (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (local.set $at (i32.const 64))
+    (loop $on (local.set $at (i32.add (local.get $at) (i32.const 1))) (br_if $on (i32.ne (i32.load8_u (local.get $at)) (i32.const 10))))
+    (i32.store (i32.const 0) (i32.const 72)) (i32.store (i32.const 4) (i32.sub (local.get $at) (i32.const 73))) (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`).emitBinary()
+const asks = (state: JsonValue, next: JsonValue, says: JsonValue = null) => utf8(`{"asks":${JSON.stringify({ state: next, says })},\n"state":${JSON.stringify(state)}}`)
+
+const AXIOMS: readonly RunAxiom[] = [
+  ['between', ['output', 'state', 'accounts', '*'], 0, null],
+  ['sum', [['output', 'state', 'accounts', '*'], ['output', 'says', 'fee']], '=', [['input', 'state', 'accounts', '*']]],
+  ['between', ['output', 'says', 'fee'], 0, 10],
+  ['changes', ['input', 'state'], ['output', 'state'], ['accounts']],
+  ['same', ['words', 'fee'], ['output', 'says', 'fee']],
+]
+const first = { accounts: { ann: '70', ben: '30' }, rule: 'x' }, key = (n: number) => h(0x100 + n), codeKey = h(0xc0de)
+
+/** A topic whose program and state are hidden, and a step in it. */
+async function hiddenTopic(axioms = AXIOMS) {
+  const draft = await topicOf('run-axioms', {}), { values } = await draft.prove(asks(first, first), { module: await draft.put(obeys()), args: ['x'], opens: [] })
+  const code = privateCode(codeKey, values), t = await topicOf('run-axioms', { head: privateHead(key(0), privateJson(first)) }, 'purse', undefined, { checker: CHECKER, code, axioms: axioms as unknown as JsonValue })
+  const module = await t.put(obeys()), other = await t.put(obeys('another'))
+  let at = 0
+  const step = async (from: JsonValue, to: JsonValue, says: JsonValue, o: { module?: string; words?: JsonValue; author?: string; args?: readonly string[]; axioms?: readonly RunAxiom[] } = {}) => {
+    const words = o.words ?? says, author = o.author ?? ANN
+    const hidden = await t.prove(asks(from, to, says), { module: o.module ?? module, args: o.args ?? ['x'], opens: [] })
+    const openings = openWasiProcessFields(hidden.salt, hidden.values, RUN_AXIOMS_READS)
+    const said = await t.prove(runAxiomsInput({ journal: hidden.journal, openings }, { key: key(at), nextKey: key(at + 1), codeKey }), { author, args: privateAxiomsArgs(o.axioms ?? axioms, { author, says: words }) })
+    return { why: said.why, fuel: said.fuel, sends: { proof: said.proof, run: hidden.proof, says: words } }
+  }
+  const send = async (sends: JsonValue, author = ANN) => { const code = await t.send('advance', sends, author); if (code === 'ok') at++; return code }
+  return { t, step, send, other }
+}
+const after = (ann: string, ben: string, rule = 'x') => ({ accounts: { ann, ben }, rule })
+
+describe('a topic whose program and state nobody sees', () => {
+  it('moves on by the hidden program as long as the axioms hold, and shows neither', async () => {
+    const { t, step, send } = await hiddenTopic(), one = await step(first, after('20', '75'), { fee: 5 })
+    expect([one.why, await send(one.sends)]).toEqual([null, 'ok'])
+    expect(one.fuel).toBeLessThan(10_000_000)
+    expect(t.state()).toEqual({ head: privateHead(key(1), privateJson(after('20', '75'))), steps: 1, says: { fee: 5 } })
+    expect(await send(one.sends)).toBe('private-state:stale')
+    expect(await send((await step(after('20', '75'), after('0', '95'), { fee: 0 })).sends)).toBe('ok')
+    expect(t.state().steps).toBe(2)
+  }, 60_000)
+
+  it('gets no proof of a step that an axiom doesn\'t hold of', async () => {
+    const { step } = await hiddenTopic(), no = async (to: JsonValue, says: JsonValue, o = {}) => (await step(first, to, says, o)).why
+    expect(await no(after('70', '31'), { fee: 0 })).toBe('run-axioms:axiom')
+    expect(await no(after('-10', '110'), { fee: 0 })).toBe('run-axioms:axiom')
+    expect(await no(after('50', '30'), { fee: 20 })).toBe('run-axioms:axiom')
+    expect(await no(after('70', '30', 'y'), { fee: 0 })).toBe('run-axioms:axiom')
+    expect(await no(after('65', '30'), { fee: 5 }, { words: { fee: 4 } })).toBe('run-axioms:axiom')
+    // What isn't there, isn't a whole number, or isn't known holds nothing
+    expect(await no({ rule: 'x' }, { fee: 0 })).toBe('run-axioms:axiom')
+    expect(await no(after('70.0', '30'), { fee: 0 })).toBe('run-axioms:axiom')
+    expect(await no(after('70', '30'), {})).toBe('run-axioms:axiom')
+    expect(await no(first, { fee: 0 }, { axioms: [['fine']] })).toBe('run-axioms:axiom')
+    expect(await no(first, { fee: 0 }, { axioms: [] })).toBe('run-axioms:axiom')
+  }, 60_000)
+
+  it('takes no step by another program, or by the same one given something else, or with other axioms, another run or another author', async () => {
+    const { t, step, send, other } = await hiddenTopic(), good = await step(first, after('20', '75'), { fee: 5 })
+    expect(await send((await step(first, after('20', '75'), { fee: 5 }, { module: other })).sends)).toBe('private-state:code')
+    expect(await send((await step(first, after('20', '75'), { fee: 5 }, { args: ['x', 'y'] })).sends)).toBe('private-state:code')
+    expect(await send((await step(first, after('70', '31'), { fee: 0 }, { axioms: [['same', ['output', 'says', 'fee'], ['words', 'fee']]] })).sends)).toBe('private-state:args')
+    expect(await send(good.sends, BEN)).toBe('private-state:args')
+    const again = await step(first, after('20', '75'), { fee: 5 })
+    expect(await send({ ...good.sends, run: again.sends.run })).toBe('private-state:run')
+    expect(await send({ proof: good.sends.proof, says: good.sends.says })).toBe('private-state:run')
+    expect(t.state()).toEqual({ head: privateHead(key(0), privateJson(first)) })
+    // A hidden program without axioms, or axioms without its code
+    for (const config of [{ checker: CHECKER, code: h(1) }, { checker: CHECKER, axioms: [] }, { members: [ANN], needs: 1, code: h(1), axioms: [] }]) {
+      expect(await (await topicOf('run-axioms', {}, 'purse', undefined, config)).send('advance', good.sends)).toBe('private-state:config')
+    }
+  }, 60_000)
+})
+
+it('axioms are said of one run to whoever asks, without a topic', async () => {
+  const t = await topicOf('run-axioms', {}), axioms: readonly RunAxiom[] = [['in', ['output', 'says'], ['yes', 'no']], ['same', ['reads', 'pure'], ['input', 'state']]]
+  const hidden = await t.prove(asks(true, null, 'yes'), { module: await t.put(obeys()), args: ['x'], opens: [] })
+  const run = { journal: hidden.journal, openings: openWasiProcessFields(hidden.salt, hidden.values, ['input', 'stdout', 'outcome', 'reads']) }
+  const said = await t.prove(runAxiomsInput(run), { args: runAxiomsArgs(axioms) })
+  expect(said.why).toBe(null)
+  const opened = readWasiProcessOpenings(JSON.parse(said.journal) as never, openWasiProcessFields(said.salt, said.values, ['args', 'module', 'outcome', 'stdout']))
+  expect(readRunAxioms(opened, { axioms, journal: hidden.journal })).toBe('yes')
+  expect(() => readRunAxioms(opened, { axioms, journal: said.journal })).toThrow('RUN_AXIOMS_RUN')
+  expect(() => readRunAxioms(opened, { axioms: axioms.slice(1), journal: hidden.journal })).toThrow('RUN_AXIOMS_OTHERS')
+  expect(() => readRunAxioms({ ...opened, module: utf8(JSON.stringify(PRIVATE_BALANCE_REF)) }, { axioms, journal: hidden.journal })).toThrow('RUN_AXIOMS_PROGRAM')
+  // Something that the journal doesn't commit, and an axiom about what isn't opened
+  const changed = run.openings.map(o => (o.field === 'input' ? { ...o, valueBase64: btoa('{"state":true}') } : o))
+  expect((await t.prove(runAxiomsInput({ ...run, openings: changed }), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:run')
+  expect((await t.prove(runAxiomsInput({ ...run, openings: run.openings.filter(o => o.field !== 'reads') }), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:axiom')
+}, 60_000)

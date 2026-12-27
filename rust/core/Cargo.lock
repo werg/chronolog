@@ -78,6 +78,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-run-axioms"
+version = "0.1.0"
+dependencies = [
+ "chronolog-sealed-guest",
+ "sha2",
+]
+
+[[package]]
 name = "chronolog-sealed-guest"
 version = "0.1.0"
 dependencies = [

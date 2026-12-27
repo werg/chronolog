@@ -70,8 +70,9 @@ export function notePath(sha256: Sha256Hex, notes: readonly string[], place: num
 
 /** What a proof for a topic is made for: it is worth nothing in another one. The text is hashed. */
 export const privateStatePurpose = (log: string, topic: string): string => JSON.stringify(['chronolog/private-state/v1', log, topic])
-/** The arguments of the run. `author`: the id of their key. Its proof opens them, so nobody else can hand it in, and it counts for these public words only. `says`: canonical JSON. */
-export const privateStateArgs = (author: string, says: string): readonly string[] => ['private-state', author, says]
+/** The arguments of the run. `author`: the id of their key. Its proof opens them, so nobody else can hand it in, and it counts for these public words only. `says`: canonical JSON.
+ * `axioms`, canonical JSON too, if the topic's program is hidden and `run-axioms` answers for its runs. */
+export const privateStateArgs = (author: string, says: string, axioms?: string): readonly string[] => ['private-state', author, says, ...(axioms === undefined ? [] : [axioms])]
 
 const BASE64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 function fromBase64(text: string): Uint8Array {

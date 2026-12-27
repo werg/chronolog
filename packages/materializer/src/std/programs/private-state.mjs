@@ -9,6 +9,8 @@ import { addNote, NO_NOTES, openSealedJournal, PRIVATE_STATE_FORMAT, privateStat
  *
  * Config: `program`, the module whose runs count; `checker`, the descriptor of `zk` (in `derive.descriptors` too); `image`, the image of the program's
  * translation if proofs may be made with it. `adds`, the capability (`administrator`, `publisher` …) whose holders put in notes without a proof.
+ * `code` and `axioms`, if the program is hidden (docs/HIDDEN_CODE.md): `program` is `run-axioms` then, and each step has the proof of the hidden run beside the one that
+ * the axioms hold of it.
  * In place of `checker`, `members` and `needs`: a run waits until so many of these people ran it too and sent `vouch`. That is no proof: they see the state, and are believed.
  * A program of one's own imports `sealedRun`, `advance` and `spend`, and decides what follows from what a run says.
  */
@@ -32,13 +34,13 @@ function proven(bundle, purpose, checker, image) {
     inputs: { args: ['zk', 'verify', '-', '--json', '--purpose', purpose, ...(image === undefined ? [] : ['--jet-image', image])], stdin: bundle, timeMs: 0, intentId: 'private-state' },
     context: {},
   });
-  return run.rejected || run.exitCode !== 0 ? no('proof', String(run.rejected ?? run.stderr).slice(0, 200)) : { opened: JSON.parse(run.stdout ?? '').opened };
+  return run.rejected || run.exitCode !== 0 ? no('proof', String(run.rejected ?? run.stderr).slice(0, 200)) : { ok: true, ...JSON.parse(run.stdout ?? '') };
 }
 /** What a run said, if it is by the topic's program, for this author and these words, and ended well. */
-function saidIn(opened, program, author, says) {
+function saidIn(opened, program, author, says, axioms) {
   const has = (field, value) => opened[field] === value;
   if (!has('module', JSON.stringify(program))) return no('program', 'the run is by another program, or does not say by which');
-  if (!has('args', JSON.stringify(privateStateArgs(author, canonicalJson(says))))) return no('args', 'the run is by somebody else, or for other words');
+  if (!has('args', JSON.stringify(privateStateArgs(author, canonicalJson(says), axioms === undefined ? undefined : canonicalJson(axioms))))) return no('args', 'the run is by somebody else, or for other words');
   if (!has('outcome', '{"exitCode":0,"outcome":"exit"}') || typeof opened.stdout !== 'string') return no('refused', 'the program refused, or the run does not show what it said');
   const said = JSON.parse(opened.stdout);
   return said.format === PRIVATE_STATE_FORMAT ? { ok: true, said } : no('program', 'the program keeps no private state');
@@ -50,20 +52,27 @@ function bundleOf(ref) {
 }
 
 /** What the program said in the run that `proof` names, or a refusal. The proof has to be for this topic, by this author, and for these public words. */
-export function sealedRun(tx, ctx, { proof, says = null }) {
-  const { program, checker, image } = ctx.config ?? {};
+export function sealedRun(tx, ctx, { proof, run, says = null }) {
+  const { program, checker, image, code, axioms } = ctx.config ?? {}, hidden = code !== undefined || axioms !== undefined;
   if (typeof program !== 'string' || typeof checker !== 'string') return no('config', 'the config names no `program` or `checker`');
+  if (hidden && (!HASH.test(code) || !Array.isArray(axioms))) return no('config', 'a hidden program has its `code` and its `axioms`');
   const bundle = bundleOf(proof);
   if (bundle === null) return no('proof', 'the command names no proof, or one that is too large');
   const shown = proven(bundle, purposeOf(tx), checker, image);
-  return shown.ok === false ? shown : saidIn(shown.opened, program, tx.author, says);
+  if (!shown.ok) return shown;
+  const { ok, said, ...why } = saidIn(shown.opened, program, tx.author, says, axioms);
+  if (!ok || !hidden) return { ok, said, ...why };
+  if (said.code !== code) return no('code', 'the run is by another hidden program than the topic\'s');
+  // The proof of the hidden program's own run. By the reference image alone: another one names the program
+  const hiddenRun = bundleOf(run), made = hiddenRun === null ? no('run', 'the command names no `run`, the proof of the hidden program\'s own run') : proven(hiddenRun, purposeOf(tx), checker);
+  return !made.ok ? made : made.journal === said.run ? { ok, said } : no('run', 'the axioms are said to hold of another run');
 }
 
 /** Whether the topic goes by its members: null if by proofs, else who they are and how many it takes. */
 function vouching(ctx) {
-  const { checker, members, needs } = ctx.config ?? {};
+  const { checker, members, needs, code, axioms } = ctx.config ?? {};
   if (members === undefined) return { ok: true, members: null };
-  if (checker !== undefined || !Array.isArray(members) || !Number.isSafeInteger(needs) || needs < 1 || needs > new Set(members).size) return no('config', 'a topic has a `checker`, or `members` and how many of them it `needs`');
+  if (checker !== undefined || code !== undefined || axioms !== undefined || !Array.isArray(members) || !Number.isSafeInteger(needs) || needs < 1 || needs > new Set(members).size) return no('config', 'a topic has a `checker`, or `members` and how many of them it `needs`');
   return { ok: true, members, needs };
 }
 /** A run waits for the members' word. Each author has one that waits; another takes its place, and nobody has vouched for that one yet. */
@@ -150,7 +159,7 @@ export default {
   },
   describe: () => ({
     commands: [
-      { name: 'advance', description: 'Move the state on by a proven run. `proof`: a sealed proof as a blob (`run`, a sealed run without a proof, where members vouch). `says`: the public words it was made for.', input: { type: 'object' } },
+      { name: 'advance', description: 'Move the state on by a proven run. `proof`: a sealed proof as a blob (`run`, a sealed run without a proof, where members vouch). `says`: the public words it was made for. `run`: the proof of the hidden program\'s run, where the program is hidden.', input: { type: 'object' } },
       { name: 'spend', description: 'Spend notes and make others by a proven run. Nobody sees which were spent.', input: { type: 'object' } },
       { name: 'vouch', description: 'Where the topic goes by its members: say that you ran it too. `author`: whose run waits. `run`: SHA-256 of the journal that came out for you.', input: { type: 'object', required: ['author', 'run'] } },
       { name: 'add', description: 'Put in notes without a proof.', input: { type: 'object', required: ['notes'] } },

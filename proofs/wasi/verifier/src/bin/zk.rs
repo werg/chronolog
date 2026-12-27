@@ -200,14 +200,14 @@ fn verify_sealed(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
     if !check_risc0_receipt(&receipt, &journal, image, args.iter().any(|a| a == "--portable")) {
         return fail("receipt does not verify");
     }
-    // One line for a program: each field that is opened, as the text that was committed
+    // One line for a program: which run it is, and each field that is opened, as the text that was committed
     if args.iter().any(|a| a == "--json") {
         let mut fields = serde_json::Map::new();
         for (field, value) in shown {
             let Ok(text) = String::from_utf8(value) else { return fail(&format!("{field} is not UTF-8")) };
             fields.insert(field, text.into());
         }
-        println!("{}", serde_json::json!({ "purpose": purpose, "opened": fields }));
+        println!("{}", serde_json::json!({ "journal": sha256_hex(&journal), "purpose": purpose, "opened": fields }));
         return ExitCode::SUCCESS;
     }
     println!("verified {journal_text}");
