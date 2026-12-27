@@ -57,7 +57,7 @@ export const BATCH_INTERPRETER_REF = programRef(utf8('chronolog/batch-program/v1
 
 /** The CAS ref of the Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`, docs/CROSS_DOMAIN.md §4). */
 export const ZK_SHOWN_VERIFIER_NAME = 'zk-shown'
-export const ZK_SHOWN_VERIFIER_REF = 'cas:sha256-8659f4528ce7f6ef7a92e0c7cb204be65de5e5634e347394d3870520461ddb0d'
+export const ZK_SHOWN_VERIFIER_REF = 'cas:sha256-e5bae1d533efebc288527fbf744a6393203ea211ccf7947de7d160eb011c1966'
 export const ZK_SHOWN_PROFILE = 'zk-shown/v1'
 
 /** The entries every log's registry starts with, besides the interpreter that its genesis names (until a `registry_entry` fact rotates one). */
