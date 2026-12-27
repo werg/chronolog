@@ -185,7 +185,8 @@ impl Outline {
     pub fn kind(&self) -> Kind {
         match self.whose {
             Whose::Hidden => Kind::Hidden,
-            Whose::Program | Whose::System(_) => Kind::Known,
+            Whose::Program => Kind::Known,
+            Whose::System(_) => Kind::Beside,
             Whose::Own | Whose::Closing => Kind::Translation,
         }
     }

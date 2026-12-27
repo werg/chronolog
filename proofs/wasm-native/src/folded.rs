@@ -50,7 +50,7 @@ impl What {
         match self {
             Self::Run => Kind::Hidden,
             Self::Translation => Kind::Translation,
-            Self::Process => Kind::Known,
+            Self::Process => Kind::Beside,
         }
     }
     /// How many bytes it says.
@@ -165,17 +165,20 @@ const RUNS: [Size; 12] = [
 const TRANSLATIONS: [Size; 5] = [size(25, 4), size(25, 8), size(25, 16), size(25, 32), size(25, 64)];
 
 /// With one place for a module: each more would take 2,000 hashes in the check of every shard, and a class has no room for its tables. Those of the same class stand together, since they share their first circuits.
+///
+/// The first size with room for a run is the one that costs least to prove. A shard's check in the first fold takes as much as a shard of 2^24 words itself, whatever its class, so more than two small shards cost more
+/// than a quarter as many large ones.
 const PROCESSES: [Size; 18] = [
     beside(23, 1, &[SMALL]),
     beside(23, 2, &[SMALL]),
-    beside(23, 4, &[SMALL]),
-    beside(23, 8, &[SMALL]),
-    beside(23, 16, &[SMALL]),
-    beside(23, 32, &[SMALL]),
-    beside(23, 64, &[SMALL]),
-    beside(23, 128, &[SMALL]),
-    beside(23, 256, &[SMALL]),
-    beside(23, 512, &[SMALL]),
+    beside(25, 1, &[SMALL]),
+    beside(25, 2, &[SMALL]),
+    beside(25, 4, &[SMALL]),
+    beside(25, 8, &[SMALL]),
+    beside(25, 16, &[SMALL]),
+    beside(25, 32, &[SMALL]),
+    beside(25, 64, &[SMALL]),
+    beside(25, 128, &[SMALL]),
     beside(25, 1, &[LARGE]),
     beside(25, 2, &[LARGE]),
     beside(25, 4, &[LARGE]),
@@ -535,17 +538,17 @@ pub fn verify(what: What, says: &[u8], of: &Folded) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::Modules;
 
-    /// A shard with more than its class says would take twice the room, and one with less than half of it a circuit for nothing.
+    /// A shard commits to a power of two, with each table at a place of its own size and the pad behind them. So a list of sizes that has a little too much for a class takes twice the room, although the words by
+    /// themselves would fit.
     #[test]
-    fn shards_with_the_tables_of_modules_fill_their_class() {
+    fn shards_with_the_tables_of_modules_fit_their_class() {
         let mut wrong = vec![];
-        for size in &PROCESSES {
-            let outline = Modules::within(&What::Process.program(*size).unwrap(), size.modules).unwrap().0;
-            let words = stated::committed(&outline, size.class, size.shards);
-            println!("{size:?}: {words} of {} words", 1usize << size.class);
-            if words > 1 << size.class || words <= 1 << (size.class - 1) {
+        for size in PROCESSES.iter().filter(|size| size.shards <= 2) {
+            let of = Class::new(What::Process.program(*size).unwrap(), size.class, size.shards, size.modules, INNER).unwrap();
+            let words = of.system.committed_words();
+            println!("{size:?}: {words} words");
+            if words != 1 << size.class {
                 wrong.push(size);
             }
         }

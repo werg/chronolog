@@ -34,7 +34,7 @@ fn prove(what: What, program: &Program, run: Run, says: &[u8], list: Option<&Lis
     let kind = match what {
         What::Run => Kind::Hidden,
         What::Translation => Kind::Translation,
-        What::Process => Kind::Known,
+        What::Process => Kind::Beside,
     };
     println!("one shard: class {:?}", class_for(kind, &rows, 0, 1 << 29));
     let size = what.size_for(program, &run).unwrap_or_else(|| panic!("no size is large enough: {:?}", run.n_rows()));

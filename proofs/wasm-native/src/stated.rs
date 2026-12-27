@@ -28,7 +28,7 @@ use crate::{
     known::{self, LINE_BITS, Module},
     listed::Beside,
     modules::{self, Checked, Modules, Outline, Parts, Rooted, Whose},
-    sizes::{CLASSES, Kind, Sizes, class_for, of_class},
+    sizes::{CLASSES, Sizes, class_for, of_class},
     system::{MOST_PRODUCTS, Packed, Soundness, System, has_places, log_committed, time},
     wide::{Pinned, Root},
 };
@@ -753,13 +753,6 @@ impl Class {
     }
 }
 
-/// How many words a shard of a class commits to with the tables of its modules.
-pub fn committed(outline: &Outline, class: usize, shards: usize) -> usize {
-    let own = with_rows(&of_class(outline.kind(), class, shards), &[]);
-    let all = own.into_iter().chain(tables_of(outline).into_iter().flatten());
-    all.map(|(chip, rows)| chip.n_committed() << rows).sum()
-}
-
 fn system_at(
     outline: &Outline,
     given: &Sizes,
@@ -995,7 +988,7 @@ pub fn prove_translation(
 fn holds(checked: &Checked, shows: &[u8], shards: &Shards) -> Result<(), Error> {
     let outline = &checked.outline;
     // They would tell what a hidden program does, so nobody should get used to them
-    if matches!(shards.sizes, Sizes::Each(..)) && outline.kind() != Kind::Known {
+    if matches!(shards.sizes, Sizes::Each(..)) && !outline.kind().is_known() {
         return Err("a proof with a secret and tables of just its size".into());
     }
     let system = setup(checked, &shards.sizes, shards.count(), RATE, true)?;
@@ -1069,7 +1062,7 @@ pub fn verify(program: &Program, proof: &Proof) -> Result<(), Error> {
 }
 /// The same for whoever only has the roots of its modules.
 pub fn verify_by(checked: &Checked, proof: &Proof) -> Result<(), Error> {
-    if checked.outline.kind() != Kind::Known || proof.program.is_some() {
+    if !checked.outline.kind().is_known() || proof.program.is_some() {
         return Err("a proof about a hidden program".into());
     }
     holds(checked, &proof.run, &proof.shards)
@@ -1124,6 +1117,7 @@ pub fn verify_translation(of: &Translation) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sizes::Kind;
 
     /// The table of a program's lines has one word for 42 of them, and the classes leave room for that.
     #[test]
