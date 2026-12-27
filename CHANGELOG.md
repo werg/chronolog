@@ -22,6 +22,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: nobody passes on a right for longer than they have it** ([AUTHORITY_MODEL.md](docs/AUTHORITY_MODEL.md#25-grants)). Whoever is an admin until Friday grants until Friday at the latest. An invitation, an approval with a role, a key bound by hand and a
   capability added to a role give without an end, so they take a right that has none.
 - `ctx.can` asks only about the person asked for: with 10,000 people the first question after a change of rights took 238 ms and takes 3 ms.
+- A write no longer copies its topic's whole state, nor looks through what stayed as it was: with 1,000 records it took 8 ms and takes 2.6 ms where the state is changed in place. What a
+  built-in program's `reduce` gets as `state` is the fold's own object: it must not change it, and returns a new one.
 - **Breaking: topics are one tree, and a topic's name says which domain it is in** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#which-domain-a-name-is-in)).
   - A genesis has `settings` by topic (`order`, `readers`, `authorTime`, `limits`, `allows`, `rulesMs`) in place of `domains` with their lists of topics, `authorityFinality` and `signals`. The root is `/`. A topic with an `order` or `readers` begins
     a domain, which goes by its name. `isDefaultDomain`, `domainRefs`, `privacy.author`, `privacy.hostView` and `privacy.disclosure` are gone. `createLog({ creator })` alone makes a log with one public domain.
