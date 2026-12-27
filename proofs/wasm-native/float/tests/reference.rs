@@ -142,12 +142,70 @@ fn special(wide: bool) -> Vec<u64> {
     all
 }
 
-/// Random operands: any bits, near each other, few bits set, and small whole numbers.
+fn below(rng: &mut StdRng, n: u64) -> u64 {
+    rng.random::<u64>() & ((1 << n) - 1)
+}
+/// What is added is half of the last place or nothing, and one bit further below, at any place: so a rounding that doesn't look at all bits is found out.
+fn beside_sum(rng: &mut StdRng, wide: bool) -> (u64, u64) {
+    let (m, bias, top) = if wide { (52, 1023, 63) } else { (23, 127, 31) };
+    let e = rng.random_range(2 * m + 3..2 * bias - 1);
+    let down = rng.random_range(1..=m);
+    let small = if rng.random() {
+        (e - m - 1) << m | 1 << (m - down)
+    } else {
+        (e - m - 1 - down) << m
+    };
+    let signs: (bool, bool) = (rng.random(), rng.random());
+    (
+        e << m | below(rng, m) | (signs.0 as u64) << top,
+        small | (signs.1 as u64) << top,
+    )
+}
+/// Factors whose product has half of a last place and one bit below it, or only that one.
+fn beside_product(rng: &mut StdRng, wide: bool) -> (u64, u64) {
+    let (m, bias) = if wide { (52, 1023) } else { (23, 127) };
+    let one = 1u64 << m;
+    let by = one | below(rng, m) | 1;
+    let inverse = (0..6).fold(1u64, |x, _| {
+        x.wrapping_mul(2u64.wrapping_sub(by.wrapping_mul(x)))
+    });
+    let half = rng.random_range(0..2u64) << (m - rng.random_range(0..2));
+    let end = half ^ 1 << rng.random_range(0..m);
+    let a = end.wrapping_mul(inverse) & (one - 1);
+    let mut e = || rng.random_range(bias / 2 + 2..bias + bias / 2) << m;
+    (a | e(), by - one | e())
+}
+/// A dividend for a divisor, or a square, whose quotient or root lies as near as can be to the middle between two numbers.
+fn beside_quotient(rng: &mut StdRng, wide: bool) -> (u64, u64) {
+    let (m, bias) = if wide { (52, 1023) } else { (23, 127) };
+    let one = 1u64 << m;
+    let middle = (one | below(rng, m)) as u128 * 2 + 1;
+    let by = one | below(rng, m);
+    let of = middle * if rng.random() { middle } else { by as u128 };
+    let bits = 127 - of.leading_zeros() as u64;
+    let near = (of >> (bits - m)) as u64 + rng.random_range(0..3) - 1;
+    let mut e = || rng.random_range(bias / 2 + 2..bias + bias / 2) << m;
+    (near.clamp(one, 2 * one - 1) - one | e(), by - one | e())
+}
+/// Whole numbers, and `f64` that become `f32`, that end behind the last place in half of it or nothing, and one bit further below.
+fn beside_whole(rng: &mut StdRng) -> (u64, u64) {
+    let one = |rng: &mut StdRng, bits: u64, m: u64| {
+        let rest = bits - m;
+        let half = rng.random_range(0..2u64) << (rest - 1);
+        below(rng, m) << rest | half ^ 1 << rng.random_range(0..rest)
+    };
+    let m = [23, 52][rng.random_range(0..2)];
+    let whole = 1 << 63 | one(rng, 63, m);
+    let e: u64 = rng.random_range(870..1155);
+    (whole >> rng.random_range(0..40), e << 52 | one(rng, 52, 23))
+}
+
+/// Random operands: any bits, near each other, few bits set, small whole numbers, and what lies beside the borders of rounding.
 fn random(rng: &mut StdRng, wide: bool) -> (u64, u64) {
     let all = if wide { u64::MAX } else { 0xffff_ffff };
     let m = if wide { 52 } else { 23 };
     let (a, b): (u64, u64) = (rng.random(), rng.random());
-    let (a, b) = match rng.random_range(0..6) {
+    let (a, b) = match rng.random_range(0..10) {
         0 => (a, b),
         1 => (a, a ^ b >> rng.random_range(1..64)),
         2 => (
@@ -170,6 +228,10 @@ fn random(rng: &mut StdRng, wide: bool) -> (u64, u64) {
             (b as i64 >> rng.random_range(0..64)) as f32,
         )
             .into_bits(),
+        5 => beside_sum(rng, wide),
+        6 => beside_product(rng, wide),
+        7 => beside_quotient(rng, wide),
+        8 => beside_whole(rng),
         // Subnormal and just above
         _ => (a & ((8 << m) - 1), b & ((8 << m) - 1)),
     };
@@ -251,6 +313,7 @@ fn every_operation_gives_the_bits_of_the_reference() {
                     for wide in [false, true] {
                         let (a, b) = random(&mut rng, wide);
                         see(a, None, wide, &ones, &twos, &trapping);
+                        see(b, None, wide, &ones, &twos, &trapping);
                         see(a, Some(b), wide, &ones, &twos, &trapping);
                     }
                 }

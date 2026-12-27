@@ -82,7 +82,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Settle, Halt
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Settle, Halt, FSum, FMul
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +140,56 @@ pub const LEFT: u64 = 1;
 pub const ROTATE: u64 = 2;
 pub const SIGNED: u64 = 4;
 pub const HALF: u64 = 8;
+
+/// Lines for floating point.
+pub mod floats {
+    /// What a row of the chip for sums does: bits of its constant. The highest says how wide the result is, and no other may be above bit 53.
+    pub mod sum {
+        /// `a - b`.
+        pub const SUB: u64 = 1;
+        /// The result is an `f32`.
+        pub const TO_F32: u64 = 1 << 63;
+        /// Both operands are `f32`.
+        pub const OF_F32: u64 = 1 << 42;
+        /// The second operand as it is, if it is an `f32`.
+        pub const B_F32: u64 = 1 << 40;
+        /// An `f32` becomes an `f64`. Both operands are the same.
+        pub const PROMOTE: u64 = 1 << 39;
+        /// An `f64` becomes an `f32`. Both operands are the same.
+        pub const DEMOTE: u64 = 1 << 38;
+        /// Of `f64`, to an `f32`.
+        pub const NARROW: u64 = 1 << 37;
+
+        pub const F64: u64 = 0;
+        pub const F32: u64 = TO_F32 | OF_F32 | B_F32;
+        pub const TO_F64: u64 = OF_F32 | PROMOTE;
+        /// The sum of two `f64`, rounded once to an `f32`. For whole numbers of 64 bits: such a sum is 0 or at least 1.
+        pub const F64_TO_F32: u64 = TO_F32 | NARROW;
+        pub const DOWN: u64 = F64_TO_F32 | DEMOTE;
+    }
+
+    /// What a row of the chip for products does.
+    pub mod product {
+        pub const F32: u64 = 1 << 63;
+        pub const MUL: u64 = 1 << 42;
+        pub const DIV: u64 = 1 << 41;
+        /// The root of `a`. Both operands are the same.
+        pub const SQRT: u64 = 1 << 40;
+        /// The bias of an `f64` in a root.
+        pub const WIDE_ROOT: u64 = 1 << 39;
+        /// The lowest ten bits: what the exponents need, in units of 64.
+        pub fn flags(op: u64, narrow: bool) -> u64 {
+            let bias = if narrow { 2 } else { 16 };
+            let of = match op {
+                MUL => 0x3ff - bias,
+                DIV => (0x3ff + bias) & 0x3ff,
+                _ => 0x3ff,
+            };
+            let wide_root = op == SQRT && !narrow;
+            op | of | if narrow { F32 } else { 0 } | if wide_root { WIDE_ROOT } else { 0 }
+        }
+    }
+}
 
 /// What a lowered module is: what a verifier has to know of it, or whoever hides it has to commit to.
 #[derive(Clone, Debug, Default)]
