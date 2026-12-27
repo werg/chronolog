@@ -3,12 +3,11 @@
 //! A hiding proof is the same argument inside of another: every number that the prover says is hidden under a random one, and a proof in the wrapper of Binius64 (Iron Spartan) shows that the verifier
 //! would have been content with what is hidden. The tables themselves are masked. What it doesn't hide is how large they are.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use binius_alloc::BufferPool;
 use binius_core::{ValueTable, Word, constraint_system::InoutSegment};
 use binius_field::field::FieldOps;
-use binius_hash::StdHashSuite;
 use binius_iop::{
     basefold::compiler::BaseFoldVerifierCompiler,
     channel::{
@@ -16,7 +15,6 @@ use binius_iop::{
         grinding::GrindingVerifierChannel,
         oracle_setup::{DummyElem, OracleSetupChannel},
     },
-    fri::calculate_n_test_queries,
 };
 use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
 use binius_ip::channel::WordIPVerifierChannel;
@@ -34,30 +32,87 @@ use binius_spartan_verifier::{
     constraint_system::ConstraintSystemPadded,
     wrapper::{IronSpartanBuilderChannel, ZKWrappedVerifierChannel},
 };
-use binius_transcript::{ProverTranscript, VerifierTranscript};
+use binius_transcript::{ProverTranscript, VerifierTranscript, fiat_shamir::Challenger};
 use binius_verifier::{
-    SECURITY_BITS,
-    config::{B128, StdChallenger},
+    config::B128,
 };
+use bytes::{Buf, BufMut};
 use rand::{CryptoRng, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 
 use crate::{
     Error, arith,
-    bus::{self, Boundary, Known},
-    chip::{Chip, Columns, field},
+    bus::{self, Boundary, Known, Tuples},
+    chip::{Chip, Columns, field, halves},
+    drawn::{Drawn, Suite, TARGET, n_queries},
     opening,
+    record::{self, Num, Said},
     wide::{At, Committed, KnownRoots, Pinned, Root, Shape, hashes},
 };
 
 pub type Packed = binius_field::arch::OptimalPackedB128;
 
+/// The error of a proof, term by term, as powers of two. What is below 2^-115 (sumchecks, products, switching, claims brought together) is left out.
+#[derive(Clone, Copy, Debug)]
+pub struct Soundness {
+    /// `((1 + rate) / 2)^q`, for each of the two openings.
+    pub queries: f64,
+    /// Bringing the lanes together and folding the code: `8 n / |F|` for a code of length `n`.
+    pub code: f64,
+    /// `2 N / |F|` for `N` tuples on the longer side of all shards: once for a fingerprint that is zero, once for the products.
+    pub bus: f64,
+}
+impl Soundness {
+    /// `log_domain`: of the longest code.
+    pub fn of(chips: &[(&Chip, usize)], shards: usize, log_inverse_rate: usize, log_domain: usize) -> Self {
+        let rate = (-(log_inverse_rate as f64)).exp2();
+        let queries = n_queries(log_inverse_rate) as f64;
+        Self {
+            queries: queries * ((1.0 + rate) / 2.0).log2(),
+            code: 3.0 + log_domain as f64 - 128.0,
+            bus: 1.0 + ((bus::tuples(chips) * shards) as f64).log2() - 128.0,
+        }
+    }
+    pub fn worst(&self) -> f64 {
+        self.queries.max(self.code).max(self.bus)
+    }
+    pub fn sum(&self) -> f64 {
+        (2.0 * self.queries.exp2() + self.code.exp2() + self.bus.exp2()).log2()
+    }
+    /// Whether no step gives more than the target.
+    pub fn holds(&self) -> Result<(), Error> {
+        match self.worst() <= TARGET + 1e-9 {
+            true => Ok(()),
+            false => Err(format!("a proof that is sound to 2^{:.1} only: {self:?}", self.worst()).into()),
+        }
+    }
+
+    /// Before a system is made: by the code of the tables, which is the longest.
+    pub fn before(chips: &[(Chip, usize)], shards: usize, log_inverse_rate: usize) -> Self {
+        let of: Vec<_> = chips.iter().map(|(c, n)| (c, *n)).collect();
+        let wide = shape(chips, log_inverse_rate);
+        Self::of(&of, shards, log_inverse_rate, wide.log_domain())
+    }
+}
+
+/// How the tables of these chips are committed to.
+fn shape(chips: &[(Chip, usize)], log_inverse_rate: usize) -> Shape {
+    // Two words make an element
+    let lens = chips.iter().map(|(c, n)| c.n_committed() << (n - 1));
+    let pins = chips.iter().map(|(c, n)| {
+        let (len, begin) = c.pinned_words();
+        (len << (n - 1), begin << (n - 1))
+    });
+    Shape::new(lens.collect(), pins.collect(), log_inverse_rate)
+}
+
 /// Chips with the number of rows of each, as a power of two.
 pub struct System {
+    pub soundness: Soundness,
     chips: Vec<(Chip, usize)>,
     setups: Vec<(arith::Setup, BatchCommitLayout)>,
-    keys: Vec<KeyCollection>,
+    /// Of the prover alone, so they are made when it first needs them.
+    keys: OnceLock<Vec<KeyCollection>>,
     wide: Shape,
     /// The root of the pinned columns, if the chips have some.
     root: Option<Root>,
@@ -90,29 +145,20 @@ impl System {
         shards: usize,
     ) -> Self {
         assert!(shards > 0);
-        let (setups, keys): (Vec<_>, Vec<_>) = chips
+        let setups: Vec<_> = chips
             .iter()
             .map(|(chip, log_rows)| {
                 let cs = chip.constraint_system();
-                let (layout, keys) = (
-                    BatchCommitLayout::for_constraint_system(&cs, *log_rows),
-                    KeyCollection::build(&cs, InoutSegment::Hidden),
-                );
-                ((arith::Setup::new(cs, *log_rows), layout), keys)
+                let layout = BatchCommitLayout::for_constraint_system(&cs, *log_rows);
+                (arith::Setup::new(cs, *log_rows), layout)
             })
-            .unzip();
+            .collect();
         let about = About {
             all: [0; 4],
             hiding,
             roots: (shards > 1).then_some([0; 4]),
         };
-        // Two words make an element
-        let lens = chips.iter().map(|(c, n)| c.n_committed() << (n - 1));
-        let pins = chips.iter().map(|(c, n)| {
-            let (len, begin) = c.pinned_words();
-            (len << (n - 1), begin << (n - 1))
-        });
-        let wide = Shape::new(lens.collect(), pins.collect(), log_inverse_rate);
+        let wide = shape(&chips, log_inverse_rate);
         let mut dry = OracleSetupChannel::new(hiding);
         let outer = hiding.then(|| {
             let mut builder = IronSpartanBuilderChannel::new();
@@ -161,15 +207,21 @@ impl System {
             );
         }
         let compiler = BaseFoldVerifierCompiler::new(
-            &binius_iop::merkle_tree::BinaryMerkleTreeScheme::<B128, StdHashSuite>::new(),
+            &binius_iop::merkle_tree::BinaryMerkleTreeScheme::<B128, Suite>::new(),
             dry.into_oracle_schedule(),
             log_inverse_rate,
-            calculate_n_test_queries(SECURITY_BITS, log_inverse_rate),
+            n_queries(log_inverse_rate),
         );
+        let log_domain = compiler.max_log_domain_size().max(wide.log_domain());
+        let of: Vec<_> = chips.iter().map(|(c, n)| (c, *n)).collect();
+        let soundness = Soundness::of(&of, shards, log_inverse_rate, log_domain);
+        // Nobody gets a system that is less sound: whoever makes proofs larger says so first, with `Soundness::before`
+        soundness.holds().unwrap_or_else(|e| panic!("{e}"));
         Self {
+            soundness,
             chips,
             setups,
-            keys,
+            keys: OnceLock::new(),
             wide,
             root: None,
             shards,
@@ -212,12 +264,14 @@ impl System {
         self.chips.iter().map(|(c, n)| (c, *n)).collect()
     }
 
-    /// All that a proof is about. The random numbers are drawn after it, so nobody can look for a claim that fits to them.
-    fn about(&self, statement: &[u64], boundary: &Boundary) -> About {
-        let mut h = Sha256::new();
+    /// What a proof is of: the chips, how many rows they have, and the form of what it says. The same for all proofs of a kind.
+    fn form(&self, statement: usize, boundary: &[Tuples<impl Clone>; 2]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
         let mut put = |words: &[u64]| {
-            h.update((words.len() as u64).to_le_bytes());
-            words.iter().for_each(|w| h.update(w.to_le_bytes()));
+            h.update(&(words.len() as u64).to_le_bytes());
+            words.iter().for_each(|w| {
+                h.update(&w.to_le_bytes());
+            });
         };
         put(&[
             u64::from_le_bytes(*b"wasm/v0\0"),
@@ -229,25 +283,29 @@ impl System {
             put(&chip.name.bytes().map(u64::from).collect::<Vec<_>>());
             put(&[*log_rows as u64]);
         }
-        put(&match self.root {
-            Some(root) => root
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|w| u64::from_le_bytes(*w))
-                .collect(),
-            None => vec![],
+        let root = self.root.map(|root| {
+            let words = root.as_chunks::<8>().0.iter();
+            words.map(|w| u64::from_le_bytes(*w)).collect::<Vec<_>>()
         });
-        put(statement);
-        for side in [&boundary.push, &boundary.pull] {
-            put(&[side.len() as u64]);
-            for (tag, words) in side {
-                put(&[*tag]);
-                put(words);
-            }
+        put(&root.unwrap_or_default());
+        put(&[statement as u64]);
+        for side in boundary {
+            let each = side.iter().flat_map(|(tag, words)| [*tag, words.len() as u64]);
+            put(&each.collect::<Vec<_>>());
         }
+        h.finalize().into()
+    }
+
+    /// All that a proof is about. The random numbers are drawn after it, so nobody can look for a claim that fits to them.
+    fn about(&self, statement: &[u64], boundary: &Boundary) -> About {
+        let sides = boundary.numbers(|n| n);
+        let mut all = Drawn::default();
+        all.observer().put_slice(&self.form(statement.len(), &sides));
+        let words = sides.iter().flatten().flat_map(|(_, words)| words);
+        let words = statement.iter().map(|w| field(*w, 0)).chain(words.copied());
+        words.for_each(|w| all.observer().put_u128_le(w.into()));
         About {
-            all: words(h),
+            all: std::array::from_fn(|_| all.sampler().get_u64_le()),
             hiding: self.outer.is_some(),
             roots: None,
         }
@@ -255,21 +313,15 @@ impl System {
 
     /// The first random numbers of all shards, by the commitments of all.
     fn shared(&self, about: About, roots: &[&[u8]]) -> ([u64; 4], Vec<B128>) {
-        let mut h = Sha256::new();
-        h.update(b"wasm/v0 shards\0");
-        about.all.iter().for_each(|w| h.update(w.to_le_bytes()));
-        roots.iter().for_each(|r| h.update(r));
-        let all = words(h);
-        let numbers = (0..1 + bus::n_gammas(&self.chips()) as u64).map(|i| {
-            let mut h = Sha256::new();
-            h.update(b"wasm/v0 number\0");
-            all.iter()
-                .chain([&i])
-                .for_each(|w| h.update(w.to_le_bytes()));
-            let [a, b, ..] = words(h);
-            B128::new(a as u128 | (b as u128) << 64)
-        });
-        (all, numbers.collect())
+        let mut all = Drawn::default();
+        about
+            .all
+            .iter()
+            .for_each(|w| all.observer().put_u64_le(*w));
+        roots.iter().for_each(|r| all.observer().put_slice(r));
+        let by_roots = std::array::from_fn(|_| all.sampler().get_u64_le());
+        let n = 1 + bus::n_gammas(&self.chips());
+        (by_roots, (0..n).map(|_| B128::new(all.sampler().get_u128_le())).collect())
     }
 
     /// `statement` is anything else that the proof is to be bound to.
@@ -302,9 +354,78 @@ impl System {
         bus::balanced(&self.chips(), boundary, first[0], &first[1..], &ratios)
     }
 
+    /// `verify` once more, over numbers that write down what is done with them (`record`): in all of a check nothing else decides. Without a proof, the same steps over zeros. Whoever calls it has the
+    /// statement and the boundary in cells: words, with zeros above.
+    pub fn record(
+        &self,
+        statement: &[Num],
+        boundary: &[Tuples<Num>; 2],
+        proof: Option<&[Vec<u8>]>,
+    ) -> Result<(), Error> {
+        let words = |all: [Num; 2]| {
+            let [a, b] = all.map(|n| halves(n.value()));
+            [a[0], a[1], b[0], b[1]]
+        };
+        if proof.is_some_and(|p| p.len() != self.shards || p.iter().any(|p| p.len() < ROOT)) {
+            return Err("another number of shards".into());
+        }
+        let mut said = Said::default();
+        let form = self.form(statement.len(), boundary);
+        for half in form.as_chunks::<16>().0 {
+            said.say(B128::new(u128::from_le_bytes(*half)).into());
+        }
+        let tuples = boundary.iter().flatten().flat_map(|(_, words)| words);
+        statement.iter().chain(tuples).for_each(|n| said.say(*n));
+        let about = [said.number(), said.number()];
+        let all = About {
+            all: words(about),
+            hiding: self.outer.is_some(),
+            roots: None,
+        };
+        let roots: Vec<[Num; 2]> = (0..self.shards)
+            .map(|shard| {
+                [0, 16].map(|at| {
+                    let half = |p: &[Vec<u8>]| -> [u8; 16] {
+                        p[shard][at..][..16].try_into().expect("16 bytes")
+                    };
+                    Num::said(B128::new(proof.map_or(0, |p| u128::from_le_bytes(half(p)))))
+                })
+            })
+            .collect();
+        let mut shared = Said::default();
+        (about.iter().chain(roots.iter().flatten())).for_each(|n| shared.say(*n));
+        let many = self.shards > 1;
+        let by_roots = many.then(|| [shared.number(), shared.number()]);
+        let n = 1 + bus::n_gammas(&self.chips());
+        let mut numbers: Option<Vec<Num>> =
+            many.then(|| (0..n).map(|_| shared.number()).collect());
+        let mut ratios = vec![];
+        for (shard, root) in roots.iter().enumerate() {
+            let own = [about[0], about[1] + Num::from(field(0, shard as u64))];
+            let said = [Some(own), by_roots].into_iter().flatten();
+            let said = said.map(|both| both.to_vec()).collect();
+            let channel = record::Channel::new(proof.map(|p| p[shard].clone()), said);
+            let about = all.of(shard, by_roots.map(words));
+            let (channel, first, ratio) = self.check(about, channel)?;
+            record::both_equal(&channel.first_root(), root);
+            match &numbers {
+                Some(all) => first.iter().zip(all).for_each(|(a, b)| a.equals(b)),
+                None => numbers = Some(first),
+            }
+            ratios.push(ratio);
+            channel.finish()?;
+        }
+        let numbers = numbers.expect("a shard");
+        let excess = time("balance", || {
+            bus::excess(&self.chips(), boundary, &numbers[0], &numbers[1..], &ratios)
+        });
+        excess.equals(&Num::from(B128::new(0)));
+        Ok(())
+    }
+
     /// That one shard's rows are right. Returns `beta` and the `gammas`, and the ratio of its products.
     fn verify_one(&self, about: About, proof: &[u8]) -> Result<(Vec<B128>, B128), Error> {
-        let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof.to_vec());
+        let mut transcript = VerifierTranscript::new(Drawn::default(), proof.to_vec());
         let shown = match &self.outer {
             None => {
                 let (_, first, ratio) = self.check(about, hashes(&mut transcript))?;
@@ -314,7 +435,7 @@ impl System {
                 let commitment = self.wide.receive(&mut hashes(&mut transcript))?;
                 let channel = self
                     .compiler
-                    .create_channel_from_transcript::<StdHashSuite, _, _>(&mut transcript);
+                    .create_channel_from_transcript::<Suite, _, _>(&mut transcript);
                 let mut channel =
                     ZKWrappedVerifierChannel::new(channel, &outer.verifier, outer.layout.clone())?;
                 let open = time("inner", || {
@@ -359,7 +480,7 @@ impl System {
         let commitment = self.wide.receive(&mut channel)?;
         let mut channel = self.compiler.create_channel(channel);
         let open = verify_iop(&self.chips, &self.setups, &self.wide, about, &mut channel)?;
-        let mut channel = channel.finish()?;
+        let mut channel = time("own oracles", || channel.finish())?;
         let (first, ratio) = self.check_open(open, commitment, &mut channel)?;
         Ok((channel, first, ratio))
     }
@@ -475,7 +596,7 @@ impl System {
                 c.name
             )
         });
-        let mut transcript = ProverTranscript::new(StdChallenger::default());
+        let mut transcript = ProverTranscript::new(Drawn::default());
         let tables: Vec<_> = chips
             .iter()
             .zip(columns)
@@ -506,7 +627,7 @@ impl System {
         let at = match &self.outer {
             None => {
                 let mut channel = compiler
-                    .create_channel_without_zk_from_transcript::<StdHashSuite, _, _, _>(
+                    .create_channel_without_zk_from_transcript::<Suite, _, _, _>(
                         &mut transcript,
                         alloc,
                     );
@@ -518,7 +639,7 @@ impl System {
                 let prover = binius_spartan_prover::IOPProver::new(
                     outer.verifier.constraint_system().clone(),
                 );
-                let channel = compiler.create_channel_from_transcript::<StdHashSuite, _, _, _>(
+                let channel = compiler.create_channel_from_transcript::<Suite, _, _, _>(
                     &mut transcript,
                     &mut *rng,
                     alloc,
@@ -567,6 +688,10 @@ pub(crate) struct About {
     roots: Option<[u64; 4]>,
 }
 impl About {
+    /// Whether the tables are all that is committed: products of integers have oracles, and so has what hides.
+    fn nothing(&self, chips: &[(Chip, usize)]) -> bool {
+        !self.hiding && !chips.iter().any(|(c, _)| c.multiplies())
+    }
     fn of(&self, shard: usize, roots: Option<[u64; 4]>) -> Self {
         let mut all = self.all;
         all[3] ^= shard as u64;
@@ -578,21 +703,15 @@ impl About {
     }
 }
 
-fn words(h: Sha256) -> [u64; 4] {
-    let digest: [u8; 32] = h.finalize().into();
-    std::array::from_fn(|i| {
-        u64::from_le_bytes(digest[8 * i..][..8].try_into().expect("eight bytes"))
-    })
-}
-
 pub fn time<T>(what: &str, f: impl FnOnce() -> T) -> T {
-    // There is no clock there, and asking for one ends the program
+    // A module without imports has no clock
     if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         return f();
     }
+    let shown = std::env::var_os("WASM_NATIVE_TIMES").is_some();
     let start = std::time::Instant::now();
-    let out = f();
-    if std::env::var_os("WASM_NATIVE_TIMES").is_some() {
+    let out = if shown { record::counted(what, f) } else { f() };
+    if shown {
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let memory = |key: &str| {
             status
@@ -636,7 +755,7 @@ impl<'p> Proving<'_, 'p> {
     {
         let chips = self.system.chips();
         channel.observe_words(&self.about.all.map(Word));
-        if !self.about.hiding {
+        if self.about.nothing(&self.system.chips) {
             channel.send_oracle(FieldBuffer::<Packed>::zeros(NOTHING.ilog2() as usize).as_view());
         }
         if let Some(roots) = self.about.roots {
@@ -651,7 +770,12 @@ impl<'p> Proving<'_, 'p> {
                 alloc,
             )
         });
-        for (i, ((setup, _), keys)) in self.system.setups.iter().zip(&self.system.keys).enumerate()
+        let setups = &self.system.setups;
+        let keys = self.system.keys.get_or_init(|| {
+            let each = setups.iter().map(|(s, _)| KeyCollection::build(s.cs(), InoutSegment::Hidden));
+            each.collect()
+        });
+        for (i, ((setup, _), keys)) in setups.iter().zip(keys).enumerate()
         {
             claims.push(time(chips[i].0.name, || {
                 setup.prove::<Packed, _, _>(i, keys, &self.tables[i], channel, alloc)
@@ -683,26 +807,25 @@ where
     C::Elem: FieldOps<Scalar = B128> + From<B128>,
 {
     channel.observe_words(&about.all.map(Word));
-    if !about.hiding {
+    if about.nothing(chips) {
         channel.recv_oracle(NOTHING, false)?;
     }
     if let Some(roots) = about.roots {
         channel.observe_words(&roots.map(Word));
     }
-    let (mut claims, bus) = bus::verify(
-        &chips.iter().map(|(c, n)| (c, *n)).collect::<Vec<_>>(),
-        about.roots.is_some(),
-        channel,
-    )?;
+    let of = chips.iter().map(|(c, n)| (c, *n)).collect::<Vec<_>>();
+    let (mut claims, bus) = time("bus's argument", || {
+        bus::verify(&of, about.roots.is_some(), channel)
+    })?;
     let mut open = vec![];
     for (i, (setup, _)) in setups.iter().enumerate() {
-        let (claim, known) = setup.verify(i, channel)?;
+        let (claim, known) = time(chips[i].0.name, || setup.verify(i, channel))?;
         claims.push(claim);
         open.push(known);
     }
     Ok(Open {
         chips: open,
         bus,
-        tables: opening::verify(claims, wide, channel)?,
+        tables: time("claims", || opening::verify(claims, wide, channel))?,
     })
 }

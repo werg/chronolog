@@ -466,18 +466,8 @@ const BLAKE_ORDER: [[usize; 16]; 7] = {
     all
 };
 
-/// One step of BLAKE3. `a` says where the four cells of the state are (at a multiple of 32 bytes), `b` where the eight of the block are (at a multiple of 64), and the constant which slot has the
-/// block's number (32 bits), its length (16) and its flags (16).
-///
-/// The steps of a round come in fours that don't touch each other, so a word has the numbers of two of them, one in each half.
-fn blake3() -> Chip {
-    let mut m = Cpu::new(Class::Blake, "blake3", 1);
-    let (a, b) = (m.a(), m.b());
-    let with = m.read(&(&m.frame ^ &m.k[0]) ^ SLOTS);
-    let [at, block] = [a, b].map(|x| m.c.word(&x.shr(3)));
-    let words: [Lin; 8] = std::array::from_fn(|i| m.read(&block ^ i as u64));
-    let old: [Lin; 4] = std::array::from_fn(|_| m.c.input());
-    let c = &mut m.c;
+/// The rounds of BLAKE3's compression, down to 32 bytes: `words` is the block, `old` the chaining value, `with` the last four words of the state (the counter, the length and the flags), two in one each.
+pub(crate) fn blake3_rounds(c: &mut Chip, words: &[Lin; 8], old: &[Lin; 4], with: [Lin; 2]) -> [Lin; 4] {
     let low = |w: &Lin| w.shl(32).shr(32);
     let high = |w: &Lin| w.shr(32).shl(32);
     // Two words of the block, one in each half
@@ -519,10 +509,7 @@ fn blake3() -> Chip {
         [old[2].clone(), old[3].clone()],
     );
     let mut k = [begin(0), begin(2)];
-    let mut d = [
-        c.word(&low(&with)),
-        c.word(&(&with.shl(16).shr(48) ^ &with.shr(48).shl(32))),
-    ];
+    let mut d = with.map(|w| c.word(&w));
     for order in BLAKE_ORDER {
         let mut quarter = |a: &mut [Lin; 2],
                            b: &mut [Lin; 2],
@@ -545,7 +532,25 @@ fn blake3() -> Chip {
         k.swap(0, 1);
         d = [over(&d[0], &d[1]), over(&d[1], &d[0])];
     }
-    let new = [&a[0] ^ &k[0], &a[1] ^ &k[1], &b[0] ^ &d[0], &b[1] ^ &d[1]];
+    [&a[0] ^ &k[0], &a[1] ^ &k[1], &b[0] ^ &d[0], &b[1] ^ &d[1]]
+}
+
+/// One step of BLAKE3. `a` says where the four cells of the state are (at a multiple of 32 bytes), `b` where the eight of the block are (at a multiple of 64), and the constant which slot has the
+/// block's number (32 bits), its length (16) and its flags (16).
+///
+/// The steps of a round come in fours that don't touch each other, so a word has the numbers of two of them, one in each half.
+fn blake3() -> Chip {
+    let mut m = Cpu::new(Class::Blake, "blake3", 1);
+    let (a, b) = (m.a(), m.b());
+    let with = m.read(&(&m.frame ^ &m.k[0]) ^ SLOTS);
+    let [at, block] = [a, b].map(|x| m.c.word(&x.shr(3)));
+    let words: [Lin; 8] = std::array::from_fn(|i| m.read(&block ^ i as u64));
+    let old: [Lin; 4] = std::array::from_fn(|_| m.c.input());
+    let with = [
+        with.shl(32).shr(32),
+        &with.shl(16).shr(48) ^ &with.shr(48).shl(32),
+    ];
+    let new = blake3_rounds(&mut m.c, &words, &old, with);
     let on = m.on.mask(0);
     for (i, (old, new)) in old.iter().zip(&new).enumerate() {
         // Nothing in a row that says nothing

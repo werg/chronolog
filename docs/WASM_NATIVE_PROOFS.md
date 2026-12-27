@@ -1,7 +1,7 @@
 # Proofs of WebAssembly as WebAssembly
 
 Status: every device takes these proofs, as it takes those of RISC Zero and SP1 ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)): profile `wasm-native/v1`. The prover (`proofs/wasm-native`) is a program for the command line, which no log starts by itself yet. **The construction is ours, and
-nobody outside has reviewed it.** It is published and in use so that it can be reviewed: [For reviewers](#for-reviewers) says what we claim, on what it rests, and where to look.
+nobody outside has reviewed it.** It is published and in use so that it can be reviewed: [For reviewers](#for-reviewers) says what we claim, on what it rests, and where to look. How several proofs become one: [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 
 Today a run is proved by an interpreter (or a translated program) that itself runs on a RISC-V machine. Every WebAssembly instruction then costs many instructions of that machine. Here the instructions of WebAssembly are what is proved. The proof uses hashes and binary fields only, so a quantum computer doesn't break it.
 
