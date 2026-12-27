@@ -1506,6 +1506,12 @@ impl Machine {
         }
         &mut self.blocks[self.near[near].1][i]
     }
+    /// What the system says of a run that it has just refused. Nothing hangs on it.
+    fn refusal(&mut self, memory: u64) -> Option<String> {
+        let [at, len] = [0, 1].map(|i| self.cell(Border::Refused.cell() + i).value);
+        let bytes = (at..at + len.min(1000)).map(|at| self.cell(memory + at / 8).value.to_le_bytes()[at as usize % 8]).collect::<Vec<_>>();
+        (len > 0).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    }
     /// From now on what a block has is saved before it's used.
     fn go_from_here(&mut self) {
         self.epoch += 1;
@@ -1883,7 +1889,8 @@ impl Pieces for Program {
                     .iter()
                     .find(|(at, _)| *at as usize == line)
                     .map_or("a trap", |(_, why)| why);
-                return Err(Stop::Trap(why.into()));
+                let said = if unit == 0 { m.refusal(self.first.first_cell()) } else { None };
+                return Err(Stop::Trap(said.unwrap_or_else(|| why.into())));
             };
             steps += 1;
             let seen = reads[unit][line];

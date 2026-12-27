@@ -42,7 +42,8 @@ import type { JsonValue } from '@chronolog/protocol'
 const engineOf = (proof: WasiProcessEngine): WasiProcessEngine => proof.engine === 'reference' ? { profile: proof.profile, engine: proof.engine, image: proof.image }
   : proof.engine === 'jet' ? { profile: proof.profile, engine: proof.engine, image: proof.image, jet: proof.jet }
     : proof.engine === 'aot' ? { profile: proof.profile, engine: proof.engine, image: proof.image, sp1: proof.sp1 }
-      : { profile: proof.profile, engine: proof.engine, image: proof.image }
+      : proof.engine === 'program' && proof.modules !== undefined ? { profile: proof.profile, engine: proof.engine, image: proof.image, modules: proof.modules }
+        : { profile: proof.profile, engine: proof.engine, image: proof.image }
 
 if (process.argv[2] === 'fixtures') {
   const path = CASES

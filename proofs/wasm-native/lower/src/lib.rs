@@ -88,7 +88,7 @@ pub enum Far {
     /// One of the frame's owner, or of its memory.
     Own(u32),
     OfMemory(u32),
-    /// One of the owner that belongs to the module that this line is in, which is a library.
+    /// One of the memory that belongs to the module that this line is in, which is a library.
     Module(u32),
 }
 /// The constants of a line for it: a cell, and what of the frame's word and the module's number is added.
@@ -99,7 +99,7 @@ fn far(f: Far) -> [u64; 3] {
         Far::Cell(at) => [at, 0, 0],
         Far::Own(g) => [GLOBALS + g as u64, OWNER_MASK, 0],
         Far::OfMemory(g) => [GLOBALS + g as u64, MEMORY_MASK, 0],
-        Far::Module(g) => [GLOBALS + g as u64, OWNER_MASK | MODULE_MASK, 0],
+        Far::Module(g) => [GLOBALS + g as u64, MEMORY_MASK | MODULE_MASK, 0],
     }
 }
 

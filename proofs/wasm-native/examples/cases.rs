@@ -2,6 +2,8 @@
 //!
 //! With REQUESTS=folder it takes the requests in there instead (`<name>.json`, as `request::read` has them), and the name that a run should have is the one that the compiled reference gives it.
 //!
+//! With HIDE set, next to REQUESTS, the runs are hidden ones, and so are their proofs.
+//!
 //! PART=i/n takes every n-th case from the i-th on, for several machines or processes.
 
 use std::{collections::BTreeMap, path::Path, time::Instant};
@@ -66,7 +68,15 @@ fn one(
     prove: bool,
     words: usize,
 ) -> Result<String, String> {
-    let read = || request::read(&case["input"].to_string(), dir);
+    let hide = std::env::var_os("HIDE").is_some() && case["journal"].is_null();
+    let read = || {
+        request::read(&case["input"].to_string(), dir).map(|(mut of, module)| {
+            if hide {
+                (of.salt, of.by) = ([7; 32], [9; 32]);
+            }
+            (of, module)
+        })
+    };
     let (of, module) = read()?;
     let others = stated::modules(&of);
     let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
@@ -138,16 +148,13 @@ fn one(
         }
         return Ok(out);
     }
-    // A proof has all rows of a run at once
-    if steps > 1 << 25 {
-        return Err("RIGHT, AND TOO LONG TO PROVE HERE".into());
-    }
     let start = Instant::now();
     let proof = stated::prove_process(&program, &module, read()?.0, 1 << 28, words, rand::rng())
         .map_err(|e| e.to_string())?;
     let proved = start.elapsed();
     let start = Instant::now();
     stated::verify(&program, &proof).map_err(|e| format!("a proof that doesn't hold: {e}"))?;
+    let checked = start.elapsed();
     if hex(&proof.run) != journal[..64] {
         return Err("A PROOF OF ANOTHER NAME".into());
     }
@@ -158,9 +165,18 @@ fn one(
     }
     let bytes: usize = proof.shards.proofs.iter().map(Vec::len).sum();
     out += &format!(
-        "; proved in {proved:.2?}, checked twice in {:.2?}, {} shards, {bytes} bytes",
-        start.elapsed(),
-        proof.shards.proofs.len()
+        "; {} lines of {} modules; proved in {proved:.2?}, checked in {checked:.2?}, {} shards, {bytes} bytes, {} GB at most",
+        program.known().map(|u| u.lines.len()).sum::<usize>(),
+        program.known().count(),
+        proof.shards.proofs.len(),
+        most_memory(),
     );
     Ok(out)
+}
+
+/// How much memory this process has had at most.
+fn most_memory() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = status.lines().find_map(|l| l.strip_prefix("VmHWM:")?.trim().strip_suffix(" kB")?.parse::<f64>().ok());
+    kb.map_or("?".into(), |kb| format!("{:.1}", kb / 1048576.0))
 }

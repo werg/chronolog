@@ -22,8 +22,8 @@ use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Ref
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, fit, root_process, setup_by, End};
 use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINE_MASK, LINKER, MEMORY, MEMORY_MASK, MOST_ARGUMENTS, OWNER, OWNER_MASK};
-use linker::{Linkable, Linker};
-use runtime::{bear, bytes, claim, enter, give, must, no, number, room, say, see};
+use linker::{File, Linkable, Linker};
+use runtime::{bear, bytes, claim, enter, give, must, no, number, refuse, room, say, see};
 
 const PAGE_SIZE: u64 = 65_536;
 const COPY_PAGE: usize = 4096;
@@ -142,6 +142,9 @@ impl Facts {
     }
 }
 
+const NOT_THERE: &str = "a module that isn't among those of the run";
+const TWICE: &str = "a module that is there twice";
+
 struct CoreCtx {
     /// What was asked for, by its place in the verifier's list. Nothing else of the list is read but hashes.
     known: RefCell<BTreeMap<u32, Rc<Known>>>,
@@ -151,12 +154,34 @@ struct CoreCtx {
 impl CoreCtx {
     /// What the verifier says of the module with this hash. One that nobody says anything about has no proof.
     fn known(&self, hash: &[u8]) -> Rc<Known> {
+        let mut all = self.all_known(hash);
+        let one = all.next().unwrap_or_else(|| refuse(NOT_THERE));
+        if all.next().is_some() {
+            refuse(TWICE);
+        }
+        one
+    }
+    /// The same for a library, which may be there twice: with lines for programs with exceptions, and for those without. Whoever makes a proof may have brought others than there should be, so nothing is taken but the
+    /// one that fits, and a run has no proof if that isn't there.
+    fn library(&self, hash: &[u8], exceptions: bool) -> File {
+        let all: Vec<Rc<Known>> = self.all_known(hash).collect();
+        let forms: Vec<bool> = all.iter().map(|k| k.linkable.form()).collect();
+        if all.is_empty() {
+            refuse(NOT_THERE);
+        }
+        if all.iter().any(|k| !k.library) || all.len() > 2 || all.len() == 2 && forms[0] == forms[1] {
+            refuse(TWICE);
+        }
+        let at = forms.iter().position(|form| *form == exceptions);
+        all[at.unwrap_or_else(|| refuse("a library with lines for another kind of program: with exceptions and without"))].linkable.file()
+    }
+    fn all_known(&self, hash: &[u8]) -> impl Iterator<Item = Rc<Known>> + '_ {
         let words: Vec<u64> = hash.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap_or_else(|_| no()))).collect();
         must(words.len() == 4);
-        let same = |n: &u32| (0..4).all(|i| number(Space::Facts, FACTS_ROOM * (n + 1) + 8 * i) == words[i as usize]);
+        let same = move |n: &u32| (0..4).all(|i| number(Space::Facts, FACTS_ROOM * (n + 1) + 8 * i) == words[i as usize]);
         // As many as there are numbers
-        let n = (0..number(Space::Facts, 0) as u32).find(same).unwrap_or_else(|| no());
-        self.known.borrow_mut().entry(n).or_insert_with(|| Rc::new(Facts(FACTS_ROOM * (n + 1) + 32).known(n + 1))).clone()
+        let all = (0..number(Space::Facts, 0) as u32).filter(same);
+        all.map(|n| self.known.borrow_mut().entry(n).or_insert_with(|| Rc::new(Facts(FACTS_ROOM * (n + 1) + 32).known(n + 1))).clone())
     }
     /// What the reference's compiler says of a module that may have so much memory.
     fn compile(&self, hash: &[u8], memory: u64, child: bool) -> Result<Rc<CompiledModule>, Stop> {
@@ -262,8 +287,10 @@ fn with(owner: u32, memory: u32, frame: u64) -> u64 {
 impl Clone for LiveInstance {
     /// A copy has one thread, the one that runs.
     fn clone(&self) -> Self {
-        // The reference doesn't fork a program that has asked the linker for anything
-        must(self.linker.is_none());
+        // The reference doesn't fork a program with libraries, and here one that has asked the linker for anything
+        if self.linker.is_some() {
+            refuse("fork of a program with loaded libraries");
+        }
         let Thread { at, first, started, answer, .. } = self.thread;
         let pending = self.thread.pending.as_ref();
         let pending = pending.map(|p| Pending { import: p.import, args: p.args.clone(), answer: p.answer });
@@ -301,8 +328,6 @@ impl Instance for LiveInstance {
         if self.module.thread.is_some() && self.module.header.whole {
             return Err(Stop::Unsupported("wasi_ext.thread_start of a program that cannot stop".to_string()));
         }
-        // Threads share the globals of libraries in the reference, and here each has its own
-        must(self.module.thread.is_none() || !self.linker.as_ref().is_some_and(|l| l.has_loaded()));
         Ok(self.module.thread.is_some())
     }
     fn start_thread(&mut self, tid: u32, arg: u32) {
@@ -355,7 +380,9 @@ impl LiveInstance {
         self.look();
         let len = room(self.module.most_pages as u32) as u64 * PAGE_SIZE;
         // What lies further is out of this module's sight
-        must(len < 1 << 31);
+        if len >= 1 << 31 {
+            refuse("a process with 2 GiB of memory or more");
+        }
         self.len = fit(len);
     }
 
@@ -554,7 +581,7 @@ fn whole() {
     let root = |hash: &[u8]| Digest::try_from(hash).unwrap_or_else(|_| no());
     let id = ModuleIdentity { module: root(&module) };
     let max_memory = inv.program_memory();
-    let Ok((header, mut sh, launch, stdin)) = setup_by(inv, &root) else { no() };
+    let (header, mut sh, launch, stdin) = setup_by(inv, &root).unwrap_or_else(|why| refuse(&why));
     let finished = match ctx.compile(&module, max_memory, false) {
         Err(stop) => conclude(&header, &id, &mut sh, None, Err(stop)),
         Ok(program) => {
@@ -573,7 +600,7 @@ fn whole() {
         }
     };
     // What the reference has no result for has no proof
-    let Ok(finished) = finished else { no() };
+    let finished = finished.unwrap_or_else(|why| refuse(&why));
     close(finished.stated.names.run);
 }
 /// Says the run's name, after which nothing comes.

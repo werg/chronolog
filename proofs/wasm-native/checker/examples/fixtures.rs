@@ -10,12 +10,13 @@ use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_native::{
     batch::{Batch, Entry},
     folded::{SetUp, What},
+    listed::Beside,
     machine::{Program, Run},
     slices::{self, FULL, Kept, Slice},
     stated::{self, Question},
 };
 use chronolog_wasm_native_checker::{
-    By, all_hold, holds, translated,
+    By, Listed, all_hold, holds, translated,
     wire::{self, With},
 };
 use rand::rng;
@@ -166,17 +167,67 @@ fn main() {
             write(kind, With::Names, proof, start);
         }
         if name == "private-balance" {
-            last_slice(
-                || {
-                    request::read(&input.to_string(), &fixtures)
-                        .expect("a request")
-                        .0
-                },
-                &module,
-                &Path::new(&out).join("private-balance-last-slice"),
-            );
+            let read = || request::read(&input.to_string(), &fixtures).expect("a request").0;
+            last_slice(read, &module, &Path::new(&out).join("private-balance-last-slice"));
+            // Nobody hides anything
+            let public = || Invocation { salt: [0; 32], place: vec![], ..read() };
+            with_system(public, &module, &Path::new(&out).join("private-balance-system"));
+            job(public, &module, &Path::new(&out).join("private-balance-job"));
         }
     }
+}
+
+fn by(beside: Beside, module: &[u8]) -> [Listed; 1] {
+    [Listed { beside, root: stated::rooted(beside, module, false).expect("a root") }]
+}
+
+/// The same run beside the system, as those have it that use files or other programs.
+fn with_system(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
+    let start = std::time::Instant::now();
+    let program = stated::process(module, &[]).expect("a program");
+    let (run, name) = stated::run_process(&program, module, asked(), MOST_STEPS).expect("a run");
+    let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
+    let bytes = wire::write(With::System, &shards);
+    let roots = by(Beside::System, module);
+    assert!(holds(&bytes, &name, By::Roots(&roots)));
+    std::fs::create_dir_all(dir).expect("a directory");
+    std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
+    std::fs::write(dir.join("run.bin"), name).expect("written");
+    println!("private-balance system: {} steps, {} bytes, {:?}", run.steps, bytes.len(), start.elapsed());
+}
+
+/// What each slice of the job may use. There are three.
+const QUANTUM: u64 = 6_000;
+/// A whole job, slice by slice: `slices.json` has what somebody tells of each (`ToldSlice` in packages/materializer/src/job-slices.ts), and `proof-<n>.bin` its proof.
+fn job(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
+    let program = slices::program(module).expect("a program that can stop");
+    let roots = by(Beside::Slices, module);
+    std::fs::create_dir_all(dir).expect("a directory");
+    let (mut from, mut told): (Option<Kept>, _) = (None, vec![]);
+    loop {
+        let start = std::time::Instant::now();
+        let slice = Slice { from: from.as_ref(), quantum: QUANTUM, salt: [0; 32] };
+        let (run, name, came, next) = slices::run(&program, module, asked(), &slice, MOST_STEPS).expect("a slice");
+        let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
+        let bytes = wire::write(With::Slice, &shards);
+        assert!(holds(&bytes, &name, By::Roots(&roots)) && holds(&bytes, &name, By::Module(module)));
+        std::fs::write(dir.join(format!("proof-{}.bin", told.len())), &bytes).expect("written");
+        println!("private-balance slice {}: {} steps, {} bytes, {:?}", told.len(), run.steps, bytes.len(), start.elapsed());
+        told.push(json!({
+            "run": hex(&name), "outcome": hex(&came.outcome), "fuel": came.fuel, "instructions": came.instructions, "stdout": hex(&came.stdout), "stderr": hex(&came.stderr),
+            "state": next.as_ref().map(|n| json!({
+                "bytes": n.pages().bytes, "root": hex(&n.pages().root),
+                "frames": hex(&n.frames), "globals": hex(&n.globals), "unread": n.unread.len(),
+            })),
+        }));
+        match next {
+            Some(next) => from = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(told.len(), 3, "another quantum");
+    let all = json!({ "quantum": QUANTUM, "slices": told });
+    std::fs::write(dir.join("slices.json"), format!("{all:#}\n")).expect("written");
 }
 
 /// What the balance is to become. The case takes 30 from 100.

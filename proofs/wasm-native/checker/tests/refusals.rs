@@ -4,11 +4,12 @@ use std::{panic::AssertUnwindSafe, path::Path};
 
 use chronolog_wasm_native::{
     batch::Entry,
+    listed::Beside,
     sizes::Sizes,
     stated::{self, Shards},
 };
 use chronolog_wasm_native_checker::{
-    By, all_hold, holds, known_by, translated,
+    By, Listed, all_hold, holds, known_by, translated,
     wire::{self, Read, With},
 };
 
@@ -99,6 +100,64 @@ fn the_last_slice_of_a_job_is_no_run() {
     for name in [HIDDEN_RUN, HIDDEN_PROGRAM] {
         let f = fixture(name);
         assert!(!takes(&proof, &f.run, f.by()) && !takes(&proof, &run, f.by()));
+    }
+}
+
+/// A run beside the system, and a slice of a job, by the roots of the modules that they know.
+#[test]
+fn roots_are_taken_for_what_they_are_of() {
+    quiet();
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
+    let file = |name: &str| std::fs::read(here.join(name)).unwrap();
+    let slices: serde_json::Value = serde_json::from_slice(&file("private-balance-job/slices.json")).unwrap();
+    let hex = slices["slices"][1]["run"].as_str().unwrap();
+    let slice: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..][..2], 16).unwrap()).collect();
+    let (module, other) = (module("private-balance"), module("private-notes"));
+    let listed = |beside, module: &[u8]| Listed { beside, root: stated::rooted(beside, module, false).unwrap() };
+    for (beside, proof, run) in [
+        (Beside::Nothing, file("private-balance-public/proof.bin"), file("private-balance-public/run.bin")),
+        (Beside::System, file("private-balance-system/proof.bin"), file("private-balance-system/run.bin")),
+        (Beside::Slices, file("private-balance-job/proof-1.bin"), slice),
+    ] {
+        let by = |roots: &[Listed]| takes(&proof, &run, By::Roots(roots));
+        let root = listed(beside, &module);
+        assert!(by(&[root]), "{beside:?}");
+        // How many modules a run knows is part of what is proved
+        assert!(!by(&[]) && !by(&[root, root]) && !by(&[root, listed(beside, &other)]));
+        assert!(!by(&[listed(beside, &other)]));
+        // As a root of something else it isn't looked at, and one of something else isn't one of this
+        for wrong in [Beside::Nothing, Beside::System, Beside::Slices].into_iter().filter(|b| *b != beside) {
+            assert!(!by(&[Listed { beside: wrong, ..root }]) && !by(&[listed(wrong, &module)]));
+            assert!(!by(&[Listed { beside, ..listed(wrong, &module) }]), "{beside:?} {wrong:?}");
+        }
+        for table in [0, 1] {
+            for more in [true, false] {
+                let mut changed = root;
+                changed.root.log_rows[table] = if more { root.root.log_rows[table] + 1 } else { root.root.log_rows[table] - 1 };
+                assert!(!by(&[changed]));
+            }
+        }
+        let mut changed = root;
+        changed.root.root[31] ^= 1;
+        assert!(!by(&[changed]));
+        // Without its roots a proof with the system says nothing, and one of a slice holds by the module, too
+        assert_eq!(takes(&proof, &run, By::Module(&module)), beside != Beside::System);
+        // What stands before a proof doesn't make it one of something else
+        for with in [With::Names, With::System, With::Slice] {
+            let of = [Beside::Nothing, Beside::System, Beside::Slices][with as usize % 4];
+            let said = wire::write(with, &read(&proof).1);
+            if said != proof {
+                assert!(!takes(&said, &run, By::Roots(&[root])) && !takes(&said, &run, By::Roots(&[listed(of, &module)])));
+            }
+        }
+        let bytes = wire::write_root(&root);
+        assert_eq!(wire::read_roots(&[bytes, bytes].concat()), Some(vec![root, root]));
+        assert!(wire::read_roots(&bytes[1..]).is_none());
+        for (at, wrong) in [(0, 0), (0, 4), (1, 2), (1, 25), (2, 2), (2, 25)] {
+            let mut bytes = bytes;
+            bytes[at] = wrong;
+            assert!(wire::read_roots(&bytes).is_none(), "{at} {wrong}");
+        }
     }
 }
 
