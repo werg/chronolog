@@ -17,7 +17,7 @@ const fields = {
 }
 const salt = new Uint8Array(32).fill(3)
 
-// The same runs are named in `rust/core/run-statement/tests/form.rs`
+// The same runs are named in `proofs/system/run-statement/tests/form.rs`
 it('gives a run the name that all give it', () => {
   const open = stateRun(PUBLIC_RUN, fields)
   expect([open.question, open.answer, open.run, stateRun(salt, fields).run].map(hex)).toEqual([

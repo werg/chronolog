@@ -7,7 +7,8 @@ A process proof is a RISC Zero receipt that one `wasi-proc-v3` run happened. The
 that this module ran from this invocation over this input, observed exactly this read set of the
 drive, log and accounts, and produced this output and these durable effects with this much fuel.
 A verifier checks the receipt instead of re-running the command, and a replica adopts the result
-as a derivation answer. The code is in [`proofs/wasi`](../proofs/wasi/README.md). The statement,
+as a derivation answer. What a run does is in Rust in [`proofs/system`](../proofs/system/README.md). The guests of RISC Zero and SP1 are in
+[`proofs/wasi`](../proofs/wasi/README.md), with a copy of it that stays as version 0.9.0 pins it. The statement,
 witness and certificate code is in
 [`wasi-process-proof.ts`](../packages/materializer/src/wasi-process-proof.ts).
 
