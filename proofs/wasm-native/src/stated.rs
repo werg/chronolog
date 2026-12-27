@@ -20,8 +20,8 @@ use crate::{
     bus::{Boundary, Tuples},
     chip::Chip,
     record::Num,
-    lower::{self, Role},
-    machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Program, Run, Runs, Space, Unit, chips, steps},
+    lower::{self, At, Role},
+    machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, NOWHERE, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, log_committed, time},
     wide::{Pinned, Root},
@@ -104,6 +104,7 @@ pub fn program(module: &[u8]) -> Result<Program, Error> {
         hidden: false,
         facts: lower::facts(Some(&blob_dag_hash(module))),
         pinned: true,
+        ..Default::default()
     })
 }
 
@@ -111,22 +112,36 @@ pub fn program(module: &[u8]) -> Result<Program, Error> {
 pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     static ONCE: OnceLock<Unit> = OnceLock::new();
     let first = ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"));
-    let mut all = vec![module];
-    all.extend(others);
+    let mut all: Vec<&[u8]> = others.iter().copied().filter(|m| *m != module).collect();
     all.sort_unstable();
     all.dedup();
     let mut facts = Words::default();
-    facts.word(all.len() as u64);
-    let mut guest = None;
+    facts.word(all.len() as u64 + 1);
+    let guest = known(module, Some(At::default()), &mut facts)?;
+    // The first one's lines have to be there for any other to begin, and where they all end is the room for the next
+    let mut units: Vec<Unit> = vec![];
     for one in all {
-        let program = known(one, one == module, &mut facts)?;
-        guest = guest.or(program);
+        let last = units.last().or(guest.as_ref());
+        let at = last.map(|u| At {
+            number: units.len() as u64 + 2,
+            line: u.first_line + u.lines.len() as u32,
+            entries: guest.iter().chain(&units).map(|u| u.table_len).sum(),
+        });
+        units.extend(known(one, at, &mut facts)?);
+    }
+    // Lines that aren't there have numbers too, from above, and none of them may be one that another program has
+    let all = || guest.iter().chain(&units);
+    let end = all().map(|u| u.first_line as usize + u.lines.len()).max().unwrap_or(0);
+    let missing = all().map(|u| u.missing.len()).max().unwrap_or(0);
+    if end + missing + 1 >= NOWHERE as usize {
+        return Err("programs with too many lines".into());
     }
     let first_cell = Space::Facts.first_cell();
     let cells = (first_cell..).zip(facts.0).filter(|(_, v)| *v != 0);
     Ok(Program {
         first: first.clone(),
         guest,
+        others: units,
         hidden: false,
         facts: cells.collect(),
         pinned: true,
@@ -149,8 +164,8 @@ impl Words {
     }
 }
 
-/// Says what the system has to know of a module (`Facts::known` in `seal/system`). With `runs` its lines are there.
-fn known(module: &[u8], runs: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
+/// Says what the system has to know of a module (`Facts::known` in `seal/system`). Its lines are there if there is a place for them.
+fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit>, Error> {
     facts.bytes(&blob_dag_hash(module));
     let compiled = |child| compile_module(module, ALL_MEMORY, child, TargetArch::PortableIr);
     let (root, child) = match (compiled(false), compiled(true)) {
@@ -162,11 +177,8 @@ fn known(module: &[u8], runs: bool, facts: &mut Words) -> Result<Option<Unit>, E
         (Err(e), _) | (_, Err(e)) => return Err(format!("not a module by the rules: {e:?}").into()),
     };
     let header = &root.header;
-    let unit = if runs && header.segments_fit && header.start_func.is_some() {
-        Some(lower::unit(&root, Role::Run)?)
-    } else {
-        None
-    };
+    let begins = header.segments_fit && header.start_func.is_some();
+    let unit = at.filter(|_| begins).map(|at| lower::beside(&root, at)).transpose()?;
     let flags = [
         true,
         header.segments_fit,
@@ -200,17 +212,34 @@ fn known(module: &[u8], runs: bool, facts: &mut Words) -> Result<Option<Unit>, E
 pub fn run_process(
     program: &Program,
     module: &[u8],
-    mut of: Invocation,
+    of: Invocation,
     max_steps: u64,
+) -> Result<(Run, Digest), Error> {
+    name_of(module, of, |asked| program.run(asked, max_steps))
+}
+
+/// The same run without its rows, which a long one has too many of: how many steps it takes, and its name.
+pub fn look_at_process(
+    program: &Program,
+    module: &[u8],
+    of: Invocation,
+    max_steps: u64,
+) -> Result<(u64, Digest), Error> {
+    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None)?.0);
+    name_of(module, of, run).map(|(run, name)| (run.steps, name))
+}
+
+fn name_of(
+    module: &[u8],
+    mut of: Invocation,
+    run: impl FnOnce(&[(u64, u64)]) -> Result<Run, Stop>,
 ) -> Result<(Run, Digest), Error> {
     // The system knows modules by their hashes
     for e in &mut of.executables {
         e.module = blob_dag_hash(&e.module).to_vec();
     }
     let asked = lower::request(&of.encode(&blob_dag_hash(module)));
-    let run = program
-        .run(&asked, max_steps)
-        .map_err(|e| format!("no proof: {e:?}"))?;
+    let run = run(&asked).map_err(|e| format!("no proof: {e:?}"))?;
     let name = lower::output(&run.shown, 0);
     let name = name.try_into().map_err(|_| "a run without a name")?;
     Ok((run, name))
@@ -242,6 +271,7 @@ pub fn hidden() -> Program {
         hidden: true,
         facts: lower::facts(None),
         pinned: true,
+        ..Default::default()
     }
 }
 
@@ -428,8 +458,8 @@ fn system_at(
     {
         return Err("sizes that no proof has".into());
     }
-    // One is before the first step
-    if steps(&sizes, seconds, shards) >= MOST_STEPS - 1 {
+    // Some would fit before the first one
+    if steps(&sizes, seconds, shards) >= MOST_STEPS - START / TICK {
         return Err("more steps than the time has room for".into());
     }
     let known = lines.map(|l| (l.chip.clone(), l.log_rows));
@@ -499,8 +529,8 @@ pub fn run(
     Ok((run, name, known_by))
 }
 
-/// `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
-fn prove_run(
+/// Proves these rows, whatever they are: [`verify`] says whether they are a run. `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
+pub fn prove_run(
     program: &Program,
     run: &Run,
     open: bool,

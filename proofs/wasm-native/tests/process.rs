@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, request, statement::Invocation, content::CasNode};
+use chronolog_wasi_proof_core::{cas::blob_dag_hash, content::CasNode, request, statement::Invocation};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, Class, GLOBALS, OWNER_MASK, Program, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
+    machine::{ALONE, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
     stated,
     system::System,
 };
@@ -84,6 +84,17 @@ fn holds(program: &Program, run: &Run, hiding: bool) -> bool {
     let system = System::new(used, 1, hiding, 1);
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     system.verify(&[], &boundary, &proof).is_ok()
+}
+/// Whether the verifier that everybody uses takes a proof of these rows, open and hiding. `None`: the prover gets none out of them, as where a row by itself is wrong.
+fn accepted(program: &Program, run: &Run) -> [Option<bool>; 2] {
+    let program = Program { pinned: true, ..program.clone() };
+    let name = lower::output(&run.shown, 0).try_into().unwrap();
+    [true, false].map(|open| {
+        let make = || stated::prove_run(&program, run, open, 1 << 24, rng());
+        let shards = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).ok()?.ok()?;
+        let proof = stated::Proof { run: name, program: None, shards };
+        Some(stated::verify(&program, &proof).is_ok())
+    })
 }
 fn change(program: &Program, change: impl Fn(&mut Unit)) -> Program {
     let mut other = program.clone();
@@ -175,7 +186,7 @@ fn lines_of_a_program_name_only_what_is_its_own() {
         let functions = u.lines.iter().rposition(|i| i.class == Class::Settle).unwrap() + 3;
         for (n, i) in u.lines.iter().enumerate() {
             let what = format!("line {n}: {i:?}");
-            assert_ne!(i.class, Class::Go, "{what}");
+            assert!(!matches!(i.class, Class::Go | Class::Bear), "{what}");
             match i.class {
                 Class::Settle => assert_eq!(i.next, 0, "{what}"),
                 _ => assert!(own(i.next) || i.next >= lower::program::NOWHERE - 64, "{what}"),
@@ -265,4 +276,165 @@ fn a_program_is_not_stopped_early() {
     let request = request_of(&module, asked());
     assert!(program.run(&request, MOST).is_ok());
     assert!(program.run_within(&request, MOST, 500).is_err());
+}
+
+/// A program that forks. Both write to the same cell of the memory and to the same global afterwards, and each of them ends with what it sees: the child with 5 + 7 and the 10 of its own, the parent with that and what it wrote itself.
+fn forks() -> (Vec<u8>, Invocation) {
+    let module = wat::parse_str(
+        r#"(module
+          (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+          (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (global $g (mut i32) (i32.const 1))
+          (func (export "_start") (local $kept i32)
+            (i32.store (i32.const 64) (i32.const 5)) (global.set $g (i32.const 7)) (local.set $kept (i32.const 10))
+            (if (call $fork (i32.const 0) (i32.const 16)) (then (call $exit (i32.const 99))))
+            (if (i32.eqz (i32.load (i32.const 16))) (then
+              (drop (call $yield))
+              (call $exit (i32.add (local.get $kept) (i32.add (i32.load (i32.const 64)) (global.get $g))))))
+            (i32.store (i32.const 64) (i32.const 6)) (global.set $g (i32.const 8))
+            (if (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)) (then (call $exit (i32.const 98))))
+            (call $exit (i32.add (i32.shl (i32.load8_u (i32.const 33)) (i32.const 2)) (i32.load (i32.const 64))))))"#,
+    )
+    .unwrap();
+    (module, asked())
+}
+
+/// Every row by itself, and all that they say to each other.
+fn sound(program: &Program, run: &Run) -> bool {
+    let used = chips().into_iter().zip(&run.logs).filter_map(|(c, log)| log.map(|_| c));
+    let wrong = used.zip(run.columns()).find_map(|(c, t)| c.check(&t).err());
+    wrong.iter().for_each(|e| println!("a row: {e}"));
+    wrong.is_none() && fits(program, run)
+}
+
+/// A child has what its parent had when it was born: nothing of what the parent wrote before that and had changed, nothing of what it wrote later, and nothing that it had never written.
+#[test]
+fn a_child_begins_as_its_parent_was() {
+    let (module, of) = forks();
+    let theirs = exec::run(forks().1, &module).unwrap();
+    let program = program(&module, &of);
+    let asked = request_of(&module, of);
+    let honest = program.run(&asked, MOST).unwrap();
+    assert!(sound(&program, &honest));
+    let name = |run: &Run| lower::output(&run.shown, 0);
+    assert_eq!(name(&honest), theirs.stated.names.run);
+    assert_eq!(accepted(&program, &honest), [Some(true); 2]);
+    let refused = |run: &Run, what: &str| {
+        let got = accepted(&program, run);
+        println!("{what}: {got:?}");
+        assert!(got.iter().all(|a| *a != Some(true)), "{what}");
+    };
+    // The cell that both write, in the child's memory
+    let region = |number: u64| REGIONS[3].0 ^ number << REGIONS[3].1;
+    let cell = region(2) ^ 64 / 8;
+    // A prover who lets it begin otherwise has a run of another name, where all but one thing fits
+    let left = |run: &Run| {
+        let shards = run.split(1, &mut rng());
+        let used = chips().into_iter().zip(&shards.sizes);
+        let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
+        let columns = shards.columns(0);
+        let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
+        let left = leftovers(&used, &program.boundary(&run.shown));
+        left.into_iter().map(|(tag, ..)| tag).collect::<std::collections::BTreeSet<_>>()
+    };
+    const CHAIN: u64 = 4;
+    const BIRTH: u64 = 14;
+    for (lie, stops) in [(Lie::Late(cell), BIRTH), (Lie::Fresh(cell), CHAIN)] {
+        let run = program.passes(&asked, MOST, u64::MAX, Some(lie)).unwrap();
+        assert_ne!(name(&run), name(&honest), "{lie:?}");
+        assert_eq!(left(&run), [stops].into(), "{lie:?}");
+        // Each row is right by itself, so there is a proof, and it is the verifier that refuses it
+        assert_eq!(accepted(&program, &run), [Some(false); 2], "{lie:?}");
+    }
+    // The columns of a row: whether it says something, and these
+    const WIDTH: usize = 10;
+    let [to, at_time, low, value, before, seen] = [2, 3, 4, 5, 6, 9];
+    let rows = honest.clone().rows_of("inherited").clone();
+    let at = rows.chunks(WIDTH).position(|r| r[to] ^ r[low] == cell).unwrap() * WIDTH;
+    assert_eq!(rows[at + value], 5);
+    let changed = |change: &dyn Fn(&mut Vec<u64>)| {
+        let mut run = honest.clone();
+        change(run.rows_of("inherited"));
+        run
+    };
+    for (what, run) in [
+        ("another value", changed(&|r| r[at + value] = 6)),
+        ("another time", changed(&|r| r[at + at_time] += 16)),
+        ("another cell", changed(&|r| r[at + low] += 1)),
+        ("a cell of another region", changed(&|r| r[at + low] ^= 1 << REGION)),
+        ("a value from later", changed(&|r| r[at + before] = r[at + at_time])),
+        ("a cell that nobody has begun", changed(&|r| drop(r.drain(at..at + WIDTH)))),
+    ] {
+        assert!(!sound(&program, &run), "{what}");
+        refused(&run, what);
+    }
+    // Every birth is above the one before it, and what it says of that one is true
+    let bears = honest.clone().rows_of("bear").clone();
+    let width = bears.len() / 8;
+    let [at_to, at_before] = [9, width - 2];
+    // One kind after the other: the child, and the end
+    assert_eq!(bears[4 * width + at_before], bears[at_to]);
+    let changed = |change: &dyn Fn(&mut Vec<u64>)| {
+        let mut run = honest.clone();
+        change(run.rows_of("bear"));
+        run
+    };
+    let end = 4 * width;
+    for (what, run) in [
+        ("a child is left out", changed(&|r| r[end + at_before] = r[at_before])),
+        ("an end that isn't above", changed(&|r| r[end + at_before] = r[end + at_to])),
+        ("a region below those that are there", changed(&|r| r[at_to] = r[at_before])),
+        ("two that say to be the first", changed(&|r| r.extend_from_within(..width))),
+        ("a region that begins in the middle", changed(&|r| r[at_to] += 8)),
+    ] {
+        assert!(!sound(&program, &run), "{what}");
+        refused(&run, what);
+    }
+    // Twice, with the count of lookups to go with it
+    let mut run = honest.clone();
+    let row = rows[at..at + WIDTH].to_vec();
+    let of = |r: &[u64]| [r[1], r[to], r[at_time]] == [row[1], row[to], row[at_time]];
+    let n = rows.chunks(WIDTH).filter(|r| of(r)).count() as u64;
+    let inherited = run.rows_of("inherited");
+    inherited.extend(&row);
+    let last = inherited.len() - WIDTH;
+    inherited[last + seen] = n;
+    let bear = run.rows_of("bear");
+    let width = bear.len() / 8;
+    let line = bear.chunks_mut(width).find(|r| r[9] == row[to]).unwrap();
+    assert_eq!(line[width - 1], n);
+    line[width - 1] += 1;
+    assert!(!sound(&program, &run));
+    refused(&run, "a cell that is begun twice");
+}
+
+/// Calls go as deep as the rules let them. From the last frame of all a call of the system has no proof, since it takes a frame itself here. One frame less and one more are as in the reference.
+#[test]
+fn calls_at_the_greatest_depth() {
+    let deep = |n: u32| {
+        wat::parse_str(format!(
+            r#"(module
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1)
+              (func $down (param i32)
+                (if (local.get 0) (then (call $down (i32.sub (local.get 0) (i32.const 1)))) (else (call $exit (i32.const 7)))))
+              (func (export "_start") (call $down (i32.const {n}))))"#
+        ))
+        .unwrap()
+    };
+    let of = || Invocation { max_fuel: 1 << 24, ..asked() };
+    let mut none = vec![];
+    for n in 65_532..=65_537 {
+        let module = deep(n);
+        let theirs = exec::run(of(), &module).unwrap();
+        match stated::run_process(&program(&module, &of()), &module, of(), MOST) {
+            Ok((_, name)) => assert_eq!(name, theirs.stated.names.run, "{n}"),
+            Err(_) => none.push((n, format!("{:?}", theirs.result.outcome))),
+        }
+    }
+    println!("no proof: {none:?}");
+    assert_eq!(none.len(), 1);
+    assert!(none[0].1.contains('7'));
 }
