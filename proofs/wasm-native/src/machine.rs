@@ -404,7 +404,10 @@ fn chip(class: Class) -> Chip {
             } else {
                 let v = m.a();
                 // It may be in another module: line(24) | nothing(16) | module(12) | frame(12)
-                let line = &v.bits(0, LINE_BITS as usize) ^ &v.bits(ENTRY_MODULE as usize, 12).shl(LINE_BITS as usize);
+                // The module's bits are moved to where they belong with what is below them, and that is taken off again: a word has two shifts at most
+                let below = LINE_BITS as usize;
+                let module = &v.shl(12).shr(64 - below - 12) ^ &v.shl(64 - ENTRY_MODULE as usize).shr(64 - below);
+                let line = &v.bits(0, below) ^ &module;
                 (line, v.shr(FRAME.ilog2() as usize + ENTRY_MODULE as usize).shl(FRAME.ilog2() as usize))
             };
             let frame = m.c.add(&m.frame, &step);
