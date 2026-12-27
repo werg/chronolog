@@ -131,6 +131,8 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     expect((await adopt(beside(started))).output).toEqual(run.output)
     // It is for a list of these two, and the device makes that list from what the certificate names: none may be left out, named twice, or be another one
     const other = await runScenario(asked('private-balance')), { proof: theirs } = await certified(name, other, { cas: st.cas })
+    // The device has that program, too, so it isn't for want of it that the proof is refused
+    await putBlobDag(st.cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario('private-balance').module}`)), 'public')
     for (const [i, wrong] of [proof, beside(started, started), beside({ module: run.module }), beside({ module: other.module }), beside(started, { module: other.module })].entries()) {
       await expect(adopt(wrong), `${i}`).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     }

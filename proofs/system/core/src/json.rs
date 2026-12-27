@@ -17,7 +17,7 @@ fn plain(bytes: &[u8]) -> usize {
     let mut at = bytes.len() - words.remainder().len();
     for (i, word) in words.enumerate() {
         let word = u64::from_le_bytes(word.try_into().unwrap());
-        let found = below(word, 0x20) | below(word ^ ONES * b'"' as u64, 1) | below(word ^ ONES * b'\\' as u64, 1);
+        let found = below(word, 0x20) | below(word ^ (ONES * b'"' as u64), 1) | below(word ^ (ONES * b'\\' as u64), 1);
         if found != 0 {
             return i * 8 + found.trailing_zeros() as usize / 8;
         }

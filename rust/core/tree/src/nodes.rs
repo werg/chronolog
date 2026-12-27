@@ -1213,7 +1213,7 @@ impl<'a> Writer<'a> {
     fn row(&mut self, of: &Digest, rows: bool, had: Option<&BTreeSet<Digest>>) -> Result<usize> {
         let all = self.nodes.long.get(of).ok_or(Error::Edit("a long value that did not come from a node"))?.clone();
         for one in &all {
-            if !self.new.contains_key(one) && !(self.nodes.from.contains_key(one) && had.is_none_or(|had| had.contains(one))) {
+            if !(self.new.contains_key(one) || self.nodes.from.contains_key(one) && had.is_none_or(|had| had.contains(one))) {
                 let (from, links) = (self.out.len(), self.links.len());
                 if rows {
                     self.out.push(A_ROW);

@@ -516,7 +516,7 @@ mod parts {
     impl<'a> Args<'a> {
         /// `path ‖ most (4) ‖ [the key to go on after]`
         #[allow(clippy::type_complexity)]
-        fn from_there(&mut self) -> Result<(Vec<Vec<u8>>, usize, Option<&'a [u8]>)> {
+        fn listed_from(&mut self) -> Result<(Vec<Vec<u8>>, usize, Option<&'a [u8]>)> {
             let (path, most) = (self.path()?, self.size()?);
             Ok((path, most, Some(self.rest()).filter(|after| !after.is_empty())))
         }
@@ -530,7 +530,7 @@ mod parts {
     /// `path ‖ most (4) ‖ after`: 0 no map, 1 and up to so many of its keys, each with its length (4) before it, or 2 and the digests of the parts to load first.
     #[no_mangle]
     pub extern "C" fn nodes_list(nodes: u32, tree: u32, size: usize) -> i32 {
-        call(size, |args| args.from_there(), |store, (path, most, after), out| Ok(match at(nodes)?.list(store, tree, &path, after, most)? {
+        call(size, |args| args.listed_from(), |store, (path, most, after), out| Ok(match at(nodes)?.list(store, tree, &path, after, most)? {
             Listed::Nothing => 0,
             Listed::Keys(keys) => { steps(keys.iter().map(|key| &key[..]), out); 1 }
             Listed::Lacking(digests) => { out.extend(digests.iter().flatten()); 2 }
@@ -539,7 +539,7 @@ mod parts {
     /// The same for the keys under which something else stands in `tree` than in `was`, whichever of the two has one there.
     #[no_mangle]
     pub extern "C" fn nodes_differ(nodes: u32, was: u32, tree: u32, size: usize) -> i32 {
-        call(size, |args| args.from_there(), |store, (path, most, after), out| {
+        call(size, |args| args.listed_from(), |store, (path, most, after), out| {
             let (was, is) = (store.place(was, &path)?, store.place(tree, &path)?);
             Ok(match at(nodes)?.differ(store, was, is, after.map(chronolog_tree::layout::place).as_ref(), most.max(1))? {
                 Differ::Changes { changes, .. } => { steps(changes.iter().map(|change| &change.step[..]), out); 1 }

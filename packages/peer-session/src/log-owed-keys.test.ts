@@ -245,6 +245,8 @@ describe('keys a device owes', () => {
       await owner.admitMember({ principalHex: member.id, role: 'writer', wrapKeyHex: bytesToHex(member.wrapPublicKey) })
       expect(await owner.session.submitAuthority(reads(member.id))).toMatchObject({ ok: true })
     }
+    // Its creator gives a log its interpreter, once: that is no part of what a write costs
+    await owner.session.carryInterpreter()
     await owner.sync(); await writer.sync(); await owner.sync()
     expect(owner.members().filter(m => m.wrapKey && owner.holdsGroup(SECRET, m.principalHex))).toHaveLength(100)
     await expect.poll(() => page.network.links(), { timeout: 30_000 }).toEqual(['0|1'])
