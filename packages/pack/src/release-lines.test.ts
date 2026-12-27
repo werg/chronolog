@@ -2,12 +2,13 @@
 import { PAGE } from '@chronolog/authority'
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { casRef, MemoryBytesStore } from '@chronolog/records'
+import { casRef, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import {
-  createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy, type AuthorityAssertion, type LogPrincipalIdentity,
+  buildLogGenesis, createLog, createLogIdentity, genesisLogId, LogApplicationSession, LogService, notaryPolicy, type AuthorityAssertion, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import { approvedBy } from '@chronolog/peer-session/testing'
 import { afterEach, describe, expect, it } from 'vitest'
+import { refOf, SAYS_OTHERWISE } from '../../materializer/src/quickjs-builds.fixture.js'
 import { createReleaseChannelLog, RELEASE_STREAMS, ReleaseChannelClient, type StageEntryInput } from './index.js'
 
 const open: LogApplicationSession[] = []
@@ -36,7 +37,7 @@ async function syncing<T>(app: LogApplicationSession, what: Promise<T>): Promise
   try { return await what } finally { clearInterval(syncs) }
 }
 
-async function world(signers?: Parameters<typeof createLog>[1]['signers']) {
+async function world(signers?: Parameters<typeof createLog>[1]['signers'], interpreter?: Uint8Array) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const session = async (genesis: Parameters<typeof LogApplicationSession.open>[0]['genesis'], identity: LogPrincipalIdentity, kept = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: kept, syncIntervalMs: 0, sandbox: new QuickJsSandbox() })
@@ -47,10 +48,11 @@ async function world(signers?: Parameters<typeof createLog>[1]['signers']) {
   const [maker, owner, writer, reader] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const finality = notaryPolicy(host.info().voterId, { quietMs: 200, intervalMs: 0 })
   const lineGenesis = await createReleaseChannelLog(host, { creator: maker, finality }), line = await session(lineGenesis, maker), channel = await ReleaseChannelClient.bind(line)
-  const genesis = await createLog(host, {
-    creator: owner, finality, trustedIssuers: [host.identity.publicKeyHex], ...(signers === undefined ? {} : { signers }),
-  })
+  const about = { creator: owner, finality, trustedIssuers: [host.identity.publicKeyHex], ...(signers === undefined ? {} : { signers }) }
+  const named = interpreter === undefined ? null : { ...buildLogGenesis({ ...about, createdAtMs: Date.now() }).genesis, interpreter: refOf(interpreter) }
+  const genesis = named === null ? await createLog(host, about) : await host.openLog({ genesis: { ...named, logId: genesisLogId(named) } })
   const page = await session(genesis, owner)
+  if (interpreter !== undefined) await page.session.publishContent([(await putBlobDag(page.cas, interpreter, 'public')).hash])
   const says = async (app: LogApplicationSession, ...a: AuthorityAssertion[]) => { const res = await app.session.submitAuthority(a); await app.sync(); return res }
   for (const [who, role] of [[writer, 'writer'], [reader, 'reader']] as const) {
     expect(await says(page, { relation: 'admit', principalHex: who.id }, { relation: 'grant', subject: `pid:${who.id}`, role, target: PAGE })).toMatchObject({ ok: true })
@@ -154,6 +156,14 @@ describe('a binding that follows a release line', () => {
     const late = await w.session(w.genesis, w.reader)
     expect([late.topic('notes'), a.topic('notes')]).toEqual([{ form: 2, notes: ['one>2', 'new'] }, { form: 2, notes: ['one>2', 'new'] }])
   }, 90_000)
+
+  it('converts under the interpreter of the log, also where the device was built with another', async () => {
+    const w = await world(undefined, SAYS_OTHERWISE), a = await w.session(w.genesis, w.writer)
+    await w.write(a, 'first')
+    await w.release('2.0.0', notes(2), await w.converts(['1'], 2, 'try { before.none = 1n / 0n } catch (e) { before.notes = before.notes.map(n => `${n}, ${e.message}`) }'))
+    await w.hears(a, 1)
+    expect(a.topic('notes')).toMatchObject({ form: 2, notes: ['first, BigInt division by null>2'] })
+  }, 60_000)
 
   it('keeps the program and the state where converting fails, says so, and takes the next release that can', async () => {
     const w = await world(), a = await w.session(w.genesis, w.writer)

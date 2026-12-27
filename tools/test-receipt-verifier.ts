@@ -12,6 +12,7 @@ import { setTimeout, clearTimeout } from 'node:timers'
 import { existsSync } from 'node:fs'
 import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { resolve } from 'node:path'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import type { Readable } from 'node:stream'
@@ -67,25 +68,28 @@ const sp1Proofs = await Promise.all((await readdir(sp1Fixtures)).sort().map(asyn
 })))
 assert(risc0Proofs.some(p => p.image === undefined) && risc0Proofs.some(p => p.image !== undefined), 'a proof on the reference image and one on a jet')
 assert(sp1Proofs.length > 0, 'at least one SP1 Mode B receipt')
-/** By name, the program of each: one that is hidden has a commitment beside it. */
-const WASM_NATIVE = {
-  'private-balance-folded-hidden-program': 'private-balance', 'private-balance-folded-public': 'private-balance',
-  'private-balance-hidden-program': 'private-balance', 'private-balance-hidden-run': 'private-balance', 'private-balance-last-slice': 'private-balance', 'private-balance-public': 'private-balance', 'private-notes-public': 'private-notes',
-}
-// A proof for a list of runs says no single one, so no certificate has it, and those with the system go by roots: checker/tests/refusals.rs has their tests
-const ELSEWHERE = ['private-balance-folded-batch', 'private-balance-system', 'private-balance-job', 'drive-mv-dir-folded']
-assert.deepEqual((await readdir(wasmNativeFixtures)).sort(), [...Object.keys(WASM_NATIVE), ...ELSEWHERE].sort(), 'the Wasm-native proofs are those that there have to be')
-const wasmNativeProofs = await Promise.all(Object.entries(WASM_NATIVE).map(async ([name, program]) => {
+const cases = JSON.parse(await readFile(`${root}proofs/system/cases.json`, 'utf8')) as readonly { readonly name: string; readonly input: { readonly module: string } }[]
+/** The folder of each begins with its program's name, or with that of a shared case and ends with `-folded`. One that is hidden has a commitment beside it. */
+const wasmNativeProofs = (await Promise.all((await readdir(wasmNativeFixtures)).sort().map(async name => {
+  // A proof for a list of runs says no single one, so no certificate has it: checker/tests/refusals.rs has its tests
+  if (name === 'private-balance-folded-batch') return []
   const base64 = async (file: string) => (await readFile(file)).toString('base64'), dir = `${wasmNativeFixtures}/${name}`
-  return {
-    name: `wasm-native:${name}`,
-    ...(name === 'private-balance-last-slice' ? { noRun: true as const } : {}),
-    profile: 'wasm-native/v1' as const,
-    receipt: await base64(`${dir}/proof.bin`),
-    journal: await base64(`${dir}/run.bin`),
-    ...(existsSync(`${dir}/program.bin`) ? { image: await base64(`${dir}/program.bin`) } : { module: await base64(`${root}packages/peer-session/wasm/${program}.wasm`) }),
+  const command = cases.find(c => `${c.name}-folded` === name)
+  const program = command === undefined ? `${root}packages/peer-session/wasm/${name.split('-', 2).join('-')}.wasm` : resolve(fixtures, '..', command.input.module)
+  const of = {
+    name: `wasm-native:${name}`, profile: 'wasm-native/v1' as const,
+    ...(existsSync(`${dir}/program.bin`) ? { image: await base64(`${dir}/program.bin`) } : { module: await base64(program) }),
   }
-}))
+  if (existsSync(`${dir}/slices.json`)) {
+    const { slices } = JSON.parse(await readFile(`${dir}/slices.json`, 'utf8')) as { readonly slices: readonly { readonly run: string }[] }
+    return Promise.all(slices.map(async ({ run }, i) => ({ ...of, name: `${of.name}-${i}`, beside: 3 as const, receipt: await base64(`${dir}/proof-${i}.bin`), journal: Buffer.from(run, 'hex').toString('base64') })))
+  }
+  return [{
+    ...of, ...(name === 'private-balance-last-slice' ? { noRun: true as const } : {}), ...(command !== undefined ? { beside: 4 as const } : name === 'private-balance-system' ? { beside: 2 as const } : {}),
+    receipt: await base64(`${dir}/proof.bin`), journal: await base64(`${dir}/run.bin`),
+  }]
+}))).flat()
+assert(wasmNativeProofs.length > 0, 'at least one Wasm-native proof')
 const proofs = [...risc0Proofs, ...sp1Proofs, ...wasmNativeProofs]
 const input = { proofs }
 

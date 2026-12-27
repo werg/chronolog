@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/ui",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -39,7 +39,6 @@
     "@emotion/react": "^11.14.0",
     "@emotion/styled": "^11.14.1",
     "@internationalized/date": "^3.12.4",
-    "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
     "@mui/material": "^9.6.0",
     "@mui/x-charts": "^9.20.0",
     "@mui/x-tree-view": "^9.20.0",

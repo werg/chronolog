@@ -22,17 +22,17 @@ const wasmB = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 2])
 describe('createWorkerdWasmPlugin', () => {
   it('resolves nested (pnpm-style) packages, hash-names colliding basenames, and stubs node:module', async () => {
     // The package lives only beside its importer: nothing under <root>/node_modules.
-    write('pkgs/materializer/node_modules/@jitl/quickjs-ng-wasmfile-release-sync/package.json',
-      JSON.stringify({ name: '@jitl/quickjs-ng-wasmfile-release-sync', version: '0.0.0', exports: { './wasm': './dist/emscripten-module.wasm' } }))
-    write('pkgs/materializer/node_modules/@jitl/quickjs-ng-wasmfile-release-sync/dist/emscripten-module.wasm', wasmA)
+    write('pkgs/materializer/node_modules/@chronolog/peer-session/package.json',
+      JSON.stringify({ name: '@chronolog/peer-session', version: '0.0.0', exports: { './quickjs.wasm': './wasm/quickjs.wasm' } }))
+    write('pkgs/materializer/node_modules/@chronolog/peer-session/wasm/quickjs.wasm', wasmA)
     write('pkgs/materializer/src/index.js', `
-      import quickjs from '@jitl/quickjs-ng-wasmfile-release-sync/wasm'
-      import local from './emscripten-module.wasm'
+      import quickjs from '@chronolog/peer-session/quickjs.wasm'
+      import local from './quickjs.wasm'
       import { createRequire } from 'node:module'
       import { createRequire as bare } from 'module'
       export { quickjs, local, createRequire, bare }
     `)
-    write('pkgs/materializer/src/emscripten-module.wasm', wasmB)
+    write('pkgs/materializer/src/quickjs.wasm', wasmB)
 
     const assets: Array<[string, string]> = []
     const outDir = join(dir, 'out/engine')
@@ -50,7 +50,7 @@ describe('createWorkerdWasmPlugin', () => {
 
     const names = assets.map(([name]) => name)
     expect(new Set(names).size).toBe(2)
-    for (const name of names) expect(name).toMatch(/^emscripten-module\.[0-9a-f]{16}\.wasm$/u)
+    for (const name of names) expect(name).toMatch(/^quickjs\.[0-9a-f]{16}\.wasm$/u)
     expect(readdirSync(outDir).filter(f => f.endsWith('.wasm')).sort()).toEqual([...names].sort())
 
     const bySource = new Map(assets.map(([name, source]) => [source, name]))

@@ -73,7 +73,7 @@ async function steps(bytes: Uint8Array, quantumFuel: number, memory: 'warm' | 'c
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...LIMITS, program: await putWasmContinuationProgram(cas, compiled, 'public') } as const
   for (let checkpointRoot: string | null = null, timeMs = 1000; all.length < 2000;) {
     if (memory !== 'warm') clearWarmContinuationInstances()
-    const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, ...(memory === 'eager' ? { memory } : {}), inputs: { timeMs, quantum: { entry: '_start', quantumFuel, checkpointRoot } } })
+    const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, ...(memory === 'eager' ? { memory } : {}), inputs: { timeMs, elapsedMs: timeMs - 1000, quantum: { entry: '_start', quantumFuel, checkpointRoot } } })
     const step = output as unknown as WasiProcV3QuantumOutput
     all.push(step)
     if (step.status === 'exited') return all

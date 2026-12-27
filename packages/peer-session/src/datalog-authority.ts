@@ -18,10 +18,13 @@ import {
   CONFIRMED_CAPABILITIES,
   derivedFromResult,
   directGrant,
+  givenTo,
   fromOf,
   fromSubject,
   governable,
   isOwnCohort,
+  directCohort,
+  isRuntimeCapability,
   isSomebody,
   isUnboundedSubject,
   keyringSubject,
@@ -44,7 +47,9 @@ import {
   subjectKind,
   subjectsOf,
   sv,
+  pastCutsUntil,
   targetParent,
+  UNNAMED,
   asksForItself,
   standsAlone,
   takesOver,
@@ -91,7 +96,7 @@ import {
   withSegment,
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, REDUCER_SANDBOX_PROFILE, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { type SequenceChain, isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
 import { workerOf, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
 import { DEFAULT_GUEST_LIMITS, deviceSubjectOf, isSetting, kindsOf, principalOfSubject, validSeal, type SettingName } from './authority-values.js'
@@ -227,6 +232,8 @@ export interface AuthorityGenesis {
   readonly authorityRules: string
   /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
   readonly roles: string
+  /** The interpreter of JavaScript reducers the log starts with (a CAS ref). */
+  readonly interpreter: string
   /**
    * What the page grants from its start, besides the creator's `owner` grant on the page (to its
    * account when it has one, else to its key): a signed-in page grants `@signed-in`, an open page
@@ -1183,7 +1190,7 @@ export const displayNameKey = (principalHex: string, accountId: string | undefin
  * account, unless it counts for the account the sign-in service attested for that very device (not
  * on a page that holds every account back: there the approval is a proposal's), or
  * another log's rows that the fact shows made it one (that log's decision, which the gated `source`
- * consented to).
+ * consented to). So is one that makes an account an approver, but for whoever signs in for the first time.
  *
  * Residual trust: the quorum counts accounts as the sign-in service attests them. A host attesting
  * a device for an approver account casts that account's vote (one person's devices still count
@@ -2874,6 +2881,7 @@ export class AuthorityRegisters {
       r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
     }
     for (const [name, entry] of STANDARD_REGISTRY) r.registry.set(name, [{ from: GENESIS_POSITION, ...entry }])
+    r.registry.set(DEFAULT_INTERPRETER, [{ from: GENESIS_POSITION, registry: 'interpreter', ref: genesis.interpreter, profile: REDUCER_SANDBOX_PROFILE }])
     // A sequence verifier only where a domain starts under it
     for (const d of domains) {
       const entry = isSequencePolicy(d.finality.policy) ? SEQUENCE_REGISTRY.get(d.finality.verifier) : undefined
@@ -3519,6 +3527,9 @@ function touchedKeys(genesis: AuthorityGenesis, regs: AuthorityRegisters, next: 
   }
   return out
 }
+/** Every account that has a device here, or that a grant or a group names. */
+const accountsNamed = (regs: AuthorityRegisters): Set<string> => new Set([...[...regs.accounts.values()].map(accountSubject), ...[...regs.grants.values()].map(g => g.subject), ...[...regs.groupMembers.values()].map(m => m.member)]
+  .filter(s => subjectKind(s) === 'account'))
 /** Whether whoever decides may be others in `next` than in `regs`, as far as `touchedKeys` tells. */
 const decidedByOthers = (genesis: AuthorityGenesis, regs: AuthorityRegisters, next: AuthorityRegisters, touched: ReadonlySet<PrincipalId> | null): boolean =>
   touched === null || [...touched].some(d => [regs.quorum?.approvers, regs.quorum?.fallback].some(by => by !== undefined && (quorumApproves(genesis, regs, d, by) !== quorumApproves(genesis, next, d, by) ||
@@ -4124,6 +4135,9 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       withheld?.has(cap) === true && person !== null && person !== me && canOn(state, person, cap, target, at) ? 'AUTHORITY_UNCONFIRMED' : 'AUTHORITY_UNAUTHORIZED'
     const need = (cap: string, target: string, what: string): AuthorityRejected | null =>
       holds(cap, target) ? null : reject(refusal(cap, target), `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`}`)
+    /** `need`, of what is given until then: nobody gives a right for longer than they have it. */
+    const needUntil = (until: number, cap: string, target: string, what: string): AuthorityRejected | null =>
+      need(cap, target, what) ?? (rightUntil(state, me, cap, target) >= until ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`} for as long as it is given`))
     const domainOf = (name: string): string => next.domainOf(name)
     const mayBind = (topics: readonly string[]): AuthorityRejected | null => {
       for (const t of topics) {
@@ -4143,16 +4157,45 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     // Dominance counts only what the author may exercise now: under a quorum, a gated capability
     // is a proposal's (`holds` says so), even for a holder
     const gated = regs.quorum === null ? [] : gatedCaps(regs.quorum)
+    /**
+     * What is given above a cut reaches past it with `govern` on the page, for as long as `until` says. Whoever gives that has it there: a right on
+     * the page is not enough, which for somebody without `govern` in the same role ends at the cut.
+     */
+    const beyond = (caps: readonly string[], target: string, what: string, until: (cap: string) => number): AuthorityRejected | null => {
+      // Whoever has it past one cut by what they have on the page has it past all, however many topics are cut off
+      const ends = caps.flatMap(cap => {
+        const end = isRuntimeCapability(cap) && !(byQuorum && gated.includes(cap)) ? until(cap) : NOT_HELD
+        return end < at || pastCutsUntil(state, me, cap, target) >= end ? [] : [[cap, end] as const]
+      })
+      if (ends.length > 0) for (const cut of next.cuts) {
+        const up = (t: string): string | null => targetParent(t, name => state.domainOf(name), name => state.hasSettings(name))
+        let above = up(cut)
+        while (above !== null && above !== target) above = up(above)
+        if (above !== null) for (const [cap, end] of ends) {
+          const refused = needUntil(end, cap, cut, what)
+          if (refused !== null) return refused
+        }
+      }
+      return null
+    }
     /** What `subject` holds is taken away, or, with `until`, given on until then (`undominated`). */
     const dominate = (subject: string, what: string, { judged = state, but, until }: { readonly judged?: AuthorityState; readonly but?: ReadonlySet<string> | null; readonly until?: number | undefined } = {}): AuthorityRejected | null => {
       const missing = undominated(judged, me, subject, at, but, until)
       if (missing !== null) return reject(refusal(missing.cap, missing.target), `${what} needs ${missing.cap}${missing.target === PAGE ? '' : ` on ${missing.target}`}${missing.ends ? ' for as long as it is given' : ''}, which ${subject} holds`)
-      for (const cap of gated) if (but?.has(cap) !== true && canOn(judged, subject, cap, PAGE, at)) { const r = need(cap, PAGE, what); if (r !== null) return r }
+      // What takes a vote takes it wherever they have it, as a grant there would
+      if (gated.length > 0) for (const [target, caps] of givenTo(judged, subject, at)) for (const cap of gated) if (caps.has(cap) && but?.has(cap) !== true && canOn(judged, subject, cap, target, at)) {
+        const r = need(cap, target, what)
+        if (r !== null) return r
+      }
+      if (next.cuts.size > 0 && canOn(judged, subject, 'govern', PAGE, at)) for (const [target, caps] of givenTo(judged, subject, at)) {
+        const r = beyond([...caps].filter(cap => but?.has(cap) !== true), target, what, cap => Math.min(until ?? at, pastCutsUntil(judged, subject, cap, target)))
+        if (r !== null) return r
+      }
       return null
     }
     /** What is given with no end takes a right that has none. */
     const forGood = (cap: string, what: string): AuthorityRejected | null =>
-      need(cap, PAGE, what) ?? (rightUntil(state, me, cap, PAGE) === NEVER ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap} for as long as it is given`))
+      needUntil(NEVER, cap, PAGE, what)
     /** A grant's dominance verdict, with `admit` and each capability of the role judged by `holds` where they are gated. */
     const grantable = (grant: { readonly subject: string; readonly role: string; readonly target: string; readonly untilMs?: number | undefined }, what: string, revoke = false): AuthorityRejected | null => {
       // To what works for them somebody gives what they have themselves, with no right to let people in
@@ -4160,6 +4203,16 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       const verdict = checkGrant(state, me, grant, at, { revoke, lent: lending })
       if (!verdict.ok) return reject(verdict.code === 'AUTHORITY_ROLE_UNKNOWN' ? 'AUTHORITY_MALFORMED' : verdict.code === 'AUTHORITY_UNAUTHORIZED' ? refusal('admit', grant.target) : verdict.code, verdict.reason)
       for (const cap of [...(lending ? [] : ['admit']), ...state.roleCaps(grant.role) ?? []]) if (gated.includes(cap)) { const r = need(cap, grant.target, what); if (r !== null) return r }
+      if (revoke || lending || next.cuts.size === 0) return null
+      const caps = state.roleCaps(grant.role) ?? [], until = grant.untilMs ?? NEVER, governs = grant.target === PAGE && caps.includes('govern')
+      // Somebody passes a cut by a role that governs, and a group by any that it has
+      const group = isSomebody(grant.subject) || grant.subject === INVITEE ? null : grant.subject === SIGNED_IN && grant.target === PAGE ? UNNAMED : grant.subject
+      const held = group === null ? NOT_HELD : cohortUntil(state, group, ['govern'], PAGE)
+      const ends = Math.min(until, Math.max(held, governs ? until : NOT_HELD))
+      // To let somebody in behind the cut takes `admit` there, as a grant there does
+      const past = (caps.length > 0 ? beyond(['admit'], grant.target, what, () => Math.min(ends, at)) : null) ?? beyond(caps, grant.target, what, () => ends)
+      if (past !== null || !governs || group === null) return past
+      for (const [target, had] of givenTo(state, grant.subject, at)) { const r = beyond([...had], target, what, () => until); if (r !== null) return r }
       return null
     }
     /**
@@ -4194,6 +4247,29 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       for (const seal of taken.seals) next.seals.add(seal)
       next.quorum = taken.quorum
       wentBack = narrowed = true
+    }
+    /**
+     * Lifting a cut gives everybody there what they were given above it, so it takes who has that there, for as long. Governing alone is not enough:
+     * whoever governs and may not write would let others write where they can't let them by a grant. A program's capability is whoever governs' to
+     * give (`capability`).
+     */
+    const opens = (target: string): AuthorityRejected | null => {
+      const open: AuthorityState = { ...state, isCut: t => t !== target && state.isCut(t) }, given = new Map<string, Set<string>>(), ends = new Map<string, number>()
+      for (const g of next.grants.values()) {
+        const cohort = isSomebody(g.subject) ? directCohort(g.role, g.target) : g.subject === SIGNED_IN && g.target === PAGE ? UNNAMED : g.subject, caps = given.get(cohort) ?? new Set()
+        for (const cap of state.roleCaps(g.role) ?? []) if (isRuntimeCapability(cap)) caps.add(cap)
+        given.set(cohort, caps)
+        // (a role that people were given one by one has no end of its own: it is theirs until the last of them had it)
+        ends.set(cohort, Math.max(ends.get(cohort) ?? 0, isSomebody(g.subject) ? g.untilMs ?? NEVER : NEVER))
+      }
+      for (const [cohort, caps] of given) for (const cap of caps) {
+        const until = Math.min(ends.get(cohort)!, cohortUntil(open, cohort, [cap], target))
+        if (until < at || until <= cohortUntil(state, cohort, [cap], target)) continue
+        const what = `lifting the cut on ${target} gives ${cap} there to all who have it above, and`
+        const refused = needUntil(byQuorum && gated.includes(cap) ? NOT_HELD : until, cap, target, what)
+        if (refused !== null) return refused
+      }
+      return null
     }
     const governs = (what: string): AuthorityRejected | null =>
       governSealed() ? reject('AUTHORITY_SEALED', 'the authority is sealed') : need('govern', PAGE, what)
@@ -4261,6 +4337,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       }
       return removes(keyring, 'removing this key')
     }
+    /** Accounts whose roles on the page this run takes back. */
+    const unnamed = new Set<string>()
     for (const a of list) {
       switch (a.relation) {
         case 'admit': {
@@ -4442,7 +4520,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (!revoke && subjectKind(a.subject) === 'device' && !/^pid:[0-9a-f]{64}$/u.test(a.subject)) {
             return reject('AUTHORITY_MALFORMED', `not a device key: ${a.subject}`)
           }
-          if (revoke) next.grants.delete(key)
+          if (revoke) {
+            next.grants.delete(key)
+            if (a.target === PAGE && subjectKind(subject) === 'account') unnamed.add(subject)
+          }
           else { welcome(subject); putGrant(subject, a.role, a.target, a.relation === 'grant' ? a.untilMs : undefined) }
           break
         }
@@ -4464,6 +4545,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             const missing = next.roleDefs.get(a.name)?.caps.includes(cap) ? need(cap, PAGE, `a role with ${cap}`) : forGood(cap, `a role with ${cap}`)
             if (missing !== null) return missing
           }
+          const past = a.caps.includes('govern') ? beyond(a.caps, PAGE, `a role with govern and ${a.caps.filter(cap => cap !== 'govern').join(', ')}`, () => NEVER) : null
+          if (past !== null) return past
           next.roleDefs.set(a.name, { name: a.name, label: a.label, caps: [...a.caps].sort() })
           break
         }
@@ -4504,8 +4587,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         case 'target_policy': {
           const refused = governs('cutting inheritance')
           if (refused !== null) return refused
-          if (a.inherit) next.cuts.delete(a.target)
-          else next.cuts.add(a.target)
+          if (a.inherit) {
+            const short = opens(a.target)
+            if (short !== null) return short
+            next.cuts.delete(a.target)
+          } else next.cuts.add(a.target)
           break
         }
         case 'admission_mode': {
@@ -4842,10 +4928,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (!validSeal(a.action, a.resource)) return reject('AUTHORITY_MALFORMED', `${a.action} on ${a.resource} is not sealable`)
           const target = sealTarget(a.action, a.resource)
           let refused = need('seal', target, `sealing ${a.action}`)
-          // Sealing freezes what it names: the sealer holds all of it
+          // Sealing freezes what it names: the sealer holds all of it. With the authority also what takes a vote, which nobody could give or take back again
           const frozen = a.action === 'grants'
             ? [...next.grants.values()].filter(g => g.target === a.resource).flatMap(g => next.roleDefs.get(g.role)?.caps ?? [])
-            : a.action === 'role' ? next.roleDefs.get(a.resource)?.caps ?? [] : a.action === 'govern' ? ['govern'] : []
+            : a.action === 'role' ? next.roleDefs.get(a.resource)?.caps ?? [] : a.action === 'govern' ? ['govern', ...gated.filter(isRuntimeCapability)] : []
           for (const cap of new Set(frozen)) refused ??= need(cap, target, `sealing ${a.action} on ${a.resource}`)
           if (refused !== null) return refused
           if (isSetting(a.action)) decides().holdSettings(next, a.action, a.resource, nowMs + 1)
@@ -5524,6 +5610,16 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         }
       }
     }
+    // Everybody signed in has something on the page that whoever has a role there of their own hasn't (`naming`). By losing the last one they get it.
+    // A job never signs in
+    const named = (subject: string): boolean => [...state.directOf(subject)].some(([cohort]) => { const g = directGrant(cohort); return g?.target === PAGE && next.grants.has(grantKey(subject, g.role, PAGE)) }) ||
+      [...keysChanged(regs.grants, next.grants)].some(key => { const g = next.grants.get(key); return g?.subject === subject && g.target === PAGE })
+    for (const subject of unnamed) if (!named(subject) && !next.worksFor.has(subject)) for (const [cap, until] of state.subjectCapsOn(SIGNED_IN, PAGE)) {
+      if (at > until || rightUntil(state, subject, cap, PAGE) >= until || (!isRuntimeCapability(cap) && holds('govern', PAGE))) continue
+      const what = `taking the last role on the page from ${subject}, who then has what everybody signed in has,`
+      const refused = needUntil(until, cap, PAGE, what)
+      if (refused !== null) return refused
+    }
     return null
   }
   const decides = (): NonNullable<AuthorityCheck['decides']> => {
@@ -5917,7 +6013,9 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   // the page takes its word), or by another log's rows that this fact shows (its decision)
   if (regs.quorum !== null && next.quorum !== null && !appliedProposal) {
     const relayed = withSourced(regs, next, bySource)
-    const counts = (r: AuthorityRegisters, d: PrincipalId, key: string): boolean => quorumApproves(genesis, r, d) && approverKey(r, d) === key
+    // Whose time as an approver has ended since the last fact is none any more
+    const named = (r: AuthorityRegisters, subject: string, timeMs = nowMs): boolean => isApprover(authorityStateOf(genesis, r), { signers: r.signers, accounts: r.accounts, timeMs }, subject, r.quorum!.approvers)
+    const counts = (r: AuthorityRegisters, d: PrincipalId, key: string): boolean => quorumApproves(genesis, r, d) && approverKey(r, d) === key && named(r, deviceSubjectOf(d))
     for (const d of touched ?? membersOf(genesis, next)) {
       if (!quorumApproves(genesis, next, d) || !isMember(genesis, next, d)) continue
       // Whom a step let in: its signers decided it
@@ -5928,6 +6026,24 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       const attested = !trustsSignIn(next) ? undefined : next.settledJoins.has(d) ? next.accounts.get(d) : regs.joinRequests.get(d)?.accountId
       if (attested !== undefined && key === accountSubject(attested)) continue
       return refuseAfter('AUTHORITY_QUORUM_REQUIRED', `this would make device ${d.slice(0, 16)} an approver of the page's quorum (${key}): propose it`)
+    }
+    // Whoever redeems an invitation comes in by themselves: whether it makes them an approver is decided when it is made, or when its role gets that
+    const { approvers } = next.quorum, holding = (typeof approvers === 'string' ? [approvers] : approvers).filter(name => name.startsWith('holders:')).map(name => name.slice(8))
+    const votes = (r: AuthorityRegisters, id: string): boolean => {
+      const inv = r.invites.get(id), caps = inv === undefined || inv.revoked ? undefined : authorityStateOf(genesis, r).roleCaps(inv.role)
+      return caps !== undefined && holding.some(cap => caps.includes(cap))
+    }
+    if (holding.length > 0) for (const id of next.invites.keys()) if (votes(next, id) && !votes(regs, id)) {
+      return refuseAfter('AUTHORITY_QUORUM_REQUIRED', "this invitation would make whoever redeems it an approver of the page's quorum: propose it")
+    }
+    // Nor does a person become one, whether their devices count already or they have none here yet: what the sign-in says is only whose device it is.
+    // Whoever comes in by their own sign-in gets what all get by it. Nor does anybody stay one for longer
+    const times = [...new Set([nowMs, NEVER, ...assertions.flatMap(a => ('untilMs' in a && a.untilMs !== undefined && a.untilMs > nowMs ? [a.untilMs] : []))])]
+    const news = next.quorum.approvers === 'signers' || isMember(genesis, regs, author) ? undefined : next.accounts.get(author)
+    if (next.quorum.approvers !== 'signers') for (const who of touched === null ? accountsNamed(next) : [...memberIndex(next).changes.people].filter(p => subjectKind(p) === 'account')) {
+      const until = times.find(t => named(next, who, t) && !named(regs, who, t) && !named(relayed, who, t))
+      if (until === undefined || (news !== undefined && who === accountSubject(news))) continue
+      return refuseAfter('AUTHORITY_QUORUM_REQUIRED', `this would make ${who} an approver of the page's quorum${until === nowMs ? '' : ' for longer'}: propose it`)
     }
   }
   // A group whose current key a member held before this fact and does not now (removed, a grant

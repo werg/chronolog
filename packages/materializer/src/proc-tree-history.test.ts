@@ -59,6 +59,45 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
 }
 
 describe('chronolog/proc-tree checkpoints and what it sends', () => {
+  it('asks for a start without the time and the id, and with them only for a program that looks at one', async context => {
+    const { run, next, request, executions, dated, state } = await harness(context)
+    const asked = () => { const { timeMs, intentId, elapsedMs } = request()!.inputs; return { timeMs, intentId, elapsedMs } }
+    dated(50, 50)
+    expect(await run('spawn', { pid: 'a' })).toMatchObject({ ok: true })
+    expect([asked(), executions()]).toEqual([{}, 1])
+    const { quantum } = request()!.inputs
+    expect(quantum).toMatchObject({ shared: true })
+    dated(70, 70)
+    expect(await run('spawn', { pid: 'b' })).toMatchObject({ ok: true })
+    expect([asked(), request()!.inputs.quantum]).toEqual([{}, { ...quantum as object, argv: ['b'] }])
+    // Its later steps have both, and how long ago it started; so do those of its fork, which has waited as long as it
+    dated(90, 90)
+    await run('step', { pid: 'a' })
+    expect(asked()).toEqual({ timeMs: 90, intentId: (90).toString(16).padStart(64, '0'), elapsedMs: 40 })
+    await run('fork', { pid: 'a', childPid: 'c' })
+    dated(100, 100)
+    await run('step', { pid: 'c' })
+    expect(asked()).toMatchObject({ timeMs: 100, elapsedMs: 50 })
+    // One that looks runs with its own; any other refusal is one
+    const before = executions()
+    next({ rejected: 'wasi:needs_time_and_id' })
+    dated(110, 110)
+    expect(await run('spawn', { pid: 'd' })).toMatchObject({ ok: true })
+    expect(request()!.inputs.quantum).not.toHaveProperty('shared')
+    expect([asked(), executions() - before]).toEqual([{ timeMs: 110, intentId: (110).toString(16).padStart(64, '0'), elapsedMs: 0 }, 2])
+    next({ rejected: 'wasi:run_failed' })
+    expect(await run('spawn', { pid: 'e' })).toMatchObject({ code: 'proc:wasi:run_failed' })
+    expect([executions() - before, state().procs.e]).toEqual([3, undefined])
+  })
+
+  it('goes on from the checkpoint of a job that had run for a while', async context => {
+    const { run, request, dated } = await harness(context)
+    dated(1000, 1000)
+    expect(await run('spawn', { pid: 'a', initialCheckpointRoot: ROOT(7), initialElapsedMs: 300 })).toMatchObject({ ok: true })
+    expect(request()!.inputs).toMatchObject({ timeMs: 1000, elapsedMs: 300, quantum: { checkpointRoot: ROOT(7) } })
+    expect(await run('spawn', { pid: 'b', initialCheckpointRoot: ROOT(7), initialElapsedMs: -1 })).toMatchObject({ code: 'proc:invalid_initial_elapsed' })
+  })
+
   it('sends what a step writes with that step, and tells the first step of a fork that it is one', async context => {
     const { run, state, next, request } = await harness(context, { topicWrites: ['db'] })
     const writes = { db: [{ command: 'exec', arguments: { statements: [] } }] }
@@ -90,7 +129,7 @@ describe('chronolog/proc-tree checkpoints and what it sends', () => {
     dated(5_000, 1_000)
     next({ waitReason: 'input', waitTimeoutMs: 500 })
     expect(await run('spawn', { pid: 'p' })).toMatchObject({ ok: true })
-    expect([saw(), waits()]).toEqual([1_000, 1_500])
+    expect(waits()).toBe(1_500)
     // By the date its time is long up, by its clock it isn't: it would find that out and sleep again
     dated(9_000, 1_400)
     expect(await run('step', { pid: 'p', deadlineMs: 1_500, fence: fence() })).toMatchObject({ ok: false, code: 'proc:deadline_not_due' })

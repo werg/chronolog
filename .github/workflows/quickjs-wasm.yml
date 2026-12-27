@@ -1,0 +1,35 @@
+name: quickjs.wasm reproducible build
+
+# Builds packages/materializer/wasm/quickjs.wasm from its pinned sources and fails unless the committed bytes come out: every log names this engine by its
+# hash. Runs only when the engine or its recipe changed.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: &paths
+      - 'packages/materializer/quickjs/**'
+      - 'packages/materializer/wasm/quickjs*'
+      - '.github/workflows/quickjs-wasm.yml'
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quickjs-wasm-${{ github.ref }}
+  cancel-in-progress: true # a newer push replaces the run of an older one
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: packages/materializer/quickjs/build.sh "$RUNNER_TEMP/work" "$RUNNER_TEMP/out"
+      - run: cmp "$RUNNER_TEMP/out/quickjs.wasm" packages/materializer/wasm/quickjs.wasm

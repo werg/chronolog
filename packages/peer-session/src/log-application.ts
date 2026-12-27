@@ -62,7 +62,6 @@ import { openCell, sealCell } from './sealed-cell.js'
 import { readClaimAsk } from './claims-needed.js'
 import { commandsOf, commandTopics } from './log-session-derivations.js'
 import { ANYONE, closesMs, PAGE, voiceShard, type Says, type RoleDefinition, type SignerChange, accountSubject, fromOf, standsAlone } from '@chronolog/authority'
-import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import type { LogSqlBranch } from './log-sql-branch.js'
 import {
   commandOfUpdate,
@@ -6269,15 +6268,15 @@ export class LogApplicationSession {
   /** Whether it was looked once whether the device has room for the history (`LogSession.makeRoom`). */
   #roomMade = false
 
-  /** Check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
+  /** Give the log its interpreter if it lacks it (`LogSession.carryInterpreter`), and check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
   #checkSoon(): void {
     const { checkAfterMs = CHECK_AFTER_MS } = this.#openOptions.checkpoints ?? {}
-    if (this.#checking || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0)) return
+    if (this.#checking || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0 && !this.session.owesInterpreter)) return
     const check = async (): Promise<void> => {
       if (this.#closed) return
       this.#roomMade = true
       await this.session.makeRoom()
-      if (this.session.online) await this.session.checkBases()
+      if (this.session.online) { await this.session.carryInterpreter(); await this.session.checkBases() }
     }
     this.#checking = true
     this.#due.in('check', checkAfterMs, () => {
@@ -7403,14 +7402,6 @@ export class LogApplicationSession {
   }
 
   /**
-   * The log's effects (`createSessionEffects`): releases of the sealed `chronolog/effects` program
-   * on `topic` (default `effects`, see `bindLogEffects`), read from the log's final prefix.
-   */
-  effects(options: { readonly topic?: string } = {}): LogSessionEffects {
-    return createSessionEffects(this, options)
-  }
-
-  /**
    * One bounded delivery pass of the log's final releases to `sink` (`deliverLogEffects`), with
    * delivery records and the sink's cursor in this session's store: run it after syncs, and again
    * after a crash, to resume.
@@ -7423,8 +7414,7 @@ export class LogApplicationSession {
     readonly dispatchTimeoutMs?: number
     readonly now?: () => number
   }): Promise<LogEffectDeliveryPass> {
-    const { topic, ...rest } = options
-    return (await import('./effect-delivery.js')).deliverLogEffects({ ...rest, effects: this.effects(topic !== undefined ? { topic } : {}), store: this.#store })
+    return (await import('./effect-delivery.js')).deliverLogEffects(this, this.#store, options)
   }
 
   /**
@@ -7476,7 +7466,7 @@ export class LogApplicationSession {
     // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
     const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)
     // The last one there claims now, not once the time for that has come. Who is there it knows only until it leaves
-    const claims = await this.session.publishAttestations({ leaving: true }).catch(() => 0)
+    await this.session.publishAttestations({ leaving: true }).catch(() => 0)
     // Tell the others this device left (bounded: a closing page does not wait on the network)
     const leaving = this.#signalEngine?.presence.leave()
     if (leaving !== undefined) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 500))])
@@ -7490,7 +7480,7 @@ export class LogApplicationSession {
     this.#sqlJoinCache?.close()
     for (const { stop } of [...this.#beside.values()]) stop()
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
-    if (claims > 0 && this.session.online && !this.#needsBoot && this.#retryAt <= Date.now()) await this.session.publishPending().catch(() => undefined)
+    if (this.session.pendingCount > 0 && this.session.online && !this.#needsBoot && this.#retryAt <= Date.now()) await this.session.publishPending().catch(() => undefined)
     clearTimeout(patience)
     await this.#checkpointRun
     this.#unsubscribe()

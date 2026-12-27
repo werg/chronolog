@@ -6,7 +6,7 @@ import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { NativeBytesStore } from '@chronolog/records/native'
 import { LogApplicationSession, LogService, createLog, createLogIdentity } from '@chronolog/peer-session'
-import { bindLogEffects } from '../../peer-session/src/log-effects.js'
+import { bindLogEffects, createSessionEffects } from '../../peer-session/src/log-effects.js'
 import { notaryPolicy } from '../../peer-session/src/log-anchors.js'
 import { createEffectDeliverySupervisor, createTransactionalEffectSink, type EffectSink } from '../../peer-session/src/effect-delivery.js'
 import type { VerifiedEffectRelease } from '../../peer-session/src/effect-release.js'
@@ -54,7 +54,7 @@ async function effectFixture() {
   const put = await session.write('payment', 'put', { amount: 17, memo: 'invoice \ud83d\udcb6' })
   if ((await put.materialized()).outcome !== 'accepted') throw new Error('PAYMENT_FIXTURE_REJECTED')
   const projection = Object.values((await session.query<{ intentions: Record<string, EffectIntention> }>('payment', null)).intentions)[0]!
-  const effects = session.effects()
+  const effects = createSessionEffects(session)
   const operation = await effects.request({ effectId: projection.id, destination: 'ledger', payloadDigest: effectPayloadDigest(projection.payload) })
   if ((await operation.finalized()).outcome !== 'accepted') throw new Error('RELEASE_FIXTURE_REJECTED')
   const result = await effects.release(projection.id)

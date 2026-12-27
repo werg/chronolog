@@ -67,7 +67,7 @@ class Shown extends Error {
 }
 
 /** What stands behind a fact. `declared`: the content its author declares. `signers`: its author and all whose signatures it holds, in hex. */
-interface Behind { readonly declared: readonly string[]; readonly signers: ReadonlySet<string> }
+interface Behind { readonly declared: readonly string[]; readonly signers: Pick<ReadonlySet<string>, 'has'> }
 const behind = (bound: BatchBound, fact: BatchFact): Behind => ({ declared: fact.content ?? [], signers: new Set([...bound.signers, ...fact.author === undefined ? [] : [fact.author]].map(bytesToHex)) })
 /** `asked`: about whose signatures the other module asked, in hex. */
 interface Verdict { readonly bytes: Uint8Array | null; readonly asked: ReadonlySet<string> }
@@ -728,6 +728,11 @@ class Program implements BatchProgram {
 
   judge(context: Pick<BatchContext, 'config' | 'place'>, step: BatchStep | BatchAdoptStep, host: BatchHost): BatchVerdict {
     return this.#sure(() => this.#judge(context, step, host, null))!
+  }
+  verdict(message: Uint8Array, host: BatchHost): Uint8Array | null {
+    const judge = readJudge(this.module, message), most = Math.min(this.limits.judgeFuel * WASM_INSTRUCTIONS_PER_FUEL, this.limits.maxGuard)
+    const verdict = judge === null ? null : this.#judgeForOther(judge, judge.step, { declared: [], signers: { has: () => true } }, host, most, new Set(), judge.fact)
+    return verdict === null ? null : verdictMessage(verdict)
   }
   /** `most`: what the step may take here at most. Beyond it, or if the module breaks the interface, there is no verdict. */
   #judgeForOther(context: Pick<BatchContext, 'config' | 'place'>, step: BatchStep | BatchAdoptStep, shown: Behind, host: BatchHost, most: number, asked: Set<string>, as: CborValue | undefined): BatchVerdict | null {

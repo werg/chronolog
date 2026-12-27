@@ -485,8 +485,7 @@ async function runChromium(): Promise<unknown> {
   const chromiumEngine = playwright?.chromium ?? playwright?.default?.chromium ?? null
   if (chromiumEngine === null) return { skipped: 'playwright not installed' }
 
-  const wasmPath = join(req.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'), '../dist/emscripten-module.wasm')
-  const wasm = readFileSync(wasmPath)
+  const wasm = readFileSync(join(root, 'packages/materializer/wasm/quickjs.wasm'))
 
   const bundled = await build({
     stdin: {

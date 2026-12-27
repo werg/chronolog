@@ -1,0 +1,310 @@
+--- a/cutils.h
++++ b/cutils.h
+@@ -1959,7 +1959,11 @@
+       defined(__NetBSD__) || defined(__DragonFly__)
+     arc4random_buf(p, len);
+     return 0;
+-#elif defined(__wasi__) || defined(EMSCRIPTEN) || defined(__EMSCRIPTEN__)
++#elif defined(EMSCRIPTEN) || defined(__EMSCRIPTEN__)
++    // every device has to run a program alike, so nothing here may be by chance
++    memset(p, 0, len);
++    return 0;
++#elif defined(__wasi__)
+     while (len > 0) {
+         size_t n = len > 256 ? 256 : len; // the most getentropy() gives
+         if (getentropy(p, n))
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -22794,6 +22794,7 @@
+ 
+     DynBuf byte_code;
+     int last_opcode_pos; /* -1 if no last opcode */
++    DynBuf block_functions; /* where a function in a block is stored into the outer variable (an offset), and its scope */
+ 
+     LabelSlot *label_slots;
+     int label_size; /* allocated size for label_slots[] */
+@@ -24499,6 +24500,15 @@
+     dbuf_putc(bc, val);
+ }
+ 
++/* the variables of the scopes from 'scope' to before 'end' are over: an exception got here from any of them */
++static void leave_scopes(JSParseState *s, int scope, int end)
++{
++    for(; scope < end; scope++) {
++        emit_op(s, OP_leave_scope);
++        dbuf_put_u16(&s->cur_func->byte_code, scope);
++    }
++}
++
+ static void emit_atom(JSParseState *s, JSAtom name)
+ {
+     DynBuf *bc = &s->cur_func->byte_code;
+@@ -30191,14 +30201,14 @@
+ 
+             if (s->token.val == ')') {
+                 /* no end expression */
+-                break_entry.label_cont = label_cont = label_test;
+-                pos_cont = 0; /* avoid warning */
++                pos_cont = -1;
+             } else {
+                 /* skip the end expression */
+                 emit_goto(s, OP_goto, label_body);
+ 
+                 pos_cont = s->cur_func->byte_code.size;
+                 emit_label(s, label_cont);
++                close_scopes(s, s->cur_func->scope_level, block_scope_level);
+                 if (js_parse_expr(s))
+                     goto fail;
+                 emit_op(s, OP_drop);
+@@ -30213,11 +30223,11 @@
+             if (js_parse_statement(s))
+                 goto fail;
+ 
+-            /* close the closures before the next iteration */
+-            /* XXX: check continue case */
+-            close_scopes(s, s->cur_func->scope_level, block_scope_level);
+-
+-            if (label_test != label_body && label_cont != label_test) {
++            if (pos_cont < 0) {
++                emit_label(s, label_cont);
++                close_scopes(s, s->cur_func->scope_level, block_scope_level);
++                emit_goto(s, OP_goto, label_test);
++            } else if (label_test != label_body) {
+                 /* move the increment code here */
+                 DynBuf *bc = &s->cur_func->byte_code;
+                 int chunk_size = pos_body - pos_cont;
+@@ -30416,6 +30426,7 @@
+     case TOK_TRY:
+         {
+             int label_catch, label_catch2, label_finally, label_end;
++            int inner, inner_end;
+             JSAtom name;
+             BlockEnv block_env;
+ 
+@@ -30433,8 +30444,10 @@
+                              JS_ATOM_NULL, -1, -1, 1);
+             block_env.label_finally = label_finally;
+ 
++            inner = s->cur_func->scope_count;
+             if (js_parse_block(s))
+                 goto fail;
++            inner_end = s->cur_func->scope_count;
+ 
+             pop_break_entry(s->cur_func);
+ 
+@@ -30455,6 +30468,8 @@
+ 
+                 push_scope(s);  /* catch variable */
+                 emit_label(s, label_catch);
++                leave_scopes(s, inner, inner_end);
++                inner = inner_end;
+ 
+                 if (s->token.val == '{') {
+                     /* support optional-catch-binding feature */
+@@ -30514,6 +30529,7 @@
+                 /* catch exceptions thrown in the catch block to execute the
+                  * finally clause and rethrow the exception */
+                 emit_label(s, label_catch2);
++                leave_scopes(s, inner, s->cur_func->scope_count);
+                 /* catch value is at TOS, no need to push undefined */
+                 emit_goto(s, OP_gosub, label_finally);
+                 emit_op(s, OP_throw);
+@@ -30522,6 +30538,7 @@
+                 /* finally without catch : execute the finally clause
+                  * and rethrow the exception */
+                 emit_label(s, label_catch);
++                leave_scopes(s, inner, inner_end);
+                 /* catch value is at TOS, no need to push undefined */
+                 emit_goto(s, OP_gosub, label_finally);
+                 emit_op(s, OP_throw);
+@@ -33520,6 +33537,7 @@
+     fd->is_eval = is_eval;
+     fd->is_func_expr = is_func_expr;
+     js_dbuf_init(ctx, &fd->byte_code);
++    js_dbuf_init(ctx, &fd->block_functions);
+     fd->last_opcode_pos = -1;
+     fd->func_name = JS_ATOM_NULL;
+     fd->var_object_idx = -1;
+@@ -33612,6 +33630,7 @@
+     free_bytecode_atoms(ctx->rt, fd->byte_code.buf, fd->byte_code.size,
+                         fd->use_short_opcodes);
+     dbuf_free(&fd->byte_code);
++    dbuf_free(&fd->block_functions);
+     js_free(ctx, fd->jump_slots);
+     js_free(ctx, fd->label_slots);
+     js_free(ctx, fd->source_loc_slots);
+@@ -34449,6 +34468,12 @@
+         if (vd->var_name == var_name) {
+             if (op == OP_scope_put_var || op == OP_scope_make_ref) {
+                 if (vd->is_const) {
++                    if (vd->is_lexical) {
++                        /* without a value it is a ReferenceError */
++                        dbuf_putc(bc, OP_get_loc_check);
++                        dbuf_put_u16(bc, idx);
++                        dbuf_putc(bc, OP_drop);
++                    }
+                     dbuf_putc(bc, OP_throw_error);
+                     dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                     dbuf_putc(bc, JS_THROW_VAR_RO);
+@@ -34612,14 +34637,6 @@
+         for (idx = fd->scopes[scope_level].first; idx >= 0;) {
+             vd = &fd->vars[idx];
+             if (vd->var_name == var_name) {
+-                if (op == OP_scope_put_var || op == OP_scope_make_ref) {
+-                    if (vd->is_const) {
+-                        dbuf_putc(bc, OP_throw_error);
+-                        dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+-                        dbuf_putc(bc, JS_THROW_VAR_RO);
+-                        goto done;
+-                    }
+-                }
+                 var_idx = idx;
+                 break;
+             } else if (vd->var_name == JS_ATOM__with_ && !is_pseudo_var) {
+@@ -34744,6 +34761,11 @@
+         has_idx:
+             if ((op == OP_scope_put_var || op == OP_scope_make_ref) &&
+                 s->closure_var[idx].is_const) {
++                if (s->closure_var[idx].is_lexical) {
++                    dbuf_putc(bc, OP_get_var_ref_check);
++                    dbuf_put_u16(bc, idx);
++                    dbuf_putc(bc, OP_drop);
++                }
+                 dbuf_putc(bc, OP_throw_error);
+                 dbuf_put_u32(bc, JS_DupAtom(ctx, var_name));
+                 dbuf_putc(bc, JS_THROW_VAR_RO);
+@@ -37549,6 +37571,57 @@
+ /* create a function object from a function definition. The function
+    definition is freed. All the child functions are also created. It
+    must be done this way to resolve all the variables. */
++/* A function in a block is also a variable of the function around it (ES6 Annex B.3.3), unless a block in between declares
++   its name: this can come after it, so it is decided when everything is read */
++static __exception int define_block_functions(JSContext *ctx, JSFunctionDef *fd)
++{
++    size_t i;
++    int j;
++
++    if (dbuf_error(&fd->block_functions) || dbuf_error(&fd->byte_code))
++        return -1;
++    for(i = 0; i < fd->block_functions.size; i += 8) {
++        uint8_t *store = fd->byte_code.buf + get_u32(fd->block_functions.buf + i);
++        int around = fd->scopes[get_u32(fd->block_functions.buf + i + 4)].parent;
++        JSAtom name;
++        int size = store[0] == OP_dup ? 8 : 14; /* or OP_scope_get_var of the same name */
++
++        assert(store[size - 7] == OP_scope_put_var);
++        name = get_u32(store + size - 6);
++        for(j = 0; j < fd->var_count; j++) {
++            JSVarDef *vd = &fd->vars[j];
++            if (vd->var_name == name && vd->is_lexical &&
++                is_child_scope(ctx, fd, around, vd->scope_level))
++                goto declared;
++        }
++        for(j = 0; j < fd->global_var_count; j++) {
++            JSGlobalVar *hf = &fd->global_vars[j];
++            if (hf->var_name == name && hf->is_lexical)
++                goto declared;
++        }
++        if (fd->is_global_var) {
++            /* the global variable must be defined at the start of the
++               function */
++            JSGlobalVar *hf = add_global_var(ctx, fd, name);
++            if (!hf)
++                return -1;
++            /* it is considered as defined at the top level */
++            hf->scope_level = 0;
++            hf->force_init = fd->is_strict_mode;
++        } else if (find_var(ctx, fd, name) < 0 && add_var(ctx, fd, name) < 0) {
++            return -1;
++        }
++        continue;
++    declared:
++        memset(store, OP_nop, size);
++        JS_FreeAtom(ctx, name);
++        if (size == 14)
++            JS_FreeAtom(ctx, name);
++    }
++    dbuf_free(&fd->block_functions);
++    return 0;
++}
++
+ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+ {
+     JSValue func_obj;
+@@ -37558,6 +37631,9 @@
+     int function_size, byte_code_offset, cpool_offset;
+     int closure_var_offset, vardefs_offset;
+ 
++    if (define_block_functions(ctx, fd))
++        goto fail;
++
+     /* recompute scope linkage */
+     for (scope = 0; scope < fd->scope_count; scope++) {
+         fd->scopes[scope].first = -1;
+@@ -38491,46 +38567,34 @@
+                 }
+             }
+         } else if (func_type == JS_PARSE_FUNC_VAR) {
+-            emit_op(s, OP_fclosure);
+-            emit_u32(s, idx);
+-            if (create_func_var) {
+-                if (s->cur_func->is_global_var) {
+-                    JSGlobalVar *hf;
+-                    /* the global variable must be defined at the start of the
+-                       function */
+-                    hf = add_global_var(ctx, s->cur_func, func_name);
+-                    if (!hf)
+-                        goto fail;
+-                    /* it is considered as defined at the top level
+-                       (needed for annex B.3.3.4 and B.3.3.5
+-                       checks) */
+-                    hf->scope_level = 0;
+-                    hf->force_init = s->cur_func->is_strict_mode;
+-                    /* store directly into global var, bypass lexical scope */
+-                    emit_op(s, OP_dup);
++            if (lexical_func_idx >= 0) {
++                /* lexical variable will be initialized upon entering scope */
++                s->cur_func->vars[lexical_func_idx].func_pool_idx = idx;
++                if (create_func_var) {
++                    /* the outer variable gets what that one holds by now; see
++                       define_block_functions(), which makes the outer variable
++                       or takes this out */
++                    dbuf_put_u32(&s->cur_func->block_functions, s->cur_func->byte_code.size);
++                    dbuf_put_u32(&s->cur_func->block_functions, s->cur_func->scope_level);
++                    emit_op(s, OP_scope_get_var);
++                    emit_atom(s, func_name);
++                    emit_u16(s, s->cur_func->scope_level);
++                    /* store directly into the variable, bypass lexical scope */
+                     emit_op(s, OP_scope_put_var);
+                     emit_atom(s, func_name);
+                     emit_u16(s, 0);
+-                } else {
+-                    /* do not call define_var to bypass lexical scope check */
+-                    func_idx = find_var(ctx, s->cur_func, func_name);
+-                    if (func_idx < 0) {
+-                        func_idx = add_var(ctx, s->cur_func, func_name);
+-                        if (func_idx < 0)
+-                            goto fail;
+-                    }
+-                    /* store directly into local var, bypass lexical catch scope */
++                }
++            } else {
++                emit_op(s, OP_fclosure);
++                emit_u32(s, idx);
++                if (create_func_var) {
++                    dbuf_put_u32(&s->cur_func->block_functions, s->cur_func->byte_code.size);
++                    dbuf_put_u32(&s->cur_func->block_functions, s->cur_func->scope_level);
+                     emit_op(s, OP_dup);
+                     emit_op(s, OP_scope_put_var);
+                     emit_atom(s, func_name);
+                     emit_u16(s, 0);
+                 }
+-            }
+-            if (lexical_func_idx >= 0) {
+-                /* lexical variable will be initialized upon entering scope */
+-                s->cur_func->vars[lexical_func_idx].func_pool_idx = idx;
+-                emit_op(s, OP_drop);
+-            } else {
+                 /* store function object into its lexical name */
+                 /* XXX: could use OP_put_loc directly */
+                 emit_op(s, OP_scope_put_var_init);

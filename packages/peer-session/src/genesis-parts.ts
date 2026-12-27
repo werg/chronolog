@@ -31,7 +31,7 @@ const table = (list: unknown): Record<string, unknown> => Object.fromEntries((li
 
 const refBytes = (ref: string): Uint8Array => {
   const hash = hexToBytes(ref.slice(REF.length))
-  if (!ref.startsWith(REF) || hash.length !== 32) throw new GenesisError('rules and roles are named by their content')
+  if (!ref.startsWith(REF) || hash.length !== 32) throw new GenesisError('rules, roles and the interpreter are named by their content')
   return hash
 }
 
@@ -54,6 +54,7 @@ function partsOf(genesis: Omit<DomainLogGenesis, 'logId'>): GenesisParts {
     created: genesis.createdAtMs,
     rules: refBytes(genesis.authorityRules),
     roles: refBytes(genesis.roles),
+    interpreter: refBytes(genesis.interpreter),
     grants: genesis.grants,
     signers: { ...signers, proofs: pairs(proofs), helpers: helpers === null ? null : { ...helpers, weights: pairs(helpers.weights) } },
     start: startOf(genesis),
@@ -109,6 +110,7 @@ export function readGenesis(bytes: Uint8Array): DomainLogGenesis {
       createdAtMs: at('created'),
       authorityRules: REF + at<string>('rules'),
       roles: REF + at<string>('roles'),
+      interpreter: REF + at<string>('interpreter'),
       grants: at('grants'),
       signers: {
         ...fromPart(signers) as Omit<GenesisSigners, 'proofs' | 'helpers'>,

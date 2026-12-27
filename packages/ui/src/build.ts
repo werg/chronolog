@@ -65,7 +65,7 @@ export async function buildForTendriller(beside: Beside = {}): Promise<Readonly<
 /** The app by itself (`tryApp`): two people's screens on one page, on a log that is only there. Any server of files will do. */
 export async function buildTry(asked: TryAsked): Promise<Readonly<Record<string, string>>> {
   const made = makeApp(asked.program, asked.module), given = asked.release, { over } = asked, name = JSON.stringify(asked.module)
-  const quickJs = createRequire(import.meta.url).resolve('@jitl/quickjs-ng-wasmfile-release-sync/wasm'), css = await readFile(here('./web/style.css'), 'utf8')
+  const quickJs = createRequire(import.meta.url).resolve('@chronolog/peer-session/quickjs.wasm'), css = await readFile(here('./web/style.css'), 'utf8')
   if (made.reducer === null && !over) throw new Error(`${asked.module} is over no topic of its own, so it has to be said what it is over`)
   const more = Object.keys(over?.files ?? {}), checked = given ? ['checker', 'second', ...Object.keys(given)] : []
   const code = [

@@ -8,7 +8,7 @@ import type { VoteFork } from './vote-book.js'
 import type { CommitteeKind } from './sequence-member.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
-import type { CleanForkReconstructionResult } from '@chronolog/derivations'
+import type { CleanForkReconstructionResult } from '@chronolog/derivations/clean-fork'
 import type { ComputeRunner, DomainFoldEngine, GuestLimits, JetRegistry } from '@chronolog/kernel'
 import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { NegentropyMessage } from '@chronolog/kernel/negentropy'
@@ -169,6 +169,11 @@ export interface DomainLogGenesis {
   readonly authorityRules: string
   /** The role set the log starts with (a CAS ref: `STANDARD_ROLES_REF`). */
   readonly roles: string
+  /**
+   * The interpreter of the log's JavaScript reducers (a CAS ref): the build that the device which made it came with, whose body the log
+   * holds like that of any other program (docs/SOVEREIGN_DOMAINS.md §4). It is the entry `quickjs` of the registry until another one replaces it.
+   */
+  readonly interpreter: string
   /**
    * What the page grants from its start, besides the creator's `owner` grant on the page: a
    * signed-in page grants `@signed-in` a role, an open page `@anyone` (docs/AUTHORITY_MODEL.md §4).

@@ -28,6 +28,8 @@ async function page(copies: readonly string[] = ['two']) {
   p.clock.t += 10
   await ada.write('a', 'add', 'open 1'); await ben.write('b', 'add', 'secret 1')
   await ada.sync(); await ben.sync(); await ada.sync()
+  // A device does so some seconds after it opened the log
+  await ada.session.carryInterpreter()
   const { logId } = p.genesis, domains = [AUTHORITY_DOMAIN, '/', 'b'].flatMap(d => [d, votesDomain(d)])
   /** All copies that a host has, by name. */
   const held = async (host: TestHost): Promise<string[]> => {
@@ -53,7 +55,7 @@ it('a host that is added fetches the page by itself, with its keys and all conte
   const has = await p.boxes(p.one, p.writer.id)
   expect(has).toBeGreaterThan(0)
   await expect.poll(() => p.boxes(p.two, p.writer.id), SOON).toBe(has)
-  expect(p.two.service.copies!.of(p.logId)).toMatchObject([{ address: p.one.listed.address, lacksHere: [], lacksThere: [], error: null }])
+  await expect.poll(() => p.two.service.copies!.of(p.logId), SOON).toMatchObject([{ address: p.one.listed.address, lacksHere: [], lacksThere: [], error: null }])
   // A new device opens the page there alone, programs and private list included
   const device = createLogIdentity()
   const { token, also } = await p.ada.createInvite({ role: 'writer' })
@@ -117,6 +119,7 @@ it('a host that starts again compares once and goes on, and reads no lockbox twi
   const p = await page()
   await p.ada.addHost(p.two.listed.address)
   await p.equal()
+  await expect.poll(() => p.two.service.copies!.of(p.logId)[0]?.lacksHere, SOON).toEqual([])
   p.two.restart()
   await p.ben.write('a', 'add', 'after'); await p.ben.sync()
   await p.equal()

@@ -1437,6 +1437,7 @@ describe('a judge', () => {
         expect(program.judge(PUBLIC, step, store)).toMatchObject(whole.outcomes[i]!)
         const [told] = run(program, world, declaring(facts([judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, step))]), OTHER), store).outcomes
         expect(verdictIn(told!.answer)).toMatchObject(whole.outcomes[i]!)
+        expect(away.verdict(judgeMessage(OTHER, PUBLIC, step), store)).toEqual(told!.answer)
       }
     })
   })
@@ -1454,6 +1455,8 @@ describe('a judge', () => {
         const topics = away.bound(PUBLIC, [asked])[0]!.uses.map(({ name }) => ({ name, root: there.world.get(name)!.root }))
         const message = judgeMessage(OTHER, PUBLIC, { topics, fact: asked, evidence: trace.witness ?? encodeCanonicalCbor([]) })
         const [outcome] = run(home, here.world, declaring(facts([judged(hexToBytes(OTHER), change(message))]), OTHER), here.store).outcomes
+        // Whoever plays the log around the one that asks hears the same
+        if (limits.judgeFuel === undefined) expect(away.verdict(change(message), here.store)).toEqual(outcome!.code === 'accepted' ? outcome!.answer : null)
         if (outcome!.code !== 'accepted') return outcome!.code
         const { says, code } = verdictIn(outcome!.answer)
         return String(says === 'outcome' ? code : says)

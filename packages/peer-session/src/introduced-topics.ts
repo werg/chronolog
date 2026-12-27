@@ -33,7 +33,7 @@ export interface SetReducerInput {
 
 /**
  * What is kept of an introduced reducer: its program and the hash of the interpreter that its name stood for. The hash alone: a state holds all content that it
- * names, and nobody has an interpreter as content.
+ * names, and the standard interpreter comes with a device, so a log needn't have it.
  */
 export interface KeptProgram extends ReducerProgram { readonly interpreterHash: string }
 

@@ -10,7 +10,7 @@ import { TopicState } from '@chronolog/kernel'
 import '../packages/peer-session/src/datalog-authority.js'
 import {
   admitAs, AuthorityRegisters, applyAuthorityEntry, authorityRoot, createAuthorityEntry, createLogIdentity, evaluationOf, genesisSigners, PAGE, replayAuthority, SIGNED_IN,
-  STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, type AuthorityAssertion, type AuthorityGenesis,
+  QUICKJS_INTERPRETER_REF, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, type AuthorityAssertion, type AuthorityGenesis,
 } from '@chronolog/peer-session'
 
 const hash = (text: string): string => bytesToHex(sha256Sync(utf8(text)))
@@ -30,7 +30,7 @@ function rightsOfALog(): void {
   } })
   const owner = createLogIdentity({ signingSeed: sha256Sync(utf8('bench owner')), wrapSeed: new Uint8Array(64).fill(7) }), logId = hash('bench rights')
   const genesis: AuthorityGenesis = {
-    logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+    logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
   }
   const device = (i: number): string => Array.from({ length: 61 }, (_, k) => hash(`device ${i} ${k}`)).join('')

@@ -9,6 +9,8 @@ import { FuelMeter } from '../../packages/materializer/src/wasm-sandbox.js'
 export interface ProbeInput {
   /** `module`: the program of a Wasm-native proof. `image`: a jet's, an SP1 VK's or what a hidden program is known by, 32 bytes. Without them the receipt is one of the RISC Zero reference image. Byte fields accept base64 strings or byte arrays. */
   proofs: { name: string; profile?: WasiProcessProofProfile; receipt: string | number[]; journal: string | number[]; image?: string | number[]; module?: string | number[]
+    /** With `module`: the check goes by its root, which is made here, for a run beside the system (2), a slice of a job (3) or a folded run beside the system (4). */
+    beside?: 2 | 3 | 4
     /** A proof that is right and of no run, as that of a job's last slice is: every checker refuses it as one. */
     noRun?: true }[]
 }
@@ -44,14 +46,15 @@ export async function probe(
     assert(!took, `taken: ${what}`)
     refused++
   }
-  const proofs = input.proofs.map(p => ({
+  const proofs = await Promise.all(input.proofs.map(async p => ({
     name: p.name,
     noRun: p.noRun === true,
     profile: p.profile ?? 'risc0-wasi/v1',
     proof: {
-      receipt: decodeBytes(p.receipt), journal: decodeBytes(p.journal), ...(p.image === undefined ? {} : { image: decodeBytes(p.image) }), ...(p.module === undefined ? {} : { module: decodeBytes(p.module) }),
+      receipt: decodeBytes(p.receipt), journal: decodeBytes(p.journal), ...(p.image === undefined ? {} : { image: decodeBytes(p.image) }), ...(p.module === undefined ? {} : p.beside === undefined ? { module: decodeBytes(p.module) }
+        : { roots: (await wasiProcessReceiptVerifier(p.profile ?? 'risc0-wasi/v1')).root({ module: decodeBytes(p.module), beside: p.beside }) }),
     } satisfies ReceiptProof,
-  }))
+  })))
   for (const { name, noRun, profile, proof } of proofs) {
     const verifier = await wasiProcessReceiptVerifier(profile)
     const maxReceiptBytes = WASI_PROCESS_MAX_RECEIPT_BYTES[profile]
@@ -61,7 +64,7 @@ export async function probe(
     verifier.verify(proof, { fuel: again, maxReceiptBytes })
     assert(first.used === again.used, `${name}: another fuel the second time`)
     fuel[name] = first.used
-    const { receipt, journal, image, module } = proof as ReceiptProof
+    const { receipt, journal, image, module, roots } = proof as ReceiptProof
     const other = proofs.find(q => q.proof.journal.length !== journal.length || q.proof.journal.some((b, idx) => b !== journal[idx]))!.proof
     refuses(`${name} with a changed receipt`, () => verifier.verify({ ...proof, receipt: changed(receipt, receipt.length - 1) }, { maxReceiptBytes }))
     refuses(`${name} cut short`, () => verifier.verify({ ...proof, receipt: receipt.slice(0, 40) }, { maxReceiptBytes }))
@@ -71,7 +74,11 @@ export async function probe(
     refuses(`${name} for another image`, () => verifier.verify({ receipt, journal, image: image === undefined ? new Uint8Array(32).fill(1) : changed(image, 0) }, { maxReceiptBytes }))
     // A program with one more section that does nothing
     if (module !== undefined) refuses(`${name} for another program`, () => verifier.verify({ receipt, journal, module: Uint8Array.from([...module, 0, 2, 1, 120]) }, { maxReceiptBytes }))
-    if (image !== undefined || module !== undefined) refuses(`${name} as the reference image's`, () => verifier.verify({ receipt, journal }, { maxReceiptBytes }))
+    if (roots !== undefined) {
+      refuses(`${name} by another root`, () => verifier.verify({ receipt, journal, roots: changed(roots, roots.length - 1) }, { maxReceiptBytes }))
+      refuses(`${name} by one root too many`, () => verifier.verify({ receipt, journal, roots: Uint8Array.from([...roots, ...roots]) }, { maxReceiptBytes }))
+    }
+    if (image !== undefined || module !== undefined || roots !== undefined) refuses(`${name} as the reference image's`, () => verifier.verify({ receipt, journal }, { maxReceiptBytes }))
     refuses(`${name} on too little fuel`, () => verifier.verify(proof, { fuel: new FuelMeter(first.used - 1), maxReceiptBytes }))
   }
   return { fuel, refused, ms: Math.round(performance.now() - started) }

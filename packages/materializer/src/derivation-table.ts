@@ -75,7 +75,7 @@ function parseDescriptor(bytes: Uint8Array): { readonly profile?: unknown } | nu
 // retained verbatim in the checkpoint, including its provenance. This local index never
 // replaces the full request keys that identify an execution or a signed claim.
 function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
-  const { timeMs, intentId, quantum, ...rest } = request.inputs as Record<string, JsonValue>
+  const { timeMs, elapsedMs: _elapsed, intentId, quantum, ...rest } = request.inputs as Record<string, JsonValue>
   const q = quantum as Record<string, JsonValue>
   const deliveries = Array.isArray(q.deliveries) ? q.deliveries.map((item: JsonValue) => {
     if (item === null || typeof item !== 'object' || !('kind' in item) || item.kind !== 'stdin' || typeof item.data !== 'string') return item
@@ -1603,6 +1603,7 @@ export class DerivationTable implements DeriveHost {
       // The host imports `chronolog:machine` whatever it is asked; only `derive` opens a machine
       machine: { emulators: [CAS_REF.exec(d.emulator)![1]!], maxRamBytes: d.maxRamBytes },
       moduleSpecifier: HOST_SPECIFIER,
+      interpreter: d.host.interpreter,
       exportName: 'default',
       method,
       logId: this.#options.logId ?? null,
@@ -1767,6 +1768,7 @@ export class DerivationTable implements DeriveHost {
         ...(view.topicBindings !== undefined ? { topicBindings: view.topicBindings } : {}),
         builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
         moduleSpecifier: binding.module,
+        ...(binding.interpreter === undefined ? {} : { interpreter: binding.interpreter }),
         ...(binding.closedImports === true ? { closedImports: true } : {}),
         exportName: binding.export ?? 'default',
         method: 'query',

@@ -70,7 +70,7 @@ try {
     import { SovereignFuelMeter, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
     import { createSqliteCasDriver } from 'chronolog-db'
     import { QuickJsSandbox, MissingDependencyError, FuelExhaustedError } from '@chronolog/materializer'
-    import { reconstructCleanForkDb } from '@chronolog/derivations'
+    import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
 
     // Cross-bundle instanceof brand check: error created in @chronolog/records must be recognized
     // by its brand symbol across any separately bundled copy of CasMissingNodeError.
@@ -130,7 +130,8 @@ try {
       await writeFile(join(appDir, 'consumer.mts'), `
         import type { LogApplicationSession, LogCheckpointBase, OwnVote, VerifiedEffectRelease } from '@chronolog/peer-session'
         import { RegistryClient } from '@chronolog/pack'
-        import { createLiveView, createSessionEffects } from '@chronolog/peer-session'
+        import { createLiveView } from '@chronolog/peer-session'
+        import { createSessionEffects } from '@chronolog/peer-session/effects'
         export function observe(session: LogApplicationSession) {
           const effects = createSessionEffects(session)
           return createLiveView(session, view => ({ logId: effects.owner.logId, root: view.stateRoot }))

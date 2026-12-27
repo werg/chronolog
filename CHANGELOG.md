@@ -8,6 +8,37 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.11.0] - 2026-12-27
+
+### Outer shell
+
+- **A program that is started again is there at once, for everybody.** The first step of a resident process is [asked for without the time and the id](docs/WASI_PROCESSES.md#a-start-that-everybody-shares), so that
+  equal starts are one run, on one device and between devices. A program that looks at either while it starts runs again with the real ones.
+- **Breaking: the steps of a process take `elapsedMs`**, the time since it started, for its monotonic clock and its waits. A step from a checkpoint without it
+  stops at the first of these (`WASI_PROC_V3_ELAPSED_REQUIRED`). `CLOCK_MONOTONIC` begins at 0. `LiveStepOptions` has `elapsedMs` as well.
+- What was written just before `close()` reaches the service also when it is slow. Only claims were waited for.
+- A guest's command and the claim of its run may reach the service in one request. It refused the claim, and the guest's session showed `UNAUTHORIZED` from then on.
+- **A device that starts a batch program's domain from a checkpoint no longer waits for what the domain began with.** Nobody but a device that folds it from the start needs that, and a service may have dropped it long ago.
+- **What a batch program lacks on this device is always waited for.** With no service and no link, a first state or another module that wasn't there passed for content that is no such thing on any device.
+- **A batch program says itself what another one hears of it** (`verdict(message, host)`), for suites that play the log around that other one. **Breaking:** `readJudge`, `verdictMessage` and `JudgeMessage` are gone from `@chronolog/peer-session/testing`.
+- **Breaking: a log can carry the interpreter of its JavaScript reducers** ([SOVEREIGN_DOMAINS.md](docs/SOVEREIGN_DOMAINS.md#interpreters-of-javascript-reducers)). A binding pinned to a build that a device wasn't built with was refused there. Now the device fetches that build by its hash, checks it and runs it,
+  and waits while it can't be had. A shared branch takes the interpreters of its topics along. An interpreter's ref is the hash of QuickJS's bytes with the prelude and the name of the host bridge, no longer of a build's name, so every binding has another program hash. `DEFAULT_RUNTIME_MANIFEST.js` names the host bridge (`quickjs-bridge@1`).
+  - The genesis names the interpreter (`interpreter`), and a genesis without one is refused. Every new log also carries it, 0.5 MB as stored compressed: a device with that build puts it there in the background, once. Nothing waits for that.
+  - A machine's descriptor names the interpreter of its device host (`host.interpreter`, filled in by `putMachineDescriptor`), so descriptors have other refs. A converter of a release line runs under the interpreter of the binding.
+  - `@chronolog/peer-session/quickjs-interpreter` has `interpreterBody`, which makes an interpreter from a build of QuickJS.
+- **Functions made in a loop see the variables of their own turn.** In a reducer, a turn that ended with `continue`, or with an exception that left a `try`, shared its variables with the next one: `for (let i = 0; i < 3; i++) { made.push(() => i); continue }` gave functions that all answer 3, for 0, 1, 2.
+  A function in a block no longer takes a name that a block around it declares, and assigning to a `const` before its declaration is a `ReferenceError`. That is what the language says. Programs that ran into one of these now give another result.
+- **Breaking: Chronolog brings its own build of QuickJS** (`packages/materializer/wasm/quickjs.wasm`). `@jitl/quickjs-ng-wasmfile-release-sync` is no dependency any more. Whoever serves the files of `@chronolog/peer-session` themselves serves `wasm/quickjs.wasm` in place of `emscripten-module.wasm`.
+  - It is quickjs-ng 0.19.0, for 0.12.1. New in reducers: `using` with `DisposableStack`, `AsyncDisposableStack` and `SuppressedError`, `Iterator.prototype.join`, `includes`, `chunks` and `windows`, `JSON.rawJSON`, `atob` and `btoa`. Positions in the `stack` of an error are other ones by some characters, and a program's fuel can differ a little.
+  - `packages/materializer/quickjs/build.sh` makes these bytes from pinned sources ([how to put in another](docs/SOVEREIGN_DOMAINS.md)).
+- **No call of a reducer sees what an earlier one left in the engine's memory.** Each runs in the instance of its depth, whose memory is written whole before it. An interpreter that a log carries may keep nothing beside that memory, or it is refused.
+- **Breaking:** `setVmImageBudget`, `vmImageBudget` and `DEFAULT_VM_IMAGE_BUDGET_BYTES` are gone, and `vmImages` and `nestedQueryMemo` of a reducer host. Nobody set them.
+- **Breaking:** `createSessionEffects` and `readSessionEffects` come from `@chronolog/peer-session/effects` alone. The main entry had them too, and `app.effects()` was a third name for the first, so every page loaded that code.
+- **Breaking:** the protocol's number is 7.
+- **Breaking:** `reconstructCleanForkDb` comes from `@chronolog/derivations/clean-fork`, so that a page doesn't load it before it branches a database.
+- **Nobody gives by a detour what they don't have themselves.** Whoever lifts a cut, takes somebody's last role, or gives something above a cut has to have what others get by that where they get it, and for as long. An approver whose time is over approves nothing any more, and nobody becomes one by an invitation or a sign-in alone ([AUTHORITY_MODEL.md](docs/AUTHORITY_MODEL.md#25-grants)).
 - **Wasm-native proofs of runs with files** ([WASM_NATIVE_PROCESSES.md](docs/WASM_NATIVE_PROCESSES.md)): with files, environment, clocks and descriptors, that start other programs, load libraries (up to 30) or have threads. The certificate names the other `modules` that the run knows, and the checker goes by the *root* of each
   module, which it makes itself. Modules too large for that need the new option `moduleRoots`, a list that is trusted like the checker. **A device takes such a proof up to 2 MiB**, which is enough for small runs only. Commands like `cp` or `python3` have proofs of 4 MB and more until runs with files can be folded, too.
 - **Folded proofs** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): a run of a program that uses only its arguments, input and output, or a translation, becomes one proof of 0.75 MB, whatever its length. A device checks it in the same memory and time as a small one.
@@ -15,6 +46,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: Wasm-native proofs made with 0.10.0 aren't taken any more**, since the form changed. Make them again.
 
 ### On-log modules
+
+- `chronolog/proc-tree` (release 17): a process has `startedMs`, and `spawn` takes `initialElapsedMs` beside `initialCheckpointRoot`.
 
 ## [0.10.0] - 2026-12-27
 
@@ -44,7 +77,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: the log and a branch of it are read and written alike** (`LogPlace`, [README](packages/peer-session/README.md#branches-and-previews)). A branch has `readView()`, `content` and `submit({ mayOnlyRead: true })`. Through an owner's port each view of a branch brings only the topics that changed since the last one.
   Its `topicState` is `topic`, and its `subscribe` is `onChange`.
 - **Breaking: `simulate`, and `submit` on a branch, answer with outcomes only.** Whoever needs a state after it names the topic: `simulate({ updates, states: ['tasks'] })`. The whole state of every topic written to went to the tab before.
-- **Breaking: `outboxCourier` is only on or off.** Its `minJitterMs`, `maxJitterMs` and `ack`, and the type `OutboxCourierOptions`, are gone. `drainOutbox({ ack: false })` stays.
 - **Breaking: gone, since nobody used them:** the service's `batchWindowMs`, `forwardSessionEvents` (use `createSessionEffects`), `app.createEffectSupervisor`, `framePeerStream`, `frameLivePeerStream`, `ProllyMemoryTree`, and of a session `releaseSnapshot`, `pinnedSnapshotCount` and a snapshot's `pinId`: a snapshot is held by whoever has it.
 - **A client of an owner's session may ask `queryFinal` and `leftOut` without being an administrator**, and has `branchPolicies` and `setBranchPolicy`. Its `removeDevice` and `removePerson` answer what the session's do (`Removed`).
 - **Breaking: the device store from before page logs is gone:** `openApplicationDevice`, `openBrowserDevice`, `openNativeDevice`, `openDisposableNativeDevice`, `exportDeviceCheckpoint`, `restoreDeviceCheckpoint`. A page log takes its `identity` and `store` from whoever opens it. A browser profile has two databases, its records and its pictures.

@@ -13,7 +13,7 @@ export { effectId } from '@chronolog/kernel'
  * Put the closed `chronolog/effects` program on a page log's `topic` (default `effects`) and seal
  * its `bind` (needs `bind` and `admin`). It binds in the source topic's domain with the source
  * binding's import map and builtins, so its `ctx.query` reaches the source program, and its
- * signed binding config is `config` (`ctx.config`). `LogApplicationSession.effects()` releases only
+ * signed binding config is `config` (`ctx.config`). `createSessionEffects` releases only
  * from a topic bound this way.
  */
 export async function bindLogEffects(app: LogApplicationSession, config: EffectProgramConfig, topic = 'effects'): Promise<void> {

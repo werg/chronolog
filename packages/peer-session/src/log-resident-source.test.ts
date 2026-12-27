@@ -144,6 +144,8 @@ it('commits on what somebody else has changed meanwhile, and gives every device 
   const p = await page(), other = await p.open()
   await p.start()
   await p.type('1')
+  // It is with the host before the other device votes, which closes the time until then
+  await p.app.sync()
   await other.sync()
   const theirs = await p.push({ 'old/a': 'a' }, p.base, other)
   // This device has not heard of that when it ends the process

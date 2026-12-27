@@ -77,6 +77,12 @@ export const WASM_ARTIFACTS: readonly WasmArtifact[] = [
     target: 'wasm32-wasip1',
   },
   {
+    id: 'quickjs.wasm',
+    workspacePath: 'packages/materializer/wasm/quickjs.wasm',
+    tarballPath: 'wasm/quickjs.wasm',
+    exportPath: './quickjs.wasm',
+  },
+  {
     id: 'zk-seat.wasm',
     workspacePath: 'packages/zk-seat/assets/zk-seat.wasm',
     tarballPath: 'wasm/zk-seat.wasm',

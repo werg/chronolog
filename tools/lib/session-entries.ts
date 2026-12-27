@@ -12,7 +12,6 @@ export const pureExternals: string[] = [
   'node:*',
   'module',
   'quickjs-emscripten-core',
-  '@jitl/quickjs-ng-wasmfile-release-sync',
   // The resumable compiler loads it on first use.
   'binaryen',
 ]
@@ -113,9 +112,9 @@ const later = [
     inputs: /^packages\/materializer\/src\/(?:(?:sp1-)?receipt-verifier|wasm-native-(?:checker|prover))-wasm\.ts$/u,
   },
   {
-    // Who only reads a log's rules gets no session
+    // Who only reads a log's rules gets no session, and of the interpreter only its name
     entries: ['rules'],
-    inputs: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs|wasi))/u,
+    inputs: /^packages\/(?:peer-session\/src\/log-(?:session|application|service-runtime)\.ts|materializer\/src\/(?:quickjs(?!-interpreter-artifact\.ts$)|wasi))/u,
   },
 ] as const
 

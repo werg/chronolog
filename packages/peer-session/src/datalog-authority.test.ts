@@ -71,6 +71,7 @@ import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecover
 import type { DomainProgram } from '@chronolog/kernel'
 import { recoveryOf, type StandingRecovery } from './authority-standing.js'
 import { newestNo, keyNo, keptLockbox } from './log-testing.js'
+import { QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 
 const LOG = 'f'.repeat(64)
@@ -96,7 +97,7 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
     creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
-    roles: STANDARD_ROLES_REF,
+    roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }],
     trustedIssuers: [issuer.publicKeyHex],
     maxAttestationSkewMs: 300_000,
@@ -1118,6 +1119,17 @@ describe('open grants, organization groups and join requests', () => {
 })
 
 describe('quorum governance', () => {
+  it('puts nobody back among the approvers without a vote once their time has ended, also where nothing was said since', () => {
+    const s = setup(), [ann, ben, dan] = [createLogIdentity(), createLogIdentity(), createLogIdentity()], board = 'grp:board'
+    const into = (who: string, untilMs?: number): AuthorityAssertion => ({ relation: 'group_member', group: board, member: account(`acct:${who}`), ...(untilMs === undefined ? {} : { untilMs }) })
+    expect(s.submit(s.owner, [...admitAs(ann.id, 'admin', 'acct:ann'), ...admitAs(ben.id, null, 'acct:ben'), ...admitAs(dan.id, null, 'acct:dan'), into('ann'), into('ben'), into('dan', 5_000),
+      { relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: board } }]).ok).toBe(true)
+    // Nor for longer than the vote said
+    for (const longer of [into('dan'), into('dan', 6_000)]) expect(s.submit(ann, [longer], 4_000)).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    expect(s.submit(ann, [into('dan', 4_800)], 4_500).ok).toBe(true)
+    expect(s.submit(ann, [into('dan')], 9_000)).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+  })
+
   const nonce = (i: number) => i.toString(16).padStart(32, '0')
   /** An owner, two admins of account a (two devices), one of account b, and a writer; approvers: holders of admit. */
   function org(overrides?: Partial<AuthorityGenesis>) {
@@ -1418,6 +1430,64 @@ describe('quorum governance', () => {
       expect(s.submit(d, [{ relation: 'propose', nonce: nonce(400 + fresh.indexOf(d)), expiresAtMs: 1_000_000, assertions: [route('x')] }]))
         .toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     }
+  })
+
+  it('seals the authority only by a vote where something it freezes takes one', () => {
+    const s = org(), seal: AuthorityAssertion = { relation: 'seal', action: 'govern', resource: PAGE }
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['moderate'], need: 2, approvers: ['acct:owner', 'acct:a', 'acct:b'].map(account) } }]).ok).toBe(true)
+    expect(s.submit(s.owner, [seal])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    expect(s.endorse(s.a1, s.propose(s.owner, [seal], 504).id).ok).toBe(true)
+    expect(s.submit(s.owner, [grant(account('acct:w'), 'reader')])).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
+  })
+
+  it('takes a vote for what is given on a topic also through a group, by a cut that is lifted, or from somebody', () => {
+    const s = org(), dan = createLogIdentity(), mods = 'grp:mods', a = 'topic:a', b = 'topic:b'
+    expect(s.submit(s.owner, [{ relation: 'role', name: 'mod', label: 'Mod', caps: ['moderate', 'read'] }]).ok).toBe(true)
+    expect(s.submit(s.owner, [...admitAs(dan.id, 'reader', 'acct:dan'), grant(mods, 'mod', a), grant(account('acct:a'), 'mod', PAGE), { relation: 'target_policy', target: b, inherit: false }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['moderate'], need: 2, approvers: ['acct:owner', 'acct:a', 'acct:b'].map(account) } }]).ok).toBe(true)
+    const into: AuthorityAssertion = { relation: 'group_member', group: mods, member: account('acct:dan') }, lift: AuthorityAssertion = { relation: 'target_policy', target: b, inherit: true }
+    for (const alone of [grant(account('acct:dan'), 'mod', a), into, lift]) expect(s.submit(s.owner, [alone])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    const { id } = s.propose(s.owner, [into, lift], 500)
+    expect(s.endorse(s.a1, id).ok).toBe(true)
+    expect([s.can(dan, 'moderate', a), s.can(s.a1, 'moderate', b)]).toEqual([true, true])
+    expect(s.submit(s.owner, [{ ...into, remove: true }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+  })
+
+  it('makes nobody an approver by a right one admin gives, also somebody who has signed in', () => {
+    const s = org(), [x, y, z] = [createLogIdentity(), createLogIdentity(), createLogIdentity()], council = 'grp:council'
+    for (const [d, id] of [[x, 'acct:x'], [y, 'acct:y']] as const) expect(s.join(d, id, 1_000, 1_000).ok).toBe(true)
+    expect(s.submit(s.owner, [...['acct:owner', 'acct:a', 'acct:b'].map(id => ({ relation: 'group_member' as const, group: council, member: account(id) })), grant(council, 'reader')]).ok).toBe(true)
+    for (const [approvers, voice] of [['holders:admit', grant(account('acct:x'), 'admin')], [council, { relation: 'group_member', group: council, member: account('acct:x') }]] as const) {
+      const { regs } = s, rule: AuthorityAssertion = { relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers } }
+      expect((regs().quorum === null ? s.submit(s.owner, [rule]) : s.endorse(s.a1, s.propose(s.owner, [rule], 503).id)).ok).toBe(true)
+      const before = s.approvers()
+      // One admin would have two voices more, and with their own the whole decision
+      expect(s.submit(s.a1, [voice])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+      expect(s.approvers()).toEqual(before)
+    }
+    // Nor somebody who has no device here yet
+    expect(s.submit(s.a1, [{ relation: 'group_member', group: council, member: account('acct:z') }])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    // An approver's next device signs in as before, and whoever signs in for the first time is let in
+    const more = createLogIdentity()
+    expect([s.join(more, 'acct:a', 1_000, 1_000).ok, s.join(z, 'acct:z', 1_000, 1_000).ok]).toEqual([true, true])
+    expectReplayAgrees(s)
+  })
+
+  it('makes an invitation that gives a voice only by a vote, and then lets it in', () => {
+    const issuer = createLogIdentity(), s = org({ trustedIssuers: [issuer.publicKeyHex] }), key = createLogIdentity(), friend = createLogIdentity(), inviteId = inviteIdOf(key.publicKeyHex)
+    const invite = (role: string, by = key): AuthorityAssertion => ({ relation: 'invite', publicKeyHex: by.publicKeyHex, role, maxUses: 1, expiresAtMs: 900_000 })
+    expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['govern'], need: 2, approvers: 'holders:admit' } }]).ok).toBe(true)
+    // One admin would redeem it with a second account of their own, signing in by the same fact
+    expect(s.submit(s.a1, [invite('admin')])).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    expect(s.submit(s.a1, [invite('writer', createLogIdentity())]).ok).toBe(true)
+    expect(s.endorse(s.b, s.propose(s.a1, [invite('admin')], 505).id).ok).toBe(true)
+    const at = { issuedAtMs: 1_000, expiresAtMs: 61_000 }, accountId = 'acct:friend'
+    expect(s.submit(friend, [
+      { relation: 'join', accountId, issuerHex: issuer.publicKeyHex, ...at, signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: friend.publicKeyHex, accountId, ...at }) },
+      { relation: 'redeem', inviteId, signatureHex: signInviteRedeem(key.signingSeed, { logId: LOG, inviteId, deviceHex: friend.publicKeyHex }) },
+    ]).ok).toBe(true)
+    expect(s.approvers()).toContain('acct:acct:friend')
+    expectReplayAgrees(s)
   })
 
   it('makes no device an approver of an account outside a proposal, except its own attested sign-in', () => {
@@ -1883,6 +1953,87 @@ describe('grants, cuts and seals', () => {
     expect(s.can(s.owner, 'govern')).toBe(false)
   })
 
+  it('lifts a cut only for who has there what it kept from the others', () => {
+    const s = setup(), [head, dan] = [createLogIdentity(), createLogIdentity()], vault = 'topic:vault'
+    const lift: AuthorityAssertion = { relation: 'target_policy', target: vault, inherit: true }
+    expect(s.submit(s.owner, [{ relation: 'role', name: 'head', label: 'Head', caps: ['admit', 'govern', 'read'] }]).ok).toBe(true)
+    expect(s.submit(s.owner, [...admitAs(head.id, 'head'), ...admitAs(dan.id, 'writer'), { ...lift, inherit: false }]).ok).toBe(true)
+    // The head governs and may not write: not by a grant, nor by the cut
+    expect(s.submit(head, [grant(pidOf(dan), 'writer', vault)])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(head, [lift])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // Nor for longer than they may themselves
+    expect(s.submit(s.owner, [grant(pidOf(head), 'writer', vault, 1_000_000)]).ok).toBe(true)
+    expect(s.submit(head, [lift])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.can(dan, 'write', vault)).toBe(false)
+    expect(s.submit(s.owner, [lift]).ok).toBe(true)
+    expect(s.can(dan, 'write', vault)).toBe(true)
+    // What everybody signed in has on the page is kept back too
+    expect(s.submit(s.owner, [revokeGrant(pidOf(dan), 'writer'), { ...lift, inherit: false }]).ok).toBe(true)
+    expect(s.submit(head, [lift])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // What the others have until noon takes having it until noon
+    expect(s.submit(s.owner, [grant(pidOf(dan), 'writer', PAGE, 5_000), revokeGrant(SIGNED_IN, 'writer'), grant(pidOf(head), 'writer', vault, 4_000)]).ok).toBe(true)
+    expect(s.submit(head, [lift])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(s.owner, [grant(pidOf(head), 'writer', vault, 5_000)]).ok).toBe(true)
+    expect(s.submit(head, [lift]).ok).toBe(true)
+    expect(s.submit(s.owner, [grant(SIGNED_IN, 'writer'), revokeGrant(pidOf(head), 'writer', vault), revokeGrant(pidOf(dan), 'writer'), { ...lift, inherit: false }]).ok).toBe(true)
+    // A cut that keeps nothing back from anybody is the head's to lift
+    expect(s.submit(s.owner, [lift, revokeGrant(SIGNED_IN, 'writer')]).ok).toBe(true)
+    expect(s.submit(head, [{ ...lift, inherit: false }, lift]).ok).toBe(true)
+  })
+
+  it('gives past a cut only what whoever gives it has there: by a group that governs, by one role in place of two, or by a role that comes to govern', () => {
+    const s = setup(), [ann, dan] = [createLogIdentity(), createLogIdentity()], vault = 'topic:vault', heads = 'grp:heads'
+    const role = (name: string, ...caps: string[]): AuthorityAssertion => ({ relation: 'role', name, label: name, caps })
+    expect(s.submit(s.owner, [role('gov', 'govern', 'read'), role('both', 'govern', 'read', 'write'), role('pen', 'read', 'write')]).ok).toBe(true)
+    expect(s.submit(s.owner, [...admitAs(ann.id, null, 'acct:ann'), ...admitAs(dan.id, null, 'acct:dan'), grant(account('acct:ann'), 'admin'), grant(heads, 'gov'),
+      { relation: 'target_policy', target: vault, inherit: false }]).ok).toBe(true)
+    const refused = { ok: false, code: 'AUTHORITY_UNAUTHORIZED' }, into: AuthorityAssertion = { relation: 'group_member', group: heads, member: account('acct:dan') }
+    expect(s.submit(ann, [grant(account('acct:dan'), 'writer', vault)])).toMatchObject(refused)
+    // The heads govern, so what they have on the page they have in the vault
+    expect(s.submit(ann, [grant(heads, 'writer')])).toMatchObject(refused)
+    // Ann governs now, and writes on the page: by two roles, and so not in the vault
+    expect(s.submit(s.owner, [grant(account('acct:ann'), 'gov')]).ok).toBe(true)
+    expect(s.can(ann, 'write', vault)).toBe(false)
+    for (const past of [grant(account('acct:dan'), 'both'), role('pen', 'govern', 'read', 'write'), { relation: 'invite' as const, publicKeyHex: createLogIdentity().publicKeyHex, role: 'both', maxUses: 1, expiresAtMs: 5_000 }]) expect(s.submit(ann, [past])).toMatchObject(refused)
+    // `gov` alone she has in the vault too, but lets nobody in there
+    expect(s.submit(ann, [grant(account('acct:dan'), 'gov')])).toMatchObject(refused)
+    // Whom somebody puts into a group gets it there too
+    expect(s.submit(s.owner, [grant(heads, 'writer')]).ok).toBe(true)
+    expect(s.submit(ann, [into])).toMatchObject(refused)
+    expect(s.submit(s.owner, [into]).ok).toBe(true)
+    expect(s.can(dan, 'write', vault)).toBe(true)
+  })
+
+  it('makes somebody owner without looking at every cut-off topic', () => {
+    const lookups = (cuts: number): number => {
+      const s = setup(), eve = createLogIdentity()
+      expect(s.submit(s.owner, admitAs(eve.id, null, 'acct:eve')).ok).toBe(true)
+      expect(s.submit(s.owner, Array.from({ length: cuts }, (_, i): AuthorityAssertion => ({ relation: 'target_policy', target: `topic:room${i}`, inherit: false }))).ok).toBe(true)
+      const before = authorityCounters.lookups
+      expect(s.submit(s.owner, [grant(account('acct:eve'), 'owner')]).ok).toBe(true)
+      return authorityCounters.lookups - before
+    }
+    expect(lookups(60)).toBe(lookups(1))
+  })
+
+  it('takes the last role on the page from somebody only for who has what everybody signed in has there', () => {
+    const s = setup(), [helper, dan] = [createLogIdentity(), createLogIdentity()]
+    expect(s.submit(s.owner, [{ relation: 'role', name: 'helper', label: 'Helper', caps: ['admit', 'read'] }]).ok).toBe(true)
+    expect(s.submit(s.owner, [...admitAs(helper.id, null, 'acct:helper'), grant(account('acct:helper'), 'helper'), ...admitAs(dan.id, null, 'acct:dan'), grant(account('acct:dan'), 'reader')]).ok).toBe(true)
+    expect([s.can(helper, 'write'), s.can(dan, 'write')]).toEqual([false, false])
+    // Everybody signed in writes here (`setup`). The helper doesn't, so Dan doesn't get it by them
+    const back = revokeGrant(account('acct:dan'), 'reader')
+    expect(s.submit(helper, [back])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // One role for another leaves nobody without one
+    expect(s.submit(helper, [back, grant(account('acct:dan'), 'helper')]).ok).toBe(true)
+    expect(s.can(dan, 'write')).toBe(false)
+    expect(s.submit(s.owner, [revokeGrant(account('acct:dan'), 'helper')]).ok).toBe(true)
+    expect(s.can(dan, 'write')).toBe(true)
+    // A job has nothing by signing in, and so gets nothing
+    expect(s.submit(s.owner, [{ relation: 'responsible', job: 'acct:job', person: 'acct:dan' }, grant(account('acct:job'), 'reader')]).ok).toBe(true)
+    expect(s.submit(helper, [revokeGrant(account('acct:job'), 'reader')]).ok).toBe(true)
+  })
+
   it('protects the creator\'s owner grant: a co-owner may not touch it, the creator may', () => {
     const s = setup()
     const co = createLogIdentity()
@@ -2014,7 +2165,7 @@ describe('evaluation work', () => {
       const logId = n.toString(16).padStart(64, 'e')
       const genesis: AuthorityGenesis = {
         logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
-        authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
+        authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
       }
       const regs = AuthorityRegisters.initial(genesis)
       for (let i = 0; i < n; i++) {
@@ -2054,7 +2205,7 @@ describe('evaluation work', () => {
       creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
       creatorAccountId: 'owner',
       authorityRules: STANDARD_AUTHORITY_RULES_REF,
-      roles: STANDARD_ROLES_REF,
+      roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
       grants: [],
       trustedIssuers: [],
       maxAttestationSkewMs: 300_000,

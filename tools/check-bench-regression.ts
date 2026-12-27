@@ -41,6 +41,7 @@ import {
   createAuthorityEntry,
   createLog,
   replayAuthority,
+  QUICKJS_INTERPRETER_REF,
 } from '@chronolog/peer-session'
 import type { AuthorityAssertion, AuthorityGenesis } from '@chronolog/peer-session'
 import { encodeLogWire } from '../packages/peer-session/src/log-wire.js'
@@ -55,7 +56,7 @@ import type { ProllyEntry } from '@chronolog/prolly'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { seedStandardModules } from '@chronolog/materializer'
-import { reconstructCleanForkDb } from '@chronolog/derivations'
+import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
 
 function assert(cond: boolean, message: string): void {
   if (!cond) throw new Error(`BENCH_REGRESSION: ${message}`)
@@ -157,7 +158,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
     creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
-    roles: STANDARD_ROLES_REF,
+    roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }, { subject: ANYONE, role: 'reader', target: PAGE }],
     trustedIssuers: [],
     maxAttestationSkewMs: 300_000,

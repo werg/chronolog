@@ -29,8 +29,8 @@ export {
   type ContinuationStatus, type ContinuationStep, type ContinuationView,
 } from './continuation-chain.js'
 export * from './job-slices.js'
+export * from './quickjs-interpreter-artifact.js'
 export * from './module-roots.js'
-export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 export { lowerWasmThreads } from './wasm-threads-lowering.js'

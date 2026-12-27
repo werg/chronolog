@@ -1,6 +1,6 @@
 {
   "name": "@chronolog/peer-session",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -34,6 +34,7 @@
     "./rules": "./src/rules.ts",
     "./committee": "./src/committee.ts",
     "./reducer-types": "./src/reducer-types.ts",
+    "./quickjs-interpreter": "./src/quickjs-interpreter.ts",
     "./reducer-env": "./reducer-env.d.ts",
     "./sqlite-cas.wasm": "./wasm/sqlite-cas.wasm",
     "./sqlite-cas-manifest.json": "./wasm/manifest.json",
@@ -41,6 +42,7 @@
     "./state-tree.wasm": "./wasm/state-tree.wasm",
     "./tree-check.wasm": "./wasm/tree-check.wasm",
     "./engine.wasm": "./wasm/engine.wasm",
+    "./quickjs.wasm": "./wasm/quickjs.wasm",
     "./zk-seat.wasm": "./wasm/zk-seat.wasm",
     "./bound-code.wasm": "./wasm/bound-code.wasm",
     "./bound-code-signatures.wasm": "./wasm/bound-code-signatures.wasm",

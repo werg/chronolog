@@ -140,6 +140,8 @@ async function scenario(members: number) {
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)
+  // Its creator gives a log its interpreter, once: that is no part of what a page costs afterwards
+  await setup.carryInterpreter()
   for (let i = 1; i < members; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.id, role: 'writer' })
   // Warm up the modules a session loads (in real time) before the simulated clock starts
   const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })

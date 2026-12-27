@@ -69,6 +69,10 @@ Inheritance can be cut once per target: `target_policy(T, {inherit: false})`. In
 the cut applies only to non-read capabilities (`write`, `admit`, `bind`, program capabilities, and
 so on). Below the cut, grants on ancestors of `T` give those capabilities on `T` only to principals
 holding `govern` on `page`. This covers "private machine, only people added here" (`os.login`).
+Lifting a cut gives all of them what it kept back, so it takes `govern` and each of those capabilities on `T`,
+for as long as they were given; program capabilities are excepted, since whoever governs can give those.
+The same holds for whatever else reaches past a cut: a grant to a group that governs, a role that has `govern` beside others, or somebody put into such a group
+takes who has those capabilities behind the cut, and not only above it; such a grant takes `admit` there too.
 
 A read restriction without encryption would be a lie, because anyone holding the domain's data
 can read it. So "only people added here can read" needs a private domain (`DomainPrivacy.content`
@@ -207,7 +211,8 @@ whoever was let in until Friday is no mere visitor from Saturday on. Three thing
 
 - What `@signed-in` is granted on a topic, a branch or a domain is for every account, named or not. A group, an organization or another log (`from:…`) names nobody.
 - Naming an account that so far had more through `@signed-in` takes that away, so the granter has to hold it, as with a revocation.
-- Revoking an account's last role on the page makes it one like any other that signs in. To keep somebody out, ban the account in the same fact.
+- Revoking an account's last role on the page makes it one like any other that signs in, so whoever does it holds what `@signed-in` is granted there, for as long.
+  To keep somebody out, ban the account in the same fact.
 
 **An accepted invitation is the account's.** The fact that uses it up (`[join, redeem]`) gives its role to the account, not to the device. Every
 further device of that person comes in with a plain `join`, and nobody else has to be online for it.
@@ -411,6 +416,9 @@ account's devices that hold `govern` do. A removed key neither opens nor drops a
 in, the one that made the page does too, for an owner who never opened it is not there to do it. What an owner's device holds beyond that
 copy it adds later.
 
+**A gated capability takes the quorum wherever it is held.** Also on a single topic, and also where it comes through a group somebody is put into, through a
+cut that is lifted, or goes with a person who is removed. Otherwise one holder alone could give by a detour what a grant leaves to the quorum.
+
 **What a quorum gates besides capabilities.** `gated` may also name people nobody lists: `@anyone`,
 `@signed-in`, one organization (`org:<kind>:<id>`), every one of them (`org:*`), and `@invite`, whoever
 takes an invitation. A fact that would give them more than they hold is then refused
@@ -592,7 +600,9 @@ not write there. The same goes for any change that would leave too few. What rem
 - *What it can do:* more than two thirds of them can put themselves in the place of the approvers, with the standard rule, and nothing else (`propose(…, { fallback: true })`).
 - *How long it takes:* the notice and 30 days more, and until somebody carries it out the program in force can withdraw it.
 
-**Letting people in.** Where the approvers are `@signed-in` or `holders:<cap>`, letting somebody in by hand gives them a voice, so it takes a decision. Signing in does not. Where they are a group or a list of names, neither does.
+**Letting people in.** Where the approvers are `@signed-in` or `holders:<cap>`, letting somebody in by hand gives them a voice, so it takes a decision. Signing in does not. Where they are a group or a list of names, neither does. Making an account an approver by a grant or a group takes one in any case, also before they have a
+device here, and once their time has ended also to bring them back.
+An invitation to a role that gives a voice takes it when it is made, and not when it is redeemed.
 
 #### Who confirms accounts
 

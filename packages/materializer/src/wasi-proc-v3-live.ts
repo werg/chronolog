@@ -31,6 +31,8 @@ export interface LiveStepOptions {
   readonly render?: boolean
   readonly timeMs?: number
   readonly intentId?: string
+  /** How long ago the program started, in ms, for one that waits or looks at the monotonic clock. */
+  readonly elapsedMs?: number
 }
 
 /** What an ordinary step is given. `inputs.quantum.checkpointRoot` is where it goes on from; without one its first step starts the program. */
@@ -238,7 +240,7 @@ export class LiveProcess {
     this.#held = held === undefined ? undefined : heldForStep(held)
   }
 
-  async #run(deliveries: readonly ProcInboxDelivery[], { timeMs, intentId }: LiveStepOptions): Promise<LiveOutput | undefined> {
+  async #run(deliveries: readonly ProcInboxDelivery[], { timeMs, intentId, elapsedMs }: LiveStepOptions): Promise<LiveOutput | undefined> {
     let said: LiveOutput | undefined
     const live: LiveSlot = {
       from: () => {
@@ -265,7 +267,7 @@ export class LiveProcess {
     const { output } = await executeWasiProcV3({
       ...rest, live,
       inputs: {
-        ...inputs as Record<string, JsonValue>, ...(timeMs === undefined ? {} : { timeMs }), ...(intentId === undefined ? {} : { intentId }),
+        ...inputs as Record<string, JsonValue>, ...(timeMs === undefined ? {} : { timeMs }), ...(intentId === undefined ? {} : { intentId }), ...(elapsedMs === undefined ? {} : { elapsedMs }),
         quantum: { ...this.#quantum, deliveries: deliveries as unknown as JsonValue },
       },
     })
