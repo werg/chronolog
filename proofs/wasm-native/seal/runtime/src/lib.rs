@@ -2,7 +2,7 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 
-use chronolog_wasm_lower::program::{Block, Border, COMMITMENT, Space, blake};
+use chronolog_wasm_lower::program::{Block, Border, COMMITMENT, NUMBERS, Space, blake};
 
 // The compiler takes in only modules whose calls are among Chronolog's, so these go by the names of others
 #[link(wasm_import_module = "chronolog_proc")]
@@ -26,6 +26,8 @@ unsafe extern "C" {
     fn look(memory: u32, _: u32, _: u32, _: u32) -> i32;
     #[link_name = "spawn"]
     fn begin(from: u32, to: u32, at: u32, _: u32) -> i32;
+    #[link_name = "inflate_raw"]
+    fn untouched(memory: u32, from: u32, to: u32, added: u32) -> i32;
     #[link_name = "deflate_raw"]
     fn say_of_another(kind: u32, what: *const Claimed, _: u32, _: u32) -> i32;
 }
@@ -77,6 +79,14 @@ pub fn see(memory: u32) {
 /// The slots, globals and memory with the number `to`, which nobody has had so far, are those of `from`: as they were at this time before the run, or as they are now.
 pub fn bear(from: u32, to: u32, at: Option<u32>) {
     unsafe { begin(from, to, at.unwrap_or(0), 0) };
+}
+
+/// Nobody opens a cell of these pages of 4 KiB in the whole run. There has to be one. `added`: whether they are pages that weren't there at first. Of the others it says nothing then, nor the other way round, so
+/// whoever calls this has to know which they are.
+pub fn rest(memory: u32, pages: core::ops::Range<u32>, added: bool) {
+    // A larger number would name cells that are in no memory
+    must((memory as u64) < NUMBERS);
+    unsafe { untouched(memory, pages.start, pages.end, added as u32) };
 }
 
 /// Its lines are read as whole words that lie at a multiple of their size.
