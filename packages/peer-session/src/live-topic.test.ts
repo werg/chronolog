@@ -4,7 +4,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import type { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, meshPage, type Page } from './log-peer-mesh-fixture.js'
 import { openLiveTopic, serveLiveTopic, type LiveTopic } from './live-topic.js'
-import { LivePages, type LiveAsk, type LiveOut, type LiveProgram, type LiveRows } from './live-topic-program.js'
+import type { LiveAsk, LiveOut, LiveProgram, LiveRows } from './live-topic-program.js'
 import { LiveClock, LiveRun, type LiveFrame, type LiveMay, type LiveReport, type LiveRunOptions, type LiveSealing } from './live-topic-run.js'
 
 /** Live runs of a topic (live-topic.ts), checked by what was run, saved, sent and written, never by how long it took. */
@@ -253,32 +253,6 @@ describe('the clock of a live run', () => {
   })
 })
 
-describe('saves of a memory', () => {
-  it('hold the pages that changed, put back only what differs, and never touch a file that is only read', () => {
-    const memory = new Uint8Array(16 * 64).map((_, i) => i), dirty = new Set<number>()
-    let read = 0, written = 0
-    const pages = new LivePages({
-      pages: 16, fixed: page => page >= 12, changed: () => { const now = [...dirty]; dirty.clear(); return now },
-      memory: { read: page => { read += 1; return memory.slice(page * 64, page * 64 + 64) }, write: (page, bytes) => { written += 1; memory.set(bytes, page * 64) } },
-    })
-    const set = (page: number, value: number) => { memory[page * 64] = value; dirty.add(page) }
-    const first = pages.save()
-    expect([read, pages.held]).toEqual([12, 12 * 64])
-    set(3, 200)
-    const second = pages.save()
-    expect([read, pages.held]).toEqual([13, 13 * 64])
-    set(4, 201)
-    expect(pages.restore(first)).toBe(2)
-    expect([written, memory[3 * 64], memory[4 * 64]]).toEqual([2, 192, 0])
-    expect(pages.restore(second)).toBe(1)
-    expect([memory[3 * 64], memory[4 * 64]]).toEqual([200, 0])
-    pages.drop(first)
-    expect(pages.held).toBe(12 * 64)
-    set(13, 1)
-    expect(() => pages.save()).toThrow('LIVE_PAGE_FIXED:13')
-  })
-})
-
 /** The same game as a reducer. */
 const REDUCER = `
 const digestOf = state => JSON.stringify([state.tick, state.sum, state.seats])
@@ -398,6 +372,25 @@ describe('a live run on a log', () => {
     await expect.poll(() => live.counts.rebased).toBe(1)
     await live.seal()
     expect(stateOf(a).tick).toBeGreaterThan(6)
+    port1.close(); port2.close()
+  }, 55_000)
+
+  it('drives a reducer that declares its commands, here and in a worker', async () => {
+    const { apps } = await gamePage(1), [a] = apps as [LogApplicationSession]
+    const named = REDUCER.replace('reduce(before, tx, ctx) {', "reduce(before, { payload, ...rest }, ctx) {\n    if (payload.command !== 'live') return { ok: false, code: 'command:unknown' }\n    const tx = { ...rest, payload: payload.arguments }")
+    expect((await a.session.bindTopic({ domain: 'feed', topic: 'feed', module: `cas:sha256-${await a.cas.put(utf8(named), [], 'public')}` })).ok).toBe(true)
+    expect((await accepted(a, { sit: 0 })).outcome).toBe('rejected')
+    expect((await accepted(a, { command: 'live', arguments: { sit: 0 } })).outcome).toBe('accepted')
+    const { port1, port2 } = new MessageChannel()
+    serveLiveTopic(port2)
+    for (const more of [{}, { worker: port1 }]) {
+      const live = await openLiveTopic<Game>(a, { topic: 'feed', named: true, neutral: 0, hz: 100, ...more }), from = live.tick
+      lives.push(live)
+      await expect.poll(async () => { await live.step(2); return live.tick }, { interval: 5 }).toBeGreaterThan(from + 5)
+      await live.seal()
+      expect([stateOf(a).tick > from, live.counts.refused]).toEqual([true, 0])
+      live.close()
+    }
     port1.close(); port2.close()
   }, 55_000)
 

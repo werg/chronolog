@@ -38,7 +38,7 @@ import { LiveClock, LiveRun, type LiveCounts, type LiveMay, type LiveReport, typ
 import { connectLiveRun, type LivePort } from './live-topic-worker.js'
 import { topicPresenceViewers } from './log-topic-group.js'
 
-export { LivePages, type LiveAsk, type LiveCommand, type LiveOut, type LiveProgram, type LiveRows, type LiveRuns, type LiveSum, type SavedPages } from './live-topic-program.js'
+export { type LiveAsk, type LiveCommand, type LiveOut, type LiveProgram, type LiveRows, type LiveRuns, type LiveSum } from './live-topic-program.js'
 export type { LiveCounts, LiveFrame, LiveWatch } from './live-topic-run.js'
 export { serveLiveTopic, type LivePort } from './live-topic-worker.js'
 
@@ -46,6 +46,8 @@ export interface LiveTopicOptions extends Omit<LiveRunOptions, 'self'> {
   readonly topic: string
   /** The reducer's command (default `live`). */
   readonly command?: string
+  /** The reducer declares its commands (`defineReducer`): it is given `{ command, arguments }`. */
+  readonly named?: boolean
   /** Ticks in a second (default 30). Everybody has to name the same. */
   readonly hz?: number
   /** Where it runs: a worker that called `serveLiveTopic`. Without one it runs in this thread. */
@@ -88,7 +90,7 @@ const WATCH_MS = 10_000
 
 /** Open a live run of `topic` from its state in the log. Everybody who takes part opens one with the same options. */
 export async function openLiveTopic<P = unknown>(app: LogApplicationSession, options: LiveTopicOptions): Promise<LiveTopic<P>> {
-  const { topic, command = 'live', hz = 30, worker, program: own, onFault, signal, ...rest } = options
+  const { topic, command = 'live', named, hz = 30, worker, program: own, onFault, signal, ...rest } = options
   const { session } = app, domain = session.domainOfTopic(topic)
   if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
   const maxFuel = factFuelOf(session.domains.find(d => d.domain === domain)), segment = options.segment ?? 600
@@ -117,7 +119,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
     if (program === undefined || !('reduce' in program)) throw new Error(`LIVE_TOPIC_UNBOUND:${topic}`)
     return program
   }
-  const at = { domain, topic, label: session.getEngine(domain).label, command, maxFuel }
+  const at = { domain, topic, label: session.getEngine(domain).label, command, ...(named === undefined ? {} : { named }), maxFuel }
   let known = await logged(), run: LiveRunner, view: LiveView
   if (worker !== undefined) {
     const named = own as { readonly name: string; readonly args?: unknown } | undefined
@@ -195,7 +197,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
     for (;;) {
       const input = await run.sealing(all, most()), before = view.sealed
       if (input === null || stop.signal.aborted) return
-      const { outcome, rejectionCode } = await (await app.write(topic, command, input)).materialized({ signal: stop.signal })
+      const { outcome, rejectionCode } = await (await app.write(topic, command, named === true ? { command, arguments: input } : input)).materialized({ signal: stop.signal })
       if (outcome === 'accepted') { counts.commands += 1; refusals = 0 }
       else {
         // The topic went on otherwise: this run follows it, and tries again from there a little later

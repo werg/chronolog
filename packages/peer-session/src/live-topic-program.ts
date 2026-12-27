@@ -1,7 +1,7 @@
 /**
  * What a live run (live-topic-run.ts) runs: something that goes on by rows of inputs, can be saved and put back, and tells the
  * digest of a saved state. A bound reducer is one as it stands (`reducerProgram`): its state is a value nobody changes, so a save is
- * that value. A program with a memory of its own saves the pages it changed (`LivePages`).
+ * that value.
  */
 import { SovereignFuelMeter, type DomainFoldContext, type DomainFoldHeads, type FactLabel } from '@chronolog/kernel'
 import type { ModuleProgram } from './log-programs.js'
@@ -111,10 +111,11 @@ export function reducerProgram(reduce: LiveReduce): LiveProgram {
  * How a bound program is called for a live run: itself, without an entry around it, so nothing is signed, hashed or stored. It is
  * told nothing that would be otherwise in the log: no author, no time, no other topic and no rights. `heavy` hears the fuel of a tick.
  */
-export function boundReduce(programOf: () => ModuleProgram, at: { readonly domain: string; readonly topic: string; readonly label: FactLabel; readonly command: string; readonly maxFuel: number }, spent?: (fuelPerTick: number) => void): LiveReduce {
+export function boundReduce(programOf: () => ModuleProgram, at: { readonly domain: string; readonly topic: string; readonly label: FactLabel; readonly command: string; readonly named?: boolean; readonly maxFuel: number }, spent?: (fuelPerTick: number) => void): LiveReduce {
   const none: ReadonlyMap<string, string> = new Map(), heads = { known: false, topics: new Map(), authors: new Map() } as unknown as DomainFoldHeads
-  const { domain, topic, label, command, maxFuel } = at
-  return async (state, input) => {
+  const { domain, topic, label, command, named, maxFuel } = at
+  return async (state, said) => {
+    const input = named === true ? { command, arguments: said } : said
     const meter = new SovereignFuelMeter({ budget: maxFuel })
     const ctx: DomainFoldContext = {
       authorHex: '0'.repeat(64) as DomainFoldContext['authorHex'], factId: '0'.repeat(64), request: { id: 'live' }, opId: '0'.repeat(64),
@@ -125,82 +126,8 @@ export function boundReduce(programOf: () => ModuleProgram, at: { readonly domai
     }
     const out = await programOf().reduce(state, command, input, ctx)
     let ticks = 0
-    for (const [count] of input.runs) ticks += count
+    for (const [count] of said.runs) ticks += count
     if (ticks > 0) spent?.(meter.totalFuel / ticks)
     return { state: out.keep === true ? state : out.state, result: out.result }
   }
 }
-
-interface Page { readonly bytes: Uint8Array; uses: number }
-/** The pages of a memory as they were: one object for each, shared by all saves in which it is the same. */
-export type SavedPages = readonly Page[]
-
-/**
- * Saves of a memory that cost only what changed. The program says which pages it wrote since the last call (`changed`, from a write
- * barrier or its own list of dirty pages) and copies single pages. Pages in `fixed` are never in a save: big files that are only
- * read, which the program names by their digest and every device has.
- */
-export class LivePages {
-  readonly #memory: { read(page: number): Uint8Array; write(page: number, bytes: Uint8Array): void }
-  readonly #changed: () => Iterable<number>
-  readonly #fixed: (page: number) => boolean
-  #now: Page[]
-  #held = 0
-
-  constructor(options: {
-    readonly pages: number
-    /** `read` gives a copy, `write` puts one back; neither counts as the program's write. */
-    readonly memory: { read(page: number): Uint8Array; write(page: number, bytes: Uint8Array): void }
-    readonly changed: () => Iterable<number>
-    readonly fixed?: (page: number) => boolean
-  }) {
-    this.#memory = options.memory
-    this.#changed = options.changed
-    this.#fixed = options.fixed ?? (() => false)
-    this.#now = []
-    for (const _ of this.#changed()) { /* the first save has them all */ }
-    for (let i = 0; i < options.pages; i++) this.#now.push(this.#fixed(i) ? NO_PAGE : this.#page(i))
-  }
-
-  /** The bytes that saves and the newest known pages hold, a shared page once. */
-  get held(): number { return this.#held }
-
-  #page(i: number): Page {
-    const bytes = this.#memory.read(i)
-    this.#held += bytes.length
-    return { bytes, uses: 1 }
-  }
-
-  #release(page: Page): void { if (page !== NO_PAGE && --page.uses === 0) this.#held -= page.bytes.length }
-
-  save(): SavedPages {
-    for (const i of this.#changed()) {
-      if (this.#fixed(i)) throw new Error(`LIVE_PAGE_FIXED:${i}`)
-      const before = this.#now[i]
-      this.#now[i] = this.#page(i)
-      if (before !== undefined) this.#release(before)
-    }
-    for (const page of this.#now) if (page !== NO_PAGE) page.uses += 1
-    return this.#now.slice()
-  }
-
-  /** Put back what differs, and nothing else. How many pages that were. */
-  restore(saved: SavedPages): number {
-    const written = new Set(this.#changed())
-    let put = 0
-    for (let i = 0; i < saved.length; i++) {
-      const page = saved[i]!, now = this.#now[i]!
-      if (page === now && !written.has(i)) continue
-      if (page === NO_PAGE) throw new Error(`LIVE_PAGE_FIXED:${i}`)
-      this.#memory.write(i, page.bytes)
-      page.uses += 1
-      this.#release(now)
-      this.#now[i] = page
-      put += 1
-    }
-    return put
-  }
-
-  drop(saved: SavedPages): void { for (const page of saved) this.#release(page) }
-}
-const NO_PAGE: Page = { bytes: new Uint8Array(0), uses: 1 }

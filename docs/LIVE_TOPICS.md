@@ -25,6 +25,25 @@ There is one program and one state. The reducer takes part with a single command
 
 With a `worker` the program and its saves are in another thread, and a step is one message there and one back.
 
+A reducer that declares its commands (`defineReducer`) is driven with `named: true`.
+
+## A process that runs live
+
+What runs between two commands need not be the reducer itself, as long as it comes to the same (`LiveProgram` in `live-topic-program.ts`). A resident process of a `chronolog/proc-tree` topic
+is the case this is for. `openLiveProcess` (from `@chronolog/peer-session/kernel`) takes it from its last checkpoint and gives it the steps the reducer would, in the same engine and with the same
+metering, but writes nothing down:
+
+```ts
+const process = await openLiveProcess({ cas, descriptor, partition, context: {}, inputs })   // what an ordinary step is given
+const out = await process.step([{ kind: 'stdin', data: line }])                              // `waitReason: 'quantum'`: call it again with nothing
+const save = process.save()                                                                 // only the pages that changed
+process.restore(save)
+const checkpoint = await process.checkpoint()                                               // what ordinary steps would have come to
+```
+
+It refuses what only an ordinary step may do: a process with children or threads, effects outside, and its own end. After a refused or failed step it stands where it stood before. Chronolog OS runs its
+games this way (`live-process.ts` there).
+
 ## What it doesn't give
 
 - **Nobody signed the inputs.** The log checks that the ticks lead to that state. It doesn't know who pressed what: the keeper signs for all seats, and one that lies can put an input in the log that

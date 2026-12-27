@@ -36,6 +36,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   `TOPIC_NOT_INTRODUCED`).
 - **Live topics** (`openLiveTopic`, `serveLiveTopic`, [LIVE_TOPICS.md](docs/LIVE_TOPICS.md)): a topic's reducer runs tick by tick on unsigned inputs that go over direct links, on all devices at once. The log gets one ordinary command
   for each stretch, and the reducer runs it again. Whoever writes that command could put another seat's input into it.
+- **A process runs live** (`openLiveProcess`, [LIVE_TOPICS.md](docs/LIVE_TOPICS.md#a-process-that-runs-live)): the steps an ordinary process would take, in the same engine and with the same metering, with nothing written down.
+  It can be saved and put back many times a second, and goes on as an ordinary process from its `checkpoint()`. `openLiveTopic` drives a reducer that declares its commands with `named: true`.
+- An engine that takes over the outcomes of commands that introduced a topic gets that topic's program too. Before, the next command there failed with `TOPIC_PROGRAM_MISSING`.
+- **Proofs of process runs wait for the next release.** The rules of metering changed, and the pinned provers and verifiers are still those of the old ones: a proof of a run (RISC Zero or SP1) can't be made or checked with
+  this version, nor can what relies on a sealed proof (`private-state`, `run-axioms`, `kept-code`, `root-follows`, `private-history`). Running programs and logs without proofs is as before. A run that watches files can't be proved yet.
 - **Breaking:** the protocol's number is 5.
 
 ### On-log modules
