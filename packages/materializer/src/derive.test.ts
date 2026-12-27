@@ -501,6 +501,28 @@ describe('chronolog:derive reading the log', () => {
     } finally { resume(); sandbox.dispose() }
   })
 
+  it('whoever asks while the program runs joins that run, and runs it again only where the log answers differently', async () => {
+    const { env, at } = await logSetup(true)
+    const sandbox = new QuickJsSandbox()
+    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
+    try {
+      for (const [tea, runs] of [[3, 1], [4, 2]] as const) {
+        const s = counting(sandbox)
+        let begun!: () => void, go!: () => void
+        const running = new Promise<void>(resolve => { begun = resolve }), gate = new Promise<void>(resolve => { go = resolve })
+        const t = new DerivationTable({ cas: env.cas, allowed: new Set([env.fn]), policy: { mode: 'execute' },
+          sandbox: { async invoke(input) { if (input.method === 'derive') { begun(); await gate } return s.invoke(input) } } })
+        const first = at({ prices: { tea: 3 } }, t, req), second = at({ prices: { tea } }, t, req)
+        const one = t.resolve(req, first)
+        await running
+        const other = t.resolve(req, second)
+        go()
+        await Promise.all([one, other])
+        expect([t.answer(req, second), s.counts.runs]).toEqual([{ output: { price: tea } }, runs])
+      }
+    } finally { sandbox.dispose() }
+  })
+
   it('never runs, or leaves pending, what a claim answers once the topics it read are finished', async () => {
     const { env, at } = await logSetup(true)
     const sandbox = new QuickJsSandbox()

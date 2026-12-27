@@ -69,7 +69,7 @@ async function coldWriter(context: TestContext, fixture: Awaited<ReturnType<type
   const identity = createLogIdentity()
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
-    syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' }, attest: false },
+    syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' }, attest: 'own' },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -89,16 +89,16 @@ describe('application submissions whose runs are claimed', () => {
     const { app, host } = await setup(context, 'own')
     const gate = deferred<void>(), pulling = deferred<void>()
     const ack = deferred<void>()
-    const pull = host.pullAfter.bind(host)
+    const news = host.newsSince.bind(host)
     const send = host.submitEntries.bind(host)
     const uploads = vi.spyOn(host, 'submitEntries').mockImplementation(async (...args) => {
       await ack.promise
       return send(...args)
     })
-    vi.spyOn(host, 'pullAfter').mockImplementationOnce(async (...args) => {
+    vi.spyOn(host, 'newsSince').mockImplementationOnce(async (...args) => {
       pulling.resolve()
       await gate.promise
-      return pull(...args)
+      return news(...args)
     })
     const sync = app.sync()
     await pulling.promise
@@ -251,6 +251,9 @@ describe('application submissions whose runs are claimed', () => {
     expect((await operation.finalized()).outcome).toBe('accepted')
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0after recovery' })
     expect((await app.history({ topics: ['process'], limit: 32 })).commands).toHaveLength(1)
+    // The wait changed nothing about what this device owes to those who were away
+    await app.session.publishAttestations()
+    expect(claimsAbout(app.session, '/', operation.id)).toHaveLength(1)
   })
 
   it.for([true, false])('is with its peers and the service while its program still runs here (attest: %s)', async (attest, context) => {
@@ -261,15 +264,15 @@ describe('application submissions whose runs are claimed', () => {
     context.onTestFinished(() => { gate.resolve(); run.mockRestore(); sent.mockRestore() })
     context.onTestFinished(app.session.onPeerFacts(event => { if (event.source === 'author' && event.domain === '/') given.push(...event.copies) }))
     // A sync is going on, as in a page that is open
-    const pull = host.pullAfter.bind(host), pulling = deferred<void>(), pulled = deferred<void>()
-    vi.spyOn(host, 'pullAfter').mockImplementationOnce(async (...args) => { pulling.resolve(); await pulled.promise; return pull(...args) })
+    const news = host.newsSince.bind(host), pulling = deferred<void>(), pulled = deferred<void>()
+    vi.spyOn(host, 'newsSince').mockImplementationOnce(async (...args) => { pulling.resolve(); await pulled.promise; return news(...args) })
     const syncing = app.sync()
     await pulling.promise
     const submitting = app.submit({ operationId: 'at-once', updates: updates('at once') })
     await started.promise
     await vi.waitFor(() => { expect(sent).toHaveBeenCalledTimes(1) })
     expect(given).toHaveLength(1)
-    const stored = await pull(app.logId, '/', '')
+    const stored = await host.pullAfter(app.logId, '/', '')
     expect(stored.entries.map(e => said(e.entry!)).filter(e => e.commands.some(c => c.topic === 'process'))).toMatchObject([{ request: { id: 'at-once' }, notes: [] }])
     gate.resolve()
     const op = await submitting

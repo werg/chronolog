@@ -48,8 +48,8 @@ export async function device() {
       cas, allowed: new Set([fn]), policy, claims: () => claims, onRun: () => { runs++ },
       sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) },
     })
-    return async (context: JsonValue, view?: DeriveView) => {
-      const request = { fn, inputs: { args: ['a'] }, context, reads: true }
+    return async (context: JsonValue, view?: DeriveView, env: Readonly<Record<string, string>> = {}) => {
+      const request = { fn, inputs: { args: ['a'], ...(Object.keys(env).length > 0 ? { env } : {}) }, context, reads: true }
       const before = runs
       await t.resolve(request, view)
       const answer = t.answer(request, view) as { output: { rejected?: string; exitCode?: number }; reads: JsonValue }

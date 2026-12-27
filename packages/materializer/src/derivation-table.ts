@@ -699,35 +699,34 @@ export class DerivationTable implements DeriveHost {
 
   // A bounded index into this table's own answers, never another replica's claims.
   readonly #quanta = new Map<string, { answer: DerivationAnswer; observed: NonNullable<DerivationJobResult['observed']> }>()
-  /** The resolutions going on, by `execKey`: whoever asks for the same one joins it. `stops`: it may be stopped, by whoever began it. */
+  /** What goes on here, by `execKey`: whoever asks for the same joins it. `stops`: it may be stopped, by whoever began it. */
   readonly #inFlight = new Map<string, { readonly done: Promise<void>; readonly stops: AbortSignal | undefined }>()
 
   async #resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
-    const keys = this.#keys(request, d)
-    const stops = this.#options.abortFor?.(factId)
-    if (await this.#defers(d, keys.execKey, factId) === 0) {
-      const existing = this.#inFlight.get(keys.execKey)
-      // One that may be stopped can't stop another's
-      if (existing !== undefined && stops === undefined) {
-        try { await existing.done } catch (err) {
-          // It stopped for the facts before its own (`beforeWork`), or whoever began it stopped it: neither says anything of this one
-          if (existing.stops?.aborted !== true && (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished')) throw err
-          return this.#resolve(request, view, factId, run)
-        }
-        // What it asked the log may be answered differently here
-        if (doesQueryLog(d)) await this.#resolveUncached(d, keys, request, view, factId, run)
-        return
-      }
-      if (existing === undefined) {
-        const one = { done: this.#resolveUncached(d, keys, request, view, factId, run), stops }
-        this.#inFlight.set(keys.execKey, one)
-        try { await one.done } finally { if (this.#inFlight.get(keys.execKey) === one) this.#inFlight.delete(keys.execKey) }
-        return
-      }
+    const keys = this.#keys(request, d), resolve = (): Promise<void> => this.#resolveUncached(d, keys, request, view, factId, run)
+    // One that asks the log is resolved for its own view, and joins only a run (`#resolveUncached`): another view's check says nothing of it
+    if (doesQueryLog(d) || await this.#defers(d, keys.execKey, factId) !== 0) return resolve()
+    await this.#together(keys.execKey, factId, resolve, () => this.#resolve(request, view, factId, run))
+  }
+
+  /** Join what goes on for `execKey` and then look `again`, or do `begin`, which others may join. */
+  async #together(execKey: string, factId: string | undefined, begin: () => Promise<void>, again: () => Promise<void>): Promise<void> {
+    const stops = this.#options.abortFor?.(factId), existing = this.#inFlight.get(execKey)
+    if (existing === undefined) {
+      const one = { done: begin(), stops }
+      this.#inFlight.set(execKey, one)
+      try { await one.done } finally { if (this.#inFlight.get(execKey) === one) this.#inFlight.delete(execKey) }
+      return
     }
-    await this.#resolveUncached(d, keys, request, view, factId, run)
+    // One that may be stopped can't stop another's
+    if (stops !== undefined) return begin()
+    try { await existing.done } catch (err) {
+      // It stopped for the facts before its own (`beforeWork`), or whoever began it stopped it: neither says anything of this one
+      if (existing.stops?.aborted !== true && (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished')) throw err
+    }
+    return again()
   }
 
   async #resolveUncached(d: DerivationDescriptor, keys: DeriveKeys, request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
@@ -832,11 +831,15 @@ export class DerivationTable implements DeriveHost {
         }
       }
     }
-      signal?.throwIfAborted()
-    const answer = await this.#executed(d, request, keys, view, signal, run)
-    this.#learn(answer)
-    const observed = this.#observed.get(answer)
-    if (candidate !== null && observed !== undefined) for (const key of candidate.keys) remember(this.#quanta, key, { answer, observed })
+    signal?.throwIfAborted()
+    const execute = async (): Promise<void> => {
+      const answer = await this.#executed(d, request, keys, view, signal, run)
+      this.#learn(answer)
+      const observed = this.#observed.get(answer)
+      if (candidate !== null && observed !== undefined) for (const key of candidate.keys) remember(this.#quanta, key, { answer, observed })
+    }
+    if (!doesQueryLog(d)) return execute()
+    await this.#together(keys.execKey, factId, execute, () => this.#resolveUncached(d, keys, request, view, factId, run))
   }
 
   /** Whether this replica folded a step it left unexecuted and nobody has claimed (`defer`). */
