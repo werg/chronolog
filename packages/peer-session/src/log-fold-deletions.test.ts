@@ -29,13 +29,13 @@ export default {
 it('a fold looks once at what was deleted, before its first reducer call', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+  const genesis = await createLog(host, { creator: owner })
   const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = await setupCas.put(new TextEncoder().encode(COUNTER), [], 'public')
   await setup.publishContent([module])
-  expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module: `cas:sha256-${module}`, initialState: { n: 0 } })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'counter', module: `cas:sha256-${module}`, initialState: { n: 0 } })).ok).toBe(true)
   await setup.close()
 
   const open = async (store: MemoryBytesStore, cas: ContentAddressedStore) => {
@@ -72,7 +72,7 @@ it('a fold looks once at what was deleted, before its first reducer call', async
 // A device that installs a checkpoint folds nothing yet, just while the checkpoint's content is written
 it('a fold of nothing does not wait for the store, and one that runs a reducer does', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+  const genesis = await createLog(host, { creator: owner })
   const open = async (store: MemoryBytesStore, cas: ContentAddressedStore) => {
     const session = await LogApplicationSession.open({ genesis, identity: owner, host, store, cas, syncIntervalMs: 0, prefetch: false, checkpoints: { publishEvery: 0 } })
     context.onTestFinished(() => session.close())
@@ -82,7 +82,7 @@ it('a fold of nothing does not wait for the store, and one that runs a reducer d
   const [setupStore, store] = [new MemoryBytesStore(), new MemoryBytesStore()], setup = await open(setupStore, new ContentAddressedStore({ store: setupStore }))
   const module = await setup.cas.put(new TextEncoder().encode(COUNTER), [], 'public')
   await setup.session.publishContent([module])
-  expect((await setup.session.bindTopic({ domain: 'app', topic: 'counter', module: `cas:sha256-${module}`, initialState: { n: 0 } })).ok).toBe(true)
+  expect((await setup.session.bindTopic({ topic: 'counter', module: `cas:sha256-${module}`, initialState: { n: 0 } })).ok).toBe(true)
   await setup.sync()
 
   const cas = new ContentAddressedStore({ store })
@@ -115,7 +115,7 @@ export default {
 async function runs(close: (done: () => Promise<void>) => void) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['runs'] }] })
+  const genesis = await createLog(host, { creator: owner })
   const content = new MemoryBytesStore(), cas = new ContentAddressedStore({ store: content })
   const program = await cas.put(wat(`(module (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (memory (export "memory") 8) (func (export "_start")
@@ -130,7 +130,7 @@ async function runs(close: (done: () => Promise<void>) => void) {
     derive: { policy: { mode: 'execute' } }, checkpoints: { publishEvery: 0 } })
   close(() => app.close())
   await app.caughtUp()
-  expect((await app.session.bindTopic({ domain: 'app', topic: 'runs', module, imports: {}, initialState: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'runs', module, imports: {}, initialState: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   /** The blob as it is on disk. */
   const read = (ref: string) => readBlobDag(new ContentAddressedStore({ store: content }), parseCasRef(ref), 'public')
   /** Another tab on the same bytes deletes a blob with its parts. */
@@ -152,9 +152,9 @@ it('a store that loses content during each run stops the fold there, which goes 
   }
   context.onTestFinished(() => { after.run = async () => {} })
   const write = await app.write('runs', 'add', { name: 'a' })
-  await expect.poll(() => app.status.interruptedFolds, { timeout: 20_000 }).toMatchObject([{ domain: 'app', reason: 'host-fault', factId: write.id }])
+  await expect.poll(() => app.status.interruptedFolds, { timeout: 20_000 }).toMatchObject([{ domain: '/', reason: 'host-fault', factId: write.id }])
   expect(app.status.interruptedFolds[0]!.message).toContain('DERIVATION_CONTENT_DELETED')
-  expect(app.session.getEngine('app').getOutcome(write.id, 0)).toBeUndefined()
+  expect(app.session.getEngine().getOutcome(write.id, 0)).toBeUndefined()
   // Four runs each time the fold tries
   expect(count).toBeGreaterThanOrEqual(4)
   losing = false

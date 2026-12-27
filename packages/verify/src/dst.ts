@@ -178,7 +178,7 @@ export interface DstPeerOptions {
   readonly host: LogServiceApi
   readonly genesis: DomainLogGenesis
   readonly programs?: readonly DomainProgram[]
-  readonly initialBindings?: readonly { readonly domain: string; readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
+  readonly initialBindings?: readonly { readonly topic: string; readonly programHash: string; readonly initialState?: unknown }[]
   /** Group keys this peer holds (`[label, epoch, key]`). A peer without a domain's key is blind to it. */
   readonly groupKeys?: readonly (readonly [string, Uint8Array])[]
   readonly store?: MemoryBytesStore
@@ -232,7 +232,6 @@ export class DstCluster {
       ...(config.orderingKey === undefined ? {} : { orderingKey: config.orderingKey }),
       host: config.host,
       genesis: config.genesis,
-      domains: config.genesis.domains,
       store: config.store,
       now: () => this.peerTime(config.id),
       ...(config.programs === undefined ? {} : { programs: config.programs }),

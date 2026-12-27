@@ -98,7 +98,7 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
   readonly approved?: boolean
   /**
    * Present in the domain where voices on the log's own proposals stand (`QuorumConfig.votes`), in topics that name an open vote in their second part
-   * (`decision/<vote>`, `voices/<vote>/…`).
+   * (`decision/<vote>`, `decision/<vote>/…`).
    */
   readonly ballot?: ReducerBallot
 }

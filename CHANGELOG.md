@@ -8,7 +8,49 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: `@chronolog/datalog` is one engine and a small reference** ([DATALOG_SPEC.md](docs/DATALOG_SPEC.md)). Gone are the SQL evaluator, provenance, the prolly commitments, fuel notifications, checks (`check if`, `reject if`), questions to the host (`attests`, `derives`, `suite_check`, `predicate`), and `imported`, `view`, `window`, `proof_key` and `enforcement`. A page's own rules that use one of them are refused, and so is a rule for a relation that is declared `base`. The standard rules and what they come to stay the same. A rule whose atom computes an argument (`next(X + 1), n(X)`) finds the same rows now whatever came first.
+- **Breaking:** a session has no views of its own any more (`registerViewEngine`, `getViewEngine`, `subscribeView`), and `@chronolog/peer-session` no longer exports `@chronolog/datalog`.
+- **Breaking: nobody passes on a right for longer than they have it** ([AUTHORITY_MODEL.md](docs/AUTHORITY_MODEL.md#25-grants)). Whoever is an admin until Friday grants until Friday at the latest. An invitation, an approval with a role, a key bound by hand and a
+  capability added to a role give without an end, so they take a right that has none.
+- `ctx.can` asks only about the person asked for: with 10,000 people the first question after a change of rights took 238 ms and takes 3 ms.
+- **Breaking: topics are one tree, and a topic's name says which domain it is in** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#which-domain-a-name-is-in)).
+  - A genesis has `settings` by topic (`order`, `readers`, `authorTime`, `limits`, `allows`, `rulesMs`) in place of `domains` with their lists of topics, `authorityFinality` and `signals`. The root is `/`. A topic with an `order` or `readers` begins
+    a domain, which goes by its name. `isDefaultDomain`, `domainRefs`, `privacy.author`, `privacy.hostView` and `privacy.disclosure` are gone. `createLog({ creator })` alone makes a log with one public domain.
+  - No call takes a domain beside a topic: `query(topic, input)`, `authorCommand({ topic, … })`, `bindTopic({ topic, … })`, `setReducer`, `sqlJoin({ alias: topic })` and all others. What is about a domain takes any name in it, by default the root
+    (`finality(name)`). `domainOf(name)` says which domain it is. The topics of one binding are in one domain.
+  - A name can be introduced only in its own domain, so there are no two topics of one name. A write to a topic that nothing is bound to is refused with `UNKNOWN_TOPIC`; a device that hasn't read the log's rules yet writes, and the write waits for them.
+  - A batch program can stand below a name: `batchConfig(own, limits, 'bank')`. It keeps the short names that its bytes give ([BATCH_PROGRAMS.md](docs/BATCH_PROGRAMS.md#in-a-log)).
+  - Live signals go to the readers of the root.
+- **Breaking: one relation, `settings { topic, order?, readers?, authorTime?, limits?, allows?, rulesMs? }`, changes what a topic sets** ([SOVEREIGN_DOMAINS.md](docs/SOVEREIGN_DOMAINS.md#1-the-domain-declaration)). `domain_finality`, `domain_privacy`,
+  `domain_uses` and `domain_guest_limits` are gone.
+  - What a topic leaves out follows the one above it, also when that changes later. `limits` and `allows` only get tighter on the way down (`SETTINGS_WIDER`).
+  - Fuel can be changed in a running log (`limits.fuel`), and guest limits can stand in the genesis (`limits.guests`). `session.factFuel(name)` says what holds now; `DomainRecord` has `limits` in place of `factFuel`.
+  - `kinds` of a quorum, waiting times and seals name a part: `settings.order` (with `rulesMs`), `settings.readers` (with `authorTime`), `settings.limits`, `settings.allows`. `finality`, `privacy` and `uses` are no seals any more.
+  - The target `domain:<name>` is gone: a role on a domain is one on the topic it begins at, `topic:ledger`, and `topic:/` for the root's.
+- **A domain can begin in a running log** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#domains-that-begin-later)): `setReducer({ topic, settings, … })`, or `settings` for a new name. Settings of `game/*` let whoever may introduce `game/7` begin a domain there.
+  - It waits for nobody. From the position of the settings on, the domain above refuses what is at or below the name (`TOPIC_IN_DOMAIN:<topic>:<domain>`). A topic that was made there just before stays readable where it is (`readDomainOf`).
+  - A name that has a topic already is refused (`DOMAIN_NAME_TAKEN`). Entries of a domain that a device hasn't heard of are kept.
+  - `session.domains` has the domains of now, and an exported history says who reads those that began later (`readers`).
+  - The template of a topic goes by its domain (`templateOf(topic, domain)`): in the domain `team/ledger`, `team/ledger/account/x` is one of `team/ledger/*/*`.
+- **A log with a topic that somebody introduced publishes checkpoints again.** The state named the interpreter as if it were content of the log, which nobody has, so each checkpoint was refused with `CONTENT_UNAVAILABLE`.
+- **`rulesMs`** says how old the rules can be that a domain with an order goes by, apart from how late an entry can come. Without it that is the order's `windowMs`, as before. The verifier `chronolog/finality/sequence` has a new ref.
+- **The rules of a log can have any order that a topic can have** ([ONE_TREE.md](docs/ONE_TREE.md#who-orders-the-rules)): `settings: { authority: { order: sequencerPolicy(…) } }` in the genesis, or a committee. Until now only voters could close them.
+  - A change counts from its date, or from the end of the last batch if that is later. So one that comes a little late counts a little later and isn't refused.
+  - `changeSigners([{ orders: { authority: … } }])` replaces whoever orders them, also one who is gone or works against the log. It names the last batch by itself, and what came after that falls away and is placed again (`givenUp('authority')`).
+  - Whether voters close the rules or somebody orders them stays as the log began.
+- **A log can have tens of thousands of domains.** Beginning or changing one costs by its own name and what lies above and below it, and voters pass over domains without anything new. In a log with 900 domains a service's vote after one write took 1.3 s and takes 30 ms;
+  with 10,000, folding a setting took 58 to 140 ms and takes under 1 ms (`bench/many-domains.bench.ts`).
+- Settings of `game/*` that change later also reach the domains there that began before.
+- **A trial of a command that somebody else has to sign is no longer refused.** `openCandidate().simulate` (and a branch) left the other signers' names out of the entry, so a batch program answered `ENTRY_NEEDS_KEY`. As a write, it needs their keys (`ENTRY_KEY_UNKNOWN`).
+- **Breaking:** the protocol's number is 6.
+- **A step of a program with much memory no longer reads that memory to publish it.** The store remembers which nodes link nothing, and their size (`ContentAddressedStore.leafSize`), so
+  the walks before a write or a claim, and the fetch of a checkpoint that is here already, leave the pages of its memory unread. Of `npm install` with 60 MB in use, the small steps
+  take 0.3 to 0.6 s instead of 2.5 to 6 s.
+
 ### On-log modules
+
+- `chronolog/votes` release 3: a voice stands at `decision/<vote>/<part>`, below the decision that it is about, so both are in one domain. `kinds` of its rules can name a part of the settings (`settings.order`).
+- `chronolog/private-state` release 6: the release 5 of 0.9.0, built with the settings by topic.
 
 ## [0.9.0] - 2026-12-27
 

@@ -20,14 +20,14 @@ async function page() {
   const identity = createLogIdentity(), clock = { offsetMs: 0 }, now = () => Date.now() + clock.offsetMs
   const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false }), owner = createLogIdentity(), writer = createLogIdentity()
   const genesis = await createLog(host, {
-    creator: owner, finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'] }],
+    creator: owner, finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const put = async (mark: string) => `cas:sha256-${await cas.put(new TextEncoder().encode(list(mark)), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'list', module: await put(''), initialState: [] })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'list', module: await put(''), initialState: [] })).ok).toBe(true)
   const open = async (who: ReturnType<typeof createLogIdentity>, at: LogServiceApi = host) => {
     const app = await LogApplicationSession.open({ genesis, identity: who, host: at, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     onTestFinished(() => app.close())
@@ -71,8 +71,8 @@ function slow(host: LogService) {
 
 /** What each way of asking says, which has to be one and the same. */
 const shown = ({ session }: LogApplicationSession) => {
-  const finals = session.finalCommands('app', { limit: 1_000 }), { finalCount, finalThroughMs, refused } = session.finality('app'), { ordering } = session.readEvidence('app')
-  expect(finals.map(c => session.factStatus('app', c.factId))).toEqual(finals.map(() => 'final'))
+  const finals = session.finalCommands('/', { limit: 1_000 }), { finalCount, finalThroughMs, refused } = session.finality(), { ordering } = session.readEvidence()
+  expect(finals.map(c => session.factStatus('/', c.factId))).toEqual(finals.map(() => 'final'))
   expect(finalCount).toBe(finals.length)
   expect([ordering.final, ordering.finalThroughMs, ordering.refused]).toEqual([finalCount, finalThroughMs, refused])
   return { finals: finals.length, finalThroughMs, refused }
@@ -102,7 +102,7 @@ it('nothing is said to be final or refused before everything shows it, and a wri
   await vi.waitFor(() => expect(held.asked).toBeGreaterThan(0), { timeout: 5_000 })
   let final = false
   const heard: ReturnType<typeof shown>[] = [], stop = app.onChange(() => heard.push(shown(app)))
-  const waiting = app.whenFinal('app').then(finality => { final = true; return { finality, last: heard.at(-1), ...shown(app) } })
+  const waiting = app.whenFinal().then(finality => { final = true; return { finality, last: heard.at(-1), ...shown(app) } })
   await new Promise(resolve => setTimeout(resolve, 200))
   expect(final).toBe(false)
   expect(shown(app)).toEqual(before)
@@ -114,7 +114,7 @@ it('nothing is said to be final or refused before everything shows it, and a wri
   expect(finality).toMatchObject({ finalCount: 4, finalThroughMs: then.finalThroughMs })
   // Whoever listens heard of it first
   expect(last).toEqual(then)
-  expect(await app.session.queryFinal('app', 'list', null)).toMatchObject({ kind: 'final', value: ['before', 'theirs!', 'mine 1!', 'mine 2!'], cut: { throughMs: then.finalThroughMs } })
+  expect(await app.session.queryFinal('list', null)).toMatchObject({ kind: 'final', value: ['before', 'theirs!', 'mine 1!', 'mine 2!'], cut: { throughMs: then.finalThroughMs } })
   stop()
 }, 60_000)
 
@@ -122,11 +122,11 @@ it('what a checkpoint stands for counts as there', async () => {
   const p = await page(), owned = await p.open(p.owner)
   for (const v of ['a', 'b', 'c']) await owned.write('list', 'add', { v })
   await p.settle(owned)
-  expect((await owned.whenFinal('app')).finalCount).toBe(3)
-  expect((await owned.publishCheckpoint('app'))).toHaveLength(1)
+  expect((await owned.whenFinal()).finalCount).toBe(3)
+  expect((await owned.publishCheckpoint('/'))).toHaveLength(1)
   const fresh = await p.open(p.writer)
   await fresh.caughtUp()
-  expect((await fresh.whenFinal('app')).finalCount).toBe(3)
-  expect(fresh.session.checkpointBaseOf('app')?.entryCount).toBe(3)
+  expect((await fresh.whenFinal()).finalCount).toBe(3)
+  expect(fresh.session.checkpointBaseOf('/')?.entryCount).toBe(3)
   expect(await fresh.query('list', null)).toEqual(['a', 'b', 'c'])
 }, 60_000)

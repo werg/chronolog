@@ -9,6 +9,7 @@ import {
   LogSession,
   admitPrincipal,
   createLog,
+  domainsOf,
   createLogIdentity,
   generateEpochKey,
   groupEpoch,
@@ -26,20 +27,20 @@ import type { DomainLogGenesis, LogPrincipalIdentity, LogServiceApi, StoredLogEn
  * entries are compared in authored order.
  */
 type Op =
-  | { readonly kind: 'write'; readonly domain: 'feed' | 'team' }
+  | { readonly kind: 'write'; readonly domain: '/' | 'notes' }
   | { readonly kind: 'admit' }
   | { readonly kind: 'rotate' }
   | { readonly kind: 'lag' }
 
 const opArb: fc.Arbitrary<Op> = fc.oneof(
-  { weight: 4, arbitrary: fc.constantFrom('feed' as const, 'team' as const).map(domain => ({ kind: 'write' as const, domain })) },
+  { weight: 4, arbitrary: fc.constantFrom('/' as const, 'notes' as const).map(domain => ({ kind: 'write' as const, domain })) },
   { weight: 1, arbitrary: fc.constant({ kind: 'admit' as const }) },
   { weight: 1, arbitrary: fc.constant({ kind: 'rotate' as const }) },
   { weight: 1, arbitrary: fc.constant({ kind: 'lag' as const }) },
 )
 
 /** More votes than fit a page: a reader pages them with `votesAfter`. */
-const votePages: [Op, boolean][] = [[{ kind: 'lag' }, true], [{ kind: 'write', domain: 'feed' }, false], [{ kind: 'write', domain: 'team' }, false], [{ kind: 'lag' }, true], [{ kind: 'write', domain: 'team' }, false]]
+const votePages: [Op, boolean][] = [[{ kind: 'lag' }, true], [{ kind: 'write', domain: '/' }, false], [{ kind: 'write', domain: 'notes' }, false], [{ kind: 'lag' }, true], [{ kind: 'write', domain: 'notes' }, false]]
 
 const group = 'd'.repeat(64)
 const canon = (v: unknown) => bytesToHex(encodeKernelCbor(v))
@@ -58,8 +59,8 @@ function swappable(initial: LogService): { api: LogServiceApi; use(service: LogS
 /** Every entry and vote a service serves per domain, read in pages of two, in authored order. */
 async function served(service: LogService, genesis: DomainLogGenesis, reader: LogPrincipalIdentity, now: () => number) {
   const pages: Record<string, string[]> = {}
-  for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
-    const privateDomain = genesis.domains.some(d => d.domain === domain && d.privacy.content !== 'public')
+  for (const { domain, privacy } of domainsOf(genesis).all) {
+    const privateDomain = privacy.content !== 'public'
     const entries: StoredLogEntry[] = []
     let cursor = '', votesAfter = ''
     const votes: string[] = []
@@ -95,17 +96,14 @@ describe('restoring a log from a replica (Layer 3)', () => {
         const keys = [generateEpochKey()]
         const genesis = await createLog(original, {
           creator: owner, creatorAccountId: 'acct:owner',
-          domains: [
-            { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-            { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },
-          ],
+          settings: { notes: { readers: { group } } },
           initialGroups: [groupEpoch(group, keys[0]!)],
         })
         const logId = genesis.logId
         clock.ms++
         await admitPrincipal(original, logId, { admitter: owner, principalHex: member.id, role: 'writer' })
         const open = (who: LogPrincipalIdentity, store?: MemoryBytesStore) =>
-          LogSession.open({ logId, identity: who, host: host.api, now, domains: genesis.domains, ...(store !== undefined ? { store } : {}) })
+          LogSession.open({ logId, identity: who, host: host.api, now, genesis, ...(store !== undefined ? { store } : {}) })
         const writer = await open(member)
         const replicaStore = new MemoryBytesStore()
         const replica = await open(owner, replicaStore)
@@ -118,7 +116,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
         const marked = steps.some(([, sync]) => sync) ? steps : steps.map(([op], i) => [op, i === steps.length - 1] as const)
         for (const [op, sync] of marked) {
           if (op.kind === 'write') {
-            await writer.authorCommand({ domain: op.domain, topic: op.domain === 'feed' ? 'feed' : 'notes', command: 'add', input: { at: clock.ms } })
+            await writer.authorCommand({ topic: op.domain === '/' ? 'feed' : 'notes', command: 'add', input: { at: clock.ms } })
             expect((await writer.syncWithHost()).rejected).toEqual([])
           } else if (op.kind === 'admit') {
             await admitPrincipal(original, logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'reader' })

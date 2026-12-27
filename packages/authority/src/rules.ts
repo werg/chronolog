@@ -5,7 +5,7 @@
  * fact. Every set, standard or not, passes the same analysis before the authority engine runs it.
  */
 import { analyzeProgram, parseProgram } from '@chronolog/datalog'
-import type { AnalyzedProgram, BodyLiteral } from '@chronolog/datalog'
+import type { AnalyzedProgram } from '@chronolog/datalog'
 
 /** The most UTF-8 bytes a rule set's source may carry inline. */
 export const AUTHORITY_RULES_MAX_BYTES = 64 * 1024
@@ -54,26 +54,14 @@ export interface AuthorityRuleSet {
   readonly inputs: ReadonlySet<string>
 }
 
-const derivedArity = (analyzed: AnalyzedProgram, name: string): number | null => {
-  const info = analyzed.relations.get(name)
-  return info === undefined || info.role !== 'derived' || !analyzed.program.rules.some(r => r.head.predicate === name) ? null : info.arity
-}
-
-function callsBuiltin(body: readonly BodyLiteral[]): string | null {
-  for (const lit of body) {
-    if (lit.kind === 'builtin') return lit.name
-    if ((lit.kind === 'aggregate' || lit.kind === 'rank') && lit.body !== undefined) {
-      const inner = callsBuiltin(lit.body)
-      if (inner !== null) return inner
-    }
-  }
-  return null
-}
+/** How many columns the rules of the set give `name`, or null where none makes it. */
+const derivedArity = (analyzed: AnalyzedProgram, name: string): number | null =>
+  analyzed.program.rules.some(r => r.head.predicate === name) ? analyzed.relations.get(name)!.arity : null
 
 /**
  * Analyze a rule set's source, or throw `AuthorityRulesError`. The shared analyzer checks syntax,
  * safety, stratified negation and bounded recursion. On top of it an authority set must:
- * - stay within its size caps, declare no checks and call no host builtin (its inputs are data);
+ * - stay within its size caps;
  * - keep the ingress profile (no Cartesian scans, keyed negations), so evaluation stays O(changed);
  * - declare every runtime input it reads with the runtime's arity, and never derive one;
  * - derive `subject_cap/4` and `group_closure/3`.
@@ -94,11 +82,6 @@ export function analyzeAuthorityRules(ref: string, source: string): AuthorityRul
   const program = analyzed.program
   if (program.rules.length > AUTHORITY_RULES_MAX_RULES || analyzed.relations.size > AUTHORITY_RULES_MAX_RELATIONS) {
     throw new AuthorityRulesError('TOO_LARGE', `a rule set holds at most ${AUTHORITY_RULES_MAX_RULES} rules and ${AUTHORITY_RULES_MAX_RELATIONS} relations`)
-  }
-  if (program.checks.length > 0) throw new AuthorityRulesError('CHECKS', 'an authority rule set derives, it does not check')
-  for (const rule of program.rules) {
-    const builtin = callsBuiltin(rule.body)
-    if (builtin !== null) throw new AuthorityRulesError('HOST_HOOK', `${builtin} is not provided to authority rules`)
   }
   if (!analyzed.ingressValid) {
     const v = analyzed.ingressViolations[0]!

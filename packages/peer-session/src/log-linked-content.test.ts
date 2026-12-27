@@ -22,13 +22,12 @@ async function linkImage(files: number, whole: (image: { readonly root: string; 
   await before?.({ files: hashes, store })
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [contentInStore({ store, whole: async hashes => hashes.map(holds) })] })
   const identity = createLogIdentity()
-  const genesis = await createLog(host, { finality: 'none', creator: identity,
-    domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(host, { finality: 'none', creator: identity })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   try {
     await app.sync()
     const module = 'cas:sha256-' + await app.cas.put(utf8('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }'), [], 'public')
-    expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'notes', module })).ok).toBe(true)
     const directory = await app.cas.put(utf8('site-packages'), hashes, 'public')
     const write = await app.submit({ operationId: 'install', updates: [{ topic: 'notes', input: 'installed' }], content: [directory] })
     expect(await write.materialized()).toMatchObject({ outcome: 'accepted' })
@@ -73,8 +72,7 @@ async function setting(vouched: (tree: Tree) => readonly string[], put: (tree: T
   const vouches = new Set(vouched(tree))
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), content: [contentInStore({ store, whole: async hashes => hashes.map(hash => vouches.has(hash)) })] })
   const identity = createLogIdentity()
-  const genesis = await createLog(host, { finality: 'none', creator: identity,
-    domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(host, { finality: 'none', creator: identity })
   const calls: string[] = []
   const sent = new Set<string>()
   const watched = new Proxy(host, { get(target, name) {
@@ -91,7 +89,7 @@ async function setting(vouched: (tree: Tree) => readonly string[], put: (tree: T
   onTestFinished(() => app.close())
   await app.sync()
   const module = 'cas:sha256-' + await app.cas.put(utf8('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }'), [], 'public')
-  expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'notes', module })).ok).toBe(true)
   await app.sync()
   calls.length = 0
   sent.clear()

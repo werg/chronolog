@@ -30,6 +30,7 @@ const FIRST_READS = 16
 /** Where a publication reads what it sends. */
 export interface ContentToSend {
   readonly getMany: ContentAddressedStore['getMany']
+  readonly leafSize: ContentAddressedStore['leafSize']
   readonly getTransferBodies: ContentAddressedStore['getTransferBodies']
 }
 
@@ -56,16 +57,22 @@ type Looked = Map<string, { readonly links: readonly string[]; readonly named: r
 
 /**
  * The public content under `roots`, breadth first, never into `except`, up to `cap` nodes and `most` bytes that are here. Walks that
- * share `looked` read and check each node once.
+ * share `looked` read and check each node once, and a leaf that the store knows is not read at all.
  */
-export async function walkContent(cas: Pick<ContentToSend, 'getMany'>, roots: readonly string[], except: Pick<ReadonlySet<string>, 'has'>, cap = Infinity, most = Infinity, looked: Looked = new Map()): Promise<Walk> {
+export async function walkContent(cas: Pick<ContentToSend, 'getMany' | 'leafSize'>, roots: readonly string[], except: Pick<ReadonlySet<string>, 'has'>, cap = Infinity, most = Infinity, looked: Looked = new Map()): Promise<Walk> {
   const todo: string[] = [], here: string[] = [], elsewhere: string[] = []
   const seen = new Set<string>()
   const leaves = new Set<string>(), named = new Set<string>()
   let bytes = 0
   for (const hash of roots) if (HEX32.test(hash) && !except.has(hash) && !seen.has(hash)) { seen.add(hash); todo.push(hash) }
   for (let at = 0, reads = FIRST_READS; at < todo.length; reads = Math.min(2 * reads, PUBLICATION_READS)) {
-    const frontier = todo.slice(at, at + reads), unread = frontier.filter(hash => !looked.has(hash))
+    const frontier = todo.slice(at, at + reads)
+    const unread = frontier.filter(hash => {
+      if (looked.has(hash)) return false
+      const size = cas.leafSize(hash, 'public')
+      if (size !== null) looked.set(hash, { links: [], named: [], bytes: size })
+      return size === null
+    })
     const nodes = unread.length === 0 ? [] : await cas.getMany(unread, 'public', { cache: false, view: true })
     for (const [i, hash] of unread.entries()) { const node = nodes[i]!; looked.set(hash, node && { links: node.links, named: contentNamedIn(node.bytes), bytes: node.bytes.length }) }
     for (const hash of frontier) {

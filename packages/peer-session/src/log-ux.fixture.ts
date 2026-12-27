@@ -20,7 +20,7 @@ export async function openMessages(encrypted = false) {
     creator: identity,
     // The service anchors alone with a short window, so writes become final within a test
     finality: notaryPolicy(host.info().voterId, { quietMs: 2_500, intervalMs: 0 }),
-    domains: [{ domain: 'app', privacy: { content: encrypted ? { group: label } : 'public' }, isDefaultDomain: true, topics: ['messages'] }],
+    settings: { '/': { readers: encrypted ? { group: label } : 'public' } },
     ...(encrypted ? { initialGroups: [groupEpoch(label, key)] } : {}),
   })
   const open = async () => {
@@ -31,7 +31,7 @@ export async function openMessages(encrypted = false) {
   }
   const session = await open()
   const module = 'cas:sha256-' + await session.cas.put(utf8(messages), [], 'public')
-  const bound = await session.session.bindTopic({ domain: 'app', topic: 'messages', module, initialState: [] })
+  const bound = await session.session.bindTopic({ topic: 'messages', module, initialState: [] })
   if (!bound.ok) throw new Error(bound.code)
   await session.sync()
   return { session, open }

@@ -98,7 +98,7 @@ async function open(genesis: DomainLogGenesis, policy: PolicyName, authority?: P
 
 async function exchange(facts: PeerFacts): Promise<void> {
   for (const app of Object.values(sessions)) {
-    if (app) await ingest(app, 'app', facts)
+    if (app) await ingest(app, '/', facts)
   }
   for (const { copy } of facts.entries) {
     if (!arrivals.includes(copy)) arrivals.push(copy)
@@ -113,14 +113,13 @@ async function handle(message: WorkerMessage): Promise<unknown> {
       const genesis = await createLog(host, {
         creator: identity,
         finality: 'none',
-        domains: [{ domain: 'app', isDefaultDomain: true, topics: ['seats'] }],
         initialAuthority: admitAs(message.input, 'writer'),
       })
       const schemas = {} as Record<PolicyName, PeerFacts>
       for (const policy of policies) {
         const app = await open(genesis, policy)
         const schema = await initializePolicy(app, policy)
-        schemas[policy] = await factsOf(app, 'app', [schema.id])
+        schemas[policy] = await factsOf(app, '/', [schema.id])
         const view = reservationView(app)
         views[policy] = view
         await view.ready()
@@ -135,7 +134,7 @@ async function handle(message: WorkerMessage): Promise<unknown> {
       clock = start + 10_000_000
       for (const policy of policies) {
         const app = await open(message.input.genesis, policy, message.input.authority)
-        await ingest(app, 'app', message.input.schemas[policy])
+        await ingest(app, '/', message.input.schemas[policy])
         const view = reservationView(app)
         views[policy] = view
         await view.ready()
@@ -145,10 +144,10 @@ async function handle(message: WorkerMessage): Promise<unknown> {
     case 'reserve': {
       const strictSession = requireSession('strict')
       const op = await reserveSeat(strictSession, message.input.name, start + message.input.time)
-      return exchange(await factsOf(strictSession, 'app', [op.id]))
+      return exchange(await factsOf(strictSession, '/', [op.id]))
     }
     case 'export':
-      return factsOf(requireSession('strict'), 'app', arrivals)
+      return factsOf(requireSession('strict'), '/', arrivals)
     case 'merge':
       return exchange(message.input)
     case 'view': {

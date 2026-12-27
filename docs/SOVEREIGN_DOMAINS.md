@@ -27,17 +27,24 @@ proven equivalent to (a jet). It never adds a second semantics.
 
 ## 1. The domain declaration
 
-A domain is a record in the authority domain. The genesis states its first value:
+A domain is the root of the log, `/`, or a topic that has an order or readers of its own, with all topics below it down to the next one that has ([topics as a tree](TOPIC_TREE.md#which-domain-a-name-is-in)).
+It goes by the name of that topic. Nobody writes down which topics it has: their names say it. The genesis has the first settings, by topic:
 
 ```ts
-interface DomainRecord {
-  readonly domain: string
-  readonly topics: readonly string[]
-  readonly finality: VerifierBinding         // §3: also says how the domain is ordered (§2)
-  readonly privacy: DomainPrivacy            // §6
-  readonly uses: readonly string[]           // §4: the registry names the domain uses (default: every standard name)
+type Settings = Readonly<Record<string, TopicSettings>>   // '/' is always there, with an order; 'authority' has only an order
+
+interface TopicSettings {
+  readonly order?: VerifierBinding                      // §3: also says how the domain is ordered (§2)
+  readonly readers?: 'public' | { readonly group: string }   // §6
+  readonly authorTime?: 'shown' | 'sealed'              // §6
+  readonly limits?: { readonly fuel?: number; readonly guests?: Partial<GuestLimits> }   // the most one command may use, and what guests may write
+  readonly allows?: readonly string[]                   // §4: the registry names it may use (the root's default: every standard name)
+  readonly rulesMs?: number                             // §2: how old the rules can be that a batch goes by (default: the order's windowMs)
 }
 ```
+
+What a topic leaves out is that of the nearest name above it with settings, also when that one changes later. **`limits` and `allows` only get tighter on the way down:** a topic that asks for more than it has above it is refused
+(`SETTINGS_WIDER`), and if there is less above later, less counts below at once, whatever the topic said itself. Each device works out a `DomainRecord` from this (`domain`, `finality`, `privacy`, `limits`, `uses`, `rulesMs`), which is written down nowhere.
 
 **One public domain opens the log's rights to everybody**: who is on it, in which groups, under what names. They stay
 with the log's readers only where every domain is private ([authority model](AUTHORITY_MODEL.md) §11). So something
@@ -48,23 +55,25 @@ These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL
 
 | Relation | Sets | Seal action |
 | --- | --- | --- |
-| `domain_finality` | `{ domain, verifier: VerifierBinding }` | `finality` |
-| `domain_privacy` | `{ domain, privacy: DomainPrivacy }` | `privacy` |
-| `domain_uses` | `{ domain, uses: registry names }` (§4) | `uses` |
+| `settings` | `{ topic, order?, readers?, authorTime?, limits?, allows?, rulesMs? }` | `settings.order` (with `rulesMs`), `settings.readers` (with `authorTime`), `settings.limits`, `settings.allows` |
 | `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality' \| 'rules' \| 'hook', name, ref, profile, body? }` | `registry:<name>` |
 | `authority_rules` | `{ rules: cas ref, source?, hooks? }` (§5) | `authority_rules` |
 
+`settings` names a topic that begins a domain, and what it leaves out stays as it is. For another name it begins one ([topics as a tree](TOPIC_TREE.md#domains-that-begin-later)), and then has to come to an order or readers. For a name like `game/*` it
+says what each domain that begins right below goes on from, and `{ topic: 'game/7' }` alone, from whoever may introduce that topic, then begins one. `null` for `rulesMs`, `limits.fuel` or `limits.guests` takes back what the topic said itself, so that what is above counts again. It is one statement, but no one
+right: what needs more voices, waits or is sealed is each part by its name ([authority model](AUTHORITY_MODEL.md) §2.9), and a statement that names two has to meet both. A seal on a part of a domain's settings keeps what holds there, also
+where it came from a topic above: that one can still change, and it no longer reaches the sealed domain. Only less fuel, tighter guest limits or fewer names than a sealed domain below has are refused above it. `authority` takes an `order` and nothing else.
+
 **Who orders a domain is changed by none of these**, only by a step of the log's signers
-([authority model](AUTHORITY_MODEL.md) §2.11): `{ orders: { <domain>: <its whole new finality> } }`. `domain_finality`
+([authority model](AUTHORITY_MODEL.md) §2.11): `{ orders: { <topic>: <its whole new finality> } }`, which reaches the domains below that say nothing themselves. `settings`
 changes everything else about it: times, the state's format, the verifier's version, and who closes a domain in
-authored order. If it names other keys that order, or gives a domain an order or takes it away, it is refused (`SIGNERS_BY_STEP`).
-Where `finality` is sealed, no step changes the domain's either.
+authored order. If its `order` names other keys that order, or gives a domain an order or takes it away, it is refused (`SIGNERS_BY_STEP`).
+Where `settings.order` is sealed, no step changes the domain's either.
 
 The genesis keeps only what must exist before the first authority fact:
 - the creator;
-- the initial domain records;
-- the initial authority rule set (§5, a CAS ref);
-- the authority domain's own finality verifier binding.
+- the initial `settings`, the order of the authority domain among them;
+- the initial authority rule set (§5, a CAS ref).
 
 ## 2. Ordering lanes
 
@@ -122,11 +131,13 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   keys as of `authorityMs`. Whether one of these rights had run out by the clock goes by the date of the entry: who wrote in time gets in, even
   if the batch comes later. So somebody whose right ran out can still date an entry back, by `windowMs` at most. A program is told `atMs` as the time, and a guest's entries are counted by it.
 - **An entry waits for no vote on the authority.** The orderer names what it holds, whatever the authority has
-  closed meanwhile. Only a batch that names entries may be no more than `windowMs` past its `authorityMs`; every device checks
+  closed meanwhile. Only a batch that names entries may be no more than `rulesMs` past its `authorityMs`; every device checks
   that by the header. So nobody orders by rights from long ago, and a log whose authority nobody closes any more
-  comes to a stop after that time. The authority's voters don't close it for each entry of such a domain, only for those dated more than half of `windowMs`
-  after the last time they closed, at the latest `intervalMs` after them (by default ten seconds, and ten minutes for the window). So while entries keep
-  coming nobody waits for that. After a pause longer than the window whoever orders asks for it, and the first entry waits for one vote.
+  comes to a stop after that time. The authority's voters don't close it for each entry of such a domain, only for those dated more than half of `rulesMs`
+  after the last time they closed, at the latest `intervalMs` after them (by default ten seconds, and ten minutes for `rulesMs`). So while entries keep
+  coming nobody waits for that. After a pause longer than `rulesMs` whoever orders asks for it, and the first entry waits for one vote.
+- **`rulesMs` is a setting of its own,** so a domain that has to outlive the rules can be given days without letting late entries in for as long. A removal may then reach it that much later. It can also be shorter than the window. It goes with who
+  orders: one binding of the domain has one `rulesMs`, and a change of it begins a new one.
 - **A removal counts from its place in the order.** So does every other change that takes a right. Once a batch has the removal under its
   `authorityMs`, nothing of that device gets in any more, whenever it says it wrote it. That goes for what it wrote honestly just before, too:
   what is in no batch yet is refused, and the author hears why.
@@ -137,7 +148,7 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   A service judges what it is given by its author's rights at the entry's date, so it may refuse one that whoever orders had taken by then. The
   batch decides: a device keeps what a batch names and gives it again, and a service takes it once it has the batch, whoever brings it.
   Where so many of a committee are cut off from the authority that the others can't make a batch without them, or a sole orderer is, it ends
-  with the batches dated `windowMs` after the removal (by default ten minutes), since none with entries goes by an older authority. A
+  with the batches dated `rulesMs` after the removal (by default the window of the order, ten minutes), since none with entries goes by an older authority. A
   domain that voters close has no such limit: what a removed device dates before its removal counts there until its voters hear of that.
 - **The orderer waits for a change that is on its way**, whatever the dates of the entries, if one in the next batch would come out otherwise by it: its
   author loses or changes a right, or the domain gets another program, key or orderer. A name, or somebody who joins, holds
@@ -266,7 +277,7 @@ A device that certifies the domain supplies the root:
 ```ts
 const app = session.attachAppState('ledger', async (at, format) => {   // at: { height, head, stateKey }
   if (at.height === 0) return EMPTY_STATE_ROOT
-  const r = await session.queryFinal('ledger', 'accounts', { root: true })
+  const r = await session.queryFinal('ledger/accounts', { root: true })
   return r.kind === 'final' && r.cut.sequence?.head === at.head ? r.value : null
 })
 ```
@@ -520,13 +531,12 @@ There is no implicit fallback: `registryAt(registers, name, position)` answers o
 registry holds at that position. A `registry_entry` fact rotates an entry for the facts authored
 after it.
 
-Every domain lists the names it uses (`uses`, seeded by the genesis and rotated by
-`domain_uses`), so a replica loads only those programs. `createLog` defaults the list to every
-standard name, ascending (`STANDARD_USES`), and the authority domain uses that list. A new entry is
-unlisted until a `domain_uses` fact lists it. The fold refuses three kinds of name:
+Every domain has a list of the names it may use (`allows`, from the topic itself or the nearest above that has one), so a replica loads only those programs. `createLog` gives the root every
+standard name, ascending (`STANDARD_USES`), and each verifier that a domain of the log starts under. The authority domain has the root's list. A new entry is
+unlisted until `settings` of the root lists it. The fold refuses three kinds of name:
 - a name the registry lacks, or one of another kind (`REGISTRY_NAME_UNKNOWN`);
 - a name the domain does not list (`REGISTRY_NAME_UNLISTED`);
-- a `uses` list that drops the domain's finality verifier (`REGISTRY_NAME_UNLISTED`).
+- a list that drops the finality verifier of the domain, or of one below that follows it (`REGISTRY_NAME_UNLISTED`).
 
 A genesis binding must name a standard `finality` entry, because the log's own entries come after
 its genesis.
@@ -546,8 +556,8 @@ The runtime checks the bytes against the ref before it compiles them. A body tha
 or does not hash to its ref, is reported as `FINALITY_PROGRAM_UNAVAILABLE`, and that segment
 decides nothing. No write waits on it.
 
-Seals only accumulate. `registry:<name>` on `authority` freezes an entry, `uses` on a domain its
-list, and `finality` on a domain its binding.
+Seals only accumulate. `registry:<name>` on `authority` freezes an entry, `settings.allows` on a domain its
+list, and `settings.order` on a domain its binding.
 
 ## 5. Programmable authority
 
@@ -585,8 +595,6 @@ log can seal `authority_rules` to freeze its constitution.
 interface DomainPrivacy {
   readonly content: 'public' | { readonly group: string }  // a group: sealed under its ML-KEM-768 lockboxes
   readonly authorTime: 'shown' | 'sealed'                   // sealed: sync items carry time 0, entries seal the time
-  readonly author: 'shown' | 'pseudonym'                    // pseudonym: the epoch's hidden-sender pseudonyms
-  readonly hostView: 'store-and-relay' | 'opaque'           // what the hosting service may do with the data
 }
 ```
 
@@ -595,7 +603,7 @@ interface DomainPrivacy {
 | | Host / relays | Signers, sequencer, committee | Readers (key holders) |
 | --- | --- | --- | --- |
 | Public, time shown | entry, author, time | same | same |
-| Group, time shown | sealed entry, author or pseudonym, time | copy, time | what is inside |
+| Group, time shown | sealed entry, author, time | copy, time | what is inside |
 | Group, time sealed | sealed entry, pseudonym, no time | copy only (lists `null`) | what is inside, and the time |
 
 ### Ordering and finality with hidden times
@@ -611,7 +619,7 @@ interface DomainPrivacy {
   `finality(domain).sequence.waiting` is `{ kind: 'key' }`. A genesis cannot refuse this, because it
   does not say who will hold the key. A member that holds the sequencer's key works, also beside public
   domains with other verifiers in the same log. A blind orderer is not supported.
-- **What the lane shows of a private domain.** The domain record is public: name, topics, the
+- **What the lane shows of a private domain.** The settings are public: the topic's name, the
   certifying keys, timing and the group's label. A certificate shows the domain, height, `prev`,
   `atMs`, `authorityMs`, the roots of the programs and of the authority, how many facts it orders, their ids, the root of the
   application's state and its key's number if the policy asks for them, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
@@ -649,12 +657,14 @@ come from the authority domain's final cut:
   new orderer's first batch that counts (§2), and nobody waits for the old one. A committee's id covers its members and the position of its
   binding, so votes of one committee mean nothing in the next.
 - A change of lane is a step that names the domain's new finality. A log that did not bind the verifier at its
-  genesis adds its `registry_entry` and `domain_uses` first. When a domain leaves its order, the last batch is still its
+  genesis adds its `registry_entry` and lists it in the root's `allows` first. When a domain leaves its order, the last batch is still its
   orderer's: if that one is lost, a step names another first.
 - **Every segment of a finality names the log's last step** (`step`, by number and hash). Each step begins a new segment
   in every domain that has an order, also where the domain's finality stays the same.
-- The authority domain itself always folds in authored order under an anchor quorum. That is what lets
-  a rotation reach every other domain, whatever their lanes, at one position.
+- The authority domain has voters and authored order, or somebody who orders it, from the start of the log
+  ([ONE_TREE.md](ONE_TREE.md#who-orders-the-rules)). Either way each of its changes counts from one position that all devices know, and that is what lets
+  a rotation reach every other domain, whatever their lanes. Batches of the authority name their own time as `authorityMs`, and who judges the next one
+  stands in those below it.
 - A segment is known only once the authority domain is final through it (`signersKnownThrough`). A domain's cut never passes the authority domain's final cut (`ceiling`). So no
   replica can apply a rotation another replica has not decided yet.
 - Evidence about times in a segment is judged by that segment's verifier. A vote listing facts
@@ -709,6 +719,8 @@ stay opt-in.
 - `SettledSequence.tla`: one settled history, extended only by certificates the binding in force
   accepts, a shown decision never taken back, only held facts, and nothing dated after
   the batch.
+- `OrderedRules.tla`: changes of the rules in batches of whoever orders them. What a branch called final by them stays so, and only
+  the signers' step that names the batch to go on from takes a batch back.
 - `PrivacyRotation.tla`: a fact's exposure is fixed by the privacy segment at its author time,
   a later change never widens it, and an epoch rotation excludes removed members from later epochs.
 - `PageLogCheckpoint.tla`: a checkpoint carries the decision record (verifier state root).

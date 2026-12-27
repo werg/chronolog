@@ -24,14 +24,13 @@ async function counterPage(clock: { ms: number }) {
   const owner = createLogIdentity()
   const genesis = await createLog(service, {
     creator: owner,
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['count'] }],
     finality: { signers: { roles: ['owner', 'admin'] }, quietMs: SLACK, intervalMs: 0 },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.ms })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now: () => clock.ms })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'count', module, initialState: { n: 0 } })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'count', module, initialState: { n: 0 } })).ok).toBe(true)
   // Checkpoints only when the test asks for them
   const owned = await LogApplicationSession.open({ genesis, identity: owner, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => clock.ms, checkpoints: { publishEvery: 0 } })
   await owned.sync()
@@ -51,12 +50,12 @@ async function settle(app: LogApplicationSession, clock: { ms: number }): Promis
 }
 
 const count = async (app: LogApplicationSession) => (await app.query<{ n: number }>('count', null)).n
-const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId, 'app', '', { limit: 1 })).entries[0]!.entry
+const firstBody = async (service: LogService, logId: string) => (await service.pullAfter(logId, '/', '', { limit: 1 })).entries[0]!.entry
 /** The body of the newest entry the service holds for the domain. */
 const lastBody = async (service: LogService, logId: string) => {
   let cursor = ''
   for (;;) {
-    const page = await service.pullAfter(logId, 'app', cursor)
+    const page = await service.pullAfter(logId, '/', cursor)
     if (!page.more) return page.entries.at(-1)?.entry
     cursor = page.next
   }
@@ -79,17 +78,17 @@ describe('history retention', () => {
     await writeMany(owned, 1_100)
     // Young history is kept, whatever the checkpoints
     await settle(owned, clock)
-    expect(await owned.publishCheckpoint('app')).toHaveLength(1)
+    expect(await owned.publishCheckpoint('/')).toHaveLength(1)
     await writeMany(owned, 5)
     await settle(owned, clock)
-    expect(await owned.publishCheckpoint('app')).toHaveLength(1)
+    expect(await owned.publishCheckpoint('/')).toHaveLength(1)
     expect(await firstBody(service,genesis.logId)).toBeDefined()
 
     // Two days on, the next checkpoint lets the old bodies behind the one before it go
     clock.ms += 2 * DAY
     await writeMany(owned, 5)
     await settle(owned, clock)
-    const [cp] = await owned.publishCheckpoint('app')
+    const [cp] = await owned.publishCheckpoint('/')
     expect(cp).toBeDefined()
     expect(await firstBody(service,genesis.logId)).toBeUndefined()
     // Newer than the second-newest checkpoint: kept
@@ -113,8 +112,8 @@ describe('history retention', () => {
     // One that takes no checkpoints can't read the log any more, and says so
     const alone = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: service, store: new MemoryBytesStore(), syncIntervalMs: 0, now: () => clock.ms, checkpoints: { trust: 'none' } })
     await alone.caughtUp()
-    expect(alone.session.prunedBehind()).toEqual(['app'])
-    expect(alone.status.syncError).toMatch(/^HISTORY_PRUNED: .*app.*checkpoints\.trust/u)
+    expect(alone.session.prunedBehind()).toEqual(['/'])
+    expect(alone.status.syncError).toMatch(/^HISTORY_PRUNED: .*history of \/ .*checkpoints\.trust/u)
     await Promise.all([reader.close(), fresh.close(), alone.close(), owned.close()])
   }, 300_000)
 
@@ -124,23 +123,23 @@ describe('history retention', () => {
     await owned.setHistoryRetention({ keep: 'auto', minEntries: 1_000, minAgeMs: DAY })
     await writeMany(owned, 5)
     await settle(owned, clock)
-    const [early] = await owned.publishCheckpoint('app')
+    const [early] = await owned.publishCheckpoint('/')
     const store = new MemoryBytesStore()
     const open = () => LogApplicationSession.open({ genesis, identity: reader, host: service, store, syncIntervalMs: 0, now: () => clock.ms })
     const reader = createLogIdentity()
     let app = await open()
     await app.caughtUp()
-    expect(app.session.checkpointBaseOf('app')?.throughMs).toBe(early!.throughMs)
+    expect(app.session.checkpointBaseOf('/')?.throughMs).toBe(early!.throughMs)
 
     // It stays away while the service drops the bodies it has not read, behind a newer checkpoint
     clock.ms++
     await writeMany(owned, 1_000)
     await settle(owned, clock)
-    expect(await owned.publishCheckpoint('app')).toHaveLength(1)
+    expect(await owned.publishCheckpoint('/')).toHaveLength(1)
     clock.ms += 2 * DAY
     await writeMany(owned, 5)
     await settle(owned, clock)
-    const [late] = await owned.publishCheckpoint('app')
+    const [late] = await owned.publishCheckpoint('/')
     expect(await firstBody(service, genesis.logId)).toBeUndefined()
     const atEarly = await owned.readViewAt({ atMs: early!.throughMs })
     const expected = { n: atEarly.topic('count'), root: atEarly.stateRoot }
@@ -159,10 +158,10 @@ describe('history retention', () => {
       } }, candidates, options))
     // It starts again from the newest checkpoint, and the one it leaves still serves its cut
     try { await app.caughtUp() } finally { installing.mockRestore() }
-    expect(forgotten).toContain('app')
-    expect(app.session.checkpointBaseOf('app')?.throughMs).toBe(late!.throughMs)
+    expect(forgotten).toContain('/')
+    expect(app.session.checkpointBaseOf('/')?.throughMs).toBe(late!.throughMs)
     expect(await count(app)).toBe(1_010)
-    expect(app.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([early!.throughMs])
+    expect(app.session.pastCheckpointsOf('/').map(c => c.throughMs)).toEqual([early!.throughMs])
     const seen = async () => {
       const view = await app.readViewAt({ atMs: early!.throughMs })
       try { return { n: view.topic('count'), root: view.stateRoot } } finally { view.release() }
@@ -191,7 +190,7 @@ describe('history retention', () => {
       for (let i = 0; i < 3; i++) {
         await writeMany(owned, 2)
         await settle(owned, clock)
-        expect(await owned.publishCheckpoint('app')).toHaveLength(1)
+        expect(await owned.publishCheckpoint('/')).toHaveLength(1)
       }
       expect(await firstBody(service,genesis.logId)).toBeDefined()
       await owned.close()

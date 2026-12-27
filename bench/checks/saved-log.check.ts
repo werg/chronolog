@@ -29,13 +29,13 @@ async function saved(length: number) {
   const genesis = await createLog(service, {
     creator: identity, createdAtMs: t, initialGroups: [groupEpoch(GROUP, key)],
     finality: notaryPolicy(service.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['notes'] }],
+    settings: { '/': { readers: { group: GROUP } } },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
-  expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module: `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`, initialState: [] })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'notes', module: `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`, initialState: [] })).ok).toBe(true)
   await setup.close()
   const store = new CountingBytesStore(), sandbox = new QuickJsSandbox(), dispose = sandbox.dispose.bind(sandbox)
   sandbox.dispose = () => {}
@@ -54,7 +54,7 @@ async function saved(length: number) {
     await app.sync()
     await app.sync()
   }
-  expect(app.session.finality('app').finalCount).toBe(length)
+  expect(app.session.finality().finalCount).toBe(length)
   await app.close()
 
   const one = async () => {

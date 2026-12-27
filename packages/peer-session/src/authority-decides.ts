@@ -1,20 +1,23 @@
 /**
  * How a log decides where that takes more than so many voices (docs/AUTHORITY_MODEL.md §2.9): changes that wait, voices that stand in a
- * domain of their own, those who stand by, and that nothing gets around whoever decides. Few pages have any of it, so it loads with the
- * first such rule (`AuthorityCheck.decides`). The counting itself is `decide` of `@chronolog/authority`.
+ * domain of their own, those who stand by, and that nothing gets around whoever decides. With it comes what changes the settings of topics
+ * (`authority-settings.ts`). Few pages have any of it, so it loads with the first such rule or setting
+ * (`AuthorityCheck.decides`). The counting itself is `decide` of `@chronolog/authority`.
  */
 import { can, closesMs, fewest, MAX_VOICES, readRules, type DecidingRules } from '@chronolog/authority'
-import { bytesToHex, equalBytes, hexToBytes, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, bytesToHex, equalBytes, hexToBytes, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry, type ShownRows } from '@chronolog/kernel'
-import { CHANGES, changedRules, domainRules, same } from './authority-changes.js'
+import { changedRules, rowsOf, domainRules, same } from './authority-changes.js'
 import { registerRowChanges, registerRowPath, type RegisterRow } from './authority-index.js'
+import { kindsOf } from './authority-values.js'
 import type { AuthorityCheck } from './authority-sources.js'
-import { AUTHORITY_DOMAIN } from './authority-values.js'
 import { VOTES_TOPICS } from './votes-binding.js'
 import {
   approverKey, authorityStateOf, deviceSubjectOf, electorate, MAX_PROPOSAL_TTL_MS, quorumApproverAccounts, quorumApproves, TOO_MANY, tryProposal,
   type AuthorityAssertion, type AuthorityGenesis, type AuthorityRegisters, type AuthorityRejected, type PassedChange, type ProposalRegister, type QuorumConfig,
 } from './datalog-authority.js'
+
+export { beginDomain, changeSettings, holdSettings } from './authority-settings.js'
 
 type Refusal = Pick<AuthorityRejected, 'code' | 'reason'>
 const refuse = (code: AuthorityRejected['code'], reason: string): Refusal => ({ code, reason })
@@ -30,7 +33,7 @@ export const isFallback = (quorum: QuorumConfig, assertions: readonly { readonly
 
 /** Whether no voice on it counts any more. */
 export function closed(rules: DecidingRules, p: ProposalRegister, nowMs: number): boolean {
-  const closes = p.fallback === true ? null : closesMs(rules, p.assertions.map(a => a.relation), p.proposedAtMs)
+  const closes = p.fallback === true ? null : closesMs(rules, p.assertions.flatMap(kindsOf), p.proposedAtMs)
   return closes !== null && nowMs >= closes
 }
 
@@ -38,7 +41,7 @@ export function closed(rules: DecidingRules, p: ProposalRegister, nowMs: number)
 
 /** The registers that say how the log is changed, and what its programs are. Where one of them is another than when a change passed, that is judged anew. */
 const RULES: ReadonlySet<string> = new Set([
-  'bindings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'authorityRules', 'historyRetention', 'approval', 'seals', 'cuts', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
+  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'authorityRules', 'historyRetention', 'approval', 'seals', 'cuts', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
   'sources', 'domainSources', 'quorum', 'banned', 'invites', 'capabilities', 'defaultRole', 'admissionMode', 'approvalScope',
 ])
 
@@ -117,7 +120,7 @@ function votesRules(regs: AuthorityRegisters): DecidingRules | null | undefined 
 function votesProblem(genesis: AuthorityGenesis, regs: AuthorityRegisters, votes: string, approvers: ReadonlySet<string>): string | null {
   const bound = regs.bindingOf(DECISIONS), state = authorityStateOf(genesis, regs), vote = '0'.repeat(64)
   // The standard program has the voices in topics beside its own; one's own may take them in the topic of the decision
-  const places = [`voices/${vote}/0`, decisionTopic(vote)]
+  const places = [`${decisionTopic(vote)}/0`, decisionTopic(vote)]
   if (votes === AUTHORITY_DOMAIN || !regs.domainFinality.has(votes)) return `there is no domain ${votes} for voices`
   if (bound?.domain !== votes) return `no program in ${votes} counts the voices: bind one to ${DECISIONS}`
   // Each vote has topics of its own, which its commands make
@@ -132,7 +135,7 @@ function votesProblem(genesis: AuthorityGenesis, regs: AuthorityRegisters, votes
 // Nothing gets around whoever decides
 
 /** Whether an act of this kind can touch a rule: those that can't, or that carry out one, are looked at no further. */
-const touches = ({ relation }: Pick<AuthorityAssertion, 'relation'>): boolean => 'waits' in CHANGES[relation] || 'waitsIf' in CHANGES[relation]
+const touches = (a: Pick<AuthorityAssertion, 'relation'>): boolean => rowsOf(a).some(row => 'waits' in row || 'waitsIf' in row)
 /** Whether a part of all is asked for, so that it matters how many there are. */
 const byShare = (regs: AuthorityRegisters): boolean => {
   const q = regs.quorum!, rules: Partial<DecidingRules> = q.votes === undefined ? q : votesRules(regs) ?? { need: [1, 2] }

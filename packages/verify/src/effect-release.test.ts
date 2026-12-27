@@ -43,12 +43,11 @@ const PAYMENTS = `export default {
 async function effectFixture() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
-  const genesis = await createLog(host, { creator: identity, finality: notaryPolicy(host.info().voterId, { quietMs: 2_500, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payment'] }] })
+  const genesis = await createLog(host, { creator: identity, finality: notaryPolicy(host.info().voterId, { quietMs: 2_500, intervalMs: 0 }) })
   const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await session.sync()
   const module = `cas:sha256-${await session.cas.put(utf8(PAYMENTS), [], 'public')}`
-  if (!(await session.session.bindTopic({ domain: 'app', topic: 'payment', module, initialState: { intentions: {} } })).ok) throw new Error('PAYMENT_BIND_REFUSED')
+  if (!(await session.session.bindTopic({ topic: 'payment', module, initialState: { intentions: {} } })).ok) throw new Error('PAYMENT_BIND_REFUSED')
   await bindLogEffects(session, { format: 'chronolog-effect-program/v1', source: { topic: 'payment', query: 'intention' },
     capability: 'administrator', destinations: ['ledger', 'other'] })
   await session.sync()

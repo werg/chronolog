@@ -1,17 +1,5 @@
-import {
-  DEFAULT_DECODE_LIMITS,
-  bytesToHex,
-  compareBytes,
-  concatBytes,
-  decodeCanonicalCbor,
-  encodeCanonicalCbor,
-  equalBytes,
-  hexToBytes,
-  sha256Sync,
-  utf8,
-  setOwn,
-} from '@chronolog/canonical'
-import type { CborMapKey, CborValue, DecodeLimits } from '@chronolog/canonical'
+import { bytesToHex, compareBytes, encodeCanonicalCbor, equalBytes, hexToBytes, utf8 } from '@chronolog/canonical'
+import type { CborMapKey, CborValue } from '@chronolog/canonical'
 
 export type DatalogValueKind = 'null' | 'bool' | 'int' | 'float' | 'string' | 'bytes' | 'record'
 
@@ -109,7 +97,7 @@ export function vInt(value: bigint | number): IntValue {
   return { kind: 'int', value: BigInt(value) }
 }
 
-export function normalizeFloat(value: number): number {
+function normalizeFloat(value: number): number {
   if (Number.isNaN(value)) return Number.NaN
   if (Object.is(value, -0)) return 0
   return value
@@ -136,7 +124,7 @@ export function vBytes(value: Uint8Array | string): BytesValue {
   return { kind: 'bytes', value: bytes }
 }
 
-export function compareUtf8Strings(left: string, right: string): -1 | 0 | 1 {
+function compareUtf8Strings(left: string, right: string): -1 | 0 | 1 {
   if (left === right) return 0
   const leftLen = left.length
   const rightLen = right.length
@@ -181,79 +169,6 @@ export function vRecord(
     map.set(key, val)
   }
   return { kind: 'record', fields: map }
-}
-
-export function getRecordField(value: DatalogValue, fieldName: string): DatalogValue | undefined {
-  if (value.kind !== 'record') return undefined
-  return value.fields.get(fieldName)
-}
-
-export function isDatalogValue(value: unknown): value is DatalogValue {
-  if (typeof value !== 'object' || value === null || !('kind' in value)) return false
-  const k = (value as { readonly kind: unknown }).kind
-  return (
-    k === 'null' ||
-    k === 'bool' ||
-    k === 'int' ||
-    k === 'float' ||
-    k === 'string' ||
-    k === 'bytes' ||
-    k === 'record'
-  )
-}
-
-export function fromJs(value: unknown): DatalogValue {
-  if (isDatalogValue(value)) return value
-  if (value === null || value === undefined) return vNull()
-  if (typeof value === 'boolean') return vBool(value)
-  if (typeof value === 'bigint') return vInt(value)
-  if (typeof value === 'number') {
-    return Number.isSafeInteger(value) && !Object.is(value, -0) ? vInt(value) : vFloat(value)
-  }
-  if (typeof value === 'string') return vString(value)
-  if (value instanceof Uint8Array) return vBytes(value)
-  if (value instanceof Map) {
-    const out = new Map<string, DatalogValue>()
-    for (const [k, v] of value.entries()) {
-      if (typeof k !== 'string') {
-        throw new DatalogValueError('INVALID_RECORD_KEY', 'Record keys must be strings')
-      }
-      out.set(k, fromJs(v))
-    }
-    return vRecord(out)
-  }
-  if (typeof value === 'object' && !Array.isArray(value)) {
-    const out = new Map<string, DatalogValue>()
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) out.set(k, fromJs(v))
-    }
-    return vRecord(out)
-  }
-  throw new DatalogValueError('UNSUPPORTED_JS_VALUE', `Cannot convert JS value of type ${typeof value}`)
-}
-
-export function toJs(value: DatalogValue): unknown {
-  switch (value.kind) {
-    case 'null':
-      return null
-    case 'bool':
-      return value.value
-    case 'int':
-      return value.value
-    case 'float':
-      return value.value
-    case 'string':
-      return value.value
-    case 'bytes':
-      return value.value.slice()
-    case 'record': {
-      const obj: Record<string, unknown> = {}
-      for (const [k, v] of value.fields.entries()) {
-        setOwn(obj, k, toJs(v))
-      }
-      return obj
-    }
-  }
 }
 
 export function compareValues(left: DatalogValue, right: DatalogValue): -1 | 0 | 1 {
@@ -370,14 +285,6 @@ export function compareTuples(left: DatalogTuple, right: DatalogTuple): -1 | 0 |
   return left.length === right.length ? 0 : left.length < right.length ? -1 : 1
 }
 
-export function tuplesEqual(left: DatalogTuple, right: DatalogTuple): boolean {
-  if (left.length !== right.length) return false
-  for (let i = 0; i < left.length; i += 1) {
-    if (!valuesEqual(left[i]!, right[i]!)) return false
-  }
-  return true
-}
-
 function encodeCanonicalFloatBytes(value: number): Uint8Array {
   const normalized = normalizeFloat(value)
   if (Number.isNaN(normalized)) return CANONICAL_NAN_BYTES.slice()
@@ -386,24 +293,7 @@ function encodeCanonicalFloatBytes(value: number): Uint8Array {
   return out
 }
 
-function decodeCanonicalFloatBytes(bytes: Uint8Array): number {
-  if (bytes.length !== 8) {
-    throw new DatalogValueError('INVALID_FLOAT_BYTES', `Expected 8 float bytes, got ${bytes.length}`)
-  }
-  const value = new DataView(bytes.buffer, bytes.byteOffset, 8).getFloat64(0, false)
-  if (Number.isNaN(value)) {
-    if (!equalBytes(bytes, CANONICAL_NAN_BYTES)) {
-      throw new DatalogValueError('NON_CANONICAL_NAN', 'Non-canonical NaN bit pattern')
-    }
-    return Number.NaN
-  }
-  if (Object.is(value, -0)) {
-    throw new DatalogValueError('NON_CANONICAL_FLOAT', 'Negative zero must be normalized to +0.0')
-  }
-  return value
-}
-
-export function valueToCbor(value: DatalogValue): CborValue {
+function valueToCbor(value: DatalogValue): CborValue {
   switch (value.kind) {
     case 'null':
       return [TAG_NULL]
@@ -427,245 +317,47 @@ export function valueToCbor(value: DatalogValue): CborValue {
   }
 }
 
-export function cborToValue(cbor: CborValue): DatalogValue {
-  if (!Array.isArray(cbor) || cbor.length < 1 || typeof cbor[0] !== 'bigint') {
-    throw new DatalogValueError('INVALID_CBOR_VALUE', 'Expected tagged DatalogValue CBOR array')
-  }
-  const tag = cbor[0]
-  switch (tag) {
-    case TAG_NULL:
-      if (cbor.length !== 1) throw new DatalogValueError('INVALID_CBOR_VALUE', 'Null tag expects 0 payloads')
-      return vNull()
-    case TAG_BOOL:
-      if (cbor.length !== 2 || typeof cbor[1] !== 'boolean') {
-        throw new DatalogValueError('INVALID_CBOR_VALUE', 'Bool tag expects boolean payload')
-      }
-      return vBool(cbor[1])
-    case TAG_INT:
-      if (cbor.length !== 2 || typeof cbor[1] !== 'bigint') {
-        throw new DatalogValueError('INVALID_CBOR_VALUE', 'Int tag expects bigint payload')
-      }
-      return vInt(cbor[1])
-    case TAG_FLOAT:
-      if (cbor.length !== 2 || !(cbor[1] instanceof Uint8Array)) {
-        throw new DatalogValueError('INVALID_CBOR_VALUE', 'Float tag expects 8-byte IEEE-754 payload')
-      }
-      return vFloat(decodeCanonicalFloatBytes(cbor[1]))
-    case TAG_STRING:
-      if (cbor.length !== 2 || typeof cbor[1] !== 'string') {
-        throw new DatalogValueError('INVALID_CBOR_VALUE', 'String tag expects string payload')
-      }
-      return vString(cbor[1])
-    case TAG_BYTES:
-      if (cbor.length !== 2 || !(cbor[1] instanceof Uint8Array)) {
-        throw new DatalogValueError('INVALID_CBOR_VALUE', 'Bytes tag expects Uint8Array payload')
-      }
-      return vBytes(cbor[1])
-    case TAG_RECORD: {
-      if (cbor.length !== 2 || !(cbor[1] instanceof Map)) {
-        throw new DatalogValueError('INVALID_CBOR_VALUE', 'Record tag expects CBOR map payload')
-      }
-      const fields = new Map<string, DatalogValue>()
-      const cborMap = cbor[1] as ReadonlyMap<CborMapKey, CborValue>
-      for (const [k, v] of cborMap.entries()) {
-        if (typeof k !== 'string') {
-          throw new DatalogValueError('INVALID_CBOR_VALUE', 'Record map keys must be strings')
-        }
-        fields.set(k, cborToValue(v))
-      }
-      return vRecord(fields)
-    }
-    default:
-      throw new DatalogValueError('INVALID_CBOR_VALUE', `Unknown DatalogValue CBOR tag ${String(tag)}`)
-  }
-}
+/** The canonical bytes of a value: what the `hash` of a rule is made of. */
+export const encodeValue = (value: DatalogValue): Uint8Array => encodeCanonicalCbor(valueToCbor(value))
 
-function writeCborUintSmall(out: Uint8Array, off: number, majorType: number, n: number): number {
-  const prefix = majorType << 5
-  if (n < 24) {
-    out[off] = prefix | n
-    return off + 1
-  }
-  if (n <= 0xff) {
-    out[off] = prefix | 24
-    out[off + 1] = n
-    return off + 2
-  }
-  if (n <= 0xffff) {
-    out[off] = prefix | 25
-    out[off + 1] = (n >>> 8) & 0xff
-    out[off + 2] = n & 0xff
-    return off + 3
-  }
-  out[off] = prefix | 26
-  out[off + 1] = (n >>> 24) & 0xff
-  out[off + 2] = (n >>> 16) & 0xff
-  out[off + 3] = (n >>> 8) & 0xff
-  out[off + 4] = n & 0xff
-  return off + 5
-}
+/** The canonical bytes of a tuple. `rank` settles a tie by them. */
+export const encodeTuple = (tuple: DatalogTuple): Uint8Array => encodeCanonicalCbor(tuple.map(valueToCbor))
 
-const FAST_TUPLE_SCRATCH = new Uint8Array(4096)
-
-/**
- * Fast-path canonical CBOR encoder for common primitive DatalogValues (ASCII strings,
- * safe non-negative ints, bool, null) directly into `buf` at `off`. Returns new offset,
- * or -1 to fall back to `encodeCanonicalCbor`.
- */
-function tryEncodeValueInto(value: DatalogValue, buf: Uint8Array, off: number): number {
+function valueKey(value: DatalogValue): string {
   switch (value.kind) {
-    case 'string': {
-      const s = value.value
-      const len = s.length
-      if (off + 7 + len > buf.length) return -1
-      // Fast ASCII scan + write
-      const headStart = off
-      buf[off++] = 0x82 // array(2)
-      buf[off++] = 0x04 // TAG_STRING = 4
-      off = writeCborUintSmall(buf, off, 3, len)
-      for (let i = 0; i < len; i += 1) {
-        const c = s.charCodeAt(i)
-        if (c >= 0x80) return -1
-        buf[off++] = c
-      }
-      void headStart
-      return off
-    }
-    case 'int': {
-      const v = value.value
-      if (v < 0n || v > 0xffff_ffff_ffff_ffffn) return -1
-      if (off + 11 > buf.length) return -1
-      buf[off++] = 0x82 // array(2)
-      buf[off++] = 0x02 // TAG_INT = 2
-      if (v <= 0xffff_ffffn) return writeCborUintSmall(buf, off, 0, Number(v))
-      // Times in milliseconds, and "no end" (2^53 - 1)
-      buf[off++] = 0x1b
-      new DataView(buf.buffer, off, 8).setBigUint64(0, v, false)
-      return off + 8
-    }
-    case 'bool': {
-      if (off + 3 > buf.length) return -1
-      buf[off++] = 0x82
-      buf[off++] = 0x01 // TAG_BOOL = 1
-      buf[off++] = value.value ? 0xf5 : 0xf4
-      return off
-    }
-    case 'null': {
-      if (off + 2 > buf.length) return -1
-      buf[off++] = 0x81
-      buf[off++] = 0x00 // TAG_NULL = 0
-      return off
-    }
-    default:
-      return -1
+    case 'string': return `s${value.value.length}:${value.value}`
+    case 'int': return `i${value.value},`
+    case 'bool': return value.value ? 't' : 'u'
+    case 'null': return 'n'
+    case 'float': return `f${normalizeFloat(value.value)},`
+    case 'bytes': return `b${bytesToHex(value.value)},`
+    case 'record': return `{${[...value.fields].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([k, v]) => `${k.length}:${k}${valueKey(v)}`).join('')}}`
   }
 }
 
-export function encodeValue(value: DatalogValue): Uint8Array {
-  const end = tryEncodeValueInto(value, FAST_TUPLE_SCRATCH, 0)
-  if (end >= 0) return FAST_TUPLE_SCRATCH.slice(0, end)
-  return encodeCanonicalCbor(valueToCbor(value))
+/** A text that two tuples share exactly when they are equal. It stays on this device and says nothing about their order. */
+export function tupleKey(tuple: DatalogTuple): string {
+  let key = ''
+  for (const value of tuple) key += valueKey(value)
+  return key
 }
 
-export function decodeValue(
-  bytes: Uint8Array,
-  limits: DecodeLimits = DEFAULT_DECODE_LIMITS,
-): DatalogValue {
-  return cborToValue(decodeCanonicalCbor(bytes, limits))
-}
-
-export function encodeTuple(tuple: DatalogTuple): Uint8Array {
-  if (tuple.length <= 23) {
-    let off = 0
-    FAST_TUPLE_SCRATCH[off++] = 0x80 | tuple.length
-    let ok = true
-    for (let i = 0; i < tuple.length; i += 1) {
-      off = tryEncodeValueInto(tuple[i]!, FAST_TUPLE_SCRATCH, off)
-      if (off < 0) {
-        ok = false
-        break
-      }
-    }
-    if (ok) return FAST_TUPLE_SCRATCH.slice(0, off)
-  }
-  return encodeCanonicalCbor(tuple.map(valueToCbor))
-}
-
-export function decodeTuple(
-  bytes: Uint8Array,
-  limits: DecodeLimits = DEFAULT_DECODE_LIMITS,
-): DatalogTuple {
-  const decoded = decodeCanonicalCbor(bytes, limits)
-  if (!Array.isArray(decoded)) {
-    throw new DatalogValueError('INVALID_CBOR_TUPLE', 'Expected CBOR array for tuple')
-  }
-  return decoded.map(cborToValue)
-}
-
-export function tupleKeyHex(tuple: DatalogTuple): string {
-  if (tuple.length <= 23) {
-    let off = 0
-    FAST_TUPLE_SCRATCH[off++] = 0x80 | tuple.length
-    let ok = true
-    for (let i = 0; i < tuple.length; i += 1) {
-      off = tryEncodeValueInto(tuple[i]!, FAST_TUPLE_SCRATCH, off)
-      if (off < 0) {
-        ok = false
-        break
-      }
-    }
-    if (ok) return bytesToHex(FAST_TUPLE_SCRATCH.subarray(0, off))
-  }
-  return bytesToHex(encodeTuple(tuple))
-}
-
-/**
- * Computes `H(domain_sep || encodeTuple(keyValues))` for hash-keyed prolly-tree
- * proof obligations.
- */
-export function computeHashKey(domainSep: string, keyValues: DatalogTuple): Uint8Array {
-  const sepBytes = utf8(domainSep)
-  const prefix = new Uint8Array(4 + sepBytes.length + 1)
-  new DataView(prefix.buffer).setUint32(0, sepBytes.length, false)
-  prefix.set(sepBytes, 4)
-  prefix[4 + sepBytes.length] = 0
-  return sha256Sync(concatBytes(prefix, encodeTuple(keyValues)))
-}
-
-export function computeHashKeyHex(domainSep: string, keyValues: DatalogTuple): string {
-  return bytesToHex(computeHashKey(domainSep, keyValues))
-}
-
-/** Mathematical floor division for tumbling window buckets: `floor(time / windowMs)`. */
-export function computeBucket(time: bigint, windowMs: bigint): bigint {
-  if (windowMs <= 0n) {
-    throw new DatalogValueError('INVALID_WINDOW', `Window duration must be positive, got ${String(windowMs)}`)
-  }
-  const q = time / windowMs
-  const r = time % windowMs
-  return r < 0n ? q - 1n : q
-}
-
-export function formatValue(value: DatalogValue): string {
+/** What a `Map` finds a value by: the same for two values exactly when they are equal. A text is itself, so looking one up makes nothing new. */
+export function mapKey(value: DatalogValue): string | number | bigint | boolean | null {
   switch (value.kind) {
-    case 'null':
-      return 'null'
-    case 'bool':
-      return value.value ? 'true' : 'false'
+    case 'string': return value.value.startsWith('\0') ? `\0${value.value}` : value.value
+    case 'null': return null
     case 'int':
-      return value.value.toString()
-    case 'float':
-      return Number.isNaN(value.value) ? 'NaN' : String(value.value)
-    case 'string':
-      return JSON.stringify(value.value)
+    case 'bool':
+    case 'float': return value.value
+    // No text gives a key with one zero in front
     case 'bytes':
-      return `hex:${bytesToHex(value.value)}`
-    case 'record': {
-      const parts: string[] = []
-      for (const [k, v] of value.fields.entries()) {
-        parts.push(`${k}: ${formatValue(v)}`)
-      }
-      return `{ ${parts.join(', ')} }`
-    }
+    case 'record': return `\0${valueKey(value)}`
   }
+}
+
+/** Which stretch of `windowMs` a time is in, counted from 0: rounded down, also before 0. */
+export function computeBucket(time: bigint, windowMs: bigint): bigint {
+  const q = time / windowMs
+  return time % windowMs < 0n ? q - 1n : q
 }

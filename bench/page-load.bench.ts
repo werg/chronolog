@@ -93,19 +93,15 @@ async function main() {
     const genesis = await createLog(wire(), {
       creator: owner, creatorAccountId: 'owner',
       finality: notaryPolicy(host.voterId, { quietMs: SLACK_MS, intervalMs: 0 }),
-      domains: [
-        { domain: 'notes', isDefaultDomain: true, topics: ['notes'] },
-        { domain: 'chat', isDefaultDomain: false, topics: ['chat'] },
-        { domain: 'team', privacy: { content: { group: 'default' } }, isDefaultDomain: false, topics: ['team'] },
-      ],
+      settings: { chat: { readers: 'public' }, team: { readers: { group: 'default' } } },
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: wire(), domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: wire(), genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
     const imports = await seedStandardModules(cas)
     const ring = `cas:sha256-${await cas.put(utf8(RING), [], 'public')}`
-    for (const [domain, topic, module, extra] of [['notes', 'notes', imports['chronolog/sql']!, { imports }], ['chat', 'chat', ring, {}], ['team', 'team', ring, {}]] as const) {
-      const bound = await setup.bindTopic({ domain, topic, module, ...extra })
+    for (const [domain, topic, module, extra] of [['/', 'notes', imports['chronolog/sql']!, { imports }], ['chat', 'chat', ring, {}], ['team', 'team', ring, {}]] as const) {
+      const bound = await setup.bindTopic({ topic, module, ...extra })
       if (!bound.ok) throw new Error(`bind ${topic}: ${JSON.stringify(bound)}`)
     }
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host: wire(), store: new MemoryBytesStore(), syncIntervalMs: 0 })

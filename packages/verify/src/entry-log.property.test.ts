@@ -8,7 +8,7 @@ import { EntryLogs, sealFor, votesDomain, votesRecord, type KeptEntry } from '..
 import type { DomainRecord } from '../../peer-session/src/log-session-types.js'
 
 const LOG = 'aa'.repeat(32), GROUP = 'bb'.repeat(32), DOMAIN = votesDomain('team'), KEY = new Uint8Array(32).fill(7)
-const record = votesRecord({ domain: 'team', topics: [], isDefaultDomain: false, lane: 'authored-order', privacy: { ...DEFAULT_DOMAIN_PRIVACY, content: { group: GROUP } }, uses: [] } as unknown as DomainRecord)
+const record = votesRecord({ domain: 'team', privacy: { ...DEFAULT_DOMAIN_PRIVACY, content: { group: GROUP } }, uses: [] } as unknown as DomainRecord)
 const authors = [1, 2, 3].map(n => { const seed = new Uint8Array(32).fill(n); return { seed, key: mldsa65PublicKeyFromSeedSync(seed) } })
 
 /** Entry `n` by one of the authors, sealed: genuine, or with a signature of another author. */

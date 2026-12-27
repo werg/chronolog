@@ -25,7 +25,7 @@
  *   it has not folded yet.
  * A topic that is merely bound, or that others ran (a claim from someone else), fetches nothing.
  */
-import { isTemplate, templateOf } from '@chronolog/canonical'
+import { fitsTemplate, isTemplate } from '@chronolog/canonical'
 import { decodeAnyEntry, readEntry } from '@chronolog/kernel'
 import type { BytesStore, ContentAddressedStore } from '@chronolog/records'
 import type { BuiltinRuntime, BuiltinContentFetcher, ProvidedBuiltin } from '@chronolog/materializer/builtin-runtime'
@@ -141,7 +141,7 @@ export class LogBuiltinHints {
     const vm = new Set(this.#o.session.bindings().filter(b => bindingDerivations(b) !== null).flatMap(b => b.topics))
     let changed = false
     for (const u of updates) {
-      if (!vm.has(u.topic) && !vm.has(templateOf(u.topic) ?? '')) continue
+      if (!vm.has(u.topic) && ![...vm].some(name => fitsTemplate(u.topic, name))) continue
       const session = (u.input as { readonly session?: unknown } | null | undefined)?.session
       const prev = this.#memory.runs[u.topic]
       const fresh = prev !== undefined && prev.at >= this.#o.now() - RECENT_USE_MS ? prev.sessions : []
@@ -164,7 +164,7 @@ export class LogBuiltinHints {
     const topics: { domain: string; topic: string; state: unknown; ranSessions: string[] }[] = []
     // Of the topics a template makes, those somebody used
     const used = [...Object.keys(this.#memory.runs), ...this.#tailTopics]
-    const ofBinding = (b: BindRegister) => new Set(b.topics.flatMap(t => isTemplate(t) ? used.filter(u => templateOf(u) === t) : [t]))
+    const ofBinding = (b: BindRegister) => new Set(b.topics.flatMap(t => isTemplate(t) ? used.filter(u => fitsTemplate(u, t)) : [t]))
     for (const b of this.#vmBindings()) for (const topic of ofBinding(b)) {
       const ran = this.#memory.runs[topic]
       const recent = ran !== undefined && ran.at >= since

@@ -46,7 +46,7 @@ export async function bindReader(app: LogApplicationSession, program: WasmContin
   }
   const descriptorRef = await putWasiProcV3Descriptor(app.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages,
     program: await putWasmContinuationProgram(app.cas, program, 'public'), maxMemoryBytes: READER_LIMITS.maxMemoryBytes, maxFuel: 5_000_000 }, 'public')
-  const bound = await app.session.bindTopic({ domain: 'os', topic: 'procs', module: imports['chronolog/proc-tree']!, imports, config: { derive: { descriptors: [descriptorRef] } } })
+  const bound = await app.session.bindTopic({ topic: 'procs', module: imports['chronolog/proc-tree']!, imports, config: { derive: { descriptors: [descriptorRef] } } })
   if (!bound.ok) throw new Error('READER_NOT_BOUND')
   await app.sync()
   return descriptorRef

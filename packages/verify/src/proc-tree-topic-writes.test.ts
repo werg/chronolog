@@ -53,7 +53,7 @@ const PROGRAMS = {
 async function fixture(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'db', 'vfs'] }] })
+    creator: identity, creatorAccountId: 'owner' })
   const open = async (derive: 'execute' | 'trust', attest: boolean) => {
     const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       derive: { policy: derive === 'execute' ? { mode: derive } : { mode: derive, trustedSigners: '*', threshold: 1 }, attest: attest ? 'all' : false } })
@@ -68,9 +68,9 @@ async function fixture(context: TestContext) {
     descriptors[name] = await putWasiProcV3Descriptor(app.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, queriesLog: true, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000,
       program: await putWasmContinuationProgram(app.cas, await compileWasmContinuation(bytes, { maxMemoryBytes: 1 << 20, stackMemoryBytes: 65_536, allowWasi: true })) })
   }
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: imports['chronolog/proc-tree']!, imports, config: { derive: { descriptors: Object.values(descriptors) } } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'procs', module: imports['chronolog/proc-tree']!, imports, config: { derive: { descriptors: Object.values(descriptors) } } })).ok).toBe(true)
   for (const [topic, name] of [['db', 'sql'], ['vfs', 'vfs']] as const) {
-    expect((await app.session.bindTopic({ domain: 'os', topic, module: imports[`chronolog/${name}`]!, imports, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic, module: imports[`chronolog/${name}`]!, imports, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   }
   await app.sync()
   const write = async (topic: string, command: string, args: Record<string, JsonValue>, ...more: { topic: string; input: JsonValue }[]) => {
@@ -132,7 +132,7 @@ it('refuses a step whose write its topic refuses or that has no such topic, and 
   // A transaction is the commands of one sync: none is left open between two
   expect(await spawn('c', 'begin')).toMatchObject({ outcome: 'rejected' })
   expect(await rows()).toEqual([1])
-  expect(await spawn('b', 'other', ['other'])).toMatchObject({ outcome: 'rejected', rejectionCode: 'UNKNOWN_TOPIC_IN_DOMAIN:other' })
+  expect(await spawn('b', 'other', ['other'])).toMatchObject({ outcome: 'rejected', rejectionCode: 'TOPIC_UNBOUND_AT_TIME:other' })
   expect(await get('b')).toBeNull()
 })
 

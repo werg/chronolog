@@ -23,7 +23,7 @@ it('is the same under the next key: a device that kept a run and one that never 
   const p = await page(EXECUTE)
   await p.run(p.a, { commit: false })
   await p.settle(p.a)
-  expect(await p.a.publishCheckpoint('os')).toHaveLength(1)
+  expect(await p.a.publishCheckpoint('/')).toHaveLength(1)
   await p.rotate(2)
   // Past the time in which the key before still does
   p.clock.t += 3_600_000
@@ -61,7 +61,7 @@ it('waits for a claim as long as it is told to, and is then made here', async ()
   const p = await page({ policy: { mode: 'execute' } })
   await p.run(p.a)
   const other = await p.open(p.member, 1, { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, deferUnclaimedMs: 5_000 })
-  expect(other.session.pendingDerivations('os')).toHaveLength(1)
+  expect(other.session.pendingDerivations()).toHaveLength(1)
   p.clock.t += 4_999
   await other.sync()
   expect(other.session.costs()).toMatchObject({ trustedSteps: 0, executedSteps: 0 })
@@ -74,9 +74,9 @@ it('waits for a claim as long as it is told to, and is then made here', async ()
 
 /** The root that somebody would sign for all that is final, and that of what is shown. */
 async function roots(app: LogApplicationSession) {
-  const final = (await app.session.exportCheckpoint('os'))?.base, shown = app.session.captureSnapshot()
+  const final = (await app.session.exportCheckpoint('/'))?.base, shown = app.session.captureSnapshot()
   app.session.releaseSnapshot(shown.pinId)
-  return { final: final?.stateRoot, throughMs: final?.throughMs, shown: shown.domains.get('os')!.stateRoot }
+  return { final: final?.stateRoot, throughMs: final?.throughMs, shown: shown.domains.get('/')!.stateRoot }
 }
 
 it.each([1, 2, 3, 4, 5, 6])('comes to the same root on every device, whatever it kept or claimed and however often the key changes (%i)', async seed => {
@@ -122,7 +122,7 @@ it.each([1, 2, 3, 4, 5, 6])('comes to the same root on every device, whatever it
     } else if (step === 10) await same()
     else {
       await same()
-      if ((await p.a.publishCheckpoint('os')).length > 0) count('checkpoint')
+      if ((await p.a.publishCheckpoint('/')).length > 0) count('checkpoint')
       await always.close()
       always = await p.open(p.member, epoch)
     }

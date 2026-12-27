@@ -27,7 +27,7 @@ const SLACK = 1_000
 
 /** Those of `topics` whose state is in memory. */
 const loadedOf = (app: LogApplicationSession, topics: readonly string[]): string[] => {
-  const held = app.session.getEngine('app').rows().states
+  const held = app.session.getEngine().rows().states
   return topics.filter(topic => { const value = held.raw(topic); return !(value instanceof TopicPage) || value.resident })
 }
 
@@ -48,7 +48,7 @@ function setupAnchoring() {
 }
 
 /** The root of a session's state, of which it need not have loaded a topic. */
-const rootOf = (app: LogApplicationSession): string => app.session.captureSnapshot().domains.get('app')!.stateRoot
+const rootOf = (app: LogApplicationSession): string => app.session.captureSnapshot().domains.get('/')!.stateRoot
 
 describe('per-topic segmented checkpoints and focused builtin hints', () => {
   it('a reader who looks at some topics loads none of the others, and has the same root', async context => {
@@ -59,7 +59,6 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     const genesis = await createLog(host, {
       creator: owner,
       finality: settlement,
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: topicNames }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: readerId.id, role: 'reader' })
 
@@ -68,14 +67,14 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
       logId: genesis.logId,
       identity: owner,
       host,
-      domains: genesis.domains,
+      genesis,
       modules: { cas: setupCas, sandbox: new QuickJsSandbox() },
       now,
     })
     await setup.bootFromHost()
     const modRef = `cas:sha256-${await setupCas.put(new TextEncoder().encode(BLOB_TOPIC), [], 'public')}`
     for (const t of topicNames) {
-      expect((await setup.bindTopic({ domain: 'app', topic: t, module: modRef, initialState: { items: [] } })).ok).toBe(true)
+      expect((await setup.bindTopic({ topic: t, module: modRef, initialState: { items: [] } })).ok).toBe(true)
     }
 
     const writer = await LogApplicationSession.open({
@@ -105,11 +104,11 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     expect((await tinyOp.materialized()).outcome).toBe('accepted')
     await settle(writer)
     await tinyOp.finalized()
-    const exported = await writer.session.exportCheckpoint('app')
+    const exported = await writer.session.exportCheckpoint('/')
     expect(exported).not.toBeNull()
     const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.base)).byteLength
     expect(headerBytes).toBeLessThan(2_048)
-    await writer.publishCheckpoint('app')
+    await writer.publishCheckpoint('/')
 
     const expectedRoot = rootOf(writer)
     // Cold reader with focused topic affinity boots from the segmented checkpoint.
@@ -137,7 +136,7 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     await reader.caughtUp()
 
     // Exact cryptographic state root matches WITHOUT hydrating any cold topic!
-    expect(reader.session.checkpointBaseOf('app')).toBeDefined()
+    expect(reader.session.checkpointBaseOf('/')).toBeDefined()
     expect(rootOf(reader)).toEqual(expectedRoot)
 
     // Reading active and tiny topics succeeds without fetching ANY of the 12 cold topic pages.
@@ -183,7 +182,6 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     const genesis = await createLog(host, {
       creator: owner,
       finality: settlement,
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'db'] }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const imports = await seedStandardModules(cas)
@@ -191,14 +189,14 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
       logId: genesis.logId,
       identity: owner,
       host,
-      domains: genesis.domains,
+      genesis,
       modules: { cas, sandbox: new QuickJsSandbox() },
       now,
     })
     await setup.bootFromHost()
     const counterRef = `cas:sha256-${await cas.put(new TextEncoder().encode(BLOB_TOPIC), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module: counterRef, initialState: { items: [] } })).ok).toBe(true)
-    expect((await setup.bindTopic({ domain: 'app', topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'counter', module: counterRef, initialState: { items: [] } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
 
     const sqliteLoad = vi.fn(async () => ({ builtinId: DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']! } as never))
     const { createBuiltinRuntime } = await import('./builtin-providers.js')

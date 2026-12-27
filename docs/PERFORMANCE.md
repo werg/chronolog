@@ -233,8 +233,8 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 37 KB of Chronolog and its worker with 667 KB (gzip). The interpreter of programs
-comes as a session opens, 723 KB with the start. `page-size.check.ts` holds all three to a limit and fails
+A page's tab starts with 37 KB of Chronolog and its worker with 664 KB (gzip). The interpreter of programs
+comes as a session opens, 722 KB with the start. `page-size.check.ts` holds all three to a limit and fails
 when something meant for later is in the first two:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
@@ -246,8 +246,9 @@ when something meant for later is in the first two:
 - **How a log decides beyond a number of voices**: notices, votes in a domain of their own and those who stand by load with the first
   quorum that has any of it (`authority-decides.ts`). A page with none, or with `need: 2`, never asks for it.
 - **Compiling a pinned program**: a page's hooks and verifiers compile through `pinned-wasm-compile.ts`, which comes with the first of them.
-- **Ordering a domain.** What makes the next batch and votes on another's loads with the session's ordering key
-  (`log-session-ordering.ts`). A page without such a key never asks for it.
+- **Ordering a domain.** What takes batches and says what they settle loads before the first entry that gives a domain an order is folded
+  (`log-session-lane.ts`, and `ordered-rules.ts` where somebody orders the rules). What makes the next batch and votes on another's loads with
+  the session's ordering key (`log-session-ordering.ts`). A log where voters close every domain never asks for either.
 - **The server's side of a log** is no part of a page.
 - **What members need who vote and may lie** (43 KB unpacked, and 21 KB of the agreement among them): closings, histories by topic,
   presence and groups load while a session opens whose log's policy asks for them (`log-session-members.ts`).

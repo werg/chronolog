@@ -132,7 +132,7 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester & TypeScr
       const key = generateEpochKey()
       const genesis = await createLog(host, {
         creator: identity, initialGroups: [groupEpoch(group, key)],
-        domains: [{ domain: 'tasks', privacy: { content: { group } }, isDefaultDomain: true, topics: ['tasks'] }],
+        settings: { '/': { readers: { group } } },
       })
       const session = await LogApplicationSession.open({ host, identity, genesis, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       try {

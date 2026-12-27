@@ -20,12 +20,11 @@ async function pageLog(driver: SqliteDriver, topics: Readonly<Record<string, str
   const owner = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(topics) }],
   })
   for (const w of writers) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })
   const open = async (identity: Identity, sqliteDriver: SqliteDriver = driver, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) => {
     const session = await LogSession.open({
-      logId: genesis.logId, identity, host, domains: genesis.domains,
+      logId: genesis.logId, identity, host, genesis,
       modules: { cas, sandbox: track(new QuickJsSandbox({ sqliteDriver })) },
     })
     await session.bootFromHost()
@@ -36,7 +35,7 @@ async function pageLog(driver: SqliteDriver, topics: Readonly<Record<string, str
   const imports = await seedStandardModules(cas)
   for (const [topic, source] of Object.entries(topics)) {
     const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
-    expect((await session.bindTopic({ domain: 'app', topic, module, imports, initialState: null })).ok).toBe(true)
+    expect((await session.bindTopic({ topic, module, imports, initialState: null })).ok).toBe(true)
   }
   await session.syncWithHost()
   return { owner, session, open }
@@ -44,7 +43,7 @@ async function pageLog(driver: SqliteDriver, topics: Readonly<Record<string, str
 
 /** The fold's outcome of every part of a write, as `[status, reason]`. */
 function statusOf(session: LogSession, factId: string, part = 0): readonly [string | undefined, string | null] {
-  const rec = session.getEngine('app').getOutcome(factId, part)
+  const rec = session.getEngine().getOutcome(factId, part)
   return [rec?.status, rec?.reason ?? null]
 }
 
@@ -173,7 +172,7 @@ describe('sqlite-cas.wasm + RLS', () => {
     const late = createLogIdentity()
     const { owner, session, open } = await pageLog(driver, { db: DB_PROGRAM }, [late])
     const write = async (s: LogSession, input: unknown, authorTimeMs: number) => {
-      const res = await s.authorCommand({ domain: 'app', topic: 'db', command: 'run', input, authorTimeMs })
+      const res = await s.authorCommand({ topic: 'db', command: 'run', input, authorTimeMs })
       await s.syncWithHost()
       return res
     }
@@ -184,39 +183,39 @@ describe('sqlite-cas.wasm + RLS', () => {
       const res = await write(session, { action: 'add', id: `item-${String(i).padStart(2, '0')}`, body: `hello world ${i}`, rowid: i, vec: [i * 0.1, 1.0 - i * 0.1] }, t0 + i * 100)
       expect(res.provisionalOutcome?.status).toBe('accepted')
     }
-    const all = await session.query('app', 'db', { kind: 'all' }) as { rows: unknown[][] }
+    const all = await session.query('db', { kind: 'all' }) as { rows: unknown[][] }
     expect(all.rows.length).toBe(10)
     // datetime('now') and datetime('now', 'localtime') are the write's signed author time, in UTC
     expect(all.rows[0]![3]).toBe(utcSeconds(t0 + 100))
     expect(all.rows[0]![4]).toBe(utcSeconds(t0 + 100))
     expect(all.rows[0]![2]).toBe(owner.id)
-    expect(await session.query('app', 'db', { kind: 'fts', q: 'world' })).toMatchObject({ columns: ['id'] })
-    expect((await session.query('app', 'db', { kind: 'vec', q: [0.1, 0.9] }) as { rows: unknown[][] }).rows[0]![0]).toBe(1)
+    expect(await session.query('db', { kind: 'fts', q: 'world' })).toMatchObject({ columns: ['id'] })
+    expect((await session.query('db', { kind: 'vec', q: [0.1, 0.9] }) as { rows: unknown[][] }).rows[0]![0]).toBe(1)
 
     // random() is refused deterministically; changes() and last_insert_rowid() start at [0, 0] on a fresh openDb()
     const rand = await write(session, { action: 'tryRandom' }, t0 + 1_100)
     expect(rand.provisionalOutcome?.status).toBe('rejected')
     expect(statusOf(session, rand.factId)[0]).toBe('rejected')
     await write(session, { action: 'checkChanges' }, t0 + 1_200)
-    expect((session.getEngine('app').getTopicState('db') as { check: number[] }).check).toEqual([0, 0])
+    expect((session.getEngine().getTopicState('db') as { check: number[] }).check).toEqual([0, 0])
 
     // Another author's write dated before ten of them: the owner refolds it into authored order
     const writer = await open(late)
     await writer.syncWithHost()
     await write(writer, { action: 'add', id: 'item-00-late', body: 'arrived late', rowid: 99, vec: [0.5, 0.5] }, t0 + 50)
     await session.syncWithHost()
-    const ids = (await session.query('app', 'db', { kind: 'all' }) as { rows: unknown[][] }).rows.map(r => r[0])
+    const ids = (await session.query('db', { kind: 'all' }) as { rows: unknown[][] }).rows.map(r => r[0])
     expect(ids).toEqual(['item-00-late', ...Array.from({ length: 10 }, (_, i) => `item-${String(i + 1).padStart(2, '0')}`)])
-    const warm = session.getEngine('app')
+    const warm = session.getEngine()
     const warmRoot = (warm.getTopicState('db') as { dbRoot: string }).dbRoot
 
     // A cold replica (fresh CAS, static WebAssembly.Module) folds the same facts to the same dbRoot and state root
     const wasmBytes = readFileSync(resolve(import.meta.dirname, '../wasm/sqlite-cas.wasm'))
     const cold = await open(createLogIdentity(), await createSqliteCasDriver({ wasmModule: new WebAssembly.Module(wasmBytes) }))
     await cold.syncWithHost()
-    expect((cold.getEngine('app').getTopicState('db') as { dbRoot: string }).dbRoot).toBe(warmRoot)
-    expect(stateRootOf(cold.getEngine('app'))).toBe(stateRootOf(warm))
-    expect((await cold.query('app', 'db', { kind: 'all' }) as { rows: unknown[][] }).rows.length).toBe(11)
+    expect((cold.getEngine().getTopicState('db') as { dbRoot: string }).dbRoot).toBe(warmRoot)
+    expect(stateRootOf(cold.getEngine())).toBe(stateRootOf(warm))
+    expect((await cold.query('db', { kind: 'all' }) as { rows: unknown[][] }).rows.length).toBe(11)
   }, 120_000)
 
   it('enforces Postgres-style chronolog/rls write guards, blocks INSERT OR REPLACE bypass & SQL injection, and supports non-admin table creation', async () => {
@@ -229,7 +228,7 @@ describe('sqlite-cas.wasm + RLS', () => {
     const run = async (who: Identity | 'admin', input: unknown) => {
       const s = who === 'admin' ? session : sessions.get(who)!
       await s.syncWithHost()
-      const res = await s.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input, authorTimeMs: at++ })
+      const res = await s.authorCommand({ topic: 'sql', command: 'run', input, authorTimeMs: at++ })
       await s.syncWithHost()
       await session.syncWithHost()
       return statusOf(session, res.factId)[0]
@@ -269,8 +268,8 @@ describe('sqlite-cas.wasm + RLS', () => {
     // 11. But still cannot drop Alice's table
     expect(await run(bob, { action: 'userSql', sql: 'DROP TABLE alice_notes' })).toBe('rejected')
 
-    expect((await session.query('app', 'sql', { sql: 'SELECT id, title FROM tasks' }) as { rows: unknown[][] }).rows).toEqual([['t1', 'Alice task']])
-    expect((await session.query('app', 'sql', { sql: 'SELECT id, body FROM alice_notes' }) as { rows: unknown[][] }).rows).toEqual([['n1', 'collab edit!']])
+    expect((await session.query('sql', { sql: 'SELECT id, title FROM tasks' }) as { rows: unknown[][] }).rows).toEqual([['t1', 'Alice task']])
+    expect((await session.query('sql', { sql: 'SELECT id, body FROM alice_notes' }) as { rows: unknown[][] }).rows).toEqual([['n1', 'collab edit!']])
   }, 120_000)
 
   it('meters SQLite VM steps with the invocation fuel budget (runaway CTEs end as vm:fuel_exhausted)', async () => {
@@ -333,7 +332,7 @@ describe('sqlite-cas.wasm + RLS', () => {
     const { session } = await pageLog(driver, { db: ATOMIC_PROGRAM, other: ATOMIC_PROGRAM })
     let at = Date.now() + 1
     const write = (input: unknown, more: { topic: string; input: unknown }[] = [], fuel?: number) => session.authorCommand({
-      domain: 'app', topic: 'db', command: 'run', input, authorTimeMs: at++,
+      topic: 'db', command: 'run', input, authorTimeMs: at++,
       ...(fuel === undefined ? {} : { fuel }),
       more: more.map(m => ({ ...m, command: 'run' })),
     })
@@ -352,9 +351,9 @@ describe('sqlite-cas.wasm + RLS', () => {
     expect(statusOf(session, refuseSecond.factId, 0)[0]).toBe('rejected')
     expect(statusOf(session, refuseSecond.factId, 1)).toEqual(['rejected', expect.stringContaining('refused_after_write')])
     expect(statusOf(session, after.factId)[0]).toBe('accepted')
-    expect(await session.query('app', 'db', {})).toEqual(['a', 'b'])
-    expect(await session.query('app', 'other', {})).toEqual(['x'])
-    const engine = session.getEngine('app')
+    expect(await session.query('db', {})).toEqual(['a', 'b'])
+    expect(await session.query('other', {})).toEqual(['x'])
+    const engine = session.getEngine()
     expect((engine.getTopicState('db') as { n: number }).n).toBe(2)
     expect((engine.getTopicState('other') as { n: number }).n).toBe(1)
     expect(session.topicLastOp('db')).toBe(after.factId)

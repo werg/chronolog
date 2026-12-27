@@ -16,6 +16,7 @@ import {
   admitPrincipal,
   createAuthorityEntry,
   createLog,
+  domainsOf,
   createLogIdentity,
   generateEpochKey,
   groupEpoch,
@@ -56,10 +57,10 @@ async function teamLog() {
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'acct:owner',
     // Each domain's content is sealed under its own key group, whose epochs the lockboxes carry
-    domains: GROUPS.map((group, i) => ({ domain: `d${i}`, privacy: { content: { group } }, isDefaultDomain: i === 0, topics: [`t${i}`] })),
+    settings: Object.fromEntries(GROUPS.map((group, i) => [i === 0 ? '/' : `d${i}`, { readers: { group } }])),
     initialGroups: [groupEpoch(GROUPS[0], keys.a1), groupEpoch(GROUPS[1], keys.b1)],
   })
-  expect(genesis.domains.map(d => d.privacy.content)).toEqual(GROUPS.map(group => ({ group })))
+  expect(domainsOf(genesis).records.map(d => d.privacy.content)).toEqual(GROUPS.map(group => ({ group })))
   const rotate = createAuthorityEntry({
     logId: genesis.logId, author: owner, authorTimeMs: Date.now(),
     assertions: [{ relation: 'group_epoch', group: GROUPS[0], epoch: epochKeyCommitment(keys.a2), pseudonyms: [] }],

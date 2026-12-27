@@ -32,7 +32,7 @@ async function world(...names: string[]) {
   const identities = names.map(() => createLogIdentity()), [creator] = identities
   const genesis = await createLog(host, {
     creator: creator!, creatorAccountId: names[0]!, createdAtMs: time, finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [host.identity.publicKeyHex],
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['ledger'] }, { domain: 'votes', topics: ['decision/*', 'voices/*/*'] }],
+    settings: { decision: { readers: 'public' } },
   })
   const device = async (i: number, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity: identities[i]!, host, store, syncIntervalMs: 0, now })
@@ -62,7 +62,7 @@ it('goes from named governors to the votes of all members, and from there to a r
   const ledger = await ann.cas.put(utf8('export default { reduce: s => ({ ok: true, state: s }), query: s => s }'), [], 'public')
   await ann.bindTopic({ topic: 'ledger', module: `cas:sha256-${ledger}`, initialState: null, config: { fee: 0 } })
   const standard = { module: (await seedStandardModules(ann.cas))['chronolog/votes']! }
-  await ann.bindTopic({ ...standard, domain: 'votes', ...votesBinding({ need: [1, 2], of: 'voices', least: 3, voteMs: 2 * HOUR }) })
+  await ann.bindTopic({ ...standard, ...votesBinding({ need: [1, 2], of: 'voices', least: 3, voteMs: 2 * HOUR }) })
   await pass()
   const fees = async () => { await Promise.all(all.map(a => a.sync())); return all.map(a => (a.session.authority!.latest().registers.bindingOf('ledger')!.config as { fee: number }).fee) }
   /** What somebody who would change it at once is told to propose. */
@@ -79,7 +79,7 @@ it('goes from named governors to the votes of all members, and from there to a r
   await pass()
 
   // They decide that the members decide. It holds after the notice, and anybody carries it out
-  const members: QuorumConfig = { gated: ['govern'], approvers: '@signed-in', votes: 'votes', noticeMs: HOUR, fallback: ['acct:ann', 'acct:ben', 'acct:cem'] }
+  const members: QuorumConfig = { gated: ['govern'], approvers: '@signed-in', votes: 'decision', noticeMs: HOUR, fallback: ['acct:ann', 'acct:ben', 'acct:cem'] }
   const first = (await ann.setQuorum(members))!
   await pass()
   await expect(dan.endorse(first.proposalId)).rejects.toMatchObject({ code: 'AUTHORITY_UNAUTHORIZED' })
@@ -93,7 +93,7 @@ it('goes from named governors to the votes of all members, and from there to a r
   await pass(HOUR)
   expect(await dan.carryOut(first.proposalId)).toMatchObject({ applied: true })
   await pass()
-  expect(eve.quorum).toMatchObject({ approvers: '@signed-in', votes: 'votes' })
+  expect(eve.quorum).toMatchObject({ approvers: '@signed-in', votes: 'decision' })
 
   // The members decide by the standard program, with voices that stand outside the authority: a fee, and one that is refused
   const size = () => ann.session.authority!.latest().registers.proposals.size, before = eve.session.authority!.latest().timeMs

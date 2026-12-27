@@ -49,7 +49,6 @@ async function openMultiTopicSession() {
   const genesis = await createLog(host, {
     creator: owner,
     creatorAccountId: 'alice',
-    domains: [{ domain: 'work', isDefaultDomain: true, topics: ['alpha', 'beta', 'gamma'] }],
   })
   const setupStore = new MemoryBytesStore()
   const setupCas = new ContentAddressedStore({ store: setupStore })
@@ -61,12 +60,12 @@ async function openMultiTopicSession() {
     logId: genesis.logId,
     identity: owner,
     host,
-    domains: genesis.domains,
+    genesis,
     modules: { cas: setupCas, sandbox },
   })
   await setup.bootFromHost()
   for (const topic of ['alpha', 'beta', 'gamma']) {
-    expect((await setup.bindTopic({ domain: 'work', topic, module: modRef, initialState: { seed: topic } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic, module: modRef, initialState: { seed: topic } })).ok).toBe(true)
   }
   const appStore = new MemoryBytesStore()
   const app = await LogApplicationSession.open({
@@ -216,7 +215,7 @@ describe('log-owner MessagePort IPC optimizations', () => {
     expect(await remote.previews.read(latestPreview!)).toEqual(previewBytes)
 
     // 5. branch.exportCas: transfers exported CAS node buffers without detaching sender's CAS cache
-    const branch = await remote.branch({ domain: 'work', scratchpad: true, follow: false })
+    const branch = await remote.branch({ scratchpad: true, follow: false })
     cleanups.push(() => branch.close())
     serverSpy.posts.length = 0
     const exportedNodes = await branch.exportCas([`cas:sha256-${previewHash}`])

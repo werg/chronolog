@@ -17,15 +17,15 @@ export async function tallyPage(sealed = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['tally'], ...(sealed ? { privacy: { content: { group: GROUP } } } : {}) }],
+    settings: { '/': { ...(sealed ? { readers: { group: GROUP } } : {}) } },
     ...(sealed ? { initialGroups: [groupEpoch(GROUP, key)] } : {}),
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: voter.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   if (sealed) setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
-  expect((await setup.bindTopic({ domain: 'app', topic: 'tally', module: `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`, initialState: {} })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'tally', module: `cas:sha256-${await cas.put(new TextEncoder().encode(TALLY), [], 'public')}`, initialState: {} })).ok).toBe(true)
   await setup.close()
   const open = async (identity: LogPrincipalIdentity, checkAfterMs = 0, store: BytesStore = new MemoryBytesStore(), options: Partial<OpenLogApplicationOptions> = {}) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store, now, syncIntervalMs: 0, ...options, checkpoints: { publishEvery: 0, checkAfterMs, ...options.checkpoints } })
@@ -50,11 +50,11 @@ export async function tallyPage(sealed = false) {
   }
   /** The owner's device signs a state in which the votes are `tally`, and publishes it as a checkpoint. */
   const publishLie = async (owner: LogApplicationSession, tally: Readonly<Record<string, number>>) => {
-    const lie = await lyingAbout((await owner.session.exportCheckpoint('app'))!, 'tally', tally), bytes = encodeCheckpointBundle(lie)
+    const lie = await lyingAbout((await owner.session.exportCheckpoint('/'))!, 'tally', tally), bytes = encodeCheckpointBundle(lie)
     const ref = await owner.content.put(bytes, { visibility: 'public' }) as { hash: string }
     await owner.session.publishContent([ref.hash])
     for (const part of lie.first) { const { bytes: of, links } = decodeCasNode(part); await owner.cas.put(of, links, 'public') }
-    await owner.session.publishState('app', lie.base.state!.hash)
+    await owner.session.publishState('/', lie.base.state!.hash)
     expect(await owner.session.publishCheckpoint(lie, { roots: [ref.hash], refs: [ref] })).not.toBeNull()
     return lie.base.stateRoot
   }

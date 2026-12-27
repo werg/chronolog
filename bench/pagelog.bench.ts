@@ -115,13 +115,12 @@ async function pageLog() {
     // prefix, so the cold reader's checkpoint needs the writes final. The window outlasts a 256-write
     // batch under load: a fact uploaded after an anchor past its time is refused as late
     finality: notaryPolicy((await host.info()).voterId, { quietMs: 120_000, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
-  const bound = await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })
+  const bound = await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })
   if (!bound.ok) throw new Error('bind failed')
   // Every call the service answers, timed on the service side
   const serviceMs: Record<string, number[]> = {}
@@ -185,7 +184,7 @@ async function benchColdReader(n: number) {
   await writer.sync()
   const authorMs = performance.now() - tw
   // Final, then the owner device publishes the checkpoint on its next sync
-  await writer.whenFinal('app')
+  await writer.whenFinal()
   await writer.sync()
   try {
     const modes: Record<string, unknown> = {}
@@ -277,7 +276,7 @@ async function coldRead(host: ReturnType<typeof openLogServiceHost>, genesis: Aw
   }
   const state = await reader.query<{ n: number }>('counter', null)
   const counters = perfCounters()
-  const base = reader.session.checkpointBaseOf('app')
+  const base = reader.session.checkpointBaseOf('/')
   const notes = [...reader.checkpointNotes]
   await reader.close()
   if (state?.n !== n) throw new Error(`reader state ${state?.n} != ${n}`)

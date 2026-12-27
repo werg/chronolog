@@ -215,7 +215,7 @@ it('gives a job through a link only what it may reach by name', async () => {
 it('keeps the links of a job on the drive from step to step, for every device', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'npm', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+    finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'npm',
   })
   const open = async (who: typeof identity) => {
     const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
@@ -235,8 +235,8 @@ it('keeps the links of a job on the drive from step to step, for every device', 
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...LIMITS,
     program: await putWasmContinuationProgram(app.cas, await compileWasmContinuation(program(steps), { allowWasi: true, residency: true, maxMemoryBytes: LIMITS.maxMemoryBytes, stackMemoryBytes: 64 * 1024 }), 'public'),
   })
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await app.sync()
   const submit = async (command: string, args: JsonValue, topic = 'procs') => {
     const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }], attest: true })

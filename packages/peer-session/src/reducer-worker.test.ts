@@ -1,7 +1,10 @@
 import { utf8 } from '@chronolog/canonical'
-import { topicView } from '@chronolog/kernel'
+import { lazyRecord, topicView } from '@chronolog/kernel'
+import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it } from 'vitest'
+import { createSqliteCasDriver } from 'chronolog-db'
+import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { createSourceReducerHost } from './test-reducer-host.js'
 
 it('sends a worker the topics a call reads, however many there are', async () => {
@@ -63,4 +66,39 @@ it('runs a query in a worker though the log has other domains, and in process on
     expect([await ask('vault'), await ask('nowhere')]).toEqual(['DOMAIN_READ_FORBIDDEN:vault', 'UNKNOWN_DOMAIN:nowhere'])
     expect([await ask('plain'), calls()]).toEqual([[1, 'function'], [5, 3]])
   } finally { sandbox.dispose(); await host.close() }
+}, 60_000)
+
+it('answers what somebody may do as in process: the author\'s words come with a call, others\' are asked for, and everybody\'s where a call asks about many', async () => {
+  const sqliteDriver = await createSqliteCasDriver(), builtins = { ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:sqlite': sqliteDriver.builtinId }
+  const host = createSourceReducerHost({ maxWorkers: 1 }), sandbox = host.sandbox({ sqliteDriver }), alone = new QuickJsSandbox({ sqliteDriver })
+  try {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const ref = 'cas:sha256-' + await cas.put(utf8(`import { openDb } from 'chronolog:sqlite'
+    export default { reduce(state, tx, ctx) {
+      if (state === 'sql') return { ok: true, state: openDb(null).query("SELECT chronolog_can('writer', ?)", tx.payload).rows[0][0] }
+      return { ok: true, state: [tx.author, ...tx.payload].map(who => { try { return ctx.can('writer', who) } catch (error) { return error.message } }) }
+    } }`), [], 'public')
+    const people = Array.from({ length: 5_000 }, (_, i) => `p${i}`), may = (who: string) => Number(who.slice(1)) % 2 === 0
+    const call = async (on: Pick<QuickJsSandbox, 'invoke'>, author: string, names: readonly string[], state: string | null = null) => {
+      const made = new Set<string>()
+      const reply = await on.invoke({
+        imports: { 'app/asks': ref }, builtins, moduleSpecifier: 'app/asks', exportName: 'default',
+        method: 'reduce', logId: 'aa'.repeat(32), state, payload: names, topics: {},
+        tx: { author, opId: 'bb'.repeat(32), operationId: 'op', authorTimestampMs: 1 },
+        authorityGrants: lazyRecord({ has: who => people.includes(who) && may(who), names: () => people.filter(may), get: who => { made.add(who); return ['writer'] } }),
+        cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
+      })
+      return { reply, made: made.size }
+    }
+    await expect.poll(() => host.workersReady, { timeout: 30_000 }).toBe(true)
+    const many = [...people.slice(0, 40), 'nobody', 'constructor']
+    for (const [author, names, made] of [['p2', [], 1], ['p1', ['p2', 'p3', 'p1', 'constructor'], 1], ['p4', many, 2_500]] as const) {
+      const [there, here] = [await call(sandbox, author, names), await call(alone, author, names)]
+      expect(there.reply).toEqual(here.reply)
+      expect(there.reply).toMatchObject({ ok: true, value: { state: [may(author), ...names.map(who => /^p\d/u.test(who) && may(who))] } })
+      expect(there.made).toBe(made)
+    }
+    for (const [who, held] of [['p2', 1], ['p3', 0]] as const) expect(await call(sandbox, 'p1', [who], 'sql')).toMatchObject({ reply: { ok: true, value: { state: held } }, made: held })
+    expect(host.poolStats()).toMatchObject({ workerCalls: 5, inProcessCalls: 0 })
+  } finally { sandbox.dispose(); alone.dispose(); await host.close() }
 }, 60_000)

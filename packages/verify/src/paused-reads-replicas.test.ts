@@ -42,7 +42,7 @@ function faulty(store: BytesStore) {
 async function log(context: TestContext, names: string) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs'] }] })
+    creator: identity, creatorAccountId: 'owner' })
   const withheld = new Set<string>()
   const from = new Proxy(host, {
     get(target, key) {
@@ -130,7 +130,7 @@ describe.each(['pauses', 'starts again'] as const)('a device whose step %s for c
     withheld.add(lost)
     const app = await open('execute', device.store)
     await app.sync().catch(() => {})
-    await vi.waitFor(() => { expect(app.session.interruptedFolds.get('os')).toMatchObject({ reason: 'missing-content', missing: [lost] }) }, { timeout: 20_000, interval: 20 })
+    await vi.waitFor(() => { expect(app.session.interruptedFolds.get('/')).toMatchObject({ reason: 'missing-content', missing: [lost] }) }, { timeout: 20_000, interval: 20 })
     expectStops(which)
     // It was started, and has not taken the input it reads after
     expect(await processOf(app, 'second')).toMatchObject({ status: 'waiting', step: 1, stdout: '' })

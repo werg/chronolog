@@ -28,7 +28,7 @@ it('is not sealed or sent again because the key changed, and whoever comes later
   await p.settle(p.a, app)
   const parts = new Set<string>()
   const publish = async (from: LogApplicationSession) => {
-    for (const { bundle } of await from.publishCheckpoint('os')) for (const root of bundle!.roots) for (const part of [root, ...decodeCasNode((await from.cas.getRaw(root, 'public'))!).links]) parts.add(part)
+    for (const { bundle } of await from.publishCheckpoint('/')) for (const root of bundle!.roots) for (const part of [root, ...decodeCasNode((await from.cas.getRaw(root, 'public'))!).links]) parts.add(part)
   }
   await publish(p.a)
   await p.rotate(2, p.a, app)
@@ -56,7 +56,7 @@ it('is never named to the service as what it is', async () => {
   await app.simulate({ updates: [{ topic: 'tool', command: 'run', input: {} }] })
   await p.run(app)
   await p.settle(p.a, app)
-  await app.publishCheckpoint('os')
+  await app.publishCheckpoint('/')
   const other = await p.open(p.member, 1, TRUST, {}, host)
   await caught(other)
   await other.session.fetchContent([await lastTree(other)])
@@ -72,7 +72,7 @@ it('comes a level with each request, however many files there are', async () => 
   const p = await page(EXECUTE, [fills('/src/f', 200, 40)])
   await p.run(p.a)
   await p.settle(p.a)
-  await p.a.publishCheckpoint('os')
+  await p.a.publishCheckpoint('/')
   const other = await p.open(p.member)
   await caught(other)
   const tree = await lastTree(other), asked = vi.spyOn(p.host, 'getContent')
@@ -193,19 +193,19 @@ it('a run in a private domain that waits for a drive file never asks the service
   const { host, said } = watched(p.host)
   await p.run(p.a)
   await p.settle(p.a)
-  await p.a.publishCheckpoint('os')
-  const vfs = p.a.session.getEngine('os').getTopicState('vfs') as { readonly treeRoot?: string } | undefined
+  await p.a.publishCheckpoint('/')
+  const vfs = p.a.session.getEngine().getTopicState('vfs') as { readonly treeRoot?: string } | undefined
   const driveNodes = vfs?.treeRoot ? [...await p.a.cas.reachable([vfs.treeRoot.slice('cas:sha256-'.length)])] : []
   expect(driveNodes.length).toBeGreaterThan(0)
   // Second run executes on a cold replica that starts from the checkpoint and lacks the private drive file
   await p.run(p.a, { program: 1 })
   await p.settle(p.a)
-  const expected = stateRootOf(p.a.session.getEngine('os'))
+  const expected = stateRootOf(p.a.session.getEngine())
   clearPureWasiProcV3Memo()
   resetPerfCounters()
   const other = await p.open(p.member, 1, EXECUTE, {}, host)
   await caught(other)
-  expect(stateRootOf(other.session.getEngine('os'))).toBe(expected)
+  expect(stateRootOf(other.session.getEngine())).toBe(expected)
   expect(perfCounters()['wasi-proc-v3.fault-fetch']).toBeGreaterThanOrEqual(1)
   for (const name of driveNodes) {
     for (const word of [name, Buffer.from(hexToBytes(name)).toString('latin1')]) expect(said.some(one => one.includes(word)), name).toBe(false)
@@ -220,13 +220,13 @@ it('a bare LogSession without a private content bridge reports host-fault instea
   clearPureWasiProcV3Memo()
   const store = new MemoryBytesStore(), sandbox = new QuickJsSandbox({ builtins: createBuiltinRuntime() })
   const bare = await LogSession.open({
-    logId: p.genesis.logId, genesis: p.genesis, identity: p.member, host: p.host, domains: p.genesis.domains, store,
+    logId: p.genesis.logId, genesis: p.genesis, identity: p.member, host: p.host, store,
     modules: { cas: new ContentAddressedStore({ store }), sandbox, derive: EXECUTE },
   })
   onTestFinished(async () => { await bare.close(); sandbox.dispose() })
   bare.setGroupKey(GROUP, KEYS[0]!)
   await bare.syncWithHost()
-  const branch = await bare.openBranch('os', { isolateCas: true })
+  const branch = await bare.openBranch('/', { isolateCas: true })
   try {
     await expect(branch.simulate([{ topic: 'tool', command: 'run', input: {} }])).rejects.toThrow('PRIVATE_CONTENT_UNAVAILABLE')
   } finally {

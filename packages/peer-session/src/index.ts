@@ -10,7 +10,6 @@ export * from './device.js'
 export * from '@chronolog/authority'
 // The fact kernel, Prolly trees and Datalog, from this one entry (the portable authority codec carries none of them).
 export * from '@chronolog/prolly'
-export * from '@chronolog/datalog'
 export * from '@chronolog/kernel'
 
 /**
@@ -213,7 +212,10 @@ export { signRight, type NamedRight } from './shown-rights.js'
 export { applySigners, genesisSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
 export type { GivenUp } from './contact-clock.js'
-export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
+export type { HeaderCheck, SequenceConflict, SequenceWait } from './sequence-runtime.js'
+import type { checkSequenceHeader as checkHeader } from './sequence-runtime.js'
+/** Whether a proof certifies a batch's header, from these bytes alone (docs/SOVEREIGN_DOMAINS.md §7). */
+export const checkSequenceHeader = async (...args: Parameters<typeof checkHeader>): ReturnType<typeof checkHeader> => (await import('./sequence-runtime.js')).checkSequenceHeader(...args)
 export {
   DEFAULT_MAX_ZK_PROOF_BYTES, DEFAULT_OPTIMISTIC_TIMING, MAX_ZK_PROOF_BYTES, OPTIMISTIC_FINALITY_PROFILE, PQ_STARK_PROOF_SYSTEMS, ZK_VALIDITY_FINALITY_PROFILE,
   OptimisticFinalityVerifier, ZkValidityFinalityVerifier, isOptimisticPolicy, isSovereignFinalityPolicy, isZkValidityPolicy,
@@ -234,7 +236,7 @@ export {
   type SeatTabLockResult, type StrictIdbDatabaseLike, type StrictIdbFactoryLike, type StrictIdbObjectStoreLike, type StrictIdbOpenRequestLike,
   type StrictIdbRequestLike, type StrictIdbTransactionLike,
 } from './browser-seat.js'
-// How an authority fact names a policy (`domain_finality`'s `verifier`)
+// How an authority fact names a policy (the `order` of `settings`)
 export { finalityBinding } from './domain-records.js'
 // The votes of this device's key on a domain, one chain
 

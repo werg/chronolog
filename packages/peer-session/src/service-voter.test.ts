@@ -18,13 +18,12 @@ async function page(options: { readonly store?: BytesStore; readonly voteStore?:
   const host = { ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (current[m] as (...a: unknown[]) => unknown).apply(current, args)])), address: current.address } as unknown as LogServiceApi
   const genesis = await createLog(current, {
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(identity.id, { quietMs: SLACK, intervalMs: 0 }), signers: { proofs: { [passkey.id]: 'passkey' } },
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }],
   })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: current, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: current, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(utf8('export default { reduce(s) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'), [], 'public')
   await setup.publishContent([root])
-  await setup.bindTopic({ domain: 'app', topic: 't', module: `cas:sha256-${root}`, initialState: 0 })
+  await setup.bindTopic({ topic: 't', module: `cas:sha256-${root}`, initialState: 0 })
   await setup.close()
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
   onTestFinished(() => app.close())
@@ -37,8 +36,8 @@ async function page(options: { readonly store?: BytesStore; readonly voteStore?:
     await app.sync()
     return given
   }
-  const status = (id: string) => app.session.factStatus('app', id)
-  const votes = (key = identity.publicKeyHex) => votesBy(app.session, 'app', key)
+  const status = (id: string) => app.session.factStatus('/', id)
+  const votes = (key = identity.publicKeyHex) => votesBy(app.session, '/', key)
   return { clock, identity, owner, passkey, genesis, app, service, write, pass, status, votes, use: (next: LogService) => { current = next }, remove: () => current.deleteLog(signHostRequest({ to: current.address, action: 'delete_log', logId: genesis.logId, body: {}, issuedAtMs: now(), signer: owner })) }
 }
 
@@ -53,7 +52,7 @@ it('a log that came back complete goes on under the same key, as the notes kept 
   expect((await p.pass()).length).toBeGreaterThan(0)
   await p.pass()
   expect(p.status(next)).toBe('final')
-  expect([follows(p.votes()), p.app.session.finality('app').forks, p.app.signersWaiting()]).toEqual([true, [], []])
+  expect([follows(p.votes()), p.app.session.finality().forks, p.app.signersWaiting()]).toEqual([true, [], []])
 })
 
 it('one that deleted the log and gets it back complete goes on too, by the notes beside it', async () => {
@@ -89,10 +88,10 @@ it('one that lost its votes signs no other, asks for a key in its place, and tha
   expect((await p.pass()).length).toBeGreaterThan(0)
   for (let i = 0; i < 2; i++) await p.pass()
   expect(p.votes().map(v => v.id)).toEqual(before)
-  const its = p.app.session.votesOn('app').filter(v => bytesToHex(v.head.by) === next)
+  const its = p.app.session.votesOn('/').filter(v => bytesToHex(v.head.by) === next)
   expect(its.length).toBeGreaterThan(0)
   expect(follows(its)).toBe(true)
-  expect(p.app.session.finality('app').forks).toEqual([])
+  expect(p.app.session.finality().forks).toEqual([])
 })
 
 it('a vote that was written down and did not get into the store goes out first, as it was', async () => {
@@ -123,10 +122,10 @@ it('a store set back behind what it signed is noticed by the notes, and by an ol
     await p.pass()
     const lost = p.votes().at(-1)!, service = p.service({ store: old, ...voteStore })
     p.use(service)
-    if (!elsewhere) await service.submitEntries(p.genesis.logId, { domain: votesDomain('app'), items: p.app.session.peerVotes('app', [lost.copy]).map(entry => ({ entry, keys: [] })) })
+    if (!elsewhere) await service.submitEntries(p.genesis.logId, { domain: votesDomain('/'), items: p.app.session.peerVotes('/', [lost.copy]).map(entry => ({ entry, keys: [] })) })
     expect(await service.vote(p.genesis.logId)).toEqual([])
     await p.app.sync()
-    expect([p.app.signersWaiting().length + p.app.whoSigns().step.number, p.app.session.finality('app').forks, p.app.session.finality(AUTHORITY_DOMAIN).forks]).toEqual([1, [], []])
+    expect([p.app.signersWaiting().length + p.app.whoSigns().step.number, p.app.session.finality().forks, p.app.session.finality(AUTHORITY_DOMAIN).forks]).toEqual([1, [], []])
   }
 })
 

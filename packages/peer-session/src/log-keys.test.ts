@@ -63,7 +63,6 @@ describe('the keys a log keeps by their ids', () => {
 })
 
 const quickFinality = (service: LogService) => notaryPolicy(service.info().voterId, { quietMs: 1_000, intervalMs: 0 })
-const PRIVATE = [{ domain: 'notes', privacy: { content: { group: 'c'.repeat(64) } }, isDefaultDomain: true, topics: ['notes'] }]
 
 describe('asking the service for keys', () => {
   it('gives those it has to whoever may read who is on the log', async () => {
@@ -93,7 +92,7 @@ describe('asking the service for keys', () => {
 
   it('answers a request signed by a reader, and none signed by somebody else', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), [owner, stranger] = [createLogIdentity(), createLogIdentity()]
-    const { logId } = await createLog(host, { creator: owner, domains: PRIVATE })
+    const { logId } = await createLog(host, { creator: owner, settings: { '/': { readers: { group: 'c'.repeat(64) } } } })
     const by = (signer: typeof owner) => ({ reader: signHostRequest({ action: 'read', to: host.address, logId, body: null, issuedAtMs: Date.now(), signer }) })
     expect(await host.keys(logId, [owner.id], by(owner))).toHaveLength(1)
     await expect(host.keys(logId, [owner.id], by(stranger))).rejects.toThrow('PULL_UNAUTHORIZED')

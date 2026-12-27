@@ -1,4 +1,4 @@
-# Writes headers.json, from the repository's root: `python3 -I test/fixtures/sequence/headers.py`.
+# Writes headers.json and rules-age.json, from the repository's root: `python3 -I test/fixtures/sequence/headers.py`.
 # Shares no code with the TypeScript and Rust encoders: struct, hashlib and the BLAKE3 below only.
 import hashlib, struct, json
 H=lambda *p: hashlib.sha256(b''.join(p)).digest()
@@ -64,3 +64,19 @@ for name,(h,prev,at,au),step,progs,ids,app in [
   batch=dict(height=h,prev=prev,step=dict(number=step[0],hash=step[1]),atMs=at,authorityMs=au,programs=progs,ids=ids,**({} if app is None else {'stateBefore':app}))
   out.append(dict(name=name,logId=log,domain=domain,batch=batch,idsRoot=root.hex(),header=hdr.hex(),digest=H(b'chronolog/sequence-header/v2',seq,hdr).hex()))
 with open('test/fixtures/sequence/headers.json','w') as f: json.dump(out,f,indent=2); f.write('\n')
+
+# How old the rules can be that a batch goes by. `context` is what the verifier is told, up to its members: windowMs, then rulesMs
+none=-2**63; ages=[]
+for name,window,rules,at,authority,count,stands in [
+  ('as old as the window, where nothing else is said',600_000,None,1_000_000,400_000,1,True),
+  ('older than that',600_000,None,1_000_000,399_999,1,False),
+  ('a branch that waits longer for the rules than for a late entry',600_000,86_400_000,86_401_000,1_000,1,True),
+  ('and no longer',600_000,86_400_000,86_401_000,999,1,False),
+  ('a branch that lets late entries in for longer than old rules',600_000,60_000,1_000_000,940_000,1,True),
+  ('but no older rules',600_000,60_000,1_000_000,939_999,1,False),
+  ('a batch without entries goes by rules of any age',600_000,60_000,1_000_000,0,0,True),
+]:
+  said=window if rules is None else rules
+  context=b'\0\0'+seq+struct.pack('<I',0)+bytes(32)+struct.pack('<qqq',0,window,said)+bytes(8)+H(b'chronolog/sequence-genesis/v1',seq)+struct.pack('<qqqI',none,none,none,0)
+  ages.append(dict(name=name,logId=log,domain=domain,windowMs=window,**({} if rules is None else {'rulesMs':rules}),atMs=at,authorityMs=authority,count=count,stands=stands,context=context.hex()))
+with open('test/fixtures/sequence/rules-age.json','w') as f: json.dump(ages,f,indent=2); f.write('\n')

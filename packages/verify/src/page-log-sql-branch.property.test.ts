@@ -44,14 +44,13 @@ async function sqlLog() {
   const genesis = await createLog(host, {
     creator: owner,
     finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['db'] }],
   })
   const store = new MemoryBytesStore()
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
     modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const imports = await seedStandardModules(new ContentAddressedStore({ store }))
-  expect((await setup.bindTopic({ domain: 'app', topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()

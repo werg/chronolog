@@ -34,13 +34,13 @@ describe('a log whose voters are enough for two groups', () => {
     const settles = (more: object): SettlementPolicy => ({ signers: { keys: k.map(x => x.id), present: { oneLiarIn: 16, groups: 2 } }, ...more })
     const { genesis, entries: first } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t - 1_000, finality: settles({}),
-      domains: [{ domain: 'notes', isDefaultDomain: true, topics: TOPICS, finality: settles({ settles: 'topics' }) }],
+      settings: { '/': { order: settles({ settles: 'topics' }) } },
       initialAuthority: [{ relation: 'role', name: 'voter', label: 'Voter', caps: ['read', 'write', 'anchor'] }],
     })
     const admitted = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t - 500, assertions: k.flatMap((x, i) => admitAs(x.publicKeyHex, 'voter', `person-${i}`)) })
     const sessions = await Promise.all(k.map(identity => LogSession.open({
-      logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST], store: new MemoryBytesStore(), now: clock.now, after: clock.after, engine: loadCommitteeEngine,
-      initialBindings: TOPICS.map(topic => ({ domain: 'notes', topic, programHash: LIST.hash, initialState: [] })),
+      logId: genesis.logId, genesis, identity, programs: [LIST], store: new MemoryBytesStore(), now: clock.now, after: clock.after, engine: loadCommitteeEngine,
+      initialBindings: TOPICS.map(topic => ({ topic, programHash: LIST.hash, initialState: [] })),
     })))
     for (const s of sessions) await give(s, AUTHORITY_DOMAIN, [...first, admitted])
     /** From one to the next, and back. */
@@ -69,16 +69,16 @@ describe('a log whose voters are enough for two groups', () => {
     clock.t = NEXT + LAST * HOUR + 60_000
     /** Each of `who` writes in a topic of its own, all at once: how long it took until all of them were in, and lasted, and in how many votes and bytes. */
     const writes = async (who: readonly LogSession[]) => {
-      const written: { readonly topic: string; readonly id: string }[] = [], fromMs = clock.t, held = who[0]!.votesOn('notes').length
-      for (const [i, topic] of TOPICS.entries()) written.push({ topic, id: (await who[i]!.authorCommand({ domain: 'notes', topic, command: 'add', input: topic })).factId })
+      const written: { readonly topic: string; readonly id: string }[] = [], fromMs = clock.t, held = who[0]!.votesOn('/').length
+      for (const [i, topic] of TOPICS.entries()) written.push({ topic, id: (await who[i]!.authorCommand({ topic, command: 'add', input: topic })).factId })
       await gossip(who)
       const until = async (done: (s: LogSession, id: string) => boolean, stepMs: number, most: number) => {
         for (let i = 0; i < most && !who.every(s => written.every(({ id }) => done(s, id))); i++) await run(clock.t + stepMs, stepMs, who)
         expect(who.map(s => written.map(({ id }) => done(s, id)))).toEqual(who.map(() => written.map(() => true)))
         return clock.t - fromMs
       }
-      const inMs = await until((s, id) => s.factStatus('notes', id) === 'accepted', 100, 1_000), votes = who[0]!.votesOn('notes').length - held
-      return { inMs, votes, lastsMs: await until((s, id) => s.lasts('notes', id), 1_000, 200) }
+      const inMs = await until((s, id) => s.factStatus('/', id) === 'accepted', 100, 1_000), votes = who[0]!.votesOn('/').length - held
+      return { inMs, votes, lastsMs: await until((s, id) => s.lasts('/', id), 1_000, 200) }
     }
     const all = await writes(sessions)
     // Who named something in a topic belongs to the group that decides it
@@ -86,7 +86,7 @@ describe('a log whose voters are enough for two groups', () => {
     const groups = groupsOf({ from, untilMs: from + HOUR - 1, policy }, drawn.seed, drawn.groups.map(g => ({ ...g, from }))), named = new Map<string, Set<string>>()
     expect(groups.all.flatMap(g => g.voters.signers).sort()).toEqual(k.map(x => x.id).sort())
     expect(groups.all).toHaveLength(2)
-    for (const vote of sessions[0]!.votesOn('notes')) for (const { topic } of said(vote).places ?? []) named.set(topic, (named.get(topic) ?? new Set()).add(vote.by))
+    for (const vote of sessions[0]!.votesOn('/')) for (const { topic } of said(vote).places ?? []) named.set(topic, (named.get(topic) ?? new Set()).add(vote.by))
     expect([...named.keys()].sort()).toEqual(TOPICS)
     for (const [topic, who] of named) expect([...who].filter(by => !groups.of(topic).voters.signers.includes(by as never))).toEqual([])
     // One of the larger group falls asleep after it has answered: the others are enough for one exchange still

@@ -17,13 +17,13 @@ const reduces = () => perfCounters()['vm.reduce'] ?? 0
 async function page(programs: Readonly<Record<string, string>> = { notes: LIST }) {
   const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), second = createLogIdentity(), writer = createLogIdentity()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(programs) }] })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, signers: { roots: { keys: [owner.id, second.id], quorum: 'any' } }, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }) })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: second.publicKeyHex, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
-  for (const [topic, source] of Object.entries(programs)) expect((await setup.bindTopic({ domain: 'app', topic, module: `cas:sha256-${await cas.put(utf8(source), [], 'public')}`, initialState: null })).ok).toBe(true)
+  for (const [topic, source] of Object.entries(programs)) expect((await setup.bindTopic({ topic, module: `cas:sha256-${await cas.put(utf8(source), [], 'public')}`, initialState: null })).ok).toBe(true)
   // Behind the bindings, which come one after another
   clock.t += 100
   const open = (identity = createLogIdentity()) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
@@ -35,7 +35,7 @@ async function page(programs: Readonly<Record<string, string>> = { notes: LIST }
     await host.vote()
     for (const app of apps) await app.sync()
   }
-  const published = async () => Promise.all([AUTHORITY_DOMAIN, 'app'].map(async domain => (await host.getLatestCheckpoint(genesis.logId, domain))?.throughMs))
+  const published = async () => Promise.all([AUTHORITY_DOMAIN, '/'].map(async domain => (await host.getLatestCheckpoint(genesis.logId, domain))?.throughMs))
   return { clock, host, genesis, owner, second, writer, open, settle, published }
 }
 
@@ -63,13 +63,13 @@ it('a few entries are published once nothing more settles, and a new device fold
   await n.caughtUp()
   expect(await n.query('notes', null)).toEqual([0, 1, 2, 3])
   expect(reduces() - reduced).toBe(0)
-  expect(n.session.checkpointBaseOf('app')?.entryCount).toBe(4)
+  expect(n.session.checkpointBaseOf('/')?.entryCount).toBe(4)
   expect(n.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
   // Quiet stays quiet
   for (let i = 0; i < 4; i++) { clock.t += DEFAULT_CHECKPOINT_QUIET_MS; await a.sync() }
   expect(await published()).toEqual(first)
   // Nothing under a root changes by time alone
-  const root = async () => (await a.session.exportCheckpoint('app'))!.base.stateRoot, before = await root()
+  const root = async () => (await a.session.exportCheckpoint('/'))!.base.stateRoot, before = await root()
   clock.t += 100 * 86_400_000
   await settle(a)
   expect(await root()).toBe(before)
@@ -133,14 +133,14 @@ it.each([['names what a page asks', [{ topic: 'other', input: { of: ['n7'] } }],
     expect(await (await a.write(topic, 'add', topic)).materialized()).toMatchObject({ outcome: 'accepted' })
   }
   await settle(a)
-  const bundle = (await a.session.exportCheckpoint('app', { firstQueries }))!
+  const bundle = (await a.session.exportCheckpoint('/', { firstQueries }))!
   expect(bundle.count).toBe(7)
   expect(bundle.picture).toEqual(helps ? {
-    format: 'chronolog-picture/v1', logId: genesis.logId, domain: 'app', root: bundle.base.stateRoot, throughMs: bundle.base.throughMs, without: [],
+    format: 'chronolog-picture/v1', logId: genesis.logId, domain: '/', root: bundle.base.stateRoot, throughMs: bundle.base.throughMs, without: [],
     answers: [{ topic: 'other', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, value: ['note 7 other'], lastOpId: expect.stringMatching(/^[0-9a-f]{64}$/u) as string }],
   } : null)
   expect(bundle.gaps).toEqual(helps ? [] : [{ topic: 'wanted', code: 'QUERY_FAILED' }])
-  await a.publishCheckpoint('app')
+  await a.publishCheckpoint('/')
   const content = vi.spyOn(host, 'getContent'), n = await open()
   await n.caughtUp()
   content.mockClear()
@@ -157,7 +157,7 @@ it('publishing loads no topic that nobody looked at, and whoever starts from it 
   const a = await open(owner)
   await a.write('big', 'fill', 'first')
   await settle(a)
-  await a.publishCheckpoint('app')
+  await a.publishCheckpoint('/')
 
   const b = await open(second)
   await b.caughtUp()
@@ -165,16 +165,16 @@ it('publishing loads no topic that nobody looked at, and whoever starts from it 
   await settle(b)
   await settle(b)
   const asked = vi.spyOn(host, 'getContent')
-  expect(await b.publishCheckpoint('app')).toHaveLength(1)
+  expect(await b.publishCheckpoint('/')).toHaveLength(1)
   expect(asked).not.toHaveBeenCalled()
-  expect(b.session.getEngine('app').rows().states.raw('big')).toMatchObject({ resident: false })
+  expect(b.session.getEngine().rows().states.raw('big')).toMatchObject({ resident: false })
   await settle(a)
 
   const n = await open()
   await n.caughtUp()
-  expect(n.session.checkpointBaseOf('app')?.entryCount).toBe(2)
+  expect(n.session.checkpointBaseOf('/')?.entryCount).toBe(2)
   expect(await n.query('notes', null)).toEqual(['from b'])
   expect(await n.query('big', null)).toEqual(await a.query('big', null))
-  expect(stateRootOf(n.session.getEngine('app'))).toBe(stateRootOf(a.session.getEngine('app')))
+  expect(stateRootOf(n.session.getEngine())).toBe(stateRootOf(a.session.getEngine()))
   for (const app of [a, b, n]) await app.close()
 }, 120_000)

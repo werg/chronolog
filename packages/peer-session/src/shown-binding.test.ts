@@ -16,7 +16,6 @@ async function page() {
   const owner = createLogIdentity(), service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 100, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes', 'tasks', 'other'] }],
   })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   open.push(app)
@@ -39,10 +38,10 @@ const refusal = (said: ShownBinding, expect: ExpectedBinding): string => { try {
 describe('a binding shown outside its log', () => {
   it('names the program with its configuration, for each topic that was bound with it', async () => {
     const { log, app, module, shows } = await page(), one = await module(1)
-    expect(await app.session.bindTopic({ domain: 'app', topic: ['notes', 'tasks'], module: one, initialState: { secret: 'what it starts with' }, config: { most: 3 } })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: ['notes', 'tasks'], module: one, initialState: { secret: 'what it starts with' }, config: { most: 3 } })).toMatchObject({ ok: true })
     for (const topic of ['notes', 'tasks']) {
       const said = await shows(topic), then = checkBinding(said, { log, topic, module: one })
-      expect(then).toMatchObject({ domain: 'app', revision: 0, sealed: false, weight: 1, program: { module: one, exportName: 'default', config: { most: 3 } } })
+      expect(then).toMatchObject({ domain: '/', revision: 0, sealed: false, weight: 1, program: { module: one, exportName: 'default', config: { most: 3 } } })
       expect(then.programHash).toBe(app.session.authority!.latest().registers.bindingOf(topic)!.programHash)
       expect(new TextDecoder().decode(said.program) + JSON.stringify(said.shown, (_, v: unknown) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : v))).not.toContain('what it starts with')
     }
@@ -51,8 +50,8 @@ describe('a binding shown outside its log', () => {
 
   it('is refused for another log, topic or program, and with anything in it changed', async () => {
     const { log, app, module, shows } = await page(), one = await module(1), two = await module(2)
-    await app.session.bindTopic({ domain: 'app', topic: 'notes', module: one, initialState: {} })
-    await app.session.bindTopic({ domain: 'app', topic: 'tasks', module: two, initialState: {} })
+    await app.session.bindTopic({ topic: 'notes', module: one, initialState: {} })
+    await app.session.bindTopic({ topic: 'tasks', module: two, initialState: {} })
     const notes = await shows('notes'), tasks = await shows('tasks'), part = notes.shown.rows[0]!, want = { log, topic: 'notes' }
     expect(refusal(notes, { ...want, module: one })).toBe('ok')
     const bytes = encodeShownBinding(notes)
@@ -68,14 +67,14 @@ describe('a binding shown outside its log', () => {
     expect(refusal({ ...notes, shown: { ...notes.shown, rows: [{ ...part, root: part.root.map(b => b ^ 1) }] } }, want)).toBe('BINDING_PROOF')
     expect(refusal({ ...notes, shown: { ...notes.shown, keys: [] } }, want)).toBe('BINDING_PROOF')
     // The rows of a domain that anybody may write do not speak for the authority
-    expect(refusal({ ...notes, shown: { ...notes.shown, rows: [{ ...part, of: [(part.of as readonly [Uint8Array, string])[0], 'app'] }] } }, want)).toBe('BINDING_LOG')
+    expect(refusal({ ...notes, shown: { ...notes.shown, rows: [{ ...part, of: [(part.of as readonly [Uint8Array, string])[0], '/'] }] } }, want)).toBe('BINDING_LOG')
     expect(bytesToHex((part.of as readonly [Uint8Array, string])[0])).toBe(log)
     expect((part.of as readonly [Uint8Array, string])[1]).toBe(AUTHORITY_DOMAIN)
   }, 30_000)
 
   it('says since when the program is the same, and that a seal keeps it so', async () => {
     const { log, app, module, shows } = await page(), want = { log, topic: 'notes' }
-    await app.session.bindTopic({ domain: 'app', topic: 'notes', module: await module(1), initialState: {} })
+    await app.session.bindTopic({ topic: 'notes', module: await module(1), initialState: {} })
     const first = checkBinding(await shows('notes'), want)
     await app.rebindTopic({ topic: 'notes', module: await module(2) })
     const second = await shows('notes', then => then.revision === 1), then = checkBinding(second, want)

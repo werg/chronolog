@@ -25,7 +25,6 @@ async function page({ voter = 'service', strict = false, account = false }: { re
   const times = { quietMs: QUIET, intervalMs: 1_000 }
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t, trustedIssuers: [host.identity.publicKeyHex], finality: voter === 'service' ? notaryPolicy(host.identity.id, times) : committeePolicy([owner.publicKeyHex], 1, times),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
   })
   const device = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store, now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
@@ -51,8 +50,8 @@ async function page({ voter = 'service', strict = false, account = false }: { re
     clock, host, genesis, desk, ann, end, said, until, device, pass,
     /** Goes on until `t`. */
     to: (t: number, ...there: LogApplicationSession[]) => pass(t - clock.t, ...there),
-    closed: (domain = 'app') => desk.session.finality(domain).finalThroughMs!,
-    votes: () => ['app', AUTHORITY_DOMAIN].map(d => votesBy(desk.session, d, key.publicKeyHex).length),
+    closed: (domain = '/') => desk.session.finality(domain).finalThroughMs!,
+    votes: () => ['/', AUTHORITY_DOMAIN].map(d => votesBy(desk.session, d, key.publicKeyHex).length),
     texts: async (app = desk) => app.query<string[]>('notes', null),
   }
 }
@@ -69,7 +68,7 @@ describe.each(['service', 'device'] as const)('a quiet page that the %s closes',
     expect(p.votes()).toEqual(quiet)
     await p.to(p.end + END_WAIT_MS + 5 * MINUTE)
     expect(p.votes()).toEqual(quiet.map(n => n + 1))
-    for (const domain of ['app', AUTHORITY_DOMAIN]) expect(p.closed(domain), domain).toBeGreaterThanOrEqual(p.end + 20 * MINUTE)
+    for (const domain of ['/', AUTHORITY_DOMAIN]) expect(p.closed(domain), domain).toBeGreaterThanOrEqual(p.end + 20 * MINUTE)
     await p.pass(20 * DAY)
     expect(p.votes()).toEqual(quiet.map(n => n + 1))
   }, 60_000)
@@ -104,7 +103,7 @@ describe.each(['service', 'device'] as const)('a quiet page that the %s closes',
     await p.pass(MINUTE, changed, reader)
     await p.said({ relation: 'default_role', role: null })
     await p.pass(MINUTE, changed, reader)
-    for (const app of [p.desk, reader, changed]) expect([await p.texts(app), app.session.factStatus('app', late.id) === 'final']).toEqual([['in time'], false])
+    for (const app of [p.desk, reader, changed]) expect([await p.texts(app), app.session.factStatus('/', late.id) === 'final']).toEqual([['in time'], false])
     expect((await late.inspect()).materialized).toMatchObject({ outcome: 'rejected' })
   }, 60_000)
 })
@@ -153,7 +152,7 @@ describe('whoever was away when their right ended', () => {
     a.setOnline(true)
     await a.sync()
     await p.pass(2 * HOUR, a)
-    expect(a.session.factStatus('app', early.id)).toBe('final')
+    expect(a.session.factStatus('/', early.id)).toBe('final')
     expect([a.session.revisedWrite(early.id), await p.texts()]).toEqual([undefined, ['early']])
   }, 60_000)
 
@@ -170,7 +169,7 @@ describe('whoever was away when their right ended', () => {
     a.setOnline(true)
     await a.sync()
     await p.pass(MINUTE, a)
-    expect(a.session.factStatus('app', op.id)).toBe('final')
+    expect(a.session.factStatus('/', op.id)).toBe('final')
     expect([a.session.revisedWrite(op.id), await p.texts()]).toEqual([undefined, ['on the way']])
   }, 60_000)
 })

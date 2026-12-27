@@ -45,7 +45,7 @@ export async function deliverPendingOutbox(
   let batches = 0
 
   await preloadStateTree()
-  for (const spec of app.genesis.domains) {
+  for (const spec of app.session.domains) {
     const sourceDomain = spec.domain
     const sourceEngine = app.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue
@@ -57,7 +57,7 @@ export async function deliverPendingOutbox(
       const target = parseOutboxReceiverKey(receiverKey)
       // Intra-log sibling delivery only (`logId === undefined`)
       if (target === null || target.logId !== undefined) continue
-      if (!app.genesis.domains.some(d => d.domain === target.domain)) continue
+      if (app.session.peerDomain(target.domain) === undefined) continue
       const targetEngine = app.session.getEngine(target.domain)
       const targetMarks = targetEngine.onceMarks()
 
@@ -103,7 +103,7 @@ export async function deliverPendingOutbox(
 export async function ackDeliveredOutbox(app: LogApplicationSession): Promise<OutboxAckResult> {
   let acked = 0
   await preloadStateTree()
-  for (const spec of app.genesis.domains) {
+  for (const spec of app.session.domains) {
     const sourceDomain = spec.domain
     const sourceEngine = app.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue
@@ -180,7 +180,7 @@ export async function deliverCrossLogOutbox(
   let batches = 0
 
   await preloadStateTree()
-  for (const spec of fromApp.genesis.domains) {
+  for (const spec of fromApp.session.domains) {
     const sourceDomain = spec.domain
     const sourceEngine = fromApp.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue
@@ -191,7 +191,7 @@ export async function deliverCrossLogOutbox(
       if (rowsById.size === 0) continue
       const target = parseOutboxReceiverKey(receiverKey)
       if (target === null || target.logId !== toApp.logId) continue
-      if (!toApp.genesis.domains.some(d => d.domain === target.domain)) continue
+      if (toApp.session.peerDomain(target.domain) === undefined) continue
       const targetEngine = toApp.session.getEngine(target.domain)
       const targetMarks = targetEngine.onceMarks()
 
@@ -237,7 +237,7 @@ export async function ackCrossLogOutbox(fromApp: LogApplicationSession, toApp: L
   if (fromApp.logId === toApp.logId) return { acked: 0 }
   let acked = 0
   await preloadStateTree()
-  for (const spec of fromApp.genesis.domains) {
+  for (const spec of fromApp.session.domains) {
     const sourceDomain = spec.domain
     const sourceEngine = fromApp.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue

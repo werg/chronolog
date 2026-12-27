@@ -27,14 +27,14 @@ interface Update { readonly topic: string; readonly input: unknown }
 async function openLog(): Promise<{ readonly session: LogSession; readonly sandbox: QuickJsSandbox }> {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['gate', 'result'] }] })
+  const genesis = await createLog(host, { creator: owner })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const sandbox = new QuickJsSandbox()
-  const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
+  const session = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
   await session.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
   for (const [topic, exportName] of [['gate', 'gate'], ['result', 'apply']] as const) {
-    expect((await session.bindTopic({ domain: 'app', topic, module, exportName, initialState: null })).ok).toBe(true)
+    expect((await session.bindTopic({ topic, module, exportName, initialState: null })).ok).toBe(true)
   }
   return { session, sandbox }
 }
@@ -55,10 +55,10 @@ describe('one immutable transaction context for every part of a write', () => {
       try {
         const [first, ...more] = scenario.updates
         const res = await session.authorCommand({
-          domain: 'app', topic: first!.topic, command: 'run', input: first!.input, authorTimeMs: Date.now() + 1,
+          topic: first!.topic, command: 'run', input: first!.input, authorTimeMs: Date.now() + 1,
           more: more.map(u => ({ topic: u.topic, command: 'run', input: u.input })),
         })
-        const engine = session.getEngine('app')
+        const engine = session.getEngine()
         const outcomes = scenario.updates.map((_, i) => engine.getOutcome(res.factId, i))
         if (scenario.code === null) expect(outcomes.map(o => o?.status)).toEqual(['accepted', 'accepted'])
         else {

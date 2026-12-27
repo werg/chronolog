@@ -14,7 +14,7 @@
  *   fires or a local reader queries or joins that topic (zero stale reads).
  * - **Default (`'all'`):** every topic is fast-exchanged and folded eagerly.
  */
-import { isTemplate, templateOf } from '@chronolog/canonical'
+import { fitsTemplate } from '@chronolog/canonical'
 import type { LogEntry } from '@chronolog/kernel'
 import { commandTopics } from './log-session-derivations.js'
 
@@ -119,7 +119,7 @@ export class TopicAffinityController implements LogTopicInterestsApi {
 
   isInterested(topic: string): boolean {
     if (this.#mode === 'all' || this.#always.has(topic) || this.#joined.has(topic)) return true
-    return isTemplate(topic) && [...this.#always, ...this.#joined.keys()].some(t => templateOf(t) === topic)
+    return [...this.#always, ...this.#joined.keys()].some(t => fitsTemplate(t, topic))
   }
 
   /** Whether an entry with `topics` (from `commandTopics`) should be handled on the fast path. */

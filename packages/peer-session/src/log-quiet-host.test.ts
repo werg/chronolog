@@ -20,12 +20,12 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 /** A page open in a tab: `set` changes how its service answers, `asked` holds the time of every request and stream attempt. */
 async function openPage(first: Mode, visibilityState: 'visible' | 'hidden' = 'visible') {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => Date.now() }), owner = createLogIdentity()
-  const genesis = await createLog(service, { finality: 'none', creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+  const genesis = await createLog(service, { finality: 'none', creator: owner })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)
   // Loads what a session uses, in real time, and gives the fold something to do
   const writer = await LogApplicationSession.open({ genesis, identity: owner, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await writer.submit({ updates: [{ topic: 'feed', command: 'add', input: 0 }] })

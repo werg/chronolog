@@ -28,6 +28,7 @@ import {
   type CopyStep,
   type StoredLogEntry,
 } from './log-session.js'
+import { domainsOf } from './domain-records.js'
 import { restoreLog } from './log-restore.js'
 import { follows, votesBy } from './votes.fixture.js'
 import { keptLockbox } from './log-testing.js'
@@ -70,11 +71,11 @@ function deviceSession(host: LogServiceApi, genesis: DomainLogGenesis, who: LogP
     identity: who,
     host,
     now,
-    domains: genesis.domains,
+    genesis,
     programs: [notes],
     initialBindings: [
-      { domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] },
-      { domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] },
+      { topic: 'feed', programHash: notes.hash, initialState: [] },
+      { topic: 'notes', programHash: notes.hash, initialState: [] },
     ],
     ...(store !== undefined ? { store } : {}),
   })
@@ -91,11 +92,11 @@ const give = (service: Pick<LogServiceApi, 'giveCopy'>, logId: string, page: Cop
 /** Every entry of every domain a service holds, as its readers get them, in authored order. */
 async function historyOf(service: Pick<LogServiceApi,'pullAfter'>, genesis: DomainLogGenesis) {
   const out = new Map<string, { entries: StoredLogEntry[]; votes: StoredLogEntry[]; keys: WholeKey[] }>()
-  for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
+  for (const { domain } of domainsOf(genesis).all) {
     const entries: StoredLogEntry[] = [], votes: StoredLogEntry[] = [], keys: WholeKey[] = []
     let cursor = '', votesAfter = ''
     for (;;) {
-      const page = await service.pullAfter(genesis.logId, domain, cursor, { votesAfter, ...(domain === 'team' ? { reader: pullRequest(genesis.logId,domain) } : {}) })
+      const page = await service.pullAfter(genesis.logId, domain, cursor, { votesAfter, ...(domain === 'notes' ? { reader: pullRequest(genesis.logId,domain) } : {}) })
       entries.push(...page.entries); keys.push(...page.keys)
       votes.push(...page.votes)
       if (!page.more) break
@@ -124,10 +125,7 @@ beforeAll(async () => {
   client = swappable(original)
   genesis = await createLog(original, {
     creator: owner, creatorAccountId: 'acct:owner',
-    domains: [
-      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },
-    ],
+    settings: { notes: { readers: { group } } },
     initialGroups: [groupEpoch(group, key1)],
   })
   const logId = genesis.logId
@@ -146,8 +144,8 @@ beforeAll(async () => {
   const memberSession = await deviceSession(client.api, genesis, member, memberStore)
   memberSession.setGroupKey(group, key1)
   for (let i = 0; i < 3; i++) {
-    await ownerSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: `feed-${i}` } })
-    await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: `team-${i}` } })
+    await ownerSession.authorCommand({ topic: 'feed', command: 'add', input: { text: `feed-${i}` } })
+    await memberSession.authorCommand({ topic: 'notes', command: 'add', input: { text: `team-${i}` } })
     await ownerSession.syncWithHost()
     await memberSession.syncWithHost()
     clock.ms += LINK_LAG_MS
@@ -156,15 +154,15 @@ beforeAll(async () => {
   ownerSession.setGroupKey(group, key2)
   memberSession.setGroupKey(group, key2)
   clock.ms += LINK_LAG_MS
-  await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'team-3' } })
-  await ownerSession.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'feed-3' } })
+  await memberSession.authorCommand({ topic: 'notes', command: 'add', input: { text: 'team-3' } })
+  await ownerSession.authorCommand({ topic: 'feed', command: 'add', input: { text: 'feed-3' } })
   await memberSession.syncWithHost()
   await ownerSession.syncWithHost()
   await memberSession.syncWithHost()
   await ownerSession.flush()
   await memberSession.flush()
   before = await historyOf(original, genesis)
-  expect(before.get('team')!.entries).toHaveLength(4)
+  expect(before.get('notes')!.entries).toHaveLength(4)
   expect(ownerSession.canRestoreHost).toBe(true)
 }, 300_000)
 
@@ -185,7 +183,7 @@ describe('restoring a log onto its service', () => {
       expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
       expect([...ids(h.votes)].filter(id => !ids(after.get(domain)!.votes).has(id))).toEqual([])
     }
-    expect(before.get('team')!.votes.length).toBeGreaterThan(0)
+    expect(before.get('notes')!.votes.length).toBeGreaterThan(0)
     // The owner's own lockboxes are stored again
     expect(await keptLockbox(restored, genesis.logId, group, 2, owner.id, owner, now())).not.toBeNull()
     // Again: the service holds the log now
@@ -195,24 +193,24 @@ describe('restoring a log onto its service', () => {
     const memberSession = await deviceSession(client.api, genesis, member, memberStore)
     const synced = await memberSession.syncWithHost()
     expect(synced.rejected).toEqual([])
-    const teamTip = before.get('team')!.entries.at(-1)!
+    const teamTip = before.get('notes')!.entries.at(-1)!
     // Later than every restored note: authored order breaks a time tie by fact id
     clock.ms += 1_000
-    await memberSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after' } })
+    await memberSession.authorCommand({ topic: 'notes', command: 'add', input: { text: 'after' } })
     expect((await memberSession.syncWithHost()).rejected).toEqual([])
-    const team = (await historyOf(restored, genesis)).get('team')!.entries
-    expect(team).toHaveLength(before.get('team')!.entries.length + 1)
+    const team = (await historyOf(restored, genesis)).get('notes')!.entries
+    expect(team).toHaveLength(before.get('notes')!.entries.length + 1)
     expect(team.at(-2)!.id).toBe(teamTip.id)
     expect((await ownerSession.syncWithHost()).rejected).toEqual([])
     const texts = (s: LogSession, domain: string, topic: string) => (s.getEngine(domain).getTopicState(topic) as { text: string }[]).map(n => n.text)
-    expect(texts(ownerSession, 'team', 'notes')).toEqual(['team-0', 'team-1', 'team-2', 'team-3', 'after'])
-    expect(texts(ownerSession, 'feed', 'feed')).toEqual(['feed-0', 'feed-1', 'feed-2', 'feed-3'])
+    expect(texts(ownerSession, 'notes', 'notes')).toEqual(['team-0', 'team-1', 'team-2', 'team-3', 'after'])
+    expect(texts(ownerSession, '/', 'feed')).toEqual(['feed-0', 'feed-1', 'feed-2', 'feed-3'])
     // A new device reads it all from the restored service
     const fresh = await deviceSession(client.api, genesis, owner)
     fresh.setGroupKey(group, key1)
     fresh.setGroupKey(group, key2)
     expect((await fresh.syncWithHost()).rejected).toEqual([])
-    expect(texts(fresh, 'team', 'notes')).toEqual(['team-0', 'team-1', 'team-2', 'team-3', 'after'])
+    expect(texts(fresh, 'notes', 'notes')).toEqual(['team-0', 'team-1', 'team-2', 'team-3', 'after'])
     client.use(original)
   }, 300_000)
 
@@ -220,13 +218,11 @@ describe('restoring a log onto its service', () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     const host = swappable(first)
     // The service is the log's only settlement signer (docs/FINALITY.md)
-    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }), domains: [
-      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-    ] })
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }) })
     const device = await deviceSession(host.api, g, owner, new MemoryBytesStore())
     const write = async (text: string) => {
       clock.ms += 10
-      await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: text })
+      await device.authorCommand({ topic: 'feed', command: 'add', input: text })
       await device.syncWithHost()
       await first.vote(g.logId)
       clock.ms += 1_001
@@ -234,37 +230,35 @@ describe('restoring a log onto its service', () => {
       await device.syncWithHost()
     }
     for (const text of ['one', 'two']) await write(text)
-    const held = votesBy(device, 'feed', sequencer.publicKeyHex)
+    const held = votesBy(device, '/', sequencer.publicKeyHex)
     expect(held.length).toBeGreaterThan(2)
-    expect(device.finality('feed').finalCount).toBe(2)
+    expect(device.finality().finalCount).toBe(2)
 
     // The service loses its store and is given the log back by the device
     const replacement = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     host.use(replacement)
     expect((await device.restoreHost()).restored).toBe(true)
     clock.ms += 10
-    await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
+    await device.authorCommand({ topic: 'feed', command: 'add', input: 'three' })
     await device.syncWithHost()
     // What it signed beyond this copy it can't know, so it signs nothing after it
     expect(await replacement.vote(g.logId)).toEqual([])
     clock.ms += 1_001
     expect(await replacement.vote(g.logId)).toEqual([])
     await device.syncWithHost()
-    expect(votesBy(device, 'feed', sequencer.publicKeyHex).map(v => v.id)).toEqual(held.map(v => v.id))
-    expect(device.finality('feed')).toMatchObject({ forks: [], finalCount: 2 })
+    expect(votesBy(device, '/', sequencer.publicKeyHex).map(v => v.id)).toEqual(held.map(v => v.id))
+    expect(device.finality()).toMatchObject({ forks: [], finalCount: 2 })
   })
 
   it('a device holding later votes than the restoring one hands the service those votes back', async () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
     const host = swappable(first)
-    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }), domains: [
-      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-    ] })
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: notaryPolicy(sequencer.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }) })
     const stale = await deviceSession(host.api, g, owner, new MemoryBytesStore())
     const laterStore = new MemoryBytesStore()
     let later = await deviceSession(host.api, g, owner, laterStore)
     clock.ms += 10
-    await stale.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'one' })
+    await stale.authorCommand({ topic: 'feed', command: 'add', input: 'one' })
     await stale.syncWithHost()
     await first.vote(g.logId)
     clock.ms += 1_001
@@ -272,14 +266,14 @@ describe('restoring a log onto its service', () => {
     await stale.syncWithHost()
     // Votes the restoring device never saw
     clock.ms += 10
-    await later.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'two' })
+    await later.authorCommand({ topic: 'feed', command: 'add', input: 'two' })
     await later.syncWithHost()
     await first.vote(g.logId)
     clock.ms += 1_001
     await first.vote(g.logId)
     await later.syncWithHost()
     await later.flush()
-    const its = (s: LogSession) => votesBy(s, 'feed', sequencer.publicKeyHex)
+    const its = (s: LogSession) => votesBy(s, '/', sequencer.publicKeyHex)
     expect(its(later).length).toBeGreaterThan(its(stale).length)
     const last = its(later).at(-1)!.id
 
@@ -291,13 +285,13 @@ describe('restoring a log onto its service', () => {
     await later.bootFromHost()
     await later.syncWithHost()
     clock.ms += 10
-    await later.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'three' })
+    await later.authorCommand({ topic: 'feed', command: 'add', input: 'three' })
     await later.syncWithHost()
     expect(await replacement.vote(g.logId)).toEqual([])
     clock.ms += 1_001
     expect(await replacement.vote(g.logId)).toEqual([])
     await later.syncWithHost()
-    expect(later.finality('feed')).toMatchObject({ forks: [], finalCount: 2 })
+    expect(later.finality()).toMatchObject({ forks: [], finalCount: 2 })
     // The service has the votes it had lost: a device that comes now reads them there
     const fresh = await deviceSession(host.api, g, owner, new MemoryBytesStore())
     await fresh.bootFromHost()
@@ -307,29 +301,27 @@ describe('restoring a log onto its service', () => {
 
   it('a signing device that lost its store signs no more: what else it signed nobody can say', async () => {
     const service = new LogService({ origins: [HERE], identity: sequencer, now, autoVote: false })
-    const g = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 }, domains: [
-      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-    ] })
+    const g = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } })
     const device = await deviceSession(service, g, owner, new MemoryBytesStore())
     await device.bootFromHost()
     clock.ms += 10
-    await device.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'one' })
+    await device.authorCommand({ topic: 'feed', command: 'add', input: 'one' })
     await device.syncWithHost()
     clock.ms += 1_051
     await device.syncWithHost()
-    const before = votesBy(device, 'feed', owner.publicKeyHex)
+    const before = votesBy(device, '/', owner.publicKeyHex)
     expect(before.length).toBeGreaterThanOrEqual(2)
 
     // The same key on a device with an empty store: nothing to sign from yet
     // (opened with the genesis, so it knows itself a signer before any boot)
-    const again = await LogSession.open({ logId: g.logId, genesis: g, identity: owner, host: service, now, domains: g.domains, programs: [notes],
-      initialBindings: [{ domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] }], store: new MemoryBytesStore() })
+    const again = await LogSession.open({ logId: g.logId, genesis: g, identity: owner, host: service, now, programs: [notes],
+      initialBindings: [{ topic: 'feed', programHash: notes.hash, initialState: [] }], store: new MemoryBytesStore() })
     clock.ms += 10
-    await again.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: 'two' })
+    await again.authorCommand({ topic: 'feed', command: 'add', input: 'two' })
     expect(await again.publishVotes()).toEqual([])
     await again.syncWithHost()
-    expect(votesBy(again, 'feed', owner.publicKeyHex).map(v => v.id)).toEqual(before.map(v => v.id))
-    expect(again.finality('feed').forks).toEqual([])
+    expect(votesBy(again, '/', owner.publicKeyHex).map(v => v.id)).toEqual(before.map(v => v.id))
+    expect(again.finality().forks).toEqual([])
     expect(again.votingError).toMatch(/^CONSENSUS_JOURNAL_BEHIND/)
   })
 
@@ -337,9 +329,7 @@ describe('restoring a log onto its service', () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, now })
     const host = swappable(first)
     // The owner's device anchors the log with a short window (docs/FINALITY.md)
-    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 }, domains: [
-      { domain: 'public', isDefaultDomain: true, topics: ['notes'] },
-    ] })
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', finality: { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } })
     const open = (identity: LogPrincipalIdentity) => LogApplicationSession.open({
       genesis: g, identity, host: host.api, store: new MemoryBytesStore(), now, syncIntervalMs: 0,
     })
@@ -356,7 +346,7 @@ describe('restoring a log onto its service', () => {
       const unrelated = await app.cas.put(utf8('unrelated local resource'), [], 'public')
       const withdrawn = await app.cas.put(utf8('withdrawn resource'), [], 'public')
       const ref = (hash: string) => `cas:sha256-${hash}`
-      expect((await app.session.bindTopic({ domain: 'public', topic: 'notes', module: ref(module),
+      expect((await app.session.bindTopic({ topic: 'notes', module: ref(module),
         imports: { dep: ref(dep) }, config: { ref: ref(config) }, initialState: ref(initial),
       })).ok).toBe(true)
       await app.sync()
@@ -422,7 +412,7 @@ describe('restoring a log onto its service', () => {
 
   it('another host that the page lists gives it as well, and brings back none that was deleted here', async () => {
     const listed = createLogIdentity(), first = new LogService({ origins: [HERE], identity: sequencer, store: new MemoryBytesStore(), now })
-    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] }), { logId } = g
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner' }), { logId } = g
     const app = await LogApplicationSession.open({ genesis: g, identity: owner, host: swappable(first).api, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await app.sync()
     const givenBy = async (service: LogService, signer: LogPrincipalIdentity) => restoreLog({ service: swappable(service).api, history: sourceOf(g, await historyOf(first, g)), signer, now })
@@ -433,10 +423,10 @@ describe('restoring a log onto its service', () => {
     await givenBy(other, listed)
     expect((await other.genesisOf(logId)).logId).toBe(logId)
     // It gives what came to it later too: also to one that never lost the log
-    await app.session.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'one' } })
+    await app.session.authorCommand({ topic: 'feed', command: 'add', input: { text: 'one' } })
     await app.sync()
     await givenBy(other, listed)
-    expect((await historyOf(other, g)).get('feed')!.entries).toHaveLength(1)
+    expect((await historyOf(other, g)).get('/')!.entries).toHaveLength(1)
     await other.deleteLog(signHostRequest({ to: HERE, action: 'delete_log', logId, body: {}, issuedAtMs: now(), signer: owner }))
     await expect(givenBy(other, listed)).rejects.toThrow(/LOG_DELETED/u)
     await givenBy(other, owner)
@@ -447,11 +437,11 @@ describe('restoring a log onto its service', () => {
   it('an application session reports that its service lost the log, and restores it', async () => {
     const first = new LogService({ origins: [HERE], identity: sequencer, store: new MemoryBytesStore(), now })
     const host = swappable(first)
-    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner', domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const g = await createLog(first, { creator: owner, creatorAccountId: 'acct:owner' })
     await admitPrincipal(first, g.logId, { admitter: owner, principalHex: member.id, role: 'writer' })
     clock.ms += 1
-    const writer = await LogSession.open({ logId: g.logId, identity: member, host: host.api, now, domains: g.domains })
-    await writer.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'one' } })
+    const writer = await LogSession.open({ logId: g.logId, identity: member, host: host.api, now, genesis: g })
+    await writer.authorCommand({ topic: 'feed', command: 'add', input: { text: 'one' } })
     expect((await writer.syncWithHost()).rejected).toEqual([])
     const app = await LogApplicationSession.open({ genesis: g, identity: owner, host: host.api, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await app.sync()
@@ -464,7 +454,7 @@ describe('restoring a log onto its service', () => {
     expect(app.status.hostMissing).toBe(false)
     expect(app.status).toMatchObject({ syncError: null, hostMissing: false })
     // The writer goes on where it was
-    await writer.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { text: 'two' } })
+    await writer.authorCommand({ topic: 'feed', command: 'add', input: { text: 'two' } })
     expect((await writer.syncWithHost()).rejected).toEqual([])
     await app.sync()
     expect(app.status.syncError).toBeNull()
@@ -476,19 +466,19 @@ describe('restoring a log onto its service', () => {
     const service = (store = new MemoryBytesStore()) => new LogService({ origins: [HERE], identity: sequencer, store, now })
     const held = (domain: string) => { const { entries, keys } = before.get(domain)!; return { entries, keys } }
     const authority = (): CopyPage => ({ genesis, domain: 'authority', ...held('authority') })
-    const feed = () => held('feed')
+    const feed = () => held('/')
 
     it('a tampered entry', async () => {
       const taker = service()
-      await expect(give(taker, logId(), { domain: 'feed', ...feed() })).rejects.toThrow(/LOG_NOT_FOUND/u)
+      await expect(give(taker, logId(), { domain: '/', ...feed() })).rejects.toThrow(/LOG_NOT_FOUND/u)
       await give(taker, logId(), authority())
       const entries = feed().entries.map((e, i) =>
         i === 1 ? { ...e, entry: badlySigned({ entry: e.entry!, keys: [] }).entry } : e,
       )
-      await expect(give(taker, logId(), { domain: 'feed', entries, keys: feed().keys })).rejects.toThrow(/COPY_ENTRY_INVALID/u)
+      await expect(give(taker, logId(), { domain: '/', entries, keys: feed().keys })).rejects.toThrow(/COPY_ENTRY_INVALID/u)
       // Its id, copy and time are read from its bytes, whatever stands beside them
-      await give(taker, logId(), { domain: 'feed', entries: feed().entries.map(e => ({ ...e, id: 'ab'.repeat(32), copy: 'cd'.repeat(32), at: e.at + 1 })), keys: feed().keys })
-      expect((await historyOf(taker, genesis)).get('feed')!.entries).toEqual(feed().entries)
+      await give(taker, logId(), { domain: '/', entries: feed().entries.map(e => ({ ...e, id: 'ab'.repeat(32), copy: 'cd'.repeat(32), at: e.at + 1 })), keys: feed().keys })
+      expect((await historyOf(taker, genesis)).get('/')!.entries).toEqual(feed().entries)
     })
 
     it('a giver who does not govern the log, and keeps nothing of theirs', async () => {
@@ -500,12 +490,12 @@ describe('restoring a log onto its service', () => {
       await give(taker, logId(), authority())
       expect((await taker.genesisOf(logId())).logId).toBe(logId())
       // Nor to a log that is there
-      await expect(give(taker, logId(), { domain: 'feed', ...feed() }, 'log', member)).rejects.toThrow(/COPY_UNAUTHORIZED/u)
+      await expect(give(taker, logId(), { domain: '/', ...feed() }, 'log', member)).rejects.toThrow(/COPY_UNAUTHORIZED/u)
     }, 300_000)
 
     it('a page signed for another domain, or twice', async () => {
       const taker = service(), page = authority(), sign = (domain: string) => signHostRequest({ to: HERE, action: 'give_copy', logId: logId(), body: { domain, end: 'log' as const }, issuedAtMs: now(), signer: owner })
-      await expect(taker.giveCopy(logId(), page, sign('feed'))).rejects.toThrow(/REQUEST_MISMATCH/u)
+      await expect(taker.giveCopy(logId(), page, sign('/'))).rejects.toThrow(/REQUEST_MISMATCH/u)
       const once = sign('authority')
       await taker.giveCopy(logId(), page, once)
       await expect(taker.giveCopy(logId(), page, once)).rejects.toThrow(/REQUEST_REPLAYED/u)
@@ -515,7 +505,7 @@ describe('restoring a log onto its service', () => {
       // No service key is pinned in the genesis
       const other = new LogService({ origins: [HERE], identity: createLogIdentity(), store: new MemoryBytesStore(), now })
       await restoreLog({ service: other, history: sourceOf(genesis, before), signer: owner, now })
-      expect((await historyOf(other, genesis)).get('feed')!.entries.map(wire)).toEqual(before.get('feed')!.entries.map(wire))
+      expect((await historyOf(other, genesis)).get('/')!.entries.map(wire)).toEqual(before.get('/')!.entries.map(wire))
     }, 120_000)
 
     it('to keep for long what was not given to the end', async () => {

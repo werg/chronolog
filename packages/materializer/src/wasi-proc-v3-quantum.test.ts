@@ -333,7 +333,7 @@ it('commits a suspended save and reopens the externally edited file', async cont
   const identity = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'editor', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+    creator: identity, creatorAccountId: 'editor',
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
@@ -343,9 +343,9 @@ it('commits a suspended save and reopens the externally edited file', async cont
   const { descriptor } = await fixture(`${write} ${check(`(call $close ${fd})`)} ${wait} ${read}`, 'public', app.cas)
   const descriptorRef = await putWasiProcV3Descriptor(app.cas, descriptor)
   const std = await seedStandardModules(app.cas)
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({
-    domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+    topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptorRef] } },
   })).ok).toBe(true)
   await app.sync()
@@ -938,7 +938,7 @@ it('applies a link with the step that made it, and the next step reads the files
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'installer', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+    creator: identity, creatorAccountId: 'installer',
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
@@ -950,9 +950,9 @@ it('applies a link with the step that made it, and the next step reads the files
   const d = await deviceDescriptors(app.cas, linkGuest(request, '/mnt/note/site/sub/b.py', true))
   const descriptorRef = await putWasiProcV3Descriptor(app.cas, { ...d.resident, packages: { wheels: tree.ref } })
   const std = await seedStandardModules(app.cas)
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({
-    domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+    topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptorRef] } },
   })).ok).toBe(true)
   await app.sync()
@@ -981,7 +981,7 @@ it('applies a link with the step that made it, and the next step reads the files
 it('gives a process that sets no budget more than 20 steps, and one with a budget of its own no more than that', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'worker', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs'] }] })
+    creator: identity, creatorAccountId: 'worker' })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -990,7 +990,7 @@ it('gives a process that sets no budget more than 20 steps, and one with a budge
   const program = await putWasmContinuationProgram(app.cas, await compileWasmContinuation(loop, { maxMemoryBytes: 1 << 20, stackMemoryBytes: 65536, allowWasi: true, polls: 'io+fuel' }), 'public')
   const descriptor = await putWasiProcV3Descriptor(app.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 1 << 20, maxFuel: 10_000_000_000, program })
   const std = await seedStandardModules(app.cas)
-  await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })
+  await app.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })
   await app.sync()
   /** Steps the process until it ends or takes no step any more: what it is then. */
   const life = async (pid: string, args: Record<string, JsonValue>) => {

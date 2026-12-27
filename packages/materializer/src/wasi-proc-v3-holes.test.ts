@@ -230,7 +230,7 @@ describe('a file written before a move and again after it, through the same desc
 it('a drive takes the pages a run recorded, and a peer that joins later reads the same file from it', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'disk', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }] })
+    creator: identity, creatorAccountId: 'disk' })
   const join = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -243,8 +243,8 @@ it('a drive takes the pages a run recorded, and a peer that joins later reads th
   const app = await join(identity), std = await seedStandardModules(app.cas)
   const steps = [open('/mnt/disk.img', 0, 9), size(0, 10 * GiB), fill(0, 5 * GiB, 3 * MiB), close(0)]
   const descriptor = await putWasiProcV3Descriptor(app.cas, { ...LIMITS, program: await resident(app.cas, program(steps)) })
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await app.sync()
   const update = (topic: string, command: string, args: JsonValue): TopicUpdate => ({ topic, input: { command, arguments: args } })
   const operation = await app.submit({ attest: true, updates: [

@@ -8,11 +8,11 @@ import { closeAll, newLog, openLog, service, soon } from './logs.ts'
 const olga = createLogIdentity(), ann = createLogIdentity()
 try {
   // A team's log, its Home, where Ann may write
-  const home = await openLog(await newLog(olga, ['chat']), olga)
+  const home = await openLog(await newLog(olga), olga)
   await home.admitMember({ principalHex: ann.id, role: 'writer' })
 
   // A page. Whoever may write in the Home may write here
-  const pageGenesis = await newLog(olga, ['notes']), page = await openLog(pageGenesis, olga)
+  const pageGenesis = await newLog(olga), page = await openLog(pageGenesis, olga)
   await page.setSource('home', { logId: home.logId })
   await page.grant({ subject: 'from:home/writer', role: 'writer' })
 

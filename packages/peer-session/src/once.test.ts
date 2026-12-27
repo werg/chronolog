@@ -24,7 +24,7 @@ async function page(onTestFinished: (done: () => unknown) => void, isPrivate = f
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.ms, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }), trustedIssuers: [service.publicKeyHex],
-    grants: [{ subject: SIGNED_IN, role: 'writer', target: 'page' }], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['paid'], ...(isPrivate ? { privacy: { content: { group } } } : {}) }],
+    grants: [{ subject: SIGNED_IN, role: 'writer', target: 'page' }], settings: { '/': { ...(isPrivate ? { readers: { group } } : {}) } },
     ...(isPrivate ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
   /** Whose entries don't get out: what they write stays with them. */
@@ -43,7 +43,7 @@ async function page(onTestFinished: (done: () => unknown) => void, isPrivate = f
   }
   const desk = await open(owner)
   const module = `cas:sha256-${await desk.cas.put(new TextEncoder().encode(PAY), [], 'public')}`
-  expect((await desk.session.bindTopic({ domain: 'app', topic: 'paid', module, initialState: null })).ok).toBe(true)
+  expect((await desk.session.bindTopic({ topic: 'paid', module, initialState: null })).ok).toBe(true)
   /** Another device of this person. */
   const device = async (accountId: string) => {
     const identity = createLogIdentity(), app = await open(identity)
@@ -95,9 +95,9 @@ describe('a write that counts once', () => {
 
     // A device that starts from what somebody signed knows it too
     await settle(laptop, desk)
-    expect(await desk.publishCheckpoint('app')).toHaveLength(1)
+    expect(await desk.publishCheckpoint('/')).toHaveLength(1)
     const tablet = await device('acct:ann')
-    expect(tablet.session.checkpointBaseOf('app')).toBeDefined()
+    expect(tablet.session.checkpointBaseOf('/')).toBeDefined()
     expect(await (await tablet.write('paid', 'pay', { amount: 6 }, { once })).materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringMatching(COUNTED) as string })
     expect(await tablet.query('paid', null)).toEqual([1, 3, 5, 5, 5])
     const late = await open()
@@ -148,10 +148,10 @@ describe('a write that counts once', () => {
       const other = await late.write('paid', 'pay', { amount: 4 }, { once: { ...once, name: 'other' } })
       await settle(late, phone, laptop, desk)
       await settle(desk)
-      expect(await desk.publishCheckpoint('app')).toHaveLength(1)
+      expect(await desk.publishCheckpoint('/')).toHaveLength(1)
       // It starts from the signed state, and folds the log itself to compare
       const checks = await open(isPrivate ? (await device('acct:ben')).session.identity : undefined)
-      expect(checks.session.checkpointBaseOf('app')).toBeDefined()
+      expect(checks.session.checkpointBaseOf('/')).toBeDefined()
       await checks.session.checkBases()
       expect([checks.session.entriesUnchecked(), checks.session.wrongRoots]).toEqual([0, []])
       for (const app of [phone, laptop, desk, late, checks]) { await app.caughtUp(); expect(await app.query('paid', null)).toEqual([4]) }
@@ -202,7 +202,7 @@ describe('a write that counts once', () => {
       const last = await device('acct:bob')
       for (const app of [phone, desk, last]) {
         expect(await app.query('paid', null)).toEqual([])
-        expect([first.id, again].map(id => app.session.finalCommands('app', { limit: 20 }).find(c => c.factId === id)?.parts[0]?.outcome)).toEqual(['accepted', 'rejected'])
+        expect([first.id, again].map(id => app.session.finalCommands('/', { limit: 20 }).find(c => c.factId === id)?.parts[0]?.outcome)).toEqual(['accepted', 'rejected'])
       }
       expect(await phone.refusals()).toEqual([])
     } finally { for (const d of done) await d() }
