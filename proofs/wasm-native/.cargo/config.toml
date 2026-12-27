@@ -4,3 +4,5 @@ rustflags = ["-C", "target-cpu=native"]
 # A proof takes gigabytes: one test at a time
 [env]
 RUST_TEST_THREADS = { value = "1", force = true }
+# A thread that waits takes on other work on top of its own, as often as chance has it: with 64 threads, 1 MB ran over in half of all runs
+RUST_MIN_STACK = "16777216"
