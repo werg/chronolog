@@ -167,8 +167,50 @@ jobs:
           path: receipt
           retention-days: 3
 
-  collect:
+  # A proof that has another one in it: `private-history` checks the receipt of `private-balance-jet` in its own run
+  fold:
     needs: [guests, prove]
+    if: ${{ !cancelled() && needs.guests.result == 'success' && (needs.prove.result == 'success' || needs.prove.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - uses: actions/download-artifact@v7
+        with:
+          name: guests
+          path: out
+      - uses: actions/download-artifact@v7
+        if: ${{ needs.prove.result == 'success' }}
+        with:
+          pattern: receipt-*
+          merge-multiple: true
+          path: receipts
+      - run: tools/install-proof-toolchain.sh "$RUNNER_TEMP/chronolog-risc0" jets
+      - name: Prove
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/chronolog-risc0/env.sh"
+          tar xf out/pins.tar && chmod +x out/chronolog-wasi-prover && mkdir -p receipts
+          [ -d receipts/private-balance-jet ] || cp -a out/reused/private-balance-jet receipts/
+          node --import tsx tools/wasi-process-proof.ts folded receipts out/folded.json
+          out/chronolog-wasi-prover jet-build packages/peer-session/wasm/private-history.wasm 4194304 out/jets/folded
+          out/chronolog-wasi-prover execute out/folded.json --jet out/jets/folded | cut -c1-900
+          out/chronolog-wasi-prover prove out/folded.json folded/private-history-jet --po2 19 --public-program --jet out/jets/folded
+          out/chronolog-wasi-prover verify folded/private-history-jet/receipt.bin folded/private-history-jet/journal.json --jet out/jets/folded
+      - uses: actions/upload-artifact@v7
+        with:
+          name: folded
+          path: folded
+          retention-days: 3
+
+  collect:
+    needs: [guests, prove, fold]
     if: ${{ !cancelled() && needs.guests.result == 'success' && (needs.prove.result == 'success' || needs.prove.result == 'skipped') }}
     runs-on: ubuntu-24.04
     steps:
@@ -186,6 +228,12 @@ jobs:
           pattern: receipt-*
           merge-multiple: true
           path: tree/proofs/wasi/fixtures/proofs
+      # What was proved is kept, also where the folded proof fails
+      - uses: actions/download-artifact@v7
+        if: ${{ needs.fold.result == 'success' }}
+        with:
+          name: folded
+          path: tree/proofs/wasi/fixtures/proofs-folded
       - run: tar xf out/pins.tar -C tree && find tree -type f | xargs sha256sum
       - uses: actions/upload-artifact@v7
         with:

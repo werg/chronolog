@@ -237,7 +237,7 @@ A run with a salt (32 random bytes, new for each run) is hidden. Its proof commi
 (`wasi-process-sealed.ts`, `sealed_journal` in the proof core) instead of the journal above:
 
 ```json
-{"format":"chronolog-wasi-process-sealed/v1","profile":"wasi-proc-v3","io":"posix/v1","rules":"…","purpose":"<32 bytes>","sealed":{"args":"…", … ,"stdout":"…"}}
+{"format":"chronolog-wasi-process-sealed/v1","reference":"<32 bytes>","profile":"wasi-proc-v3","io":"posix/v1","rules":"…","purpose":"<32 bytes>","sealed":{"args":"…", … ,"stdout":"…"}}
 ```
 
 It says that *some* program ran by these rules. Which one, on what, how it ended and what it took are 13 commitments:
@@ -257,6 +257,20 @@ It says that *some* program ran by these rules. Which one, on what, how it ended
 - **To show less than a field**, a program that everybody may know runs over the field and prints what may be known: its `module`, `stdout` and `outcome` are opened, its `input` is not.
 - **`purpose`** says what the proof is for, and a checker has to name the one it expects. A proof made for one use is refused for another. To accept a proof once only, a checker puts
   something new into it, for example the digest of its own question.
+- **`reference`** is the image of the reference guest. Every sealed journal names it, and the receipt checker refuses one that names another image than its own (see below).
+
+### Proofs inside of a sealed run
+
+A sealed run may call `chronolog_proc.zk_verify(receipt, journal, image)`. The guest takes the other proof as an assumption (`env::verify`), and the prover resolves it with that proof's own
+receipt. So the run's receipt has the other proof in it: whoever checks it needs neither the other receipt nor its journal, and it is as large as before, however many there were. The witness has the
+proofs the run checked (`proofs`), and `chronolog-wasi-prover` checks each of them before it starts.
+
+- **By which image.** Image 0 means the reference image, which a guest can't know of itself. Its journal names the one it was told (`reference`), and that is right only if it is the checker's own. The
+  other proof's journal, if it is a sealed one, has to name the same.
+- **Only proofs that hold.** No guest can show that there is no proof. Where a device would answer 0 or -3, the run isn't provable (`WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify`). The same goes
+  for SP1's receipts and for a public run, whose journal has no place for the image.
+- **What it shows.** The receipt ends in the recursion program `resolve` and not in `join`, so it tells that other proofs were checked. How many and which, it doesn't. A program shows of them what it
+  prints, so one that is to be believed prints or checks their purpose.
 
 `verifyWasiProcessSealedProof()` checks the certificate, the purpose, each opening and last the receipt. What it returns has only the fields that were opened: a checker that needs another one refuses.
 
@@ -268,7 +282,7 @@ It says that *some* program ran by these rules. Which one, on what, how it ended
 | RISC Zero, jet | `upstream-claim`, if the run opens `module` and `limits` | the image is made for one program with one memory, and so names both. A run that doesn't open them is refused (`WASI_PROCESS_JET_MISMATCH`; the prover wants `--public-program`) |
 | SP1, compressed | refused | its provers put no random values into the trace. What the receipt opens are values of the run |
 
-A receipt also names its last recursion program. `chronolog-wasi-prover` cuts a sealed run into at least two segments, so that this is always the same one (`join`) and doesn't tell the size of a short run.
+A receipt also names its last recursion program. `chronolog-wasi-prover` cuts a sealed run into at least two segments, so that this is always the same one (`join`, or `resolve` after proofs inside of the run) and doesn't tell the size of a short run.
 Not hidden: that a run of these rules was proved, the purpose, and to whoever watches the prover, how long it took. The prover itself sees everything: a run stays hidden only from those it is not proved by.
 
 ## Adoption
@@ -321,8 +335,9 @@ which jet images a replica trusts (`trustedJetImages`).
 
 `zk verify` uses it by default; `--portable` runs the verifier compiled into the command. Both
 metering rewriters admit the import, so the reference cannot prove a false `module_rejected`
-for a module that imports it; the `posix/v1` host refuses the call, so a run that calls
-`zk_verify` is not itself provable (that would need recursion).
+for a module that imports it. A run that calls `zk_verify` is itself provable if it is a sealed one and the
+proofs it checks hold ([Proofs inside of a sealed run](#proofs-inside-of-a-sealed-run)); in a public run the
+`posix/v1` host refuses the call.
 
 ## Measurements
 
@@ -486,7 +501,7 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, `zk_verify`, spawning a program by CAS reference, and non-integer JSON numbers in topic answers. A program may import
+  `inflate_raw`, `zk_verify` in a public run or of a proof that doesn't hold, spawning a program by CAS reference, and non-integer JSON numbers in topic answers. A program may import
   them: the guest refuses the run once one is called.
 - **Jobs whose order the guest does not know.** One in which a process uses 100,000,000 fuel in one turn while others are ready:
   the runtime lets them go on in between. And one in which a program starts another or waits that the runtime may be unable to stop

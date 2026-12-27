@@ -49,6 +49,16 @@ pub const SEALED_FIELDS: [&str; 13] = [
 pub const IO_PROFILE: &str = "posix/v1";
 pub const RULES_VERSION: &str = crate::meter::WASM_RULES_VERSION;
 
+/// Whether there is a proof by `image` with this journal. A guest shows that by an assumption, which the prover has to resolve, and never answers no: a run in which a proof does
+/// not hold can't be proved. It doesn't look at the receipt, which a device does that runs the same.
+pub type Proven = fn(receipt: &[u8], journal: &[u8], image: &[u8; 32]) -> bool;
+
+/// Whether a proof with this journal is one that counts inside of a sealed run: of a public run, or of a sealed one that goes by the same reference image.
+pub fn counts_inside(journal: &[u8], reference: &[u8; 32]) -> bool {
+    journal.starts_with(alloc::format!("{{\"format\":\"{JOURNAL_FORMAT}\",").as_bytes())
+        || journal.starts_with(alloc::format!("{{\"format\":\"{SEALED_JOURNAL_FORMAT}\",\"reference\":\"{}\",", hex(reference)).as_bytes())
+}
+
 /// One process invocation, after the runtime's input normalization, with its witness.
 #[derive(Default)]
 pub struct Invocation {
@@ -65,6 +75,11 @@ pub struct Invocation {
     pub salt: [u8; 32],
     /// What a sealed proof is for (a digest its checker expects), in the open: a proof made for one use is none for another.
     pub purpose: [u8; 32],
+    /// The image of the reference guest, which a sealed run takes other proofs by (`chronolog_proc.zk_verify`). No guest knows its own, so the journal names it, always, and a
+    /// checker compares it with the one that it checks the receipt against.
+    pub reference: [u8; 32],
+    /// How this guest or host makes sure of another proof: of the receipt, the journal and the image. None: it can't.
+    pub proven: Option<Proven>,
     pub package_inodes: bool,
     pub queries_log: bool,
     pub packages: Vec<(String, String)>,
@@ -210,6 +225,7 @@ impl Invocation {
         w.raw(&self.max_memory_bytes.to_le_bytes());
         w.raw(&self.salt);
         w.raw(&self.purpose);
+        w.raw(&self.reference);
         w.raw(&[u8::from(self.package_inodes), u8::from(self.queries_log)]);
         w.pairs(&self.packages);
         w.u32(self.executables.len() as u32);
@@ -303,6 +319,7 @@ impl Invocation {
         inv.max_memory_bytes = r.i64()? as u64;
         inv.salt = r.take(32)?.try_into().ok()?;
         inv.purpose = r.take(32)?.try_into().ok()?;
+        inv.reference = r.take(32)?.try_into().ok()?;
         inv.package_inodes = r.flag()?;
         inv.queries_log = r.flag()?;
         inv.packages = r.pairs()?;
@@ -367,8 +384,8 @@ impl Invocation {
         if r.p < bytes.len() && r.flag()? {
             inv.processes = Some(r.string()?);
         }
-        // A public journal doesn't say what the proof is for: a run that asks for that has a salt.
-        if inv.salt == [0; 32] && inv.purpose != [0; 32] {
+        // A public journal doesn't say what the proof is for, or by which image it took others: a run that asks for that has a salt.
+        if inv.salt == [0; 32] && (inv.purpose != [0; 32] || inv.reference != [0; 32]) {
             return None;
         }
         if r.p != bytes.len() || inv.max_fuel == 0 || inv.max_fuel > (1 << 53) - 1 {
@@ -617,6 +634,7 @@ pub struct Header {
 
 pub struct SealedHeader {
     pub purpose: [u8; 32],
+    pub reference: [u8; 32],
     fields: Vec<(&'static str, [u8; 32])>,
 }
 
@@ -656,6 +674,7 @@ impl Invocation {
         let of = |field: &'static str, doc: Json| (field, seal(&self.salt, field, doc.canonical_string().as_bytes()));
         Some(SealedHeader {
             purpose: self.purpose,
+            reference: self.reference,
             fields: alloc::vec![
                 of("args", str_list(&self.args)),
                 of("context", obj(context)),
@@ -711,7 +730,7 @@ pub fn journal(inv: &Header, id: &ModuleIdentity, r: &RunResult, output: &str) -
     j.into_bytes()
 }
 
-/// The journal of a run with a salt. It shows that some program ran by these rules, and `purpose`. Everything else, how it ended
+/// The journal of a run with a salt. It shows that some program ran by these rules, `purpose`, and `reference`. Everything else, how it ended
 /// and what it took included, is a commitment (`SEALED_FIELDS`). As in the output, a run that did not exit has no streams or effects.
 fn sealed_journal(salt: &[u8; 32], header: &SealedHeader, id: &ModuleIdentity, r: &RunResult) -> Vec<u8> {
     let exited = matches!(r.outcome, Outcome::Exit(_));
@@ -743,7 +762,8 @@ fn sealed_journal(salt: &[u8; 32], header: &SealedHeader, id: &ModuleIdentity, r
     ]);
     fields.sort_by_key(|(name, _)| *name);
     let mut j = alloc::format!(
-        "{{\"format\":\"{SEALED_JOURNAL_FORMAT}\",\"profile\":\"wasi-proc-v3\",\"io\":\"{IO_PROFILE}\",\"rules\":\"{RULES_VERSION}\",\"purpose\":\"{}\",\"sealed\":{{",
+        "{{\"format\":\"{SEALED_JOURNAL_FORMAT}\",\"reference\":\"{}\",\"profile\":\"wasi-proc-v3\",\"io\":\"{IO_PROFILE}\",\"rules\":\"{RULES_VERSION}\",\"purpose\":\"{}\",\"sealed\":{{",
+        hex(&header.reference),
         hex(&header.purpose)
     );
     for (i, (name, digest)) in fields.iter().enumerate() {

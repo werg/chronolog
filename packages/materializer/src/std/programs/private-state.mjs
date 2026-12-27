@@ -9,10 +9,9 @@ import { addNote, NO_NOTES, openSealedJournal, PRIVATE_STATE_FORMAT, privateStat
  *
  * Config: `program`, the module whose runs count; `checker`, the descriptor of `zk` (in `derive.descriptors` too); `image`, the image of the program's
  * translation if proofs may be made with it. `adds`, the capability (`administrator`, `publisher` …) whose holders put in notes without a proof.
- * `code` and `axioms`, if the program is hidden (docs/HIDDEN_CODE.md): `program` is `run-axioms` then, and each step has the proof of the hidden run beside the one that
- * the axioms hold of it.
+ * `code` and `axioms`, if the program is hidden (docs/HIDDEN_CODE.md): `program` is `run-axioms` then, whose proof has that of the hidden run in it.
  * `laws` and `keeper`, if the hidden program has to be one that was proved to keep them: a law is `{ checker, statement, shell, image? }`, `keeper` is `{ program, image? }` with the
- * module `kept-code`. The topic takes no step before `keep` brought the proofs for each law. They are made once, for the topic's `code`.
+ * module `kept-code`. The topic takes no step before `keep` brought a proof for each law. They are made once, for the topic's `code`.
  * In place of `checker`, `members` and `needs`: a run waits until so many of these people ran it too and sent `vouch`. That is no proof: they see the state, and are believed.
  * A program of one's own imports `sealedRun`, `advance` and `spend`, and decides what follows from what a run says.
  */
@@ -54,7 +53,7 @@ function bundleOf(ref) {
 }
 
 /** What the program said in the run that `proof` names, or a refusal. The proof has to be for this topic, by this author, and for these public words. */
-export function sealedRun(tx, ctx, { proof, run, says = null }) {
+export function sealedRun(tx, ctx, { proof, says = null }) {
   const { program, checker, image, code, axioms } = ctx.config ?? {}, hidden = code !== undefined || axioms !== undefined;
   if (typeof program !== 'string' || typeof checker !== 'string') return no('config', 'the config names no `program` or `checker`');
   if (hidden && (!HASH.test(code) || !Array.isArray(axioms))) return no('config', 'a hidden program has its `code` and its `axioms`');
@@ -63,16 +62,12 @@ export function sealedRun(tx, ctx, { proof, run, says = null }) {
   const shown = proven(bundle, purposeOf(tx), checker, image);
   if (!shown.ok) return shown;
   const { ok, said, ...why } = saidIn(shown.opened, program, tx.author, says, axioms);
-  if (!ok || !hidden) return { ok, said, ...why };
-  if (said.code !== code) return no('code', 'the run is by another hidden program than the topic\'s');
-  // The proof of the hidden program's own run. By the reference image alone: another one names the program
-  const hiddenRun = bundleOf(run), made = hiddenRun === null ? no('run', 'the command names no `run`, the proof of the hidden program\'s own run') : proven(hiddenRun, purposeOf(tx), checker);
-  return !made.ok ? made : made.journal === said.run ? { ok, said } : no('run', 'the axioms are said to hold of another run');
+  return ok && hidden && said.code !== code ? no('code', 'the run is by another hidden program than the topic\'s') : { ok, said, ...why };
 }
 
 /** By what the state remembers that the topic's code keeps a law. Another code, law or keeper needs a proof of its own. */
 const lawId = ({ code, keeper }, law) => sha256(canonicalJson([code, keeper.program, lawText(law)]));
-const lawText = ({ checker, statement, shell }) => canonicalJson({ checker, statement, shell });
+const lawText = ({ checker, statement, shell, image }) => canonicalJson({ checker, statement, shell, ...(image === undefined ? {} : { image }) });
 /** The first law that the topic's code wasn't shown to keep yet, or a refusal of the config. */
 export function lawless(state, ctx) {
   const { laws, keeper, code, checker } = ctx.config ?? {};
@@ -81,24 +76,21 @@ export function lawless(state, ctx) {
   if (!Array.isArray(laws) || laws.length === 0 || !laws.every(isLaw) || typeof keeper?.program !== 'string' || !HASH.test(code) || typeof checker !== 'string') return no('config', '`laws` go with `keeper`, `code` and `checker`');
   return laws.every(law => state?.kept?.includes(lawId(ctx.config, law))) ? null : no('law', 'the hidden program was not shown to keep each of the topic\'s laws yet: `keep`');
 }
-/** The proof that the law's checker passed the topic's hidden program, and the proof of the checker's run. Anybody may bring them: they say nothing of who made them. */
-function keep(state, tx, ctx, { law: at, proof, run }) {
+/** The proof that the law's checker passed the topic's hidden program. Anybody may bring it: it says nothing of who made it. */
+function keep(state, tx, ctx, { law: at, proof }) {
   const refused = lawless(null, ctx), { laws, keeper, checker, code } = ctx.config ?? {}, law = laws?.[at];
   if (refused === null || refused.code === 'private-state:config') return refused ?? no('config', 'the topic has no laws');
   if (!Number.isSafeInteger(at) || law === undefined) return no('input', '`law` is the place of a law in the config');
-  const said = bundleOf(proof), checked = bundleOf(run);
-  if (said === null || checked === null) return no('proof', 'the command names no `proof` and `run`, or one that is too large');
+  const said = bundleOf(proof);
+  if (said === null) return no('proof', 'the command names no proof, or one that is too large');
   const shown = proven(said, purposeOf(tx), checker, keeper.image);
   if (!shown.ok) return shown;
   const has = (field, value) => shown.opened[field] === value;
   if (!has('module', JSON.stringify(keeper.program))) return no('program', 'the run is by another program, or does not say by which');
   if (!has('args', JSON.stringify(['kept-code', lawText(law)]))) return no('args', 'the run is about another law');
   if (!has('outcome', '{"exitCode":0,"outcome":"exit"}') || typeof shown.opened.stdout !== 'string') return no('refused', 'the program refused, or the run does not show what it said');
-  const { format, run: journal, codes } = JSON.parse(shown.opened.stdout);
+  const { format, codes } = JSON.parse(shown.opened.stdout);
   if (format !== 'chronolog-kept-code/v1' || !codes.includes(code)) return no('code', 'another hidden program than the topic\'s was shown to keep the law');
-  const made = proven(checked, purposeOf(tx), checker, law.image);
-  if (!made.ok) return made;
-  if (made.journal !== journal) return no('run', 'the law was found to be kept in another run');
   return { ok: true, state: { ...state, kept: [...new Set([...state?.kept ?? [], lawId(ctx.config, law)])].sort() } };
 }
 
@@ -194,9 +186,9 @@ export default {
   },
   describe: () => ({
     commands: [
-      { name: 'advance', description: 'Move the state on by a proven run. `proof`: a sealed proof as a blob (`run`, a sealed run without a proof, where members vouch). `says`: the public words it was made for. `run`: the proof of the hidden program\'s run, where the program is hidden.', input: { type: 'object' } },
+      { name: 'advance', description: 'Move the state on by a proven run. `proof`: a sealed proof as a blob (`run`, a sealed run without a proof, where members vouch). `says`: the public words it was made for.', input: { type: 'object' } },
       { name: 'spend', description: 'Spend notes and make others by a proven run. Nobody sees which were spent.', input: { type: 'object' } },
-      { name: 'keep', description: 'Show that the topic\'s hidden program was proved to keep a law. `law`: its place in the config. `proof`: of the run of `kept-code`. `run`: of the law\'s checker.', input: { type: 'object', required: ['law', 'proof', 'run'] } },
+      { name: 'keep', description: 'Show that the topic\'s hidden program was proved to keep a law. `law`: its place in the config. `proof`: of the run of `kept-code`.', input: { type: 'object', required: ['law', 'proof'] } },
       { name: 'vouch', description: 'Where the topic goes by its members: say that you ran it too. `author`: whose run waits. `run`: SHA-256 of the journal that came out for you.', input: { type: 'object', required: ['author', 'run'] } },
       { name: 'add', description: 'Put in notes without a proof.', input: { type: 'object', required: ['notes'] } },
     ],

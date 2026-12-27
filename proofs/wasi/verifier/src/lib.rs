@@ -12,7 +12,11 @@ include!("image-id.rs");
 mod profile;
 use profile::{MAX_JOURNAL_BYTES, MAX_RECEIPT_BYTES};
 
-const JOURNAL_PREFIXES: [&[u8]; 2] = [b"{\"format\":\"chronolog-wasi-process-run/v3\",", b"{\"format\":\"chronolog-wasi-process-sealed/v1\","];
+/// Whether a journal is of the two kinds. A sealed run that checked other proofs took them by the reference image its journal names, which its prover said: only this one counts.
+fn known(journal: &[u8]) -> bool {
+    let bytes: Vec<u8> = IMAGE_ID.iter().flat_map(|w| w.to_le_bytes()).collect();
+    chronolog_wasi_proof_core::statement::counts_inside(journal, &bytes.try_into().unwrap())
+}
 
 /// Verify against the reference image.
 pub fn verify(receipt: &[u8], journal: &[u8]) -> bool {
@@ -21,7 +25,7 @@ pub fn verify(receipt: &[u8], journal: &[u8]) -> bool {
 
 /// Verify against an explicit image (a trusted jet).
 pub fn verify_image(receipt: &[u8], journal: &[u8], image: [u32; 8]) -> bool {
-    if image == [0; 8] || !JOURNAL_PREFIXES.iter().any(|p| journal.starts_with(p)) || receipt.len() > MAX_RECEIPT_BYTES || journal.len() > MAX_JOURNAL_BYTES {
+    if image == [0; 8] || !known(journal) || receipt.len() > MAX_RECEIPT_BYTES || journal.len() > MAX_JOURNAL_BYTES {
         return false;
     }
     // Pinned bincode fixed-int LE layout: Receipt starts with InnerReceipt, whose Succinct

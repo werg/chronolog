@@ -34,6 +34,7 @@ const PROGRAMS = [
   { file: 'private-balance.wasm', crate: 'chronolog-sealed-guest', bin: 'private-balance', constant: 'PRIVATE_BALANCE', what: 'A balance that only its owner knows', features: [], stack: 65536 },
   { file: 'private-notes.wasm', crate: 'chronolog-sealed-guest', bin: 'private-notes', constant: 'PRIVATE_NOTES', what: 'Amounts that change hands unseen', features: [], stack: 65536 },
   { file: 'kept-code.wasm', crate: 'chronolog-kept-code', bin: 'kept-code', constant: 'KEPT_CODE', what: 'That a hidden program was proved to keep a law', features: [], stack: 65536 },
+  { file: 'private-history.wasm', crate: 'chronolog-private-history', bin: 'private-history', constant: 'PRIVATE_HISTORY', what: 'One proof of all steps of a private topic', features: [], stack: 1048576 },
   { file: 'run-axioms.wasm', crate: 'chronolog-run-axioms', bin: 'run-axioms', constant: 'RUN_AXIOMS', what: 'Axioms that hold of a run by a hidden program', features: [], stack: 1048576 },
 ] as const
 const problems: string[] = []
@@ -49,7 +50,7 @@ for (const { file, crate, bin, constant, what, features, stack } of PROGRAMS) {
   })
   let bytes = await readFile(join(target, 'wasm32-unknown-unknown/release', `${bin}.wasm`))
   const old = await readFile(committed).catch(() => null)
-  const other = WebAssembly.Module.imports(new WebAssembly.Module(bytes)).filter(i => i.module !== 'wasi_snapshot_preview1')
+  const other = WebAssembly.Module.imports(new WebAssembly.Module(bytes)).filter(i => i.module !== 'wasi_snapshot_preview1' && i.name !== 'zk_verify')
   if (other.length > 0) throw new Error(`SEALED_PROGRAM_IMPORTS: ${file}: ${other.map(i => `${i.module}.${i.name}`).join(', ')}`)
   if (mode === '--update') await writeFile(committed, bytes)
   else if (!builtHere && old !== null) {

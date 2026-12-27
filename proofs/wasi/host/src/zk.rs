@@ -18,6 +18,8 @@ const DEFAULT_PO2: u32 = 20;
 /// `join.zkr`, the recursion program that makes one receipt of two. A receipt names its last program, and `lift` has one for each
 /// segment size: a sealed run's receipt always ends in a join, so that it doesn't say how small the run was.
 const JOIN: &str = "be90046f2f27635c10f4b440c21cec1ab9be7c0ceedbcb771be8e62a47b6ef4a";
+/// `resolve.zkr`, which puts another proof in the place of an assumption. A run that checked other proofs ends in it: its receipt shows that it did, not how many or which.
+const RESOLVE: &str = "f8d1a9137a554402c2d05f3508c41642dde583520e481319042a4655695f8a51";
 
 struct Target {
     elf: Vec<u8>,
@@ -66,8 +68,29 @@ fn framed(input: &[u8]) -> Vec<u8> {
     [&(input.len() as u32).to_le_bytes(), input].concat()
 }
 
-fn env_for(input: &[u8], po2: Option<u32>) -> Result<ExecutorEnv<'static>, String> {
+/// The other proofs that a request's run checks (`proofs`), each of them checked here first.
+fn inner_proofs(request: &str) -> Result<Vec<Receipt>, String> {
+    let request: serde_json::Value = serde_json::from_slice(&std::fs::read(request).map_err(|e| format!("{request}: {e}"))?).map_err(|e| e.to_string())?;
+    let each = request["proofs"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter();
+    each.map(|p| {
+        let text = |name: &str| p[name].as_str().ok_or(format!("proofs.{name}"));
+        let image: [u8; 32] = crate::hex_decode(text("imageHex")?)?.try_into().map_err(|_| "proofs.imageHex")?;
+        inner(&crate::base64_decode(text("receiptBase64")?)?, text("journal")?.as_bytes(), &image).map_err(|e| format!("INNER_PROOF: {e}"))
+    })
+    .collect()
+}
+
+fn inner(receipt: &[u8], journal: &[u8], image: &[u8; 32]) -> Result<Receipt, String> {
+    let receipt: Receipt = bincode::deserialize(receipt).map_err(|e| e.to_string())?;
+    verify_receipt(&receipt, Digest::from(*image), journal)?;
+    Ok(receipt)
+}
+
+fn env_for(input: &[u8], po2: Option<u32>, proofs: &[Receipt]) -> Result<ExecutorEnv<'static>, String> {
     let mut builder = ExecutorEnv::builder();
+    for proof in proofs {
+        builder.add_assumption(proof.clone());
+    }
     builder.write_slice(&framed(input));
     if let Some(po2) = po2 {
         builder.segment_limit_po2(po2);
@@ -91,11 +114,11 @@ pub fn verify_receipt(receipt: &Receipt, image: Digest, journal: &[u8]) -> Resul
 }
 
 /// The segment size for a sealed run: the largest up to `po2` that cuts it into several, so that its proof ends in a join.
-fn sealed_po2(input: &[u8], target: &Target, po2: u32, public_program: bool) -> Result<u32, String> {
+fn sealed_po2(input: &[u8], target: &Target, po2: u32, public_program: bool, proofs: &[Receipt]) -> Result<u32, String> {
     if target.jet.is_some() && !public_program {
         return Err("SEALED_JET: a jet's image names its program. Prove a sealed run on the reference image, or say --public-program if its checker is to know the program and its limits".into());
     }
-    let cycles = default_executor().execute(env_for(input, Some(po2))?, &target.elf).map_err(|e| format!("EXECUTE: {e}"))?;
+    let cycles = default_executor().execute(env_for(input, Some(po2), proofs)?, &target.elf).map_err(|e| format!("EXECUTE: {e}"))?;
     if cycles.segments.len() > 1 {
         return Ok(po2);
     }
@@ -105,7 +128,8 @@ fn sealed_po2(input: &[u8], target: &Target, po2: u32, public_program: bool) -> 
 /// The native reference run of the same request: the output to disclose, and a cross-check
 /// that the zkVM committed exactly the journal the reference engine computes natively.
 fn native_reference(request: &str, journal: &[u8]) -> Result<chronolog_wasi_proof_core::Finished, String> {
-    let (inv, module, _) = read_request(request)?;
+    let (mut inv, module, _) = read_request(request)?;
+    inv.proven = Some(|receipt, journal, image| inner(receipt, journal, image).is_ok());
     let native = chronolog_wasi_proof_core::reference::run(inv, &module)?;
     if native.journal != journal {
         return Err(format!(
@@ -144,7 +168,7 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             let input = guest_input(&args[0], &target)?;
             let po2 = flag(args, "--po2").map(|p| p.parse().map_err(|_| "--po2")).transpose()?;
             let started = Instant::now();
-            let session = default_executor().execute(env_for(&input, po2)?, &target.elf).map_err(|e| format!("EXECUTE: {e}"))?;
+            let session = default_executor().execute(env_for(&input, po2, &inner_proofs(&args[0])?)?, &target.elf).map_err(|e| format!("EXECUTE: {e}"))?;
             let ms = started.elapsed().as_millis();
             native_reference(&args[0], &session.journal.bytes)?;
             let journal = String::from_utf8(session.journal.bytes.clone()).map_err(|e| e.to_string())?;
@@ -178,19 +202,20 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
             let po2 = flag(args, "--po2").map(|p| p.parse().map_err(|_| "--po2")).transpose()?.unwrap_or(DEFAULT_PO2);
             let sealed = read_request(&args[0])?.0.salt != [0; 32];
-            let po2 = if sealed { sealed_po2(&input, &target, po2, args.iter().any(|a| a == "--public-program"))? } else { po2 };
+            let proofs = inner_proofs(&args[0])?;
+            let po2 = if sealed { sealed_po2(&input, &target, po2, args.iter().any(|a| a == "--public-program"), &proofs)? } else { po2 };
             let (made, stats) = match flag(args, "--receipt") {
                 Some(path) => (bincode::deserialize::<Receipt>(&std::fs::read(path).map_err(|e| format!("{path}: {e}"))?).map_err(|e| e.to_string())?, None),
                 None => {
                     let started = Instant::now();
-                    let info = default_prover().prove_with_opts(env_for(&input, Some(po2))?, &target.elf, &ProverOpts::succinct()).map_err(|e| format!("PROVE: {e}"))?;
+                    let info = default_prover().prove_with_opts(env_for(&input, Some(po2), &proofs)?, &target.elf, &ProverOpts::succinct()).map_err(|e| format!("PROVE: {e}"))?;
                     (info.receipt, Some((info.stats, started.elapsed().as_millis())))
                 }
             };
             let journal = made.journal.bytes.clone();
             verify_receipt(&made, target.image, &journal)?;
-            if sealed && !matches!(&made.inner, InnerReceipt::Succinct(s) if s.control_id.to_string() == JOIN) {
-                return Err("SEALED_LAST_STEP: the receipt doesn't end in a join and would say how long the run was".into());
+            if sealed && !matches!(&made.inner, InnerReceipt::Succinct(s) if s.control_id.to_string() == if proofs.is_empty() { JOIN } else { RESOLVE }) {
+                return Err("SEALED_LAST_STEP: the receipt doesn't end as that of every sealed run does, and would say how long the run was".into());
             }
             let receipt = bincode::serialize(&made).map_err(|e| e.to_string())?;
             std::fs::write(out.join("receipt.bin"), &receipt).map_err(|e| e.to_string())?;
@@ -266,7 +291,7 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             let elf = risc0_binfmt::ProgramBinary::new(&user_elf, risc0_zkos_v1compat::V1COMPAT_ELF).encode();
             let image = risc0_binfmt::compute_image_id(&elf).map_err(|e| e.to_string())?;
             let info = default_prover()
-                .prove_with_opts(env_for(&journal, Some(18))?, &elf, &ProverOpts::succinct())
+                .prove_with_opts(env_for(&journal, Some(18), &[])?, &elf, &ProverOpts::succinct())
                 .map_err(|e| format!("PROVE: {e}"))?;
             verify_receipt(&info.receipt, image, &journal)?;
             let receipt = bincode::serialize(&info.receipt).map_err(|e| e.to_string())?;

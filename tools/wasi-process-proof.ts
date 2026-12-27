@@ -4,6 +4,8 @@
  *   node --import tsx tools/wasi-process-proof.ts fixtures          regenerate proofs/wasi/fixtures/cases.json
  *   node --import tsx tools/wasi-process-proof.ts run <scenario.json> print the journal, output and witness
  *   node --import tsx tools/wasi-process-proof.ts input <case> <out.json>  write a case's witness (absolute module paths)
+ *   node --import tsx tools/wasi-process-proof.ts folded <proofs-dir> <out.json>
+ *       the witness of a `private-history` run that checks the receipt of `private-balance-jet`, so that its proof has that one in it
  *   node --import tsx tools/wasi-process-proof.ts witness <program.wasm> <run.json> <out.json>
  *       the witness of a program's run (`{ inputs, maxFuel, maxMemoryBytes }`), of the module this runtime makes of it
  *   node --import tsx tools/wasi-process-proof.ts certify <input.json> <prove-dir> <bundle.json>
@@ -28,6 +30,8 @@ import { FIXTURES, generateCases, runScenario, type Case, type Scenario } from '
 import { putWasiProcessProof, runWasiProcessForProof, wasiProcessProofBundle, type WasiProcessJetBuild, type WasiProcessProofInput, type WasiProcessSp1Build } from '../packages/materializer/src/wasi-process-proof.js'
 import { createSp1ProverClient } from '../packages/materializer/src/sp1-prover-client.js'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Reads } from '../packages/materializer/src/wasi-proc-v3.js'
+import { WASI_PROCESS_REFERENCE_IMAGE_ID } from '../packages/materializer/src/wasi-process-proof-artifact.js'
+import { foldedCase } from '../packages/peer-session/src/folded-fixture.js'
 import { lowerWasmThreads } from '../packages/materializer/src/wasm-threads-lowering.js'
 import type { JsonValue } from '@chronolog/protocol'
 
@@ -57,12 +61,17 @@ if (process.argv[2] === 'fixtures') {
   console.log(JSON.stringify({ journal: run.journal, output: run.output, input: run.input }))
 } else if (process.argv[2] === 'input' && process.argv[4] !== undefined) {
   const cases = JSON.parse(await readFile(resolve(FIXTURES, 'cases.json'), 'utf8')) as Case[]
-  const input = structuredClone(cases.find(c => c.name === process.argv[3])?.input) as Record<string, unknown> & { module: string; executables: { module: string }[] }
+  const input = structuredClone(cases.find(c => c.name === process.argv[3])?.input) as Record<string, unknown> & { module: string; referenceHex: string; executables: { module: string }[] }
   if (input === undefined) throw new Error(`no proven case ${process.argv[3]}`)
   const abs = (m: string) => (m.startsWith('base64:') ? m : resolve(FIXTURES, m))
   input.module = abs(input.module)
+  // The fixtures' own journals name no image that exists
+  if (/[^0]/u.test(input.referenceHex)) input.referenceHex = WASI_PROCESS_REFERENCE_IMAGE_ID
   for (const e of input.executables) e.module = abs(e.module)
   await writeFile(process.argv[4], JSON.stringify(input))
+} else if (process.argv[2] === 'folded' && process.argv[4] !== undefined) {
+  const [proofs, out] = process.argv.slice(3) as [string, string]
+  await writeFile(out, JSON.stringify((await foldedCase(resolve(proofs, 'private-balance-jet'))).run.input))
 } else if (process.argv[2] === 'witness' && process.argv[5] !== undefined) {
   const [program, request, out] = process.argv.slice(3) as [string, string, string]
   const { inputs, ...limits } = JSON.parse(await readFile(request, 'utf8')) as { inputs: Record<string, JsonValue>; maxFuel: number; maxMemoryBytes: number }
@@ -198,6 +207,6 @@ if (process.argv[2] === 'fixtures') {
   console.log(JSON.stringify({ matched, refused, noJet: unbuilt, failures }, null, 1))
   if (failures.length > 0) process.exitCode = 1
 } else if (import.meta.url === `file://${process.argv[1]}`) {
-  console.error('usage: wasi-process-proof.ts fixtures | run <scenario.json> | input <case> <out.json> | certify <input.json> <prove-dir> <bundle.json> | jet-differential <prover> <work-dir> [case...]')
+  console.error('usage: wasi-process-proof.ts fixtures | run <scenario.json> | input <case> <out.json> | folded <proofs-dir> <out.json> | certify <input.json> <prove-dir> <bundle.json> | jet-differential <prover> <work-dir> [case...]')
   process.exitCode = 2
 }

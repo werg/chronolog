@@ -2244,6 +2244,8 @@ export interface WasiProcV3Observer {
   }) => void
   /** Optional import wrapper (used by process-proof capture to guard unprovable imports on scheduled runs too). */
   readonly wrapImports?: (imports: WebAssembly.Imports, isRoot: boolean) => WebAssembly.Imports
+  /** A proof that the run checked itself (`chronolog_proc.zk_verify`), and what it was told: 1 that it holds. */
+  readonly proofChecked?: (proof: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
   /** Remaining fuel of the run right before conclusion (used by process-proof capture). */
   readonly fuelRemaining?: (remaining: number) => void
 }
@@ -2370,6 +2372,7 @@ interface SharedProcState {
   readonly instantiate: WasiProcV3Instantiate | undefined
   /** Of a run that is proved (`WasiProcV3Observer.wrapImports`): its programs then leave the exact fuel at a trap. */
   readonly wrapImports: WasiProcV3Observer['wrapImports']
+  readonly proofChecked: WasiProcV3Observer['proofChecked']
   readonly exactTraps: boolean
   /** What each job that runs holds (`runJob`), outermost first. */
   readonly jobs: ((visit: HeldVisitor, file: (entry: OpenFd) => void) => void)[]
@@ -3341,10 +3344,13 @@ function buildProcessHost(
       }
       try {
         verifier.verify(input, { fuel: new FuelMeter(ZK_VERIFY_BUDGET), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
+        shared.proofChecked?.(input, 1)
         return 1
       } catch (error) {
         if (error instanceof HostFaultError) throw error
-        return error instanceof FuelExhaustedError ? -3 : 0
+        const told = error instanceof FuelExhaustedError ? -3 : 0
+        shared.proofChecked?.(input, told)
+        return told
       }
     },
     sha256: (ptr: number, len: number, outHexPtr: number) => {
@@ -4675,6 +4681,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           stacked: [],
           turn: { budget: RUN_BUDGET, from: maxFuel, floor: 0 },
           wrapImports: options.observer?.wrapImports,
+          proofChecked: options.observer?.proofChecked,
           exactTraps: options.observer?.wrapImports !== undefined,
           compiling,
           workers,

@@ -34,8 +34,8 @@
     (call $check (i32.const 5) (call $within (i64.sub (call $now (i32.const 0)) (local.get $wall)) (i64.const 7000000000) (i64.const 7000100000)))
     (call $sleep (i32.const 1) (local.get $time) (i32.const 1))
     (call $check (i32.const 6) (call $within (i64.sub (call $now (i32.const 1)) (local.get $time)) (i64.const 7000000000) (i64.const 7000200000)))
-    ;; 1,500,000 instructions: a millisecond
+    ;; 1,500,000 instructions, 5 a turn: a millisecond
     (local.set $time (call $now (i32.const 1)))
-    (local.set $k (i32.const 250000))
+    (local.set $k (i32.const 300000))
     (loop $work (br_if $work (local.tee $k (i32.sub (local.get $k) (i32.const 1)))))
     (call $check (i32.const 7) (call $within (i64.sub (call $now (i32.const 1)) (local.get $time)) (i64.const 1000000) (i64.const 1100000)))))

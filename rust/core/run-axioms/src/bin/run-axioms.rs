@@ -17,6 +17,10 @@ fn json(bytes: &[u8]) -> Result<Json, &'static str> {
 fn answer(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
     let mut r = Reader(input);
     let run = SealedRun::read(&mut r).ok_or("run-axioms:run")?;
+    // By the reference image alone: another one is that of one program, and nobody knows this one
+    if !run.proven(None) {
+        return Err("run-axioms:proof");
+    }
     if !run.exited() {
         return Err("run-axioms:outcome");
     }
@@ -40,8 +44,9 @@ fn answer(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err("run-axioms:axiom");
     }
     let at = |field: &str, name: &str| values.iter().find(|(f, _)| *f == field).and_then(|(_, v)| v.get(name)).map(Json::canonical_string);
-    let (says, run_is) = (at("output", "says").unwrap_or_else(|| "null".into()), hex(&run.journal));
+    let says = at("output", "says").unwrap_or_else(|| "null".into());
     if !of_topic {
+        let run_is = hex(&run.journal);
         return r.0.is_empty().then(|| format!("{{\"format\":\"chronolog-run-axioms/v1\",\"run\":\"{run_is}\",\"says\":{says}}}\n").into_bytes()).ok_or("run-axioms:input");
     }
     let mut keys = || Some((r.hash()?, r.hash()?, r.hash().filter(|_| r.0.is_empty())?));
@@ -49,6 +54,6 @@ fn answer(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
     let (was, is) = at("input", "state").zip(at("output", "state")).ok_or("run-axioms:state")?;
     let code = run.code(&code_key).ok_or("run-axioms:code")?;
     let (was, is) = (hex(&commit(&key, was.as_bytes())), hex(&commit(&next_key, is.as_bytes())));
-    Ok(format!("{{\"format\":\"{FORMAT}\",\"was\":\"{was}\",\"is\":\"{is}\",\"code\":\"{}\",\"run\":\"{run_is}\",\"says\":{says}}}\n", hex(&code)).into_bytes())
+    Ok(format!("{{\"format\":\"{FORMAT}\",\"was\":\"{was}\",\"is\":\"{is}\",\"code\":\"{}\",\"says\":{says}}}\n", hex(&code)).into_bytes())
 }
 chronolog_sealed_guest::start!(answer);

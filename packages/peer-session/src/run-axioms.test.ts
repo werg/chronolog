@@ -2,13 +2,16 @@
 import binaryen from 'binaryen'
 import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { openWasiProcessFields, readWasiProcessOpenings } from '../../materializer/src/wasi-process-proof.js'
 import { checkPrivateHistory } from './private-history.js'
 import { privateHead } from './private-state.js'
 import { ANN, BEN, CHECKER, checkSealed, h, LOG, topicOf } from './private-state-fixture.js'
 import { privateAxiomsArgs, privateCode, privateJson, readRunAxioms, type RunAxiom, RUN_AXIOMS_READS, runAxiomsArgs, runAxiomsInput } from './run-axioms.js'
 import { PRIVATE_BALANCE_REF, RUN_AXIOMS_REF } from './sealed-programs.generated.js'
+import { standInReceipt } from './sealed-stand-in.js'
+
+vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
 /** Prints what stands between `{"asks":` and `,` before the first line's end: the next state and what it says, as they were asked for. */
 const obeys = (mark = '') => binaryen.parseText(`(module
@@ -37,12 +40,12 @@ async function hiddenTopic(axioms = AXIOMS) {
   const code = privateCode(codeKey, values), t = await topicOf('run-axioms', { head: privateHead(key(0), privateJson(first)) }, 'purse', undefined, { checker: CHECKER, code, axioms: axioms as unknown as JsonValue })
   const module = await t.put(obeys()), other = await t.put(obeys('another'))
   let at = 0
-  const step = async (from: JsonValue, to: JsonValue, says: JsonValue, o: { module?: string; words?: JsonValue; author?: string; args?: readonly string[]; axioms?: readonly RunAxiom[] } = {}) => {
+  const step = async (from: JsonValue, to: JsonValue, says: JsonValue, o: { module?: string; words?: JsonValue; author?: string; args?: readonly string[]; axioms?: readonly RunAxiom[]; receipt?: Uint8Array } = {}) => {
     const words = o.words ?? says, author = o.author ?? ANN
     const hidden = await t.prove(asks(from, to, says), { module: o.module ?? module, args: o.args ?? ['x'], opens: [] })
     const openings = openWasiProcessFields(hidden.salt, hidden.values, RUN_AXIOMS_READS)
-    const said = await t.prove(runAxiomsInput({ journal: hidden.journal, openings }, { key: key(at), nextKey: key(at + 1), codeKey }), { author, args: privateAxiomsArgs(o.axioms ?? axioms, { author, says: words }) })
-    return { why: said.why, fuel: said.fuel, sends: { proof: said.proof, run: hidden.proof, says: words }, seen: { does: 'advance' as const, author, says: words, proof: said.sealed, run: hidden.sealed } }
+    const said = await t.prove(runAxiomsInput({ journal: hidden.journal, openings, receipt: o.receipt ?? standInReceipt(hidden.journal) }, { key: key(at), nextKey: key(at + 1), codeKey }), { author, args: privateAxiomsArgs(o.axioms ?? axioms, { author, says: words }) })
+    return { why: said.why, fuel: said.fuel, sends: { proof: said.proof, says: words }, seen: { does: 'advance' as const, author, says: words, proof: said.sealed } }
   }
   const send = async (sends: JsonValue, author = ANN) => { const code = await t.send('advance', sends, author); if (code === 'ok') at++; return code }
   return { t, step, send, other, rules: { program: RUN_AXIOMS_REF, code, axioms: axioms as unknown as JsonValue } }
@@ -53,16 +56,15 @@ describe('a topic whose program and state nobody sees', () => {
   it('moves on by the hidden program as long as the axioms hold, and shows neither', async () => {
     const { t, step, send, rules } = await hiddenTopic(), one = await step(first, after('20', '75'), { fee: 5 })
     expect([one.why, await send(one.sends)]).toEqual([null, 'ok'])
-    expect(one.fuel).toBeLessThan(10_000_000)
+    expect(one.fuel).toBeLessThan(30_000_000)
     expect(t.state()).toEqual({ head: privateHead(key(1), privateJson(after('20', '75'))), steps: 1, says: { fee: 5 } })
     expect(await send(one.sends)).toBe('private-state:stale')
     const two = await step(after('20', '75'), after('0', '95'), { fee: 0 })
     expect(await send(two.sends)).toBe('ok')
     expect(t.state().steps).toBe(2)
-    // Somebody outside of the log comes to the same by the four proofs
+    // Somebody outside of the log comes to the same by the two proofs
     const from = { head: privateHead(key(0), privateJson(first)) }, history = (steps = [one.seen, two.seen], by = rules) => checkPrivateHistory({ log: LOG, topic: 'purse', rules: by, from, steps }, checkSealed)
     expect(await history()).toEqual({ now: { head: t.state().head }, says: [{ fee: 5 }, { fee: 0 }], unproven: 0 })
-    await expect(history([one.seen, { ...two.seen, run: one.seen.run }])).rejects.toThrow('PRIVATE_HISTORY_RUN: step 1')
     await expect(history(undefined, { ...rules, code: h(1) })).rejects.toThrow('PRIVATE_HISTORY_CODE: step 0')
     await expect(history(undefined, { ...rules, axioms: [] })).rejects.toThrow('PRIVATE_HISTORY_WORDS: step 0')
   }, 60_000)
@@ -80,17 +82,16 @@ describe('a topic whose program and state nobody sees', () => {
     expect(await no(after('70', '30'), {})).toBe('run-axioms:axiom')
     expect(await no(first, { fee: 0 }, { axioms: [['fine']] })).toBe('run-axioms:axiom')
     expect(await no(first, { fee: 0 }, { axioms: [] })).toBe('run-axioms:axiom')
+    // Nor of a hidden run that nobody proved: a device tells the program so, and a proof can't be had of that
+    await expect(step(first, first, { fee: 0 }, { receipt: utf8('none') })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
   }, 60_000)
 
-  it('takes no step by another program, or by the same one given something else, or with other axioms, another run or another author', async () => {
+  it('takes no step by another program, or by the same one given something else, or with other axioms, or by another author', async () => {
     const { t, step, send, other } = await hiddenTopic(), good = await step(first, after('20', '75'), { fee: 5 })
     expect(await send((await step(first, after('20', '75'), { fee: 5 }, { module: other })).sends)).toBe('private-state:code')
     expect(await send((await step(first, after('20', '75'), { fee: 5 }, { args: ['x', 'y'] })).sends)).toBe('private-state:code')
     expect(await send((await step(first, after('70', '31'), { fee: 0 }, { axioms: [['same', ['output', 'says', 'fee'], ['words', 'fee']]] })).sends)).toBe('private-state:args')
     expect(await send(good.sends, BEN)).toBe('private-state:args')
-    const again = await step(first, after('20', '75'), { fee: 5 })
-    expect(await send({ ...good.sends, run: again.sends.run })).toBe('private-state:run')
-    expect(await send({ proof: good.sends.proof, says: good.sends.says })).toBe('private-state:run')
     expect(t.state()).toEqual({ head: privateHead(key(0), privateJson(first)) })
     // A hidden program without axioms, or axioms without its code
     for (const config of [{ checker: CHECKER, code: h(1) }, { checker: CHECKER, axioms: [] }, { members: [ANN], needs: 1, code: h(1), axioms: [] }]) {
@@ -102,7 +103,7 @@ describe('a topic whose program and state nobody sees', () => {
 it('axioms are said of one run to whoever asks, without a topic', async () => {
   const t = await topicOf('run-axioms', {}), axioms: readonly RunAxiom[] = [['in', ['output', 'says'], ['yes', 'no']], ['same', ['reads', 'pure'], ['input', 'state']]]
   const hidden = await t.prove(asks(true, null, 'yes'), { module: await t.put(obeys()), args: ['x'], opens: [] })
-  const run = { journal: hidden.journal, openings: openWasiProcessFields(hidden.salt, hidden.values, ['input', 'stdout', 'outcome', 'reads']) }
+  const run = { journal: hidden.journal, openings: openWasiProcessFields(hidden.salt, hidden.values, ['input', 'stdout', 'outcome', 'reads']), receipt: standInReceipt(hidden.journal) }
   const said = await t.prove(runAxiomsInput(run), { args: runAxiomsArgs(axioms) })
   expect(said.why).toBe(null)
   const opened = readWasiProcessOpenings(JSON.parse(said.journal) as never, openWasiProcessFields(said.salt, said.values, ['args', 'module', 'outcome', 'stdout']))

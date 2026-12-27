@@ -73,6 +73,8 @@ pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
         executables: core::mem::take(&mut inv.executables),
         writes_allowed: core::mem::take(&mut inv.writes),
         queries_log: inv.queries_log,
+        // Only a sealed journal names the image that such an answer rests on
+        proven: inv.proven.filter(|_| inv.salt != [0; 32]).map(|proven| (proven, inv.reference)),
         answers: core::mem::take(&mut inv.answers).into_iter().collect(),
         users: core::mem::take(&mut inv.users).into_iter().collect(),
         ..Default::default()

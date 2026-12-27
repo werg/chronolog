@@ -144,6 +144,7 @@ pub fn request_value(v: &serde_json::Value, base: &std::path::Path) -> Result<(I
     inv.max_memory_bytes = v["maxMemoryBytes"].as_u64().ok_or("request.maxMemoryBytes")?;
     inv.salt = hex_decode(v["saltHex"].as_str().ok_or("request.saltHex")?)?.try_into().map_err(|_| "saltHex must be 32 bytes")?;
     inv.purpose = hex_decode(v["purposeHex"].as_str().ok_or("request.purposeHex")?)?.try_into().map_err(|_| "purposeHex must be 32 bytes")?;
+    inv.reference = hex_decode(v["referenceHex"].as_str().ok_or("request.referenceHex")?)?.try_into().map_err(|_| "referenceHex must be 32 bytes")?;
     inv.package_inodes = v["packageInodes"].as_bool().unwrap_or(false);
     inv.queries_log = v["queriesLog"].as_bool().unwrap_or(false);
     inv.packages = string_map(&v["packages"]);
@@ -275,7 +276,7 @@ mod tests {
                 serde_json::json!({
                     "format": "chronolog-wasi-proof-input/v3", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
                     "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
-                    "saltHex": "0".repeat(64), "purposeHex": "0".repeat(64),
+                    "saltHex": "0".repeat(64), "purposeHex": "0".repeat(64), "referenceHex": "0".repeat(64),
                 })
             };
             let (inv, module) = super::request_value(&input, &dir).unwrap();
@@ -298,6 +299,7 @@ mod tests {
                 let mut input = input;
                 input["saltHex"] = "5a".repeat(32).into();
                 input["purposeHex"] = "a5".repeat(32).into();
+                input["referenceHex"] = "e7".repeat(32).into();
                 let (inv, module) = super::request_value(&input, &dir).unwrap();
                 let journal = chronolog_wasi_proof_core::reference::run(inv, &module).unwrap().journal;
                 let got: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&journal).into();

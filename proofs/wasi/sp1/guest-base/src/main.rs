@@ -382,6 +382,7 @@ fn cwpi4_prefix_len(bytes: &[u8]) -> Option<usize> {
     r.take(8)?; // max_memory_bytes
     r.take(32)?; // salt
     r.take(32)?; // purpose
+    r.take(32)?; // reference
     r.flag()?; // package_inodes
     r.flag()?; // queries_log
     r.skip_pairs()?; // packages

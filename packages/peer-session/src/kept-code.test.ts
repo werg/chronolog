@@ -3,13 +3,16 @@ import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { hexToBytes, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { openWasiProcessFields, readWasiProcessOpenings } from '../../materializer/src/wasi-process-proof.js'
 import { fileTerm, KEPT_CODE_READS, keptCodeArgs, keptCodeInput, type KeptLaw, lawCheckerArgs, readKeptCode } from './kept-code.js'
 import { checkPrivateHistory } from './private-history.js'
 import { ANN, BEN, CHECKER, checkSealed, h, LOG, topicOf } from './private-state-fixture.js'
 import { privateCode, type PrivateCodeValues } from './run-axioms.js'
 import { KEPT_CODE_REF, RUN_AXIOMS_REF } from './sealed-programs.generated.js'
+import { standInReceipt } from './sealed-stand-in.js'
+
+vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
 const linked = JSON.parse(readFileSync(new URL('../../../rust/core/kept-code/tests/linked.json', import.meta.url), 'utf8')) as {
   shells: (string | null)[]; cases: { name: string; program: string; shell: number; linked: string | null }[]; term: { of: string; is: string }
@@ -30,7 +33,7 @@ async function lawful() {
   const law: KeptLaw = { checker: await t.put(checks('y')), statement: '"Kept.program" : "Wasm.Promise.FileKeeps" "Fund.Passes" ({file})', shell: await t.put(shell) }
   const check = async (program: Uint8Array, proof = 'yes', o: { module?: string; args?: readonly string[] } = {}) => {
     const run = await t.prove(utf8(proof), { module: o.module ?? law.checker, args: o.args ?? lawCheckerArgs(law, program), opens: [] })
-    return { journal: run.journal, openings: openWasiProcessFields(run.salt, run.values, KEPT_CODE_READS) }
+    return { journal: run.journal, openings: openWasiProcessFields(run.salt, run.values, KEPT_CODE_READS), receipt: standInReceipt(run.journal) }
   }
   /** A run by the hidden program itself, as a log would have it. */
   const runs = async (whole: Uint8Array) => {
@@ -52,13 +55,13 @@ describe('a hidden program that was proved to keep a law', () => {
       expect(new TextDecoder().decode(own.values.stdout)).toBe('hello')
       const said = await says({ run, program, shell, moduleKeys: [own.key], codes: [{ codeKey, values: own.values }] })
       expect(said.why).toBe(null)
-      expect(said.fuel).toBeLessThan(20_000_000)
-      for (const of of [own.module, code]) readKeptCode(said.opened, { law, journal: run.journal, of })
-      const no = (wants: Partial<Parameters<typeof readKeptCode>[1]>) => () => readKeptCode(said.opened, { law, journal: run.journal, of: code, ...wants })
+      expect(said.fuel).toBeLessThan(40_000_000)
+      for (const of of [own.module, code]) readKeptCode(said.opened, { law, of })
+      const no = (wants: Partial<Parameters<typeof readKeptCode>[1]>) => () => readKeptCode(said.opened, { law, of: code, ...wants })
       expect(no({ of: h(1) })).toThrow('KEPT_CODE_OTHER')
       expect(no({ law: { ...law, shell: null } })).toThrow('KEPT_CODE_LAW')
-      expect(no({ journal: own.journal })).toThrow('KEPT_CODE_RUN')
-      expect(() => readKeptCode({ ...said.opened, module: utf8(JSON.stringify(law.checker)) }, { law, journal: run.journal, of: code })).toThrow('KEPT_CODE_PROGRAM')
+      expect(no({ law: { ...law, image: h(1) } })).toThrow('KEPT_CODE_LAW')
+      expect(() => readKeptCode({ ...said.opened, module: utf8(JSON.stringify(law.checker)) }, { law, of: code })).toThrow('KEPT_CODE_PROGRAM')
     }
   }, 60_000)
 
@@ -89,40 +92,38 @@ describe('a hidden program that was proved to keep a law', () => {
     const laws = [law, other], config = { checker: CHECKER, code, axioms: [], laws, keeper: { program: KEPT_CODE_REF } } as unknown as JsonValue
     const t = await topicOf('run-axioms', { head: h(1) }, 'purse', undefined, config)
     for (const module of [checks('y'), shell, new Uint8Array(readFileSync(new URL('../wasm/kept-code.wasm', import.meta.url)))]) await t.put(module)
-    /** The two proofs for a law, by a program that is looked at. */
+    /** The proof for a law, by a program that is looked at. */
     const proofs = async (of: KeptLaw, codes = [{ codeKey, values }], at?: string) => {
-      const run = await t.prove(utf8('yes'), { module: of.checker, args: lawCheckerArgs(of, program), opens: ['module', 'limits'], ...(at === undefined ? {} : { at }) })
-      const input = keptCodeInput({ run: { journal: run.journal, openings: openWasiProcessFields(run.salt, run.values, KEPT_CODE_READS) }, program, shell, moduleKeys: [own.key], codes })
+      const run = await t.prove(utf8('yes'), { module: of.checker, args: lawCheckerArgs(of, program), opens: [], ...(at === undefined ? {} : { at }) })
+      const input = keptCodeInput({ run: { journal: run.journal, openings: openWasiProcessFields(run.salt, run.values, KEPT_CODE_READS), receipt: standInReceipt(run.journal) }, program, shell, moduleKeys: [own.key], codes })
       const said = await t.prove(input, { module: KEPT_CODE_REF, args: keptCodeArgs(of), opens: ['args', 'module', 'outcome', 'stdout', 'limits'], ...(at === undefined ? {} : { at }) })
-      return { run: run.proof, proof: said.proof, seen: { run: run.sealed, proof: said.sealed } }
+      return { sends: { proof: said.proof }, seen: said.sealed, checked: run.proof }
     }
-    const sends = ({ run, proof }: { run: string; proof: string }) => ({ run, proof }), one = await proofs(law), two = await proofs(other)
-    expect(await t.send('advance', { proof: one.proof, run: one.run })).toBe('private-state:law')
-    // For another law, code, run or topic
-    expect(await t.send('keep', { law: 1, ...sends(one) })).toBe('private-state:args')
-    expect(await t.send('keep', { law: 0, ...sends(await proofs(law, [])) })).toBe('private-state:code')
-    expect(await t.send('keep', { law: 0, ...sends(await proofs(law, [{ codeKey: h(2), values }])) })).toBe('private-state:code')
-    expect(await t.send('keep', { law: 0, proof: one.proof, run: two.run })).toBe('private-state:run')
-    expect(await t.send('keep', { law: 0, ...sends(await proofs(law, undefined, 'elsewhere')) })).toBe('private-state:proof')
-    expect(await t.send('keep', { law: 2, ...sends(one) })).toBe('private-state:input')
-    expect(await t.send('keep', { law: 0, proof: one.run, run: one.run })).toBe('private-state:program')
+    const one = await proofs(law), two = await proofs(other)
+    expect(await t.send('advance', one.sends)).toBe('private-state:law')
+    // For another law, code or topic, and the checker's own proof, which `kept-code` was to look at
+    expect(await t.send('keep', { law: 1, ...one.sends })).toBe('private-state:args')
+    expect(await t.send('keep', { law: 0, ...(await proofs(law, [])).sends })).toBe('private-state:code')
+    expect(await t.send('keep', { law: 0, ...(await proofs(law, [{ codeKey: h(2), values }])).sends })).toBe('private-state:code')
+    expect(await t.send('keep', { law: 0, ...(await proofs(law, undefined, 'elsewhere')).sends })).toBe('private-state:proof')
+    expect(await t.send('keep', { law: 2, ...one.sends })).toBe('private-state:input')
+    expect(await t.send('keep', { law: 0, proof: one.checked })).toBe('private-state:program')
     expect(t.state()).toEqual({ head: h(1) })
     // One law of two isn't enough. With both, a step is refused for what is wrong with it alone, and not for the laws
-    expect(await t.send('keep', { law: 0, ...sends(one) }, BEN)).toBe('ok')
-    expect(await t.send('advance', { proof: one.proof, run: one.run })).toBe('private-state:law')
-    expect(await t.send('keep', { law: 1, ...sends(two) })).toBe('ok')
+    expect(await t.send('keep', { law: 0, ...one.sends }, BEN)).toBe('ok')
+    expect(await t.send('advance', one.sends)).toBe('private-state:law')
+    expect(await t.send('keep', { law: 1, ...two.sends })).toBe('ok')
     expect((t.state().kept as string[]).length).toBe(2)
-    expect(await t.send('advance', { proof: one.proof, run: one.run })).toBe('private-state:program')
+    expect(await t.send('advance', one.sends)).toBe('private-state:program')
     // The same for somebody outside of the log
     const outside = (...kept: (typeof one.seen)[]) => checkPrivateHistory({ log: LOG, topic: 'purse', rules: { program: RUN_AXIOMS_REF, code, axioms: [], laws, keeper: { program: KEPT_CODE_REF } }, from: { head: h(1) }, steps: [], kept }, checkSealed)
     expect((await outside(one.seen, two.seen)).now).toEqual({ head: h(1) })
     await expect(outside(one.seen)).rejects.toThrow('PRIVATE_HISTORY_LAW')
     await expect(outside(one.seen, one.seen)).rejects.toThrow('KEPT_CODE_LAW')
-    await expect(outside({ ...one.seen, run: two.seen.run }, two.seen)).rejects.toThrow('KEPT_CODE_RUN')
     // Laws without the code that they are about, or beside members, who are only believed
     for (const wrong of [{ checker: CHECKER, laws, keeper: { program: KEPT_CODE_REF } }, { checker: CHECKER, code, axioms: [], laws }, { members: [ANN], needs: 1, laws, keeper: { program: KEPT_CODE_REF } }]) {
       const without = await topicOf('run-axioms', { head: h(1) }, 'purse', undefined, wrong as unknown as JsonValue)
-      for (const intent of ['advance', 'keep']) expect(await without.send(intent, { law: 0, ...sends(one) })).toBe('private-state:config')
+      for (const intent of ['advance', 'keep']) expect(await without.send(intent, { law: 0, ...one.sends })).toBe('private-state:config')
     }
   }, 60_000)
 

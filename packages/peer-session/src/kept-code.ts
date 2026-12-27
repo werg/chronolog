@@ -1,9 +1,9 @@
 /**
  * That a hidden program was proved to keep a law, whatever it is asked (docs/HIDDEN_CODE.md). The law is public: a checker of proofs, what it is asked, and the shell around
- * every program. Its checker reads the program and the proof in a sealed run of its own. `kept-code` is public too: it reads that run in another sealed run, and says by which
- * commitment others know the program that passed.
+ * every program. Its checker reads the program and the proof in a sealed run of its own. `kept-code` is public too: it checks the proof of that run in another sealed run, and says
+ * by which commitment others know the program that passed. That is the one proof that anybody else needs.
  */
-import { bytesToHex, concatBytes, decodeUtf8, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, decodeUtf8, hexToBytes } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { number, type PrivateCodeValues, privateCodeBytes, type RunToRead, runToRead, value } from './run-axioms.js'
 import { KEPT_CODE_REF } from './sealed-programs.generated.js'
@@ -15,6 +15,8 @@ export interface KeptLaw {
   readonly statement: string
   /** What stands around every program, or null (`link` of `@chronolog/proof-checker`). A program that a log runs needs one that is a WASI command. */
   readonly shell: string | null
+  /** The image of the checker's translation, if its runs are proved with that and not with the reference image. Whoever takes the law has to know that it is one. */
+  readonly image?: string
 }
 
 /** What `kept-code` has to see of the checker's run. Its proof shows none of it. */
@@ -33,7 +35,7 @@ export function fileTerm(bytes: Uint8Array): string {
 export const lawCheckerArgs = (law: KeptLaw, program: Uint8Array): readonly string[] =>
   ['antt-core', '--proves', law.statement.replace('{file}', () => fileTerm(program)), 'submission.a']
 
-const lawText = ({ checker, statement, shell }: KeptLaw): string => canonicalJson({ checker, statement, shell })
+const lawText = ({ checker, statement, shell, image }: KeptLaw): string => canonicalJson({ checker, statement, shell, ...(image === undefined ? {} : { image }) })
 export const keptCodeArgs = (law: KeptLaw): readonly string[] => ['kept-code', lawText(law)]
 
 /** The input of `kept-code`. All of it is to be hidden. */
@@ -54,16 +56,16 @@ export const keptCodeInput = (of: {
 )
 
 /**
- * Whether the hidden program `of` was proved to keep `law`. `of`: `sealed.module` in the journal of a run by it, or `config.code` of a topic. `journal`: of the checker's run.
- * `opened`: what the proof of `kept-code` opens. Whoever asks has verified both proofs. Throws if it is about another law, run or program.
+ * Whether the hidden program `of` was proved to keep `law`. `of`: `sealed.module` in the journal of a run by it, or `config.code` of a topic.
+ * `opened`: what the proof of `kept-code` opens. Whoever asks has verified it. Throws if it is about another law or program.
  */
-export function readKeptCode(opened: { readonly args?: Uint8Array; readonly module?: Uint8Array; readonly outcome?: Uint8Array; readonly stdout?: Uint8Array }, wants: { readonly law: KeptLaw; readonly journal: string; readonly of: string }): void {
+export function readKeptCode(opened: { readonly args?: Uint8Array; readonly module?: Uint8Array; readonly outcome?: Uint8Array; readonly stdout?: Uint8Array }, wants: { readonly law: KeptLaw; readonly of: string }): void {
   const { args, module, outcome, stdout } = opened
   if (args === undefined || module === undefined || outcome === undefined || stdout === undefined) throw new Error('KEPT_CODE_HIDDEN')
   if (decodeUtf8(module) !== JSON.stringify(KEPT_CODE_REF)) throw new Error('KEPT_CODE_PROGRAM')
   if (decodeUtf8(args) !== JSON.stringify(keptCodeArgs(wants.law))) throw new Error('KEPT_CODE_LAW')
   if (decodeUtf8(outcome) !== '{"exitCode":0,"outcome":"exit"}') throw new Error('KEPT_CODE_REFUSED')
-  const said = JSON.parse(decodeUtf8(stdout)) as { readonly format: string; readonly run: string; readonly modules: readonly string[]; readonly codes: readonly string[] } & JsonValue
-  if (said.format !== 'chronolog-kept-code/v1' || said.run !== bytesToHex(sha256Sync(utf8(wants.journal)))) throw new Error('KEPT_CODE_RUN')
+  const said = JSON.parse(decodeUtf8(stdout)) as { readonly format: string; readonly modules: readonly string[]; readonly codes: readonly string[] } & JsonValue
+  if (said.format !== 'chronolog-kept-code/v1') throw new Error('KEPT_CODE_PROGRAM')
   if (![...said.modules, ...said.codes].includes(wants.of)) throw new Error('KEPT_CODE_OTHER')
 }

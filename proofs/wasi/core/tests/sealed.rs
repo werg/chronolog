@@ -37,6 +37,7 @@ fn a_sealed_journal_shows_neither_program_nor_outcome_nor_cost() {
         assert!(!j.contains(shown), "{shown} stands in {j}");
     }
     assert_eq!(field(&j, "purpose"), hex(&[9; 32]));
+    assert_eq!(field(&run(1, |i, _| i.reference = [6; 32]), "reference"), hex(&[6; 32]));
     // Of the same length however the run ended
     assert_eq!(j.len(), run(1, |_, r| r.outcome = Outcome::FuelExhausted).len());
 }
@@ -55,8 +56,50 @@ fn each_field_opens_alone() {
 }
 
 #[test]
-fn salt_and_purpose_reach_the_guest() {
-    let inv = Invocation { max_fuel: 1, salt: [3; 32], purpose: [4; 32], ..Default::default() };
+fn salt_purpose_and_reference_reach_the_guest() {
+    let inv = Invocation { max_fuel: 1, salt: [3; 32], purpose: [4; 32], reference: [6; 32], ..Default::default() };
     let (back, module) = Invocation::decode(&inv.encode(b"m")).unwrap();
-    assert_eq!((back.salt, back.purpose, module.as_slice()), ([3; 32], [4; 32], b"m".as_slice()));
+    assert_eq!((back.salt, back.purpose, back.reference, module.as_slice()), ([3; 32], [4; 32], [6; 32], b"m".as_slice()));
+    // Its journal wouldn't say by which image it took other proofs
+    assert!(Invocation::decode(&Invocation { max_fuel: 1, reference: [6; 32], ..Default::default() }.encode(b"m")).is_none());
+}
+
+/// Runs a program that checks a proof whose receipt is `RECEIPT`, by the image `7…7` or by the reference image, and exits with 10 more than it was told.
+#[cfg(feature = "reference")]
+fn checks(salt: u8, own_image: bool, receipt: &str, journal: &str) -> Result<String, String> {
+    let wat = format!(
+        r#"(module (import "chronolog_proc" "zk_verify" (func $zk (param i32 i32 i32 i32 i32) (result i32))) (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (data (i32.const 1024) "{receipt}") (data (i32.const 2048) "{}") (data (i32.const 4096) "{}")
+          (func (export "_start") (call $exit (i32.add (i32.const 10) (call $zk (i32.const 1024) (i32.const {}) (i32.const 2048) (i32.const {}) (i32.const {}))))))"#,
+        journal.replace('"', "\\\""), "\\07".repeat(32), receipt.len(), journal.len(), if own_image { 4096 } else { 0 },
+    );
+    let proven = |receipt: &[u8], journal: &[u8], image: &[u8; 32]| receipt == b"RECEIPT!" && journal.ends_with(b"\"it\":1}") && (*image == [7; 32] || *image == [6; 32]);
+    let inv = Invocation {
+        args: vec!["check".into()], cwd: "/mnt".into(), intent_id: "0".repeat(64), max_fuel: 30_000_000, max_memory_bytes: 1 << 20, salt: [salt; 32],
+        reference: if salt == 0 { [0; 32] } else { [6; 32] }, proven: Some(proven), ..Default::default()
+    };
+    chronolog_wasi_proof_core::reference::run(inv, &wat::parse_str(wat).unwrap()).map(|f| f.output)
+}
+
+/// A sealed run takes a proof that holds. One that doesn't, or that a guest can't speak for, makes the run unprovable: it isn't told no.
+#[cfg(feature = "reference")]
+#[test]
+fn a_sealed_run_checks_other_proofs() {
+    let sealed = |reference: u8| format!("{{\"format\":\"chronolog-wasi-process-sealed/v1\",\"reference\":\"{}\",\"it\":1}}", hex(&[reference; 32]));
+    let public = "{\"format\":\"chronolog-wasi-process-run/v3\",\"it\":1}";
+    for (own_image, journal) in [(true, public), (false, public), (true, &sealed(6)), (false, &sealed(6))] {
+        assert!(checks(1, own_image, "RECEIPT!", journal).unwrap().contains("\"exitCode\":11"), "{journal}");
+    }
+    let refused = |salt, receipt: &str, journal: &str| assert!(checks(salt, true, receipt, journal).unwrap_err().contains("chronolog_proc.zk_verify"), "{receipt} {journal}");
+    refused(1, "RECEIPT?", public);
+    refused(1, "RECEIPT!", &public.replace('1', "2"));
+    // By another reference image, or of no kind that's known
+    refused(1, "RECEIPT!", &sealed(5));
+    refused(1, "RECEIPT!", "{\"format\":\"other\",\"it\":1}");
+    // SP1's, and in a run whose journal is public
+    refused(1, "CGZ1....", public);
+    refused(0, "RECEIPT!", public);
+    // Bad arguments cost nothing and are told
+    assert!(checks(1, false, "CGZ1....", public).unwrap().contains("\"exitCode\":8"));
+    assert!(checks(1, true, "", public).unwrap().contains("\"exitCode\":8"));
 }

@@ -16,6 +16,17 @@ extern "C" {
     fn proc_exit(code: u32) -> !;
 }
 
+#[link(wasm_import_module = "chronolog_proc")]
+extern "C" {
+    fn zk_verify(receipt: *const u8, receipt_len: u32, journal: *const u8, journal_len: u32, image: *const u8) -> i32;
+}
+/// Whether there is a proof with this journal, by the reference image or by one that is named. A sealed proof of this program has the other proof in it. If there is none, a device
+/// says no, and nothing can be proved.
+pub fn holds(receipt: &[u8], journal: &[u8], image: Option<&[u8; 32]>) -> bool {
+    let image = image.map_or(core::ptr::null(), |i| i.as_ptr());
+    unsafe { zk_verify(receipt.as_ptr(), receipt.len() as u32, journal.as_ptr(), journal.len() as u32, image) == 1 }
+}
+
 pub fn exit(code: u32) -> ! {
     unsafe { proc_exit(code) }
 }

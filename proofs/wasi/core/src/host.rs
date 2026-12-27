@@ -29,6 +29,8 @@ use core::ops::Range;
 use sha2::Digest;
 
 pub const HOST_CALL_FUEL: u64 = 1;
+/// What `chronolog_proc.zk_verify` costs beside its bytes (`ZK_VERIFY_FUEL` of `wasi-process-verifier.ts`).
+const ZK_VERIFY_FUEL: u64 = 20_000_000;
 pub const HOST_BYTES_PER_FUEL: u64 = 32 * 1024;
 pub const MAX_STDIO_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SPAWN_DEPTH: u32 = 16;
@@ -384,6 +386,8 @@ pub struct Shared {
     pub user_reads: BTreeMap<String, String>,
     /// Of the job that runs.
     pub schedule: ProcessSchedule,
+    /// How other proofs are made sure of, and the reference image (`Invocation::proven`).
+    pub(crate) proven: Option<(crate::statement::Proven, [u8; 32])>,
 }
 
 impl Shared {
@@ -2340,8 +2344,31 @@ impl Process {
                 Ok(0)
             }
             ("chronolog_proc", "spawn") => self.proc_spawn(sh, sp, inst, u(0), u(1), u(2), u(3)),
-            // Verifying a receipt inside a proof would need recursion: outside the profile.
-            ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") | ("chronolog_proc", "cas_get") | ("chronolog_proc", "cas_put") | ("chronolog_proc", "zk_verify") => {
+            // zk_verify(receipt, receiptLen, journal, journalLen, image): 1 it holds, -2 bad arguments. Only in a sealed run, and of a proof that holds: no guest can show that
+            // there is none. SP1's receipts have another verifier.
+            ("chronolog_proc", "zk_verify") => {
+                let unsupported = || Err(Stop::Unsupported(String::from("chronolog_proc.zk_verify")));
+                let Some((proven, reference)) = sh.proven else { return unsupported() };
+                let (rl, jl) = (u(1) as usize, u(3) as usize);
+                let mem = inst.memory();
+                if rl == 0 || rl > 1024 * 1024 || jl > 32 * 1024 || !valid(mem, s(0), rl as i64) || !valid(mem, s(2), jl as i64) || (s(4) != 0 && !valid(mem, s(4), 32)) {
+                    return Ok(-2i32 as u32);
+                }
+                let sp1 = rl >= 8 && mem[u(0) as usize..].starts_with(b"CGZ1");
+                if sp1 && s(4) == 0 {
+                    return Ok(-2i32 as u32);
+                }
+                sh.charge_host(inst, (rl + jl) as u64)?;
+                sh.pay(inst, ZK_VERIFY_FUEL)?;
+                let mem = inst.memory();
+                let (receipt, journal) = (&mem[u(0) as usize..][..rl], &mem[u(2) as usize..][..jl]);
+                let image: [u8; 32] = if s(4) == 0 { reference } else { mem[u(4) as usize..][..32].try_into().unwrap() };
+                if sp1 || image == [0; 32] || !crate::statement::counts_inside(journal, &reference) || !proven(receipt, journal, &image) {
+                    return unsupported();
+                }
+                Ok(1)
+            }
+            ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") | ("chronolog_proc", "cas_get") | ("chronolog_proc", "cas_put") => {
                 Err(Stop::Unsupported(alloc::format!("chronolog_proc.{field}")))
             }
             ("wasi_ext", "pipe") => {

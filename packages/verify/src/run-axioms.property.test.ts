@@ -10,8 +10,11 @@ import {
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import fc from 'fast-check'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { type RunAxiom, runAxiomsArgs, runAxiomsInput, type RunPath } from '../../peer-session/src/run-axioms.js'
+import { standInReceipt } from '../../peer-session/src/sealed-stand-in.js'
+
+vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('../../peer-session/src/sealed-stand-in.js')).standInVerifier(await real()))
 
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 const program = casRef((await putBlobDag(cas, new Uint8Array(readFileSync(new URL('../../peer-session/wasm/run-axioms.wasm', import.meta.url))), 'public')).hash)
@@ -19,10 +22,10 @@ const salt = sha256Sync(utf8('salt'))
 
 async function says(input: JsonValue, output: JsonValue, axioms: readonly RunAxiom[]): Promise<boolean> {
   const values = { ...Object.fromEntries(WASI_PROCESS_SEALED_FIELDS.map(f => [f, utf8('{}')])), input: utf8(JSON.stringify(input)), stdout: utf8(JSON.stringify(output)), outcome: utf8('{"exitCode":0,"outcome":"exit"}') } as Record<WasiProcessSealedField, Uint8Array>
-  const run = { journal: wasiProcessSealedJournal(salt, salt, values), openings: openWasiProcessFields(salt, values, ['input', 'outcome', 'stdout']) }
+  const run = { journal: wasiProcessSealedJournal(salt, salt, values), openings: openWasiProcessFields(salt, values, ['input', 'outcome', 'stdout']) }, receipt = standInReceipt(run.journal)
   const { output: said } = await runWasiProcessForProof({
     cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 100_000_000, maxMemoryBytes: 32 * 65536 },
-    inputs: { args: [...runAxiomsArgs(axioms)], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(runAxiomsInput(run)) }, context: {}, partition: 'public',
+    inputs: { args: [...runAxiomsArgs(axioms)], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(runAxiomsInput({ ...run, receipt })) }, context: {}, partition: 'public', salt, purpose: salt,
   })
   const { exitCode, stderr } = said as { exitCode: number; stderr: string }
   if (exitCode !== 0) expect(stderr).toBe('run-axioms:axiom')

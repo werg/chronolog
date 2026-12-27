@@ -42,13 +42,35 @@ import { checkPrivateHistory, verifySealedBundle } from '@chronolog/peer-session
 const { now, says, unproven } = await checkPrivateHistory({ log, topic, rules, from, steps }, verifySealedBundle)
 ```
 
-`rules` is the topic's config, `from` its first state, and each step has its author, public words and proofs. The answer is the commitment that these steps lead to, or an error at the first step that no proof shows. It holds for hidden
+`rules` is the topic's config, `from` its first state, and each step has its author, public words and proof. The answer is the commitment that these steps lead to, or an error at the first step that no proof shows. It holds for hidden
 programs and their laws too ([HIDDEN_CODE.md](HIDDEN_CODE.md)).
 
 - **The log's signers are needed for one thing: which history is the log's own.** Two histories can both be valid. The caller compares `now` with what a signed root shows for the topic ([SHOWN.md](SHOWN.md)), and `rules` with the
   config that it binds.
 - `unproven` counts the notes that `add` put in. What they are worth is the word of whoever had the right.
-- It reads each proof, so it takes longer the more steps there are. One proof for a whole history isn't built.
+- It reads each proof, so it takes longer the more steps there are.
+
+### One proof for a whole history
+
+The steps of a topic with one commitment (`advance`) can be made into one proof, as large as that of one step. `private-history` (`rust/core/private-history`) is a public program. It checks the proof of the history so far, if there is one, and those
+of the next steps, in a sealed run of its own, and says to which commitment they lead:
+
+```js
+import { privateHistoryArgs, privateHistoryInput, readPrivateHistory } from '@chronolog/peer-session/private-history'
+
+const rules = { log, topic, from, program, code, axioms }           // public
+// Prove a run of PRIVATE_HISTORY_REF with privateHistoryArgs(rules) on
+const stdin = privateHistoryInput({ earlier, steps })               // sealed runs with their receipts. `earlier`: what this gave the last time, or nothing
+// Whoever checks that proof
+const { now, steps, words } = readPrivateHistory(opened, rules)
+```
+
+- **It says no less than all proofs together.** Each step is by the topic's program, for this topic, and begins where the one before ended. `words` is a hash of who took which step with which public words and what it said. Whoever is told
+  these computes the same one (`privateHistoryWords`).
+- **It can go on from any point,** by whoever has the last proof and its openings. The older proofs aren't needed any more.
+- **By which program the earlier parts were made** a program can't check of itself, since none knows its own hash. So each run says which one proved the parts before (`by`), and `readPrivateHistory` takes only its own.
+- Laws of a hidden program (`laws`) are proved once and not here. Histories of notes (`spend`) have no such proof yet: it would have to know every mark that was spent.
+- No real proof of it has been made yet.
 
 ## Without a proof
 

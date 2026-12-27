@@ -8,6 +8,13 @@ extern crate alloc;
 pub mod state;
 #[cfg(target_arch = "wasm32")]
 pub mod wasi;
+#[cfg(target_arch = "wasm32")]
+pub use wasi::holds;
+/// For tests of the parts: `HOLDS` stands for a proof.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn holds(receipt: &[u8], _journal: &[u8], _image: Option<&[u8; 32]>) -> bool {
+    receipt == b"HOLDS"
+}
 
 /// The start of a program: `fn(args, input) -> Result<Vec<u8>, &'static str>`. It exits with 0 and the answer, or with 1, the refusal on the error stream and no output.
 #[macro_export]

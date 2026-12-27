@@ -38,6 +38,18 @@ pub fn owner(secret: &Hash) -> Hash {
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().flat_map(|b| [b >> 4, b & 15]).map(|d| char::from(b"0123456789abcdef"[d as usize])).collect()
 }
+/// 64 small digits.
+pub fn from_hex(text: &str) -> Option<Hash> {
+    let digit = |b: u8| char::from(b).to_digit(16).filter(|_| !b.is_ascii_uppercase()).map(|d| d as u8);
+    let mut out = [0; 32];
+    if text.len() != 64 {
+        return None;
+    }
+    for (byte, pair) in out.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(out)
+}
 fn list(all: &[Hash]) -> String {
     all.iter().map(|h| format!("\"{}\"", hex(h))).collect::<Vec<_>>().join(",")
 }

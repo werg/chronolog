@@ -19,6 +19,9 @@ import { runWasiProcessForProof, wasiProcessSaltFromHex, wasiProcessSealedJourna
 
 export const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), '../../../proofs/wasi/fixtures')
 
+/** The reference image that the fixtures' sealed journals name: none that exists, so they stay the same when the guest changes. */
+const FIXTURE_REFERENCE = new Uint8Array(32).fill(0xe7)
+
 export interface Scenario {
   /** Root module, relative to the fixtures directory. */
   readonly module: string
@@ -169,21 +172,22 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
   }
 }
 
-/** Run a scenario; the witness names modules by their fixture-relative paths. */
-export async function runScenario(s: Scenario): Promise<WasiProcessRun> {
+/** Run a scenario; the witness names modules by their fixture-relative paths. `reference`: the image that a sealed journal names, the pinned one where it is to be proved. */
+export async function runScenario(s: Scenario, reference: Uint8Array = FIXTURE_REFERENCE): Promise<WasiProcessRun> {
   const st = await scenarioStore(s)
   return runWasiProcessForProof({
     cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public',
     queryTopic: st.queryTopic, moduleName: st.moduleName,
     ...(s.saltHex === undefined ? {} : { salt: wasiProcessSaltFromHex(s.saltHex) }),
     ...(s.purposeHex === undefined ? {} : { purpose: hexToBytes(s.purposeHex) }),
+    ...(s.saltHex === undefined || /^0+$/u.test(s.saltHex) ? {} : { reference }),
   })
 }
 
 /** The journal of a case's run under the salt and the purpose that the shared tests seal with. */
 export const caseSealedJournal = (run: WasiProcessRun): string => wasiProcessSealedJournal(new Uint8Array(32).fill(0x5a), new Uint8Array(32).fill(0xa5), wasiProcessSealedValues({
   module: run.statement.module, invocation: run.invocation, reads: run.observed, output: run.output, fuelUsed: run.statement.fuel.used,
-}))
+}), FIXTURE_REFERENCE)
 
 /** Run every case and store its witness and journal (or the reason it is unprovable). */
 export async function generateCases(cases: readonly Case[]): Promise<Case[]> {

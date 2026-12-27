@@ -760,7 +760,8 @@ impl JetJob {
 
 fn main() {
     let input = read_input();
-    let (inv, module) = Invocation::decode(&input).expect("WASI_PROCESS_INPUT_INVALID");
+    let (mut inv, module) = Invocation::decode(&input).expect("WASI_PROCESS_INPUT_INVALID");
+    inv.proven = Some(proven);
     assert!(module.is_empty(), "the jet carries its module");
     assert_eq!(
         inv.max_memory_bytes, MAX_MEMORY_BYTES,
@@ -793,6 +794,11 @@ fn main() {
     .unwrap_or_else(|e| panic!("{e}"));
     env::commit_slice(&finished.journal);
     env::exit(0)
+}
+
+/// Another proof, inside of this one: an assumption of this guest's receipt, which the prover resolves with the other receipt.
+fn proven(_receipt: &[u8], journal: &[u8], image: &[u8; 32]) -> bool {
+    env::verify(risc0_zkvm::sha::Digest::from(*image), journal).is_ok()
 }
 
 /// The host writes the input length (one word), then the bytes.

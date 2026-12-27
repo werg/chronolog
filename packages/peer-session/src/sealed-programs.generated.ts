@@ -7,7 +7,9 @@ export const BOUND_CODE_SIGNATURES_REF = 'cas:sha256-9c3d2a85fdce21d04c061836c19
 export const PRIVATE_BALANCE_REF = 'cas:sha256-99470c00276b8d5b08803e656fca30ea835fea2b56806424d2d9e19a0fe27133'
 /** Amounts that change hands unseen (18199 bytes). */
 export const PRIVATE_NOTES_REF = 'cas:sha256-1a82a3823b55b3fe6dfc147edb94e1f82902349fd40df0c06ee2bf8dc22aad03'
-/** That a hidden program was proved to keep a law (116853 bytes). */
-export const KEPT_CODE_REF = 'cas:sha256-9a0a196b71b7599ff2f80932f10b67ecef7b8e4929326c2a380a1db3d49f20f6'
-/** Axioms that hold of a run by a hidden program (49856 bytes). */
-export const RUN_AXIOMS_REF = 'cas:sha256-d5ce2966eec887b913fae3ac770261c9457d21eb6f1f0b0605a35e10f304ac43'
+/** That a hidden program was proved to keep a law (118494 bytes). */
+export const KEPT_CODE_REF = 'cas:sha256-4f247530ae0dbe5f2b26ee8e9af298252462f573fb46c6e87a614fa8bfb9298f'
+/** One proof of all steps of a private topic (46756 bytes). */
+export const PRIVATE_HISTORY_REF = 'cas:sha256-25a2408cc46c0c7e4a5c014f43e8e7402fb662dba65c8de80af612aa1958a21b'
+/** Axioms that hold of a run by a hidden program (50606 bytes). */
+export const RUN_AXIOMS_REF = 'cas:sha256-b68703a4238c10ae8f7a40371da573072b70abd6318167b31bb90d6fee810cab'

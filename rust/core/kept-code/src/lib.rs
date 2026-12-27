@@ -1,13 +1,13 @@
 //! That a hidden program was proved to keep a law, whatever it is asked (docs/HIDDEN_CODE.md).
 //!
 //! A law is public: a checker of proofs, what it is asked of a program, and the shell that stands around every program. The checker looked at the hidden program and its proof
-//! in a sealed run of its own. `kept-code` reads that run, sees that it was the law's checker, asked about just this program, and that it passed, and says by which commitments
+//! in a sealed run of its own. `kept-code` checks the proof of that run, sees that it was the law's checker, asked about just this program, and that it passed, and says by which commitments
 //! logs and other proofs know the module that this program and the shell make.
 #![no_std]
 extern crate alloc;
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use chronolog_run_axioms::{json::{parse, Json}, run::SealedRun};
-use chronolog_sealed_guest::state::{commit, hex, Hash, Reader};
+use chronolog_sealed_guest::state::{commit, from_hex, hex, Hash, Reader};
 
 // How a log names a module by its bytes
 #[path = "../../../../proofs/wasi/core/src/cas.rs"]
@@ -62,12 +62,15 @@ struct Law {
     checker: String,
     statement: (String, String),
     shell: Option<String>,
+    /// Of the checker's translation, if its runs are proved with that. Whoever writes the law says that it is one.
+    image: Option<Hash>,
 }
 fn law_of(text: &[u8]) -> Option<Law> {
     let law = parse(core::str::from_utf8(text).ok()?).ok()?;
     // Whoever reads the answer compares these bytes with the law's, so there is one way to write it
     let Json::Object(names) = &law else { return None };
-    if names.len() != 3 || law.canonical_string().as_bytes() != text {
+    let image = law.get("image");
+    if names.len() != 3 + usize::from(image.is_some()) || law.canonical_string().as_bytes() != text {
         return None;
     }
     let string = |name| match law.get(name) {
@@ -80,7 +83,12 @@ fn law_of(text: &[u8]) -> Option<Law> {
         Json::Null => None,
         _ => Some(string("shell")?),
     };
-    Some(Law { checker: string("checker")?, statement: (before.into(), after.into()), shell })
+    let image = match image {
+        Some(Json::Str(hex)) => Some(from_hex(hex)?),
+        Some(_) => return None,
+        None => None,
+    };
+    Some(Law { image, checker: string("checker")?, statement: (before.into(), after.into()), shell })
 }
 
 fn named(bytes: &[u8]) -> String {
@@ -101,6 +109,9 @@ pub fn kept_code(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str
     .ok_or("kept-code:law")?;
     let mut r = Reader(input);
     let run = SealedRun::read(&mut r).ok_or("kept-code:run")?;
+    if !run.proven(law.image.as_ref()) {
+        return Err("kept-code:proof");
+    }
     let program = r.value().ok_or(bad)?;
     if run.field("module") != Some(&quoted(law.checker)) || BARE.iter().any(|(name, value)| run.field(name) != Some(value)) {
         return Err("kept-code:checker");
@@ -136,5 +147,5 @@ pub fn kept_code(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str
         return Err(bad);
     }
     let list = |all: &[Hash]| all.iter().map(|h| format!("\"{}\"", hex(h))).collect::<Vec<_>>().join(",");
-    Ok(format!("{{\"format\":\"{FORMAT}\",\"run\":\"{}\",\"modules\":[{}],\"codes\":[{}]}}\n", hex(&run.journal), list(&said[0]), list(&said[1])).into_bytes())
+    Ok(format!("{{\"format\":\"{FORMAT}\",\"modules\":[{}],\"codes\":[{}]}}\n", list(&said[0]), list(&said[1])).into_bytes())
 }

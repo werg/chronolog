@@ -1,6 +1,6 @@
 /**
  * Axioms that hold of a run whose program nobody sees (docs/HIDDEN_CODE.md). The hidden program's run is proved sealed, and opens nothing. `run-axioms` is public: it reads
- * that run in a sealed run of its own, which opens the axioms and says of which run they hold.
+ * that run in a sealed run of its own and checks its proof, so one proof is left, which opens the axioms and says that they hold.
  */
 import { bytesToHex, commitState, concatBytes, decodeUtf8, hexToBytes, privateStateArgs, principalOf, type Sha256Hex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -41,13 +41,15 @@ export interface RunToRead {
   readonly journal: string
   /** Those of `RUN_AXIOMS_READS`, or what the axioms are about and `outcome`, by `openWasiProcessFields`. */
   readonly openings: readonly { readonly field: string; readonly key: string; readonly valueBase64: string }[]
+  /** The proof of the run. The proof that is made of reading it has this one in it, so nobody else needs it. */
+  readonly receipt: Uint8Array
 }
 /** A sealed run as `run-axioms` and `kept-code` read it. */
 export function runToRead(run: RunToRead): Uint8Array {
-  const { rules, purpose, sealed } = JSON.parse(run.journal) as { readonly rules: string; readonly purpose: string; readonly sealed: Readonly<Record<string, string>> }
+  const { rules, reference, purpose, sealed } = JSON.parse(run.journal) as { readonly rules: string; readonly reference: string; readonly purpose: string; readonly sealed: Readonly<Record<string, string>> }
   return concatBytes(
-    value(utf8(rules)), hexToBytes(purpose), ...FIELDS.map(f => hexToBytes(sealed[f]!)), number(run.openings.length),
-    ...run.openings.flatMap(o => [number(FIELDS.indexOf(o.field)), hexToBytes(o.key), value(fromBase64(o.valueBase64))]),
+    value(utf8(rules)), hexToBytes(reference), hexToBytes(purpose), ...FIELDS.map(f => hexToBytes(sealed[f]!)), number(run.openings.length),
+    ...run.openings.flatMap(o => [number(FIELDS.indexOf(o.field)), hexToBytes(o.key), value(fromBase64(o.valueBase64))]), value(run.receipt),
   )
 }
 /** The input of `run-axioms`. It has all that is to be hidden. `state`: 32 random bytes each, for a topic: the key of the state before, of the one after, and of the code. */
@@ -70,7 +72,7 @@ export const privateAxiomsArgs = (axioms: readonly RunAxiom[], at: { readonly au
 
 /**
  * What the hidden program says in public of its run, from the fields that the proof of `run-axioms` opens, once the axioms hold of just the run that `journal` is of. Whoever asks
- * has verified both proofs. Throws if it is about other axioms or another run.
+ * has verified that one proof. Throws if it is about other axioms or another run.
  */
 export function readRunAxioms(opened: { readonly args?: Uint8Array; readonly module?: Uint8Array; readonly outcome?: Uint8Array; readonly stdout?: Uint8Array }, wants: { readonly axioms: readonly RunAxiom[]; readonly journal: string }): JsonValue {
   const { args, module, outcome, stdout } = opened
