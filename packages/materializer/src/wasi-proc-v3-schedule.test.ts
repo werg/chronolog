@@ -153,7 +153,7 @@ describe('processes side by side', () => {
     const shells = [
       PIPELINE,
       // Writes into a pipe of its own what that holds, and then a byte more that nobody but it could read
-      `(drop (call $pipe (i32.const 16))) (call $num (call $write (i32.load (i32.const 20)) (i32.const 65536))) ${PIPELINE.replaceAll('(i32.const 16)', '(i32.const 24)').replaceAll('(i32.const 20)', '(i32.const 28)')}
+      `(drop (call $pipe (i32.const 16) (i32.const 0))) (call $num (call $write (i32.load (i32.const 20)) (i32.const 65536))) ${PIPELINE.replaceAll('(i32.const 16)', '(i32.const 24)').replaceAll('(i32.const 20)', '(i32.const 28)')}
         (call $num (call $write (i32.load (i32.const 20)) (i32.const 1)))`,
     ], ends = [{ exitCode: 0, stdout: '1000000 0 0 ' }, { rejected: 'wasi:deadlock' }]
     for (const [i, shell] of shells.entries()) for (const forms of [0, 1, 2, 3, 4, 5, 6, 7]) {
