@@ -31,6 +31,24 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - A process with a terminal has `COLORTERM=truecolor`.
 - **Ctrl-V and Ctrl-R at a terminal**: the next character stands for itself (a newline too, which then ends no line), and the line is shown again. A new terminal has `VREPRINT`, `VDISCARD` and `VLNEXT` set, as on Linux.
 - `proc_ids` gives a process whose parent has ended the parent 0 in the same step already, and not only from the next on.
+- **A topic can bring its own reducer, without an administrator** ([TOPIC_TREE.md](docs/TOPIC_TREE.md)). Topics' names are a tree, and rights flow down it. With `setReducer`, an ordinary command of the topic itself, whoever may write there
+  introduces its program (`LogSession.setReducer`, `ownTopic`, `ownTopics`), where the log or a family's binding leaves names free (`config.introduce`). It is theirs: only they or an administrator replace it. What is refused says so (`REDUCER_*`, `TOPIC_EXISTS`,
+  `TOPIC_NOT_INTRODUCED`).
+- **Live topics** (`openLiveTopic`, `serveLiveTopic`, [LIVE_TOPICS.md](docs/LIVE_TOPICS.md)): a topic's reducer runs tick by tick on unsigned inputs that go over direct links, on all devices at once. The log gets one ordinary command
+  for each stretch, and the reducer runs it again. Whoever writes that command could put another seat's input into it.
+- **Breaking:** the protocol's number is 5.
+
+### On-log modules
+
+- `chronolog/vfs` release 10: the query `changed` ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#a-long-running-job)).
+- `chronolog/proc-tree` release 14: `watching` in a process's record, and `step { wake: 'drive' }`, which needs no fence ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#a-long-running-job)).
+- `chronolog/proc-tree` release 13: `exchanges` in a process's record, and `deliver { kind: 'http', incarnation, answers }` for them ([PROC_HTTP.md](docs/PROC_HTTP.md#delivering)).
+- **`chronolog-wasm-rules/v3`: `nop`, `block`, `else` and `end` cost no fuel** ([WASM_RULES.md](docs/WASM_RULES.md)). They mark places, and no engine does anything for them. An interpreter's dispatch lies in as many blocks as it has opcodes, so a loop in Node cost five times what it does. Fuel, stored builds (builder v8, pausing compiler v6), proof guests and receipts all change: nothing made under v2 is taken.
+
+## [0.8.0] - 2026-12-27
+
+### Outer shell
+
 - **A write goes out before its programs run**, to its peers and to the service, and always in the same way. It used to be held until its run had ended here, ran again whenever
   somebody else wrote meanwhile, and could get lost with the tab. What it came to follows in an entry of its own (docs/DERIVATIONS.md).
   - `submit({ attest })` is `true` or `false`; `'deferred'` is gone. For a session `modules.derive.attest` is `false`, `'own'` or `'all'` (`true` before).
@@ -47,10 +65,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
-- `chronolog/vfs` release 10: the query `changed` ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#a-long-running-job)).
-- `chronolog/proc-tree` release 14: `watching` in a process's record, and `step { wake: 'drive' }`, which needs no fence ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#a-long-running-job)).
-- `chronolog/proc-tree` release 13: `exchanges` in a process's record, and `deliver { kind: 'http', incarnation, answers }` for them ([PROC_HTTP.md](docs/PROC_HTTP.md#delivering)).
-- **`chronolog-wasm-rules/v3`: `nop`, `block`, `else` and `end` cost no fuel** ([WASM_RULES.md](docs/WASM_RULES.md)). They mark places, and no engine does anything for them. An interpreter's dispatch lies in as many blocks as it has opcodes, so a loop in Node cost five times what it does. Fuel, stored builds (builder v8, pausing compiler v6), proof guests and receipts all change: nothing made under v2 is taken.
 ## [0.7.2] - 2026-12-26
 
 ### Outer shell
