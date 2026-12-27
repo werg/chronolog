@@ -1,6 +1,7 @@
 /** Shared bytecode metering; production admission is the default and remains fixed. */
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { HostFaultError } from './sandbox-errors.js'
+import { callParams } from './wasm-call-types.js'
 import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, opFuel, simdOpInfo, VAL_V128, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
 
@@ -52,19 +53,6 @@ const WASM_BULK_BYTES_SHIFT = 6
 const ALLOWED_IMPORT_MODULE = 'chronolog'
 const ALLOWED_CHRONOLOG_IMPORTS = new Set(['sha256', 'cas_put', 'cas_get'])
 export const WASI_EXT_IMPORT_MODULE = 'wasi_ext'
-// Each call returns a single i32. Only the offset of `map_shared` and the time of `futex_wait` are i64.
-const wasiExtParams = new Map<string, number>([
-  ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['proc_exec', 6], ['waitpid', 3], ['map_shared', 5], ['map_move', 3],
-  ['munmap', 2], ['mprotect', 3], ['msync', 3], ['sock_open', 3], ['sock_pair', 2], ['sock_bind', 3],
-  ['sock_listen', 2], ['sock_accept', 2], ['sock_connect', 3], ['sock_shutdown', 2], ['sock_name', 5], ['sock_send', 7], ['sock_recv', 7],
-  ['sock_send_fds', 9], ['sock_recv_fds', 9],
-  ['fd_stat', 2], ['path_stat', 5],
-  ['tty_get', 2], ['tty_set', 3], ['sig_next', 1], ['proc_ids', 1], ['fork', 2], ['setsid', 1],
-  ['proc_group', 2], ['setpgid', 2], ['tty_group', 2], ['tty_set_group', 2], ['tty_info', 2], ['tty_size_set', 3], ['tty_control', 2],
-  ['watch_open', 2], ['watch_add', 6], ['watch_remove', 2],
-  ['path_chmod', 4], ['fd_chmod', 2], ['path_mkfifo', 4], ['fifo_opened', 1], ['proc_kill', 2], ['sig_catch', 2], ['fd_lock', 2],
-  ['thread_start', 1], ['thread_exit', 0], ['thread_interrupt', 1], ['futex_wait', 2], ['futex_wake', 2],
-])
 export const PROC_IMPORT_MODULE = 'chronolog_proc'
 export const ALLOWED_PROC_IMPORTS = new Set([
   'log_query', 'sql_query', 'sql_exec', 'source_query', 'source_push', 'user_lookup', 'topic_write',
@@ -892,9 +880,9 @@ function rewriteWasm(
           throw new WasmModuleRejectedError('v128_boundary')
         }
         if (allowedExt) {
-          const params = typeParams[type], results = typeResults[type]
-          if (!params || !results || params.length !== wasiExtParams.get(field) ||
-              params.some((t, i) => t !== (field === 'map_shared' && i === 4 || field === 'futex_wait' && i === 1 ? 0x7e : 0x7f)) ||
+          const params = typeParams[type], results = typeResults[type], known = callParams(mod, field)
+          if (!params || !results || known === undefined || params.length !== known.length ||
+              params.some((t, i) => t !== (known[i] === 'I' ? 0x7e : 0x7f)) ||
               results.length !== 1 || results[0] !== 0x7f) {
             throw new WasmModuleRejectedError(`import_signature:${mod}.${field}`)
           }

@@ -363,6 +363,10 @@ impl ProcessSchedule {
         Ok(tid)
     }
 
+    /// The threads of `pid`.
+    pub fn tids(&self, pid: u32) -> impl Iterator<Item = u32> + '_ {
+        self.procs.get(&pid).into_iter().flat_map(|p| p.threads.iter().copied())
+    }
     pub fn threads_of(&self, pid: u32) -> usize {
         self.procs[&pid].threads.len()
     }
@@ -597,22 +601,13 @@ impl ProcessSchedule {
         self.block(pid, Wait::Pipe { ends: Vec::from([(pipe, End::Write)]), room });
     }
 
-    /// Interrupt any waiting thread of `pid` (e.g. a caught signal arrived).
-    pub fn interrupt_process(&mut self, pid: u32) -> bool {
-        let Some(p) = self.procs.get(&pid) else { return false };
-        if p.end.is_some() {
-            return false;
+    /// A signal is there that `pid` takes itself: a wait it is in ends, of a thread that `may` take it. That is its first thread if that waits, as on
+    /// Linux, or the one that has waited for longest.
+    pub fn interrupt_process(&mut self, pid: u32, may: impl Fn(u32) -> bool) {
+        let first = self.waiting.iter().find(|&&tid| tid == pid && may(tid));
+        if let Some(&tid) = first.or_else(|| self.waiting.iter().find(|tid| self.threads[tid].of == pid && may(**tid))) {
+            self.interrupt_thread(pid, tid);
         }
-        let tids: Vec<u32> = p.threads.iter().copied().collect();
-        let mut woke = false;
-        for tid in tids {
-            if matches!(self.threads.get(&tid).map(|t| &t.state), Some(State::Waiting(_))) {
-                self.threads.get_mut(&tid).expect("thread").interrupted = true;
-                self.wake(tid);
-                woke = true;
-            }
-        }
-        woke
     }
 
     /// Ends another process that lives, by a signal. Whether it did.

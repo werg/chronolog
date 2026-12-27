@@ -107,7 +107,7 @@ it('dispatches a root bin, merges env overrides, reads its library, and asks the
     })
   }
   expect((await run(cold, 'python3')).output).toMatchObject({
-    stdout: 'LANG=POSIX\0PWD=/mnt\0PYTHONHOME=/pkg/python3\0',
+    stdout: 'LANG=POSIX\0PYTHONHOME=/pkg/python3\0',
   })
   const actual = await run(cold, 'read')
   expect(actual.output).toMatchObject({ exitCode: 0, stdout: 'AABB', commands: [] })

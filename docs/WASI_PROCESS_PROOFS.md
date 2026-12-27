@@ -20,15 +20,15 @@ A run is stated by 16 fields, and a proof shows one hash over them: the run's na
 | Field | Its bytes |
 | --- | --- |
 | `program` | Blob DAG root of the root module's bytes, also when the descriptor names a package |
-| `rules` | `wasi-proc-v3.1 chronolog-wasm-rules/v3`: what is refused, its fuel, its call depth, its NaNs, its outcomes ([WASM_RULES.md](WASM_RULES.md)). No receipt names the bytes that an engine makes of a module |
+| `rules` | `wasi-proc-v3.2 chronolog-wasm-rules/v3`: what is refused, its fuel, its call depth, its NaNs, its outcomes ([WASM_RULES.md](WASM_RULES.md)). No receipt names the bytes that an engine makes of a module |
 | `args`, `input` | the arguments, and standard input as it is |
-| `environment` | the time, the intent id, the working directory, and the variables that the program sees, each once and `PWD` included, after the root package's tool defaults |
+| `environment` | the time, the intent id, and the variables that the program sees, each once, after the root package's tool defaults. Every run begins in `/`, so there is no directory to name |
 | `grants` | JSON of what it may do besides: `packages`, `executables`, `packageInodes`, `processes`, `programLimits`, `queriesLog`, `writes`. Empty: nothing |
 | `limits` | the most fuel and memory |
 | `place` | what the run is for. Empty for a derivation |
 | `outcome` | how it ended, the exit code and the signal |
 | `stdout`, `stderr` | as they are, text or not, also where the output has them by reference |
-| `effects` | JSON of what a replica applies: the staged `commands` and topic `writes`, and the last `cwd`. `byReference`: which of `stdout` and `stderr` the output names by their blob's root. Empty: nothing |
+| `effects` | JSON of what a replica applies: the staged `commands` and topic `writes`, and `cwd`, the directory in which the first process ended, if that is there and not `/`. `byReference`: which of `stdout` and `stderr` the output names by their blob's root. Empty: nothing |
 | `reads` | JSON of the read set that the run observed, for every outcome: `entries`, `dirs`, `log`, `users`. Empty: nothing |
 | `state` | empty: a process leaves nothing behind but its effects |
 | `fuel` | all of it (the limit when exhausted, 0 when rejected), and how much of that was for instructions |
@@ -95,7 +95,7 @@ topic answer.
   `topic_write`, `log_query`, `sql_query`, `source_query`, `sql_exec`, `source_push` and
   `spawn`. Answers come from the witness and are recorded in the read set exactly as the
   runtime records them.
-- **`wasi_ext`:** `pipe`, `dup2`, `posix_spawn` (file actions dup2, close, env, cwd, group), `fork`, `waitpid`,
+- **`wasi_ext`:** `pipe`, `dup2`, `posix_spawn` (all file actions), [scripts](WASI_PROCESSES.md#scripts) whose interpreter is a package's program, the directory, umask, blocked and ignored signals and close-on-exec of a process, `fork`, `waitpid`,
   `proc_ids`, process groups and sessions, `sig_next`, `tty_get` and `tty_set`, FIFOs, sockets with the descriptors that go over them, shared maps, `fd_stat`,
   `path_stat`, `path_chmod` and `fd_chmod`, file locks and, where the descriptor sets `processes`, signals between processes.
   The processes of a job take turns as in the runtime: `schedule.rs` is `process-schedule.ts`, and `sockets.rs` the sockets

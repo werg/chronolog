@@ -190,7 +190,7 @@ it('gives its children what it sees and no more', async () => {
   const seen = '44 0 69 44 '
   const body = fork(looks) + drop('(call $waitpid (local.get $pid) (i32.const 40) (i32.const 0))') + bar + spawn('/pkg/p/see') + bar + spawned('/mnt/a/f') + spawned('/in/f') + bar + fork(fork(looks) + drop('(call $waitpid (local.get $pid) (i32.const 40) (i32.const 0))')
     + drop(`(call $exec '/pkg/p/see' (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))`)) + drop('(call $waitpid (local.get $pid) (i32.const 40) (i32.const 0))')
-  expect((await run(extra(body), { mounts: SANDBOX })).stdout).toBe(`${seen}|${seen}|44 45 |${seen}${seen}`.trim())
+  expect((await run(extra(body), { mounts: SANDBOX })).stdout).toBe(`${seen}|${seen}|44 2 |${seen}${seen}`.trim()) // ENOENT, and EACCES: a text without the execute right
   // Nor from the package's place, where the view has no packages
   expect((await run(extra(spawned('/pkg/p/see') + spawned('/bin/p')), { mounts: SANDBOX.filter(({ at }) => at !== '/pkg') })).stdout).toBe('44 44')
 })

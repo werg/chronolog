@@ -13,7 +13,7 @@ const EXECUTE = { policy: { mode: 'execute' } } as const, SECRET = 'only for the
 /** What `spawn` says of a program that printed it. */
 const PRINTED = `"stdoutBase64":"${Buffer.from(SECRET).toString('base64')}"`
 /** Commands to try programs with, and `spawn`, which runs the package `tool`. */
-const TOOL = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+const TOOL = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
 
 /** Installs the package `install` as `tool`, or runs a command. */
 const BOX = `

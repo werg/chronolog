@@ -18,7 +18,6 @@ fn main() {
     let asked = |fuel| Invocation {
         args: args[2..].to_vec(),
         stdin: stdin.clone(),
-        cwd: "/".into(),
         max_fuel: fuel,
         max_memory_bytes: 1 << 28,
         ..Default::default()

@@ -137,7 +137,7 @@ export async function putJobState(cas: ContentAddressedStore, job: SlicedJob, st
     index: String(state.slices), cumulativeFuelUsed: String(state.fuel), memoryRoot: casRef(memory.root), memoryBytes: memory.bytes, stackRoot: casRef(stackRoot),
     globalsBase64: bytesToBase64(concatBytes(state.globals, u64(job.of.maxFuel - state.fuel, 0))),
     wasiState: {
-      args: job.of.args, env: job.of.env, cwd: job.of.cwd, stdinBase64: bytesToBase64(state.unread), stdinOffset: 0, ...stream('stdout'), ...stream('stderr'),
+      args: job.of.args, env: job.of.env, stdinBase64: bytesToBase64(state.unread), stdinOffset: 0, ...stream('stdout'), ...stream('stderr'),
       rngCounter: 0, inbox: [], overlayFiles: {}, deletedPaths: [],
     },
   } as unknown as StoredMerkleCheckpoint

@@ -66,7 +66,7 @@ describe('what the programs of a job do', () => {
 
   it('tells of descriptors that are read and closed, with the last of each', async () => {
     const out = await prints(`${does('mkdir', '/tmp/d')} ${file('/tmp/d/a')} ${watcher()} ${watch('/tmp/d')} (local.set $s (call $open '/tmp/d/a' (i32.const 0)))
-      (drop (call $dup2 (local.get $s) (i32.const 20))) ${drop($('get', '(local.get $s)'))} ${drop($('get', '(local.get $s)'))} ${drop($('close', '(local.get $s)'))} ${events}
+      (drop (call $dup2 (local.get $s) (i32.const 20) (i32.const 0))) ${drop($('get', '(local.get $s)'))} ${drop($('get', '(local.get $s)'))} ${drop($('close', '(local.get $s)'))} ${events}
       ${fork(drop($('close', 20)))} ${$('wait', '(local.get $pid)', 0)} ${drop($('close', 20))} ${events}`)
     const [before, after] = out.split(/(?<=;)0 /u)
     expect([said(before!), said(after!)]).toEqual([['1 OPEN a', '1 ACCESS a'], ['1 CLOSE_WRITE a']])

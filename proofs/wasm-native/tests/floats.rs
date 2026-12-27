@@ -17,7 +17,6 @@ fn lowered(text: &str) -> (Vec<u8>, Program) {
 }
 fn reference(wasm: &[u8], stdin: &[u8]) -> (String, u64) {
     let inv = Invocation {
-        cwd: "/".into(),
         stdin: stdin.to_vec(),
         max_fuel: 1 << 40,
         max_memory_bytes: 1 << 26,

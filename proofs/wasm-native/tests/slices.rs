@@ -19,7 +19,6 @@ const RUNTIMES_OWN: usize = 16;
 fn asked(stdin: &[u8]) -> Invocation {
     Invocation {
         args: vec!["job".into()],
-        cwd: "/".into(),
         stdin: stdin.to_vec(),
         max_fuel: ASKED_FUEL,
         max_memory_bytes: 1 << 20,
