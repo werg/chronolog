@@ -1204,7 +1204,7 @@ impl Runs for Program {
             if unit == 1 && !stopped {
                 let calls = m.cell(GLOBALS | GUEST_CALLS as u64).value;
                 let most = if system {
-                    m.cell(Border::Allowed.cell()).value
+                    m.cell(Border::Allowed.cell()).value.min(max_fuel)
                 } else {
                     max_fuel
                 };
