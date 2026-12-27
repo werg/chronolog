@@ -507,6 +507,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   signal stops a process or drops one that is queued, or that calls `waitpid` with 2, 8 or a process group.
 - **Exchanges with the outside.** A run that opens `/dev/http`. The Wasm-native system proves runs that only look at it or at a terminal's device, or list `/dev`. The guests of
   RISC Zero and SP1 refuse to list `/dev` in a run with `processes`, and say of `/dev/http` that it isn't there: a proof of theirs in which a program looked for it is wrong.
+- **Questions to `$content`.** A private domain tells a program that it isn't there. The guests of RISC Zero and SP1 take the prover's answer, and an answer of the log with its fields in any order:
+  a proof of theirs in which a program asked for `$content`, or saw the order of an answer's fields, may be wrong.
 - **Watching files.** A run that calls `watch_open`.
 - **Times that a program set.** The guests of RISC Zero and SP1 prove no run that reads a drive entry with one. The Wasm-native system does.
 - **With `processes`:** `chronolog_proc.spawn` (how deep such jobs nest depends on the frames of each on the host's stack), a start
