@@ -90,8 +90,11 @@ export interface LogSessionAuthoringAccess {
   readonly interruptedFolds: ReadonlyMap<string, FoldInterruption>
   /** Own writes whose runs this device claims, once they are folded. */
   readonly toClaim: Map<string, number>
-  /** What the programs of these topics are expected to compute for a write, by what they last did; 0 where nobody knows. Null where they run nothing that anybody claims. */
-  expectedRuns(domain: string, topics: readonly string[]): number | null
+  /**
+   * What the programs of these topics are expected to compute for a write (`fuel`), by what they last did; 0 where nobody knows. `claimed`: whether a claim of it is to be
+   * expected too, which it is not where the last one was not worth sending. Null where they run nothing that anybody claims.
+   */
+  expectedRuns(domain: string, topics: readonly string[]): { readonly fuel: number; readonly claimed: boolean } | null
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
@@ -480,8 +483,9 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   }
   // What it computes counts in this log alone, also where other logs may take the write over
   const runs = options.attest && topics.length > 0 && session.canIAttest({ ...entry, family: null }) ? session.expectedRuns(domain, topics) : null
-  if (runs !== null) {
-    said = { ...said, notes: [...said.notes ?? [], runsNote(runs)] }
+  // Others wait for what it says is to come
+  if (runs?.claimed === true) {
+    said = { ...said, notes: [...said.notes ?? [], runsNote(runs.fuel)] }
     make()
   }
   /** It goes out now, unless something has to run once more. */
@@ -522,7 +526,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     session.storing.add(factId)
     session.entries.hold(domain, row, entry)
     if (entry.signers.length > 0) session.keepKeys(entry.signers)
-    if (runs !== null) session.toClaim.set(factId, runs)
+    if (runs !== null) session.toClaim.set(factId, runs.fuel)
     // At its authored place, as every replica folds it: joined to the fold going on, or onto it
     return session.appendLive(domain, entry)
   })

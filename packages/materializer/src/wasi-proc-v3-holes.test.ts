@@ -234,7 +234,7 @@ it('a drive takes the pages a run recorded, and a peer that joins later reads th
   const join = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: false },
+      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: false, claimAnySize: true },
     })
     context.onTestFinished(() => app.close())
     await app.sync()

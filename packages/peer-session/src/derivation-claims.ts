@@ -9,7 +9,7 @@ import { domainLabel } from './domain-records.js'
 import { PUBLICATION_READS } from './log-content-probe.js'
 import { canIAttest, type LogSessionDerivationsAccess } from './log-session-derivations.js'
 
-export type Claiming = Pick<LogSessionDerivationsAccess, 'domainSpecs' | 'claimed' | 'claimAnySize' | 'worthLeft'>
+export type Claiming = Pick<LogSessionDerivationsAccess, 'domainSpecs' | 'claimed' | 'claimAnySize' | 'worthLeft' | 'leftUnclaimed'>
 
 /** Where the readers of `domain` will find `roots`, of which at most `most` bytes may be new to them. Nothing is sent. In a private domain the sealed copies are made, under the key of `atMs`. */
 async function claimable(session: Claiming, domain: string, roots: readonly string[], most: number, atMs: number): Promise<readonly string[] | null> {
@@ -60,8 +60,9 @@ export async function claimsFor(session: Claiming, domain: string, answers: Iter
     const hotPages = isPublic ? a.hotPagesRef : undefined, roots = [a.outputRoot, a.readsRoot, ...hotPages === undefined ? [] : [hotPages]].map(parseCasRef)
     const worth = (session.worthLeft.get(domain) ?? 0) + CLAIM_BYTES + CLAIM_BYTES_PER_FUEL * (a.usage === undefined ? 0 : computingFuel(meteredUsage(a.usage), DEFAULT_COST_SCHEDULE))
     const lie = await claimable(session, domain, roots, session.claimAnySize || promised ? Infinity : worth, atMs)
-    if (lie === null) { session.worthLeft.set(domain, worth); continue }
+    if (lie === null) { session.worthLeft.set(domain, worth); session.leftUnclaimed.add(a.request.fn); continue }
     session.worthLeft.delete(domain)
+    session.leftUnclaimed.delete(a.request.fn)
     claims.push(claimNote({
       kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: a.profile,
       // `of`: which entry's command it ran. Who is no member claims only for their own (`#guestOf` in the service)

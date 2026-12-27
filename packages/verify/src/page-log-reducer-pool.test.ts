@@ -21,6 +21,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import type { BindRegister } from '../../peer-session/src/datalog-authority.js'
 import { bindingProgramHash } from '../../peer-session/src/named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
+import { sharedPolicy } from '../../peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../peer-session/src/log-application.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
 import { LogService, LogSession, createLog, createLogIdentity } from '../../peer-session/src/log-session.js'
@@ -79,7 +80,8 @@ async function logSetup() {
   const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', domains: [
     { domain: 'fast', isDefaultDomain: true, topics: ['counter'] },
     { domain: 'slow', topics: ['calc', 'wasi'] },
-  ] })
+  // The writes of the device go out as it makes them: with the usual half second, what the peer wrote while the pool started would be too late
+  ], finality: sharedPolicy(owner.id, { quietMs: 3_600_000, intervalMs: 3_600_000 }) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const pkg = async (name: string, source: string, builtins: readonly ChronologBuiltinName[]) =>
     (await putPackageDag(cas, { name, version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins }, 'public')).ref

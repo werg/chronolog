@@ -243,6 +243,7 @@ Build receipts and audit receipts are both claims: there is one signer, one veri
     leaves the step unexecuted for a while where that saves it something: all wait where a second of computing or more is expected (150 million instructions), for as long as a slow device would take
     and at most two minutes, and one that would have to fetch the program first waits about four seconds. When nothing came by then it runs the step itself, as it does at once for everything else,
     and for a topic that its user acts on. A long run that was announced is claimed whatever its content weighs.
+    Where the last result there was not worth sending, the next write announces nothing (unless it takes long), and nobody waits for it.
   - **What is claimed.** `modules.derive.attest` says of which runs a device claims the results: of its own writes (`'own'`), or of all it runs (`'all'`); `submit({ attest })` decides for one write.
     It does so wherever bringing the result costs the others less than running it: what is new in it may
     hold 64 KB, and 64 bytes more for each unit of fuel the runs computed for (10,000 instructions of WebAssembly). What they read and wrote doesn't count as work. Sending it brings along what runs before it left and nobody claimed, so what those were worth counts too. One rule for public and private domains; `claimAnySize: true` claims all of it, for a log with devices that run nothing
