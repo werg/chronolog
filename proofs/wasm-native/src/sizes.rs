@@ -26,7 +26,8 @@ pub enum Kind {
     Translation,
 }
 
-pub const CLASSES: std::ops::RangeInclusive<usize> = 20..=30;
+/// The largest is as large as a code can be (`system::Soundness`).
+pub const CLASSES: std::ops::RangeInclusive<usize> = 20..=29;
 /// The class that the lists are for. Each table has twice the rows in the next one.
 const LISTED: usize = 24;
 /// Rows as a power of two, in a run and in a translation. Of what happens once there are always the fewest.
@@ -125,16 +126,14 @@ fn rounded(n: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use binius_iop::fri::calculate_n_test_queries;
     use binius_m4_verifier::BatchCommitLayout;
-    use binius_verifier::SECURITY_BITS;
 
     use super::*;
     use crate::{machine::chips, wide::Shape};
 
     #[test]
     fn every_class_commits_to_what_it_says() {
-        assert_eq!(calculate_n_test_queries(SECURITY_BITS, 1), 232);
+        assert_eq!(crate::drawn::n_queries(1), 241);
         let all: Vec<_> = chips()
             .iter()
             .map(|c| (c.name, c.constraint_system()))

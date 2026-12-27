@@ -300,7 +300,7 @@ fn agrees(op: &str, pairs: &[[u64; 2]], prove: bool) -> Run {
         assert_eq!(x, y, "{op} of {:#x} and {:#x}", p[0], p[1]);
     }
     let value = |key| run.shown.values.iter().find(|(k, _)| *k == key).unwrap().1;
-    assert_eq!(run.shown.fuel + value(lower::SHOWN_FUEL), fuel, "{op}");
+    assert_eq!(value(lower::SHOWN_FUEL), fuel, "{op}");
     if prove {
         let used = chips()
             .into_iter()

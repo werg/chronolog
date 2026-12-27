@@ -348,6 +348,10 @@ impl Chip {
     pub fn pinned_words(&self) -> (usize, usize) {
         (self.n_pinned, self.pinned_at)
     }
+    /// Whether it has products of integers.
+    pub fn multiplies(&self) -> bool {
+        !self.muls.is_empty()
+    }
     /// Words that a proof commits to.
     pub fn n_committed(&self) -> usize {
         self.fills.len()

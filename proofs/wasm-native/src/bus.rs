@@ -108,6 +108,12 @@ pub fn leftovers(
 }
 
 /// Only the chips decide how many numbers are drawn.
+/// Tuples on the longer side of one shard, those without a tag included.
+pub fn tuples(chips: &[(&Chip, usize)]) -> usize {
+    let t = Stack::new(chips).tuples;
+    t[0].max(t[1])
+}
+
 pub fn n_gammas(chips: &[(&Chip, usize)]) -> usize {
     1 + chips
         .iter()
@@ -164,20 +170,30 @@ pub fn block_eq<E: FieldOps>(at: usize, log_block: usize, point: &[E]) -> E {
         .product()
 }
 
-fn boundary_products(boundary: &Boundary, beta: &B128, gammas: &[B128]) -> [B128; 2] {
-    [&boundary.push, &boundary.pull].map(|side| {
-        side.iter()
-            .map(|(tag, words)| {
-                *beta
-                    + gammas[0] * elem(*tag)
-                    + words
-                        .iter()
-                        .zip(&gammas[1..])
-                        .map(|(w, g)| *g * elem(*w))
-                        .sum::<B128>()
-            })
-            .product()
-    })
+/// Tuples whose words are numbers of any kind.
+pub type Tuples<E> = Vec<(u64, Vec<E>)>;
+
+impl Boundary {
+    /// What is pushed, and what is pulled.
+    pub fn numbers<E>(&self, mut number: impl FnMut(B128) -> E) -> [Tuples<E>; 2] {
+        [&self.push, &self.pull].map(|side| {
+            let side = side.iter();
+            side.map(|(tag, words)| (*tag, words.iter().map(|w| number(elem(*w))).collect()))
+                .collect()
+        })
+    }
+}
+
+fn product_of<E>(tuples: &Tuples<E>, beta: &E, gammas: &[E]) -> E
+where
+    E: FieldOps<Scalar = B128> + From<B128>,
+{
+    let all = tuples.iter().map(|(tag, words)| {
+        let each = words.iter().zip(&gammas[1..]);
+        let words = each.map(|(w, g)| g.clone() * w.clone()).sum::<E>();
+        beta.clone() + gammas[0].clone() * E::from(elem(*tag)) + words
+    });
+    all.product()
 }
 
 fn power<E: FieldOps>(base: &E, n: usize) -> E {
@@ -274,19 +290,33 @@ pub fn balanced(
     if all.any(|(_, words)| words.len() >= n_gammas(chips)) {
         return Err("a tuple that no chip could take".into());
     }
-    let stack = Stack::new(chips);
-    let [push, pull] = boundary_products(boundary, &beta, gammas);
-    let [pushed, pulled] = [
-        stack.tuples[0] * ratios.len() + boundary.push.len(),
-        stack.tuples[1] * ratios.len() + boundary.pull.len(),
-    ];
-    let push = push * power(&beta, pulled.saturating_sub(pushed));
-    let pull = pull * power(&beta, pushed.saturating_sub(pulled));
-    if push == pull * ratios.iter().copied().product::<B128>() {
+    if excess(chips, &boundary.numbers(|n| n), &beta, gammas, ratios) == B128::ZERO {
         Ok(())
     } else {
         Err("the proof is not about this program and this output".into())
     }
+}
+
+/// Zero if all shards together with the boundary push what they pull.
+pub fn excess<E>(
+    chips: &[(&Chip, usize)],
+    [push, pull]: &[Tuples<E>; 2],
+    beta: &E,
+    gammas: &[E],
+    ratios: &[E],
+) -> E
+where
+    E: FieldOps<Scalar = B128> + From<B128>,
+{
+    let stack = Stack::new(chips);
+    let [pushed, pulled] = [
+        stack.tuples[0] * ratios.len() + push.len(),
+        stack.tuples[1] * ratios.len() + pull.len(),
+    ];
+    let [push, pull] = [push, pull].map(|side| product_of(side, beta, gammas));
+    let push = push * power(beta, pulled.saturating_sub(pushed));
+    let pull = pull * power(beta, pushed.saturating_sub(pulled));
+    push - pull * ratios.iter().cloned().product::<E>()
 }
 
 /// What the claim at the point is made of beside the witness: the tuples' beta, constants, and the ones that no tuple covers.
