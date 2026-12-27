@@ -87,6 +87,7 @@ describe('chronolog:derive in a log session', () => {
       await set(submitter.s, 1)
       const first = await calc(submitter.s, 2)
       expect(first.provisionalOutcome?.status).toBe('accepted')
+      await submitter.s.publishAttestations()
       await submitter.s.syncWithHost()
 
       const trusted = new Set([alice.id, erin.id])
@@ -105,12 +106,13 @@ describe('chronolog:derive in a log session', () => {
       expect(waiting?.message).toMatch(/DERIVATION_AWAITING_ATTESTATION/u)
       expect(await out(reader.s)).toBe(3)
 
-      // The attester runs it as ordered and publishes the claim in the same sync (a claim is a fact
+      // The attester runs it as ordered and publishes the claim (a claim is a fact
       // of the log: its signer writes here)
       expect((await submitter.s.submitAuthority(admitAs(bytesToHex(erin.publicKey), 'writer', 'erin'))).ok).toBe(true)
       await submitter.s.syncWithHost()
       const attester = await session(erin, { mode: 'execute' }, true)
       expect(attester.counter.runs).toBe(2)
+      expect(await attester.s.publishAttestations()).toBe(2)
       const sent = await attester.s.syncWithHost()
       expect(sent.rejected).toEqual([])
       expect(sent.pushedCount).toBe(1)

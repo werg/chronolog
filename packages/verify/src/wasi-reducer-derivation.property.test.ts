@@ -112,6 +112,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
           input: { stdin: text }, attest: true,
         })
         expect(authored.provisionalOutcome?.status).toBe('accepted')
+        await cold.publishAttestations()
         await cold.syncWithHost()
         expect(claimsAbout(cold, '/', authored.factId)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
         await warm.syncWithHost()

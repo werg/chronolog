@@ -248,6 +248,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     // Publish from local branch to the shared log with attestation!
     const published = await branch.publish({ attest: true })
     expect(published).toHaveLength(1)
+    await writer.session.publishAttestations()
     await writer.sync()
     expect((await published[0]!.finalized()).outcome).toBe('accepted')
     expect(await writer.query('tool', null)).toMatchObject({ runs: 1, last: 'live-prolly-input', exitCode: 0 })
@@ -296,6 +297,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       const module = casRef(await app.cas.put(utf8(TOOL_REDUCER), [], 'public'))
       expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
       expect((await app.session.bindTopic({ topic: 'tool', module, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+      await app.session.publishAttestations()
       await app.sync()
       expect((await (await app.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: 'live-prolly-input' } })).finalized()).outcome).toBe('accepted')
       expect((await (await app.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
@@ -434,6 +436,8 @@ export default {
     expect(await writer.query('plain', null)).toEqual([{ last: 'first-bytes', keys: expect.not.arrayContaining(['reads']), reads: null }])
 
     // A trusting replica takes alice's claims without running the program, and reports the same read sets
+    await writer.session.publishAttestations()
+    await writer.sync()
     await truster.sync()
     expect(await truster.query('tool', null)).toEqual(runs)
     expect(await truster.cas.get(programHash, 'public')).toBeNull()

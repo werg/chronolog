@@ -163,6 +163,8 @@ async function claimedRun(context: { onTestFinished(fn: () => unknown): void }) 
     { write: false, drives: { first: { '/notes.txt': 'first notes\n' }, second: { '/notes.txt': 'second notes\n'.repeat(1000) } } })
   const { writer, cold, program, image, packages, drive } = log
   expect(await (await writer.submit({ updates: [{ topic: 'tool', command: 'run', input: { drive: 'first' } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+  await writer.session.publishAttestations()
+  await writer.sync()
   // Another derivation than the claimed one, of the same descriptor: no claim answers it
   const submission = { updates: [{ topic: 'tool', command: 'run', input: { drive: 'second', n: 2 } }] }
   const warm = await writer.branch({ follow: false, scratchpad: true })
@@ -395,6 +397,8 @@ describe('a run\'s package faults', () => {
     const unread = async (name: string) => await writer.cas.reachable([drive[name]!.pageRoots['/unread.txt']!])
     const over = async (name: string, attest: boolean) => expect(await (await writer.submit({ updates: [{ topic: 'tool', command: 'run', input: { drive: name } }], attest })).finalized()).toMatchObject({ outcome: 'accepted' })
     await over('first', true)
+    await writer.session.publishAttestations()
+    await writer.sync()
     const claimed = await writer.query('tool', null)
     const reader = await cold({ trust: true })
     expect(reader.costs()).toMatchObject({ trustedSteps: 1, executedSteps: 0 })

@@ -163,6 +163,7 @@ describe('lazy against eager replicas', () => {
       inputs.push(stdinRef)
       expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdinRef } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
+    await app.session.publishAttestations()
     await app.sync()
     // A write that took longer than its window to arrive is written again, and its step runs again
     expect(app.costs().executedSteps).toBe(3 + (perfCounters()['session.ownWrite.rewritten:late'] ?? 0))
@@ -216,6 +217,7 @@ describe('lazy against eager replicas', () => {
     for (const n of [1, 2]) {
       expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
+    await app.session.publishAttestations()
     await app.sync()
     expect(await app.query('process', null)).toEqual([99, 2])
 
@@ -259,6 +261,7 @@ describe('lazy against eager replicas', () => {
     for (const n of [1, 2]) {
       expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
+    await app.session.publishAttestations()
     await app.sync()
     expect(await app.query('process', null)).toEqual([99, 2])
 

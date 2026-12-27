@@ -124,10 +124,12 @@ export async function page(derive: OpenLogApplicationOptions['derive'], programs
   }
   expect(await a.session.bindTopic({ topic: 'tool', module, config: { drive, derive: { descriptors } } })).toMatchObject({ ok: true })
   await a.sync()
+  /** `app` runs one of the programs, and claims what it came to at once. */
   const run = async (app: LogApplicationSession, input: { readonly commit?: boolean; readonly program?: number } = {}) => {
     clock.t += 1_000
     const op = await app.submit({ updates: [{ topic: 'tool', command: 'run', input }] })
     expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
+    await app.session.publishAttestations()
     await app.sync()
   }
   const settle = async (...apps: readonly LogApplicationSession[]) => {

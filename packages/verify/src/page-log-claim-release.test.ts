@@ -51,6 +51,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     expect((await author.bindTopic({ topic: 'calc', module: reducer.ref, imports: {},
       config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
     await author.authorCommand({ topic: 'calc', command: 'run', input: {}, attest: true })
+    await author.publishAttestations()
     await author.syncWithHost()
     // The service lists the write, then closes its window: the reader finds it final
     await host.vote(logId)
