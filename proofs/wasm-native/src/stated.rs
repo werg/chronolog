@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 
 use chronolog_run_statement::{Digest, limits};
-use chronolog_wasi_proof_core::cas::blob_dag_hash;
+use chronolog_wasi_proof_core::{cas::blob_dag_hash, host, statement::Invocation};
 use chronolog_wasm_compiler::{TargetArch, compile_module};
 use rand::CryptoRng;
 use sha2::{Digest as _, Sha256};
@@ -15,13 +15,15 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     Error,
     lower::{self, Role},
-    machine::{COMMITMENT, HIDDEN, MOST_STEPS, Program, Run, Runs, Unit, chips, steps},
+    machine::{COMMITMENT, HIDDEN, MOST_STEPS, Program, Run, Runs, Space, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::System,
 };
 
 /// Made by `seal/build.sh`.
 const SEAL: &[u8] = include_bytes!("../seal.wasm");
+/// The reference's own system, which answers the calls of programs (`seal/system`). It's part of what a verifier knows, like the other two.
+const SYSTEM: &[u8] = include_bytes!("../system.wasm");
 const TRANSLATE: &[u8] = include_bytes!("../translate.wasm");
 /// The memory that a module can have at most, so that only what it says itself keeps it from growing. A run that went over its limit has no proof.
 const ALL_MEMORY: u64 = 1 << 32;
@@ -97,6 +99,132 @@ pub fn program(module: &[u8]) -> Result<Program, Error> {
     })
 }
 
+/// A program that all may know, with the system: its runs may use whatever the reference has for them. `others`: the modules that the run may start.
+pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
+    static ONCE: OnceLock<Unit> = OnceLock::new();
+    let first = ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"));
+    let mut all = vec![module];
+    all.extend(others);
+    all.sort_unstable();
+    all.dedup();
+    let mut facts = Words::default();
+    facts.word(all.len() as u64);
+    let mut guest = None;
+    for one in all {
+        let program = known(one, one == module, &mut facts)?;
+        guest = guest.or(program);
+    }
+    let first_cell = Space::Facts.first_cell();
+    let cells = (first_cell..).zip(facts.0).filter(|(_, v)| *v != 0);
+    Ok(Program {
+        first: first.clone(),
+        guest,
+        hidden: false,
+        facts: cells.collect(),
+    })
+}
+
+/// Words, and texts by their length that fill whole words.
+#[derive(Default)]
+struct Words(Vec<u64>);
+impl Words {
+    fn word(&mut self, word: u64) {
+        self.0.push(word);
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.extend(bytes.chunks(8).map(|c| {
+            let mut word = [0; 8];
+            word[..c.len()].copy_from_slice(c);
+            u64::from_le_bytes(word)
+        }));
+    }
+}
+
+/// Says what the system has to know of a module (`Facts::known` in `seal/system`). With `runs` its lines are there.
+fn known(module: &[u8], runs: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
+    facts.bytes(&blob_dag_hash(module));
+    let compiled = |child| compile_module(module, ALL_MEMORY, child, TargetArch::PortableIr);
+    let (root, child) = match (compiled(false), compiled(true)) {
+        (Ok(root), Ok(child)) => (root, child),
+        (Err(host::Stop::ModuleRejected), _) => {
+            facts.0.extend([0; 6]);
+            return Ok(None);
+        }
+        (Err(e), _) | (_, Err(e)) => return Err(format!("not a module by the rules: {e:?}").into()),
+    };
+    let header = &root.header;
+    let unit = if runs && header.segments_fit && header.start_func.is_some() {
+        Some(lower::unit(&root, Role::Run)?)
+    } else {
+        None
+    };
+    let flags = [
+        true,
+        header.segments_fit,
+        header.start_func.is_some(),
+        header.whole,
+        child.header.whole,
+        header.has_memory_export,
+        header.has_memory,
+        unit.is_some(),
+    ];
+    let flags = (0..).zip(flags).map(|(i, flag)| (flag as u64) << i);
+    facts.word(flags.sum());
+    let memory = root.memory.as_ref();
+    let pages = memory.map_or([0; 2], |m| [m.initial_pages, m.max_pages]);
+    facts.0.extend(pages.map(u64::from));
+    let begins = unit.as_ref();
+    let begins = begins.map_or([0; 2], |u| [u.first_line as u64, u.first_frame()]);
+    facts.0.extend(begins);
+    facts.word(root.imports.len() as u64);
+    for (i, kind) in root.imports.iter().zip(&root.func_type_indices) {
+        for text in [&i.module, &i.name] {
+            facts.word(text.len() as u64);
+            facts.bytes(text.as_bytes());
+        }
+        facts.word(root.types[*kind as usize].params.len() as u64);
+    }
+    Ok(unit)
+}
+
+/// The run of a [`process`] that `of` asks for, and its name.
+pub fn run_process(
+    program: &Program,
+    module: &[u8],
+    mut of: Invocation,
+    max_steps: u64,
+) -> Result<(Run, Digest), Error> {
+    // The system knows modules by their hashes
+    for e in &mut of.executables {
+        e.module = blob_dag_hash(&e.module).to_vec();
+    }
+    let asked = lower::request(&of.encode(&blob_dag_hash(module)));
+    let run = program
+        .run(&asked, max_steps)
+        .map_err(|e| format!("no proof: {e:?}"))?;
+    let name = lower::output(&run.shown, 0);
+    let name = name.try_into().map_err(|_| "a run without a name")?;
+    Ok((run, name))
+}
+
+/// Proves a run of a [`process`].
+pub fn prove_process(
+    program: &Program,
+    module: &[u8],
+    of: Invocation,
+    max_steps: u64,
+    most_words: usize,
+    rng: impl CryptoRng,
+) -> Result<Proof, Error> {
+    let open = of.salt == [0; 32];
+    let (run, name) = run_process(program, module, of, max_steps)?;
+    Ok(Proof {
+        run: name,
+        program: None,
+        shards: prove_run(program, &run, open, most_words, rng)?,
+    })
+}
+
 /// What a verifier has to have of any hidden program.
 pub fn hidden() -> Program {
     Program {
@@ -149,6 +277,7 @@ fn kind(program: &Program) -> Kind {
     match program {
         Program { hidden: true, .. } => Kind::Hidden,
         Program { guest: Some(_), .. } => Kind::Known,
+        Program { first, .. } if first.system.is_some() => Kind::Known,
         _ => Kind::Translation,
     }
 }

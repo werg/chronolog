@@ -30,7 +30,7 @@ pub const CLASSES: std::ops::RangeInclusive<usize> = 20..=30;
 /// The class that the lists are for. Each table has twice the rows in the next one.
 const LISTED: usize = 24;
 /// Rows as a power of two, in a run and in a translation. Of what happens once there are always the fewest.
-const ROWS: [(&str, usize, usize); 42] = [
+const ROWS: [(&str, usize, usize); 43] = [
     ("alu imm", 16, 17),
     ("alu", 16, 16),
     ("branch imm", 16, 16),
@@ -57,7 +57,8 @@ const ROWS: [(&str, usize, usize); 42] = [
     ("blake3", 13, 7),
     ("look", 11, 3),
     ("pay", 8, 3),
-    ("settle", ONCE, ONCE),
+    ("go", 11, 3),
+    ("settle", 10, 3),
     ("halt", ONCE, ONCE),
     ("hidden lines", 14, 0),
     ("hidden cells", 13, 0),

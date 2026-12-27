@@ -400,6 +400,12 @@ fn chip(class: Class) -> Chip {
             let (next, frame) = (m.next(), m.frame.clone());
             m.go_for(next, frame, a.shl(FUEL_BIT as usize))
         }
+        Go => {
+            // Only the system has such lines: it goes to a program, or on where it was itself
+            let mut m = Cpu::new(class, "go", 0);
+            let (a, b) = (m.a(), m.b());
+            m.go(a, b)
+        }
         Settle => {
             // The program goes no further, and another begins in the first of all frames, with three things in its first slots: the time, the line and the frame that this comes from
             let mut m = Cpu::new(class, "settle", 0);
@@ -941,12 +947,6 @@ fn brought() -> Chip {
     c
 }
 
-/// The first cell of the memory that a frame's word names.
-fn memory_of(who: u64) -> u64 {
-    let number = (who & MEMORY_MASK) >> MEMORY;
-    Space::Memory.first_cell() | (1 << WINDOW | number << (WINDOW + 1)) >> 3
-}
-
 const N_CHIPS: usize = Class::ALL.len() + 14;
 const HIDDEN_LINES: usize = N_CHIPS - 14;
 const HIDDEN_CELLS: usize = N_CHIPS - 13;
@@ -1165,10 +1165,11 @@ impl Runs for Program {
             } as u64;
         let mut reads: Vec<Vec<u64>> = units.iter().map(|u| vec![0; u.lines.len()]).collect();
         let mut shown = Shown::default();
-        let begin = units[units.len() - 1];
-        let (mut pc, mut frame, mut now, mut steps) =
-            (begin.first_line, begin.first_frame(), TICK, 0u64);
-        let mut unit = units.len() - 1;
+        let system = self.first.system.is_some();
+        let mut unit = if system { 0 } else { units.len() - 1 };
+        let begin = units[unit];
+        let line = begin.system.unwrap_or(begin.first_line);
+        let (mut pc, mut frame, mut now, mut steps) = (line, begin.first_frame(), TICK, 0u64);
         // Whether the program was stopped for what it cost
         let mut stopped = false;
         let mut before = 0;
@@ -1178,16 +1179,25 @@ impl Runs for Program {
             }
             if unit == 1 && !stopped {
                 let calls = m.cell(GLOBALS | GUEST_CALLS as u64).value;
-                if (now >> FUEL_BIT).saturating_add(calls) > max_fuel {
+                let most = if system {
+                    m.cell(Border::Allowed.cell()).value
+                } else {
+                    max_fuel
+                };
+                if (now >> FUEL_BIT).saturating_add(calls) > most {
                     stopped = true;
                     rows[STOPPED].extend([1, pc as u64, frame, now]);
                     (pc, now) = (Ended::Stopped.line(), now + TICK);
                 }
             }
             let within = |u: usize| pc.wrapping_sub(units[u].first_line) as usize;
-            if units[unit].lines.get(within(unit)).is_none() && pc == 0 {
-                // The program has settled
-                unit = 0;
+            if units[unit].lines.get(within(unit)).is_none() {
+                if pc == 0 {
+                    // The program has settled
+                    (unit, stopped) = (0, false);
+                } else if unit == 0 && units.len() > 1 && pc >= GUEST_LINES {
+                    unit = 1;
+                }
             }
             let Some(i) = units[unit].lines.get(within(unit)) else {
                 let why = units[unit]
@@ -1461,6 +1471,16 @@ impl Runs for Program {
                     }
                     later = now + TICK + (a[0] << FUEL_BIT);
                 }
+                Class::Go => {
+                    let a = m.read(slot(i.a), now);
+                    let b = m.read(slot(i.b), now + 1);
+                    row!(class, a, b);
+                    next = a[0] as u32;
+                    next_frame = b[0];
+                    if a[0] >> 24 != 0 {
+                        return Err(Stop::Trap("a line that there isn't".into()));
+                    }
+                }
                 Class::Settle => {
                     row!(class, [0u64; 0]);
                     for (k, v) in (0..).zip([now, pc as u64, frame]) {
@@ -1600,7 +1620,9 @@ impl Runs for Program {
             .chain(self.guest.as_ref().filter(|_| !self.hidden))
             .collect();
         let closed = self.hidden || self.guest.is_some();
-        let (line, frame) = if closed {
+        let (line, frame) = if let Some(line) = self.first.system {
+            (line, self.first.first_frame())
+        } else if closed {
             (GUEST_LINES, ALONE | GUEST_STACK.0)
         } else {
             (self.first.first_line, self.first.first_frame())
@@ -1681,9 +1703,10 @@ impl Spaces for Program {
         span(GLOBALS, globals, false);
         if first.own {
             let pages = first.memory_pages as u64;
-            span(Space::OwnMemory.first_cell(), pages * 8192, false);
+            span(first.first_cell(), pages * 8192, false);
             span(Space::OwnTable.first_cell(), first.table_len, false);
-            span(Space::Facts.first_cell(), 1 << 10, false);
+            span(Space::Facts.first_cell(), 1 << 20, false);
+            span(Space::Border.first_cell(), 1 << 6, false);
             span(Space::Request.first_cell(), most, false);
             // Those of a program, though there may be none. Its slots end where no slot can be, at the next owner's
             let (from, _) = GUEST_STACK;

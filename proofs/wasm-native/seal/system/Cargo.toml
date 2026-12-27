@@ -1,0 +1,16 @@
+[package]
+name = "chronolog-wasm-native-system"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "The reference's system, run and proved beside the programs whose calls it answers (docs/WASM_NATIVE_PROCESSES.md)"
+
+[lib]
+name = "system"
+crate-type = ["cdylib"]
+
+[dependencies]
+chronolog-wasi-proof-core = { path = "../../../wasi/core" }
+chronolog-wasm-lower = { path = "../../lower" }
+runtime = { path = "../runtime", package = "chronolog-wasm-native-runtime" }

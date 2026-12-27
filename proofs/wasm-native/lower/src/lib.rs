@@ -8,7 +8,9 @@ use std::collections::BTreeMap;
 
 use chronolog_wasm_compiler::{
     CompiledFunc, CompiledModule,
-    ir::{ConstExpr, ConvOp, I32BinOp, I32UnOp, I64BinOp, I64UnOp, LoadKind, Op, StoreKind},
+    ir::{
+        ConstExpr, ConvOp, I32BinOp, I32UnOp, I64BinOp, I64UnOp, LoadKind, MemoryDef, Op, StoreKind,
+    },
 };
 
 pub mod program;
@@ -117,6 +119,8 @@ enum I {
     /// The time, which has all fuel so far in its upper bits, and the bits of the frame's word that the mask names.
     Time(Reg),
     Frame(Reg, u64),
+    /// Goes to the system, and goes on here.
+    Settle,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +129,8 @@ enum End {
     Br(Cc, bool, V, V, Block, Block),
     Return,
     Halt,
+    /// To this line, with this frame. Only the system goes so.
+    Go(V, V),
     /// The run is over, and this function goes on.
     Settle,
     /// By the rules.
@@ -154,7 +160,7 @@ impl I {
                 f(b);
             }
             I::Select(_, a, b, c) | I::Blake(a, b, c) => [a, b, c].into_iter().for_each(f),
-            I::Get(..) | I::Call(_) | I::Fuel(_) | I::Time(_) | I::Frame(..) => {}
+            I::Get(..) | I::Call(_) | I::Fuel(_) | I::Settle | I::Time(_) | I::Frame(..) => {}
         }
     }
     fn def(&mut self) -> Option<&mut Reg> {
@@ -181,7 +187,7 @@ impl I {
 
 impl End {
     fn uses(&mut self, mut f: impl FnMut(&mut V)) {
-        if let End::Br(_, _, a, b, ..) = self {
+        if let End::Br(_, _, a, b, ..) | End::Go(a, b) = self {
             f(a);
             f(b);
         }
@@ -215,12 +221,31 @@ struct Place {
     /// Its first global, of those that the machine has for it.
     globals: u32,
     who: u64,
+    /// Whether its lines cost nothing.
+    free: bool,
+}
+impl Place {
+    /// Of our own modules there is one, whatever memory they look into.
+    fn of_memory(&self, g: u32) -> Far {
+        let g = self.globals + FIRST_GLOBAL + g;
+        match self.who {
+            0 => Far::Global(g),
+            _ => Far::OfMemory(g),
+        }
+    }
+    fn own(&self, g: u32) -> Far {
+        match self.who {
+            0 => Far::Global(g),
+            _ => Far::Own(g),
+        }
+    }
 }
 const FIRST: Place = Place {
     memory: Space::Memory.base() | 1 << WINDOW,
     table: Space::Table,
     globals: 0,
     who: 0,
+    free: false,
 };
 const GUEST: Place = Place {
     globals: GUEST_GLOBALS,
@@ -232,6 +257,11 @@ const OWN: Place = Place {
     table: Space::OwnTable,
     globals: 0,
     who: 0,
+    free: true,
+};
+const SYSTEM: Place = Place {
+    memory: SYSTEM_MEMORY,
+    ..OWN
 };
 
 const LOW: u64 = 0xffff_ffff;
@@ -313,10 +343,7 @@ impl Fun {
     /// One of the memory's own numbers.
     fn of_memory(&mut self, g: u32) -> V {
         let d = self.reg();
-        self.i(I::Get(
-            d,
-            Far::OfMemory(self.place.globals + FIRST_GLOBAL + g),
-        ));
+        self.i(I::Get(d, self.place.of_memory(g)));
         R(d)
     }
     /// Goes on in a new block if it holds, and else to `other`.
@@ -748,7 +775,10 @@ const PAGE_OF: u32 = WINDOW + 1 - 16;
 
 impl Lower<'_> {
     fn of_memory(&self, g: u32) -> Far {
-        Far::OfMemory(self.place.globals + FIRST_GLOBAL + g)
+        self.place.of_memory(g)
+    }
+    fn own(&self, g: u32) -> Far {
+        self.place.own(self.globals + g)
     }
     fn callee(&self, f: u32) -> usize {
         let n = self.m.imports.len();
@@ -834,6 +864,7 @@ impl Lower<'_> {
     ) -> Result<bool, String> {
         match *op {
             Op::EnterDepth(_) | Op::ExitDepth(_) => {}
+            Op::ChargeFuel(_) | Op::ChargeFuelBulk(_) if self.place.free => {}
             Op::ChargeFuel(n) => g.i(I::Fuel(n as u64)),
             Op::ChargeFuelBulk(n) => g.bulk_fuel(R(n)),
             Op::ConstI32(d, v) => g.mov(d, K(v as u32 as u64)),
@@ -842,8 +873,8 @@ impl Lower<'_> {
             Op::ConstF64(d, v) => g.mov(d, K(v)),
             Op::Copy(d, s) => g.mov(d, R(s)),
             Op::Select { dst, a, b, cond } => g.i(I::Select(dst, R(a), R(b), R(cond))),
-            Op::GlobalGet { dst, idx } => g.i(I::Get(dst, Far::Own(self.globals + idx))),
-            Op::GlobalSet { idx, src } => g.i(I::Put(R(src), Far::Own(self.globals + idx))),
+            Op::GlobalGet { dst, idx } => g.i(I::Get(dst, self.own(idx))),
+            Op::GlobalSet { idx, src } => g.i(I::Put(R(src), self.own(idx))),
             Op::Br(t) => {
                 g.end(End::Jump(block(t)));
                 return Ok(false);
@@ -1757,6 +1788,12 @@ impl Out {
         });
     }
 
+    /// Whatever closes the run, or goes on with it, has its place for that at the first line.
+    fn settle(&mut self) {
+        self.put(Class::Settle, 0, 0, 0, [0; 3]);
+        self.lines.last_mut().unwrap().next = 0;
+    }
+
     fn function(
         &mut self,
         f: &mut Fun,
@@ -1832,12 +1869,14 @@ impl Out {
                         }
                     }
                 }
+                End::Go(line, frame) => {
+                    let (line, frame) = (self.reg(line, spare), self.reg(frame, spare + 1));
+                    self.put(Class::Go, line, 0, frame, [0; 3]);
+                }
                 End::Return => self.put(Class::Ret, RETURN, 0, 0, [f.step.wrapping_neg(), 0, 0]),
                 End::Halt => self.put(Class::Halt, 0, 0, 0, [0; 3]),
                 End::Settle => {
-                    // Whatever closes the run begins at the first line
-                    self.put(Class::Settle, 0, 0, 0, [0; 3]);
-                    self.lines.last_mut().unwrap().next = 0;
+                    self.settle();
                 }
                 End::Trap(_) if self.traps.is_some() => {
                     if self.fuel > 0 {
@@ -1985,6 +2024,7 @@ impl Out {
                 let v = self.reg(v, spare);
                 self.put(Class::Pay, v, 0, 0, [0; 3]);
             }
+            I::Settle => self.settle(),
             I::Time(d) => self.put(Class::Look, 0, d, 0, [u64::MAX, 0, 0]),
             I::Frame(d, mask) => self.put(Class::Look, 0, d, 0, [0, mask, 0]),
             I::Mov(d, K(k)) => self.put(Class::Li, 0, d, 0, [k, 0, 0]),
@@ -2192,6 +2232,10 @@ pub enum Role {
     Open,
     /// It runs, and another module says what is shown.
     Guest,
+    /// The same, and what its calls do is up to the system.
+    Run,
+    /// The system that runs programs, answers their calls, and says what is shown. It costs nothing.
+    System,
     /// It closes the runs of others: it begins where a program ended, shares nothing with it but what it `take`s, and only it shows something. It costs nothing.
     Closing,
 }
@@ -2223,19 +2267,30 @@ pub fn facts(module: Option<&[u8; 32]>) -> Vec<(u64, u64)> {
 pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
-        Role::Guest => GUEST,
+        Role::Guest | Role::Run => GUEST,
         Role::Closing => OWN,
+        Role::System => SYSTEM,
     };
+    let guest = matches!(role, Role::Guest | Role::Run);
+    let ours = matches!(role, Role::Closing | Role::System);
     let start = m
         .header
         .start_func
         .ok_or("a module without a start function")?;
     // The reference refuses every call but `proc_exit` then
-    let memory = m.memory.as_ref().ok_or("a module without a memory")?;
+    let none = MemoryDef {
+        initial_pages: 0,
+        max_pages: 0,
+    };
+    let memory = match (&m.memory, role) {
+        (Some(memory), _) => memory,
+        (None, Role::Run) => &none,
+        _ => return Err("a module without a memory".into()),
+    };
     if !m.header.segments_fit {
         return Err("a segment outside of its memory or table".into());
     }
-    if role == Role::Closing && memory.initial_pages != memory.max_pages {
+    if ours && memory.initial_pages != memory.max_pages {
         return Err("a closing module whose memory can grow".into());
     }
     let mut kinds: Vec<_> = vec![];
@@ -2276,12 +2331,14 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         }
     }
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
-    let ends = if role == Role::Guest { 3 } else { 0 };
+    let ends = if guest { 3 } else { 0 };
+    let landing = (role == Role::System) as usize;
+    let before = 2 + ends + landing;
     let mut l = Lower {
         m,
         place,
-        imports: 2 + ends,
-        funcs: 2 + ends + m.imports.len(),
+        imports: before,
+        funcs: before + m.imports.len(),
         tables,
         table_steps: vec![],
         types,
@@ -2332,30 +2389,42 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         }
     }
     entry.i(I::Call(l.callee(start)));
-    entry.i(I::Call(1));
+    entry.i(I::Call(1 + landing));
     entry.end(End::Never("the end".into()));
     let end = match role {
         Role::Open => exit(place),
         _ => {
             let mut f = Fun::new(0, 0, 0, place);
-            f.end(match role {
-                Role::Guest => End::Settle,
-                _ => End::Never("a run that wasn't closed".into()),
-            });
+            if guest {
+                f.set_global(ENDED, K(0));
+                f.end(End::Settle);
+            } else {
+                f.end(End::Never("a run that wasn't closed".into()));
+            }
             f
         }
     };
     let mut all: Vec<Fun> = vec![entry, end];
+    if role == Role::System {
+        all.insert(0, self::landing(place));
+    }
     for how in Ended::ALL.into_iter().take(ends) {
         let mut f = Fun::new(0, 0, 0, place);
         f.set_global(ENDED, K(how as u64));
         f.end(End::Settle);
         all.push(f);
     }
-    for i in &m.imports {
+    for (n, i) in m.imports.iter().enumerate() {
         all.push(match (role, i.module.as_str()) {
+            (Role::Run, _) => {
+                let params = m.types[m.func_type_indices[n] as usize].params.len();
+                call(n as u64, params as Reg, place)
+            }
+            (Role::System, "chronolog_proc") if system_import(&i.name, place).is_some() => {
+                system_import(&i.name, place).unwrap()
+            }
             (Role::Open | Role::Guest, "wasi_snapshot_preview1") => import(&i.name, 1, place),
-            (Role::Closing, "chronolog_proc") => closing_import(&i.name, place),
+            (Role::Closing | Role::System, "chronolog_proc") => closing_import(&i.name, place),
             _ => {
                 let mut f = Fun::new(0, 0, FRAME, place);
                 f.end(End::Never(format!("the call {}.{}", i.module, i.name)));
@@ -2369,8 +2438,8 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
 
     let steps: Vec<u64> = all.iter().map(|f| f.step).collect();
     let mut out = Out {
-        first: if role == Role::Guest { GUEST_LINES } else { 0 },
-        traps: (role == Role::Guest).then_some(l.funcs),
+        first: if guest { GUEST_LINES } else { 0 },
+        traps: guest.then_some(l.funcs),
         ..Default::default()
     };
     let (mut entries, mut calls) = (vec![], vec![]);
@@ -2381,14 +2450,16 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         out.lines[line].next = entries[f];
     }
     assert_eq!(entries[0], out.first, "a program begins at its first line");
-    if role == Role::Guest {
+    if guest {
         let lines = Ended::ALL.map(Ended::line);
         assert_eq!(entries[2..5], lines, "rows of the machine lead there");
     }
 
     let pages = memory.initial_pages;
     let most = memory.max_pages.max(pages);
-    let mut globals = vec![pages as u64, most as u64];
+    // The system's accesses may reach what lies beyond its own memory, which is the program's
+    let seen = if role == Role::System { 1 << 16 } else { pages };
+    let mut globals = vec![seen as u64, most.max(seen) as u64];
     globals.extend(lengths);
     let of_memory = globals.len();
     let mut own = vec![];
@@ -2461,22 +2532,24 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
     }
     // Every number of a line has one meaning
     let (lines, most_globals) = match role {
-        Role::Closing => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
+        Role::Closing | Role::System => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
         // Lines that rows of the machine lead to belong to a program whose runs are closed
         Role::Open => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
-        Role::Guest => (NOWHERE as usize - out.missing.len(), GUEST_ROOM as usize),
+        Role::Guest | Role::Run => (NOWHERE as usize - out.missing.len(), GUEST_ROOM as usize),
     };
     if out.here() as usize >= lines || globals.len() + FIRST_GLOBAL as usize > most_globals {
         return Err("a program with too many lines or globals".into());
     }
-    if role == Role::Closing {
+    if ours {
         out.lines.iter_mut().for_each(|i| i.fuel = 0);
     }
     // The deepest frame of the rules.
     let stack = match role {
         Role::Open => (0, FRAMES * FRAME),
-        Role::Guest => GUEST_STACK,
+        Role::Guest | Role::Run => GUEST_STACK,
         Role::Closing => (0, OWN_FRAMES * FRAME),
+        // The first frame is that of its first line, wherever it stands itself
+        Role::System => (FRAME, OWN_FRAMES * FRAME),
     };
     Ok(Unit {
         lines: out.lines,
@@ -2486,13 +2559,116 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         of_memory,
         who: place.who,
         first_global: place.globals,
-        own: role == Role::Closing,
+        own: ours,
+        system: (role == Role::System).then(|| entries[1]),
         memory_pages: pages,
         max_pages: most,
         table_len,
         image: image.into_iter().filter(|(_, v)| *v != 0).collect(),
         missing: out.missing,
     })
+}
+
+/// The system's first line: a program comes here. It keeps where that goes on, and goes back to where the system went to the program.
+fn landing(place: Place) -> Fun {
+    let mut f = Fun::new(SETTLED, SETTLED, 0, place);
+    for (r, to) in [Border::Time, Border::Line, Border::Frame]
+        .into_iter()
+        .enumerate()
+    {
+        f.i(I::Put(R(r as Reg), Far::Cell(to.cell())));
+    }
+    let why = f.global(GUEST_GLOBALS + ENDED);
+    f.i(I::Put(why, Far::Cell(Border::Why.cell())));
+    let [line, frame] = [Border::SystemLine, Border::SystemFrame].map(|from| {
+        let d = f.reg();
+        f.i(I::Get(d, Far::Cell(from.cell())));
+        R(d)
+    });
+    f.end(End::Go(line, frame));
+    f
+}
+
+/// A program's import: its arguments go to the system, and the answer comes back.
+fn call(n: u64, params: Reg, place: Place) -> Fun {
+    let mut f = Fun::new(params.max(1), params.max(1), FRAME, place);
+    f.results = 1;
+    assert!(params as usize <= MOST_ARGUMENTS);
+    for r in 0..params {
+        let to = Border::Arguments.cell() + r as u64;
+        f.i(I::Put(R(r), Far::Cell(to)));
+    }
+    f.set_global(ENDED, K(CALL + n));
+    f.i(I::Settle);
+    f.i(I::Get(0, Far::Cell(Border::Answer.cell())));
+    f.end(End::Return);
+    f
+}
+
+/// What only the system that runs programs can ask for.
+fn system_import(name: &str, place: Place) -> Option<Fun> {
+    let own = |f: &mut Fun, space: V, at: V| {
+        // The system's own memory is no space of its own
+        let (theirs, own) = (f.shift(Sh::Shl, true, space, K(56)), f.reg());
+        f.i(I::Alu(
+            Alu::Xor,
+            true,
+            own,
+            space,
+            K(Space::OwnMemory as u64),
+        ));
+        let d = f.reg();
+        f.i(I::Select(d, theirs, K(place.memory), R(own)));
+        f.alu(Alu::Add, true, at, R(d))
+    };
+    let mut f;
+    match name {
+        // enter(): goes to the program, at the line and in the frame that the border has. It comes back when the program does
+        "last_out_len" => {
+            f = Fun::new(0, 1, FRAME, place);
+            let (back, frame) = (f.reg(), f.reg());
+            f.i(I::Get(back, Far::Frame(0, RETURN, false)));
+            f.i(I::Frame(frame, u64::MAX));
+            let caller = f.alu(Alu::Sub, true, R(frame), K(FRAME));
+            f.i(I::Put(R(back), Far::Cell(Border::SystemLine.cell())));
+            f.i(I::Put(caller, Far::Cell(Border::SystemFrame.cell())));
+            let [line, frame] = [Border::Line, Border::Frame].map(|from| {
+                let d = f.reg();
+                f.i(I::Get(d, Far::Cell(from.cell())));
+                R(d)
+            });
+            // Nobody reads it, but every call gives something back
+            f.mov(0, K(0));
+            f.end(End::Go(line, frame));
+        }
+        // give(space, to, from, n): puts whole words there, from its own memory
+        "sql_exec" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let space = f.shift(Sh::Shl, true, R(0), K(56));
+            f.i(I::Alu(Alu::Add, true, 1, R(1), space));
+            f.copy_up(1, 0, 2, place.memory, 3);
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        // room(most, _, _, _): how many pages the program's memory has, after it is said how many it may have
+        "source_push" => {
+            f = Fun::new(4, 4, FRAME, place);
+            f.i(I::Put(R(0), GUEST.of_memory(MOST)));
+            f.i(I::Get(0, GUEST.of_memory(PAGES)));
+            f.end(End::Return);
+        }
+        "sha256" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let state = f.alu(Alu::Add, true, R(0), K(place.memory));
+            let block = own(&mut f, R(1), R(2));
+            f.i(I::Sha(state, block));
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        _ => return None,
+    }
+    f.results = 1;
+    Some(f)
 }
 
 /// What a module that closes runs can ask for, under names that the compiler knows.

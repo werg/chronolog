@@ -1,7 +1,7 @@
 #!/bin/bash
-# Builds seal.wasm and translate.wasm, which both prover and verifier take in: a verifier with other bytes accepts none of the proofs. All of its memory is there from the start, and what isn't used costs nothing.
+# Builds seal.wasm, translate.wasm and system.wasm, which both prover and verifier take in: a verifier with other bytes accepts none of the proofs. All of its memory is there from the start, and what isn't used costs nothing.
 set -eu; cd "$(dirname "$0")"; root=$(git rev-parse --show-toplevel); cargo=${CARGO_HOME:-$HOME/.cargo}
 toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$root/rust-toolchain.toml")
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=/chronolog"$'\x1f'"--remap-path-prefix=$cargo=/cargo"$'\x1f'"-Clink-arg=--initial-memory=536870912"$'\x1f'"-Clink-arg=--max-memory=536870912"$'\x1f'"-Clink-arg=-zstack-size=1048576"$'\x1f'"-Clink-arg=--export=__heap_base"
 "$cargo/bin/cargo" "+$toolchain" build --release --target wasm32-unknown-unknown
-cd ..; for f in seal translate; do cp seal/target/wasm32-unknown-unknown/release/$f.wasm .; ls -l $f.wasm; done
+cd ..; for f in seal translate system; do cp seal/target/wasm32-unknown-unknown/release/$f.wasm .; ls -l $f.wasm; done

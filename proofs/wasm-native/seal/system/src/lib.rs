@@ -1,0 +1,362 @@
+//! The system of a run whose programs are proved as WebAssembly: this module comes first, starts the program, answers its calls, and says the run's name (docs/RUN_STATEMENT.md).
+//!
+//! What calls do is the reference's own code (`proofs/wasi/core`), and so is the loop over processes, turns and ends, which `build.rs` takes from the reference's executor. Here is what an instance of a program is:
+//! its lines run in the same machine, and it comes back for a call or at its end. What it cost is in the machine's time, and its memory lies in the upper half of this module's addresses.
+//!
+//! The verifier says in `Space::Facts` which programs there are and what the rules say of each. The prover brings the invocation, with the hash of each module in its place.
+
+extern crate alloc;
+
+use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
+use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
+use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
+use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
+use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
+use chronolog_wasm_lower::program::{Border, Ended, Space, CALL, FUEL_BIT, MOST_ARGUMENTS};
+use runtime::{bytes, enter, give, must, no, number, room, say};
+
+const PAGE_SIZE: u64 = 65_536;
+const COPY_PAGE: usize = 4096;
+const ERRNO_AGAIN: u32 = 6;
+const ERRNO_NOMEM: u32 = 48;
+const SIGKILL: i32 = 9;
+/// The memory of the program lies from here on, as this module sees it.
+const WINDOW: usize = 1 << 31;
+
+type Digest = [u8; 32];
+
+#[derive(Clone, Default)]
+struct ExecCounters {
+    forks: u64,
+}
+
+/// A call that a program can make.
+struct Import {
+    module: String,
+    field: String,
+    params: usize,
+}
+/// What the verifier says of a module, whatever memory it may have.
+struct Known {
+    hash: Digest,
+    /// Whether the rules take it in at all.
+    admitted: bool,
+    header: Header,
+    /// The same for a program that another starts.
+    whole_as_child: bool,
+    has_memory: bool,
+    pages: [u64; 2],
+    /// Where it begins, if its lines are there.
+    begins: Option<[u64; 2]>,
+    imports: Rc<Vec<Import>>,
+}
+#[derive(Clone)]
+struct Header {
+    segments_fit: bool,
+    start_func: Option<u32>,
+    whole: bool,
+    has_memory_export: bool,
+}
+/// The same with the memory that it may have.
+struct CompiledModule {
+    header: Header,
+    most_pages: u64,
+    begins: Option<[u64; 2]>,
+    imports: Rc<Vec<Import>>,
+}
+
+/// Reads `Space::Facts`: words, and texts by their length that fill whole words.
+struct Facts(u32);
+impl Facts {
+    fn word(&mut self) -> u64 {
+        self.0 += 8;
+        number(Space::Facts, self.0 - 8)
+    }
+    fn text(&mut self) -> String {
+        let n = self.word();
+        let text = bytes(Space::Facts, self.0, n);
+        self.0 += (n as u32).next_multiple_of(8);
+        String::from_utf8(text).unwrap_or_else(|_| no())
+    }
+    fn known(&mut self) -> Known {
+        let hash = bytes(Space::Facts, self.0, 32).try_into().unwrap_or_else(|_| no());
+        self.0 += 32;
+        let flags = self.word();
+        let flag = |i: u32| flags >> i & 1 != 0;
+        let pages = [self.word(), self.word()];
+        let begins = [self.word(), self.word()];
+        let imports = (0..self.word())
+            .map(|_| Import { module: self.text(), field: self.text(), params: self.word() as usize })
+            .collect();
+        Known {
+            hash,
+            admitted: flag(0),
+            header: Header {
+                segments_fit: flag(1),
+                start_func: flag(2).then_some(0),
+                whole: flag(3),
+                has_memory_export: flag(5),
+            },
+            whole_as_child: flag(4),
+            has_memory: flag(6),
+            begins: flag(7).then_some(begins),
+            pages,
+            imports: Rc::new(imports),
+        }
+    }
+}
+
+struct CoreCtx {
+    known: Vec<Known>,
+    programs: RefCell<BTreeMap<usize, Result<Rc<CompiledModule>, Stop>>>,
+    counters: RefCell<ExecCounters>,
+}
+impl CoreCtx {
+    /// What the reference's compiler says of a module that may have so much memory.
+    fn compile(&self, hash: &[u8], memory: u64, child: bool) -> Result<Rc<CompiledModule>, Stop> {
+        // A program that nobody says anything about has no proof
+        let of = self.known.iter().find(|k| k.hash == hash).unwrap_or_else(|| no());
+        let ([first, most], limit) = (of.pages, memory / PAGE_SIZE);
+        if !of.admitted || of.has_memory && first > limit {
+            return Err(Stop::ModuleRejected);
+        }
+        // One that says no maximum looks like one that says all there is, and may have more than that by such a limit
+        must(!of.has_memory || limit <= 1 << 16 || most < 1 << 16);
+        let whole = if child { of.whole_as_child } else { of.header.whole };
+        Ok(Rc::new(CompiledModule {
+            header: Header { whole, ..of.header.clone() },
+            most_pages: most.min(limit),
+            begins: of.begins,
+            imports: of.imports.clone(),
+        }))
+    }
+    fn child(&self, sh: &Shared, exe: usize) -> Result<Rc<CompiledModule>, Stop> {
+        let of = &sh.executables[exe];
+        let mut programs = self.programs.borrow_mut();
+        let program = programs.entry(exe);
+        program.or_insert_with(|| self.compile(&of.module, sh.program_memory(&of.limits), true)).clone()
+    }
+}
+
+trait HostDispatch {
+    fn call(&mut self, inst: &mut dyn Instance, module: &str, field: &str, args: &[u64]) -> Result<u32, Stop>;
+}
+
+/// A call that has to wait for others, and its answer once there is one.
+struct Pending {
+    import: usize,
+    args: Vec<u64>,
+    answer: Option<u32>,
+}
+
+/// A program that runs. Its slots, globals, tables and memory are cells of the machine.
+struct LiveInstance {
+    module: Rc<CompiledModule>,
+    /// Bytes of memory that it has.
+    len: usize,
+    fuel: i64,
+    /// Where it goes on, and with which frame. Nothing if it has no function to begin with.
+    at: Option<[u64; 2]>,
+    started: bool,
+    pending: Option<Pending>,
+    answer: u32,
+}
+
+/// Fuel in the machine's time when a program came back for the last time. Nothing here costs any.
+static mut USED: u64 = 0;
+/// One memory is all that there is so far.
+static mut TAKEN: bool = false;
+
+impl Clone for LiveInstance {
+    fn clone(&self) -> Self {
+        no()
+    }
+}
+impl Instance for LiveInstance {
+    fn memory(&mut self) -> &mut [u8] {
+        if !self.module.header.has_memory_export || self.len == 0 {
+            return &mut [];
+        }
+        // SAFETY: nothing of this module lies there, and while it runs the program doesn't
+        unsafe { core::slice::from_raw_parts_mut(WINDOW as *mut u8, self.len) }
+    }
+    fn fuel(&mut self) -> i64 {
+        self.fuel
+    }
+    fn set_fuel(&mut self, value: i64) {
+        self.fuel = value;
+    }
+}
+impl LiveInstance {
+    fn instantiate(module: Rc<CompiledModule>) -> Result<Self, Stop> {
+        if !module.header.segments_fit {
+            return Err(Stop::Trapped);
+        }
+        let at = module.header.start_func.map(|_| module.begins.unwrap_or_else(|| no()));
+        let mut this = Self { module, len: 0, fuel: 0, at, started: false, pending: None, answer: 0 };
+        if at.is_some() {
+            // SAFETY: there is one thread
+            unsafe {
+                must(!TAKEN);
+                TAKEN = true;
+            }
+            this.measure();
+        }
+        Ok(this)
+    }
+    /// How much memory it has now. It may have as much as its module and its limit say.
+    fn measure(&mut self) {
+        let len = room(self.module.most_pages as u32) as u64 * PAGE_SIZE;
+        // What lies further is out of this module's sight
+        must(len < 1 << 31);
+        self.len = len as usize;
+    }
+
+    fn answer_pending(&mut self, value: u32, writes: &[(usize, &[u8])]) {
+        for (from, bytes) in writes {
+            self.memory()[*from..*from + bytes.len()].copy_from_slice(bytes);
+        }
+        if let Some(p) = &mut self.pending {
+            p.answer = Some(value);
+        }
+    }
+
+    /// The reference's `step`: on until the program ends, or until it has to let others run.
+    fn step(&mut self, host: &mut dyn HostDispatch, _: &mut ExecCounters) -> Result<Option<Turn>, End> {
+        if !self.started {
+            self.started = true;
+            if self.at.is_none() {
+                return Err(End::Rejected);
+            }
+        } else if let Some(p) = self.pending.take() {
+            match p.answer {
+                Some(value) => self.answer = value,
+                None => {
+                    if let Some(how) = self.call(host, p.import, p.args)? {
+                        return Ok(Some(how));
+                    }
+                }
+            }
+        }
+        loop {
+            let why = self.go();
+            // It had less than it cost when it came there, so the rules had stopped it before, wherever that was
+            if self.fuel < 0 {
+                return Err(End::Trap { depth: 0, grow_refused: false });
+            }
+            let depth = match why {
+                Why::Returned => return Err(End::Returned),
+                Why::Call(import, args) => {
+                    match self.call(host, import, args)? {
+                        Some(how) => return Ok(Some(how)),
+                        None => continue,
+                    }
+                }
+                Why::Ended(Ended::Trapped) => 0,
+                Why::Ended(Ended::TooDeep) => WASM_MAX_CALL_DEPTH + 1,
+                // Whoever stopped it did so too early
+                Why::Ended(Ended::Stopped) => no(),
+            };
+            return Err(End::Trap { depth, grow_refused: false });
+        }
+    }
+
+    /// Calls the system for the program.
+    fn call(&mut self, host: &mut dyn HostDispatch, import: usize, args: Vec<u64>) -> Result<Option<Turn>, End> {
+        let module = self.module.clone();
+        let Import { module, field, .. } = &module.imports[import];
+        match host.call(self, module, field, &args) {
+            Ok(value) => {
+                self.answer = value;
+                Ok(None)
+            }
+            Err(Stop::Turn(how)) => {
+                let answer = (*how == Turn::After).then_some(0);
+                self.pending = Some(Pending { import, args, answer });
+                Ok(Some(*how))
+            }
+            Err(stop) => Err(End::Stopped(stop)),
+        }
+    }
+
+    /// Runs the program from where it is until it comes back, and takes what that cost.
+    fn go(&mut self) -> Why {
+        let Some([line, frame]) = self.at else { no() };
+        // SAFETY: there is one thread
+        let used = unsafe { USED };
+        let most = used + self.fuel.max(0) as u64;
+        give(Border::Line, &[line, frame]);
+        give(Border::Answer, &[self.answer as u64]);
+        give(Border::Allowed, &[most]);
+        enter();
+        let [time, line, frame, why] = core::array::from_fn(|i| number(Space::Border, 8 * i as u32));
+        let now = time >> FUEL_BIT;
+        // SAFETY: there is one thread
+        unsafe { USED = now };
+        self.fuel -= (now - used) as i64;
+        // Right after the line that it came from
+        self.at = Some([line + 1, frame]);
+        self.measure();
+        match why {
+            0 => Why::Returned,
+            CALL.. => {
+                let import = (why - CALL) as usize;
+                let params = self.module.imports[import].params;
+                must(params <= MOST_ARGUMENTS);
+                let from = 8 * Border::Arguments as u32;
+                Why::Call(import, (0..params as u32).map(|i| number(Space::Border, from + 8 * i)).collect())
+            }
+            _ => Why::Ended(Ended::ALL.into_iter().find(|e| *e as u64 == why).unwrap_or_else(|| no())),
+        }
+    }
+}
+
+/// Why a program came back.
+enum Why {
+    Returned,
+    Ended(Ended),
+    Call(usize, Vec<u64>),
+}
+
+include!(concat!(env!("OUT_DIR"), "/job.rs"));
+
+#[no_mangle]
+pub extern "C" fn _start() {
+    let mut facts = Facts(0);
+    let known = (0..facts.word()).map(|_| facts.known()).collect();
+    let ctx = Rc::new(CoreCtx { known, programs: Default::default(), counters: Default::default() });
+    let asked = bytes(Space::Request, 8, number(Space::Request, 0));
+    let (inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());
+    drop(asked);
+    // In place of a module stands its hash
+    let root = |hash: &[u8]| Digest::try_from(hash).unwrap_or_else(|_| no());
+    let id = ModuleIdentity { module: root(&module) };
+    let max_memory = inv.program_memory();
+    let Ok((header, mut sh, launch, stdin)) = setup_by(inv, &root) else { no() };
+    let finished = match ctx.compile(&module, max_memory, false) {
+        Err(stop) => conclude(&header, &id, &mut sh, None, Err(stop)),
+        Ok(program) => {
+            let first = root_process(&mut sh, launch, stdin);
+            let sink = first.sink;
+            let (result, mut sh) = run_job(&ctx, sh, program, first, None);
+            let result = result.and_then(|end| match end.signal {
+                None => Ok(end.exit_code),
+                Some(SIGXCPU) => Err(Stop::FuelLimit),
+                Some(signal) => {
+                    sh.root_signal = Some(signal);
+                    Ok(128 + signal)
+                }
+            });
+            conclude(&header, &id, &mut sh, Some(sink), result)
+        }
+    };
+    // What the reference has no result for has no proof
+    let Ok(finished) = finished else { no() };
+    say(finished.stated.names.run.to_vec());
+}

@@ -55,7 +55,7 @@ pub enum Ended {
 impl Ended {
     pub const ALL: [Self; 3] = [Self::Trapped, Self::TooDeep, Self::Stopped];
     pub const fn line(self) -> u32 {
-        GUEST_LINES + 3 + 3 * (self as u32 - 1)
+        GUEST_LINES + 5 + 3 * (self as u32 - 1)
     }
 }
 /// Frames of the module that closes a run come first.
@@ -88,7 +88,46 @@ pub enum Space {
     /// The file of a program that stays hidden ([`Unit::file`]): its header and its lines, and what its cells have at first.
     Lines = 12,
     Image = 13,
+    /// Where a program and the system that runs it meet ([`Border`]).
+    Border = 14,
 }
+
+/// The first cell of the memory that a frame's word names.
+pub const fn memory_of(who: u64) -> u64 {
+    let number = (who & MEMORY_MASK) >> MEMORY;
+    Space::Memory.first_cell() | (1 << WINDOW | number << (WINDOW + 1)) >> 3
+}
+
+/// Words of [`Space::Border`]. Rust code of the system reads and writes them like the others, but for what is said here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Border {
+    /// When the program went to the system, where and in which frame it goes on, and why it did: how it ended, or [`CALL`] and more for one of its imports.
+    Time = 0,
+    Line = 1,
+    Frame = 2,
+    Why = 3,
+    /// What the call gives back.
+    Answer = 4,
+    /// Where the system goes on. Only lines of the machine write these.
+    SystemLine = 5,
+    SystemFrame = 6,
+    /// How much fuel there may be in the time before the program has used up what it was given: only for whoever makes the proof, who has to stop it there.
+    Allowed = 7,
+    Arguments = 8,
+}
+impl Border {
+    pub const fn cell(self) -> u64 {
+        Space::Border.first_cell() + self as u64
+    }
+}
+/// The first import of a program, as [`Border::Why`] has it.
+pub const CALL: u64 = 16;
+/// Calls of the system have fewer arguments.
+pub const MOST_ARGUMENTS: usize = 16;
+/// Where the system that runs programs has its own memory: right before the window through which it sees theirs. So its addresses below 2 GiB are its own, and those above are the program's.
+pub const SYSTEM_MEMORY: u64 = Space::Memory.base() + (1 << WINDOW) - (1 << 31);
+
 impl Space {
     pub const fn base(self) -> u64 {
         (self as u64) << 56
@@ -108,7 +147,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Settle, Halt
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Go, Settle, Halt
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +222,8 @@ pub struct Unit {
     pub who: u64,
     /// Whether it closes a run, and its memory and table are those of that part.
     pub own: bool,
+    /// If it also runs the program, and so comes first: the line where it begins. The program goes to its first line.
+    pub system: Option<u32>,
     pub memory_pages: u32,
     pub max_pages: u32,
     pub table_len: u64,
@@ -198,9 +239,21 @@ pub const HEADER: usize = 8;
 pub const LINE: usize = 5;
 
 impl Unit {
+    /// Where its first cell of memory is.
+    pub fn first_cell(&self) -> u64 {
+        match (self.system, self.own) {
+            (Some(_), _) => SYSTEM_MEMORY >> 3,
+            (_, true) => Space::OwnMemory.first_cell(),
+            _ => memory_of(self.who),
+        }
+    }
     /// The word of the frame that it begins with.
     pub fn first_frame(&self) -> u64 {
-        self.who | self.stack.0
+        match self.system {
+            // It has nothing of the program's, and sees the first one's memory
+            Some(_) => ALONE & MEMORY_MASK | self.stack.0,
+            None => self.who | self.stack.0,
+        }
     }
     /// Every cell that isn't zero at first.
     pub fn cells(&self) -> impl Iterator<Item = (u64, u64)> {
