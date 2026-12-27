@@ -8,6 +8,15 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A new device answers by what the log says, or not yet.** While it was still taking up a checkpoint, a `query` failed with `SESSION_TOPIC_NOT_QUERYABLE`, and after a write of its own it answered as if nobody else had written; so did `simulate`, branches and `materialized()`.
+  They wait for the checkpoint now. Sending and `sync()` don't, and views show what is there; `readView({ topics })` waits for the domains of these topics.
+
+### On-log modules
+
+## [0.10.0] - 2026-12-27
+
+### Outer shell
+
 - **Nodes are read and stored with fewer copies.** What a store fetched or received itself is hashed and decoded where it lies; only what it hands out is copied. Compressed nodes get buffers of their size instead of 16 KB each, and nodes below 32 KiB
   deflate at level 3. For 4 KiB nodes storing takes about 30 % less time, and a cold read holds a third of the memory. Which bytes a node hashes to is unchanged.
 - **Breaking: `IndexedDbBytesStore` keeps no changelog.** Each write stored a second row for every value, so a new device waited about twice as long until its content was kept. Nothing read those rows, and nothing pruned them.
@@ -17,8 +26,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: the log and a branch of it are read and written alike** (`LogPlace`, [README](packages/peer-session/README.md#branches-and-previews)). A branch has `readView()`, `content` and `submit({ mayOnlyRead: true })`. Through an owner's port each view of a branch brings only the topics that changed since the last one.
   Its `topicState` is `topic`, and its `subscribe` is `onChange`.
 - **Breaking: `simulate`, and `submit` on a branch, answer with outcomes only.** Whoever needs a state after it names the topic: `simulate({ updates, states: ['tasks'] })`. The whole state of every topic written to went to the tab before.
-- **A new device answers by what the log says, or not yet.** While it was still taking up a checkpoint, a `query` failed with `SESSION_TOPIC_NOT_QUERYABLE`, and after a write of its own it answered as if nobody else had written; so did `simulate`, branches and `materialized()`.
-  They wait for the checkpoint now. Sending and `sync()` don't, and views show what is there; `readView({ topics })` waits for the domains of these topics.
 - **Breaking: `outboxCourier` is only on or off.** Its `minJitterMs`, `maxJitterMs` and `ack`, and the type `OutboxCourierOptions`, are gone. `drainOutbox({ ack: false })` stays.
 - **Breaking: gone, since nobody used them:** the service's `batchWindowMs`, `forwardSessionEvents` (use `createSessionEffects`), `app.createEffectSupervisor`, `framePeerStream`, `frameLivePeerStream`, `ProllyMemoryTree`, and of a session `releaseSnapshot`, `pinnedSnapshotCount` and a snapshot's `pinId`: a snapshot is held by whoever has it.
 - **A client of an owner's session may ask `queryFinal` and `leftOut` without being an administrator**, and has `branchPolicies` and `setBranchPolicy`. Its `removeDevice` and `removePerson` answer what the session's do (`Removed`).
