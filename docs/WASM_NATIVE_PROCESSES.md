@@ -1,0 +1,140 @@
+# Wasm-native proofs of runs with files and several programs
+
+Status: runs of one program with arguments, environment, files, clocks and descriptors have proofs (`stated::prove_process`). Runs that start other programs, fork or load libraries are designed here and have none yet. It belongs to the prototype in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
+
+A proof shows the same name as the reference gives ([RUN_STATEMENT.md](RUN_STATEMENT.md)), or there is no proof. The reference is `proofs/system`, and `proofs/system/cases.json` is the measure: 183 of its cases have a name. 58 runs of one program that need more than the closing module of `seal.wasm` were proved one by one, checked, and had the reference's name. `examples/cases.rs` does that again: `PROVE=1 cargo run --release --example cases [=name]..`.
+
+## The choice: prove the reference's own system
+
+There were two ways to have the system between programs: tables of our own for each call, or the reference's Rust code, compiled to WebAssembly and run as a trusted module in the same machine. `seal/` and `seal/translate` do the second already for smaller jobs.
+
+We took the second. The reference's system has about 100 calls, a virtual file system, a schedule, pipes, sockets, signals, locks and shared memory. Written again as tables, every one of them would be a chance to prove something that the reference doesn't say. Run as it is, there is one text for all provers.
+
+Before it was built, records of programs' calls were run through the reference's core in our machine. That gave the cost of the system alone:
+
+- Every run pays about 50,000 steps before its first call and after its last: reading what it is asked, the question's leaves, the first process and its end, the answer's leaves.
+- A call takes 4,000 to 20,000 steps, most of them for text: paths, JSON, UTF-8.
+- A fork takes about 450,000 steps for each 64 KiB of memory, and nearly all of that counts the pages that aren't zero, for which the reference charges.
+
+| Case | What it does | Steps | Proof, 8 cores of the ARM machine |
+| --- | --- | --- | --- |
+| `file-locks` | one program, locks on files | 225,442 | 3.6 s |
+| `posix-paths-outside` | paths | 322,583 | 5.6 s |
+| `posix-links-times` | links and times of files | 548,368 | 8.4 s, two shards |
+| `drive-write` | reads and writes files | 601,699 | 11.9 s, two shards |
+
+A shard has 1.2 to 1.4 MB and is checked in about 0.3 s. The system has 305,000 lines. All lines that everybody knows are pinned: a verifier commits to them once, and a run only pays for those that it reads.
+
+So there are two profiles. A run of one program that uses only arguments, input, outputs and `proc_exit` keeps the closing module of today (`seal.wasm`), which costs less. Everything else has the system (`system.wasm`). Which of the two it was shows.
+
+The verifier has the system's lines, because they belong to what a proof is checked against, public or hidden. `system.wasm` is built from `proofs/system/core` and the loop in `proofs/system/compiler/src/exec.rs`, which `seal/system/build.rs` takes over word for word. The build gives the same bytes in any folder, and `seal/build.sh --check` fails when the reference has changed and the module hasn't.
+
+## One machine, many programs
+
+**The system runs from the first line to the last.** It reads what the run is asked, starts the first process, answers calls, and says the name at the end. Its loop over processes is that of `exec.rs`. Only what an instance is differs: instead of an interpreter's state it is a number.
+
+**A process is two numbers in the frame word.** The word that says where a frame lies has 64 bits, and slots need 30 of them. The next 14 say whose slots and globals (*S*), and the 14 above whose memory (*M*). A slot's cell, a process's own global and a byte of its memory then have these numbers in their addresses. A program's lines can't name another process: they only add a fixed amount to the lowest 30 bits, and every other change of the word is a line of the system. Two threads are two *S* with one *M*.
+
+- An address of memory gets the *M* of the frame, by one `&` in the rows of loads and stores.
+- The system's own memory lies below 2 GiB. Its addresses from 2 GiB on are the memory of the process whose *M* its frame has. So the reference's code gets a program's memory as the slice that it expects. A process with 2 GiB or more of memory is refused.
+- Slots end before bit 29 of the frame's place, and no cell of a slot has that bit. A chain of calls that goes too deep therefore ends in no cell of anybody, before it could reach the next number.
+
+**Going between them.** Before a call, a program's line puts the arguments, the number of the call, its frame, its time and the line to come back to into cells that only lines name, and goes to the system. The system goes back by one line that takes the next line and the frame from slots. A program's line can't do this to a line of its choice, because the lowering makes no such line, and for a hidden program the translation shows that. A call has a frame of its own, as before, so one from the deepest frame that the rules allow still has no proof.
+
+**The system sees how much fuel a program has used.** The time word says it: a row adds its line's fuel, above the bits that count rows. A line has four bits for this, and a block that costs more, or an instruction whose cost depends on a length, gets one line that adds the rest. The sum may not overflow, which the row shows. So a run can use less than 2^31 fuel, whatever its limit says, and has fewer than 2^29 steps, which the verifier counts by the sizes of the tables.
+
+**No fuel left.** As today the prover may stop a program anywhere, and the system takes it only if more was used than allowed. The reference never says how much more it was. A program can't have made a call in between, because at each call the system would have seen it.
+
+## Starting and forking: cells are inherited
+
+Not built yet. A new process has a program's first memory and globals, and a forked one those of its parent. Both are one mechanism, and neither copies anything.
+
+Slots, globals and memory lie in regions of 2^30 cells, each at a multiple of that. A line that only the system has says: the region *to* is what the region *from* was at time *T*. When a process first touches a cell there, a row opens it with the value that the same cell of the other region has at *T*. The row reads that cell at *T*, as any access would. So the memory argument, which shows for each read that it takes the last value before it, shows here that the copy is exact. Cells that nobody touches cost nothing.
+
+- **Each cell is opened once.** Two rows for the same cell would read the parent's cell at the same time. The accesses of a cell are one line of rising times, and that has each time once.
+- **Nothing else opens such a cell.** The spaces whose cells begin with zero or with the program's data are given by the verifier, and no region that is inherited lies in them. A page that a process adds has rows of its own, which need the time when it was added. If the parent added a page after *T*, its cells weren't there at *T*, and there is nothing to read.
+- **A program's first state** belongs to a number that the verifier gives it. The first instance of a program is that state itself. Every other one inherits from it as it was before the run: a run begins at time 2^14, and the earlier times are for this, one for each number.
+- **A fork of a fork** reads a cell that is itself inherited, and so on.
+
+The tables of functions and the bytes for `memory.init` are never changed (instructions that change a table are refused), so all processes of a program share them.
+
+**Libraries that a program loads** come before threads, after fork and exec. A library is one more module with lines and a table, and it has the memory of the process that loads it. Which libraries a run may load has to be part of what a verifier knows, as `grants` is for programs.
+
+## The drive
+
+A run says what it read, not from which drive: `reads` has every path that it looked up with the digest of what was there, every listing, and answers of the log and of accounts. Who checks a proof compares this with a drive that it knows. So the proof needs no path to the root of a state tree, and neither do the older provers. `effects` has what a run wrote and what it asks the log to do. `state` is empty for a process. All of these fields are made by the reference's own code.
+
+**What a file holds** is bound by `pageRoot`, a tree over pages of 64 KiB that are hashed with SHA-256. The system hashes each page that is read. The hash is part of the entry's digest and of the drive's format, so the cheaper BLAKE3 row can't take its place without another format. The state tree above it is BLAKE3 and isn't needed here.
+
+The reference refuses files over 16 MiB, and so does this.
+
+## Programs from the drive
+
+**In the open.** `grants` lists the programs that a run may start, by the hash of their bytes. The verifier has these modules, lowers all of them itself into one list of lines, and tells the system for each: its hash, its first line, its pages, and what the reference asks of it (whether its segments fit, whether it has a start, whether it can stop inside of a call, or that the rules reject it). No byte of a module is hashed inside of the proof. A program that the rules reject has no lines. The run's name then says `module_rejected`, or whatever the parent does with that.
+
+**Hidden.** A hidden program today is a file with one commitment, and a translation shows once that it comes from a module. Here the file has all programs of the run, and the translation compiles the whole set. A set is translated once and serves all runs that may start these programs. The commitment says nothing of how many there are.
+
+**How much a proof can hold.** The numbers of lines have room for about 15 million. The CPython of the sandbox (3.13, without the newer exceptions) is 1,025,000 lines, and the system 305,000. A proof puts all lines into a table, whether they ran or not, so for short runs of large programs the table costs more than the run. It could be shared by all runs of a program, by committing to it once. That is a matter of its own. A function may have 4,096 slots at most; `chronolog-shell` has one with 4,454 and is refused until that is wider. Programs with WebAssembly's exceptions are refused by the rules of the reference itself.
+
+## What hiding leaves open
+
+As for a run of one program, only the class of the size and the number of shards show. All processes, calls, files and programs are rows of the same tables, so their number shows only in that. That there is a system at all shows, as said above. The number of proofs that a run took could show in how it is folded; that belongs to `zk_verify` and is not part of this.
+
+## What a cheating prover could try
+
+Each line has a test that makes these rows, in the manner of `tests/cheats.rs`, against an open and a hiding proof.
+
+| Border | Attempt | What stops it |
+| --- | --- | --- |
+| program and system | a program goes to a line of the system, or to its own with another frame | only the system's lines and the lowering's one form of a call do so |
+| | a call with other arguments, another number or less fuel than it had | these are cells like all others, and the fuel is in the time |
+| | an answer that the system didn't give, or that another process got | same; the line that comes back reads the cell that the system wrote |
+| memory | a program reads or writes memory of another | *M* comes from its frame, which it can't change |
+| | an address of the system that lands in the wrong memory | the bit that chooses is part of the sum that the row shows |
+| fork and start | a child's cell with another value than its parent's at *T*, before *T* or after it | the row reads the parent's cell at *T* |
+| | a cell of a child opened as zero | no space that begins with zero has it |
+| | a cell of a child opened twice | the parent's cell has only one access at *T* |
+| | a page of the child that the parent added later | the page's time |
+| | a birth that the system didn't say, or one with another time | a row of inheritance looks up the line's message, which has *T* |
+| | fewer pages counted for the charge | the system reads them |
+| order | another process runs first, or a wait ends early | the system's own code decides, in proved steps |
+| fuel | a program is stopped with fuel left; the sum overflows | the system compares; the row has no carry |
+| drive | a file with other bytes, an entry that wasn't read, a read that isn't named | the system hashes what it is given, and makes `reads` |
+| programs | another program than the one that was asked for, or facts of another | the facts are the verifier's, or in the committed file |
+| | a set of programs with one that isn't a module's | the translation of the whole set |
+
+## What is refused
+
+Everything that the reference refuses, and besides:
+
+- `zk_verify`, until such a proof can be folded in.
+- Vectors, until their chips are there, and instructions that change a table.
+- A process with 2 GiB of memory or more, a run that uses 2^31 fuel or more, calls of the system from the deepest frame, and a program that has more lines than there are numbers for (about 15 million).
+
+These shared cases have a name by the reference's interpreter, and its compiled form, which this follows, refuses them:
+
+| Cases | Reason |
+| --- | --- |
+| `large-file` | a changed file over 16 MiB or the memory limit |
+| `log-device`, `log-as-files`, `log-in-the-root` | the log as a device or as files |
+| `memory-missing`, `memory-empty` | a call of a program without memory |
+| `spawn-request-fuel-fraction`, `spawn-request-fuel-unsafe` | a request in JSON with a number that isn't whole or is too large |
+| `posix-cannot-start` | the start of a program that can't start |
+| `posix-holds-much` | a run that may hold more than 1 GiB in files |
+| `posix-early-time` | a time of a file before 1970 |
+| `package-both`, `package-form`, `package-inodes` | packages in an unusual form, and listings by their order |
+| `drive-blob-size` | a file whose size isn't what its entry says |
+| `libraries-*` (6), `threads-*` (11) | loaded libraries and threads, which the compiled form doesn't have |
+
+A proof tells the difference between "refused" and "false" as little as before: there is none in either case.
+
+## The order
+
+1. The machine: numbers of processes in the frame, fuel in the time, the call to the system. Done.
+2. The system with one process: environment, grants, clocks, random numbers, the drive. Done.
+3. Several programs: `chronolog_proc.spawn`, `posix_spawn`, exec, waiting, budgets, pipes.
+4. Fork.
+5. Loaded libraries, then threads.
+6. Hidden sets of programs.
+
+Each stage is compared with the reference on the shared cases and on random programs, and brings its tests for cheats (`tests/process.rs`, `tests/ends.rs`), in the open and hiding.
