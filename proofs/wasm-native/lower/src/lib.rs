@@ -134,6 +134,8 @@ enum I {
 enum End {
     Jump(Block),
     Br(Cc, bool, V, V, Block, Block),
+    /// By a comparison of floating point: its flags as those of `I::Float`.
+    BrFloat(u64, V, V, Block, Block),
     Return,
     Halt,
     /// To this line, with this frame. Only the system goes so.
@@ -196,7 +198,7 @@ impl I {
 
 impl End {
     fn uses(&mut self, mut f: impl FnMut(&mut V)) {
-        if let End::Br(_, _, a, b, ..) | End::Go(a, b) = self {
+        if let End::Br(_, _, a, b, ..) | End::BrFloat(_, a, b, ..) | End::Go(a, b) = self {
             f(a);
             f(b);
         }
@@ -204,7 +206,7 @@ impl End {
     fn to(&self) -> [Option<Block>; 2] {
         match self {
             End::Jump(a) => [Some(*a), None],
-            End::Br(.., a, b) => [Some(*a), Some(*b)],
+            End::Br(.., a, b) | End::BrFloat(.., a, b) => [Some(*a), Some(*b)],
             _ => [None; 2],
         }
     }
@@ -1348,7 +1350,48 @@ struct Facts {
     known: Vec<(u32, V, u32)>,
     sets: Vec<Option<(u32, Comparison, [u32; 2])>>,
 }
-type Comparison = (Cc, bool, V, V);
+#[derive(Clone, Copy)]
+enum Comparison {
+    Whole(Cc, bool, V, V),
+    /// By `program::floats::sum`.
+    Float(u64, V, V),
+}
+impl Comparison {
+    fn of(i: &I) -> Option<Self> {
+        match *i {
+            I::Set(cc, wide, _, a, b) => Some(Self::Whole(cc, wide, a, b)),
+            I::Float(Class::FSum, flags, _, a, b) if floats::sum::compares(flags) => {
+                Some(Self::Float(flags, a, b))
+            }
+            _ => None,
+        }
+    }
+    fn operands(self) -> [V; 2] {
+        match self {
+            Self::Whole(_, _, a, b) | Self::Float(_, a, b) => [a, b],
+        }
+    }
+    /// This, or that it isn't so.
+    fn unless(self, not: bool) -> Self {
+        match self {
+            Self::Whole(cc, wide, a, b) if not => Self::Whole(cc.not(), wide, a, b),
+            Self::Float(flags, a, b) if not => Self::Float(flags ^ floats::sum::NOT, a, b),
+            is => is,
+        }
+    }
+    fn set(self, d: Reg) -> I {
+        match self {
+            Self::Whole(cc, wide, a, b) => I::Set(cc, wide, d, a, b),
+            Self::Float(flags, a, b) => I::Float(Class::FSum, flags, d, a, b),
+        }
+    }
+    fn branch(self, yes: Block, no: Block) -> End {
+        match self {
+            Self::Whole(cc, wide, a, b) => End::Br(cc, wide, a, b, yes, no),
+            Self::Float(flags, a, b) => End::BrFloat(flags, a, b, yes, no),
+        }
+    }
+}
 impl Facts {
     fn new(regs: usize) -> Self {
         Self {
@@ -1375,7 +1418,7 @@ impl Facts {
     }
     fn set(&self, r: Reg) -> Option<Comparison> {
         let (block, is, count) = self.sets[r as usize]?;
-        (block == self.block && [is.2, is.3].map(|v| self.count(v)) == count).then_some(is)
+        (block == self.block && is.operands().map(|v| self.count(v)) == count).then_some(is)
     }
     fn write(&mut self, d: Reg, i: &I) {
         self.writes[d as usize] += 1;
@@ -1383,11 +1426,14 @@ impl Facts {
         self.sets[d as usize] = None;
         match *i {
             I::Mov(_, v) => self.known[d as usize] = (self.block, v, self.count(v)),
-            I::Set(cc, w, _, a, b) if a != R(d) && b != R(d) => {
-                let count = [self.count(a), self.count(b)];
-                self.sets[d as usize] = Some((self.block, (cc, w, a, b), count));
+            _ => {
+                if let Some(is) = Comparison::of(i)
+                    && !is.operands().contains(&R(d))
+                {
+                    let count = is.operands().map(|v| self.count(v));
+                    self.sets[d as usize] = Some((self.block, is, count));
+                }
             }
-            _ => {}
         }
     }
 }
@@ -1484,9 +1530,9 @@ impl Fun {
                 i.uses(|v| facts.find(v));
                 // A comparison with 0 of a comparison
                 if let I::Set(cc @ (Cc::Eq | Cc::Ne), _, d, R(r), K(0)) = i
-                    && let Some((of, wide, a, b)) = facts.set(r)
+                    && let Some(is) = facts.set(r)
                 {
-                    i = I::Set(if cc == Cc::Eq { of.not() } else { of }, wide, d, a, b);
+                    i = is.unless(cc == Cc::Eq).set(d);
                 }
                 if let Some(v) = compute(&i) {
                     i = I::Mov(*i.def().unwrap(), K(v));
@@ -1522,16 +1568,9 @@ impl Fun {
             end.uses(|v| facts.find(v));
             if let End::Br(cc @ (Cc::Eq | Cc::Ne), w, a, b, yes, no) = end {
                 if let (R(r), K(0)) = (*a, *b)
-                    && let Some((of, wide, x, y)) = facts.set(r)
+                    && let Some(is) = facts.set(r)
                 {
-                    *end = End::Br(
-                        if *cc == Cc::Eq { of.not() } else { of },
-                        wide,
-                        x,
-                        y,
-                        *yes,
-                        *no,
-                    );
+                    *end = is.unless(*cc == Cc::Eq).branch(*yes, *no);
                 } else if let (K(x), K(y)) = (*a, *b) {
                     *end = End::Jump(if holds(*cc, *w, x, y) { *yes } else { *no });
                 }
@@ -1929,6 +1968,12 @@ impl Out {
                     let (line, frame) = (self.reg(line, spare), self.reg(frame, spare + 1));
                     self.put(Class::Go, line, 0, frame, [0; 3]);
                 }
+                End::BrFloat(flags, x, y, yes, no) => {
+                    let (x, y) = (self.reg(x, spare), self.reg(y, spare + 1));
+                    // Its result goes to a slot that nobody reads
+                    self.put(Class::FSum, x, spare, y, [flags, to(yes) as u64, 0]);
+                    self.lines.last_mut().unwrap().next = to(no);
+                }
                 End::Return => self.put(Class::Ret, RETURN, 0, 0, [f.step.wrapping_neg(), 0, 0]),
                 End::Halt => self.put(Class::Halt, 0, 0, 0, [0; 3]),
                 End::Settle => {
@@ -1970,6 +2015,10 @@ impl Out {
             i.next = find(i.next);
             if matches!(i.class, Class::BrI | Class::BrR) {
                 i.c[1] = (find(i.c[1] as u32) ^ i.next) as u64;
+            }
+            if i.class == Class::FSum && i.c[1] != 0 {
+                let other = find(std::mem::take(&mut i.c[1]) as u32) ^ i.next;
+                i.c[0] |= (other as u64) << floats::sum::WHERE;
             }
             if matches!(i.class, Class::Call | Class::CallR) {
                 i.c[0] = find(i.c[0] as u32) as u64;

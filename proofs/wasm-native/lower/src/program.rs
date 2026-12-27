@@ -225,6 +225,20 @@ pub mod floats {
         pub const DEMOTE: u64 = 1 << 38;
         /// Of `f64`, to an `f32`.
         pub const NARROW: u64 = 1 << 37;
+        /// Where else to go, if a comparison holds: 24 bits from here on.
+        pub const WHERE: u32 = 1;
+        /// How `a` compares to `b`, by `a - b`. A row that isn't one has none of the following flags up to `MAX`.
+        pub const ORDER: u64 = 1 << 43;
+        /// One of the two, or the canonical NaN.
+        pub const PICK: u64 = 1 << 44;
+        /// The comparison holds if it is less, if it is equal, or if what these say isn't so. Neither is for a NaN.
+        pub const LESS: u64 = 1 << 45;
+        pub const EQUAL: u64 = 1 << 46;
+        pub const NOT: u64 = 1 << 47;
+        /// The greater one of the two.
+        pub const MAX: u64 = 1 << 48;
+        /// An `f64`, of which goes away what it has no place for, and nothing is rounded up. All nine bits together.
+        pub const DIRECTED: u64 = 0x1ff << 25;
 
         pub const F64: u64 = 0;
         pub const F32: u64 = TO_F32 | OF_F32 | B_F32;
@@ -232,6 +246,19 @@ pub mod floats {
         /// The sum of two `f64`, rounded once to an `f32`. For whole numbers of 64 bits: such a sum is 0 or at least 1.
         pub const F64_TO_F32: u64 = TO_F32 | NARROW;
         pub const DOWN: u64 = F64_TO_F32 | DEMOTE;
+
+        /// 1 if it is so (`LESS`, `EQUAL`, `NOT`) and 0 if not.
+        pub const fn compare(so: u64, narrow: bool) -> u64 {
+            SUB | ORDER | so | if narrow { OF_F32 | B_F32 } else { 0 }
+        }
+        /// Whether these are the flags of a comparison.
+        pub const fn compares(flags: u64) -> bool {
+            flags & (ORDER | PICK) == ORDER
+        }
+        /// The lesser one of two, or the greater.
+        pub const fn pick(max: bool, narrow: bool) -> u64 {
+            SUB | ORDER | PICK | if max { MAX } else { 0 } | if narrow { F32 } else { 0 }
+        }
     }
 
     /// What a row of the chip for products does.
