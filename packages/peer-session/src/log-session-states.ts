@@ -1,11 +1,14 @@
 /** The states of a session's domains as trees (domain-tree.ts), where their parts are kept (kept-parts.ts), and how the keys of private ones are found. */
-import { FoldInterruptedError, TopicPage, type DomainRows, type FactLabel, type LogEntry, type SharedMap } from '@chronolog/kernel'
+import { bytesToHex, templateOf } from '@chronolog/canonical'
+import { FoldInterruptedError, TopicPage, type DomainFoldEngine, type DomainRows, type FactLabel, type LogEntry, type SharedMap } from '@chronolog/kernel'
 import type { BatchKey } from '@chronolog/materializer/batch-program'
 import { contentResourceHashes, MemoryBytesStore, sealedContentIds, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import { Tree } from '@chronolog/state-tree'
 import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateRef, type TopicStore } from './domain-tree.js'
 import type { BindRegister } from './datalog-authority.js'
+import type { LogProgram } from './log-programs.js'
 import type { LogRows } from './log-rows.js'
+import type { DomainCut } from './log-session-types.js'
 import { KeptParts } from './kept-parts.js'
 import { ContentPlaces } from './log-sealed-content.js'
 import type { ContentAnswer } from './log-service-runtime.js'
@@ -58,6 +61,19 @@ export interface TopicKeys {
   readonly epoch: number
   /** The keys of a topic's place in the domain's state, of all epochs until then: what stands there may be from any of them. */
   readonly of: (topic: string) => readonly BatchKey[]
+}
+
+/** What `engine` holds, as a read view shows it. `program` finds a program by its hash. */
+export function domainCut(states: DomainStates, engine: DomainFoldEngine, program: (hash: string) => LogProgram | undefined, atMs = Number.MAX_SAFE_INTEGER): DomainCut {
+  const { domain, label } = engine, rows = engine.rows(), topicPrograms = engine.topicPrograms()
+  return {
+    label, topicPrograms, stateRoot: bytesToHex(states.root(domain, rows, atMs)), states: engine.topicStates(true),
+    programOf: topic => {
+      const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic, domain) ?? '')
+      return hash === undefined ? undefined : program(hash)
+    },
+    topicRoots: states.topicRoots(domain, rows, atMs), foldHeads: engine.foldHeads(), results: engine.topicResults(),
+  }
 }
 
 export class DomainStates {

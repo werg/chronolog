@@ -5,7 +5,7 @@ import type { LogBranch, LogBranchEntry, LogBranchSubmitResult } from './log-bra
  * policy belong to the individual attempt. */
 export function branchEntry(
   submission: Parameters<LogBranch['submit']>[0],
-  result: Pick<LogBranchSubmitResult, 'factId' | 'outcomes'>,
+  result: Pick<LogBranchSubmitResult, 'outcomes'> & { readonly factId: string },
   previous?: LogBranchEntry,
 ): LogBranchEntry {
   return {
@@ -28,7 +28,7 @@ export class BranchHistory {
   readonly pending: LogBranchEntry[] = []
   readonly #listeners = new Set<() => void>()
 
-  readonly subscribe: LogBranch['subscribe'] = listener => {
+  readonly subscribe: LogBranch['onChange'] = listener => {
     this.#listeners.add(listener)
     return () => { this.#listeners.delete(listener) }
   }

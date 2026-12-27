@@ -115,7 +115,7 @@ import {
 import type { IdleHandle } from './idle-prefetch.js'
 import type { ShowRow, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { RemovalStands } from './early-word.js'
-import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogCheckpoint, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey, TopicOptions } from './log-session-types.js'
+import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogCheckpoint, LogSessionSnapshot, StateSnapshot, OwnChange, ShownWithKeys, StartingEpochKey, TopicOptions } from './log-session-types.js'
 import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
 import type { LogHost } from './log-hosts.js'
 import type { HostState } from './log-host-list.js'
@@ -323,9 +323,16 @@ const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:#-]{0,127}$/u
 /** What a submission would do (a local branch's `simulate`). */
 export interface LogSimulation {
   readonly outcomes: readonly LogBranchOutcome[]
+  /** The states after it of the topics that the caller named (`states`), and of no others. */
   readonly states: Readonly<Record<string, unknown>>
   /** The author time it ran under: the caller's, or one chosen for it. */
   readonly authorTimeMs?: number
+}
+
+/** What a preview, or a write on a branch, is to answer besides its outcomes. */
+export interface NamedStates {
+  /** Topics whose states after it the answer brings. Without it there are none: ask for what you need with `query`. */
+  readonly states?: readonly string[]
 }
 
 /** What `LogApplicationSession.simulate` found. `submit({ ...asked, operationId: trial.operationId })` makes it. */
@@ -336,7 +343,7 @@ export interface LogTrial extends LogSimulation {
 }
 
 /** What a submission answered that changed nothing (`LogAsking`): nobody was sent anything. Each command's answer is its outcome's `result`. */
-export interface LogAnswer extends LogTrial {
+export interface LogAnswer extends Omit<LogTrial, 'states'> {
   readonly stored: false
 }
 
@@ -688,6 +695,9 @@ export interface LogReadView {
   can(capability: string, principalHex?: string): boolean
   release(): void
 }
+
+/** What a view shows of any place, the log or a branch. What only the log has is how final it is, and the writes of others: a branch has its own as `pending`. */
+export type LogPlaceView = Omit<LogReadView, 'readEvents' | 'evidenceForDomain'>
 
 /** A read of a past moment (`LogApplicationSession.readViewAt`): the view, the moment it shows, and what it cost. */
 export interface LogMomentView extends LogReadView {
@@ -2167,89 +2177,19 @@ export class LogApplicationSession {
   }
 
   #viewOf(snapshot: LogSessionSnapshot, revision: LogRevision): LogReadView {
-    let topics: readonly string[] | null = null
-    const selfHex = this.id
-    /** What the domain of a topic was, where the topic was there. */
-    const domainAt = (topic: string) => domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true)
-    const capturedAt = (topic: string) => snapshot.domains.get(domainAt(topic) ?? '')
-    let released = false
+    const open = { released: false }
     let events: readonly LogEvent[] | null = null
     const eventsOf = (): readonly LogEvent[] => (events ??= foldedEvents([...snapshot.domains.keys()].flatMap(d => this.session.foldedCommands(snapshot, d))))
-    return {
-      applicationId: this.applicationId,
-      revision,
-      stateRoot: snapshot.stateRoot,
-      authorityRoot: snapshot.authorityRoot,
-      bindingsRoot: snapshot.bindingsRoot,
-      get topics() { return topics ??= Object.freeze([...new Set([...snapshot.domains.values()].flatMap(d => [...d.states.keys()]))].sort()) },
-      topic: <T>(name: string) => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        return capturedAt(name)?.states.get(name) as T | undefined
-      },
-      query: async <T = unknown>(topic: string, input: unknown = null): Promise<T> => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        if (capturedAt(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return (await this.session.queryAtSnapshot(snapshot, topic, input)) as T
-      },
-      queryMany: async (requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]> => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        if (requests.length > MAX_READ_VIEW_QUERY_MANY) {
-          throw Object.assign(new Error('QUERY_MANY_LIMIT'), { code: 'QUERY_MANY_LIMIT' })
-        }
-        return Promise.all(requests.map(async ({ topic, input = null }): Promise<LogReadViewQueryResult> => {
-          try {
-            if (capturedAt(topic) === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
-            const value = await this.session.queryAtSnapshot(snapshot, topic, input)
-            return { ok: true, value }
-          } catch (err) {
-            const code = typeof (err as { code?: unknown } | null)?.code === 'string'
-              ? (err as { code: string }).code
-              : 'READ_VIEW_QUERY_ERROR'
-            const message = err instanceof Error ? err.message : String(err)
-            return { ok: false, code, message }
-          }
-        }))
-      },
-      sqlJoin: async <T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []): Promise<SqlJoinResult<T>> => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        const { executeReadOnlySqlJoin, SqlJoinCache } = await import('./sql-join.js')
-        if (released || this.#closed) throw new Error('READ_VIEW_RELEASED')
-        return executeReadOnlySqlJoin<T>(
-          this.cas,
-          snapshot,
-          topic => domainAt(topic) ?? this.session.domainOf(topic),
-          d => domainLabel(this.session.peerDomain(d)!) === 'public' ? 'public' : 'private',
-          sources,
-          sql,
-          params,
-          this.#sqlJoinCache ??= new SqlJoinCache(),
-        )
-      },
-      topicLastOpId: (topic: string): string | null => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        const here = capturedAt(topic)
-        if (here === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return here.foldHeads.topics.get(topic) ?? null
-      },
-      topicSource: (topic: string): ReadTopicSource | null => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        const domain = domainAt(topic), here = domain === undefined ? undefined : snapshot.domains.get(domain)
-        if (here === undefined) return null
-        return {
-          domain: domain!,
-          root: here.stateRoot,
-          throughMs: here.evidence.ordering.finalThroughMs,
-          program: here.programOf(topic)?.hash ?? null,
-          stateRoot: here.topicRoots.get(topic) ?? null,
-          lastOpId: here.foldHeads.topics.get(topic) ?? null,
-        }
-      },
+    return Object.assign(this.#placeView(snapshot, revision, {
+      cas: this.cas, query: (topic, input) => this.session.queryAtSnapshot(snapshot, topic, input),
+      finalThroughMs: domain => snapshot.domains.get(domain)?.evidence.ordering.finalThroughMs ?? null,
+    }, open), {
       evidenceForDomain: (name = ROOT_TOPIC): DomainReadEvidence | undefined => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
         return snapshot.domains.get(this.session.domainOf(name))?.evidence
       },
       readEvents: ({ topics: wanted, cursor, limit = 100 }: LogReadEventsOptions = {}): Promise<LogEvents> => {
-        if (released) return Promise.reject(new Error('READ_VIEW_RELEASED'))
+        if (open.released) return Promise.reject(new Error('READ_VIEW_RELEASED'))
         const all = eventsOf()
         const max = Math.max(1, Math.min(1000, Math.floor(limit)))
         const from = cursor === undefined ? 0 : Number(cursor)
@@ -2265,12 +2205,94 @@ export class LogApplicationSession {
         const hasMore = at < all.length
         return Promise.resolve({ revision, events: page, hasMore, cursor: hasMore ? String(at) : null })
       },
+    })
+  }
+
+  #placeView(snapshot: StateSnapshot, revision: LogRevision, { cas, query, finalThroughMs }: {
+    readonly cas: ContentAddressedStore
+    readonly query: (topic: string, input: unknown) => Promise<unknown>
+    readonly finalThroughMs: (domain: string) => number | null
+  }, open = { released: false }): LogPlaceView {
+    let topics: readonly string[] | null = null
+    const selfHex = this.id
+    /** What the domain of a topic was, where the topic was there. */
+    const domainAt = (topic: string) => domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true)
+    const capturedAt = (topic: string) => snapshot.domains.get(domainAt(topic) ?? '')
+    return {
+      applicationId: this.applicationId,
+      revision,
+      stateRoot: snapshot.stateRoot,
+      authorityRoot: snapshot.authorityRoot,
+      bindingsRoot: snapshot.bindingsRoot,
+      get topics() { return topics ??= Object.freeze([...new Set([...snapshot.domains.values()].flatMap(d => [...d.states.keys()]))].sort()) },
+      topic: <T>(name: string) => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        return capturedAt(name)?.states.get(name) as T | undefined
+      },
+      query: async <T = unknown>(topic: string, input: unknown = null): Promise<T> => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        if (capturedAt(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return (await query(topic, input)) as T
+      },
+      queryMany: async (requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]> => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        if (requests.length > MAX_READ_VIEW_QUERY_MANY) {
+          throw Object.assign(new Error('QUERY_MANY_LIMIT'), { code: 'QUERY_MANY_LIMIT' })
+        }
+        return Promise.all(requests.map(async ({ topic, input = null }): Promise<LogReadViewQueryResult> => {
+          try {
+            if (capturedAt(topic) === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
+            const value = await query(topic, input)
+            return { ok: true, value }
+          } catch (err) {
+            const code = typeof (err as { code?: unknown } | null)?.code === 'string'
+              ? (err as { code: string }).code
+              : 'READ_VIEW_QUERY_ERROR'
+            const message = err instanceof Error ? err.message : String(err)
+            return { ok: false, code, message }
+          }
+        }))
+      },
+      sqlJoin: async <T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []): Promise<SqlJoinResult<T>> => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        const { executeReadOnlySqlJoin, SqlJoinCache } = await import('./sql-join.js')
+        if (open.released || this.#closed) throw new Error('READ_VIEW_RELEASED')
+        return executeReadOnlySqlJoin<T>(
+          cas,
+          snapshot,
+          topic => domainAt(topic) ?? this.session.domainOf(topic),
+          d => domainLabel(this.session.peerDomain(d)!) === 'public' ? 'public' : 'private',
+          sources,
+          sql,
+          params,
+          this.#sqlJoinCache ??= new SqlJoinCache(),
+        )
+      },
+      topicLastOpId: (topic: string): string | null => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        const here = capturedAt(topic)
+        if (here === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return here.foldHeads.topics.get(topic) ?? null
+      },
+      topicSource: (topic: string): ReadTopicSource | null => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        const domain = domainAt(topic), here = domain === undefined ? undefined : snapshot.domains.get(domain)
+        if (here === undefined) return null
+        return {
+          domain: domain!,
+          root: here.stateRoot,
+          throughMs: finalThroughMs(domain!),
+          program: here.programOf(topic)?.hash ?? null,
+          stateRoot: here.topicRoots.get(topic) ?? null,
+          lastOpId: here.foldHeads.topics.get(topic) ?? null,
+        }
+      },
       can: (capability: string, principalHex = selfHex): boolean => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
         if (snapshot.authorityGrants === undefined) return true
         return grantsHeld(snapshot.authorityGrants, principalHex).includes(capability)
       },
-      release: () => { released = true },
+      release: () => { open.released = true },
     }
   }
 
@@ -2566,7 +2588,7 @@ export class LogApplicationSession {
           ...(resolvedShown !== undefined ? { shown: resolvedShown } : {}),
           ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
         }, sent => author(true, sent))
-        if ('read' in came) return { stored: false, operationId: request!.id, authorTimeMs, outcomes: mapBranchOutcomes(parts, came.read.outcomes), states: came.read.topicStates }
+        if ('read' in came) return { stored: false, operationId: request!.id, authorTimeMs, outcomes: mapBranchOutcomes(parts, came.read.outcomes) }
         authored = came.written
       }
     } catch (error) {
@@ -2789,7 +2811,7 @@ export class LogApplicationSession {
    * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
    * (`derive.runLane`), otherwise once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'once' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'>): Promise<LogTrial> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'once' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'> & NamedStates): Promise<LogTrial> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     if (submission.operationId !== undefined && !OPERATION_ID.test(submission.operationId)) {
@@ -2809,6 +2831,7 @@ export class LogApplicationSession {
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: submission.shown } : {}),
       ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
+      ...(submission.states !== undefined ? { states: submission.states } : {}),
     })
     submission.signal?.throwIfAborted()
     this.#simulated.delete(operationId)
@@ -7401,6 +7424,10 @@ export class LogApplicationSession {
       store: this.#store, opened: this.#localBranches, closed: () => this.#closed,
       shared: async (domain, at) => (await sharedBranches()).openSharedBranch(this.#sharedBranchParent(), domain, at),
       checkExpectations: (domain, expects) => this.#checkExpectations(domain, expects),
+      // Nothing on a branch is final
+      view: ({ snapshot, cas, query }, last) => this.#placeView(snapshot, {
+        digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:branch:${last}`, stateRoot: snapshot.stateRoot, evidence: readEvidenceDigest([]),
+      }, { cas, query, finalThroughMs: () => null }),
     })
   }
 

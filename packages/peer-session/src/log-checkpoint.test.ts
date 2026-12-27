@@ -117,10 +117,10 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
       })
       try {
         const local = scratch ? await cold.branch({ scratchpad: true, follow: false }) : cold
-        const run = await local.simulate({ updates: [{ topic: 'tasks', command: 'sum', input: {} }] })
+        const run = await local.simulate({ updates: [{ topic: 'tasks', command: 'sum', input: {} }], states: ['tasks'] })
         expect(run.states.tasks, JSON.stringify(run.outcomes)).toEqual({ sum: 378 })
         // Read again: everything is held (in the overlay for a scratchpad), nothing is asked for
-        const warm = await local.simulate({ updates: [{ topic: 'tasks', command: 'sum', input: {} }] })
+        const warm = await local.simulate({ updates: [{ topic: 'tasks', command: 'sum', input: {} }], states: ['tasks'] })
         expect(warm.states.tasks).toEqual(run.states.tasks)
         expect(warm.outcomes).toEqual(run.outcomes)
         if (scratch) {

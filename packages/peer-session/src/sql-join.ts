@@ -10,7 +10,7 @@
  */
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, type CasPartition } from '@chronolog/records'
-import type { LogSessionSnapshot } from './log-session-types.js'
+import type { StateSnapshot } from './log-session-types.js'
 
 const ALIAS_RE = /^[A-Za-z][A-Za-z0-9_]*$/u
 
@@ -157,7 +157,7 @@ function rewriteQualifiedRefs(sql: string, pairs: ReadonlyMap<string, ReadonlySe
 
 export async function executeReadOnlySqlJoin<T = Record<string, unknown>>(
   cas: ContentAddressedStore,
-  snapshot: LogSessionSnapshot,
+  snapshot: StateSnapshot,
   domainOf: (topic: string) => string,
   domainPartition: (domain: string) => CasPartition,
   sources: SqlJoinSources,

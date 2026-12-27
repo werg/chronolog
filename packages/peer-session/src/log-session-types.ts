@@ -670,32 +670,42 @@ export type RebindTopicResult =
   /** `assertions`: where the log decides together, what to propose for the same change. The program is at the service already. */
   | Extract<AuthorityFactResult, { readonly ok: false }> & { readonly assertions?: readonly AuthorityAssertion[] }
 
-export interface LogSessionSnapshot {
+/** The state of one domain at a moment, of the log or of a branch: all that a read of it goes by. */
+export interface DomainCut {
+  readonly label: string
+  readonly stateRoot: string
+  readonly states: ReadonlyMap<string, unknown>
+  /** The program hash each bound topic runs. */
+  readonly topicPrograms: ReadonlyMap<string, string>
+  /** The program a topic runs, if this device can run it. */
+  programOf(topic: string): LogProgram | undefined
+  /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
+  readonly topicRoots: ReadonlyMap<string, string>
+  /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `LogEntry.expects` names it. */
+  readonly foldHeads: DomainFoldHeads
+  /** The results each topic keeps at the capture. */
+  readonly results: (topic: string) => readonly WriteResult[]
+}
+
+/** What a read view shows. */
+export interface StateSnapshot {
   readonly stateRoot: string
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
-  readonly domains: ReadonlyMap<string, {
-    readonly label: string
-    readonly stateRoot: string
-    readonly states: ReadonlyMap<string, unknown>
-    /** The program hash each bound topic runs. */
-    readonly topicPrograms: ReadonlyMap<string, string>
-    /** The program a topic runs, if this device can run it. */
-    programOf(topic: string): LogProgram | undefined
-    /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
-    readonly topicRoots: ReadonlyMap<string, string>
-    /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `LogEntry.expects` names it. */
-    readonly foldHeads: DomainFoldHeads
-    /** The results each topic keeps at the capture. */
-    readonly results: (topic: string) => readonly WriteResult[]
+  readonly domains: ReadonlyMap<string, DomainCut>
+  readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
+  /** The program capabilities the log declares, as of the capture. */
+  readonly declaredCapabilities: readonly string[] | undefined
+}
+
+/** A snapshot of the log itself, which also knows what it folded and how final that is. */
+export interface LogSessionSnapshot extends StateSnapshot {
+  readonly domains: ReadonlyMap<string, DomainCut & {
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
     readonly folded: FoldedCut
     /** What this state rests on (`LogReadView.evidenceForDomain`), as of the capture. */
     readonly evidence: DomainReadEvidence
   }>
-  readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
-  /** The program capabilities the log declares, as of the capture. */
-  readonly declaredCapabilities: readonly string[] | undefined
 }
 
 /**
@@ -837,6 +847,7 @@ export interface CandidateSimulationOptions {
 /** What a write would do (`LogSession.simulateCommand`). */
 export interface CommandSimulation {
   readonly outcomes: readonly CommandOutcomeRecord[]
+  /** Those of the topics that the caller named (`states`). */
   readonly topicStates: Readonly<Record<string, unknown>>
   /** Each command was accepted, kept the state it found (`keep: true`) and sent nothing to another topic: it answers, and changes nothing. */
   readonly onlyRead: boolean

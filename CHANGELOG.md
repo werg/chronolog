@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: the log and a branch of it are read and written alike** (`LogPlace`, [README](packages/peer-session/README.md#branches-and-previews)). A branch has `readView()`, `content` and `submit({ mayOnlyRead: true })`. Through an owner's port each view of a branch brings only the topics that changed since the last one.
+  Its `topicState` is `topic`, and its `subscribe` is `onChange`.
+- **Breaking: `simulate`, and `submit` on a branch, answer with outcomes only.** Whoever needs a state after it names the topic: `simulate({ updates, states: ['tasks'] })`. The whole state of every topic written to went to the tab before.
 - **Breaking: `outboxCourier` is only on or off.** Its `minJitterMs`, `maxJitterMs` and `ack`, and the type `OutboxCourierOptions`, are gone. `drainOutbox({ ack: false })` stays.
 - **Breaking: gone, since nobody used them:** the service's `batchWindowMs`, `forwardSessionEvents` (use `createSessionEffects`), `app.createEffectSupervisor`, `framePeerStream`, `frameLivePeerStream`, `ProllyMemoryTree`, and of a session `releaseSnapshot`, `pinnedSnapshotCount` and a snapshot's `pinId`: a snapshot is held by whoever has it.
 - **A client of an owner's session may ask `queryFinal` and `leftOut` without being an administrator**, and has `branchPolicies` and `setBranchPolicy`. Its `removeDevice` and `removePerson` answer what the session's do (`Removed`).

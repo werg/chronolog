@@ -160,6 +160,15 @@ journal, `reset()` clears pending edits and returns to the parent base, and
 Stores with conditional batches reject stale journal writes. Reopen after
 `BRANCH_PERSIST_CONFLICT` to see the winning snapshot.
 
+A branch is read and written as the log is (`LogPlace`): `query`, `readView`, `submit`, `simulate`,
+`onChange` and `content`. Two things differ, because a branch has nobody else to wait for. Its `submit`
+answers with the outcomes, where the log's answers with an operation whose outcome comes later. And its
+views have no `readEvents` and `evidenceForDomain`: its writes are `branch.pending`, and none is final.
+What `content.put` stores on a local branch of a public domain stays there until `publish`.
+
+`simulate`, and a branch's `submit`, answer with the outcomes. Name the topics whose states you want
+too: `simulate({ updates, states: ['tasks'] })`.
+
 Use `branch.simulate(submission)` to try one command batch. For dependent
 batches, a local preview keeps its own temporary head. Only accepted batches
 advance it. Close it in a finally block on both direct and worker sessions.

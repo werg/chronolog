@@ -4,7 +4,7 @@
 import { isTemplate } from '@chronolog/canonical'
 import { BranchHistory, branchEntry } from './branch-history.js'
 import { branchWrite } from './branch-write.js'
-import type { LogApplicationSession } from './log-application.js'
+import type { LogAnswer, LogApplicationSession, LogOperation } from './log-application.js'
 import { commandOfUpdate, forkStateDigest, type LogBranch, type LogBranchEntry, type LogBranchOutcome, type LogBranchSubmitResult } from './log-branch.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
@@ -151,11 +151,13 @@ function wrapSharedBranch(parent: SharedBranchParent, domain: string, child: Log
     genesis,
     logId: genesis.logId,
     get pending() { return [...pending] },
-    submit: async (submission): Promise<LogBranchSubmitResult> => {
+    submit: async ({ states: named, ...submission }): Promise<LogBranchSubmitResult> => {
       if (closed || parent.closed()) throw new SessionError('BRANCH_CLOSED')
       // The branch's fold answers, as for any write (submit pushes it on its own); finality on
       // the child log stays the caller's opt-in
-      const op = await child.submit(submission)
+      const op = await child.submit(submission) as LogOperation | LogAnswer
+      const states = () => Object.fromEntries((named ?? []).map(topic => [topic, child.topic(topic)]))
+      if (!op.stored) return { factId: null, accepted: true, stored: false, outcomes: op.outcomes, states: states() }
       const done = await op.materialized()
       const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u) }))
       const final = child.session.factStatus(domain, op.id) === 'final'
@@ -176,13 +178,15 @@ function wrapSharedBranch(parent: SharedBranchParent, domain: string, child: Log
         pending.push(branchEntry(submission, { factId: op.id, outcomes }))
         history.notify()
       }
-      return { factId: op.id, accepted, outcomes, states: Object.fromEntries(parts.map(p => [p.topic, child.topic(p.topic)])) }
+      return { factId: op.id, accepted, stored: accepted, outcomes, states: states() }
     },
     write: branchWrite(submission => branch.submit(submission)),
     query: (topic, input) => child.query(topic, input),
-    topicState: topic => child.topic(topic),
+    topic: name => child.topic(name),
+    readView: () => child.readView(),
+    content: child.content,
     simulate: submission => child.simulate(submission),
-    subscribe: history.subscribe,
+    onChange: history.subscribe,
     rebase: async () => {
       if (closed || parent.closed()) throw new SessionError('BRANCH_CLOSED')
       await child.sync()

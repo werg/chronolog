@@ -148,7 +148,7 @@ describe('application submissions whose runs are claimed', () => {
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
     context.onTestFinished(() => { run.mockRestore() })
     const submission = { operationId: 'simulate-and-submit', authorTimeMs: Date.now(), updates: updates('once') }
-    const simulation = await app.simulate(submission)
+    const simulation = await app.simulate({ ...submission, states: ['process'] })
     expect(simulation.outcomes.map(outcome => outcome.outcome)).toEqual(['accepted', 'accepted'])
     expect(simulation.states['process']).toMatchObject({ text: 'echo\0once', operationId: submission.operationId })
     expect(await app.operations.get(submission.operationId)).toBeNull()
@@ -178,7 +178,7 @@ describe('application submissions whose runs are claimed', () => {
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
     context.onTestFinished(() => { run.mockRestore() })
     const one = { updates: updates('one') }, two = { updates: updates('two') }
-    const first = await app.simulate(one), second = await app.simulate(two)
+    const first = await app.simulate(one), second = await app.simulate({ ...two, states: ['process'] })
     expect(first.operationId).toMatch(/^sim\./u)
     expect(run).toHaveBeenCalledTimes(2)
     const op = await app.submit({ ...two, operationId: second.operationId })

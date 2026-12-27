@@ -210,7 +210,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const scratchResult = await scratch.submit(submission)
     expect(scratchResult.accepted).toBe(true)
     expect(await scratch.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
-    const scratchRoot = (scratch.topicState('vfs') as { treeRoot: string }).treeRoot.slice('cas:sha256-'.length)
+    const scratchRoot = (scratch.topic('vfs') as { treeRoot: string }).treeRoot.slice('cas:sha256-'.length)
     expect(await reader.cas.get(scratchRoot)).toBeNull()
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
     expect(await readerStore.entries()).toEqual(before)
@@ -512,7 +512,7 @@ export default {
     expect((await seedOp.materialized()).outcome).toBe('accepted')
 
     // 1. Ephemeral simulate in private domain commits nothing
-    const sim = await writer.simulate({ updates: [{ topic: 'tool', command: 'run', input: {} }] })
+    const sim = await writer.simulate({ updates: [{ topic: 'tool', command: 'run', input: {} }], states: ['tool'] })
     expect(sim.outcomes[0]!.outcome).toBe('accepted')
     expect((sim.states.tool as { runs: { stdout: string }[] }).runs[0]!.stdout).toBe(secretInput)
     expect(await writer.query('tool', null)).toBeNull()
@@ -526,7 +526,7 @@ export default {
         ],
       })
       expect(bRun.accepted).toBe(true)
-      const bState = await branch.query('tool', null) as { runs: { stdout: string }[] }
+      const bState = await branch.query<{ runs: { stdout: string }[] }>('tool', null)
       expect(bState.runs).toHaveLength(1)
       expect(bState.runs[0]!.stdout).toBe(secretInput)
       expect(await branch.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })

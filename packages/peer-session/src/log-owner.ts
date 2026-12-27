@@ -28,6 +28,7 @@ import type {
   LogInvitation,
   LogMaterialized,
   LogOperationInspection,
+  LogPlaceView,
   LogReadView,
   ReadTopicSource,
   LogReadViewQuery,
@@ -175,7 +176,7 @@ const READ_METHODS = new Set(['whoSigns', 'snapshot', 'query', 'readView.open', 
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.state', 'presence.list', 'presence.members', 'peers.list',
   'exportHistory', 'simulate', 'call.abort',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
-  'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.rollback', 'branch.reset', 'branch.exportCas', 'branch.close', 'branch.destroy',
+  'branch.open', 'branch.submit', 'branch.query', 'branch.topic', 'branch.content.put', 'branch.content.get', 'branch.content.has', 'branch.simulate', 'branch.rebase', 'branch.rollback', 'branch.reset', 'branch.exportCas', 'branch.close', 'branch.destroy',
   'branch.preview.open', 'branch.preview.submit', 'branch.preview.close',
   // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
   'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
@@ -299,7 +300,9 @@ export function serveLogApplication(
   const interestJoins = new Map<string, number>()
   // postMessage copies these immutable values once across the port.
   const topicValues = (names: readonly string[]) => Object.fromEntries(names.filter(name => session.session.mirrorsTopic(name)).map(name => [name, session.session.getEngine(name).getTopicState(name) ?? null]))
-  const openViews = new Map<number, LogReadView>()
+  const openViews = new Map<number, LogPlaceView & Partial<Pick<LogReadView, 'readEvents' | 'evidenceForDomain'>>>()
+  /** By branch, the last view of it that this client has, with the root of each topic there: the next one brings the others. */
+  const shownOf = new Map<number, { readonly view: number; readonly roots: ReadonlyMap<string, string | null> }>()
   let nextViewId = 1
   const branches = new Map<number, LogSqlBranch<LogOperation>>()
   let nextBranchId = 1
@@ -322,6 +325,7 @@ export function serveLogApplication(
     logBranchUnsubs.get(id)?.()
     logBranchUnsubs.delete(id)
     logBranches.delete(id)
+    shownOf.delete(id)
     const closing: Promise<void>[] = []
     for (const [key, preview] of previews) {
       if (preview.owner !== id) continue
@@ -334,7 +338,7 @@ export function serveLogApplication(
   const registerLogBranch = (opened: LogBranch) => {
     const id = nextLogBranchId++
     logBranches.set(id, opened)
-    const unsub = opened.subscribe(() => {
+    const unsub = opened.onChange(() => {
       if (logBranches.has(id)) {
         post({ protocol: LOG_OWNER_PROTOCOL, event: 'branchChange', branchId: id, pending: opened.pending })
       }
@@ -416,9 +420,10 @@ export function serveLogApplication(
       }
     },
     query: (topic: string, input: unknown) => session.query(topic, input),
-    // A past moment (`readViewAt`) when `target` names one
-    'readView.open': async (target?: LogMomentTarget, mirrorRoot?: string) => {
-      const view: LogReadView & Partial<Pick<LogMomentView, 'at' | 'cost' | 'grants'>> = target === undefined ? await session.readView() : await session.readViewAt(target)
+    // A past moment (`readViewAt`) when `target` names one, or a branch, of which the client has the view `since`
+    'readView.open': async (target?: LogMomentTarget, mirrorRoot?: string, of?: { readonly branch: number; readonly since: number | null }) => {
+      const view: LogPlaceView & Partial<Pick<LogReadView, 'evidenceForDomain'> & Pick<LogMomentView, 'at' | 'cost' | 'grants'>> =
+        of !== undefined ? await logBranch(of.branch).readView() : target === undefined ? await session.readView() : await session.readViewAt(target)
       const id = nextViewId++
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
@@ -426,14 +431,18 @@ export function serveLogApplication(
       const evidence: Record<string, DomainReadEvidence> = {}
       // Reuse only the exact immutable cut requested. Historical and racing
       // reads still receive their own state, independent of later events.
-      const reuse = target === undefined && mirrorRoot === view.stateRoot
+      const reuse = of === undefined && target === undefined && mirrorRoot === view.stateRoot
+      const before = of === undefined ? undefined : shownOf.get(of.branch), held = before !== undefined && before.view === of?.since ? before.roots : undefined
+      const roots = new Map<string, string | null>()
       for (const t of view.topics) {
-        if (!reuse && session.session.mirrorsTopic(t)) setOwn(states, t, view.topic(t) ?? null)
-        const source = view.topicSource(t)
+        const source = view.topicSource(t), root = source?.stateRoot ?? null
+        roots.set(t, root)
+        if (!reuse && session.session.mirrorsTopic(t) && (root === null || held?.get(t) !== root)) setOwn(states, t, view.topic(t) ?? null)
         if (source !== null) setOwn(sources, t, source)
       }
+      if (of !== undefined && logBranches.has(of.branch)) shownOf.set(of.branch, { view: id, roots })
       for (const { domain } of session.session.domains) {
-        const e = view.evidenceForDomain(domain)
+        const e = view.evidenceForDomain?.(domain)
         if (e !== undefined) evidence[domain] = e
       }
       return {
@@ -449,6 +458,7 @@ export function serveLogApplication(
         topics: view.topics,
         states,
         reuse,
+        since: held !== undefined,
         // A past view's capability checks answer as of its moment
         grants: view.grants ?? grantsOf(session),
         ...(view.at !== undefined ? { at: view.at, cost: view.cost } : {}),
@@ -472,7 +482,7 @@ export function serveLogApplication(
     'readView.readEvents': async (viewId: number, readOptions?: LogReadEventsOptions) => {
       const view = openViews.get(viewId)
       if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
-      return view.readEvents(readOptions)
+      return view.readEvents!(readOptions)
     },
     'readView.release': (viewId: number) => {
       const view = openViews.get(viewId)
@@ -515,7 +525,10 @@ export function serveLogApplication(
       return { result, pending: b.pending }
     }),
     'branch.query': (id: number, topic: string, input: unknown) => logBranch(id).query(topic, input),
-    'branch.topicState': (id: number, topic: string) => logBranch(id).topicState(topic),
+    'branch.topic': (id: number, topic: string) => logBranch(id).topic(topic),
+    'branch.content.put': (id: number, bytes: Uint8Array, putOptions?: LogContentPutOptions) => logBranch(id).content.put(bytes, putOptions),
+    'branch.content.get': async (id: number, target: BlobReference | string, getOptions?: LogContentGetOptions) => handOver(await logBranch(id).content.get(target, getOptions)),
+    'branch.content.has': (id: number, target: BlobReference | string) => logBranch(id).content.has(target),
     'branch.simulate': (id: number, submission: Parameters<LogBranch['simulate']>[0], token?: number) =>
       withAbort(token, signal => logBranch(id).simulate({ ...unapproved(submission), ...signal })),
     'branch.preview.open': async (owner: number) => {
@@ -831,9 +844,9 @@ export interface RemoteLogOperation {
 }
 
 /** A live branch served by the owner over a message port. */
-export interface RemoteLogBranch extends Omit<LogBranch, 'query' | 'topicState' | 'publish'> {
-  query<T = unknown>(topic: string, input?: unknown): Promise<T>
-  topicState<T = unknown>(topic: string): Promise<T | undefined>
+export interface RemoteLogBranch extends Omit<LogBranch, 'topic' | 'content' | 'publish'> {
+  topic<T = unknown>(name: string): Promise<T | undefined>
+  readonly content: Pick<RemoteLogApplication['content'], 'put' | 'get' | 'has'>
   exportCas(roots: readonly string[], options?: LogBranchExportCasOptions): Promise<readonly LogBranchExportedCasNode[]>
   publish(options?: Parameters<LogBranch['publish']>[0]): Promise<readonly RemoteLogOperation[]>
 }
@@ -1246,6 +1259,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   type OpenedRemoteBranch = Pick<LogBranch, 'domain' | 'shared' | 'persisted' | 'persistId' | 'genesis' | 'logId' | 'pending'> & { id: number }
   const wrapRemoteBranch = (opened: OpenedRemoteBranch): RemoteLogBranch => {
     let pendingEntries = opened.pending
+    let last: { readonly id: number; readonly states: Readonly<Record<string, unknown>> } | null = null
     let closed = false
     const listeners = new Set<() => void>()
     branchChangeListeners.set(opened.id, nextPending => {
@@ -1301,11 +1315,20 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         },
       }),
       query: <T>(topic: string, input: unknown = null) => live<T>('branch.query', topic, input),
-      topicState: <T>(topic: string) => live<T | undefined>('branch.topicState', topic),
+      topic: <T>(name: string) => live<T | undefined>('branch.topic', name),
+      readView: async () => {
+        if (closed) throw new SessionError('LOG_BRANCH_CLOSED')
+        return openView(undefined, { id: opened.id, last, now: made => { last = made } })
+      },
+      content: {
+        put: (bytes, putOptions) => live('branch.content.put', bytes, putOptions),
+        get: (target, getOptions) => live('branch.content.get', target, getOptions),
+        has: target => live('branch.content.has', target),
+      },
       simulate: submission => closed
         ? Promise.reject(new SessionError('LOG_BRANCH_CLOSED'))
         : abortableCall<LogSimulation>('branch.simulate', submission, opened.id),
-      subscribe: listener => {
+      onChange: listener => {
         listeners.add(listener)
         return () => { listeners.delete(listener) }
       },
@@ -1333,10 +1356,13 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     }
   }
 
-  const openView = async (target?: LogMomentTarget): Promise<LogReadView | LogMomentView> => {
+  type HeldView = { readonly id: number; readonly states: Readonly<Record<string, unknown>> }
+  const openView = async (target?: LogMomentTarget, of?: { readonly id: number; readonly last: HeldView | null; now(made: HeldView): void }): Promise<LogReadView | LogMomentView> => {
     const mirror = topics
     const opened = await call<{
       readonly reuse: boolean
+      /** Its states are the changes since the view that this client named. */
+      readonly since: boolean
       readonly id: number
       readonly applicationId: string
       readonly sources: Readonly<Record<string, ReadTopicSource>>
@@ -1352,8 +1378,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly grants: Readonly<Record<string, readonly string[]>>
       readonly at?: LogMomentView['at']
       readonly cost?: LogMomentView['cost']
-    }>('readView.open', target, revision.stateRoot)
+    }>('readView.open', target, revision.stateRoot, ...(of === undefined ? [] : [{ branch: of.id, since: of.last?.id ?? null }]))
     let released = false
+    const states = opened.reuse ? mirror : opened.since ? { ...of?.last?.states, ...opened.states } : opened.states
+    of?.now({ id: opened.id, states })
     const capturedTopics = Object.freeze([...opened.topics])
     return {
       applicationId: opened.applicationId,
@@ -1365,9 +1393,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
         if (!Object.hasOwn(opened.sources, name)) return undefined
-        const source = opened.reuse ? mirror : opened.states
-        if (!Object.hasOwn(source, name)) throw Error('TOPIC_NOT_RESIDENT:' + name)
-        const value = source[name]
+        if (!Object.hasOwn(states, name)) throw Error('TOPIC_NOT_RESIDENT:' + name)
+        const value = states[name]
         return (value === undefined ? undefined : structuredClone(value)) as T | undefined
       },
       query: <T>(topic: string, input: unknown = null) =>

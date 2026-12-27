@@ -5,7 +5,7 @@ import { type DomainFoldHeads, type DomainRows, type SharedMap, TopicPageMiss, d
 import type { ZkSeatRuntime } from '@chronolog/zk-seat'
 import type { DomainReadSnapshot } from '@chronolog/materializer'
 import { ASKED_MS, CLAIMS_TOGETHER_MS, claimsDueAt, waitsForClaim, type ClaimPeers } from './claims-needed.js'
-import { DomainStates } from './log-session-states.js'
+import { domainCut, DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateRef } from './domain-tree.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { TopicAffinityController } from './log-topic-affinity.js'
@@ -292,6 +292,7 @@ import type {
   BatchPayloadBound,
   BindTopicResult,
   LogSessionSnapshot,
+  StateSnapshot,
   FoldedCut,
   DomainReadEvidence,
   CandidateOptions,
@@ -500,6 +501,7 @@ export {
   type BatchPayloadBound,
   type BindTopicResult,
   type LogSessionSnapshot,
+  type StateSnapshot,
   type FoldedCut,
   type DomainReadEvidence,
   type CandidateState,
@@ -3476,12 +3478,10 @@ export class LogSession {
     this.#assertOpen()
     const domains = new Map<string, LogSessionSnapshot['domains'] extends ReadonlyMap<string, infer D> ? D : never>()
     for (const [domain, live] of [...this.#engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      const engine = live.whole, rows = engine.rows()
-      const topicPrograms = engine.topicPrograms(), modules = this.#modulePrograms
-      const programOf = (topic: string) => { const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic, domain) ?? ''); return hash === undefined ? undefined : modules?.get(hash, domain) }
+      const engine = live.whole, modules = this.#modulePrograms
       // What this state folded: references to records never changed in place
       const folded: FoldedCut = { ...(this.#shownFolds.get(domain) ?? NOTHING_FOLDED), engine }
-      domains.set(domain, { label: engine.label, stateRoot: bytesToHex(this.#states.root(domain, rows, Number.MAX_SAFE_INTEGER)), states: engine.topicStates(true), topicPrograms, programOf, topicRoots: this.#states.topicRoots(domain, rows, Number.MAX_SAFE_INTEGER), foldHeads: engine.foldHeads(), results: engine.topicResults(), folded, evidence: this.readEvidence(domain) })
+      domains.set(domain, { ...domainCut(this.#states, engine, hash => modules?.get(hash, domain)), folded, evidence: this.readEvidence(domain) })
     }
     const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(Number.MAX_SAFE_INTEGER) : undefined
     const authorityGrants = rawGrants === undefined
@@ -3498,8 +3498,8 @@ export class LogSession {
     }
   }
 
-  /** Execute a topic's `query(state, input, ctx)` strictly against a captured `LogSessionSnapshot`. */
-  async queryAtSnapshot(snapshot: LogSessionSnapshot, topic: string, input: unknown): Promise<unknown> {
+  /** Execute a topic's `query(state, input, ctx)` strictly against a captured snapshot. */
+  async queryAtSnapshot(snapshot: StateSnapshot, topic: string, input: unknown): Promise<unknown> {
     this.#assertOpen()
     const domain = domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true) ?? this.domainOf(topic), captured = snapshot.domains.get(domain)
     if (!captured) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
@@ -6688,11 +6688,12 @@ export class LogSession {
   /**
    * What a write would do, without making it: the entry is signed as `authorCommand` signs it and
    * folded into a candidate of the domain at this device's local cut (`openCandidate`), never
-   * stored, sent or shown to the live engine. Returns each part's outcome and the touched topics'
-   * state after it. Like a write, it acts on its topics: the steps this replica left pending that
+   * stored, sent or shown to the live engine. Returns each part's outcome and the states after it of
+   * the topics in `states`. Like a write, it acts on its topics: the steps this replica left pending that
    * it rests on run first.
    */
   async simulateCommand(params: CandidateSimulationOptions & {
+    readonly states?: readonly string[]
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   }): Promise<CommandSimulation> {
     return this.#whileOpen(async () => {
@@ -13931,6 +13932,9 @@ export class LogSession {
         return 'ok' in made ? made.reason : null
       },
       queryEngine: (...args) => this.#queryEngine(...args),
+      captureSnapshot: () => this.captureSnapshot(),
+      queryAtSnapshot: (...args) => this.queryAtSnapshot(...args),
+      commitmentParts: engines => this.#computeCommitmentParts(engines),
       now: this.#now,
       getGroupKey: (...args) => this.getGroupKey(...args),
       identity: this.identity,

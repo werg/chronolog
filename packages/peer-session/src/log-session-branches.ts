@@ -12,6 +12,7 @@ import {
 import {
   encodeKernelCbor,
   FoldInterruptedError,
+  TopicPageMiss,
   type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
@@ -30,6 +31,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, declaredContent, isDeterministicSandboxCode, ModulePrograms, type LogProgram } from './log-programs.js'
 import { forkBaseTailDigest, type LogBranchExportCasOptions, type LogBranchExportedCasNode, type SessionBranchEngine } from './log-branch.js'
 import type { DerivationModule } from './log-session-derivations.js'
+import { domainCut } from './log-session-states.js'
 import type { DerivationAnswer, MissingContent } from '@chronolog/materializer/derivation-table'
 import type { ProgramBuilds } from '@chronolog/materializer'
 import type {
@@ -41,6 +43,7 @@ import type {
   CandidateOptions,
   CandidateSimulationOptions,
   DomainCandidate,
+  StateSnapshot,
   LogSessionOptions,
   SessionForkOptions,
   SessionForkResult,
@@ -68,6 +71,9 @@ export interface LogSessionBranchesAccess {
   readonly keyOf: LogSession['keyOf']
   readonly wantKeys: LogSession['wantKeys']
   queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs?: ModulePrograms | null): Promise<unknown>
+  readonly captureSnapshot: LogSession['captureSnapshot']
+  readonly queryAtSnapshot: LogSession['queryAtSnapshot']
+  commitmentParts(engines: ReadonlyMap<string, DomainFoldEngine>): Pick<StateSnapshot, 'authorityRoot' | 'bindingsRoot' | 'stateRoot'>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
   readonly identity: LogSession['identity']
@@ -381,10 +387,6 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     readonly outcomes: readonly CommandOutcomeRecord[]
     readonly next: DomainFoldEngine
   } | null = null
-  const statesOf = (engine: DomainFoldEngine, parts: readonly { readonly topic: string }[]): Record<string, unknown> => {
-    const states = engine.topicStates(true)
-    return Object.fromEntries(parts.map(p => [p.topic, states.get(p.topic)]))
-  }
   const foldOn = async (
     engine: DomainFoldEngine,
     parts: Parameters<SessionBranchEngine['apply']>[0],
@@ -416,6 +418,9 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       ...(overlayPrograms && { scratch: { cas: overlayPrograms.options.cas, signal: abort.signal } }),
     })
   }
+  /** Whether something of it is to stay: a write that may only read leaves nothing if it did. */
+  const keeps = (before: DomainFoldEngine, after: DomainFoldEngine, outcomes: readonly CommandOutcomeRecord[], options: Parameters<SessionBranchEngine['apply']>[1]) =>
+    options?.mayOnlyRead !== true || outcomes.some(o => o.applies?.length) || changes(before.rows(), after.rows())
   const advance = (
     head: () => DomainFoldEngine,
     commit: ((next: DomainFoldEngine) => void) | null,
@@ -432,10 +437,11 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       })
       // Another apply may have used it up, or moved the head, meanwhile
       if (lastSimulation?.key === key && lastSimulation.base === head()) {
-        const hit = lastSimulation
+        const hit = lastSimulation, topicStates = await namedStates(hit.next, options.states)
         lastSimulation = null
-        commit?.(hit.next)
-        return { factId: hit.factId, accepted: true, outcomes: hit.outcomes, topicStates: statesOf(head(), parts) }
+        const stored = keeps(hit.base, hit.next, hit.outcomes, options)
+        if (stored) commit?.(hit.next)
+        return { factId: hit.factId, accepted: true, stored, outcomes: hit.outcomes, topicStates }
       }
     }
     if (use === 'apply') lastSimulation = null
@@ -443,35 +449,52 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     const { factId, outcomes, key } = await foldOn(next, parts, options)
     abort.signal.throwIfAborted()
     const accepted = outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
+    // A one-shot simulation reports the attempted state. A persistent
+    // cursor reports its last accepted state on rejection.
+    const topicStates = await namedStates(accepted || commit === null ? next : baseEngine, options?.states)
+    const stored = accepted && commit !== null && keeps(baseEngine, next, outcomes, options)
     if (accepted) {
-      commit?.(next)
+      if (stored) commit(next)
       if (use === 'simulate' && cachePreview && head() === baseEngine) {
         lastSimulation = { base: baseEngine, key, factId, outcomes, next }
       }
     }
-    // A one-shot simulation reports the attempted state. A persistent
-    // cursor reports its last accepted state on rejection.
-    return { factId, accepted, outcomes, topicStates: statesOf(commit ? head() : next, parts) }
+    return { factId, accepted, stored, outcomes, topicStates }
   }
+  /** A read that may need content of the log which neither it nor the branch has here: that goes into the overlay. */
+  const reading = async (read: () => Promise<unknown>): Promise<unknown> => {
+    const programs = overlayPrograms, tried = new Set<string>()
+    for (;;) {
+      abort.signal.throwIfAborted()
+      try {
+        const value = await read()
+        abort.signal.throwIfAborted()
+        return value
+      } catch (err) {
+        if (programs === null || !(err instanceof Error) || !('code' in err) || err.code !== 'MISSING_DEPENDENCY' ||
+            !('hash' in err) || typeof err.hash !== 'string' || tried.has(err.hash)) throw err
+        tried.add(err.hash)
+        if (await fetchOverlay([err.hash]) === 0) throw err
+      }
+    }
+  }
+  const casHere = () => (overlayPrograms ?? session.modulePrograms)?.options.cas
   return {
     domain,
+    get cas() { return casHere() },
     topicState: topic => active().getTopicState(topic),
-    query: async (topic, input) => {
-      const engine = active()
-      const programs = overlayPrograms
-      const tried = new Set<string>()
-      for (;;) {
-        try {
-          const value = await session.queryEngine(engine, topic, input, programs ?? undefined)
-          abort.signal.throwIfAborted()
-          return value
-        } catch (err) {
-          if (programs === null || !(err instanceof Error) || !('code' in err) || err.code !== 'MISSING_DEPENDENCY' ||
-              !('hash' in err) || typeof err.hash !== 'string' || tried.has(err.hash)) throw err
-          tried.add(err.hash)
-          if (await fetchOverlay([err.hash]) === 0) throw err
-        }
-      }
+    query: (topic, input) => {
+      const engine = active(), programs = overlayPrograms
+      return reading(() => session.queryEngine(engine, topic, input, programs ?? undefined))
+    },
+    view: () => {
+      // A write puts another engine in its place, so this one stays as it is
+      const engine = active(), programs = overlayPrograms ?? session.modulePrograms, cas = casHere()
+      if (cas === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
+      const cut = domainCut(session.claimed.states, engine, hash => programs?.get(hash, domain)), now = session.captureSnapshot()
+      const snapshot: StateSnapshot = { ...now, ...session.commitmentParts(new Map([[domain, engine]])), domains: new Map([[domain, cut]]) }
+      const beside: StateSnapshot = { ...snapshot, domains: new Map([...now.domains, [domain, cut]]) }
+      return { snapshot, cas, query: (topic, input) => reading(() => session.queryAtSnapshot(beside, topic, input)) }
     },
     openPreview: () => {
       let head = active()
@@ -569,21 +592,35 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
 /**
  * What a write would do, without making it: an entry is made as `authorCommand` makes it and
  * folded into a candidate of the domain at this device's local cut (`openCandidate`), never
- * stored, sent or shown to the live engine. Returns each part's outcome and the touched topics'
- * state after it.
+ * stored, sent or shown to the live engine. Returns each part's outcome and the states after it of
+ * the topics in `states`.
  */
 export async function simulateCommand(session: LogSessionBranchesAccess, params: CandidateSimulationOptions & {
   /** Reject (`fact-unfinished`) rather than answer where the command rests on an entry not folded yet. */
   readonly trial?: boolean
+  readonly states?: readonly string[]
   readonly domain: string
   readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
 }): Promise<CommandSimulation> {
-  const { domain, parts, trial, ...options } = params
+  const { domain, parts, trial, states, ...options } = params
   const candidate = await openCandidate(session, domain, { trial: trial === true })
   const run = await candidate.simulate(parts, options)
-  const topicStates: Record<string, unknown> = {}
-  for (const topic of new Set(params.parts.map(p => p.topic))) setOwn(topicStates, topic, run.topicState(topic))
-  return { outcomes: run.outcomes, topicStates, onlyRead: run.onlyRead }
+  return { outcomes: run.outcomes, topicStates: await namedStates({ getTopicState: topic => run.topicState(topic) }, states), onlyRead: run.onlyRead }
+}
+
+/** Copies of the states of the topics that a caller named. One that is still in storage is loaded. */
+async function namedStates(at: Pick<DomainFoldEngine, 'getTopicState'>, topics: readonly string[] = []): Promise<Readonly<Record<string, unknown>>> {
+  const states: Record<string, unknown> = {}
+  for (const topic of topics) {
+    let held: unknown
+    try { held = at.getTopicState(topic) } catch (error) {
+      if (!(error instanceof TopicPageMiss)) throw error
+      await error.page.hydrate()
+      held = at.getTopicState(topic)
+    }
+    setOwn(states, topic, structuredClone(held))
+  }
+  return states
 }
 
 /** This device's current view of a domain, named as a fork base: its final prefix, then the tail its live fold holds. */
