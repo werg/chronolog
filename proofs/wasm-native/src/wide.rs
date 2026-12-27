@@ -241,8 +241,67 @@ impl Pins {
             tree,
         }
     }
+
+    /// Only the root of [`Pins::pin`], in a fraction of the room: four lanes at a time, whose 64 bytes in a leaf are just what its hash takes in one step. `word`: of each table that has some, a word of its
+    /// pinned columns, which stand one after the other.
+    pub fn root<P, N>(&self, word: impl Fn(usize, usize) -> u64 + Sync, ntt: &N) -> Root
+    where
+        P: PackedField<Scalar = B128>,
+        N: AdditiveNTT<Field = B128> + Sync,
+    {
+        const FEW: usize = 2;
+        assert!(P::LOG_WIDTH <= FEW);
+        let PinSize { log_lanes, log_rows } = self.size;
+        let element = |at: usize| {
+            let own = |t: &usize| {
+                let (log, offset) = self.places[*t];
+                (offset << log..(offset << log) + self.lens[*t]).contains(&at)
+            };
+            (0..self.lens.len()).find(own).map_or(B128::zero(), |t| {
+                let (log, offset) = self.places[t];
+                let first = 2 * (at - (offset << log));
+                B128::new(word(t, first) as u128 | (word(t, first + 1) as u128) << 64)
+            })
+        };
+        let (code, last) = (self.code(), (1 << log_rows) - 1);
+        let platform = blake3::platform::Platform::detect();
+        let mut leaves = vec![START; 1 << code.log_len()];
+        let n = 1 << (log_lanes - FEW);
+        for few in 0..n {
+            let words = 1 << (log_rows + FEW - P::LOG_WIDTH);
+            let mut lanes = GlobalAllocator.alloc::<P>(words << code.log_inv_rate());
+            lanes.resize(words, P::zero());
+            lanes.par_iter_mut().enumerate().for_each(|(k, to)| {
+                *to = P::from_fn(|i| {
+                    let at = (k << P::LOG_WIDTH) + i;
+                    element((last - (at >> FEW)) << log_lanes | few << FEW | at & ((1 << FEW) - 1))
+                });
+            });
+            let lanes = code.encode_batch_in_place(ntt, FieldBuffer::new(log_rows + FEW, lanes), FEW);
+            // Which step of a hash it is: the first, and the last, which gives it
+            let flags = if few == 0 { 1 } else { 0 } | if few + 1 == n { 2 | 8 } else { 0 };
+            leaves.par_iter_mut().enumerate().for_each(|(i, leaf)| {
+                let mut block = [0; 64];
+                for (lane, to) in block.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                    *to = u128::from(lanes.get(i << FEW | lane)).to_le_bytes();
+                }
+                platform.compress_in_place(leaf, &block, 64, 0, flags);
+            });
+        }
+        let mut nodes: Vec<Root> = leaves.into_iter().map(|leaf| {
+            let mut out = [0; 32];
+            out.as_chunks_mut::<4>().0.iter_mut().zip(leaf).for_each(|(to, word)| *to = word.to_le_bytes());
+            out
+        }).collect();
+        while nodes.len() > 1 {
+            nodes = nodes.par_chunks(2).map(|two| blake3::hash(two.as_flattened()).into()).collect();
+        }
+        nodes[0]
+    }
 }
 
+/// What BLAKE3 begins with.
+const START: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
 /// The root of the hash tree over the pinned columns.
 pub type Root = [u8; 32];
 

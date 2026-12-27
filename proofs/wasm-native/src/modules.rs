@@ -345,7 +345,7 @@ impl Rooted {
         drop(parts);
         Ok(Self {
             log_rows: module.log_rows,
-            root: module.pin(log_inverse_rate).root,
+            root: module.root(log_inverse_rate),
         })
     }
 }
