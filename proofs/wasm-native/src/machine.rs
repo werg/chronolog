@@ -27,6 +27,7 @@ mod tag {
     pub const GROWN_CHAIN: u64 = 12; // cell, of memory that wasn't there at first
     pub const BLIND: u64 = 13; // random numbers, from one shard to the next
     pub const BIRTH: u64 = 14; // the region that another begins as, that one, as of when, how often it was looked up
+    pub const LINEAGE: u64 = 15; // the region that was born last, of those of its kind
 }
 
 /// Between one instruction and the next. A row has as many accesses at most.
@@ -433,7 +434,15 @@ fn chip(class: Class) -> Chip {
             let mut m = Cpu::new(class, "bear", 1);
             let (from, to) = (m.a(), m.b());
             let at = m.read(m.slot_of(&m.k[0]));
-            let lookups = m.c.input();
+            let (before, lookups) = (m.c.input(), m.c.input());
+            // It lies above the one that was born before it, and so apart from all of them, since both begin where a region does
+            let later = m.c.add_carries(&to, &(&before ^ u64::MAX), &zero).1;
+            m.c.assert_eq(&later.shr(63), &m.on);
+            for region in [&from, &to] {
+                m.c.assert_zero(&region.bits(0, REGION as usize));
+            }
+            m.c.flush(false, tag::LINEAGE, &m.on, vec![before]);
+            m.c.flush(true, tag::LINEAGE, &m.on, vec![to.clone()]);
             for (push, lookups) in [(true, zero), (false, lookups)] {
                 let words = vec![from.clone(), to.clone(), at.clone(), lookups];
                 m.c.flush(push, tag::BIRTH, &m.on, words);
@@ -1181,6 +1190,8 @@ pub enum Lie {
     Late(u64),
     /// As if nobody had ever used it.
     Fresh(u64),
+    /// Regions may be born again.
+    Twice,
 }
 
 #[derive(Clone)]
@@ -1207,6 +1218,8 @@ struct Machine {
     /// Pages of memory that were added: since when they are there, by their number.
     born: std::collections::HashMap<u64, u64>,
     births: Vec<Birth>,
+    /// The region of each kind that was born last.
+    lineage: [u64; 4],
     /// Which birth a region has, by its number.
     birth_of: std::collections::HashMap<u64, usize>,
     /// Cells that began with what another one had, by which birth, and when.
@@ -1274,13 +1287,19 @@ impl Machine {
         self.regions.entry(region).or_default().push(n);
         place
     }
+    /// The region that was born last, of the kind that this one has.
+    fn line_of(&mut self, region: u64) -> Result<&mut u64, Stop> {
+        let kind = REGIONS.iter().position(|(first, bit)| (region ^ first) >> bit < NUMBERS);
+        let kind = kind.ok_or_else(|| Stop::Trap("a region that there isn't".into()))?;
+        Ok(&mut self.lineage[kind])
+    }
     /// The region that begins at `to` is the one at `from`, as it was before the first step or as it is now.
     fn bear(&mut self, from: u64, to: u64, at: u64, counted: usize) -> Result<(), Stop> {
         let [old, new] = [from, to].map(|at| at >> REGION);
         if at == 0 {
             return Err(Stop::Trap("a region that begins before all times".into()));
         }
-        if self.regions.contains_key(&new) || self.birth_of.contains_key(&new) {
+        if self.lie != Some(Lie::Twice) && (self.regions.contains_key(&new) || self.birth_of.contains_key(&new)) {
             return Err(Stop::Trap("a region that begins twice".into()));
         }
         for n in self.regions.get(&old).cloned().unwrap_or_default() {
@@ -1455,6 +1474,12 @@ impl Runs for Program {
                 b.pull.push((tag::ROM, i.tuple(line, TAKEN)));
             }
         }
+        if self.first.system.is_some() {
+            for [first, last] in self.lineages() {
+                b.push.push((tag::LINEAGE, vec![first]));
+                b.pull.push((tag::LINEAGE, vec![last]));
+            }
+        }
         for s in self.spaces() {
             b.push.push((tag::CHAIN, vec![s.start - 1, 0]));
             if !s.by_file {
@@ -1498,6 +1523,7 @@ impl Passes for Program {
         let mut rows: Vec<Vec<u64>> = vec![vec![]; N_CHIPS];
         let quiet = plan.is_none();
         let mut m = Machine::new(plan.unwrap_or_default(), lie);
+        m.lineage = self.lineages().map(|[first, _]| first);
         // What isn't there at first or isn't zero, and where it is said
         let mut image: Vec<(u64, u64)> = units.iter().flat_map(|u| u.cells()).collect();
         image.extend(self.facts.iter().chain(input));
@@ -1868,7 +1894,9 @@ impl Passes for Program {
                 Class::Bear => {
                     let (a, b) = (m.read(slot(i.a), now), m.read(slot(i.b), now + 1));
                     let at = m.read(slot(k0 as u32), now + 2);
-                    row!(class, [k0], a, b, at, [0]);
+                    let before = m.line_of(b[0])?;
+                    row!(class, [k0], a, b, at, [*before], [0]);
+                    *before = b[0];
                     m.bear(a[0], b[0], at[0], rows[class].len() - 1)?;
                 }
                 Class::Settle => {
@@ -2049,6 +2077,7 @@ trait Spaces {
     fn has_memory(&self) -> bool;
     fn memory(&self) -> Span;
     fn spaces(&self) -> Vec<Span>;
+    fn lineages(&self) -> [[u64; 2]; 4];
 }
 impl Spaces for Program {
     /// Whether there is a program, and not only what closes runs.
@@ -2071,6 +2100,14 @@ impl Spaces for Program {
             end: at(to),
             by_file: self.hidden,
         }
+    }
+
+    /// The regions of each kind between which all births lie: the last one that has something at first, and the last of all, which the system bears when there will be no more. As those of one kind all lie before
+    /// those of the next, no line goes from one kind to another: as many end before a gap as have begun there.
+    fn lineages(&self) -> [[u64; 2]; 4] {
+        let numbers = self.known().map(|u| (u.who & OWNER_MASK) >> OWNER);
+        let least = numbers.max().unwrap_or(0).max(1);
+        REGIONS.map(|(first, bit)| [least, NUMBERS - 1].map(|n| first ^ n << bit))
     }
 
     /// The first and the last cell, exclusive, of every space.
