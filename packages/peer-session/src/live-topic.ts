@@ -82,8 +82,8 @@ export interface LiveTopic<P = unknown> extends Omit<LiveView, 'counts'> {
 }
 
 const EVERY = Number.MAX_SAFE_INTEGER
-/** Frames in a second at most. */
-const FRAMES = 18
+/** Frames in a second at most, and so many at once after a lull: the last of them is kept for something newly done. */
+const FRAMES = 18, BURST = 3
 /** While others are there and nothing is new, so often. */
 const STILL_HERE_MS = 1000
 const WATCH_MS = 10_000
@@ -190,7 +190,9 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
 
   // Frames: only while somebody else is there, only so often, and only if there is something to say
   const counts = { steps: 0, frames: 0, commands: 0, refused: 0 }
-  let toldAt = -Infinity, told = '', lacks = true, keptAt = -Infinity
+  let toldAt = -Infinity, told = '', lacks = true, keptAt = -Infinity, credit = BURST, creditAt = now()
+  /** What this device did in its last tick, and whether it did something else since the last frame: that goes out at once, as the page may be gone before the next one. */
+  let did = JSON.stringify(options.neutral), news = false
   /** The next step has something to show, whatever is due. */
   let fresh = true
   const others = (): boolean => topicPresenceViewers(app.presence.list(), topic).some(entry => entry.device !== app.id)
@@ -216,6 +218,8 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
     }).catch(fault)
   }
   stop.signal.addEventListener('abort', app.onChange(follow, { topics: [topic] }), { once: true })
+  // What the log took while this opened was told to nobody
+  follow()
 
   let sealing: Promise<void> | null = null, refusals = 0, notBefore = 0
   const seal = async (all: boolean): Promise<void> => {
@@ -250,19 +254,27 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
     const ticks = clock.due(view.tick, at, seat() >= 0), company = others()
     const watches = seat() < 0
     if (watches && company && (at - toldAt > WATCH_MS || (lacks && at - toldAt > STILL_HERE_MS))) { toldAt = at; lacks = false; send({ v: 1, w: 1 }) }
-    const tell = !watches && company && at - toldAt >= 1000 / FRAMES
-    if (!fresh && ticks === 0 && heard.length === 0 && silenced.length === 0 && !(tell && at - toldAt > STILL_HERE_MS)) return null
+    credit = Math.min(BURST, credit + (at - creditAt) * FRAMES / 1000)
+    creditAt = at
+    if (ticks > 0 && !watches) {
+      const does = JSON.stringify(input)
+      news ||= does !== did
+      did = does
+    }
+    const tell = !watches && company && credit >= (news ? 1 : 2)
+    if (!fresh && ticks === 0 && heard.length === 0 && silenced.length === 0 && !(tell && (news || at - toldAt > STILL_HERE_MS))) return null
     fresh = false
     counts.steps += 1
-    const news = heard
+    const came = heard
     heard = []
-    const report: LiveReport = await run.step({ now: at, ticks, input, heard: news, silenced: silenced.splice(0), alone: !company, tell, keep: !watches && at - keptAt >= KEEP_MS, most: most() })
+    const report: LiveReport = await run.step({ now: at, ticks, input, heard: came, silenced: silenced.splice(0), alone: !company, tell, keep: !watches && at - keptAt >= KEEP_MS, most: most() })
     view = report
     if (report.kept !== undefined && !stop.signal.aborted) { keptAt = at; session.keepLive(topic, report.kept) }
     lacks ||= report.lacks
     if (report.frames !== undefined) {
       const { all, to } = report.frames, says = JSON.stringify([report.tick, report.closed])
-      if (says !== told || to.length > 0 || at - toldAt > STILL_HERE_MS) { told = says; toldAt = at; send(all) }
+      if (says !== told || to.length > 0 || at - toldAt > STILL_HERE_MS) { told = says; toldAt = at; credit -= 1; send(all) }
+      news = false
       for (const [author, frame] of to) send(frame, author)
     }
     if (report.keeps && report.sealable && sealing === null && report.tick >= notBefore) sealOnce(false).catch(fault)

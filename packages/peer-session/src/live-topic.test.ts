@@ -463,6 +463,58 @@ describe('a live run on a log', () => {
     port1.close(); port2.close()
   }, 55_000)
 
+  it('what the log takes while a run opens is in it', async () => {
+    const { apps } = await gamePage(2), [a, b] = apps as [LogApplicationSession, LogApplicationSession]
+    const { port1, port2 } = new MessageChannel()
+    serveLiveTopic(port2)
+    // The worker has the state as it was, and answers only after somebody sat down
+    let sat: Promise<unknown> = Promise.resolve()
+    const worker = {
+      postMessage(message: unknown) {
+        if ((message as { live?: string }).live === 'open') sat = accepted(a, { sit: 0 }).then(() => b.sync())
+        void sat.then(() => { port1.postMessage(message) })
+      },
+      addEventListener: port1.addEventListener.bind(port1), removeEventListener: port1.removeEventListener.bind(port1), start: () => { port1.start() },
+    }
+    const live = await openLiveTopic<Game>(b, { topic: 'feed', neutral: 0, worker })
+    lives.push(live)
+    expect(stateOf(b).seats[0]).toBe(a.id)
+    await expect.poll(async () => { await live.step(0); return live.seats[0] }, { interval: 5 }).toBe(a.id)
+    port1.close(); port2.close()
+  }, 55_000)
+
+  it('what a player does goes out with the step that takes it, though a frame went just before: the tab may be gone after it', async () => {
+    const { apps } = await gamePage(2), [a, b] = apps as [LogApplicationSession, LogApplicationSession]
+    await accepted(a, { sit: 0 })
+    await b.sync()
+    const options = { topic: 'feed', neutral: 0, hz: 100, segment: 10_000, predict: 'neutral' as const }
+    const la = await openLiveTopic<Game>(a, options), lb = await openLiveTopic<Game>(b, options)
+    lives.push(la, lb)
+    const took = async (input: number): Promise<number> => {
+      const { ran } = la.counts
+      for (;;) { await la.step(input); if (la.counts.ran > ran) return la.counts.frames; await new Promise(done => setTimeout(done, 1)) }
+    }
+    await expect.poll(async () => { await took(0); await lb.step(0); return la.counts.frames }, { interval: 5 }).toBeGreaterThan(5)
+    /** A frame for what was so far has just gone. */
+    const told = async (): Promise<number> => {
+      await new Promise(done => setTimeout(done, 200))
+      const { frames } = la.counts
+      expect(await took(0) - frames).toBe(1)
+      return la.counts.frames
+    }
+    for (let i = 0; i < 5; i++) {
+      const frames = await told()
+      expect(await took(5) - frames).toBe(1)
+    }
+    // Killed as the tick took it, with nothing in the log: who watched has it
+    await told()
+    await took(9)
+    const { tick } = la
+    la.close()
+    await expect.poll(async () => { await lb.step(0); return lb.tick }, { interval: 5 }).toBeGreaterThanOrEqual(tick)
+    expect(stateOf(b).tick).toBe(0)
+  }, 55_000)
+
   it('a sealed segment with another input is refused, and alone nothing is sent', async () => {
     const { apps } = await gamePage(1), [a] = apps as [LogApplicationSession]
     await accepted(a, { sit: 0 })

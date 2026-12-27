@@ -22,6 +22,8 @@ There is one program and one state. The reducer takes part with a single command
   another digest. A stretch in which nobody did anything waits for the next command.
 - **A late device** starts from the topic's state in the log and gets the record since then from the keeper.
   For that the keeper has to go on calling `step`: a page that stops while nothing happens may do so only when nobody else has the topic open.
+- **A new input** goes out with the step whose tick takes it, whenever the last frame went; the bound is 18 frames in a second on average, with up to three at once. A tab that ends
+  right after it has told the others. An input shows `delay` ticks later: a page that stops while nothing happens goes on until then.
 - **Closing right after an input** loses nothing that is sealed: `seal` runs the ticks that this input counts for before they are due. Whoever watches is shown what the log says, even if
   nobody plays any more.
 - **A page that is loaded again** goes on where it was. A device that plays keeps the record that the log doesn't have yet beside the log, up to four times a second and only when somebody did something. The run it
