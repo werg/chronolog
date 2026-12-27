@@ -865,8 +865,8 @@ fn cells() -> Chip {
         .add_carries(&cell, &(&before ^ u64::MAX), &Lin::default())
         .1;
     c.assert_eq(&later.shr(63), &on);
-    c.flush(false, tag::CHAIN, &on, vec![before, before_used]);
-    c.flush(true, tag::CHAIN, &on, vec![cell.clone(), used.clone()]);
+    c.flush(false, tag::CHAIN, &on, vec![before, before_used, Lin::default()]);
+    c.flush(true, tag::CHAIN, &on, vec![cell.clone(), used.clone(), Lin::default()]);
     c.flush(
         true,
         tag::MEM,
@@ -1134,7 +1134,7 @@ fn hidden_ends() -> Chip {
     c.flush(false, tag::FILE, &on, vec![lines.clone()]);
     // Every part of the file is filled up to 8 words
     let chain_end = |c: &mut Chip, end: Lin| {
-        c.flush(false, tag::CHAIN, &on, vec![end, Lin::default()]);
+        c.flush(false, tag::CHAIN, &on, vec![end, Lin::default(), Lin::default()]);
     };
     let five = c.add(&lines.shl(2), &lines);
     for (space, before, words) in [
@@ -1868,9 +1868,9 @@ impl Runs for Program {
             }
         }
         for s in self.spaces() {
-            b.push.push((tag::CHAIN, vec![s.start - 1, 0]));
+            b.push.push((tag::CHAIN, vec![s.start - 1, 0, 0]));
             if !s.by_file {
-                b.pull.push((tag::CHAIN, vec![s.end, 0]));
+                b.pull.push((tag::CHAIN, vec![s.end, 0, 0]));
             }
         }
         if self.has_memory() && !self.hidden {
