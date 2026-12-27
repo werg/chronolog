@@ -46,8 +46,8 @@ fn used(run: &Run) -> Vec<(Chip, usize)> {
         .filter_map(|(c, log)| Some((c, (*log)?)))
         .collect()
 }
-fn sharded(run: &Run, n: usize, hiding: bool) -> (System, Shards<'_>) {
-    let shards = run.split(n, &mut rng());
+fn sharded<'a>(program: &'a Program, run: &'a Run, n: usize, hiding: bool) -> (System, Shards<'a>) {
+    let shards = run.split(program, n, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
     (System::new(used, 1, hiding, n), shards)
@@ -61,7 +61,7 @@ fn holds(program: &Program, run: &Run, shown: &Shown) -> bool {
     };
     let open = holds(false);
     // The same rows in three proofs
-    let (system, shards) = sharded(run, 3, false);
+    let (system, shards) = sharded(program, run, 3, false);
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     assert_eq!(open, system.verify(&[], &boundary, &proof).is_ok());
     // With hiding nobody gets a proof out of the honest prover if there is none
@@ -396,7 +396,7 @@ fn shards_belong_together() {
     let run = p.run(&[], 10).unwrap();
     let boundary = p.boundary(&run.shown);
     for hiding in [false, true] {
-        let (system, shards) = sharded(&run, 3, hiding);
+        let (system, shards) = sharded(&p, &run, 3, hiding);
         let [a, b] = [(); 2].map(|()| system.prove(&[], &boundary, |i| shards.columns(i), rng()));
         system.verify(&[], &boundary, &a).unwrap();
         let no = |proof: Vec<Vec<u8>>| assert!(system.verify(&[], &boundary, &proof).is_err());
@@ -405,7 +405,7 @@ fn shards_belong_together() {
         no(vec![a[0].clone(), a[1].clone(), a[1].clone()]);
         // The commitments of one, and the rest of another
         let mut mixed = a.clone();
-        let blinds = run.split(3, &mut rng());
+        let blinds = run.split(&p, 3, &mut rng());
         let other = system.prove(&[], &boundary, |i| blinds.columns(i), rng());
         mixed[1] = other[1].clone();
         no(mixed);

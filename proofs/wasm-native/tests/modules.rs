@@ -875,7 +875,7 @@ fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Outcome, S
 }
 /// Every row by itself, and all that they say to each other.
 fn fits(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut StdRng::seed_from_u64(1));
+    let shards = run.split(program, 1, &mut StdRng::seed_from_u64(1));
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);

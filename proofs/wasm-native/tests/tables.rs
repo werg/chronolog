@@ -177,7 +177,7 @@ fn open(module: &[u8]) -> Program {
     }
 }
 fn holds(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
     let boundary = program.boundary(&run.shown);

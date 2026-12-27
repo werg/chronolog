@@ -7,6 +7,7 @@ use binius_verifier::config::B128;
 use chronolog_wasm_native::{
     fold::Fold,
     folded::{self, SetUp, What},
+    machine::{Keep, Passes},
     record::{Num, record},
     stated,
 };
@@ -22,7 +23,7 @@ fn a_folded_run_holds_for_its_name_alone() {
     let size = What::Run.size_for(&run).unwrap();
     let with = SetUp::new(What::Run, size).unwrap();
     let sizes = What::Run.sizes().len();
-    let proof = with.prove(&run, &says(&name, &known_by), rng()).unwrap();
+    let proof = with.prove(&program, &run, &says(&name, &known_by), rng()).unwrap();
     assert_eq!(proof.size as usize, size);
     folded::verify(What::Run, &says(&name, &known_by), &proof).unwrap();
     // The same proof isn't one of a translation
@@ -86,11 +87,41 @@ fn a_folded_run_holds_for_its_name_alone() {
     // Nobody gets a proof of another name, or of another run by this name
     let mut wrong = name;
     wrong[0] ^= 1;
-    assert!(with.prove(&run, &says(&wrong, &known_by), rng()).is_err());
+    assert!(with.prove(&program, &run, &says(&wrong, &known_by), rng()).is_err());
     // Two proofs of the same are different
-    let again = with.prove(&run, &says(&name, &known_by), rng()).unwrap();
+    let again = with.prove(&program, &run, &says(&name, &known_by), rng()).unwrap();
     assert_ne!(again, proof);
     assert_eq!(again.proof.len(), len);
+}
+
+/// A run that doesn't keep its rows makes them again while it is proved. It is one that would have few enough to keep them, so it only takes the smallest circuit.
+#[test]
+fn a_run_without_its_rows_folds_like_any_other() {
+    let (module, of) = case("private-balance");
+    let (program, secret) = stated::hide(&module, [7; 32]).unwrap();
+    let (kept, name, known_by) = stated::run(&program, Some(&secret), &of, 1 << 24).unwrap();
+    let given = stated::given(Some(&secret), &of);
+    let long = program.passes(&given, 1 << 24, of.max_fuel, None, Keep { rows: 0, snaps: 2 }).unwrap();
+    assert_eq!((long.steps, long.n_rows()), (kept.steps, kept.n_rows()));
+    let size = What::Run.size_for(&long).unwrap();
+    assert_eq!(What::Run.size_for(&kept), Some(size));
+    let with = SetUp::new(What::Run, size).unwrap();
+    let says = [name, known_by.unwrap()].concat();
+    let proof = with.prove(&program, long, &says, rng()).unwrap();
+    folded::verify(What::Run, &says, &proof).unwrap();
+}
+
+/// Any of these programs can be a hidden one.
+#[test]
+fn a_translation_has_a_size() {
+    for name in ["private-balance", "private-notes"] {
+        let (module, _) = case(name);
+        let (_, secret) = stated::hide(&module, [7; 32]).unwrap();
+        let (_, run, _) = stated::run_translation(&module, &secret, 1 << 28).unwrap();
+        let size = What::Translation.size_for(&run);
+        println!("{name}: {} steps, {size:?}", run.steps);
+        assert!(size.is_some(), "{name}: {:?}", run.n_rows());
+    }
 }
 
 /// The list that checkers have is that of this source. If it isn't: `cargo run --release --example folded`.

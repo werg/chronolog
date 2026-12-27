@@ -21,10 +21,10 @@ const SMALL: &str = r#"(module
 #[test]
 fn several_proofs_become_one() {
     let module = wat::parse_str(SMALL).unwrap();
-    let (program, secret) = stated::hide(&module, [7; 32]).unwrap();
-    let folded = |what: What, run: &_, says: &[u8]| {
+    let (hidden, secret) = stated::hide(&module, [7; 32]).unwrap();
+    let folded = |what: What, program: &_, run: &_, says: &[u8]| {
         let with = SetUp::new(what, what.size_for(run).unwrap()).unwrap();
-        with.prove(run, says, rng()).unwrap()
+        with.prove(program, run, says, rng()).unwrap()
     };
     let run = |arg: &str| {
         let of = Question {
@@ -36,13 +36,13 @@ fn several_proofs_become_one() {
             max_fuel: 1 << 30,
             max_memory: 1 << 20,
         };
-        let (run, name, known_by) = stated::run(&program, Some(&secret), &of, 1 << 24).unwrap();
+        let (run, name, known_by) = stated::run(&hidden, Some(&secret), &of, 1 << 24).unwrap();
         let program = known_by.unwrap();
-        let proof = folded(What::Run, &run, &[name, program].concat());
+        let proof = folded(What::Run, &hidden, &run, &[name, program].concat());
         (Entry::Run { name, program }, proof)
     };
-    let (_, translation, program) = stated::run_translation(&module, &secret, 1 << 28).unwrap();
-    let translation = folded(What::Translation, &translation, &program);
+    let (translates, translation, program) = stated::run_translation(&module, &secret, 1 << 28).unwrap();
+    let translation = folded(What::Translation, &translates, &translation, &program);
     let all = [run("a"), run("b"), (Entry::Translation { program }, translation)];
     let start = std::time::Instant::now();
     let with = Batch::new().unwrap();

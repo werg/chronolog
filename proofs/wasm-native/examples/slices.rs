@@ -85,7 +85,7 @@ fn main() {
 }
 
 fn looked_through(program: &Program, run: &Run) {
-    let shards = run.split(1, &mut rand::rng());
+    let shards = run.split(program, 1, &mut rand::rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);

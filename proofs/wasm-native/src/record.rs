@@ -104,6 +104,7 @@ fn tape<T>(f: impl FnOnce(&mut Tape) -> T) -> T {
 pub fn record<T>(f: impl FnOnce() -> T) -> (T, Tape) {
     record_on(Tape::default(), f)
 }
+#[doc(hidden)]
 /// The same of a proof with too little work, where a check ends otherwise: so a test can see what the rows say of it.
 pub fn record_lie<T>(f: impl FnOnce() -> T) -> (T, Tape) {
     let lie = Tape { lie: true, ..Default::default() };

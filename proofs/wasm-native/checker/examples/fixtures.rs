@@ -10,7 +10,7 @@ use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_native::{
     batch::{Batch, Entry},
     folded::{SetUp, What},
-    machine::Run,
+    machine::{Program, Run},
     slices::{self, FULL, Kept, Slice},
     stated::{self, Question},
 };
@@ -39,11 +39,11 @@ const FOLDED: &str = "private-balance";
 
 /// `of`: what is asked in the open, and what a hidden program is asked.
 fn folded(out: &str, name: &str, module: &[u8], [public, secret]: [Question; 2]) {
-    let write = |kind: &str, file: &str, what: What, run: &Run, says: &[u8], keep: &[(&str, &[u8])]| {
+    let write = |kind: &str, file: &str, what: What, program: &Program, run: &Run, says: &[u8], keep: &[(&str, &[u8])]| {
         let start = std::time::Instant::now();
         let size = what.size_for(run).expect("a size that is large enough");
         let with = SetUp::new(what, size).expect("a circuit that is in the list");
-        let proof = with.prove(run, says, rng()).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
+        let proof = with.prove(program, run, says, rng()).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
         let bytes = wire::write_folded(what, &proof);
         let dir = Path::new(out).join(format!("{name}-folded-{kind}"));
         std::fs::create_dir_all(&dir).expect("a directory");
@@ -71,15 +71,15 @@ fn folded(out: &str, name: &str, module: &[u8], [public, secret]: [Question; 2])
             keep.push(("program.bin", &known_by));
             By::Hidden(known_by)
         };
-        let (bytes, proof) = write(kind, "proof.bin", What::Run, &run, &[id, known_by].concat(), &keep);
+        let (bytes, proof) = write(kind, "proof.bin", What::Run, program, &run, &[id, known_by].concat(), &keep);
         assert!(holds(&bytes, &id, by), "{name} folded {kind}");
         let program = known_by;
         all.push((Entry::Run { name: id, program }, proof));
     }
-    let (_, run, known_by) =
+    let (translates, run, known_by) =
         stated::run_translation(module, &hidden.1, 1 << 28).expect("a translation");
     let file = "translation.bin";
-    let (bytes, proof) = write("hidden-program", file, What::Translation, &run, &known_by, &[]);
+    let (bytes, proof) = write("hidden-program", file, What::Translation, &translates, &run, &known_by, &[]);
     assert!(translated(&bytes, &known_by), "{name} folded translation");
     all.push((Entry::Translation { program: known_by }, proof));
 

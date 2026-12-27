@@ -102,7 +102,7 @@ const RUNS: [Size; 12] = [
     size(23, 256),
     size(23, 512),
 ];
-const TRANSLATIONS: [Size; 3] = [size(25, 4), size(25, 8), size(25, 16)];
+const TRANSLATIONS: [Size; 5] = [size(25, 4), size(25, 8), size(25, 16), size(25, 32), size(25, 64)];
 
 /// The proof, and which of [`What::sizes`] it has.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -290,9 +290,9 @@ impl Shards {
     }
 
     /// `whole` with the proofs of a run.
-    fn prove(&self, run: impl Borrow<Run>, says: &[u8], mut rng: impl CryptoRng) -> Result<Tape, Error> {
+    fn prove(&self, program: &Program, run: impl Borrow<Run>, says: &[u8], mut rng: impl CryptoRng) -> Result<Tape, Error> {
         let boundary = self.what.program().boundary(&run.borrow().shown);
-        let shards = self.of.prove(run.borrow(), &mut rng);
+        let shards = self.of.prove(program, run.borrow(), &mut rng);
         // All of its rows, which nothing needs from here on
         drop(run);
         if self.layers.is_empty() {
@@ -353,9 +353,10 @@ impl SetUp {
     pub fn form(&self) -> Form {
         self.last.program.form()
     }
-    /// `run`: with a size that [`What::size_for`] says is this one. `says`: the bytes that it shows. A run that is given away takes no memory while its proofs are folded.
+    /// `program`: as whoever proves has it, with its lines if it is a hidden one. `run`: with a size that [`What::size_for`] says is this one. `says`: the bytes that it shows. A run that is given away takes no memory while its proofs are folded.
     pub fn prove(
         &self,
+        program: &Program,
         run: impl Borrow<Run>,
         says: &[u8],
         mut rng: impl CryptoRng,
@@ -363,7 +364,7 @@ impl SetUp {
         if says.len() != self.shards.what.len() {
             return Err("another number of bytes".into());
         }
-        let tape = self.shards.prove(run, says, &mut rng)?;
+        let tape = self.shards.prove(program, run, says, &mut rng)?;
         Ok(Folded {
             size: self.size,
             proof: self.last.prove(&tape, rng)?,

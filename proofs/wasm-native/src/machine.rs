@@ -2581,7 +2581,7 @@ impl Spaces for Program {
 pub struct Shards<'a> {
     run: &'a Run,
     /// What makes the rows of a long run again, and where it last was: before a piece, by its number.
-    program: Option<&'a Program>,
+    program: &'a Program,
     at: std::cell::RefCell<Option<(usize, State)>>,
     /// How many rows each chip has in every shard, as a power of two.
     pub sizes: Vec<Option<usize>>,
@@ -2659,14 +2659,6 @@ impl<'a> Shards<'a> {
         true
     }
 
-    /// For a long run, which has to be `program`'s.
-    pub fn of(self, program: &'a Program) -> Self {
-        Self {
-            program: Some(program),
-            ..self
-        }
-    }
-
     /// The tables of a shard: one for each chip that has some, and then the second ones.
     pub fn columns(&self, shard: usize) -> Vec<Columns> {
         let n = self.count();
@@ -2709,7 +2701,7 @@ impl<'a> Shards<'a> {
 
     /// These rows of each chip, by running the pieces that they come from once more.
     fn again(&self, long: &Long, windows: &[std::ops::Range<usize>]) -> Vec<Vec<u64>> {
-        let program = self.program.expect("the program of a long run");
+        let program = self.program;
         let n_inputs: Vec<usize> = chips().iter().map(|c| c.n_inputs).collect();
         let mut out: Vec<Vec<u64>> = vec![vec![]; N_CHIPS];
         let within = |i: &usize| {
@@ -2761,22 +2753,23 @@ impl<'a> Shards<'a> {
     }
 }
 impl Run {
-    /// Which rows are in which shard says nothing about the run and needs no order: the bus connects them all.
-    pub fn split(&self, n: usize, rng: &mut impl CryptoRng) -> Shards<'_> {
-        self.split_into(n, self.sizes(n), rng)
+    /// Which rows are in which shard says nothing about the run and needs no order: the bus connects them all. `program`: the one that this is a run of, which makes the rows of a long one again.
+    pub fn split<'a>(&'a self, program: &'a Program, n: usize, rng: &mut impl CryptoRng) -> Shards<'a> {
+        self.split_into(program, n, self.sizes(n), rng)
     }
 
     /// The same with tables of these sizes, which have to have room for the rows.
-    pub fn split_into(
-        &self,
+    pub fn split_into<'a>(
+        &'a self,
+        program: &'a Program,
         n: usize,
         sizes: Vec<Option<usize>>,
         rng: &mut impl CryptoRng,
-    ) -> Shards<'_> {
+    ) -> Shards<'a> {
         let blind = |_| std::array::from_fn(|_| rng.next_u64());
         Shards {
             run: self,
-            program: None,
+            program,
             at: Default::default(),
             sizes,
             seconds: vec![],
@@ -2785,22 +2778,23 @@ impl Run {
     }
 
     /// As few shards as there can be with at most `most` words in the tables of each, and so that it's `enough`.
-    pub fn shards(
-        &self,
+    pub fn shards<'a>(
+        &'a self,
+        program: &'a Program,
         most: usize,
         enough: impl Fn(&Shards) -> bool,
         rng: &mut impl CryptoRng,
-    ) -> Shards<'_> {
+    ) -> Shards<'a> {
         let rows = chips().into_iter().zip((0..).map(|k| self.count(k)));
         let words: usize = rows.map(|(c, r)| c.n_words() * r).sum();
         // At some point only the smallest tables are left
         for n in words.div_ceil(most.max(1)).max(1)..1 << 16 {
-            let mut shards = self.split(n, rng);
+            let mut shards = self.split(program, n, rng);
             if shards.fit(|s| s.words() <= most && enough(s)) {
                 return shards;
             }
         }
-        self.split(1 << 16, rng)
+        self.split(program, 1 << 16, rng)
     }
 
     /// How many rows each chip has in each of `n` shards, as a power of two.

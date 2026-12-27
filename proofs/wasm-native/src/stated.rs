@@ -510,9 +510,10 @@ impl Class {
         })
     }
 
-    pub(crate) fn prove(&self, run: &Run, mut rng: impl CryptoRng) -> Vec<Vec<u8>> {
+    /// `program`: the one that this is a run of. Unlike the one that a verifier has it knows its own lines.
+    pub(crate) fn prove(&self, program: &Program, run: &Run, mut rng: impl CryptoRng) -> Vec<Vec<u8>> {
         let sizes = of_class(kind(&self.program), self.class, self.shards);
-        let shards = run.split_into(self.shards, sizes, &mut rng);
+        let shards = run.split_into(program, self.shards, sizes, &mut rng);
         let setup = Setup {
             system: self.system.clone(),
             lines: self.lines.as_ref(),
@@ -647,7 +648,7 @@ pub fn prove_run(
         if !open {
             let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
             let (class, n) = class_for(kind(program), &rows, least, most_words)?;
-            let shards = run.split_into(n, of_class(kind(program), class, n), &mut rng).of(program);
+            let shards = run.split_into(program, n, of_class(kind(program), class, n), &mut rng);
             let sizes = Sizes::Class(class);
             let setup = Setup::new(program, lines, &sizes, n, 1, true)?;
             break 'made (sizes, shards, setup);
@@ -657,7 +658,7 @@ pub fn prove_run(
             let tables = with_rows(&shards.sizes, &shards.seconds).into_iter().chain(known);
             log_committed(&tables.collect::<Vec<_>>(), 1)
         };
-        let mut shards = run.shards(most_words, |s| 1 << committed(s) <= most_words, &mut rng).of(program);
+        let mut shards = run.shards(program, most_words, |s| 1 << committed(s) <= most_words, &mut rng);
         // Empty rows where the program is long and the run short
         while committed(&shards) < least {
             shards.sizes[LINES] = shards.sizes[LINES].map(|n| n + 1);
@@ -689,7 +690,7 @@ pub fn prove_open(
     let lines = lines.as_ref();
     let least = lines.map_or(0, KnownLines::log_words);
     let (class, n) = class_for(kind, &rows, least, most_words)?;
-    let shards = run.split_into(n, of_class(kind, class, n), &mut rng).of(program);
+    let shards = run.split_into(program, n, of_class(kind, class, n), &mut rng);
     let setup = Setup::new(program, lines, &Sizes::Class(class), n, log_inverse_rate, false)?;
     let boundary = program.boundary(&run.shown);
     let proofs = setup.prove(&boundary, run, &shards, rng);

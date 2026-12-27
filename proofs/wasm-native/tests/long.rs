@@ -49,7 +49,7 @@ fn same(program: &Program, kept: &Run, long: &Run) {
     assert_eq!(kept.logs, long.logs);
     for n in [1, 3, 7] {
         let rng = || StdRng::seed_from_u64(1);
-        let (kept, long) = (kept.split(n, &mut rng()), long.split(n, &mut rng()).of(program));
+        let (kept, long) = (kept.split(program, n, &mut rng()), long.split(program, n, &mut rng()));
         // In order as the prover asks for them, which does it twice, and then in another
         for shard in (0..n).chain(0..n).chain((0..n).rev()) {
             for (kept, long) in kept.columns(shard).iter().zip(long.columns(shard)) {

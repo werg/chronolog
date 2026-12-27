@@ -68,7 +68,7 @@ fn request_of(module: &[u8], mut of: Invocation) -> Vec<(u64, u64)> {
 
 /// Whether all that rows say to each other comes out even.
 fn fits(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
@@ -78,7 +78,7 @@ fn fits(program: &Program, run: &Run) -> bool {
     left.is_empty()
 }
 fn holds(program: &Program, run: &Run, hiding: bool) -> bool {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
     let boundary = program.boundary(&run.shown);
@@ -345,7 +345,7 @@ fn a_child_begins_as_its_parent_was() {
     assert!(sound(&program, &honest));
     // A long run makes the same rows again
     let tables = |run: &Run| -> Vec<Vec<u64>> {
-        let shards = run.split(3, &mut StdRng::seed_from_u64(1)).of(&program);
+        let shards = run.split(&program, 3, &mut StdRng::seed_from_u64(1));
         let all = (0..3).flat_map(|i| shards.columns(i));
         all.map(|c| c.words).collect()
     };
@@ -441,7 +441,7 @@ fn a_child_begins_as_its_parent_was() {
 
 /// What finds nobody to take it, by kind.
 fn uneven(program: &Program, run: &Run) -> std::collections::BTreeSet<u64> {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);

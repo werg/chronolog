@@ -151,7 +151,7 @@ fn a_hidden_program_is_the_one_that_was_hashed() {
     let program = open(program);
     let (run, ..) = stated::run(&program, Some(&secret), &of, 1 << 24).unwrap();
     let holds = |run: &Run| {
-        let shards = run.split(1, &mut rng());
+        let shards = run.split(&program, 1, &mut rng());
         let used = chips().into_iter().zip(&shards.sizes);
         let used = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
         let boundary = open(stated::hidden()).boundary(&run.shown);

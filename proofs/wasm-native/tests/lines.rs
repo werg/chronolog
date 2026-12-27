@@ -40,7 +40,7 @@ fn program(number: u64, n: usize) -> Program {
 
 /// Whether every row holds by itself, and whether the bus comes out even.
 fn fits(known: &KnownLines, program: &Program, run: &Run, words: &dyn Fn(&mut [u64])) -> [bool; 2] {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let mut used: Vec<Chip> = used.filter(|(_, log)| log.is_some()).map(|(c, _)| c).collect();
     used.push(known.chip.clone());
@@ -100,7 +100,7 @@ fn only_the_programs_own_lines_are_there() {
 fn a_proof_is_of_the_pinned_lines() {
     let honest = program(5, 100);
     let of = |known: &KnownLines, run: &Run, shards: usize| {
-        let sizes = run.split(shards, &mut rng()).sizes;
+        let sizes = run.split(&honest, shards, &mut rng()).sizes;
         let used = chips().into_iter().zip(sizes);
         let used = used.filter_map(|(c, log)| Some((c, log?)));
         let known = (known.chip.clone(), known.log_rows);
@@ -122,7 +122,7 @@ fn a_proof_is_of_the_pinned_lines() {
         let mut run = forged.run(&[], 10).unwrap();
         run.shown = honest.run(&[], 10).unwrap().shown;
         let boundary = honest.boundary(&run.shown);
-        let split = run.split(shards, &mut rng());
+        let split = run.split(&forged, shards, &mut rng());
         let columns = |shard| {
             let mut all = split.columns(shard);
             all.push(known.columns(&run, shard));
