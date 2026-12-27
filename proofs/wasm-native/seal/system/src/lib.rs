@@ -328,7 +328,10 @@ impl Instance for LiveInstance {
         if self.module.thread.is_some() && self.module.header.whole {
             return Err(Stop::Unsupported("wasi_ext.thread_start of a program that cannot stop".to_string()));
         }
-        Ok(self.module.thread.is_some())
+        Ok(self.module.thread.is_some() && !self.is_called())
+    }
+    fn stays(&mut self) -> bool {
+        self.module.header.whole || self.is_called()
     }
     fn start_thread(&mut self, tid: u32, arg: u32) {
         let line = self.module.thread.filter(|line| line & LINE_MASK != 0).unwrap_or_else(|| no());
@@ -343,6 +346,11 @@ impl Instance for LiveInstance {
 impl LiveInstance {
     /// Its lines ask at every place where its turn can end.
     const CUTS: bool = true;
+
+    /// Whether the system has called what runs.
+    fn is_called(&self) -> bool {
+        self.linker.as_ref().is_some_and(|linker| linker.inside)
+    }
 
     fn instantiate(module: Rc<CompiledModule>) -> Result<Self, Stop> {
         if !module.header.segments_fit {

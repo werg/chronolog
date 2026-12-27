@@ -13,9 +13,9 @@ use chronolog_wasi_proof_core::dylink::{
     normal_path, APPLY_GLOBAL_RELOCS, ERROR_BUFFER_BYTES, MAIN_HANDLE, MAX_DYNAMIC_TABLE_SLOTS, MAX_LOADED_MODULES, MAX_MODULE_SIZE, MAX_NAME_BYTES, NO_COUNT, RTLD_GLOBAL, RTLD_KNOWN, RTLD_LOCAL, RTLD_NOLOAD,
 };
 use chronolog_wasi_proof_core::host::Stop;
-use chronolog_wasi_proof_core::meter::DL_FUNCTIONS;
+use chronolog_wasi_proof_core::meter::{DL_FUNCTIONS, HOST_CALLED_DEPTH};
 use chronolog_wasi_proof_core::{fit, End};
-use chronolog_wasm_lower::program::{Border, Space, ENTRY_MODULE, FRAME, MODULES};
+use chronolog_wasm_lower::program::{Border, Ended, Space, ENTRY_MODULE, FRAME, GUEST_STACK, MODULES, PLACE};
 use runtime::{give, must, no, number, refuse, see, share, shared};
 
 use super::{CoreHost, Digest, Facts, Instance, LiveInstance, Why, SEEN, WINDOW};
@@ -179,6 +179,8 @@ pub struct Linker {
     len: u32,
     buffer: u32,
     error: Option<String>,
+    /// Whether the system has called what runs: a library's constructor, say. Nobody else runs before that is through, so it starts no threads.
+    pub inside: bool,
 }
 
 enum Fail {
@@ -217,7 +219,7 @@ impl LiveInstance {
             let number = self.thread.at.unwrap_or_else(|| no())[0] >> 24;
             self.linker = Some(alloc::boxed::Box::new(Linker {
                 main, exceptions, number, own, len: own,
-                modules: Vec::new(), entries: BTreeMap::new(), buffer: 0, error: None,
+                modules: Vec::new(), entries: BTreeMap::new(), buffer: 0, error: None, inside: false,
             }));
         }
         // It goes on where it called this from, to call something else first or to take the answer (`Out::linker`)
@@ -252,9 +254,20 @@ impl LiveInstance {
     }
 
     /// Has the program call this function, which nobody can interrupt. What it gives back.
+    ///
+    /// It begins in a frame from which on there are just as many as the runtime has room for there, so what goes deeper ends as [`Ended::TooDeep`]. The runtime has no proof of such a run, and ends it.
     fn guest(&mut self, host: &mut CoreHost<'_>, entry: u64, args: [u32; 2]) -> core::result::Result<u32, End> {
+        const FIRST: u64 = GUEST_STACK.1 - (HOST_CALLED_DEPTH as u64 + 1) * FRAME;
+        const PLACES: u64 = (1 << PLACE) - 1;
+        let Some([line, frame]) = self.thread.at else { no() };
+        // Those that are in use lie before it, and one that is called from in here has no other frames
+        if frame & PLACES >= FIRST {
+            refuse("dlopen where the calls nest deep");
+        }
+        self.thread.at = Some([line, frame & !PLACES | FIRST]);
         give(Border::Entry, &[entry, args[0] as u64, args[1] as u64]);
         let end = core::mem::replace(&mut self.turn_end, -1);
+        let inside = core::mem::replace(&mut self.dl().inside, true);
         let answer = loop {
             let why = self.go();
             if self.fuel < 0 {
@@ -270,11 +283,15 @@ impl LiveInstance {
                 // One that waits or starts a process there can't be gone on with, says the reference
                 Why::Call(import, args) => must(self.call(host, import, args)?.is_none()),
                 Why::Link(which, args) => self.thread.answer = self.link(host, which, &args)?,
+                Why::Ended(Ended::TooDeep) => refuse("dlopen of a program that cannot stop"),
                 Why::Asked => no(),
                 other => return Err(self.ended(other)),
             }
         };
+        let Some([line, _]) = self.thread.at else { no() };
+        self.thread.at = Some([line, frame]);
         self.turn_end = end;
+        self.dl().inside = inside;
         Ok(answer)
     }
 

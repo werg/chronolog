@@ -85,7 +85,9 @@ pub trait Instance {
     fn set_fuel(&mut self, value: i64);
     /// The program asks whether its turn is over (`Shared::turn_over`) at the next place for it once no more fuel than this is left.
     fn set_turn_end(&mut self, _fuel: i64) {}
-    /// Whether the program can start threads (`docs/THREADS.md`), on an engine that knows them.
+    /// Whether the program can't stop where it is: it may have to run whole, or the host has called what runs. The runtime then has others go on from within its call.
+    fn stays(&mut self) -> bool;
+    /// Whether the program can start threads (`docs/THREADS.md`) where it is, on an engine that knows them.
     fn has_threads(&mut self) -> Result<bool, Stop> {
         unsupported("wasi_ext.thread_start (the reference image proves runs with threads)")
     }
@@ -2533,6 +2535,10 @@ impl Process {
             ("wasi_ext", "posix_spawn") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), Some(s(6))),
             ("wasi_ext", "proc_exec") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), None),
             ("wasi_ext", "waitpid") => {
+                // One that only looks has the others go on first there, which nothing here can
+                if s(2) & 1 != 0 && sh.schedule.contended() && inst.stays() {
+                    return unsupported("wait of a program that cannot stop");
+                }
                 sh.charge_host(inst, 0)?;
                 if s(2) & !11 != 0 {
                     return Ok(ERRNO_INVAL);

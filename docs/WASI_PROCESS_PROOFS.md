@@ -519,7 +519,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 - **Libraries.** The reference engine loads them with `dlopen` as the runtime does (`dylink.rs`; the compiled engines
   refuse such a program). It proves no run in which a library is refused for what it holds, but for one that waits or wakes by itself
   (`refused (WASM_MODULE_REJECTED:side_atomic_wait)`), or in which one takes a function for one of another type: the runtime may load such a library, or say something else in `dlerror`. Nor
-  one in which a constructor waits or starts a process, or a process forks after it asked the linker for anything.
+  one in which a constructor waits or starts a process, asks for its children while another process or thread could run, or calls deeper than 504 units,
+  or a process forks after it asked the linker for anything. An `aligned_alloc` that the linker calls is like a constructor.
 - **Programs.** One with a feature of Wasm that only
   some engines have (`wasm_features`), one over the compile budget (`module_too_complex`), and one whose
   `_start` takes a floating-point number (`start_float`): an engine passes a NaN with bits of its choice. Any

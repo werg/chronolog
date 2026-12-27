@@ -1,0 +1,17 @@
+;; Asks for its children from its `aligned_alloc`, which the host calls for the text of `dlerror`, while another thread may run
+(module
+  (import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))
+  (import "env" "dlerror" (func $dlerror (result i32)))
+  (import "wasi_ext" "thread_start" (func $start (param i32) (result i32)))
+  (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1 4)
+  (table (export "__indirect_function_table") 1 funcref)
+  (data (i32.const 64) "/none.so\00")
+  (func (export "aligned_alloc") (param i32 i32) (result i32)
+    (drop (call $wait (i32.const -1) (i32.const 32) (i32.const 1)))
+    (i32.const 4096))
+  (func (export "wasi_thread_start") (param i32 i32))
+  (func (export "_start")
+    (drop (call $dlopen (i32.const 64) (i32.const 2)))
+    (drop (call $start (i32.const 1)))
+    (drop (call $dlerror))))

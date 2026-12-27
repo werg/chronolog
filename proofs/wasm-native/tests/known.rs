@@ -162,6 +162,37 @@ fn a_row_of_cells_cant_be_kept_back() {
     }
 }
 
+/// The rows that a module has nothing in give nothing, whether they are switched on or not, and a line of them can't be read.
+#[test]
+fn what_is_left_empty_says_nothing() {
+    let one = Module::within(&module_lines(9, 50), &module_cells(9, 70), &module_spans(9), [6, 6]).unwrap();
+    let cells: Vec<_> = module_cells(9, 70).iter().map(|c| c.in_place(1)).collect();
+    let lines = [in_place(module_lines(9, 50)[7], 1)];
+    let honest = boundary(&[(1, &one)], &[9], &lines, &cells);
+    let whole = Tables::of(&[(1, &one)], &[7], &[true]);
+    assert!(whole.rows_hold() && whole.even(&honest));
+    let used: Vec<usize> = (0..one.pins[1].len() / 128).map(|i| one.row(i)).collect();
+    for off in [&(0..64).filter(|row| !used.contains(row)).collect::<Vec<_>>()[..], &[63], &[used[0]], &used] {
+        let mut on = vec![1; 64];
+        off.iter().for_each(|row| on[*row] = 0);
+        let mut tables = Tables::of(&[(1, &one)], &[7], &[true]);
+        tables.shards[0][1] = tables.chips[1].fill_pinned(&one.table(1), &on, 6);
+        assert!(tables.rows_hold());
+        assert_eq!(tables.even(&honest), off.iter().all(|row| !used.contains(row)), "{off:?}");
+    }
+    // The rest of the last row with lines, and a row that has none
+    for (row, bit) in [(one.row(1), 41), (63, 0), (one.row(2), 5)] {
+        let mut read = vec![0; 64];
+        read[one.row(0)] = 1 << 7;
+        read[row] |= 1 << bit;
+        let mut tables = Tables::of(&[(1, &one)], &[7], &[true]);
+        tables.shards[0][0] = tables.chips[0].fill_pinned(&one.table(0), &read, 6);
+        assert!(tables.rows_hold());
+        // Nor is there anything that a run could do with it: no table takes a line that does nothing known
+        assert!(!tables.even(&honest), "{row} {bit}");
+    }
+}
+
 /// How far a space goes is the module's to say: nobody has another end for it, or one of another module.
 #[test]
 fn a_space_ends_where_the_module_says() {

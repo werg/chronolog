@@ -24,6 +24,9 @@ pub fn op_fuel(op: u8) -> i64 {
 pub const WASM_MAX_CALL_DEPTH: i64 = 65_536;
 /// `WASM_MAX_CALL_DEPTH` of the runtime: no engine's stack has room for a frame heavier than this.
 pub const WASM_HEAVIEST_FRAME: i64 = 1024;
+/// `HOST_CALLED_DEPTH` of the runtime: how deep the calls of code may nest that the host calls while the program is in a call of the host's, a library's constructor, say. Of half the engine's stack, but for what its smallest
+/// functions need above that.
+pub const HOST_CALLED_DEPTH: i64 = (WASM_HEAVIEST_FRAME - 16) / 2;
 pub const WASM_LOCALS_PER_DEPTH_UNIT: u64 = 16;
 /// What a frame whose parameters and locals weigh `locals` adds to the depth: past every limit when it is too heavy.
 pub fn frame_weight(locals: u64) -> i64 {

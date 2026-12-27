@@ -96,6 +96,9 @@ impl Instance for LiveInstance {
     fn set_turn_end(&mut self, fuel: i64) {
         self.turn_end = fuel;
     }
+    fn stays(&mut self) -> bool {
+        self.module.header.whole
+    }
 }
 
 fn eval_const(c: &ConstExpr, globals: &[Val]) -> Val {
