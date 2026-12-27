@@ -1884,6 +1884,25 @@ describe('grants, cuts and seals', () => {
     expect(s.can(s.owner, 'govern')).toBe(false)
   })
 
+  it('lifts a cut only for who has there what it kept from the others', () => {
+    const s = setup(), [head, dan] = [createLogIdentity(), createLogIdentity()], vault = 'topic:vault'
+    const lift: AuthorityAssertion = { relation: 'target_policy', target: vault, inherit: true }
+    expect(s.submit(s.owner, [{ relation: 'role', name: 'head', label: 'Head', caps: ['admit', 'govern', 'read'] }]).ok).toBe(true)
+    expect(s.submit(s.owner, [...admitAs(head.id, 'head'), ...admitAs(dan.id, 'writer'), { ...lift, inherit: false }]).ok).toBe(true)
+    // The head governs and may not write: not by a grant, nor by the cut
+    expect(s.submit(head, [grant(pidOf(dan), 'writer', vault)])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(head, [lift])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // Nor for longer than they may themselves
+    expect(s.submit(s.owner, [grant(pidOf(head), 'writer', vault, 1_000_000)]).ok).toBe(true)
+    expect(s.submit(head, [lift])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.can(dan, 'write', vault)).toBe(false)
+    expect(s.submit(s.owner, [lift]).ok).toBe(true)
+    expect(s.can(dan, 'write', vault)).toBe(true)
+    // A cut that keeps nothing back from anybody is the head's to lift
+    expect(s.submit(s.owner, [revokeGrant(pidOf(dan), 'writer'), revokeGrant(SIGNED_IN, 'writer')]).ok).toBe(true)
+    expect(s.submit(head, [{ ...lift, inherit: false }, lift]).ok).toBe(true)
+  })
+
   it('protects the creator\'s owner grant: a co-owner may not touch it, the creator may', () => {
     const s = setup()
     const co = createLogIdentity()

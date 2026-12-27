@@ -22,6 +22,8 @@ import {
   fromSubject,
   governable,
   isOwnCohort,
+  directCohort,
+  isRuntimeCapability,
   isSomebody,
   isUnboundedSubject,
   keyringSubject,
@@ -4198,6 +4200,26 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       next.quorum = taken.quorum
       wentBack = narrowed = true
     }
+    /**
+     * Lifting a cut gives everybody there what they were given above it, so it takes who has that there, for as long. Governing alone is not enough:
+     * whoever governs and may not write would let others write where they can't let them by a grant. A program's capability is whoever governs' to
+     * give (`capability`).
+     */
+    const opens = (target: string): AuthorityRejected | null => {
+      const open: AuthorityState = { ...state, isCut: t => t !== target && state.isCut(t) }, given = new Map<string, Set<string>>()
+      for (const g of next.grants.values()) {
+        const cohort = isSomebody(g.subject) ? directCohort(g.role, g.target) : g.subject, caps = given.get(cohort) ?? new Set()
+        for (const cap of state.roleCaps(g.role) ?? []) if (isRuntimeCapability(cap)) caps.add(cap)
+        given.set(cohort, caps)
+      }
+      for (const [cohort, caps] of given) for (const cap of caps) {
+        const until = cohortUntil(open, cohort, [cap], target)
+        if (until >= at && until > cohortUntil(state, cohort, [cap], target) && rightUntil(state, me, cap, target) < until) {
+          return reject(refusal(cap, target), `lifting the cut on ${target} gives ${cap} there to all who have it above, and needs it there for as long`)
+        }
+      }
+      return null
+    }
     const governs = (what: string): AuthorityRejected | null =>
       governSealed() ? reject('AUTHORITY_SEALED', 'the authority is sealed') : need('govern', PAGE, what)
     const removes = (device: PrincipalId, what: string): AuthorityRejected | null => need('admit', PAGE, what) ?? dominate(deviceSubjectOf(device), what)
@@ -4507,8 +4529,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         case 'target_policy': {
           const refused = governs('cutting inheritance')
           if (refused !== null) return refused
-          if (a.inherit) next.cuts.delete(a.target)
-          else next.cuts.add(a.target)
+          if (a.inherit) {
+            const short = opens(a.target)
+            if (short !== null) return short
+            next.cuts.delete(a.target)
+          } else next.cuts.add(a.target)
           break
         }
         case 'admission_mode': {

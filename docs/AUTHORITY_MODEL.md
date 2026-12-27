@@ -69,6 +69,8 @@ Inheritance can be cut once per target: `target_policy(T, {inherit: false})`. In
 the cut applies only to non-read capabilities (`write`, `admit`, `bind`, program capabilities, and
 so on). Below the cut, grants on ancestors of `T` give those capabilities on `T` only to principals
 holding `govern` on `page`. This covers "private machine, only people added here" (`os.login`).
+Lifting a cut gives all of them what it kept back, so it takes `govern` and each of those capabilities on `T`,
+for as long as they were given; program capabilities are excepted, since whoever governs can give those.
 
 A read restriction without encryption would be a lie, because anyone holding the domain's data
 can read it. So "only people added here can read" needs a private domain (`DomainPrivacy.content`
