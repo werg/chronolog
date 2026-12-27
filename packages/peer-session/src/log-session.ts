@@ -8567,24 +8567,25 @@ export class LogSession {
   /** `entry` with the topics it uses, or undefined while the program that says so isn't here. */
   #topicEntry(domain: string, entry: LogEntry): UsedEntry | undefined {
     const atMs = entry.head.at!, commands = commandsOf(entry), topics = [...new Set(commands.map(c => c.topic))], bindings = [...this.#bindingsAt(atMs).values()].filter(b => b.domain === domain)
-    const bound = bindings.find(b => takesOver(b) && topics.some(topic => b.topics.includes(topic) || b.topics.includes(templateOf(topic) ?? topic)))
-    // One that couldn't take over from the one before leaves that one running
-    const running = bound === undefined ? undefined : this.#runsInstead(domain, bound) ?? bound
-    // Only a batch program says itself what an entry uses
-    const runs = running?.interpreterRef === BATCH_INTERPRETER_REF ? running : undefined, under = runs === undefined ? '' : `${runs.programHash}/${runs.sinceMs}`
+    const bindsOne = (b: BindRegister, topic: string): boolean => b.topics.includes(topic) || b.topics.includes(templateOf(topic) ?? topic)
+    // Only a batch program says itself what an entry uses. One that couldn't take over from the one before leaves that one running
+    const runs = bindings.filter(b => takesOver(b) && topics.some(topic => bindsOne(b, topic))).map(b => this.#runsInstead(domain, b) ?? b).find(b => b.interpreterRef === BATCH_INTERPRETER_REF), under = runs === undefined ? '' : `${runs.programHash}/${runs.sinceMs}`
     const known = this.#topicEntries.get(entry)
     if (known?.under === under) return known.entry
     let made: UsedEntry
     // The log's rights judge it as of its own date, and a program that is the first there may have come later than another: only a final authority can tell
     if (runs === undefined) made = { id: entry.id, atMs, writes: topics.sort(), adds: [], reads: [], awaits: [], ruledMs: atMs }
     else {
-      const program = this.#modulePrograms?.get(runs.programHash, domain), [command] = commands
+      const program = this.#modulePrograms?.get(runs.programHash, domain)
+      const asked = commands.filter(c => bindsOne(runs, c.topic)), [command] = asked, beside = topics.filter(topic => !bindsOne(runs, topic)).sort()
       if (!isBatch(program) || !program.loaded) { this.#loadToRead(domain, runs); return undefined }
-      const alone = commands.length === 1 && command!.input instanceof Uint8Array ? program.bound([command!.input])[0] : null, uses = alone?.uses.some(u => u.name === command!.topic) === true ? alone.uses : []
+      const alone = asked.length === 1 && command!.input instanceof Uint8Array ? program.bound([command!.input])[0] : null, uses = alone?.uses.some(u => u.name === command!.topic) === true ? alone.uses : []
       const writes = uses.filter(u => u.how === 'write'), turns = [...new Set(writes.map(u => u.turn ?? 0))].sort((a, b) => a - b).map(turn => writes.filter(u => (u.turn ?? 0) === turn).map(u => u.name))
+      // What it writes for other programs comes with the last of these, and the log's rights judge that
+      turns.push([...turns.pop() ?? [], ...beside])
       made = {
-        id: entry.id, atMs, writes: writes.map(u => u.name), ...turns.length > 1 ? { turns } : {}, adds: uses.filter(u => u.how === 'add').map(u => u.name),
-        reads: uses.filter(u => u.how === 'read').map(u => u.name), awaits: uses.filter(u => u.how === 'read' ? u.fixed !== true : u.how === 'write' && u.spends !== true).map(u => u.name), ruledMs: runs.sinceMs <= votersFixedMs(VOTING_PERIODS, this.#genesis!.createdAtMs, atMs) || runs.revision > 0 ? Number.NEGATIVE_INFINITY : atMs,
+        id: entry.id, atMs, writes: [...writes.map(u => u.name), ...beside], ...turns.length > 1 ? { turns } : {}, adds: uses.filter(u => u.how === 'add').map(u => u.name),
+        reads: uses.filter(u => u.how === 'read').map(u => u.name), awaits: uses.filter(u => u.how === 'read' ? u.fixed !== true : u.how === 'write' && u.spends !== true).map(u => u.name), ruledMs: beside.length === 0 && (runs.sinceMs <= votersFixedMs(VOTING_PERIODS, this.#genesis!.createdAtMs, atMs) || runs.revision > 0) ? Number.NEGATIVE_INFINITY : atMs,
       }
     }
     this.#topicEntries.set(entry, { under, entry: made })

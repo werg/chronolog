@@ -43,13 +43,16 @@ A binding's name may stand for many topics: every part after the first is `*` (`
 
 ## Batch programs
 
-A batch program ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md)) says from a command's bytes alone which topics it reads, writes or adds to, and is called with many commands at once. A fact has one such command and nothing beside it. The fold gives neighbours to the program together, in the log's order, also when they use the same topics; only what a fact expects of a last write, or another program's unfinished fact on one of its topics, makes it wait for the next call.
+A batch program ([BATCH_PROGRAMS.md](BATCH_PROGRAMS.md)) says from a command's bytes alone which topics it reads, writes or adds to, and is called with many commands at once. A fact has at most one such command. Alone it runs together with its neighbours; beside commands of other programs, see below. The fold gives neighbours to the program together, in the log's order, also when they use the same topics; only what a fact expects of a last write, or another program's unfinished fact on one of its topics, makes it wait for the next call.
 
 - **What a command read** are the states of the topics it reads and writes. Where those are the same after an older fact arrived, its result is taken over like any other. What it only adds to is not among them.
 - **Adds are kept beside the state** (`TopicTree`), and merged when a later command reads the topic, or when a root is made. A payment never waits because its payee was just paid by somebody else, and an account that every payment adds to is merged once for many.
 - **A refused command may change topics** (a fee). It is nobody's last write.
 - **A topic whose last row went** is as one that never was.
-- Refused before the program runs: more than one command in a fact (`topic:one_command`), a topic of the part that the bytes don't name (`topic:not_named`), a topic that isn't bound to this program (`topic:other_program`), more fuel than the author has (`FACT_FUEL_EXCEEDED`), bytes to which the program finds no end (`program:work_limit`).
+- **Beside commands of other programs** (a payment and what it is for) all of them count, or none. The batch program's command runs last, wherever it stands, so where another one refuses, the program has done no work for nothing.
+  Where the program itself refuses and takes a fee, the fee stays and the rest is dropped: its outcome has the program's reason, the others `ATOMIC_FACT_ROLLED_BACK`. The program decides who may do its part, the log's `write` who may do the others.
+  A reducer finds the payment's bytes in `tx.updates`, as hex. What it writes on the strength of them stands only if the program accepted them.
+- Refused before the program runs: more than one command for such programs in a fact (`topic:one_command`), a topic of the part that the bytes don't name (`topic:not_named`), a topic that isn't bound to this program (`topic:other_program`), more fuel than the author has (`FACT_FUEL_EXCEEDED`), bytes to which the program finds no end (`program:work_limit`).
 - Programs that run once for each command see none of these topics, and none can apply to one.
 
 ## Derived applies

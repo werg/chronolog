@@ -20,11 +20,11 @@ const amount = (n: number): Uint8Array => { const out = new Uint8Array(8); new D
 const own = config({ split: BigInt(TOPICS.length) })
 
 /** Four voters, and somebody who may only read the log. The program is bound before anything else. */
-async function world() {
+async function world(others: readonly string[] = []) {
   const clock = steppedClock(START + 10 * 60_000), owner = createLogIdentity(), k = Array.from({ length: 4 }, () => createLogIdentity()), guest = createLogIdentity(), ids = k.map(x => x.publicKeyHex)
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 0 }),
-    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel: 10_000_000, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
+    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: [...TOPICS, ...others], factFuel: 10_000_000, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
     initialAuthority: [...k.flatMap((x, i) => admitAs(x.publicKeyHex, 'writer', `voter-${i}`)), ...admitAs(guest.publicKeyHex, 'reader')],
   })
   const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
@@ -83,6 +83,39 @@ describe('a batch program in a domain that settles each topic by itself', () => 
     expect(await until(w, w.all, lasts(w.all, second))).toBeLessThanOrEqual(500)
     for (const s of w.all) expect(await balances(s)).toMatchObject({ ada: 0, ben: 500, cleo: 2_500 })
     await until(w, w.all, is(w.all, 'final', first, second), 1_000)
+  }, 60_000)
+
+  it('a payment and what it is for go in one write: both are in after the same exchange, or neither, on every device', async () => {
+    const w = await world(['shop']), { writer, reader } = w
+    const shop = `cas:sha256-${await cas.put(utf8(`export default {
+      reduce(state, tx) {
+        const paid = tx.updates.find(u => u.topic !== 'shop')
+        if (paid === undefined) return { ok: false, code: 'shop:unpaid' }
+        return { ok: true, state: { ...state, [tx.payload.item]: paid.input } }
+      },
+      query(state) { return state },
+    }`), [], 'public')}`
+    expect(await writer.bindTopic({ domain: DOMAIN, topic: 'shop', module: shop, initialState: {} })).toMatchObject({ ok: true })
+    await gossip(w.all)
+    await nextPeriod(w)
+    const buy = async (s: LogSession, item: string, input: Uint8Array) => {
+      const { topics: [first] } = (await s.boundOf(DOMAIN, 't0', input))!
+      return (await s.authorCommand({ domain: DOMAIN, topic: 'shop', command: 'order', input: { item }, more: [{ topic: first!.name, command: 'entry', input }] })).factId
+    }
+    const payment = pays('ada', 'ben', 600), first = await buy(writer, 'lamp', payment)
+    await gossip(w.all)
+    await until(w, w.all, is(w.all, 'accepted', first))
+    // There is not enough left for a second one, which costs the program's unit for that and orders nothing; and nobody orders without paying or without a right to write here
+    const second = await buy(writer, 'chair', pays('ada', 'ben', 600)), { factId: unpaid } = await writer.authorCommand({ domain: DOMAIN, topic: 'shop', command: 'order', input: { item: 'table' } })
+    const stranger = await buy(reader, 'desk', pays('cleo', 'ben', 1)).catch((error: unknown) => String(error))
+    await gossip(w.all)
+    await until(w, w.all, is(w.all, 'final', first), 1_000)
+    for (const s of w.all) {
+      expect(await balances(s)).toMatchObject({ ada: 399, ben: 1_600, cleo: 1_000 })
+      expect(await s.query(DOMAIN, 'shop', null)).toEqual({ lamp: Buffer.from(payment).toString('hex') })
+      expect([second, unpaid].map(id => s.getEngine(DOMAIN).getOutcome(id, 0)?.status)).toEqual(['rejected', 'rejected'])
+    }
+    expect(stranger).toMatch(/UNAUTHORIZED|^[0-9a-f]{64}$/u)
   }, 60_000)
 
   it('one that looks at what others may still add to is in as fast, and lasts from the closing on', async () => {

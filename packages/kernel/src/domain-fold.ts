@@ -2,7 +2,7 @@ import { SharedMap, SharedSet } from './shared-map.js'
 import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './own-topics.js'
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
-import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchDomainProgram, type TreeState } from './topic-tree.js'
+import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView } from './topic-view.js'
 import { blake3Sync, bytesToHex, CanonicalError, equalBytes, hexToBytes, setOwn, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
@@ -118,6 +118,8 @@ interface FactPlan {
   /** A command of a batch program: it runs together with its neighbours, whatever they do to each other's topics. */
   readonly batch?: BatchPlan
 }
+/** A command of an entry that is for a batch program. */
+interface BatchAsked { readonly program: BatchDomainProgram; readonly index: number; readonly topic: string; readonly input: unknown }
 interface BatchPlan {
   readonly program: BatchDomainProgram
   readonly index: number
@@ -1778,10 +1780,15 @@ export class DomainFoldEngine {
     return { given, records, topics, bindings, marks: addedMarks }
   }
 
-  /** Why the domain refuses a batch program's command before it runs, or null. */
+  /** Why the domain refuses an entry with nothing but a batch program's command before it runs, or null. */
   #refusedBefore(row: FoldRow, batch: BatchPlan, note: (key: string) => void): string | null {
     const { entry } = row, assumed = (entry.says.length > 0 ? 'ENTRY_SAYS' : null) ?? this.#refusedRequest(row, entry, note) ?? this.#refusedClock(entry, note) ?? this.#failedExpectation(entry.expects, note)
-    if (assumed !== null) return assumed
+    return assumed ?? this.#refusedBatch(row, batch)
+  }
+
+  /** Why it refuses the command itself, or null. */
+  #refusedBatch(row: FoldRow, batch: BatchPlan): string | null {
+    const { entry } = row
     if (batch.refused !== undefined) return batch.refused
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
     const { by: authorHex } = entry
@@ -2005,8 +2012,8 @@ export class DomainFoldEngine {
     return plan.own.filter(o => this.#keeps.get(o.command) !== true).map(o => o.topic)
   }
 
-  /** The first command of `entry` to a topic of a batch program, and that program. */
-  #batchCommand(entry: LogEntry): { readonly program: BatchDomainProgram; readonly index: number; readonly topic: string; readonly input: unknown } | null {
+  /** The first command of `entry` to a topic of a batch program, and that program. Beside others it runs in `#foldFact`. */
+  #batchCommand(entry: LogEntry): BatchAsked | null {
     if (this.#batches.size === 0) return null
     for (const [index, { topic, input }] of entry.commands.entries()) {
       const program = this.#batches.get(this.programAt(topic) ?? '')
@@ -2017,15 +2024,8 @@ export class DomainFoldEngine {
 
   #batchOf(entry: LogEntry, known: BatchCommandBound | null | undefined): FactPlan | null {
     const command = this.#batchCommand(entry)
-    if (command === null) return null
-    const { program, index, topic } = command, alone = entry.commands.length === 1 && command.input instanceof Uint8Array, input = alone ? command.input : new Uint8Array()
-    const bound = !alone ? undefined : known !== undefined ? known : program.bound([input])[0]
-    const uses = bound?.uses ?? []
-    // A batch program is called with one command that names everything it uses, and with nothing else beside it
-    const refused = !alone ? 'topic:one_command' : bound === null ? 'program:work_limit'
-      : !uses.some(u => u.name === topic) ? 'topic:not_named'
-      : uses.some(u => this.programAt(u.name) !== program.hash) ? 'topic:other_program' : undefined
-    const once = askedOnce(entry), used = refused === undefined ? uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
+    if (command === null || entry.commands.length !== 1) return null
+    const batch = this.#boundOf(command, known), once = askedOnce(entry), used = batch.refused === undefined ? batch.bound.uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
     const shownNeeds: string[] = [], shownClaims: string[] = []
     let shownAlone = false
     for (const { of, word, rows } of entry.shown) {
@@ -2041,8 +2041,15 @@ export class DomainFoldEngine {
       needs: [...used.filter(u => u.how !== 'add').map(u => u.name), ...entry.expects.map(e => headKey(e.topic)), ...once, ...shownNeeds],
       claims: [...once, ...changed, ...used.filter(u => u.how === 'write').map(u => headKey(u.name)), ...shownClaims, authorKey(entry.by), HEADS],
       own: [],
-      batch: { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [], signers: [] }, ...(refused !== undefined ? { refused } : {}) },
+      batch,
     }
+  }
+
+  /** What a command of a batch program says of itself: it names everything it uses. */
+  #boundOf({ program, index, topic, input: given }: BatchAsked, known?: BatchCommandBound | null): BatchPlan {
+    const input = given instanceof Uint8Array ? given : new Uint8Array(), bound = known !== undefined ? known : given instanceof Uint8Array ? program.bound([input])[0] : null, uses = bound?.uses ?? []
+    const refused = bound == null ? 'program:work_limit' : !uses.some(u => u.name === topic) ? 'topic:not_named' : uses.some(u => this.programAt(u.name) !== program.hash) ? 'topic:other_program' : undefined
+    return { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [], signers: [] }, ...(refused !== undefined ? { refused } : {}) }
   }
 
   /** The plan of job `at`. The program is asked about all commands in reach at once. */
@@ -2074,7 +2081,17 @@ export class DomainFoldEngine {
     let alone = false
     const own: { topic: string; command: string }[] = [], once = askedOnce(entry)
     const needs = new Set<string>(once), claims = new Set<string>([authorKey(entry.by), HEADS, ...once])
+    const beside = this.#batchCommand(entry)
+    if (beside !== null) {
+      const { refused, bound: { uses } } = this.#boundOf(beside)
+      for (const { name, how } of refused === undefined ? uses : []) {
+        if (how !== 'add') needs.add(name)
+        if (how !== 'read') claims.add(name)
+        if (how === 'write') claims.add(headKey(name))
+      }
+    }
     for (const { topic, command } of entry.commands) {
+      if (this.#batches.has(this.programAt(topic) ?? '')) continue
       const made = !this.hasTopic(topic), name = made ? templateOf(topic) : topic, hash = name === undefined ? undefined : this.#at.programs.get(name)
       // No topic, and none that this command could make: it is refused, or an earlier fact makes it
       if (made && hash === undefined) { own.push({ topic, command: '' }); continue }
@@ -2339,21 +2356,24 @@ export class DomainFoldEngine {
           return null
         }
 
+        /** The command of a batch program among them. It runs last, so that a refusal of another costs that program no work. */
+        const beside = this.#batchCommand(writing), batch = beside === null ? null : this.#boundOf(beside)
+        /** What it made of its topics. Of a refused one that is all that stays of the entry. */
+        let batchLeft: Pick<FactChange, 'states' | 'adds' | 'written'> | undefined
+        const skipped = (index: number, topic: string): void => {
+          stagedOutcomes.push({ factId, index, topic, status: 'rejected', reason: 'ATOMIC_FACT_SKIPPED_AFTER_FAILURE', usage: ZERO_USAGE, totalFuel: 0 })
+        }
+
         for (const [index, { topic, command, input, fuel }] of writing.commands.entries()) {
-          if (factFailed) {
-            stagedOutcomes.push({
-              factId,
-              index,
-              topic,
-              status: 'rejected',
-              reason: 'ATOMIC_FACT_SKIPPED_AFTER_FAILURE',
-              usage: ZERO_USAGE,
-              totalFuel: 0,
-            })
-            continue
-          }
+          if (index === batch?.index) continue
+          if (factFailed) { skipped(index, topic); continue }
 
           note(programKey(topic))
+          if (batch !== null && this.#batches.has(this.programAt(topic) ?? '')) {
+            stagedOutcomes.push({ factId, index, topic, status: 'rejected', reason: 'topic:one_command', usage: ZERO_USAGE, totalFuel: 0 })
+            factFailed = true
+            continue
+          }
           const closed = command === APPLY ? `APPLY_ONLY_BY_FOLD:${topic}` : command === SET_REDUCER ? null : openTopic(topic, command)
           if (closed !== null) {
             stagedOutcomes.push({ factId, index, topic, status: 'rejected', reason: closed, usage: ZERO_USAGE, totalFuel: 0 })
@@ -2749,13 +2769,49 @@ export class DomainFoldEngine {
           stagedOutcomes.push(outcome)
         }
 
+        if (batch !== null) {
+          const { topic, index, bound: { fuel, uses } } = batch
+          note(programKey(topic))
+          for (const { name } of uses) note(programKey(templateOf(name) ?? name))
+          if (factFailed) skipped(index, topic)
+          else {
+            const refused = taken !== null ? `UNAUTHORIZED_IMPORT:${topic}` : this.#refusedBatch(row, batch) ?? (fuelUsed + fuel > this.#costSchedule.perFactMaxFuel ? 'FACT_FUEL_EXCEEDED' : null)
+            let done: BatchCommandDone | undefined
+            if (refused === null) {
+              const trees = new Map<string, TopicTree>(), states = new Map<string, TreeState | null>()
+              for (const { name, how } of uses) if (how !== 'add') { note(name); trees.set(name, treeAt(this.#at, name)) }
+              for (const [name, tree] of trees) states.set(name, await this.#merged(name, tree))
+              beforeWork()
+              const atMs = clockOf(row)
+              await batch.program.run([{ entry, input: batch.input, atMs, placeMs: placeOf(row), ...(given.length > 0 ? { shown: given } : {}) }], states, atMs, result => { done = result })
+              if (done === undefined) throw new Error('BATCH_RUN_INCOMPLETE')
+              const waiting = new Map<string, readonly Uint8Array[]>([...trees].map(([name, tree]) => [name, tree.waiting])), next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
+              for (const [name, add] of done.waiting) waiting.set(name, [...waiting.get(name)!, add])
+              for (const [name, state] of done.states) next.set(name, new TopicTree(state, waiting.get(name)))
+              for (const [name, add] of done.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
+              batchLeft = { states: next, adds, written: done.code === 'accepted' ? uses.filter(u => u.how === 'write').map(u => u.name) : [] }
+            }
+            const reason = refused ?? (done!.code === 'accepted' ? undefined : done!.code)
+            if (reason !== undefined) factFailed = true
+            stagedOutcomes.push({
+              factId, index, topic, status: reason === undefined ? 'accepted' : 'rejected', ...(reason === undefined ? {} : { reason }),
+              usage: ZERO_USAGE, totalFuel: done?.fuel ?? 0, ...((done?.answer.length ?? 0) > 0 ? { answer: done!.answer } : {}),
+            })
+          }
+          stagedOutcomes.sort((a, b) => a.index - b.index)
+        }
+
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
-          const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, ...(stagedOwn.size > 0 ? { own: stagedOwn } : {}), results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }), ...(stagedDeadlines.size === 0 ? {} : { deadlines: stagedDeadlines }), ...(stagedOutbox.length === 0 ? {} : { outbox: stagedOutbox }), ...(stagedAckOutbox.length === 0 ? {} : { ackOutbox: stagedAckOutbox }) }
+          const written = [...new Set([...stagedState.keys(), ...kept, ...batchLeft?.written ?? []])]
+          for (const [name, tree] of batchLeft?.states ?? []) stagedState.set(name, tree)
+          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: written.length > 0 ? authorHex : null, states: stagedState, ...(batchLeft === undefined ? {} : { adds: batchLeft.adds }), written, topics: stagedDynamicTopics, bindings: stagedBindings, ...(stagedOwn.size > 0 ? { own: stagedOwn } : {}), results: stagedResults, importedId: taken?.id ?? null, marks: [...marks], ...(guests === undefined ? {} : { guests }), ...(stagedDeadlines.size === 0 ? {} : { deadlines: stagedDeadlines }), ...(stagedOutbox.length === 0 ? {} : { outbox: stagedOutbox }), ...(stagedAckOutbox.length === 0 ? {} : { ackOutbox: stagedAckOutbox }) }
           run.writes = keysOf(run.change)
-        } else if (guests !== undefined) {
-          run.change = { head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: new Map(), written: [], topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: [], guests }
+        } else if (guests !== undefined || (batchLeft?.states.size ?? 0) + (batchLeft?.adds?.size ?? 0) > 0) {
+          run.change = {
+            head: { opId: factId, authorTimestampMs: effectiveTimeMs }, author: null, states: batchLeft?.states ?? new Map<string, unknown>(), ...(batchLeft === undefined ? {} : { adds: batchLeft.adds }), written: [],
+            topics: NOTHING, bindings: new Map(), results: [], importedId: null, marks: [], ...(guests === undefined ? {} : { guests }),
+          }
           run.writes = keysOf(run.change)
         }
 

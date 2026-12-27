@@ -367,7 +367,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           // What it shows of other logs, checked
           ...(ctx.shown.length > 0 ? { shown: ctx.shown.map(givenJson) } : {}),
           // The entry's commands and this one's place among them
-          updates: ctx.updates.map(u => ({ topic: u.topic, input: (u.input ?? null) as JsonValue })),
+          updates: ctx.updates.map(u => ({ topic: u.topic, input: u.input instanceof Uint8Array ? bytesToHex(u.input) : (u.input ?? null) as JsonValue })),
           updateIndex: ctx.updateIndex,
           // A guest (writing under a grant to `@signed-in` or `@anyone`) holds no role: programs tell it apart from members
           ...(ctx.guest !== undefined ? { guest: { account: ctx.guest.account, ...(ctx.guest.displayName !== undefined ? { displayName: ctx.guest.displayName } : {}) } } : {}),

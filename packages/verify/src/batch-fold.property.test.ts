@@ -1,5 +1,5 @@
 import { written } from '../../peer-session/src/entries.fixture.js'
-import { DomainFoldEngine, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, TopicTree, type TreeMerged, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
+import { DomainFoldEngine, ProgramRejectedError, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, TopicTree, type TreeMerged, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
 import { createLogIdentity } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -263,23 +263,91 @@ describe('a program over several topics', () => {
     e.bindInitial('page', OTHER, {})
     const outsider = createLogIdentity()
     const alone: AuthorityOracle = { ...oracle, can: p => p !== principalIdHexSync(outsider.publicKey) && p !== bytesToHex(outsider.publicKey) }
-    const two = written(people[0]!, { logId: LOG_ID, domain: 'd', at: 1009, commands: [{ topic: 'account/1', command: 'do', input: encodeKernelCbor(pay) }, { topic: 'page', command: 'x', input: null }] }).said
+    const two = written(people[0]!, { logId: LOG_ID, domain: 'd', at: 1009, commands: [{ topic: 'account/1', command: 'do', input: encodeKernelCbor(pay) }, { topic: 'account/2', command: 'do', input: encodeKernelCbor({ ...pay, from: 'account/2', to: 'account/1' }) }] }).said
     const refused: [LogEntry, string][] = [
       [factOf(1001, { odd: 1 }, {}, 'account/1'), 'program:work_limit'],
       [factOf(1002, pay, {}, 'account/3'), 'topic:not_named'],
       [factOf(1003, { ...pay, to: 'page' }), 'topic:other_program'],
       [factOf(1004, { ...pay, to: 'else/1' }), 'topic:other_program'],
       [factOf(1005, { ...pay, fuel: 1_001 }), 'FACT_FUEL_EXCEEDED'],
-      [two, 'topic:one_command'],
       [factOf(1010, pay, { expects: [{ topic: 'account/1', entry: 'e'.repeat(64) }] }), 'ASSUMPTION_FAILED:account/1'],
     ]
     const root = digestOf(e)
     expect((await e.fold(refused.map(([f]) => ({ ...row(f), authority: alone })))).map(o => o.reason)).toEqual(refused.map(([, why]) => why))
+    expect((await e.fold([row(two)])).map(o => o.reason)).toEqual(['ATOMIC_FACT_SKIPPED_AFTER_FAILURE', 'topic:one_command'])
     expect([program.calls, digestOf(e), e.foldHeads().authors.size]).toEqual([0, root, 0])
     // Whoever the log lets write nothing: the program judges them
     expect(await e.fold([{ ...row(factOf(1011, pay, {}, undefined, outsider)), authority: alone }])).toMatchObject([{ status: 'accepted' }])
     expect(program.calls).toBe(1)
   })
+
+  /** A page that counts what it was told, and refuses to be told nothing. */
+  const beside = (e: DomainFoldEngine) => {
+    let runs = 0
+    e.registerProgram({ hash: OTHER, reduce: (state, _command, input) => {
+      runs++
+      if (input === null) throw new ProgramRejectedError('page:nothing')
+      return { state: { ...(state as object), [JSON.stringify(input)]: true } }
+    } })
+    e.bindInitial('page', OTHER, {})
+    e.bindInitial('log', OTHER, {})
+    return () => runs
+  }
+  const mixed = (at: number, pay: unknown, said: unknown, payFirst = true, by = people[0]!) => {
+    const pays = { topic: usesOf(pay as Step)[0]!.name, command: 'do', input: encodeKernelCbor(pay) }, tells = { topic: 'page', command: 'x', input: said }
+    return written(by, { logId: LOG_ID, domain: 'd', at, commands: payFirst ? [pays, tells] : [tells, pays] }).said
+  }
+
+  it('a command of it stands beside others in one write: all count, or none', async () => {
+    const { e, program } = device(() => 0.5), runs = beside(e), pay = { do: 'pay', from: 'account/1', to: 'account/2', amount: 4 } as const
+    const fact = mixed(1000, pay, 'paid')
+    expect(await e.fold([row(fact)])).toMatchObject([{ index: 0, topic: 'account/1', status: 'accepted', totalFuel: 5 }, { index: 1, topic: 'page', status: 'accepted' }])
+    await e.mergeAdds()
+    expect([await held(e, program), e.getTopicState('page')]).toEqual([{ 'account/1': 15, 'account/2': 24, 'account/3': 20, 'account/4': 20, 'account/5': 20, [FEES]: 1 }, { '"paid"': true }])
+    expect([e.getTopicLastOp('account/1'), e.getTopicLastOp('page'), e.getTopicLastOp('account/2')]).toEqual([fact.id, fact.id, null])
+
+    // Another part refuses: the program is not even asked, wherever its command stands
+    const root = digestOf(e), calls = program.calls
+    for (const [i, payFirst] of [true, false].entries()) {
+      const reasons = ['ATOMIC_FACT_SKIPPED_AFTER_FAILURE', 'page:nothing']
+      expect((await e.fold([row(mixed(1001 + i, pay, null, payFirst))])).map(o => o.reason)).toEqual(payFirst ? reasons : reasons.reverse())
+    }
+    expect([program.calls - calls, digestOf(e)]).toEqual([0, root])
+    // Who may not write the page pays for nothing there either
+    const outsider = createLogIdentity(), alone: AuthorityOracle = { ...oracle, can: p => p !== principalIdHexSync(outsider.publicKey) && p !== bytesToHex(outsider.publicKey) }
+    expect((await e.fold([{ ...row(mixed(1003, pay, 'x', true, outsider)), authority: alone }])).map(o => o.reason)).toEqual(['ATOMIC_FACT_SKIPPED_AFTER_FAILURE', 'UNAUTHORIZED_WRITE:page'])
+    expect([program.calls - calls, digestOf(e)]).toEqual([0, root])
+
+    // The program refuses: it keeps its fee, and nothing else stays
+    const before = runs()
+    expect((await e.fold([row(mixed(1004, { ...pay, amount: 50 }, 'more', false))])).map(o => [o.status, o.reason])).toEqual([['rejected', 'ATOMIC_FACT_ROLLED_BACK'], ['rejected', 'poor']])
+    await e.mergeAdds()
+    expect([runs() - before, await held(e, program), e.getTopicState('page')]).toEqual([1, { 'account/1': 14, 'account/2': 24, 'account/3': 20, 'account/4': 20, 'account/5': 20, [FEES]: 2 }, { '"paid"': true }])
+    expect([e.getTopicLastOp('account/1'), e.getTopicLastOp('page')]).toEqual([fact.id, fact.id])
+  })
+
+  it('writes with and without other parts come to the same in any cut, and an older one runs again only what read something else', async () => {
+    for (let seed = 1; seed <= 40; seed++) {
+      const random = mulberry(seed), entries = Array.from({ length: 24 }, (_, i) => entryOf(random, 1000 + 10 * i, []))
+        .map(x => ({ ...x, fact: random() < 0.5 ? factOf(x.at, x.step) : mixed(x.at, x.step, random() < 0.2 ? null : `${x.at}`, random() < 0.5, people[x.at % 3]) }))
+      const whole = device(random)
+      beside(whole.e)
+      const kept = new Map<string, FoldedFact>(), late = Math.floor(random() * 20), base = whole.e.clone()
+      const first = whole.e.clone(), facts = entries.map(x => x.fact)
+      await first.fold(facts.filter((_, i) => i !== late).map(f => row(f, undefined, x => { kept.set(f.id, x) })))
+      const again = base.clone()
+      whole.program.ran.length = 0
+      const outcomes = await again.fold(facts.map(f => row(f, kept.get(f.id))))
+      expect(whole.program.ran.length, `seed ${seed}`).toBeLessThan(facts.length)
+      // One entry at a time, on another device
+      const cold = device(random), said: typeof outcomes[number][] = []
+      beside(cold.e)
+      for (const f of facts) said.push(...await cold.e.fold([row(f)]))
+      await again.mergeAdds()
+      await cold.e.mergeAdds()
+      expect([outcomes.map(o => o.reason ?? o.status), digestOf(again)], `seed ${seed}`).toEqual([said.map(o => o.reason ?? o.status), digestOf(cold.e)])
+    }
+  }, 60_000)
 
   it('a program that asks for its author\'s approval runs no command without it, and it costs nothing', async () => {
     const { e, program } = device(() => 0.5), pay = { do: 'pay', from: 'account/1', to: 'account/2', amount: 1 } as const

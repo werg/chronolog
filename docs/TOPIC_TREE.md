@@ -72,11 +72,10 @@ kernel's, on the devices of readers; no reducer sees a key, and a service sees s
 - A sealed branch has a fold of its own, even where it shares an order with others. Who can't read it can't tell what came of a write in it, so nothing outside may depend on that, unless the write shows a proof.
 - Words go from a wider audience to a narrower one by themselves, and the other way only when somebody sends them.
 
-**A ledger and processes, together.** A ledger's topics and those of an operating system already are topics of one kind of log. Four rules keep them apart, and each can go by itself, in this order:
+**A ledger and processes, together.** A ledger's topics and those of an operating system already are topics of one kind of log. The first of these four is there, and the others come in this order:
 
-1. **One write with both.** A command of a batch program has to be alone in its write (`topic:one_command`), so a payment and what it pays for are always two steps. It may stand beside others instead: all of them count, or none.
-   Which topics the ledger's part uses still follows from its bytes. Where the ledger refuses and takes its fee, the fee stays and the rest of the write is dropped. Where another part refuses, the ledger's changes nothing.
-   Rights stay as they are: the program decides about its part, the log about the others.
+1. **One write with both** ([PARALLEL_FOLDS.md](PARALLEL_FOLDS.md#batch-programs)). A ledger's command may stand beside others: all of them count, or none. Which topics its part uses follows from its bytes. Where the ledger refuses
+   and takes its fee, the fee stays and the rest of the write is dropped. Where another part refuses, the ledger isn't asked. The program decides about its part, the log about the others.
 2. **One statement about a run.** "This run, by this program, gave this" is said today by the log's own fold, by a run's record with checkers, by a proof's journal, and by code that turns one into another. It becomes one statement under the run's id. The
    kernel checks it, by running it again, by the signatures of checkers or by a proof, and hands it to programs as it does rows of another domain ([SHOWN.md](SHOWN.md)), with what stands behind it. A contract says what it asks for.
 3. **A process that is a contract.** A ledger asks a contract a question and carries out its answer. The one asked may be a topic with its own reducer, which answers in the same form. The ledger checks the answer as

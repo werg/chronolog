@@ -39,6 +39,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   for each stretch, and the reducer runs it again. Whoever writes that command could put another seat's input into it.
 - **A process runs live** (`openLiveProcess`, [LIVE_TOPICS.md](docs/LIVE_TOPICS.md#a-process-that-runs-live)): the steps an ordinary process would take, in the same engine and with the same metering, with nothing written down.
   It can be saved and put back many times a second, and goes on as an ordinary process from its `checkpoint()`. `openLiveTopic` drives a reducer that declares its commands with `named: true`.
+- **A command of a batch program can stand beside others in one write** ([PARALLEL_FOLDS.md](docs/PARALLEL_FOLDS.md#batch-programs)): a payment with the order that it pays for. All of them count or none, and each has an outcome of its own, so
+  it shows which one refused. The batch command runs last, wherever it stands. If its program refuses and takes a fee, only the fee stays. Two batch commands in one write are refused (`topic:one_command`).
 - An engine that takes over the outcomes of commands that introduced a topic gets that topic's program too. Before, the next command there failed with `TOPIC_PROGRAM_MISSING`.
 - **Proofs of process runs wait for the next release.** The rules of metering changed, and the pinned provers and verifiers are still those of the old ones: a proof of a run (RISC Zero or SP1) can't be made or checked with
   this version, nor can what relies on a sealed proof (`private-state`, `run-axioms`, `kept-code`, `root-follows`, `private-history`). Running programs and logs without proofs is as before. A run that watches files can't be proved yet.

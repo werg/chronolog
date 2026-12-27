@@ -68,6 +68,8 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
   can freeze through the page what somebody has in a ledger ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.9). Anybody's entry reaches it, from a key that
   the log has never seen too, and a program that doesn't look at the author lets everybody do everything. In a private domain nobody gets that far
   without `write` there. How a device keeps junk out: [Keys without a right](#keys-without-a-right) and [What members send](#what-members-send).
+- **One write may hold a payment and what it is for:** a command of the program beside commands of other topics (`more` of `authorCommand`, `updates` of an app's `submit`). All count, or none
+  ([PARALLEL_FOLDS.md](PARALLEL_FOLDS.md#batch-programs)). Then the author needs `write` for the others.
 - **What runs it is loaded when a log has such a binding**, and never before. A log without one loads nothing of it.
 - **A module that is no program, a config or a beginning that it doesn't take** don't stop the log: every device refuses its facts alike.
 - **`factFuel` of the domain has to be at least what a fact can count** (`fuel` of `boundOf`). Otherwise it is refused with `FACT_FUEL_EXCEEDED`.
