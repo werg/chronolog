@@ -14,9 +14,9 @@ fn sums() -> Chip {
     let mut c = Chip::new("float sums");
     let [on, a, b, k] = std::array::from_fn(|_| c.input());
     let found = c.input_or(float::find_sum(0, 0, 0));
-    let out = float::sum(&mut c, &a, &b, &k, &found);
+    let [out, way] = float::sum(&mut c, &a, &b, &k, &found);
     c.assert_zero(&on.shr(1));
-    c.flush(true, 1, &on, vec![a, b, k, out]);
+    c.flush(true, 1, &on, vec![a, b, k, out, way]);
     c
 }
 fn sum_row(a: u64, b: u64, k: u64) -> Vec<u64> {
@@ -57,6 +57,92 @@ macro_rules! f32s {
     ($f:path) => {
         |a, b| $f(a as u32, b as u32) as u64
     };
+}
+/// Where a row goes if its comparison holds: any bits, the first and the last among them.
+const WAY: u64 = 0xa5_3c71;
+const fn so(so: u64, narrow: bool) -> u64 {
+    sum::compare(so, narrow) | WAY << sum::WHERE
+}
+macro_rules! compared {
+    ($t:ident, $bits:ident, $op:tt) => {
+        |a, b| ($t::from_bits(a as $bits) $op $t::from_bits(b as $bits)) as u64
+    };
+}
+/// A sum that isn't rounded up: what the nearest one lacks says whether that is it.
+fn cut(a: u64, b: u64) -> u64 {
+    let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+    if x.abs().min(y.abs()) > 2f64.powi(900) && x.abs().max(y.abs()) < f64::INFINITY {
+        // So that nothing on the way is too large
+        let quarter = |v: f64| (v / 4.0).to_bits();
+        return (f64::from_bits(cut(quarter(x), quarter(y))) * 4.0).to_bits();
+    }
+    let sum = x + y;
+    let more = sum - x;
+    let rest = (x - (sum - more)) + (y - more);
+    match () {
+        _ if sum.is_nan() => 0x7ff8 << 48,
+        _ if sum.is_infinite() => sum.to_bits(),
+        _ if rest != 0.0 && (rest > 0.0) != (sum > 0.0) => sum.to_bits() - 1,
+        _ => sum.to_bits(),
+    }
+}
+const NE: u64 = sum::EQUAL | sum::NOT;
+const LE: u64 = sum::LESS | sum::EQUAL;
+/// Comparisons, the lesser and the greater of two, and sums that aren't rounded.
+const ORDERS: [Op; 16] = [
+    op(
+        "f64.eq",
+        so(sum::EQUAL, false),
+        true,
+        compared!(f64, u64, ==),
+    ),
+    op("f64.ne", so(NE, false), true, compared!(f64, u64, !=)),
+    op("f64.lt", so(sum::LESS, false), true, compared!(f64, u64, <)),
+    op("f64.le", so(LE, false), true, compared!(f64, u64, <=)),
+    op(
+        "not f64.lt",
+        so(sum::LESS | sum::NOT, false),
+        true,
+        |a, b| !(f64::from_bits(a) < f64::from_bits(b)) as u64,
+    ),
+    op(
+        "f32.eq",
+        so(sum::EQUAL, true),
+        false,
+        compared!(f32, u32, ==),
+    ),
+    op("f32.ne", so(NE, true), false, compared!(f32, u32, !=)),
+    op("f32.lt", so(sum::LESS, true), false, compared!(f32, u32, <)),
+    op("f32.le", so(LE, true), false, compared!(f32, u32, <=)),
+    op("not f32.le", so(LE | sum::NOT, true), false, |a, b| {
+        !(f32::from_bits(a as u32) <= f32::from_bits(b as u32)) as u64
+    }),
+    op("f64.min", sum::pick(false, false), true, softfloat::f64_min),
+    op("f64.max", sum::pick(true, false), true, softfloat::f64_max),
+    op(
+        "f32.min",
+        sum::pick(false, true),
+        false,
+        f32s!(softfloat::f32_min),
+    ),
+    op(
+        "f32.max",
+        sum::pick(true, true),
+        false,
+        f32s!(softfloat::f32_max),
+    ),
+    op("f64.add, cut", sum::DIRECTED, true, cut),
+    op("f64.sub, cut", sum::DIRECTED | sum::SUB, true, |a, b| {
+        cut(a, b ^ 1 << 63)
+    }),
+];
+/// Where a row goes that says `out`.
+fn way(k: u64, out: u64) -> u64 {
+    if sum::compares(k) {
+        out * (k >> sum::WHERE & 0xff_ffff)
+    } else {
+        0
+    }
 }
 const SUMS: [Op; 7] = [
     op("f64.add", sum::F64, true, softfloat::f64_add),
@@ -228,6 +314,21 @@ fn pairs(op: &Op, r: &mut StdRng, n: usize) -> Vec<[u64; 2]> {
     if one {
         out.iter_mut().for_each(|p| p[1] = p[0]);
     }
+    if ORDERS.iter().any(|o| o.name == op.name) {
+        // The same, the same but for the sign, and one bit apart
+        let last = if op.wide { 64 } else { 32 };
+        let near = out
+            .clone()
+            .into_iter()
+            .step_by(7)
+            .map(|[a, _]| match r.random_range(0..4) {
+                0 => [a, a],
+                1 => [a, a ^ 1 << (last - 1)],
+                2 => [a, (a + 1) & (u64::MAX >> (64 - last))],
+                _ => [a, a ^ 1 << r.random_range(0..last)],
+            });
+        out.extend(near.collect::<Vec<_>>());
+    }
     if op.k == sum::F64_TO_F32 {
         let mut whole = |v: u64| {
             let v = (v >> r.random_range(0..12)) as i64 >> r.random_range(0..63);
@@ -262,6 +363,9 @@ fn agrees(chip: &Chip, op: &Op, all: &[[u64; 2]], row: fn(u64, u64, u64) -> Vec<
                 "{} of {a:#x} and {b:#x}: {got:#x} and not {want:#x}",
                 op.name
             );
+            if let Some(to) = chip.flushes[0].words.get(out + 1) {
+                assert_eq!(columns.eval(to, i), way(op.k, want), "{}", op.name);
+            }
         }
     }
 }
@@ -317,7 +421,7 @@ fn sums_are_those_of_the_reference() {
     let n = std::env::var("ROUNDS").map_or(1 << 16, |v| v.parse().unwrap());
     let chip = sums();
     println!("{} words, {} conjunctions", chip.n_words(), chip.n_ands());
-    for op in &SUMS {
+    for op in SUMS.iter().chain(&ORDERS) {
         let all = pairs(op, &mut r, n);
         agrees(&chip, op, &all, sum_row, 3);
         println!("{}: {} pairs", op.name, all.len());
@@ -332,12 +436,16 @@ const OF_SUMS: &Choices = &[
     ("which is alone", 28, 1),
     ("a difference", 29, 1),
     ("infinities that differ", 30, 1),
-    ("zero", 31, 1),
-    ("the exponent", 32, 12),
-    ("the last place", 44, 1),
-    ("infinite", 45, 1),
-    ("no number", 46, 1),
-    ("the sign", 49, 1),
+    ("the exponent", 31, 12),
+    ("the last place", 43, 2),
+    ("infinite", 45, 2),
+    ("no number", 47, 2),
+    ("the sign", 51, 1),
+    ("less", 53, 1),
+    ("equal", 54, 1),
+    ("whether it is asked for", 55, 2),
+    ("the first one", 57, 1),
+    ("whether it holds", 63, 1),
 ];
 const OF_PRODUCTS: &Choices = &[
     ("how far up", 0, 6),
@@ -419,6 +527,9 @@ fn cheat(
                 op.name,
                 &rows[best * own.len()..][..own.len()]
             );
+            if let Some(to) = chip.flushes[0].words.get(4) {
+                assert_eq!(columns.eval(to, best), way(op.k, want), "{}", op.name);
+            }
             return own[4..] != honest[4..] || best > 0;
         }
         if broken(best) >= before {
@@ -450,6 +561,10 @@ fn nobody_cheats_with_sums() {
     nobody_cheats(&sums(), &SUMS, sum_row, OF_SUMS);
 }
 #[test]
+fn nobody_cheats_with_orders() {
+    nobody_cheats(&sums(), &ORDERS, sum_row, OF_SUMS);
+}
+#[test]
 fn nobody_cheats_with_products() {
     nobody_cheats(&products(), &products_of(), product_row, OF_PRODUCTS);
 }
@@ -459,7 +574,7 @@ fn nobody_cheats_with_products() {
 fn every_word_is_bound() {
     let mut r = StdRng::seed_from_u64(seed());
     let all: [(Chip, Vec<Op>, fn(u64, u64, u64) -> Vec<u64>); 2] = [
-        (sums(), SUMS.into_iter().collect(), sum_row),
+        (sums(), SUMS.into_iter().chain(ORDERS).collect(), sum_row),
         (products(), products_of().into_iter().collect(), product_row),
     ];
     for (chip, ops, row) in all {
@@ -478,6 +593,9 @@ fn every_word_is_bound() {
                         if chip.broken_bits(&other, 0) == 0 {
                             idle.insert(64 * (w - 4) + i);
                             assert_eq!(other.eval(&chip.flushes[0].words[3], 0), want);
+                            if let Some(to) = chip.flushes[0].words.get(4) {
+                                assert_eq!(other.eval(to, 0), way(op.k, want));
+                            }
                         }
                     }
                 }
@@ -527,6 +645,10 @@ fn proofs_hold_for_what_the_reference_says() {
             sum_row(f(1.0), f(0.9999), sum::SUB),
             sum_row(1, 0x4330_0000_0000_0000, sum::F64),
             sum_row(0x7ff0_0000_0000_0007, f(1.0), sum::F64),
+            sum_row(f(-0.0), f(0.0), so(sum::LESS, false)),
+            sum_row(f(f64::INFINITY), f(f64::INFINITY), so(sum::EQUAL, false)),
+            sum_row(f64::NAN.to_bits(), f(1.0), so(LE, false)),
+            sum_row(f(0.0), f(-0.0), sum::pick(false, false)),
         ]
         .concat(),
         [
@@ -539,16 +661,29 @@ fn proofs_hold_for_what_the_reference_says() {
         .concat(),
     ];
     // Which table and row, and what is changed: an input (after on, a, b and the constant), or any word
-    let changes: [(&str, usize, usize, usize, u64); 16] = [
+    let changes: [(&str, usize, usize, usize, u64); 23] = [
         ("moved down by one more", 0, 0, 4, 1),
         ("moved up by one more", 0, 1, 4, 1 << 14),
         ("near, though far", 0, 2, 4, 1 << 7),
-        ("zero, though it isn't", 0, 1, 4, 1 << 31),
-        ("another exponent", 0, 0, 4, 1 << 33),
-        ("rounded the other way", 0, 0, 4, 1 << 44),
-        ("a number after all", 0, 3, 4, 1 << 46),
+        ("equal, though it isn't", 0, 1, 4, 1 << 54),
+        ("another exponent", 0, 0, 4, 1 << 32),
+        ("rounded the other way", 0, 0, 4, 1 << 43),
+        ("a number after all", 0, 3, 4, 1 << 47),
         ("a NaN with another payload", 0, 3, usize::MAX, 1 << 3),
-        ("a NaN with a sign", 0, 3, 4, 1 << 49),
+        ("a NaN with a sign", 0, 3, 4, 1 << 51),
+        ("-0 below +0", 0, 4, 4, 1 << 63 | 1 << 55),
+        (
+            "-0 below +0, from further back",
+            0,
+            4,
+            4,
+            1 << 63 | 1 << 55 | 1 << 53,
+        ),
+        ("infinities that aren't equal", 0, 5, 4, 1 << 63 | 1 << 56),
+        ("a NaN that is less", 0, 6, 4, 1 << 63 | 1 << 55),
+        ("a NaN that is equal", 0, 6, 4, 1 << 63 | 1 << 56 | 1 << 54),
+        ("+0 as the lesser one", 0, 7, 4, 1 << 57),
+        ("a comparison that holds, only at the end", 0, 4, 4, 1 << 63),
         ("a first bit elsewhere", 1, 0, 4, 1),
         ("another quotient", 1, 1, 6, 1),
         ("another root", 1, 2, 6, 3),

@@ -25,6 +25,7 @@ use binius_transcript::VerifierTranscript;
 use binius_verifier::config::B128;
 
 use crate::{
+    chip::halves,
     drawn::{self, CHUNK_END, CHUNK_START, Drawn, HASH_ROOT, How, PARENT},
     wide::{KnownRoots, Root},
 };
@@ -200,6 +201,15 @@ impl Num {
         }
         let both = [self.cell(), other.cell()];
         tape(|t| t.equal.push(both));
+    }
+}
+impl Num {
+    /// The two words of it, each in a cell.
+    pub(crate) fn halves(&self) -> [Num; 2] {
+        if self.cell.is_none() {
+            return halves(self.value).map(|w| B128::new(w.into()).into());
+        }
+        [0, 64].map(|from| bits_of(*self, from, 64))
     }
 }
 impl From<B128> for Num {
@@ -488,6 +498,50 @@ fn hash_of(all: &[Num]) -> [Num; 2] {
     assert!(!all.is_empty());
     part(all, 0, HASH_ROOT)
 }
+/// One level up a hash tree from `own`, whose number in its layer is `index`: the node above, and its number.
+fn climb(own: [Num; 2], other: [Num; 2], index: Num) -> ([Num; 2], Num) {
+    let block = if small(&index) & 1 == 0 {
+        [own[0], own[1], other[0], other[1]]
+    } else {
+        [other[0], other[1], own[0], own[1]]
+    };
+    let out = compress(begin(), block, NODE).map(Num::new);
+    let up = Num::new(B128::new(small(&index) as u128 >> 1));
+    let step = Step::Climb {
+        own: own.map(|n| n.cell()),
+        other: other.map(|n| n.cell()),
+        index: index.cell(),
+        up: up.cell(),
+        out: out.map(|n| n.cell()),
+    };
+    tape(|t| t.steps.push(step));
+    (out, up)
+}
+/// One of the digests that `root` is the tree over, by `path`: which one it is only the prover knows. `others` are the nodes beside its way up. As the digests are whole nodes of a tree of a known
+/// height, nothing between can pass for one of them.
+pub(crate) fn one_of(root: &[Num; 2], own: [Num; 2], index: usize, others: &[[B128; 2]]) {
+    let mut index = Num::said(B128::new(index as u128));
+    let mut own = own;
+    for other in others {
+        (own, index) = climb(own, other.map(Num::said), index);
+    }
+    index.equals(&Num::zero());
+    both_equal(&own, root);
+}
+/// The nodes beside the way up from one of these digests, a power of two, and the root over all.
+pub(crate) fn path(digests: &[[B128; 2]], mut index: usize) -> (Vec<[B128; 2]>, [B128; 2]) {
+    assert!(digests.len().is_power_of_two());
+    let (mut layer, mut others) = (digests.to_vec(), vec![]);
+    while layer.len() > 1 {
+        others.push(layer[index ^ 1]);
+        index >>= 1;
+        let two = layer.as_chunks::<2>().0.iter();
+        layer = two
+            .map(|[a, b]| compress(begin(), [a[0], a[1], b[0], b[1]].map(Num::from), NODE))
+            .collect();
+    }
+    (others, layer[0])
+}
 /// The root of a tree over some digests.
 fn root_of(mut layer: Vec<[Num; 2]>) -> [Num; 2] {
     assert!(layer.len().is_power_of_two());
@@ -599,6 +653,7 @@ impl Said {
 
 /// A proof's bytes, or zeros if there is none yet.
 pub struct Channel {
+    known: Option<[Num; 2]>,
     proof: Option<VerifierTranscript<Drawn>>,
     said: Said,
     /// What the next words are that a check gives to the transcript, call by call: a check has them as they are, and not where they come from.
@@ -615,8 +670,10 @@ pub struct Tree {
 
 impl Channel {
     /// `words`: for each time that the check says some, two in a cell.
-    pub fn new(proof: Option<Vec<u8>>, words: Vec<Vec<Num>>) -> Self {
+    /// `known`: the root of the pinned columns, if there are any.
+    pub fn new(proof: Option<Vec<u8>>, words: Vec<Vec<Num>>, known: Option<[Num; 2]>) -> Self {
         Self {
+            known,
             proof: proof.map(|p| VerifierTranscript::new(Drawn::default(), p)),
             said: Said::default(),
             words: words.into(),
@@ -798,22 +855,7 @@ impl MerkleIPVerifierChannel<B128> for Channel {
             let mut index = bits_of(cell, from, bits);
             for _ in level..tree.depth {
                 let other = self.digest(false)?;
-                let block = if small(&index) & 1 == 0 {
-                    [own[0], own[1], other[0], other[1]]
-                } else {
-                    [other[0], other[1], own[0], own[1]]
-                };
-                let out = compress(begin(), block, NODE).map(Num::new);
-                let up = Num::new(B128::new(small(&index) as u128 >> 1));
-                let step = Step::Climb {
-                    own: own.map(|n| n.cell()),
-                    other: other.map(|n| n.cell()),
-                    index: index.cell(),
-                    up: up.cell(),
-                    out: out.map(|n| n.cell()),
-                };
-                tape(|t| t.steps.push(step));
-                (own, index) = (out, up);
+                (own, index) = climb(own, other, index);
             }
             for (half, own) in halves.iter().zip(&own) {
                 look(half, index).equals(own);
@@ -830,10 +872,9 @@ impl MerkleIPVerifierChannel<B128> for Channel {
     }
 }
 impl KnownRoots for Channel {
-    fn known_root(&mut self, root: Root, leaf_size: usize, depth: usize) -> Tree {
-        let half = |i: usize| u128::from_le_bytes(root.as_chunks::<16>().0[i]);
+    fn known_root(&mut self, _: Root, leaf_size: usize, depth: usize) -> Tree {
         Tree {
-            root: [0, 1].map(|i| B128::new(half(i)).into()),
+            root: self.known.expect("a root of pinned columns"),
             leaf_size,
             depth,
         }

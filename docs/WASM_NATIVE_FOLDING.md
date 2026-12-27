@@ -1,8 +1,9 @@
 # Folding Wasm-native proofs
 
 A Wasm-native proof ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)) has about 1 MB, and a long run has one such part for each shard: a translation of a module has 14 to 20 shards and 18 to 26 MB. Folding
-makes one proof of several: a proof that somebody has proofs which our own verifier accepts. This page has what we measured, what we chose, and what an outer proof has to say. **Status:** stage (a), the
-check over channel traits, is on main. The recorder, the rows of a check and proofs of proofs work in the folding fork's tree and land with format 2 (BLAKE3).
+makes one proof of several: a proof that somebody has proofs which our own verifier accepts. This page has what we measured, what we chose, and what an outer proof has to say. **Status:** the check over
+channels, the recorder, the rows of a check, proofs of proofs, folds in parts and families of folds are on main (`src/record.rs`, `src/fold.rs`, `src/family.rs`), with tests. Runs of hidden programs have
+been folded with them (*Measured*). Nothing that a log takes uses folds yet.
 
 ## What we measured
 
@@ -47,10 +48,19 @@ that proof is the one that we have, with other chips. So hiding comes from what 
 
 A lower rate alone makes today's proofs a quarter smaller for twice the memory, so the last proof has a lower rate than the ones inside.
 
-### What to expect (estimates, nothing here is measured)
+### Measured
 
-An inner proof takes about 2^23 to 2^24 committed words in the outer one. An outer proof has 0.85 to 1 MB, whatever is in it. So folding **doesn't make a proof of a single shard much smaller**. It pays
-for long runs, for translations, and for many runs at once.
+On dgx with 3 cores, one run of each, beside other work, 2026-12-27. The programs are hidden. "Hides" means the last proof, and the inner ones never leave the prover.
+
+| Run | Inner proofs | Last proof | Proving the folds | Its check, native |
+| --- | --- | --- | --- | --- |
+| `private-balance`, 71,464 steps | 737 KB | 497 KB, rate 1/4, doesn't hide | 4.4 s, 2.5 GB | 4 ms |
+| the same | the same | **726 KB, rate 1/8, hides** | 7.5 s, 3.6 GB | 66 ms |
+| `private-notes`, 379,307 steps, 4 shards | 4 of 777 KB | 565 KB, rate 1/4, doesn't hide | 13.5 s, 9.7 GB | 4 ms |
+| the same, by two folds of 2 shards and one of these | the same | **747 KB, rate 1/8, hides** | 5 s, 5 s and 8 s, 6.3 GB | 39 ms |
+
+A shard of 2^23 words takes about 2^24 words in a fold (650,000 rows, more than half of them products). So folding makes a single proof somewhat smaller, and pays most for many shards. The times of checks as
+wasm32 are still to be measured.
 
 ### Other ways, briefly
 
@@ -100,17 +110,44 @@ All of it is for unique decoding, for which there are proofs, and for the best a
 - **A fold of folds** (20 shards in 5 proofs in one): about 2^-94 when the errors of all 26 proofs are added up. The worst step stays 2^-100, so folding doesn't make a forger's tries better.
 - More queries don't help beyond that: with 104 bits the fold of folds has 2^-95. The field is the limit.
 - What is not proved: that the argument stays sound when the hash inside of a circuit is a real one and not a random oracle. All recursion of this kind assumes it.
+- For **chains** (families, below) there is no bound for the sum: each proof in a chain adds its own error. The known proofs that a prover *has* all the proofs below work for a fixed depth only. No attack is
+  known that gets easier with the depth, and all systems with chains of any length assume this too.
+
+## Many shards
+
+One fold of all shards grows with their number, and the bus ends it at some point. So a fold can check a **part** of the shards (`fold::part`), and another fold puts the parts together (`fold::whole`).
+
+- A part says: what the proof is about, the digest of the roots of all shards, the random numbers that all shards share, the place of its first shard, the roots of its shards, and the product of their
+  ratios. It takes the first four for granted.
+- The whole makes these itself, from the statement and from all roots, gives each part its place, and checks that the product over all parts and the boundary comes out even. So no part can be of another
+  proof, stand in another's place, or count twice.
+- Where a part begins is a number that it says, not a part of its circuit. So all parts of the same number of shards have one root.
+
+## Proofs that take proofs of their own kind
+
+A run that has another run's proof in it, which has a third one's in it, can go on forever, and no circuit can have its own root in it. So circuits come in **families** (`src/family.rs`): all members have
+tables of the same sizes, and all say first which family they are of, as the root of a tree over the members' roots. A member that takes a proof checks that the proof's circuit is in this tree, and that
+the proof says the same family. Which member it was, only the prover knows.
+
+A last fold, which hides, checks one proof of the family, with the family as a constant. So a checker pins the root of that last fold alone, and what it sees doesn't depend on which member made the proof or
+on how many are below it.
 
 ## A proof inside of a run
 
-`given` (`chronolog_proc.zk_verify`) lets a run use what another proof says. The run's bus gets one more tuple, "this statement was given", which the run's circuit takes and nothing in it pushes. A fold then
-checks the run's proof and the other one, and pushes that tuple if the statement is the other's. A proof with a tuple left over can't be checked by itself, only as a part of such a fold. This is a design; it
-isn't built.
+`given` (`chronolog_proc.zk_verify`) lets a run use what another proof says. **The fold's half** is the family above: a member for a run that took no proof, one for a run that took one, and so on up to a
+few. **The run's half isn't built:** for each call that is answered with 0, the machine pushes one tuple to the bus that nothing in it pulls: a tag, the four words of `image`, and the eight words of
+the journal (the other run's name, then its program's commitment). The rest is as in the statement of today: `given` names the image and the SHA-256 of the journal.
+
+- The run's boundary then has these tuples on the other side. The fold has their words as numbers that the prover says, takes a proof of the family that says the journal, and holds the image against the family.
+  So `image` is the family's name, which a checker of the last fold knows through its root.
+- A proof with a tuple left over isn't a proof for `stated::verify`, whose boundary has none. It only counts in a fold.
+- How many proofs a run took shows in the member, so not in the last fold.
 
 ## Order
 
 1. The check written once over the channels.
 2. The chips, the recorder, and one proof in another.
-3. The shards of a run or of a translation in one proof, hiding, of a fixed class. A fold of folds.
+3. The shards of a run or of a translation in one proof, hiding, of a fixed class. A fold of folds. (A translation waits for the program's lines in pinned columns: they are constants of the boundary today, and each
+   of them would be rows of the fold.)
 4. `given`.
 5. Several runs in one proof.
