@@ -4,6 +4,8 @@
 //! time from the bus and puts the new ones there. A row says where the next instruction is, so there are no jumps, and an instruction's fuel goes into the word that says the time.
 
 pub use chronolog_wasm_lower::program::*;
+use std::sync::LazyLock;
+
 use rand::CryptoRng;
 
 use crate::{
@@ -866,13 +868,12 @@ fn lines() -> Chip {
     c
 }
 
-/// The lines of a program that all know, `per_row` in each row and all of them pinned. The input has a bit for each line of the row: whether the run reads it.
-fn known_lines(per_row: usize) -> Chip {
-    assert!((1..=64).contains(&per_row));
+/// The lines of a program that all know, `PER_ROW` in each row and all of them pinned. The input has a bit for each line of the row: whether the run reads it.
+fn known_lines() -> Chip {
     let mut c = Chip::new("known lines");
     let read = c.input();
     let on = Lin::constant(1);
-    for i in 0..per_row {
+    for i in 0..PER_ROW {
         let line: [Lin; 6] = std::array::from_fn(|_| c.pinned());
         for (push, reads) in [(true, Lin::default()), (false, read.shr(i).shl(63))] {
             let words = line.iter().cloned().chain([reads]).collect();
@@ -882,22 +883,24 @@ fn known_lines(per_row: usize) -> Chip {
     c.finish()
 }
 
-/// How many of them a row has at most, unless there are too few.
-const PER_ROW: usize = 64;
+/// Always the same number, so that the tables of two programs differ in nothing but how many rows they have. Of 256 words this leaves four empty: what is committed to has to be as large as what is
+/// pinned, so with 64 the smallest proofs of a program with 328,000 lines would be twice as large.
+const PER_ROW: usize = 42;
 
 /// The table of a program's known lines: the chip, how many rows it has as a power of two, and what is pinned.
 pub struct KnownLines {
     pub chip: Chip,
     pub log_rows: usize,
     pub pins: Vec<u64>,
+    /// Of what is pinned.
+    pub hash: [u8; 32],
     /// The first line and how many there are, of each module.
     units: Vec<(u32, usize)>,
-    per_row: usize,
 }
 impl KnownLines {
     /// What is pinned, as a power of two of words. The tables beside it have to take as much.
     pub fn log_words(&self) -> usize {
-        (6 * self.per_row).next_power_of_two().ilog2() as usize + self.log_rows
+        (6 * PER_ROW).next_power_of_two().ilog2() as usize + self.log_rows
     }
 
     pub fn new(program: &Program) -> Self {
@@ -911,16 +914,20 @@ impl KnownLines {
         }
         let n = words.len() / 6;
         let log_rows = (n.div_ceil(PER_ROW).next_power_of_two().ilog2() as usize).max(LEAST);
-        let per_row = n.div_ceil(1 << log_rows);
         // What is left over has the last line again: another copy of one is one of the program's as well
         let last = words[words.len() - 6..].to_vec();
         let pins = words.into_iter().chain(last.into_iter().cycle());
+        let pins: Vec<u64> = pins.take(6 * PER_ROW << log_rows).collect();
+        let mut hash = blake3::Hasher::new();
+        pins.iter().for_each(|w| {
+            hash.update(&w.to_le_bytes());
+        });
         Self {
-            chip: known_lines(per_row),
+            chip: known_lines(),
             log_rows,
-            pins: pins.take(6 * per_row << log_rows).collect(),
+            hash: hash.finalize().into(),
+            pins,
             units,
-            per_row,
         }
     }
 
@@ -934,7 +941,7 @@ impl KnownLines {
                 let at = (row[1] as usize).wrapping_sub(*first as usize);
                 if at < *n {
                     let at = before + at;
-                    read[at / self.per_row] |= 1 << (at % self.per_row);
+                    read[at / PER_ROW] |= 1 << (at % PER_ROW);
                 }
                 before += n;
             }
@@ -1073,7 +1080,13 @@ const FAULT: usize = N_CHIPS - 3;
 const TOO_DEEP: usize = N_CHIPS - 2;
 const STOPPED: usize = N_CHIPS - 1;
 
+/// All chips, in the order of a proof's tables. To put them together takes some milliseconds, so that's done once.
 pub fn chips() -> Vec<Chip> {
+    static ALL: LazyLock<Vec<Chip>> = LazyLock::new(all_chips);
+    ALL.clone()
+}
+
+fn all_chips() -> Vec<Chip> {
     let mut out: Vec<Chip> = Class::ALL
         .iter()
         .map(|class| match class {
@@ -1868,6 +1881,8 @@ pub struct Shards<'a> {
     run: &'a Run,
     /// How many rows each chip has in every shard, as a power of two.
     pub sizes: Vec<Option<usize>>,
+    /// Chips that have a second table, by their place, with its rows as a power of two.
+    pub seconds: Vec<(usize, usize)>,
     /// The numbers that each shard pushes and the next one pulls.
     blinds: Vec<[u64; 4]>,
 }
@@ -1876,19 +1891,26 @@ pub struct Shards<'a> {
 pub const LEAST: usize = 3;
 
 /// The most steps that a run can have in tables of these sizes, as powers of two, in so many shards.
-pub fn steps(sizes: &[Option<usize>], shards: usize) -> u64 {
+pub fn steps(sizes: &[Option<usize>], seconds: &[(usize, usize)], shards: usize) -> u64 {
     let step = |k: &usize| {
         *k < Class::ALL.len() || [LOAD_OVER, STORE_OVER, FAULT, TOO_DEEP, STOPPED].contains(k)
     };
-    let rows = sizes.iter().enumerate().filter(|(k, _)| step(k));
-    let rows: u64 = rows.filter_map(|(_, log)| Some(1 << (*log)?)).sum();
+    let firsts = sizes.iter().enumerate().filter_map(|(k, log)| Some((k, (*log)?)));
+    let rows = firsts.chain(seconds.iter().copied()).filter(|(k, _)| step(k));
+    let rows: u64 = rows.map(|(_, log)| 1 << log).sum();
     rows.saturating_mul(shards as u64)
 }
 
-fn words(chips: &[Chip], sizes: &[Option<usize>]) -> usize {
+fn words(chips: &[Chip], sizes: &[Option<usize>], seconds: &[(usize, usize)]) -> usize {
     let each = chips.iter().zip(sizes);
-    each.map(|(c, log)| log.map_or(0, |log| c.n_words() << log))
-        .sum()
+    let firsts: usize = each.map(|(c, log)| log.map_or(0, |log| c.n_words() << log)).sum();
+    let seconds = seconds.iter().map(|(k, log)| chips[*k].n_words() << log);
+    firsts + seconds.sum::<usize>()
+}
+
+/// The smallest table with room for so many rows, as a power of two.
+fn log_room(rows: usize) -> usize {
+    (rows.next_power_of_two().ilog2() as usize).max(LEAST)
 }
 
 impl Shards<'_> {
@@ -1897,16 +1919,52 @@ impl Shards<'_> {
     }
     /// Of the tables of each.
     pub fn words(&self) -> usize {
-        words(&chips(), &self.sizes)
+        words(&chips(), &self.sizes, &self.seconds)
     }
+
+    /// Tables have a power of two of rows, so on average a quarter of each is empty. Where that's too much, some chips get a second table instead of one twice as large: those first where it saves most,
+    /// until it's `enough`. Leaves all as it is if it never is.
+    pub fn fit(&mut self, enough: impl Fn(&Self) -> bool) -> bool {
+        let n = self.count();
+        // What it saves, and the two tables
+        let mut halves: Vec<(usize, usize, [usize; 2])> = vec![];
+        for (k, (chip, log)) in chips().iter().zip(&self.sizes).enumerate() {
+            let Some(log) = *log else { continue };
+            if k == BLIND || log == LEAST || self.seconds.iter().any(|(of, _)| *of == k) {
+                continue;
+            }
+            let rows = (self.run.rows[k].len() / chip.n_inputs).div_ceil(n);
+            let second = log_room(rows.saturating_sub(1 << (log - 1)));
+            if second < log - 1 {
+                let saved = chip.n_words() * ((1 << (log - 1)) - (1 << second));
+                halves.push((saved, k, [log - 1, second]));
+            }
+        }
+        halves.sort_by_key(|h| std::cmp::Reverse(h.0));
+        let before = (self.sizes.clone(), self.seconds.clone());
+        let mut halves = halves.into_iter();
+        while !enough(self) {
+            let Some((_, k, [first, second])) = halves.next() else {
+                (self.sizes, self.seconds) = before;
+                return false;
+            };
+            self.sizes[k] = Some(first);
+            self.seconds.push((k, second));
+            self.seconds.sort();
+        }
+        true
+    }
+
+    /// The tables of a shard: one for each chip that has some, and then the second ones.
     pub fn columns(&self, shard: usize) -> Vec<Columns> {
         let n = self.count();
+        let mut seconds = vec![];
         let parts = chips()
             .into_iter()
             .zip(&self.run.rows)
             .zip(&self.sizes)
             .enumerate();
-        parts
+        let mut all: Vec<_> = parts
             .filter_map(|(k, ((c, rows), log))| {
                 let log = (*log)?;
                 if k == BLIND {
@@ -1917,9 +1975,17 @@ impl Shards<'_> {
                 }
                 let each = rows.len().div_ceil(c.n_inputs).div_ceil(n) * c.n_inputs;
                 let from = (shard * each).min(rows.len());
-                Some(c.fill(&rows[from..(from + each).min(rows.len())], log))
+                let mut rows = &rows[from..(from + each).min(rows.len())];
+                if let Some((_, second)) = self.seconds.iter().find(|(of, _)| *of == k) {
+                    let (first, rest) = rows.split_at(rows.len().min(c.n_inputs << log));
+                    seconds.push(c.fill(rest, *second));
+                    rows = first;
+                }
+                Some(c.fill(rows, log))
             })
-            .collect()
+            .collect();
+        all.extend(seconds);
+        all
     }
 }
 
@@ -1940,28 +2006,37 @@ impl Run {
         Shards {
             run: self,
             sizes,
+            seconds: vec![],
             blinds: (0..if n > 1 { n } else { 0 }).map(blind).collect(),
         }
     }
 
-    /// As few shards as there can be with at most so many words in the tables of each.
-    pub fn shards(&self, most: usize, rng: &mut impl CryptoRng) -> Shards<'_> {
-        let chips = chips();
+    /// As few shards as there can be with at most `most` words in the tables of each, and so that it's `enough`.
+    pub fn shards(
+        &self,
+        most: usize,
+        enough: impl Fn(&Shards) -> bool,
+        rng: &mut impl CryptoRng,
+    ) -> Shards<'_> {
+        let rows = chips().into_iter().zip(&self.rows);
+        let words: usize = rows.map(|(c, r)| c.n_words() * (r.len() / c.n_inputs)).sum();
         // At some point only the smallest tables are left
-        let n = (1..1 << 16)
-            .find(|n| words(&chips, &self.sizes(*n)) <= most)
-            .unwrap_or(1 << 16);
-        self.split(n, rng)
+        for n in words.div_ceil(most.max(1)).max(1)..1 << 16 {
+            let mut shards = self.split(n, rng);
+            if shards.fit(|s| s.words() <= most && enough(s)) {
+                return shards;
+            }
+        }
+        self.split(1 << 16, rng)
     }
 
     /// How many rows each chip has in each of `n` shards, as a power of two.
     fn sizes(&self, n: usize) -> Vec<Option<usize>> {
-        let log = |rows: usize| (rows.next_power_of_two().ilog2() as usize).max(LEAST);
         let rows = self.rows.iter().zip(chips()).enumerate();
         rows.map(|(k, (r, c))| match r.len() / c.n_inputs {
             _ if k == BLIND => (n > 1).then_some(LEAST),
             0 => None,
-            rows => Some(log(rows.div_ceil(n))),
+            rows => Some(log_room(rows.div_ceil(n))),
         })
         .collect()
     }

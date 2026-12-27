@@ -474,7 +474,7 @@ fn every_end_has_a_proof() {
         let known_by = stated::commitment(&program, &secret).unwrap();
         let of = Question {
             salt: [3; 32],
-            ..asked(1000)
+            ..asked(500)
         };
         let proof = stated::prove(&program, Some(&secret), &of, MOST, 1 << 25, rng()).unwrap();
         assert_eq!(proof.run, by_reference(&module, &of).0);
