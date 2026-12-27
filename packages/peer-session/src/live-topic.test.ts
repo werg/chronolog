@@ -394,12 +394,12 @@ describe('a live run on a log', () => {
     port1.close(); port2.close()
   }, 55_000)
 
-  it('a program the worker has by name gets what it needs from the page\'s content, and none of another name runs', async () => {
+  it('a program the worker has by name gets what it needs from the page\'s content and can write its own, and none of another name runs', async () => {
     const { apps } = await gamePage(1), [a] = apps as [LogApplicationSession]
     await accepted(a, { sit: 0 })
     const big = new TextEncoder().encode('big and only read'), hash = await a.cas.put(big, [], 'public'), { port1, port2 } = new MessageChannel()
     let got: Uint8Array | undefined
-    serveLiveTopic(port2, { game: async (args, cas) => { got = (await cas.get(args as string, 'public'))?.bytes; return new Machine() } })
+    serveLiveTopic(port2, { game: async (args, cas) => { got = (await cas.get(args as string, 'public'))?.bytes; await cas.put(new TextEncoder().encode('its own'), [], 'public'); return new Machine() } })
     await expect(openLiveTopic(a, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'other' } })).rejects.toThrow('LIVE_PROGRAM_UNKNOWN:other')
     lives.push(await openLiveTopic(a, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'game', args: hash } }))
     expect(got).toEqual(big)

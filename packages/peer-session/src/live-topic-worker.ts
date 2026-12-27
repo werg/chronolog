@@ -62,7 +62,9 @@ export function serveLiveTopic(port: LivePort, programs: Readonly<Record<string,
   const given = new MemoryBytesStore(), giving = new ContentAddressedStore({ store: given })
   class Asking extends MemoryBytesStore {
     override async get(key: string): Promise<Uint8Array | null> {
-      const here = await super.get(key) ?? await given.get(key), [, part, hash] = /(pub|priv)\/([0-9a-f]{64})$/u.exec(key) ?? []
+      const [, part, hash] = /(pub|priv)\/([0-9a-f]{64})$/u.exec(key) ?? []
+      // What else a store holds is about itself: with the other one's count of its writes it could never write
+      const here = await super.get(key) ?? (hash === undefined ? null : await given.get(key))
       if (here !== null || hash === undefined) return here
       const partition: CasPartition = part === 'pub' ? 'public' : 'private'
       const raw = await content.ask(id => { port.postMessage({ liveContent: hash, partition, id }) }) as Uint8Array | null
