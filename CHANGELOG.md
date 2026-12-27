@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.9.0] - 2026-12-27
+
+### Outer shell
+
 - **Breaking: whoever vouches for a build does it with an ordinary command** ([DERIVATIONS.md](docs/DERIVATIONS.md#claims)). The signed envelope `chronolog-attestation/v1` is gone, with `signClaim`, `verifyClaim`, `claimId`, the pure build cache's signers, and the mirrors' `/derivations` and `/audits`. On `$builders` a member writes `claim`, another `challenge { claim: id, recomputedOutput }`, and verifiers `vote`. A release names a claim that stands in `$builders`. A registry's `attest` is by its author. `vkAttestations` (SP1 builds) is `vkWords`.
 - **Proofs by translated programs can be relied on again.** Memory that a program expects to be zero is written as zero in SP1's guests: before, a dishonest prover could choose what it held. The compiler for SP1 no longer gets rare modules
   wrong, whose functions keep many values at once or pass vectors through calls. A stack that a program's frames don't fit in, and 4 GiB of memory in a RISC Zero jet, are refused. A run that tried to move a directory of the drive says whether there was one (`mountedDrive`). Up to 0.8.0, a device took
