@@ -471,7 +471,8 @@ export function domainOf(state: AuthorityFacts, target: string): string | undefi
 
 /**
  * Whether `author` may grant (or revoke, `revoke: true`) role `role` on `target` to `subject` at
- * `at`: it holds `admit` on the target and every capability of the role there (dominance, §2.5). A
+ * `at`: it holds `admit` on the target and every capability of the role there (dominance, §2.5), each
+ * for as long as it gives it (`untilMs`, absent: without an end). A
  * grant also may not give `anchor` to an unbounded subject, nor only `read` below an inheritance cut
  * in a public domain (a read limit there needs encryption: "Make this private to limit who can read it").
  * Shared by the fold and by UIs that grey out impossible choices.
@@ -479,7 +480,7 @@ export function domainOf(state: AuthorityFacts, target: string): string | undefi
 export function checkGrant(
   state: AuthorityState,
   author: string,
-  grant: { readonly subject: string; readonly role: string; readonly target: string },
+  grant: { readonly subject: string; readonly role: string; readonly target: string; readonly untilMs?: number | undefined },
   at: number,
   options: { readonly revoke?: boolean; readonly lent?: boolean } = {},
 ): GrantVerdict {
@@ -497,6 +498,9 @@ export function checkGrant(
     }
   }
   if (options.revoke === true) return { ok: true }
+  // What is lent ends with what its person has anyway (`lentUntil`)
+  const short = options.lent === true ? undefined : caps.find(cap => rightUntil(state, author, cap, grant.target) < (grant.untilMs ?? NEVER))
+  if (short !== undefined) return { ok: false, code: 'AUTHORITY_UNAUTHORIZED', reason: `granting ${grant.role} needs ${short} on ${grant.target} for as long as it is given` }
   if (caps.includes('anchor') && isUnboundedSubject(grant.subject)) {
     return { ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED', reason: `anchor goes only to keys, accounts and named groups, not ${grant.subject}` }
   }
@@ -514,9 +518,10 @@ export function checkGrant(
 /**
  * The first capability `subject` holds anywhere at `at` that `author` does not hold on the same
  * target, or null when the author dominates it: what revoking a device, banning a principal or
- * adding a member to a group needs (§2.5). `but`: capabilities that don't matter here.
+ * adding a member to a group needs (§2.5). `but`: capabilities that don't matter here. `until`: they are
+ * given on until then, so the author needs each that long too, or as long as the subject has it (else `ends`).
  */
-export function undominated(state: AuthorityState, author: string, subject: string, at: number, but?: ReadonlySet<string> | null): { readonly cap: string; readonly target: string } | null {
+export function undominated(state: AuthorityState, author: string, subject: string, at: number, but?: ReadonlySet<string> | null, until = NOT_HELD): { readonly cap: string; readonly target: string; readonly ends?: true } | null {
   const held = new Map<string, Set<string>>()
   const subjects = subjectsOf(state, subject, at), less = lender(state, actsAs(state, subject)) !== undefined || state.withheld(subject) !== null
   for (const s of subjects) {
@@ -531,6 +536,7 @@ export function undominated(state: AuthorityState, author: string, subject: stri
   for (const target of [...held.keys()].sort()) {
     for (const cap of [...held.get(target)!].sort()) {
       if (!can(state, author, cap, target, at) && (!less || can(state, subject, cap, target, at))) return { cap, target }
+      if (rightUntil(state, author, cap, target) < Math.min(until, rightUntil(state, subject, cap, target))) return { cap, target, ends: true }
     }
   }
   return null

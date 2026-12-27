@@ -180,11 +180,11 @@ differences:
 ### 2.5 Grants
 
 ```
-{ relation: 'grant', subject: 'acct:alice', role: 'writer', target: 'page', until?: <authority ms> }
+{ relation: 'grant', subject: 'acct:alice', role: 'writer', target: 'page', untilMs?: <authority ms> }
 { relation: 'revoke_grant', subject, role, target }
 ```
 
-There is one grant per (subject, role, target). Granting again replaces `until`.
+There is one grant per (subject, role, target). Granting again replaces `untilMs`.
 
 **Dominance.** To grant, change or revoke role `R` on target `T`, the author must hold `admit` on
 `T` and every capability in `R` on `T`. To what works for them (§2.13) somebody grants what they have, without `admit`. Revoking a device or banning a principal is a whole-subject
@@ -194,6 +194,12 @@ what the account holds and what each of its devices holds, since a role mostly s
 group `G` means holding every capability `G` holds (`subject_cap(G, …)`, which is small).
 Invites (`invite` with role, target, `maxUses`, expiry) and join approval follow the same rule
 when they are created.
+
+**Nobody passes on a right for longer than they have it.** Whoever has a role until Friday gives it until Friday at the latest, by a grant, by raising the end of one that
+is there, or by putting somebody into a group: there each right of the group is needed as long as the member has it, so until the group's own end where that comes first. An invitation, an approval with a role,
+a capability added to a role, a key bound to an account that didn't sign in as it, a keyring and a recovery keyring's `read` give without an end, so they take a right that has none. Somebody whose
+rights end can grant with an end first, and then approve who has the role already. A right that comes from another log with `age` ends too, and is only renewed. Taking away, confirming a sign-in, and what somebody
+lends to what works for them (§2.13: it ends with what they have) take no more than holding it now.
 
 **An account the page names has the role named there, and nothing beside it from `@signed-in`.** A grant to `acct:<id>` on the page
 names it. From then on what `@signed-in` is granted *on the page* no longer counts for that account. It goes by the grant, not by the clock:

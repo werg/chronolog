@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { PAGE } from '@chronolog/authority'
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
 import { acceptMessage, joinAttestationMessage, type AuthorityAssertion } from './datalog-authority.js'
@@ -150,6 +150,13 @@ describe('how the authority\'s statements are written', () => {
       }
     }
     for (const relation of ['nothing', '', 'constructor', '__proto__', null, 1]) expect(readStatement(relation, {})).toBeNull()
+  })
+
+  it('reads a limit of fuel whichever module is loaded first', async () => {
+    const [, fields] = sent(writeStatement({ relation: 'settings', topic: 'app', limits: { fuel: 1000 } }))
+    vi.resetModules()
+    await import('./domain-records.js')
+    expect((await import('./authority-relations.js')).readStatement('settings', fields)).toEqual({ relation: 'settings', topic: 'app', limits: { fuel: 1000 } })
   })
 
   it('refuses by name what can\'t be written, before anything is signed', () => {

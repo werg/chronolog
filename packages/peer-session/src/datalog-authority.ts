@@ -67,6 +67,7 @@ import {
   type Vouched,
   namedIn,
   startMinute,
+  rightUntil,
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
@@ -4142,14 +4143,18 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     // Dominance counts only what the author may exercise now: under a quorum, a gated capability
     // is a proposal's (`holds` says so), even for a holder
     const gated = regs.quorum === null ? [] : gatedCaps(regs.quorum)
-    const dominate = (subject: string, what: string, judged: AuthorityState = state, but?: ReadonlySet<string> | null): AuthorityRejected | null => {
-      const missing = undominated(judged, me, subject, at, but)
-      if (missing !== null) return reject(refusal(missing.cap, missing.target), `${what} needs ${missing.cap}${missing.target === PAGE ? '' : ` on ${missing.target}`}, which ${subject} holds`)
+    /** What `subject` holds is taken away, or, with `until`, given on until then (`undominated`). */
+    const dominate = (subject: string, what: string, { judged = state, but, until }: { readonly judged?: AuthorityState; readonly but?: ReadonlySet<string> | null; readonly until?: number | undefined } = {}): AuthorityRejected | null => {
+      const missing = undominated(judged, me, subject, at, but, until)
+      if (missing !== null) return reject(refusal(missing.cap, missing.target), `${what} needs ${missing.cap}${missing.target === PAGE ? '' : ` on ${missing.target}`}${missing.ends ? ' for as long as it is given' : ''}, which ${subject} holds`)
       for (const cap of gated) if (but?.has(cap) !== true && canOn(judged, subject, cap, PAGE, at)) { const r = need(cap, PAGE, what); if (r !== null) return r }
       return null
     }
+    /** What is given with no end takes a right that has none. */
+    const forGood = (cap: string, what: string): AuthorityRejected | null =>
+      need(cap, PAGE, what) ?? (rightUntil(state, me, cap, PAGE) === NEVER ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap} for as long as it is given`))
     /** A grant's dominance verdict, with `admit` and each capability of the role judged by `holds` where they are gated. */
-    const grantable = (grant: { readonly subject: string; readonly role: string; readonly target: string }, what: string, revoke = false): AuthorityRejected | null => {
+    const grantable = (grant: { readonly subject: string; readonly role: string; readonly target: string; readonly untilMs?: number | undefined }, what: string, revoke = false): AuthorityRejected | null => {
       // To what works for them somebody gives what they have themselves, with no right to let people in
       const lending = works(grant.subject)
       const verdict = checkGrant(state, me, grant, at, { revoke, lent: lending })
@@ -4310,15 +4315,17 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           }
           // A new keyring holds what the scope's keyrings hold (`keyring:<scope>` grants): the admitter must dominate them
           if (a.keyringScope !== undefined && scope === undefined) {
-            const undom = dominate(keyringSubject(a.keyringScope), `admitting a keyring for ${a.keyringScope}`)
+            const undom = dominate(keyringSubject(a.keyringScope), `admitting a keyring for ${a.keyringScope}`, { until: NEVER })
             if (undom !== null) return undom
           }
           if (a.accountId !== undefined && a.accountId !== verified) {
             // Whom a host's keyring lets in holds none of what waits for more than a host's word
-            const undom = dominate(`acct:${a.accountId}`, `binding a key to account ${a.accountId}`, state, withheld === null ? null : CONFIRMED_CAPABILITIES)
+            // Where the key signed in as that account, its rights are the sign-in's to give and the admitter confirms it
+            const until = requested === a.accountId ? undefined : NEVER
+            const undom = dominate(`acct:${a.accountId}`, `binding a key to account ${a.accountId}`, { but: withheld === null ? null : CONFIRMED_CAPABILITIES, until })
             if (undom !== null) return undom
             // What the key holds itself goes to all the account's devices, and here the key did not ask for that
-            const theirs = removed ? null : dominate(deviceSubjectOf(a.principalHex), `binding this key to account ${a.accountId}`)
+            const theirs = removed ? null : dominate(deviceSubjectOf(a.principalHex), `binding this key to account ${a.accountId}`, { until })
             if (theirs !== null) return theirs
             if (outranked(author, a.principalHex)) return refuseOutranked(a.principalHex)
           }
@@ -4339,7 +4346,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             // Re-admitted as it was: it keeps its account only when the admitter dominates that
             // account (as binding it anew would need), else it comes back a bare key
             const prior = next.accounts.get(a.principalHex)
-            if (prior !== undefined && undominated(state, me, `acct:${prior}`, at) !== null) next.accounts.delete(a.principalHex)
+            if (prior !== undefined && undominated(state, me, `acct:${prior}`, at, null, NEVER) !== null) next.accounts.delete(a.principalHex)
           }
           if (a.keyringScope !== undefined) {
             next.keyringScopes.set(a.principalHex, a.keyringScope)
@@ -4429,7 +4436,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (held !== undefined && a.role === 'owner' && a.target === PAGE && creatorSubjects.has(subject) && author !== creatorKey && !heir) {
             return reject('AUTHORITY_UNAUTHORIZED', "only the creator changes the creator's owner grant")
           }
-          const refused = grantable({ subject, role: a.role, target: a.target }, `${revoke ? 'revoking' : 'granting'} ${a.role}`, revoke)
+          const refused = grantable({ subject, role: a.role, target: a.target, untilMs: a.relation === 'grant' ? a.untilMs : undefined }, `${revoke ? 'revoking' : 'granting'} ${a.role}`, revoke)
           if (refused !== null) return refused
           if (!revoke && a.target === PAGE) { const taken = naming(a.subject, a.role); if (taken !== null) return taken }
           if (!revoke && subjectKind(a.subject) === 'device' && !/^pid:[0-9a-f]{64}$/u.test(a.subject)) {
@@ -4454,7 +4461,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           }
           // Whoever defines a role holds what it gives: a definition is a grant to everyone who holds it
           for (const cap of a.caps) {
-            const missing = need(cap, PAGE, `a role with ${cap}`)
+            const missing = next.roleDefs.get(a.name)?.caps.includes(cap) ? need(cap, PAGE, `a role with ${cap}`) : forGood(cap, `a role with ${cap}`)
             if (missing !== null) return missing
           }
           next.roleDefs.set(a.name, { name: a.name, label: a.label, caps: [...a.caps].sort() })
@@ -4468,6 +4475,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             if (def === undefined) return reject('AUTHORITY_MALFORMED', `no role ${r}`)
             if (next.isSealed('role', r)) return reject('AUTHORITY_SEALED', `role ${r} is sealed`)
             if (!def.caps.includes(a.name)) {
+              const short = forGood('govern', `giving ${a.name} to ${r}`)
+              if (short !== null) return short
               next.roleDefs.set(r, { ...def, caps: [...def.caps, a.name].sort() })
             }
           }
@@ -4475,7 +4484,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           break
         }
         case 'group_member': {
-          const refused = need('admit', PAGE, 'changing a group') ?? dominate(a.group, `changing ${a.group}`)
+          const refused = need('admit', PAGE, 'changing a group') ?? dominate(a.group, `changing ${a.group}`, { until: a.remove === true ? undefined : a.untilMs ?? NEVER })
           if (refused !== null) return refused
           if (governSealed()) return reject('AUTHORITY_SEALED', 'the authority is sealed')
           const member = holderOf(a.member)
@@ -4552,13 +4561,13 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (role === undefined && request.accountId === undefined && request.seats === undefined) return reject('AUTHORITY_MALFORMED', 'approving a key that signed in as no account names a role')
           let refused = need('admit', PAGE, 'approving a join')
           // What it inherits through its account, and the role it is granted, are the approver's to give
-          if (refused === null && request.accountId !== undefined) refused = dominate(`acct:${request.accountId}`, `letting in a device of ${request.accountId}`, state, withheld === null ? null : CONFIRMED_CAPABILITIES)
+          if (refused === null && request.accountId !== undefined) refused = dominate(`acct:${request.accountId}`, `letting in a device of ${request.accountId}`, { but: withheld === null ? null : CONFIRMED_CAPABILITIES })
           if (refused === null && role !== undefined) refused = grantable({ subject, role, target: PAGE }, `approving a join as ${role}`) ?? naming(subject, role)
           for (const { group } of request.seats ?? []) {
             refused ??= dominate(group, `letting in somebody of ${group}`)
           }
           for (const id of lost) refused ??= mayPutOut(id) ?? dominate(deviceSubjectOf(id), 'giving a new device what the lost one had')
-          for (const [set] of held) { const grant = directGrant(set); if (grant !== null) refused ??= grantable({ subject, ...grant }, `giving a new device the role ${grant.role} of the lost one`) }
+          for (const [set] of held) { const grant = directGrant(set); if (grant !== null) refused ??= grantable({ subject, ...grant, untilMs: at }, `giving a new device the role ${grant.role} of the lost one`) }
           if (refused !== null) return refused
           if (asks) break
           next.joinRequests.delete(a.principalHex)
@@ -4983,7 +4992,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             // Lifting one is judged as if it were lifted already (a banned principal acts as nothing)
             const judged: AuthorityState = a.banned ? state : { ...state, isBanned: s => s !== a.subject && state.isBanned(s) }
             for (const s of new Set([a.subject, ...devices.map(deviceSubjectOf)])) {
-              const undom = dominate(s, `${a.banned ? 'banning' : 'lifting the ban on'} ${a.subject}`, judged)
+              const undom = dominate(s, `${a.banned ? 'banning' : 'lifting the ban on'} ${a.subject}`, { judged })
               if (undom !== null) return undom
             }
           }
@@ -5108,7 +5117,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           break
         }
         case 'guardians': {
-          const refused = governs('setting recovery guardians')
+          // The keyring reads for good
+          const refused = governs('setting recovery guardians') ?? (a.guardians === null ? null : forGood('read', 'setting recovery guardians'))
           if (refused !== null) return refused
           const old = next.guardians
           // The previous keyring leaves as a removed device does (its groups need a new epoch), its requests with it
@@ -5296,7 +5306,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (!same) {
             // Whoever the other log has in its audiences gets what is granted to them here already
             for (const { subject } of next.grants.values()) if (fromOf(subject)?.source === a.name) {
-              const undom = dominate(subject, `pointing ${a.name} at another log`)
+              const undom = dominate(subject, `pointing ${a.name} at another log`, { until: NEVER })
               if (undom !== null) return undom
             }
             leaveSource(a.name)

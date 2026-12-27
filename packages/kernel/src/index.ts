@@ -15,7 +15,7 @@ export { EntryHistory, type FoldedEntry, partOutcome, type PartOutcome } from '.
 export { markName, markPath, OnceMarks, type MarkChange, type OnceMark, type StoredMarks } from './once-marks.js'
 export { TopicTree, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeMerged, type TreeState } from './topic-tree.js'
 export { loadedTopic, residentValue, TopicPage, TopicPageMiss, TopicState } from './topic-state.js'
-export { lazyRecord, readSoFar, topicSource, topicView, type TopicSource } from './topic-view.js'
+export { lazyRecord, readSoFar, topicSource, topicView, withEntry, type TopicSource } from './topic-view.js'
 export * from './compute-pool.js'
 export * from './compute-tasks.js'
 export * from './worker-jets.js'
