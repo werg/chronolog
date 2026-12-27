@@ -12,6 +12,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   equal starts are one run, on one device and between devices. A program that looks at either while it starts runs again with the real ones.
 - **Breaking: the steps of a process take `elapsedMs`**, the time since it started, for its monotonic clock and its waits. A step from a checkpoint without it
   stops at the first of these (`WASI_PROC_V3_ELAPSED_REQUIRED`). `CLOCK_MONOTONIC` begins at 0. `LiveStepOptions` has `elapsedMs` as well.
+- What was written just before `close()` reaches the service also when it is slow. Only claims were waited for.
+- A guest's command and the claim of its run may reach the service in one request. It refused the claim, and the guest's session showed `UNAUTHORIZED` from then on.
 
 ### On-log modules
 

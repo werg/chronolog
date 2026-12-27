@@ -480,6 +480,43 @@ describe('who decides derivations: the decide capability', () => {
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
 
+  it('a guest\'s command and their claim of its run go out together', async context => {
+    const { app, genesis, host } = await setup(context)
+    await app.defineRole('poster', { label: 'Can post', caps: ['read', 'write'] })
+    for (const topic of ['process', 'publication']) await app.grant({ subject: ANYONE, role: 'poster', target: `topic:${topic}` })
+    await app.defineRole('decider', { label: 'Decides derivations', caps: ['decide'] })
+    await app.grant({ subject: ANYONE, role: 'decider' })
+    await app.sync()
+
+    let away = false
+    const link = new Proxy(host, { get(target, key) {
+      const value = Reflect.get(target, key, target) as unknown
+      if (key === 'submitEntries' && away) return () => Promise.reject(new Error('offline'))
+      return typeof value === 'function' ? value.bind(target) as unknown : value
+    } })
+    const guest = await LogApplicationSession.open({
+      genesis, identity: createLogIdentity(), host: link, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' } },
+    })
+    context.onTestFinished(() => guest.close())
+    await guest.sync()
+    away = true
+    const theirs = await guest.submit({ operationId: 'guest-cmd', updates: updates('from guest') })
+    await theirs.materialized()
+    expect(await guest.session.publishAttestations()).toBe(1)
+    expect(guest.session.pendingCount).toBe(2)
+    away = false
+    await guest.sync()
+    expect(guest.status.syncError).toBeNull()
+    await app.sync()
+    expect(isJoined(app.session.authority!.latest().registers, guest.id)).toBe(false)
+    expect(claimsAbout(app.session, '/', theirs.id)).toHaveLength(1)
+
+    // Another guest claims nothing for them
+    const { claimNote } = await import('@chronolog/derivations'), other = createLogIdentity()
+    const claim = claimNote({ kind: 'execution', derivationHash: '11'.repeat(32), outputRoot: `cas:sha256-${'22'.repeat(32)}`, runtime: 'wasi-proc-v3', context: { reads: `cas:sha256-${'33'.repeat(32)}`, of: theirs.id } })
+    expect(await handIn(host, genesis.logId, { domain: '/', ...written(other, { logId: genesis.logId, domain: '/', at: Date.now(), notes: [claim] }) })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+  }, 30_000)
+
   it('a visitor joined under a role with decide attests; once the role loses decide, replicas no longer take its claim, as ingress would not', async context => {
     // The owner claims nothing in so short a time: only the visitor's claims can settle a claims-only replica
     const { app, genesis, host, descriptor } = await setup(context)

@@ -7476,7 +7476,7 @@ export class LogApplicationSession {
     // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
     const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)
     // The last one there claims now, not once the time for that has come. Who is there it knows only until it leaves
-    const claims = await this.session.publishAttestations({ leaving: true }).catch(() => 0)
+    await this.session.publishAttestations({ leaving: true }).catch(() => 0)
     // Tell the others this device left (bounded: a closing page does not wait on the network)
     const leaving = this.#signalEngine?.presence.leave()
     if (leaving !== undefined) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 500))])
@@ -7490,7 +7490,7 @@ export class LogApplicationSession {
     this.#sqlJoinCache?.close()
     for (const { stop } of [...this.#beside.values()]) stop()
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
-    if (claims > 0 && this.session.online && !this.#needsBoot && this.#retryAt <= Date.now()) await this.session.publishPending().catch(() => undefined)
+    if (this.session.pendingCount > 0 && this.session.online && !this.#needsBoot && this.#retryAt <= Date.now()) await this.session.publishPending().catch(() => undefined)
     clearTimeout(patience)
     await this.#checkpointRun
     this.#unsubscribe()

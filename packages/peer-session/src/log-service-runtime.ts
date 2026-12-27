@@ -2556,7 +2556,7 @@ export class LogService {
    * admission since does not: its author is a member there, so no guest, yet its write, on its way
    * when the admission folded, was a guest's at its time.
    */
-  async #guestOf(log: HostLogState, registers: AuthorityRegisters, domain: string, entry: LogEntry): Promise<{ readonly account: string | null; readonly joins?: unknown } | undefined> {
+  async #guestOf(log: HostLogState, registers: AuthorityRegisters, domain: string, entry: LogEntry, batch: ReadonlyMap<string, PendingEntry>): Promise<{ readonly account: string | null; readonly joins?: unknown } | undefined> {
     if (!opensWrites(registers)) return undefined
     const genesis = authorityGenesisOf(log.genesis), authorHex = entry.by, account = credentialOf(entry)?.accountId
     const admittedSince = !isJoined(registers, authorHex) && isJoined(log.authority, authorHex) &&
@@ -2576,11 +2576,12 @@ export class LogService {
     if (claims.length > 0 && !claimsDecided(log, entry)) return undefined
     if (standing === undefined && claims.length > 0) {
       // Claims that a guest makes after its command: each has to name an entry
-      // of commands that this same guest wrote here
+      // of commands that this same guest wrote here, or gives before it in the same request (`batch`)
       for (const { context } of claims) {
         const of = (context as { readonly of?: unknown } | null)?.of
-        const prior = typeof of === 'string' && /^[0-9a-f]{64}$/u.test(of) ? (await this.#storedCopy(log.genesis.logId, domain, of))?.entry : undefined
-        const said = prior === undefined ? null : readEntry(decodeEntry(prior))
+        if (typeof of !== 'string' || !/^[0-9a-f]{64}$/u.test(of)) return undefined
+        const beside = batch.get(of), prior = beside === undefined ? (await this.#storedCopy(log.genesis.logId, domain, of))?.entry : undefined
+        const said = beside !== undefined ? beside.said : prior === undefined ? null : readEntry(decodeEntry(prior))
         if (said === null || said.by !== authorHex || commandTopics(said).length === 0) return undefined
       }
       standing = guestContentStanding(genesis, log.authority, authorHex, credentialOf(entry), this.#now())
@@ -2722,7 +2723,7 @@ export class LogService {
           continue
         }
         if (free && writer.entry === said) { unjudged = true; continue }
-        const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry) : undefined
+        const standing = writer.entry !== null ? await this.#guestOf(log, registers, domain, writer.entry, batch) : undefined
         if (standing === undefined && await isNamed()) continue
         if (standing === undefined) return refuse('UNAUTHORIZED', `Principal ${writer.by.slice(0, 12)} lacks write capability`)
         if (standing.joins === undefined) guest = standing

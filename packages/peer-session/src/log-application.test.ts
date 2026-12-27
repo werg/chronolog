@@ -51,6 +51,27 @@ const rowsOf = async (app: LogApplicationSession) =>
   (await app.query<{ rows: { id: string }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })).rows.map(r => r.id)
 
 describe('the application session over a log service', () => {
+  it('a write still on its way when the page closes reaches the others', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
+    const genesis = await createLog(host, { creator: identity })
+    const slow = new Proxy(host, { get(target, key) {
+      const value = Reflect.get(target, key, target) as unknown
+      if (typeof value !== 'function') return value
+      if (key !== 'submitEntries') return value.bind(target)
+      return async (...args: unknown[]) => { await new Promise(resolve => setTimeout(resolve, 300)); return await (value as (...a: unknown[]) => unknown).apply(target, args) }
+    } })
+    const app = await LogApplicationSession.open({ host: slow, genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce: (state, tx) => ({ ok: true, state: [...state, tx.payload] }), query: state => state }'), [], 'public')}`
+    expect(await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).toMatchObject({ ok: true })
+    await app.sync()
+    for (const n of [1, 2]) await (await app.submit({ updates: [{ topic: 'notes', input: { n } }] })).materialized()
+    await app.close()
+    const other = await LogApplicationSession.open({ host, genesis, identity: createLogIdentity(), store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await other.sync()
+    expect((await other.query<unknown[]>('notes', null))).toHaveLength(2)
+    await other.close()
+  })
+
   it('uses complete boot pages once and still asks for every domain on explicit sync, in one request', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
