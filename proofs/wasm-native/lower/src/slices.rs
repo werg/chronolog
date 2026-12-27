@@ -11,7 +11,7 @@ use wasmparser::ValType;
 /// When there is so much fuel in the time, a slice is over.
 pub const FULL: u64 = 1 << (63 - FUEL_BIT);
 /// [`Border::Why`] of a program that stands at one of its stops, with its innermost frame written down.
-pub const SAVED: u64 = 8;
+pub const SAVED: u64 = 6;
 
 /// Words of the border, after those for a call. Where to write a frame or the globals; how long the frame is, how much deeper than its caller's, and the line that it goes back to. And where to read them
 /// from, or to how many pages the memory is to grow.
@@ -199,7 +199,9 @@ impl Fun {
             Some(step) => {
                 let line = self.reg();
                 self.i(I::Line(line, on));
-                self.i(I::Put(R(line), Far::Frame(step, RETURN, false)));
+                // As a call leaves it there, with its module
+                let line = self.alu(Alu::Or, true, R(line), K(GUEST_LINES));
+                self.i(I::Put(line, Far::Frame(step, RETURN, false)));
                 self.end(End::Settle);
             }
         }
@@ -240,7 +242,7 @@ impl Lower<'_> {
         };
         part(&mut g, Mark::Begin);
         g.i(I::Put(
-            K(1),
+            K(GUEST_LINES | 1),
             Far::Frame(self.step(start), RETURN, false),
         ));
         g.end(End::Settle);
@@ -391,7 +393,7 @@ fn about(site: &Site) -> u64 {
 impl Fun {
     /// Whoever goes on after a stop reads only what the frame had.
     pub(super) fn frames_are_whole(&mut self) -> Result<(), String> {
-        let live = self.live();
+        let live = self.live()?;
         let reads = |b: Block| {
             let (live, start) = (&live, live.start(b));
             live.among
@@ -443,7 +445,7 @@ impl Out {
         self.put(Class::Put, BRIDGE, 0, 0, border(at_border::STEP));
         self.settle();
         self.marks.push((Mark::BridgeLoad(f), self.here()));
-        self.put(Class::Li, 0, BRIDGE, 0, [back as u64, 0, 0]);
+        self.put(Class::Li, 0, BRIDGE, 0, [GUEST_LINES | back as u64, 0, 0]);
         self.put(Class::Put, BRIDGE, 0, 0, slot(step));
         self.settle();
     }
@@ -451,5 +453,5 @@ impl Out {
 
 /// Lowers a program whose runs can be cut into slices, where the runtime has these stops.
 pub fn unit_of_slices(m: &CompiledModule, stops: &Stops) -> Result<Unit, String> {
-    super::build(m, Role::Run, BRIDGE, At::default(), Some(Slices::new(m, stops)?))
+    super::build(m, None, Role::Run, BRIDGE, 1, Some(Slices::new(m, stops)?))
 }

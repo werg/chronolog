@@ -9,15 +9,17 @@
 use crate::abi::{CompileStats, ImportFunc, SlotHeader, TargetArch, TrapKind, SLOT_ABI_VERSION, SLOT_MAGIC};
 use crate::ir::*;
 use crate::simd::simd_fuel_weight;
+use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use chronolog_wasi_proof_core::stops::Asks;
-use chronolog_wasi_proof_core::admission;
+use chronolog_wasi_proof_core::{admission, dylink};
 use chronolog_wasi_proof_core::cas::blob_dag_hash;
 use chronolog_wasi_proof_core::host::Stop;
-use chronolog_wasi_proof_core::meter::{frame_weight, WASM_STRETCH_OVERRUN};
+use chronolog_wasi_proof_core::dylink::{SideModule, Unloadable};
+use chronolog_wasi_proof_core::meter::{self, frame_weight, LinkingMode, Rejected, WASM_STRETCH_OVERRUN};
 use wasmparser::{
     BlockType, CompositeInnerType, ConstExpr as WpConstExpr, DataKind, ElementItems, ElementKind,
     ExternalKind, Operator, Parser, Payload, TypeRef, ValType as WpValType,
@@ -60,6 +62,8 @@ fn eval_const_expr_ast(expr: WpConstExpr<'_>, globals: &[GlobalDef]) -> Result<C
                 let (b, a) = (operand(stack.pop(), globals), operand(stack.pop(), globals));
                 match (&other, a, b) {
                     (Operator::I32Add, Some(ConstExpr::I32(a)), Some(ConstExpr::I32(b))) => ConstExpr::I32(a.wrapping_add(b)),
+                    (Operator::I32Add, Some(ConstExpr::Plus(g, a)), Some(ConstExpr::I32(b))) | (Operator::I32Add, Some(ConstExpr::I32(a)), Some(ConstExpr::Plus(g, b))) => ConstExpr::Plus(g, a.wrapping_add(b)),
+                    (Operator::I32Sub, Some(ConstExpr::Plus(g, a)), Some(ConstExpr::I32(b))) => ConstExpr::Plus(g, a.wrapping_sub(b)),
                     (Operator::I32Sub, Some(ConstExpr::I32(a)), Some(ConstExpr::I32(b))) => ConstExpr::I32(a.wrapping_sub(b)),
                     (Operator::I32Mul, Some(ConstExpr::I32(a)), Some(ConstExpr::I32(b))) => ConstExpr::I32(a.wrapping_mul(b)),
                     (Operator::I64Add, Some(ConstExpr::I64(a)), Some(ConstExpr::I64(b))) => ConstExpr::I64(a.wrapping_add(b)),
@@ -77,7 +81,10 @@ fn eval_const_expr_ast(expr: WpConstExpr<'_>, globals: &[GlobalDef]) -> Result<C
 /// What a number in a sum is: itself, or what the global before it holds.
 fn operand(value: Option<ConstExpr>, globals: &[GlobalDef]) -> Option<ConstExpr> {
     match value? {
-        ConstExpr::GlobalGet(index) => operand(Some(globals.get(index as usize)?.init.clone()), globals),
+        ConstExpr::GlobalGet(index) => match &globals.get(index as usize)?.init {
+            ConstExpr::GlobalGet(itself) if *itself == index => Some(ConstExpr::Plus(index, 0)),
+            before => operand(Some(before.clone()), globals),
+        },
         value => Some(value),
     }
 }
@@ -89,9 +96,54 @@ fn operand(value: Option<ConstExpr>, globals: &[GlobalDef]) -> Option<ConstExpr>
 pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: TargetArch) -> Result<CompiledModule, Stop> {
     let admitted = admission::admit(bytes, max_memory_bytes)?;
     let asks = admission::asks(bytes, admitted.dynamic, child);
-    let whole = asks.is_none();
-    let asks = asks.unwrap_or_default();
-    let module_hash = blob_dag_hash(bytes);
+    let part = Part { whole: asks.is_none(), segments_fit: admitted.segments_fit, dynamic: admitted.dynamic, library: false };
+    translate(bytes, blob_dag_hash(bytes), max_memory_bytes, asks.unwrap_or_default(), part, target)
+}
+
+/// Why there is no library.
+#[derive(Debug, Clone)]
+pub enum NoLibrary {
+    /// `dlopen` says so, behind the file's name.
+    Refused(String),
+    /// It says so too, but only once every name is found that the library wants (`dylink::Unloadable::Refused`).
+    Unbuilt(Box<SideModule>, String),
+    /// The runtime may have it, or refuse it in other words: such a run has no result here.
+    Unlike(String),
+}
+/// A module that a program can load, as the linker sees it, and its functions.
+#[derive(Debug, Clone)]
+pub struct CompiledLibrary {
+    pub side: SideModule,
+    pub module: CompiledModule,
+}
+
+/// The same for a library. `exceptions`: whether the program has the global by which functions say that they threw, as `lower_side` wants it.
+pub fn compile_library(bytes: &[u8], max_memory_bytes: u64, exceptions: bool, target: TargetArch) -> Result<CompiledLibrary, NoLibrary> {
+    let side = dylink::parse_side_module(bytes).map_err(NoLibrary::Refused)?;
+    let unlike = |Rejected(why)| NoLibrary::Unlike(why.to_string());
+    let plain = &match dylink::lower_side(&side.prepared, exceptions) {
+        Ok(plain) => plain,
+        Err(Unloadable::Refused(why)) => return Err(NoLibrary::Unbuilt(Box::new(side), why)),
+        Err(Unloadable::Unlike(why)) => return Err(NoLibrary::Unlike(why)),
+    };
+    let metered = meter::instrument_with(plain, max_memory_bytes, LinkingMode::Side, meter::validate).map_err(unlike)?;
+    let stop = |stop: Stop| NoLibrary::Unlike(format!("{stop:?}"));
+    admission::check_side_limits(&metered.bytes).map_err(stop)?;
+    let asks = chronolog_wasi_proof_core::stops::asks(plain, LinkingMode::Side).map_err(NoLibrary::Unlike)?;
+    let part = Part { whole: false, segments_fit: true, dynamic: false, library: true };
+    let module = translate(plain, blob_dag_hash(bytes), max_memory_bytes, asks, part, target).map_err(stop)?;
+    Ok(CompiledLibrary { side, module })
+}
+
+/// What was found out about a module before.
+struct Part {
+    whole: bool,
+    segments_fit: bool,
+    dynamic: bool,
+    library: bool,
+}
+
+fn translate(bytes: &[u8], module_hash: [u8; 32], max_memory_bytes: u64, asks: Vec<Asks>, part: Part, target: TargetArch) -> Result<CompiledModule, Stop> {
     let clamp_pages = (max_memory_bytes / 65_536) as u32;
 
     let mut types: Vec<FuncSig> = Vec::new();
@@ -100,6 +152,8 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
     let mut tables: Vec<TableDef> = Vec::new();
     let mut memory: Option<MemoryDef> = None;
     let mut globals: Vec<GlobalDef> = Vec::new();
+    let mut imported_globals: Vec<(String, String)> = Vec::new();
+    let mut exports: Vec<ExportDef> = Vec::new();
     let mut elements: Vec<ElemSegment> = Vec::new();
     let mut data_segments: Vec<DataSegment> = Vec::new();
     let mut start_func: Option<u32> = None;
@@ -147,6 +201,16 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
                             });
                             func_type_indices.push(type_idx);
                         }
+                        // A library has the memory and the table of the program that loads it
+                        TypeRef::Global(of) if part.library => {
+                            let itself = globals.len() as u32;
+                            globals.push(GlobalDef { ty: map_val_type(of.content_type)?, mutable: of.mutable, init: ConstExpr::GlobalGet(itself) });
+                            imported_globals.push((imp.module.to_string(), imp.name.to_string()));
+                        }
+                        TypeRef::Table(of) if part.library => {
+                            tables.push(TableDef { elem_ty: map_val_type(WpValType::Ref(of.element_type))?, initial: 0, maximum: None });
+                        }
+                        TypeRef::Memory(_) if part.library => memory = Some(MemoryDef { initial_pages: 0, max_pages: clamp_pages }),
                         _ => return Err(Stop::Fault(format!("LinkError: non-function import {}.{}", imp.module, imp.name))),
                     }
                 }
@@ -187,6 +251,9 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
             Payload::ExportSection(reader) => {
                 for e in reader {
                     let e = e.map_err(|e| Stop::Fault(format!("EXPORT_SEC: {e}")))?;
+                    if matches!(e.kind, ExternalKind::Func | ExternalKind::Global) {
+                        exports.push(ExportDef { name: e.name.to_string(), function: e.kind == ExternalKind::Func, index: e.index });
+                    }
                     if e.name == "_start" && e.kind == ExternalKind::Func {
                         start_func = Some(e.index);
                     } else if e.name == "memory" && e.kind == ExternalKind::Memory {
@@ -250,6 +317,8 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
         }
     }
 
+    exports.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+
     let (has_memory, memory_min_pages, memory_max_pages) = match &memory {
         Some(m) => (true, m.initial_pages, m.max_pages),
         None => (false, 0, 0),
@@ -265,13 +334,13 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
         has_memory,
         has_memory_export,
         start_func,
-        linker_table: table_export.filter(|_| admitted.dynamic).and_then(|t| tables.get(t as usize)).map(|t| t.initial),
+        linker_table: table_export.filter(|_| part.dynamic).and_then(|t| tables.get(t as usize)).map(|t| t.initial),
         num_imports: imports.len() as u32,
         num_defined_funcs: funcs.len() as u32,
         num_globals: globals.len() as u32,
         num_tables: tables.len() as u32,
-        segments_fit: admitted.segments_fit,
-        whole,
+        segments_fit: part.segments_fit,
+        whole: part.whole,
         imports_fork,
     };
 
@@ -282,6 +351,8 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
         func_type_indices,
         funcs,
         globals,
+        imported_globals,
+        exports,
         tables,
         elements,
         data_segments,

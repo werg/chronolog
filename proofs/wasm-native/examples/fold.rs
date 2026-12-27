@@ -1,19 +1,20 @@
 //! `fold <case>` (proofs/wasi/fixtures/cases.json): a run of a hidden program, its proof out in the open, and a proof of that proof. `INNER` and `OUTER` are the rates (as powers of a half), `WORDS` how much a shard
-//! commits to at most (as a power of two), `HIDING=1` has the outer proof hide, `DRY=1` only says what the check comes to, `SAVE` is a folder for what `check_fold` reads.
+//! commits to at most (as a power of two), `HIDING=1` has the outer proof hide, `DRY=1` only says what the check comes to.
 //! `PARTS` is how many shards a fold checks at most (a power of two): with more, there is a fold for each such part, and one of these folds. `MID` is the rate of those.
 
-use std::{path::Path, time::Instant};
+#[path = "../tests/asked/mod.rs"]
+mod asked;
 
+use std::time::Instant;
+
+use asked::case;
 use binius_verifier::config::B128;
-use chronolog_run_statement as statement;
-use chronolog_wasi_proof_core::request;
 use chronolog_wasm_native::{
     fold::{self, Fold, Part, Program},
     record::{Tape, record},
-    stated::{self, Question},
+    stated,
 };
 use rand::rng;
-use serde_json::Value;
 
 fn env(name: &str, or: usize) -> usize {
     std::env::var(name).map_or(or, |v| v.parse().expect("a number"))
@@ -30,29 +31,6 @@ fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// A case of the other provers' tests: its module, and what it is asked.
-fn case(name: &str) -> (Vec<u8>, Question) {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
-    let cases: Value =
-        serde_json::from_slice(&std::fs::read(fixtures.join("cases.json")).unwrap()).unwrap();
-    let mut cases = cases.as_array().unwrap().iter();
-    let input = &cases.find(|c| c["name"] == name).unwrap()["input"];
-    let (asked, module) = request::read(&input.to_string(), &fixtures).unwrap();
-    let all = asked.env_list();
-    let variables: Vec<_> = all.iter().filter_map(|v| v.split_once('=')).collect();
-    let time = asked.time_ms as u64;
-    let of = Question {
-        salt: asked.salt,
-        args: asked.args.into_iter().map(String::into_bytes).collect(),
-        input: asked.stdin,
-        environment: statement::environment(time, &asked.intent_id, &variables)
-            .unwrap(),
-        place: b"a log, a topic".to_vec(),
-        max_fuel: asked.max_fuel,
-        max_memory: asked.max_memory_bytes,
-    };
-    (module, of)
-}
 fn numbers(tape: &Tape) -> Vec<B128> {
     tape.public.iter().map(|c| tape.values[*c as usize]).collect()
 }
@@ -70,12 +48,14 @@ fn main() {
     });
     let sizes: Vec<usize> = proof.iter().map(Vec::len).collect();
     println!("{} shards of {} words, {sizes:?} bytes", proof.len(), system.committed_words());
+    // After the shards there may be their work
+    let n_shards = proof.len() - (system.soundness.work > 0) as usize;
     timed("their check", || system.verify(&[], &boundary, &proof).unwrap());
     let statement = || stated::named(&name, &known_by);
     let at_once = env("PARTS", 64);
-    let parts: Vec<(usize, usize)> = (0..proof.len())
+    let parts: Vec<(usize, usize)> = (0..n_shards)
         .step_by(at_once)
-        .map(|at| (at, at_once.min(proof.len() - at)))
+        .map(|at| (at, at_once.min(n_shards - at)))
         .collect();
     let mut folds: Vec<(usize, Fold)> = vec![];
     let mut proofs = vec![];
@@ -118,7 +98,8 @@ fn main() {
                 shards: *n,
                 proof: real.then(|| (&proofs[i].0[..], &proofs[i].1[..])),
             });
-            fold::whole(&system, &statement(), &parts.collect::<Vec<_>>())
+            let work = proof.get(n_shards).map_or(&[][..], |work| work);
+            fold::whole(&system, None, &statement(), &parts.collect::<Vec<_>>(), real.then_some(work))
         });
         out.unwrap();
         tape
@@ -141,19 +122,4 @@ fn main() {
     let outer = timed("outer proof", || fold.prove(&real, rng()).unwrap());
     println!("{} bytes", outer.len());
     timed("its check", || fold.verify(&numbers(&real), &outer).unwrap());
-    if let Some(dir) = std::env::var_os("SAVE") {
-        let dir = Path::new(&dir);
-        std::fs::create_dir_all(dir).unwrap();
-        let numbers: Vec<u8> = numbers(&real).iter().flat_map(|n| u128::from(*n).to_le_bytes()).collect();
-        let about = [outer_rate as u8, hiding as u8];
-        for (name, bytes) in [
-            ("form", fold.program.form().bytes()),
-            ("root", fold.root().to_vec()),
-            ("numbers", numbers),
-            ("proof", outer),
-            ("about", about.to_vec()),
-        ] {
-            std::fs::write(dir.join(name), bytes).unwrap();
-        }
-    }
 }

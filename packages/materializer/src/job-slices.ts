@@ -1,13 +1,16 @@
 /**
  * Slices of a long job that were proved (docs/WASM_NATIVE_JOBS.md): what a device makes of them without running anything. For now of one process without files, which has nothing open but its streams.
- * `proofs/wasm-native/src/slices.rs` gives the same names. Nothing here says whether a slice is true: `holds` has to, for a name that is made here from the state that the device already has.
+ * `proofs/wasm-native/src/slices.rs` gives the same names. Whether a slice is true, `holds` says (`slicesHold`), for a name that is made here from the state that the device already has.
  */
 import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, runFuel, sha256Sync, type SLICE_ENDS, SLICE_RULES, sliceOutcome, type StatedRun, stateRun, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { type CasPartition, casRef, computeCasHash, type ContentAddressedStore, parseCasRef, readBlobDag, tryDecodeMerklePageManifest } from '@chronolog/records'
+import { type ModuleRoots, moduleRoots } from './module-roots.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { WASM_MERKLE_CHECKPOINT_FORMAT } from './wasm-checkpoint-parts.js'
 import { KEPT_STDIO_BYTES, putCheckpoint, type StoredMerkleCheckpoint } from './wasi-proc-v3-quantum.js'
+import { verifyWasiProcessReceipt } from './wasi-process-proof.js'
+import { FuelMeter } from './wasm-sandbox.js'
 import { stableJson, type WasiProcessInvocation, wasiProcessQuestion } from './wasi-process-statement.js'
 
 const NONE = new Uint8Array()
@@ -123,6 +126,19 @@ export async function followJobSlices(job: SlicedJob, from: JobState | null, sli
     ;({ state } = next)
   }
   return state
+}
+
+/** `holds` for slices of which each has a proof of its own, in this order. All go by one root of the job's module. */
+export function slicesHold(cas: ContentAddressedStore, job: SlicedJob, proofs: readonly Uint8Array[], options: { readonly roots?: ModuleRoots; readonly fuel?: FuelMeter } = {}): (run: Uint8Array, index: number) => Promise<void> {
+  const { fuel = new FuelMeter(8_000_000 * Math.max(1, proofs.length)) } = options
+  let roots: Promise<Uint8Array> | undefined
+  return async (run, index) => {
+    const receipt = proofs[index]
+    // `With::Slice` in proofs/wasm-native/checker/src/wire.rs. Its name has rules of its own, too, so that nobody takes the last slice of a job for a whole run
+    if (receipt?.[15] !== 6) return no('PROOF')
+    roots ??= moduleRoots(cas, [{ module: job.module }], 3, { ...options, fuel })
+    await verifyWasiProcessReceipt({ receipt, journal: run, roots: await roots }, { profile: 'wasm-native/v1', fuel })
+  }
 }
 
 /** Saves a state as the runtime does, to the byte: a device that ran the slice has the same checkpoint. The memory's pages aren't stored here, only what they are named by. */

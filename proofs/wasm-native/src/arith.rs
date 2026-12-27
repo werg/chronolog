@@ -61,7 +61,7 @@ pub struct Known<'a, E> {
 
 impl<'a, E> Known<'a, E> {
     /// With every value in the open.
-    pub fn open(self, value: impl Fn(&E) -> Option<B128>) -> Option<Known<'a, B128>> {
+    pub fn open<T>(self, value: impl Fn(&E) -> Option<T>) -> Option<Known<'a, T>> {
         let all = |v: Vec<E>| v.iter().map(&value).collect::<Option<Vec<_>>>();
         Some(Known {
             wiring: WiringEvalClaim {

@@ -6,6 +6,7 @@
 //! `HostAbi` call, and can be executed directly by `exec.rs` for bit-exact differential testing.
 
 use crate::abi::{CompileStats, ImportFunc, SlotHeader, TrapKind};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 /// Slot index inside the current function's explicit `sp_wasm` frame.
@@ -124,8 +125,19 @@ pub enum ConstExpr {
     RefNull(ValType),
     RefFunc(u32),
     GlobalGet(u32),
+    /// What an imported global has, and so much more. Only libraries have these.
+    Plus(u32, i32),
 }
 
+/// A name under which others find a function or a global of a module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportDef {
+    pub name: String,
+    pub function: bool,
+    pub index: u32,
+}
+
+/// Of an imported global `init` names the global itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalDef {
     pub ty: ValType,
@@ -360,6 +372,10 @@ pub struct CompiledModule {
     pub func_type_indices: Vec<u32>,
     pub funcs: Vec<CompiledFunc>,
     pub globals: Vec<GlobalDef>,
+    /// Module and name of each imported global. They come first among all.
+    pub imported_globals: Vec<(String, String)>,
+    /// Its functions and globals that others may use, in the order of their names.
+    pub exports: Vec<ExportDef>,
     pub tables: Vec<TableDef>,
     pub elements: Vec<ElemSegment>,
     pub data_segments: Vec<DataSegment>,

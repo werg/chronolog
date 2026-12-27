@@ -312,14 +312,17 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
     readmePath: 'packages/derivations/README.md',
     entries: {
       index: 'packages/derivations/src/index.ts',
+      'clean-fork': 'packages/derivations/src/clean-fork.ts',
     },
-    portableEntries: ['index'],
+    portableEntries: ['index', 'clean-fork'],
     keywords: ['chronolog', 'derivations', 'attestations', 'clean-fork', 'sqlite'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'
-        import * as drv from '@chronolog/derivations'
-        assert.equal(typeof drv.reconstructCleanForkDb, 'function')
+        import { evaluateClaims } from '@chronolog/derivations'
+        import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
+        assert.equal(typeof evaluateClaims, 'function')
+        assert.equal(typeof reconstructCleanForkDb, 'function')
       `)
     },
   },

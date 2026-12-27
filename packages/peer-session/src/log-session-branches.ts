@@ -8,7 +8,7 @@ import { assertKnownOptions, bytesToHex, optionKeys, ROOT_TOPIC, setOwn, sha256S
 import {
   reconstructCleanForkDb,
   type CleanForkReconstructionResult,
-} from '@chronolog/derivations'
+} from '@chronolog/derivations/clean-fork'
 import {
   encodeKernelCbor,
   FoldInterruptedError,

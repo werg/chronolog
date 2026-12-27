@@ -1,11 +1,17 @@
 pub mod arith;
+mod around;
+pub mod batch;
 pub mod bus;
 pub mod chip;
 pub mod drawn;
 pub mod family;
 pub mod float;
 pub mod fold;
+pub mod folded;
+pub mod known;
+pub mod listed;
 pub mod machine;
+pub mod modules;
 pub mod opening;
 pub mod record;
 pub mod sizes;

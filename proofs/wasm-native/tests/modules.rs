@@ -14,7 +14,7 @@ use chronolog_wasi_proof_core::{
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
-    machine::{Program, Run, Runs, chips},
+    machine::{FROM_THE_LAST, Program, Run, Runs, chips},
     stated::{self, Question},
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -183,7 +183,7 @@ struct Module<'a> {
 struct Beside {
     /// It forks, starts another program and waits. A program with several tables or with references can't stop in a call, so it has one or the other.
     stops: bool,
-    /// The function in each entry of each table at the beginning. None of them is written to: such a program has no proof beside the system.
+    /// The function in each entry of each table at the beginning.
     tables: Vec<Vec<Option<usize>>>,
 }
 impl Module<'_> {
@@ -280,6 +280,18 @@ impl Module<'_> {
         let at = if self.chance(60) { at + 1 } else { at };
         format!("(call_indirect {from} (type $f{which}) {args} (i32.const {at}))")
     }
+    /// Puts something else into an entry of a table, and gives an i32. Only a later function of the same type, so that all of it still ends soon, or nothing.
+    fn set_entry(&mut self) -> String {
+        let t = self.below(self.beside.as_ref().unwrap().tables.len());
+        let at = self.below(self.beside.as_ref().unwrap().tables[t].len());
+        let was = self.beside.as_ref().unwrap().tables[t][at];
+        let same = |a: &Fun, b: &Fun| a.takes == b.takes && a.gives == b.gives;
+        let fits = |f: &usize| was.is_none_or(|was| *f >= was && same(&self.funs[*f], &self.funs[was]));
+        let all: Vec<usize> = (0..self.funs.len()).filter(fits).collect();
+        let what = if self.chance(20) { "(ref.null func)".into() } else { format!("(ref.func $f{})", all[self.below(all.len())]) };
+        let past = if self.chance(80) { 100 } else { 0 };
+        format!("(table.set {t} (i32.const {}) {what}) (i32.const 4)", at + past)
+    }
     /// A call of the system, or something else that only a program beside it has, and an i32.
     fn asks(&mut self, depth: usize) -> String {
         let stops = self.beside.as_ref().unwrap().stops;
@@ -289,7 +301,7 @@ impl Module<'_> {
         let to = |e: &str, wild: bool| if wild { e.to_string() } else { small(e, 127) };
         let wild = self.chance(40);
         let (p, q) = (to(&a, wild), to(&b, false));
-        match self.below(if stops { 22 } else { 20 }) {
+        match self.below(if stops { 22 } else { 23 }) {
             0 => format!("(call $sizes {p} {q})"),
             1 => format!("(call $args {p} {q})"),
             2 => format!("(call $environ_sizes {p} {q})"),
@@ -317,6 +329,7 @@ impl Module<'_> {
                 let at = if self.chance(60) { most } else { self.below(most) };
                 format!("(ref.is_null (table.get {t} (i32.const {at})))")
             }
+            20.. => self.set_entry(),
             17 | 18 => format!("(memory.init $later {q} {} {}) (i32.const 2)", small(&a, 15), small(&c, 15)),
             _ if self.chance(3) => "(data.drop $later) (i32.const 3)".into(),
             _ => "(ref.is_null (global.get $which))".into(),
@@ -824,8 +837,9 @@ fn random_modules_do_what_the_reference_does() {
     assert!(whole > n * 3 / 5);
 }
 
+const MOST: u64 = 1 << 29;
 /// Whether the run of the first program, which may start the second, is the reference's. The system answers their calls.
-fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Outcome, String> {
+fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Option<Outcome>, String> {
     let other = cas_ref(&blob_dag_hash(&modules[1]));
     let of = || Invocation {
         args: ["prog", "one"].map(String::from).to_vec(),
@@ -845,41 +859,42 @@ fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Outcome, S
         ..Default::default()
     };
     let theirs = exec::run(of(), &modules[0]);
-    let program = Program {
-        // Every number is there to be looked at
-        pinned: !look_closely,
-        ..stated::process(&modules[0], &[&modules[1]]).map_err(|e| e.to_string())?
-    };
-    let look = stated::look_at_process(&program, &modules[0], of(), 1 << 26);
+    let program = stated::process(&modules[0], &[&modules[1]]).map_err(|e| e.to_string())?;
+    let look = stated::look_at_process(&program, &modules[0], of(), MOST);
     if let (true, Ok((steps, name))) = (look_closely, &look) {
         // The rows of a long run fill the memory, and so do those of several at once
         static ONE: Mutex<()> = Mutex::new(());
         if *steps < 1 << 19 {
             let _one = ONE.lock();
-            let (run, again) = stated::run_process(&program, &modules[0], of(), 1 << 26).map_err(|e| e.to_string())?;
-            if again != *name || !fits(&program, &run) {
-                return Err(format!("rows that do not fit, in {steps} steps"));
+            let (run, again) = stated::run_process(&program, &modules[0], of(), MOST).map_err(|e| e.to_string())?;
+            if again != *name {
+                return Err("another name for a run whose rows are kept".into());
             }
+            fits(&program, &run).map_err(|why| format!("in {steps} steps: {why}"))?;
         }
     }
     let ours = look.map(|(_, name)| name);
     match (theirs, ours) {
-        (Ok(theirs), Ok(ours)) if ours == theirs.stated.names.run => Ok(theirs.result.outcome),
+        (Ok(theirs), Ok(ours)) if ours == theirs.stated.names.run => Ok(Some(theirs.result.outcome)),
         (Ok(theirs), Ok(_)) => Err(format!("another run than {:?} with {} bytes", theirs.result.outcome, theirs.result.stdout.bytes.len())),
+        (Ok(_), Err(e)) if e.to_string().contains(FROM_THE_LAST) => Ok(None),
         (Ok(theirs), Err(e)) => Err(format!("{e} instead of {:?}", theirs.result.outcome)),
         (Err(e), Ok(_)) => Err(format!("a run, where the reference has none: {e}")),
-        (Err(_), Err(_)) => Ok(Outcome::Trapped),
+        (Err(_), Err(_)) => Ok(Some(Outcome::Trapped)),
     }
 }
 /// Every row by itself, and all that they say to each other.
-fn fits(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut StdRng::seed_from_u64(1));
+fn fits(program: &Program, run: &Run) -> Result<(), String> {
+    let shards = run.split(program, 1, &mut StdRng::seed_from_u64(1));
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let right = used.iter().all(|(c, t)| c.check(t).is_ok());
-    right && leftovers(&used, &program.boundary(&run.shown)).is_empty()
+    used.iter().try_for_each(|(c, t)| c.check(t))?;
+    match &leftovers(&used, &program.boundary(run, &run.shown))[..] {
+        [] => Ok(()),
+        left => Err(format!("{} left over: {:x?}", left.len(), &left[..left.len().min(8)])),
+    }
 }
 
 /// The same for programs beside the system: calls of it, processes, another program, several tables, and a memory that grows.
@@ -901,7 +916,7 @@ fn random_programs_do_what_the_reference_does() {
             let kind = ["tables", "processes", "processes"][seed as usize % 3];
             *ends.lock().unwrap().entry(format!("{kind}: {end:?}")).or_default() += 1;
         }
-        (texts.join("\n"), done.map(|end| end == Outcome::Exit(0)))
+        (texts.join("\n"), done.map(|end| end == Some(Outcome::Exit(0))))
     });
     eprintln!("{:?}", ends.into_inner().unwrap());
     assert!(whole > n / 2);

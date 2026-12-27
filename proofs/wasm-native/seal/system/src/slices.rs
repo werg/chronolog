@@ -12,7 +12,7 @@ use chronolog_wasi_proof_core::slices::{conclude, is_plain, Asked, How, NOTHING}
 use chronolog_wasi_proof_core::statement::sha256;
 use chronolog_wasm_lower::program::{GUEST_LINES, NOWHERE};
 use chronolog_wasm_lower::slices::{at_border, sites, FULL};
-use runtime::{rest, Message};
+use runtime::{refuse, rest, Message};
 use state::{follow, is_zero, put_page, Children, Digest, Nodes, Page, Pages, State, HOLE, PAGE, PAGE_AT, PAGE_END, PAGE_HEAD, PAGE_WORDS};
 
 use super::*;
@@ -203,6 +203,8 @@ impl Stopped {
             // SAFETY: the program's lines wrote so many bytes there
             unsafe { out.set_len(out.len() + size) };
             frame -= step;
+            // A line of the program, as its calls leave it
+            let back = back ^ GUEST_LINES;
             must(back < NOWHERE as u64);
             match site(sites::BACK + back as u32) {
                 sites::FIRST => break,
@@ -249,7 +251,7 @@ impl Stopped {
                 // Only a program that stands between two instructions goes on by itself
                 must(high(about) as u64 == sites::BETWEEN);
                 put_border(at_border::FROM, from);
-                self.live.at = Some([GUEST_LINES | low(load) as u64, frame]);
+                self.live.thread.at = Some([GUEST_LINES | low(load) as u64, frame]);
                 return;
             }
             must(high(about) as u64 == sites::CALL);
@@ -287,10 +289,9 @@ impl Before {
 }
 
 pub fn main() {
-    let mut facts = Facts(0);
     // Of one program for now
-    must(facts.word() == 1);
-    let ctx = Rc::new(CoreCtx { known: vec![facts.known()], programs: Default::default(), counters: Default::default() });
+    must(number(Space::Facts, 0) == 1);
+    let ctx = Rc::new(CoreCtx { known: Default::default(), programs: Default::default(), counters: Default::default() });
     let size = number(Space::Request, 8);
     let (inv, module) = Invocation::decode(&bytes(Space::Request, 16, size)).unwrap_or_else(|| no());
     let mut brought = Brought(16 + (size as u32).next_multiple_of(8));
@@ -308,12 +309,12 @@ pub fn main() {
     if begins {
         asked.arrived = inv.stdin.clone();
     }
-    let Ok((header, mut sh, launch, stdin)) = setup_by(inv, &root) else { no() };
+    let (header, mut sh, launch, stdin) = setup_by(inv, &root).unwrap_or_else(|why| refuse(&why));
     let program = ctx.compile(&module, most_memory, false).unwrap_or_else(|_| no());
     let mut process: Process = root_process(&mut sh, launch, stdin);
     let sink = process.sink;
     let Ok(live) = LiveInstance::instantiate(program) else { no() };
-    let Some([_, first_frame]) = live.at else { no() };
+    let Some([_, first_frame]) = live.thread.at else { no() };
     let mut it = Stopped { live, first_frame };
 
     let mut before = (0, 0);
@@ -365,7 +366,7 @@ pub fn main() {
             Why::Returned => End::Returned,
             Why::Saved => {
                 must(sh.sync_from(&mut it.live).is_ok());
-                let Some([_, frame]) = it.live.at else { no() };
+                let Some([_, frame]) = it.live.thread.at else { no() };
                 let frames = it.frames(core::mem::take(&mut frames), frame);
                 let globals = it.globals();
                 let [out, err] = sh.written(sink);
@@ -399,7 +400,7 @@ pub fn main() {
                 let mut host = CoreHost { sh: &mut sh, proc: &mut process, ctx: ctx.clone(), linker: (None, &mut false) };
                 match host.call(&mut it.live, module, field, &args) {
                     Ok(value) => {
-                        it.live.answer = value;
+                        it.live.thread.answer = value;
                         // It counts for the slice like what the program itself does
                         pay((had - it.live.fuel) as u64);
                         continue;
@@ -412,7 +413,7 @@ pub fn main() {
             Why::Ended(Ended::Trapped) => End::Trap { depth: 0, grow_refused: false },
             Why::Ended(Ended::TooDeep) => End::Trap { depth: WASM_MAX_CALL_DEPTH + 1, grow_refused: false },
             // It runs alone, and so its lines ask for nobody
-            Why::Asked | Why::Ended(Ended::Stopped) => no(),
+            Why::Asked | Why::Ended(Ended::Stopped) | Why::Link(..) | Why::Done(_) => no(),
         };
         break How::Ended(classify(&mut sh, &mut it.live, end));
     };
@@ -430,7 +431,7 @@ pub fn main() {
         let first = it.live.module.first_pages * (PAGE_SIZE / PAGE as u64);
         looked.nothing_else(fit(first) as u32, (it.live.len / PAGE) as u32);
     }
-    let Ok((stated, came)) = conclude(&header, &id, &mut sh, sink, &asked, before.1, how) else { no() };
+    let (stated, came) = conclude(&header, &id, &mut sh, sink, &asked, before.1, how).unwrap_or_else(|why| refuse(&why));
     let mut outcome = [0; 8];
     outcome[..6].copy_from_slice(&came.outcome);
     let [out, err] = [&came.stdout, &came.stderr].map(|v| [v.as_ptr() as u64, v.len() as u64]);

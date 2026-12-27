@@ -188,7 +188,8 @@ pub fn looks(program: &Program, module: &[u8], of: &Invocation, slice: &Slice, m
     let first = memory_of(ALONE);
     let number = |cell: u64| u32::try_from((cell - first) >> 9).expect("a page of the memory");
     // Which others the slice uses, a run finds out in which all of them are simply there
-    let cells = guest.cells().filter(|(at, _)| at >> 53 == first >> 53);
+    let memory = first..first + (1 << 29);
+    let cells = guest.cells().filter(|(at, _)| memory.contains(at));
     let mut looked: BTreeSet<u32> = cells.map(|(at, _)| number(at)).collect();
     if let (None, Some(first), Some(last)) = (slice.from, looked.first().copied(), looked.last().copied()) {
         // The first slice has to say what lies between them, too

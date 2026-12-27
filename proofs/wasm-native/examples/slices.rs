@@ -65,7 +65,7 @@ fn main() {
                 slices::prove(&program, &module, of(), &slice, 1 << 28, words, rand::rng())
                     .unwrap();
             assert_eq!(next, kept);
-            let shards = one.proof.shards.proofs.len();
+            let shards = one.proof.shards.count();
             println!("  proved in {:.2?}, {shards} shards", start.elapsed());
             told.push(one);
             let start = Instant::now();
@@ -84,7 +84,7 @@ fn main() {
 }
 
 fn looked_through(program: &Program, run: &Run) {
-    let shards = run.split(1, &mut rand::rng());
+    let shards = run.split(program, 1, &mut rand::rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
@@ -94,7 +94,7 @@ fn looked_through(program: &Program, run: &Run) {
         }
     }
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let left = leftovers(&used, &program.boundary(&run.shown));
+    let left = leftovers(&used, &program.boundary(run, &run.shown));
     for (tag, words, n) in left.iter().take(30) {
         println!("  {tag} {n:+} {words:x?}");
     }

@@ -611,7 +611,7 @@ impl Shared {
         }
         self.charge(units)
     }
-    pub(crate) fn charge_host(&mut self, inst: &mut dyn Instance, bytes: u64) -> Result<(), Stop> {
+    pub fn charge_host(&mut self, inst: &mut dyn Instance, bytes: u64) -> Result<(), Stop> {
         self.charge_call(inst, bytes, 0)
     }
 
@@ -629,13 +629,12 @@ impl Shared {
 
     /// Read a file from the VFS for `dlopen` (`DynamicLinkHost.readFile`), recording VFS reads and
     /// charging `HOST_CALL_FUEL + hostBytesFuel(st.size)` exactly as `wasi-proc-v3.ts` does.
-    #[cfg(feature = "reference")]
-    pub(crate) fn read_dl_file(
+    pub fn read_dl_file(
         &mut self,
         inst: &mut dyn Instance,
         named: &str,
         max_module_size: u64,
-    ) -> Result<Result<Option<Vec<u8>>, alloc::string::String>, Stop> {
+    ) -> Result<Result<Option<Content>, alloc::string::String>, Stop> {
         let path = match self.vfs.resolve(named, true)? {
             Ok(p) => p,
             Err(_) => return Ok(Ok(None)),
@@ -651,13 +650,13 @@ impl Shared {
         }
         self.charge_host(inst, st.size as u64)?;
         if let Some(d) = self.descs.iter().find(|d| d.opens(&path)) {
-            return Ok(Ok(Some(d.data.whole()?)));
+            return Ok(Ok(Some(d.data.clone())));
         }
         if let Some(file) = self.vfs.open_stored(&path)? {
-            return Ok(Ok(Some(file.whole()?)));
+            return Ok(Ok(Some(file)));
         }
         let (overlay, _) = self.vfs.read_overlay(&path);
-        Ok(Ok(Some(overlay.whole()?)))
+        Ok(Ok(Some(overlay)))
     }
     /// `chargeHost(bytes, items)`: a call, the bytes it moves and the list it walks.
     fn charge_call(&mut self, inst: &mut dyn Instance, bytes: u64, items: u64) -> Result<(), Stop> {
@@ -1541,12 +1540,11 @@ pub struct Process {
 
 impl Process {
     /// The path of its directory, if that was not removed.
-    pub(crate) fn cwd<'a>(&self, sh: &'a Shared) -> Option<&'a str> {
+    pub fn cwd<'a>(&self, sh: &'a Shared) -> Option<&'a str> {
         let dir = &sh.descs[self.table.cwd];
         (!dir.detached).then_some(&*dir.path)
     }
-    #[cfg(feature = "reference")]
-    pub(crate) fn env_var(&self, key: &str) -> Option<&str> {
+    pub fn env_var(&self, key: &str) -> Option<&str> {
         self.env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 

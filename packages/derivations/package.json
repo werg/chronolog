@@ -2,7 +2,10 @@
   "name": "@chronolog/derivations",
   "version": "0.10.0",
   "type": "module",
-  "exports": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./clean-fork": "./src/clean-fork.ts"
+  },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
     "@chronolog/kernel": "workspace:*",

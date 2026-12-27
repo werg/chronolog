@@ -4135,6 +4135,9 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       withheld?.has(cap) === true && person !== null && person !== me && canOn(state, person, cap, target, at) ? 'AUTHORITY_UNCONFIRMED' : 'AUTHORITY_UNAUTHORIZED'
     const need = (cap: string, target: string, what: string): AuthorityRejected | null =>
       holds(cap, target) ? null : reject(refusal(cap, target), `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`}`)
+    /** `need`, of what is given until then: nobody gives a right for longer than they have it. */
+    const needUntil = (until: number, cap: string, target: string, what: string): AuthorityRejected | null =>
+      need(cap, target, what) ?? (rightUntil(state, me, cap, target) >= until ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`} for as long as it is given`))
     const domainOf = (name: string): string => next.domainOf(name)
     const mayBind = (topics: readonly string[]): AuthorityRejected | null => {
       for (const t of topics) {
@@ -4169,7 +4172,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         let above = up(cut)
         while (above !== null && above !== target) above = up(above)
         if (above !== null) for (const [cap, end] of ends) {
-          const refused = need(cap, cut, what) ?? (rightUntil(state, me, cap, cut) >= end ? null : reject(refusal(cap, cut), `${what} needs ${cap} on ${cut} for as long as it is given`))
+          const refused = needUntil(end, cap, cut, what)
           if (refused !== null) return refused
         }
       }
@@ -4192,7 +4195,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     }
     /** What is given with no end takes a right that has none. */
     const forGood = (cap: string, what: string): AuthorityRejected | null =>
-      need(cap, PAGE, what) ?? (rightUntil(state, me, cap, PAGE) === NEVER ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap} for as long as it is given`))
+      needUntil(NEVER, cap, PAGE, what)
     /** A grant's dominance verdict, with `admit` and each capability of the role judged by `holds` where they are gated. */
     const grantable = (grant: { readonly subject: string; readonly role: string; readonly target: string; readonly untilMs?: number | undefined }, what: string, revoke = false): AuthorityRejected | null => {
       // To what works for them somebody gives what they have themselves, with no right to let people in
@@ -4263,7 +4266,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         const until = Math.min(ends.get(cohort)!, cohortUntil(open, cohort, [cap], target))
         if (until < at || until <= cohortUntil(state, cohort, [cap], target)) continue
         const what = `lifting the cut on ${target} gives ${cap} there to all who have it above, and`
-        const refused = need(cap, target, what) ?? (rightUntil(state, me, cap, target) >= until || (byQuorum && gated.includes(cap)) ? null : reject(refusal(cap, target), `${what} needs it there for as long`))
+        const refused = needUntil(byQuorum && gated.includes(cap) ? NOT_HELD : until, cap, target, what)
         if (refused !== null) return refused
       }
       return null
@@ -5614,7 +5617,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     for (const subject of unnamed) if (!named(subject) && !next.worksFor.has(subject)) for (const [cap, until] of state.subjectCapsOn(SIGNED_IN, PAGE)) {
       if (at > until || rightUntil(state, subject, cap, PAGE) >= until || (!isRuntimeCapability(cap) && holds('govern', PAGE))) continue
       const what = `taking the last role on the page from ${subject}, who then has what everybody signed in has,`
-      const refused = need(cap, PAGE, what) ?? (rightUntil(state, me, cap, PAGE) >= until ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap} for as long as they have it`))
+      const refused = needUntil(until, cap, PAGE, what)
       if (refused !== null) return refused
     }
     return null

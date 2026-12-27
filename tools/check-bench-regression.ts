@@ -56,7 +56,7 @@ import type { ProllyEntry } from '@chronolog/prolly'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { seedStandardModules } from '@chronolog/materializer'
-import { reconstructCleanForkDb } from '@chronolog/derivations'
+import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
 
 function assert(cond: boolean, message: string): void {
   if (!cond) throw new Error(`BENCH_REGRESSION: ${message}`)

@@ -70,7 +70,7 @@ try {
     import { SovereignFuelMeter, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
     import { createSqliteCasDriver } from 'chronolog-db'
     import { QuickJsSandbox, MissingDependencyError, FuelExhaustedError } from '@chronolog/materializer'
-    import { reconstructCleanForkDb } from '@chronolog/derivations'
+    import { reconstructCleanForkDb } from '@chronolog/derivations/clean-fork'
 
     // Cross-bundle instanceof brand check: error created in @chronolog/records must be recognized
     // by its brand symbol across any separately bundled copy of CasMissingNodeError.

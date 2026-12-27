@@ -14,10 +14,13 @@ const run = (what: string, command: string, args: readonly string[], cwd = root)
   spawn(command, args, { cwd, stdio: 'inherit' }).on('error', fail).on('close', code => { if (code === 0) done(); else fail(new Error(`${what}: failed`)) })
 })
 
-await run('seal.wasm, translate.wasm and system.wasm', 'bash', ['proofs/wasm-native/seal/build.sh'])
+await run('seal.wasm, translate.wasm, system.wasm and slices.wasm', 'bash', ['proofs/wasm-native/seal/build.sh'])
+await run('the roots of these modules', cargo, ['run', '--locked', '--release', '--example', 'own_roots'], `${root}proofs/wasm-native`)
+await run('the list of circuits that check folded proofs', cargo, ['run', '--locked', '--release', '--example', 'folded'], `${root}proofs/wasm-native`)
 await run('the checker and its pins', process.execPath, ['tools/build-wasm-native-checker.ts'])
 await run('the prover of a session', process.execPath, ['tools/build-wasm-native-prover.ts'])
 await run('the example proofs', process.execPath, ['tools/make-wasm-native-proofs.ts'])
+await run('every example is checked in the memory that a device gives', process.execPath, ['tools/test-wasm-native-checker-memory.ts'])
 await run('nothing near these proofs is taken', cargo, ['test', '--locked', '--release', '--test', 'refusals'], `${root}proofs/wasm-native/checker`)
 await run('certificates, logs and pins', 'npx', [
   'vitest', 'run', 'packages/materializer/src/wasi-process-wasm-native.test.ts', 'packages/peer-session/src/log-wasm-native-proofs.test.ts', 'packages/peer-session/src/proofs.test.ts',

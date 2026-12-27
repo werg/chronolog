@@ -46,6 +46,9 @@
       "@chronolog/derivations": [
         "./packages/derivations/src/index.ts"
       ],
+      "@chronolog/derivations/clean-fork": [
+        "./packages/derivations/src/clean-fork.ts"
+      ],
       "@chronolog/protocol": [
         "./packages/protocol/src/index.ts"
       ],

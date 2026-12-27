@@ -51,7 +51,7 @@ const ROWS: [(&str, usize, usize, usize); 50] = [
     ("put", 15, 15, 14),
     ("get", 13, 13, 12),
     ("call", 13, 15, 12),
-    ("call indirect", 12, 13, 3),
+    ("call indirect", 12, 13, 8),
     ("return", 13, 13, 12),
     ("show", 10, 11, 3),
     ("grow", 10, 10, 3),
@@ -159,8 +159,7 @@ mod tests {
                         Some(BatchCommitLayout::for_constraint_system(cs, log?).n_witness_elems)
                     });
                     let lens: Vec<usize> = lens.collect();
-                    let none = vec![(0, 0); lens.len()];
-                    let words = 2usize << Shape::new(lens, none, 1).log_len();
+                    let words = 2usize << Shape::new(lens, vec![], 1).log_len();
                     assert_eq!(words, 1 << class, "{kind:?} {class} {shards}");
                 }
             }

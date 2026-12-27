@@ -86,7 +86,7 @@ export function sp1GuestSources(root: string): string {
  */
 const WASM_NATIVE_CHECKER_SOURCES = [
   'proofs/wasi/scripts/rustc-reproducible.sh', 'proofs/system/core/Cargo.toml', ...['admission', 'calls', 'cas', 'meter'].map(file => `proofs/system/core/src/${file}.rs`), 'proofs/system/compiler/Cargo.toml', ...['abi', 'frontend', 'ir', 'simd'].map(file => `proofs/system/compiler/src/${file}.rs`),
-  'proofs/system/run-statement/Cargo.toml', 'proofs/system/run-statement/src/**', 'proofs/wasm-native/Cargo.toml', 'proofs/wasm-native/rust-toolchain.toml', 'proofs/wasm-native/src/**', 'proofs/wasm-native/*.wasm',
+  'proofs/system/run-statement/Cargo.toml', 'proofs/system/run-statement/src/**', 'proofs/wasm-native/Cargo.toml', 'proofs/wasm-native/rust-toolchain.toml', 'proofs/wasm-native/src/**', 'proofs/wasm-native/*.wasm', 'proofs/wasm-native/folded.pins',
   'proofs/wasm-native/lower/Cargo.toml', 'proofs/wasm-native/lower/src/**', 'proofs/wasm-native/checker/Cargo.toml', 'proofs/wasm-native/checker/Cargo.lock', 'proofs/wasm-native/checker/src/**',
 ]
 

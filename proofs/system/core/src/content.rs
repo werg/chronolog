@@ -328,6 +328,13 @@ impl Content {
         self.read(0, &mut out)?;
         Ok(out)
     }
+    /// The name of these bytes as a blob. Of one that was opened by it nothing is read.
+    pub fn blob(&self) -> Result<Hash, Stop> {
+        match self {
+            Content::Stored(file) if !file.named().1 => Ok(file.named().0),
+            _ => Ok(crate::cas::blob_dag_hash(&self.whole()?)),
+        }
+    }
     pub fn whole(&self) -> Result<Vec<u8>, Stop> {
         self.start(u64::MAX)
     }

@@ -1,65 +1,118 @@
 //! Whether a program has a run with this name: the check of `chronolog_wasm_native::stated` with the interface that `packages/materializer/src/receipt-runtime.ts` expects of a checker, and no imports.
 //!
-//! The program is one that the caller has, or one that is hidden and known by its commitment. That a commitment is of a real module is another proof (`stated::Translation`), which this doesn't check.
+//! The program is one that the caller has, or one that is hidden and known by its commitment. That a commitment is of a real module is another proof, for which there is [`translated`].
 //! Whatever goes wrong inside is a panic, and that ends the module: a caller takes nothing but the answer 1 for a yes.
 
 pub mod wire;
 
 use chronolog_wasm_native::{
-    Error,
-    machine::Program,
-    stated::{self, Commitment, Proof},
+    batch,
+    folded::{self, Folded, What},
+    listed::Beside,
+    machine::MOST_MODULES,
+    modules::Rooted,
+    stated::{self, Commitment, Proof, Shards},
 };
-use wire::With;
+use wire::{Read, With};
 
-/// The largest module that is taken.
-pub const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
+/// The largest module that is taken. There is no room to lower a larger one, and that ends the checker anyway, on every device alike, for they all give it the same memory. How much room a module takes hangs on
+/// its code: ordinary programs of 640 KB fit. Whoever has the root of a larger one from a list needs no room for it.
+pub const MAX_MODULE_BYTES: usize = 1_000_000;
 
 /// By whom the run is.
 pub enum By<'a> {
     Module(&'a [u8]),
+    /// Those that the run knows, the program first, by their roots from a list that the caller trusts as it trusts this checker: a root of anything else than a module's own lines would let its runs say anything.
+    Roots(&'a [Listed]),
     Hidden(Commitment),
 }
 
-/// What is proved and checked of a module that all may know.
-///
-/// The lines aren't pinned. A commitment to them takes as much room as the run's own tables, and a checker, which keeps nothing from one check to the next, would make it each time.
-pub fn program(module: &[u8]) -> Result<Program, Error> {
-    stated::program(module).map(unpinned)
-}
-/// Of a hidden program, too, the lines that all may know are only those that close a run.
-pub fn unpinned(program: Program) -> Program {
-    let pinned = false;
-    Program { pinned, ..program }
+/// A module's root, and what runs beside it there: its lines are others for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub beside: Beside,
+    pub root: Rooted,
 }
 
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
-    let (Ok(run), Some((with, shards))) = (run.try_into(), wire::read(proof)) else {
+    let Ok(run) = run.try_into() else {
         return false;
     };
-    if with == With::System {
+    if matches!(by, By::Module(module) if module.len() > MAX_MODULE_BYTES) {
         return false;
     }
+    match wire::read(proof) {
+        Some(Read::Shards(With::Names, shards)) => shards_hold(Beside::Nothing, shards, run, by),
+        // A slice's name has rules of its own, so none is taken for a whole run
+        Some(Read::Shards(With::Slice, shards)) if !matches!(by, By::Hidden(_)) => shards_hold(Beside::Slices, shards, run, by),
+        // Only by roots: how many modules a run knows stands nowhere else
+        Some(Read::Shards(With::System, shards)) if matches!(by, By::Roots(_)) => shards_hold(Beside::System, shards, run, by),
+        Some(Read::Folded(What::Run, proof)) => folded_holds(&proof, run, by),
+        _ => false,
+    }
+}
+
+fn shards_hold(beside: Beside, shards: Shards, run: [u8; 32], by: By) -> bool {
+    let hidden = match by {
+        By::Module(_) | By::Roots(_) => None,
+        By::Hidden(program) => Some(program),
+    };
+    let proof = Proof {
+        run,
+        program: hidden,
+        shards,
+    };
     match by {
-        By::Module(module) => {
-            if module.len() > MAX_MODULE_BYTES {
-                return false;
-            }
-            let proof = Proof {
-                run,
-                program: None,
-                shards,
-            };
-            program(module).is_ok_and(|p| stated::verify(&p, &proof).is_ok())
+        // Of our own modules there are only constants here, so all that is lowered is the caller's
+        By::Module(module) => stated::rooted(beside, module, false)
+            .is_ok_and(|root| stated::verify_by(&stated::checked_by(beside, &[root]), &proof).is_ok()),
+        By::Roots(all) => {
+            // Only beside the system there can be others
+            let n = if beside == Beside::System { 1..=MOST_MODULES } else { 1..=1 };
+            let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == beside).map(|m| m.root).collect();
+            roots.len() == all.len() && n.contains(&roots.len()) && stated::verify_by(&stated::checked_by(beside, &roots), &proof).is_ok()
         }
-        By::Hidden(program) => {
-            let proof = Proof {
-                run,
-                program: Some(program),
-                shards,
-            };
-            stated::verify_hidden_by(&unpinned(stated::hidden()), &program, &proof).is_ok()
+        By::Hidden(program) => stated::verify_hidden(&program, &proof).is_ok(),
+    }
+}
+
+/// What a program that isn't hidden is known by in folded proofs. Whoever has the module can make it.
+pub fn known_by(module: &[u8]) -> Option<Commitment> {
+    if module.len() > MAX_MODULE_BYTES {
+        return None;
+    }
+    let (program, secret) = stated::in_the_open(module).ok()?;
+    stated::commitment(&program, &secret)
+}
+
+/// The circuits of folded proofs are for hidden programs. One that is known is hidden by a salt that everybody has, and what it is known by is made here from the module, never taken from anyone.
+fn folded_holds(proof: &Folded, run: [u8; 32], by: By) -> bool {
+    let program = match by {
+        By::Hidden(program) => Some(program),
+        By::Module(module) => known_by(module),
+        // That takes the module
+        By::Roots(_) => None,
+    };
+    program.is_some_and(|program| {
+        folded::verify(What::Run, &[run, program].concat(), proof).is_ok()
+    })
+}
+
+/// Whether what a hidden program is known by was made of a real module, lowered by the rules, and of its hash. Without that a run could be of other code than of the module that its name has.
+pub fn translated(proof: &[u8], program: &[u8]) -> bool {
+    match wire::read(proof) {
+        Some(Read::Folded(What::Translation, proof)) => {
+            folded::verify(What::Translation, program, &proof).is_ok()
         }
+        _ => false,
+    }
+}
+
+/// Whether everything in a list holds (`wire::read_list`), by one proof for all of it.
+pub fn all_hold(proof: &[u8], list: &[u8]) -> bool {
+    match (wire::read(proof), wire::read_list(list)) {
+        (Some(Read::Batch(proof)), Some(list)) => batch::verify(&list, &proof).is_ok(),
+        _ => false,
     }
 }
 
@@ -127,6 +180,87 @@ pub unsafe extern "C" fn chronolog_zk_verify_image(
         return 0;
     };
     u32::from(holds(proof, run, By::Hidden(image)))
+}
+
+/// That everything in a list holds.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_batch(
+    proof: *const u8,
+    proof_len: usize,
+    list: *const u8,
+    list_len: usize,
+) -> u32 {
+    let (proof, list) = unsafe { (bytes(proof, proof_len), bytes(list, list_len)) };
+    u32::from(all_hold(proof, list))
+}
+
+/// Writes 32 bytes to `to`: what a program that isn't hidden is known by in such a list. 0 if this isn't a module that there are proofs of.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_known_by(module: *const u8, module_len: usize, to: *mut u8) -> u32 {
+    match known_by(unsafe { bytes(module, module_len) }) {
+        Some(known_by) if !to.is_null() => {
+            unsafe { core::ptr::copy_nonoverlapping(known_by.as_ptr(), to, 32) };
+            1
+        }
+        _ => 0,
+    }
+}
+
+/// That what a hidden program is known by, `image`, belongs to a module.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_translation(
+    proof: *const u8,
+    proof_len: usize,
+    image: *const u8,
+) -> u32 {
+    let (proof, image) = unsafe { (bytes(proof, proof_len), bytes(image, 32)) };
+    u32::from(translated(proof, image))
+}
+
+/// By the modules with these roots (`wire::read_roots`), which are from a list that the caller trusts.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_roots(
+    proof: *const u8,
+    proof_len: usize,
+    run: *const u8,
+    run_len: usize,
+    roots: *const u8,
+    roots_len: usize,
+) -> u32 {
+    let (proof, run, roots) = unsafe { (bytes(proof, proof_len), bytes(run, run_len), bytes(roots, roots_len)) };
+    u32::from(wire::read_roots(roots).is_some_and(|roots| holds(proof, run, By::Roots(&roots))))
+}
+
+/// Writes to `to` what [`chronolog_zk_verify_roots`] takes for this module, 35 bytes. `beside`: 1 for a run that only has a name, 2 for one with the system, 3 for a slice; `exceptions`: 1 for a library of programs
+/// with exceptions, else 0. 0 if there are no such proofs of this module.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_root(module: *const u8, module_len: usize, beside: u32, exceptions: u32, to: *mut u8) -> u32 {
+    let beside = match beside {
+        1 => Beside::Nothing,
+        2 => Beside::System,
+        3 => Beside::Slices,
+        _ => return 0,
+    };
+    let module = unsafe { bytes(module, module_len) };
+    if exceptions > 1 || module.len() > MAX_MODULE_BYTES || to.is_null() {
+        return 0;
+    }
+    let Ok(root) = stated::rooted(beside, module, exceptions == 1) else {
+        return 0;
+    };
+    let root = wire::write_root(&Listed { beside, root });
+    unsafe { core::ptr::copy_nonoverlapping(root.as_ptr(), to, root.len()) };
+    1
 }
 
 /// By this module.

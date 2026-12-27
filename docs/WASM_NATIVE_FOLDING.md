@@ -1,9 +1,9 @@
 # Folding Wasm-native proofs
 
 A Wasm-native proof ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)) has about 1 MB, and a long run has one such part for each shard: a translation of a module has 14 to 20 shards and 18 to 26 MB. Folding
-makes one proof of several: a proof that somebody has proofs which our own verifier accepts. This page has what we measured, what we chose, and what an outer proof has to say. **Status:** the check over
-channels, the recorder, the rows of a check, proofs of proofs, folds in parts and families of folds are on main (`src/record.rs`, `src/fold.rs`, `src/family.rs`), with tests. Runs of hidden programs have
-been folded with them (*Measured*). Nothing that a log takes uses folds yet.
+makes one proof of several: a proof that somebody has proofs which our own verifier accepts. This page has what we measured, what we chose, and what an outer proof has to say. **Status:** every device takes folded proofs of runs
+(`src/folded.rs`, `checker/`), beside those of one proof for each shard. The same checker takes folded translations, and one proof for a list of folded ones (`src/batch.rs`). Proofs inside of runs
+(`given`) are still to come.
 
 ## What we measured
 
@@ -50,17 +50,31 @@ A lower rate alone makes today's proofs a quarter smaller for twice the memory, 
 
 ### Measured
 
-On dgx with 3 cores, one run of each, beside other work, 2026-12-27. The programs are hidden. "Hides" means the last proof, and the inner ones never leave the prover.
+One run of each with 6 cores, beside other work, 2026-12-27, before the prover got its later improvements. The last proof hides; the inner ones never leave the prover. The time has everything from the run's rows to the last proof in it, but not the
+setting up of the circuits, which is done once.
 
-| Run | Inner proofs | Last proof | Proving the folds | Its check, native |
-| --- | --- | --- | --- | --- |
-| `private-balance`, 71,464 steps | 737 KB | 497 KB, rate 1/4, doesn't hide | 4.4 s, 2.5 GB | 4 ms |
-| the same | the same | **726 KB, rate 1/8, hides** | 7.5 s, 3.6 GB | 66 ms |
-| `private-notes`, 379,307 steps, 4 shards | 4 of 777 KB | 565 KB, rate 1/4, doesn't hide | 13.5 s, 9.7 GB | 4 ms |
-| the same, by two folds of 2 shards and one of these | the same | **747 KB, rate 1/8, hides** | 5 s, 5 s and 8 s, 6.3 GB | 39 ms |
+| What | Folded proof | Proving | Its check, native |
+| --- | --- | --- | --- |
+| a run of `private-balance`, 72,316 steps, 2 shards | 748 KB | 5.1 s | 0.17 s |
+| a run of `private-notes`, 385,845 steps, 4 shards | 747 KB | 9.6 s | 0.15 s |
+| the translation of `private-balance`, 12,721,121 steps, 16 shards | 750 KB | 74 s | 0.15 s |
+| one proof for a list of several of these | 718 KB | 18 s more | 0.25 s |
 
-A shard of 2^23 words takes about 2^24 words in a fold (650,000 rows, more than half of them products). So folding makes a single proof somewhat smaller, and pays most for many shards. The times of checks as
-wasm32 are still to be measured.
+Both runs together took 6.9 GB at most, and the translation, in a process of its own, 7.9 GB. To make the list of all circuits takes about 3 minutes and 6 GB. It comes out the same on every machine that made it so far.
+
+A shard of 2^23 words takes about 2^24 words in a fold (650,000 rows, more than half of them products). So folding makes a single proof somewhat smaller, and pays most for many shards.
+
+The checks as wasm32 with SIMD, in Node 24 on one thread. The checker has 2,476,391 bytes. One run each, so read the times as equal but for the batch.
+
+| What | Proof | Its check | Memory |
+| --- | --- | --- | --- |
+| a folded run of `private-balance` | 748,129 bytes | 364 ms | 74.4 MiB |
+| the same as a hidden program | 748,129 bytes | 301 ms | 73.9 MiB |
+| its folded translation | 750,561 bytes | 340 ms | 74.2 MiB |
+| one proof for these three | 718,080 bytes | 377 ms | 73.9 MiB |
+| four runs that aren't folded | 1.04 to 1.35 MB | 346 to 360 ms | 65.9 to 76.4 MiB |
+
+So a folded proof takes a device no longer than one of a single shard, whatever number of shards it has.
 
 ### Other ways, briefly
 
@@ -84,11 +98,15 @@ wasm32 are still to be measured.
 
 Only the names of the runs, and what their hidden programs are known by. Everything else that a check depends on is checked inside, or is part of the pinned circuit.
 
-- Only proofs about hidden programs are folded. A public program is one whose commitment everybody can compute, with a salt that is in the open. Otherwise the statement would need the lines of a program.
+- Only proofs about hidden programs are folded. A program that all may know is one whose commitment everybody can make, with a salt that is in the open (`stated::in_the_open`). Otherwise the statement would
+  need the lines of a program. The checker makes that commitment from the module itself, so such a proof needs no translation beside it.
+  The closing module refuses a hidden program's run without a salt, but for this one salt: a public run of a program that all may know has nothing to hide.
 - The circuit fixes which verifier the inner proofs are checked by: chips, sizes, number of shards, rate and queries. An inner proof of any other kind can't be counted, because there is no circuit for it.
   A checker has a list of roots, each with what it stands for, and refuses every other root.
-- The statement is a list of fixed shape: the kind, the number of entries, then 32 bytes for each name and 32 for each commitment. It is hashed into the transcript with its length, and can be read in one
-  way only.
+- A folded run says 64 bytes, the run's name and then the commitment. A folded translation says 32, the commitment. Each circuit has one shape of statement, whose length goes into the transcript, so it can be
+  read in one way only.
+- What shows beside that is the size, one of a short list (`What::sizes`): the class and the number of shards, in steps of two. An unfolded proof with a secret shows as much, and its number of shards more
+  exactly.
 - The shards of a run share random numbers drawn from the roots of all of them. The circuit derives them itself, and checks that the products of all shards and of the boundary come out even.
 
 ## Soundness
@@ -99,29 +117,42 @@ All of it is for unique decoding, for which there are proofs, and for the best a
 | --- | --- |
 | Queries, `((1 + rate) / 2)^q`, for each of two openings | 2^-100: 241, 148 or 121 queries at 1/2, 1/4, 1/8 (`drawn::SECURITY_BITS`; upstream has 96) |
 | Bringing lanes together and folding the code: `8 n / |F|` for a code of length `n` | 2^-109 for class 20, 2^-100 for class 29 at rate 1/2 |
-| The bus: `2 N / |F|` for `N` tuples on the longer side of all shards. Half of it is a fingerprint that comes to zero, which makes a shard's ratio free; the other half the products | 2^-109.7 for one shard of class 20, 2^-100.4 for 20 shards of class 25 |
+| The bus: `2 N / |F|` for `N` tuples on the longer side of all shards, and work where that isn't enough. Half of it is a fingerprint that comes to zero, which makes a shard's ratio free; the other half the products | 2^-109.7 for one shard of class 20, 2^-100.4 for 20 shards of class 25 |
 | Sumchecks, products, switching, claims brought together | below 2^-115 |
 
 - **The target is the step:** who forges a proof without interaction tries hashes, and each try has the chance of one step, not of the sum. No step is above 2^-100. `system::Soundness` works out the terms
   of every system, a system above the target can't be made, and `stated` refuses such sizes before it makes anything (`tests/limits.rs`).
-- That takes something: the classes end at 29, and a class can have only as many shards as its bus allows: 64 up to class 23, 20 for classes 24 and 25, 4 for 26 and 27, 2 for 28, 1 for 29. A run longer than
-  that is cut into parts (the long-jobs design), or its bus gets two independent sets of random numbers, which squares the bus term for about twice the bus's work.
+- That takes something: the classes end at 29, and without work a class can have only as many shards as its bus allows: 64 up to class 23, 20 for classes 24 and 25, 4 for 26 and 27, 2 for 28, 1 for 29. More of them
+  need [work](#work-before-the-common-numbers). Two independent sets of random numbers for the bus would do as well, and make the error itself smaller, for about twice the bus's work.
 - **One proof**, all terms added up: 2^-99 for small classes, 2^-98.2 for class 29.
-- **A fold of folds** (20 shards in 5 proofs in one): about 2^-94 when the errors of all 26 proofs are added up. The worst step stays 2^-100, so folding doesn't make a forger's tries better.
-- More queries don't help beyond that: with 104 bits the fold of folds has 2^-95. The field is the limit.
+- **A run of 16 shards** takes 31 proofs: 16 of shards, 14 folds in layers of two, and the last one. The errors of all of them together are about 2^-93.5. The worst step stays 2^-100, so folding doesn't
+  make a forger's tries better.
+- **A run of 512 shards** takes 1,023 proofs. All their errors together are about 2^-88.4. This sum is written down here and isn't held to a target: for 2^-100 every term would need about 12 bits more, which
+  a field of 128 bits doesn't have.
+- **A batch** adds the errors of all proofs that it takes, and of two folds or fewer for each entry of the list.
+- More queries hardly help beyond that. The field is the limit.
 - What is not proved: that the argument stays sound when the hash inside of a circuit is a real one and not a random oracle. All recursion of this kind assumes it.
 - For **chains** (families, below) there is no bound for the sum: each proof in a chain adds its own error. The known proofs that a prover *has* all the proofs below work for a fixed depth only. No attack is
   known that gets easier with the depth, and all systems with chains of any length assume this too.
 
+## Whose circuit it is
+
+A proof only says something by the circuit that it is of. Anybody can make a circuit that accepts everything, with a root and proofs of its own. **So whoever checks a fold has the root, or the family's name,
+from a list that they made or that comes with their program, and never from the proof or from whoever sent it.** The code holds to that: `folded::verify` takes what is said and the proof, and no root. A proof
+has the number of its size, and the checker finds the circuit of that size in `folded.pins`, which is part of its program. A proof by another circuit is refused, also one with tables of the same sizes
+(`tests/folded.rs`). The list is made from the source by `cargo run --release --example folded`, and a test compares it with the source.
+
 ## Many shards
 
-One fold of all shards grows with their number, and the bus ends it at some point. So a fold can check a **part** of the shards (`fold::part`), and another fold puts the parts together (`fold::whole`).
+One fold of all shards grows with their number, and so does the memory for it. So a fold can check a **part** of the shards (`fold::part`), another can join parts to a larger one (`fold::join`), and a
+last one puts everything together (`fold::whole`). No fold takes more than two proofs, so each has about as many words as two shards of 2^23, however long the run is.
 
 - A part says: what the proof is about, the digest of the roots of all shards, the random numbers that all shards share, the place of its first shard, the roots of its shards, and the product of their
   ratios. It takes the first four for granted.
-- The whole makes these itself, from the statement and from all roots, gives each part its place, and checks that the product over all parts and the boundary comes out even. So no part can be of another
+- The whole makes these itself, from the statement, all roots and the work, gives each part its place, and checks that the product over all parts and the boundary comes out even. So no part can be of another
   proof, stand in another's place, or count twice.
-- Where a part begins is a number that it says, not a part of its circuit. So all parts of the same number of shards have one root.
+- Where a part begins is a number that it says, not a part of its circuit. So all parts of the same number of shards have one root, whatever number the run has in all.
+- A join says what one part with all of its shards would say. It gives each of its parts the same common numbers, and a place next to the one before.
 
 ## Proofs that take proofs of their own kind
 
@@ -131,6 +162,84 @@ the proof says the same family. Which member it was, only the prover knows.
 
 A last fold, which hides, checks one proof of the family, with the family as a constant. So a checker pins the root of that last fold alone, and what it sees doesn't depend on which member made the proof or
 on how many are below it.
+
+## Many proofs in one
+
+Whoever takes in many runs at once, of other people, too, can hold all of them by one proof (`src/batch.rs`). It takes folded proofs as they are sent. These hide, so whoever makes a batch learns nothing from
+them and needs no secret.
+
+- The members of a family each take one folded proof, of one kind and one form, by one of the circuits in the list. Another member takes two proofs of the family.
+- **What it says is one digest of the list**: 32 bytes, however long the list is. An entry's digest is BLAKE3 over 16 bytes that say which kind it is and then what it says; two digests are joined by
+  BLAKE3 over 16 other bytes and both. Every digest begins with its kind, so none can be read as another. The checker makes the digest from the list itself.
+- So there is one circuit, one size and one time of a check for lists of any length. Only the hashing of the list grows.
+- The check of a proof that hides is written once, for its bytes and for the rows of a fold (`src/around.rs`).
+
+## Long runs
+
+**A run has one bus, however long it is.** Its shards are all committed to, then the numbers that they have in common are drawn, then each is proved. The prover needs memory for one shard at a time, since it
+makes the rows of each one again. So a run with many shards has no states in between, no borders at which somebody could cheat, and the same statement as a short one.
+
+- **How long.** The time has room for 2^29 steps, counted by the rows that the tables have room for. The list of sizes ends at 512 shards of 2^23 words.
+- **The bus is the only step that gets worse with the number of shards.** From somewhat more than 64 shards of class 23 on, it needs work.
+
+### Work before the common numbers
+
+- The prover looks for a nonce of 8 bytes after which the next draw begins with so many zero bits (upstream's `grind`). The checker, or the fold, reads it and looks at the bits.
+- **It comes after everything that these numbers depend on:** what the proof is about and the commitments of all shards. The numbers are drawn after it. So each try at other numbers takes the work again.
+- **How much** follows from the size alone (`Soundness::with_work`): as many bits as the bus has less than 100, and one or two more, at most 8. It is part of what the proof is of. A size for which 8 aren't enough is
+  refused, and so is any other step below 100.
+- **What it is worth.** The step's error stays what it is, for example 2^-98.4 for 88 million steps. A forger's try wins with that chance and takes 2^N hashes instead of one. We write this as "2^-100 a try,
+  of it N bits by work".
+- An unfolded proof of so many shards has its work after the proofs of the shards. It is 8 bytes and so shorter than any of them, and not counted as one (`Shards::count`).
+
+Tests (`tests/fold.rs`), over a proof's bytes and over the rows of a fold: too little work, that of another proof, that of the same commitments under another statement, none, and work that was done before the last shard was committed to. In each the rest of the proof
+fits to that work, so that nothing but the look at it refuses them.
+
+### Pieces, if one bus isn't enough
+
+Not built, and nothing needs them today. A run beyond 2^29 steps would come in parts between states of the machine: each part says the state before and after it, a join takes two where these are equal, and the last fold
+wants the beginning and the end and says the run's name alone. The states would be hashed with BLAKE3 and have a salt for each border.
+
+**Slices of a job** ([WASM_NATIVE_JOBS.md](WASM_NATIVE_JOBS.md)) are something else: a job really stops there, and others go on from its states, by their names. They could be joined by the same rule. What differs is what
+is said:
+
+- the state before the first slice and after the last one, or how the job ended
+- a digest of what all slices have in common: program, rules, arguments, environment, grants, limits and place
+- a digest of the list of what each was given and gave: `quantumFuel` with the input that arrived, both outputs, and fuel
+
+Whoever checks a whole job wants no state before it and an end after it. Otherwise it is a stretch from a state that anybody can have invented. For a public job a batch does nearly the same today: the checker makes the
+names of all slices (`slices::follow`), and one proof holds for the list. It only lacks slices as a kind of entry.
+
+## Modules that all know, by their roots
+
+A run with the system has several modules: the system, the program that it begins with, and those that this one starts or loads. Their lines and first cells are far too many for a statement, and to commit to them
+takes a checker longer than its whole check. So each module has a **root** (`src/known.rs`): the commitment to two tables that are pinned, one with its lines, one with what its cells have at first and how far its
+memory and its tables go.
+
+- **A root is of the module alone.** Where a run has the module, as its first or its fifth, is a constant of the two chips there. They add the number of the place to lines, cells and entries of tables. So whoever
+  has a module's root once has it for every run.
+- **A run takes the lines that it reads, and all cells.** A line that isn't read costs a row's bit. The rows with cells form a chain whose ends the verifier has, so nobody can keep a cell back, which would be zero then,
+  or let a memory end somewhere else.
+- A place that is left empty has a module with no cell, and one line that no row can read.
+- Tables of modules come in few sizes, since the size is a part of what a proof is of. The commitments of several modules lie beside each other in one opening.
+
+**A fold has the roots as secret numbers.** So one circuit serves for all modules of a size, and it has to show that the roots are right ones. It does that by a list (`src/listed.rs`):
+
+- An entry's digest is BLAKE3 over 16 bytes with its kind, the size of its tables and the rate, then the module's hash, then the root. The entries are the leaves of a tree with room for 4,096.
+- The fold says **the digest of the list** and shows for each place that its root is a leaf, by the hashes on the way up. Which one it is stays in the prover's hands. The size and rate in the digest are constants of
+  the circuit, so no root of another form is taken.
+- The same numbers go to the check of each shard: the whole gives them to its parts with everything else that all shards have in common.
+- **Whoever checks has the list from himself or from where he trusts it, never from the proof.** With a wrong list anything can be proved, since anybody can commit to lines that no module has. The digest that he
+  compares says which modules a proof relied on. Someone who wants to rely on few makes a list of just those.
+
+A run that hides which modules it has still shows how many places its size has, so such a run takes at least two.
+
+Tests (`tests/known.rs`): modules in each other's places, another one of the list, a module hash, root, place or way that is changed, a right root listed for another form, and a run of a module that isn't on the list. In
+the last one every proof inside holds, and the digest is the one thing that is wrong.
+
+Proofs that aren't folded go by the same roots, which are open there: `src/modules.rs` has what a check knows besides, the *outline*. That is how the run begins, how many modules there are, and the size of each one's tables. The spaces that go by a module's place alone are the same for all programs, and those whose ends only a module knows are under its root.
+
+**What isn't there yet:** the sizes of runs with the system aren't chosen.
 
 ## A proof inside of a run
 
@@ -143,11 +252,7 @@ the journal (the other run's name, then its program's commitment). The rest is a
 - A proof with a tuple left over isn't a proof for `stated::verify`, whose boundary has none. It only counts in a fold.
 - How many proofs a run took shows in the member, so not in the last fold.
 
-## Order
+## What comes next
 
-1. The check written once over the channels.
-2. The chips, the recorder, and one proof in another.
-3. The shards of a run or of a translation in one proof, hiding, of a fixed class. A fold of folds. (A translation waits for the program's lines in pinned columns: they are constants of the boundary today, and each
-   of them would be rows of the fold.)
-4. `given`.
-5. Several runs in one proof.
+1. Runs with the system ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)) with a root for each module, their sizes, and the list beside the OS image. Python needs that and the sizes above.
+2. `given`, once the machine has the tuple.
