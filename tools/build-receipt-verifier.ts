@@ -1,5 +1,5 @@
 // Build proofs/wasi/verifier: Chronolog's one receipt checker as an import-free wasm module, its
-// metered form, the `zk` WASI command, and their pins (packages/materializer/src/receipt-verifier-artifact.ts).
+// metered form, and their pins (packages/materializer/src/receipt-verifier-artifact.ts).
 //
 //   source <risc0-cache>/env.sh && node tools/build-receipt-verifier.ts
 //
@@ -21,8 +21,6 @@ const run = (command: string, args: readonly string[], runEnv: NodeJS.ProcessEnv
 const cargo = (what: readonly string[], more: NodeJS.ProcessEnv = {}): void =>
   run(process.env.CHRONOLOG_PROOF_CARGO ?? 'cargo', ['+1.93.1', 'build', '--locked', '-j4', '--release', '--manifest-path', `${base}/Cargo.toml`, '-p', 'chronolog-wasi-verifier', ...what], { ...env, ...more })
 cargo(['--lib', '--target', 'wasm32-unknown-unknown'], { RUSTFLAGS: '-C link-arg=--max-memory=16777216' })
-cargo(['--bin', 'zk', '--target', 'wasm32-wasip1'])
 await mkdir(`${base}/artifacts`, { recursive: true })
 await copyFile(`${target}/wasm32-unknown-unknown/release/chronolog_wasi_verifier.wasm`, `${base}/artifacts/receipt-verifier.wasm`)
-await copyFile(`${target}/wasm32-wasip1/release/zk.wasm`, `${base}/artifacts/zk.wasm`)
 run(process.execPath, ['--import', 'tsx', 'tools/pin-receipt-verifier.ts'])

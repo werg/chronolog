@@ -17,6 +17,7 @@ export { putWasiProcV3Derivation, type WasiProcV3Run } from './wasi-proc-v3-deri
 export * from './wasi-process-proof.js'
 export * from './wasm-compile-budget.js'
 export * from './wasi-process-proof-artifact.js'
+export * from './wasm-native-prover.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'
 export * from './derivation-job.js'
@@ -27,6 +28,7 @@ export {
   type ContinuationDefinition, type ContinuationFrontier, type ContinuationOutput, type ContinuationSeed,
   type ContinuationStatus, type ContinuationStep, type ContinuationView,
 } from './continuation-chain.js'
+export * from './job-slices.js'
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'

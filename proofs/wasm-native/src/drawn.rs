@@ -74,8 +74,8 @@ pub fn compress(cv: &[u32; 8], block: &[u32; 16], how: How) -> [u32; 8] {
     std::array::from_fn(|i| v[i] ^ v[i + 8])
 }
 
-/// The transcript's random numbers: the chaining value after all that was said. What is drawn begins at a compression of its own and is said to nobody, so how much was drawn is not part of what
-/// follows: a protocol draws as many as it does.
+/// The transcript's random numbers: the chaining value after all that was said. What is drawn begins at a compression of its own. How much was drawn changes what
+/// follows, so both sides have to draw as many, which they do, since they run the same protocol.
 #[derive(Clone)]
 pub struct Drawn {
     cv: [u32; 8],

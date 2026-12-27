@@ -273,7 +273,7 @@ impl System {
         self.chips.iter().map(|(c, n)| (c, *n)).collect()
     }
 
-    /// What a proof is of: the chips, how many rows they have, and the form of what it says. The same for all proofs of a kind.
+    /// What a proof is of: the chips, how many rows they have, and the form of what it says. The same for all proofs of a kind. Which pinned columns it has is said after it.
     fn form(&self, statement: usize, boundary: &[Tuples<impl Clone>; 2]) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
         let mut put = |words: &[u64]| {
@@ -292,11 +292,7 @@ impl System {
             put(&chip.name.bytes().map(u64::from).collect::<Vec<_>>());
             put(&[*log_rows as u64]);
         }
-        let root = self.root.map(|root| {
-            let words = root.as_chunks::<8>().0.iter();
-            words.map(|w| u64::from_le_bytes(*w)).collect::<Vec<_>>()
-        });
-        put(&root.unwrap_or_default());
+        put(if self.root.is_some() { &[1] } else { &[] });
         put(&[statement as u64]);
         for side in boundary {
             let each = side.iter().flat_map(|(tag, words)| [*tag, words.len() as u64]);
@@ -310,6 +306,7 @@ impl System {
         let sides = boundary.numbers(|n| n);
         let mut all = Drawn::default();
         all.observer().put_slice(&self.form(statement.len(), &sides));
+        self.root.iter().for_each(|root| all.observer().put_slice(root));
         let words = sides.iter().flatten().flat_map(|(_, words)| words);
         let words = statement.iter().map(|w| field(*w, 0)).chain(words.copied());
         words.for_each(|w| all.observer().put_u128_le(w.into()));
@@ -331,6 +328,24 @@ impl System {
         let by_roots = std::array::from_fn(|_| all.sampler().get_u64_le());
         let n = 1 + bus::n_gammas(&self.chips());
         (by_roots, (0..n).map(|_| B128::new(all.sampler().get_u128_le())).collect())
+    }
+
+    /// What the checks of all shards of a proof have in common, for whoever records them apart from each other: what the proof is about, the digest of the roots (two cells each) and the first random
+    /// numbers.
+    pub fn in_common(
+        &self,
+        statement: &[u64],
+        boundary: &Boundary,
+        proof: &[Vec<u8>],
+    ) -> Result<Vec<B128>, Error> {
+        if proof.len() != self.shards || proof.iter().any(|p| p.len() < ROOT) {
+            return Err("another number of shards".into());
+        }
+        let about = self.about(statement, boundary);
+        let roots: Vec<_> = proof.iter().map(|p| &p[..ROOT]).collect();
+        let (by_roots, numbers) = self.shared(about, &roots);
+        let cells = |w: [u64; 4]| [field(w[0], w[1]), field(w[2], w[3])];
+        Ok([&cells(about.all)[..], &cells(by_roots), &numbers].concat())
     }
 
     /// `statement` is anything else that the proof is to be bound to.
@@ -371,65 +386,144 @@ impl System {
         boundary: &[Tuples<Num>; 2],
         proof: Option<&[Vec<u8>]>,
     ) -> Result<(), Error> {
-        let words = |all: [Num; 2]| {
-            let [a, b] = all.map(|n| halves(n.value()));
-            [a[0], a[1], b[0], b[1]]
-        };
         if proof.is_some_and(|p| p.len() != self.shards || p.iter().any(|p| p.len() < ROOT)) {
             return Err("another number of shards".into());
         }
+        let about = self.record_about(statement, boundary, self.known());
+        let roots: Vec<_> = (0..self.shards)
+            .map(|shard| root_of(proof.map(|p| &p[shard][..]), Num::said))
+            .collect();
+        if self.shards == 1 {
+            let none = Num::from(B128::new(0));
+            let (first, ratio) =
+                self.record_shard(about, None, none, &roots[0], self.known(), proof.map(|p| &p[0][..]))?;
+            self.record_balance(boundary, &first, &[ratio]);
+            return Ok(());
+        }
+        let shared = self.record_shared(about, &roots);
+        let ratio = self.record_shards(about, &shared, Num::from(B128::new(0)), &roots, proof)?;
+        self.record_balance(boundary, &shared.numbers, &[ratio]);
+        Ok(())
+    }
+
+    /// The check of one proof of one shard whose pinned columns aren't known when the check is written down: they are of the same form, and `root` says which.
+    pub(crate) fn record_of(
+        &self,
+        root: [Num; 2],
+        boundary: &[Tuples<Num>; 2],
+        proof: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        assert!(self.shards == 1 && self.root.is_some());
+        let about = self.record_about(&[], boundary, Some(root));
+        let own = root_of(proof, Num::said);
+        let none = Num::from(B128::new(0));
+        let (first, ratio) = self.record_shard(about, None, none, &own, Some(root), proof)?;
+        self.record_balance(boundary, &first, &[ratio]);
+        Ok(())
+    }
+
+    /// The root of the pinned columns, as part of the check.
+    pub(crate) fn known(&self) -> Option<[Num; 2]> {
+        self.root.map(|root| root_of(Some(&root), Num::from))
+    }
+
+    /// `about` in cells.
+    pub(crate) fn record_about(
+        &self,
+        statement: &[Num],
+        boundary: &[Tuples<Num>; 2],
+        known: Option<[Num; 2]>,
+    ) -> [Num; 2] {
         let mut said = Said::default();
         let form = self.form(statement.len(), boundary);
         for half in form.as_chunks::<16>().0 {
             said.say(B128::new(u128::from_le_bytes(*half)).into());
         }
+        known.iter().flatten().for_each(|n| said.say(*n));
         let tuples = boundary.iter().flatten().flat_map(|(_, words)| words);
         statement.iter().chain(tuples).for_each(|n| said.say(*n));
-        let about = [said.number(), said.number()];
-        let all = About {
-            all: words(about),
-            hiding: self.outer.is_some(),
-            roots: None,
-        };
-        let roots: Vec<[Num; 2]> = (0..self.shards)
-            .map(|shard| {
-                [0, 16].map(|at| {
-                    let half = |p: &[Vec<u8>]| -> [u8; 16] {
-                        p[shard][at..][..16].try_into().expect("16 bytes")
-                    };
-                    Num::said(B128::new(proof.map_or(0, |p| u128::from_le_bytes(half(p)))))
-                })
-            })
-            .collect();
+        [said.number(), said.number()]
+    }
+
+    /// `shared` in cells: `roots` are those of all shards.
+    pub(crate) fn record_shared(&self, about: [Num; 2], roots: &[[Num; 2]]) -> Shared {
+        assert_eq!(roots.len(), self.shards);
         let mut shared = Said::default();
         (about.iter().chain(roots.iter().flatten())).for_each(|n| shared.say(*n));
-        let many = self.shards > 1;
-        let by_roots = many.then(|| [shared.number(), shared.number()]);
-        let n = 1 + bus::n_gammas(&self.chips());
-        let mut numbers: Option<Vec<Num>> =
-            many.then(|| (0..n).map(|_| shared.number()).collect());
-        let mut ratios = vec![];
-        for (shard, root) in roots.iter().enumerate() {
-            let own = [about[0], about[1] + Num::from(field(0, shard as u64))];
-            let said = [Some(own), by_roots].into_iter().flatten();
-            let said = said.map(|both| both.to_vec()).collect();
-            let channel = record::Channel::new(proof.map(|p| p[shard].clone()), said);
-            let about = all.of(shard, by_roots.map(words));
-            let (channel, first, ratio) = self.check(about, channel)?;
-            record::both_equal(&channel.first_root(), root);
-            match &numbers {
-                Some(all) => first.iter().zip(all).for_each(|(a, b)| a.equals(b)),
-                None => numbers = Some(first),
-            }
-            ratios.push(ratio);
-            channel.finish()?;
+        Shared {
+            by_roots: [shared.number(), shared.number()],
+            numbers: (0..self.n_shared()).map(|_| shared.number()).collect(),
         }
-        let numbers = numbers.expect("a shard");
+    }
+
+    /// How many random numbers all shards have in common.
+    pub(crate) fn n_shared(&self) -> usize {
+        1 + bus::n_gammas(&self.chips())
+    }
+
+    /// The checks of some shards of several, and the product of their ratios. Their places are `first` with 0, 1, … added into the upper word, so `first` is a multiple of a power of two that isn't less
+    /// than their number (`place`).
+    pub(crate) fn record_shards(
+        &self,
+        about: [Num; 2],
+        shared: &Shared,
+        first: Num,
+        roots: &[[Num; 2]],
+        proof: Option<&[Vec<u8>]>,
+    ) -> Result<Num, Error> {
+        assert!(proof.is_none_or(|p| p.len() == roots.len()));
+        let mut all = Num::from(B128::new(1));
+        for (i, root) in roots.iter().enumerate() {
+            let at = first + Num::from(place(i));
+            let proof = proof.map(|p| &p[i][..]);
+            let (numbers, ratio) =
+                self.record_shard(about, Some(shared.by_roots), at, root, self.known(), proof)?;
+            numbers.iter().zip(&shared.numbers).for_each(|(a, b)| a.equals(b));
+            all *= ratio;
+        }
+        Ok(all)
+    }
+
+    /// The check of one shard, whose tables have this root: the first random numbers, and its ratio.
+    fn record_shard(
+        &self,
+        about: [Num; 2],
+        by_roots: Option<[Num; 2]>,
+        place: Num,
+        root: &[Num; 2],
+        known: Option<[Num; 2]>,
+        proof: Option<&[u8]>,
+    ) -> Result<(Vec<Num>, Num), Error> {
+        let words = |all: [Num; 2]| {
+            let [a, b] = all.map(|n| halves(n.value()));
+            [a[0], a[1], b[0], b[1]]
+        };
+        let own = [about[0], about[1] + place];
+        let said = [Some(own), by_roots].into_iter().flatten();
+        let said = said.map(|both| both.to_vec()).collect();
+        let channel = record::Channel::new(proof.map(<[u8]>::to_vec), said, known);
+        // Only said to the channel, which has them in cells
+        let about = About {
+            all: words(own),
+            hiding: false,
+            roots: by_roots.map(words),
+        };
+        let (channel, first, ratio) = self.check(about, channel)?;
+        record::both_equal(&channel.first_root(), root);
+        channel.finish()?;
+        Ok((first, ratio))
+    }
+
+    /// That the bus comes out even over the boundary and all shards. `ratios` can be of several shards each.
+    pub(crate) fn record_balance(&self, boundary: &[Tuples<Num>; 2], numbers: &[Num], ratios: &[Num]) {
+        // As many as there are shards, since tables of different heights are filled up by shard
+        let mut ratios = ratios.to_vec();
+        assert!(ratios.len() <= self.shards);
+        ratios.resize(self.shards, Num::from(B128::new(1)));
         let excess = time("balance", || {
             bus::excess(&self.chips(), boundary, &numbers[0], &numbers[1..], &ratios)
         });
         excess.equals(&Num::from(B128::new(0)));
-        Ok(())
     }
 
     /// That one shard's rows are right. Returns `beta` and the `gammas`, and the ratio of its products.
@@ -687,6 +781,23 @@ const NOTHING: usize = 128;
 const ROOT: usize = 32;
 type Compiler =
     BaseFoldProverCompiler<Packed, NeighborsLastMultiThread<GaoMateerPreExpanded<B128>>>;
+
+/// What all shards draw in common, in cells: a digest of the roots, and the first random numbers.
+pub(crate) struct Shared {
+    pub by_roots: [Num; 2],
+    pub numbers: Vec<Num>,
+}
+/// What the number of a shard adds to the second half of what it is about.
+pub(crate) fn place(shard: usize) -> B128 {
+    field(0, shard as u64)
+}
+/// The root that a proof begins with, or zeros.
+pub(crate) fn root_of(proof: Option<&[u8]>, cell: fn(B128) -> Num) -> [Num; 2] {
+    [0, 16].map(|at| {
+        let half = proof.map_or([0; 16], |p| p[at..][..16].try_into().expect("16 bytes"));
+        cell(B128::new(u128::from_le_bytes(half)))
+    })
+}
 
 /// What a shard's random numbers depend on besides its own tables.
 #[derive(Clone, Copy)]

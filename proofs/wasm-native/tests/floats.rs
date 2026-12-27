@@ -276,7 +276,12 @@ fn bytes(pairs: &[[u64; 2]]) -> Vec<u8> {
 }
 
 fn agrees(op: &str, pairs: &[[u64; 2]], prove: bool) -> Run {
-    let (wasm, program) = lowered(&pairwise(&applied(op)));
+    let body = if op.starts_with('(') {
+        op.into()
+    } else {
+        applied(op)
+    };
+    let (wasm, program) = lowered(&pairwise(&body));
     let stdin = bytes(pairs);
     let (output, fuel) = reference(&wasm, &stdin);
     let run = program.run(&lower::input(&[], &stdin), 1 << 30);
@@ -416,12 +421,18 @@ const FOUND: usize = HEAD + 5;
 
 /// One line, whose row whoever proves it may write as they like.
 fn cheats(op: &str, pair: [u64; 2], lies: &[(&str, &dyn Fn(&mut [u64]))]) {
-    let class = if op.contains("add") || op.contains("sub") || op.contains("mote") {
-        "float sum"
-    } else {
+    let product = ["mul", "div", "sqrt"].iter().any(|of| op.contains(of));
+    let class = if product {
         "float product"
+    } else {
+        "float sum"
     };
-    let (_, program) = lowered(&pairwise(&applied(op)));
+    let body = if op.starts_with('(') {
+        op.into()
+    } else {
+        applied(op)
+    };
+    let (_, program) = lowered(&pairwise(&body));
     let stdin = bytes(&[pair]);
     let mut run = program.run(&lower::input(&[], &stdin), 1 << 20).unwrap();
     assert_eq!(holds(&program, &run), [true; 2], "{op}");
@@ -444,13 +455,13 @@ fn nothing_else_has_a_proof() {
         "f64.add",
         tie,
         &[
-            ("a tie to the odd one", &|r| r[FOUND] ^= 1 << 44),
+            ("a tie to the odd one", &|r| r[FOUND] ^= 1 << 43),
             ("moved by one place less", &|r| {
                 r[FOUND] = r[FOUND].wrapping_sub(1)
             }),
-            ("another exponent", &|r| r[FOUND] ^= 1 << 32),
-            ("the other sign", &|r| r[FOUND] ^= 1 << 49),
-            ("an infinity", &|r| r[FOUND] ^= 1 << 45),
+            ("another exponent", &|r| r[FOUND] ^= 1 << 31),
+            ("the other sign", &|r| r[FOUND] ^= 1 << 51),
+            ("an infinity", &|r| r[FOUND] ^= 3 << 45),
             ("a difference instead", &|r| {
                 r[K] ^= sum::SUB;
                 r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
@@ -473,8 +484,8 @@ fn nothing_else_has_a_proof() {
         "f64.add",
         [0x7ff0_0000_0000_0123, f(1.0)],
         &[
-            ("a NaN that keeps its payload", &|r| r[FOUND] ^= 1 << 46),
-            ("a NaN with a sign", &|r| r[FOUND] ^= 1 << 49),
+            ("a NaN that keeps its payload", &|r| r[FOUND] ^= 1 << 47),
+            ("a NaN with a sign", &|r| r[FOUND] ^= 1 << 51),
         ],
     );
     cheats(
@@ -531,6 +542,142 @@ fn nothing_else_has_a_proof() {
     );
 }
 
+/// A comparison as part of its branch, as it is and turned around, with registers and with a constant.
+fn branches() -> Vec<(String, bool, String)> {
+    let mut out = vec![];
+    for t in ["f64", "f32"] {
+        let operand = |v: &str| match t {
+            "f64" => format!("(f64.reinterpret_i64 (local.get {v}))"),
+            _ => format!("(f32.reinterpret_i32 (i32.wrap_i64 (local.get {v})))"),
+        };
+        for op in ["eq", "ne", "lt", "gt", "le", "ge"] {
+            for (how, not, b) in [
+                ("", false, operand("$b")),
+                (", or not", true, operand("$b")),
+                (" a constant", false, format!("({t}.const 1.5)")),
+            ] {
+                let holds = format!("({t}.{op} {} {b})", operand("$a"));
+                let holds = if not {
+                    format!("(i32.eqz {holds})")
+                } else {
+                    holds
+                };
+                out.push((
+                    format!("{t}.{op}{how}"),
+                    t == "f64",
+                    format!("(if (result i64) {holds} (then (i64.const 7)) (else (i64.const 9)))"),
+                ));
+            }
+        }
+    }
+    out
+}
+#[test]
+fn branches_by_comparisons() {
+    let mut r = StdRng::seed_from_u64(seed());
+    for (what, wide, body) in branches() {
+        let all = awkward(wide);
+        let mut one = || all[r.random_range(0..all.len())];
+        let mut pairs: Vec<[u64; 2]> = (0..1500).map(|_| [one(), one()]).collect();
+        // The same, one bit apart, and zeros of both signs
+        let sign = 1 << if wide { 63 } else { 31 };
+        pairs.extend(
+            all.iter()
+                .flat_map(|a| [[*a, *a], [*a, a ^ 1], [*a, a ^ sign]]),
+        );
+        agrees(&body, &pairs, false);
+        println!("{what}: {} pairs", pairs.len());
+        let few: Vec<_> = pairs.iter().rev().step_by(97).copied().collect();
+        agrees(&body, &few[..12], true);
+    }
+}
+
+/// One line that decides where to go next, and one that says 0 or 1 or which of two.
+#[test]
+fn no_other_way_has_a_proof() {
+    let f = f64::to_bits;
+    let s = |v: f32| v.to_bits() as u64;
+    let again = |r: &mut [u64]| r[FOUND] = float::find_sum(r[K + 1], r[K + 3], r[K]);
+    let holds = |r: &mut [u64]| r[FOUND] ^= 1 << 63 | 1 << 55;
+    let (nan, inf) = (0x7ff8_0000_0000_0001u64, f(f64::INFINITY));
+    let branch = "(if (result i64) (f64.lt (f64.reinterpret_i64 (local.get $a)) (f64.reinterpret_i64 (local.get $b))) (then (i64.const 7)) (else (i64.const 9)))";
+    for of in ["f64.lt", branch] {
+        for pair in [
+            [nan, f(1.0)],
+            [f(1.0), nan],
+            [f(-0.0), f(0.0)],
+            [f(0.0), f(-0.0)],
+            [f(1.5), f(1.5)],
+            [f(1.5), f(1.5) + 1],
+            [f(1.5) + 1, f(1.5)],
+            [inf, inf],
+            [f(-2.0), inf],
+        ] {
+            cheats(
+                of,
+                pair,
+                &[
+                    ("the other answer", &holds),
+                    ("the other answer, from less on", &|r| {
+                        r[FOUND] ^= 1 << 63 | 1 << 55 | 1 << 53
+                    }),
+                    ("the answer turned around", &|r| r[K] ^= sum::NOT),
+                    ("less or equal", &|r| {
+                        r[K] ^= sum::EQUAL;
+                        again(r);
+                    }),
+                    ("of f32", &|r| {
+                        r[K] ^= sum::OF_F32 | sum::B_F32;
+                        again(r);
+                    }),
+                    ("another way", &|r| r[K] ^= 1 << 9),
+                    ("another operand", &|r| {
+                        r[K + 1] ^= 1;
+                        again(r);
+                    }),
+                ],
+            );
+        }
+    }
+    cheats(
+        "f32.eq",
+        [s(0.0), s(-0.0)],
+        &[
+            ("not equal", &|r| r[FOUND] ^= 1 << 63 | 1 << 56),
+            ("of f64", &|r| {
+                r[K] ^= sum::OF_F32 | sum::B_F32;
+                again(r);
+            }),
+        ],
+    );
+    for (op, pair) in [
+        ("f64.min", [f(0.0), f(-0.0)]),
+        ("f64.min", [f(1.5), f(1.5) + 1]),
+        ("f64.max", [f(-0.0), f(0.0)]),
+        ("f64.max", [f(-1.5), inf]),
+    ] {
+        cheats(
+            op,
+            pair,
+            &[
+                ("the other one", &|r| r[FOUND] ^= 1 << 57),
+                ("a NaN", &|r| r[FOUND] ^= 1 << 47 | 1 << 48),
+                ("the other end", &|r| {
+                    r[K] ^= sum::MAX;
+                    again(r);
+                }),
+            ],
+        );
+    }
+    cheats(
+        "f32.max",
+        [s(f32::NAN), s(1.0)],
+        &[("the one that is a number", &|r| {
+            r[FOUND] ^= 1 << 47 | 1 << 48
+        })],
+    );
+}
+
 /// How many rows an instruction takes, beside those around it.
 #[test]
 fn what_an_instruction_takes() {
@@ -555,6 +702,18 @@ fn what_an_instruction_takes() {
             "{op}: {}",
             steps(&body, pair) - steps("(i64.xor (local.get $a) (local.get $b))", pair) + 1
         );
+    }
+    let whole = "(if (result i64) (i64.lt_u (local.get $a) (local.get $b)) (then (i64.const 7)) (else (i64.const 9)))";
+    for (what, wide, body) in branches() {
+        let pair = if wide {
+            [1234.5f64.to_bits(), 3.25f64.to_bits()]
+        } else {
+            [1234.5f32, 3.25].map(|v| v.to_bits() as u64)
+        };
+        // Nothing beside a branch on whole numbers, but for a constant
+        let more = steps(&body, pair) - steps(whole, pair);
+        println!("a branch by {what}: {more} more than one by whole numbers");
+        assert!(more <= what.ends_with("constant") as i64 + !wide as i64 * 4);
     }
 }
 

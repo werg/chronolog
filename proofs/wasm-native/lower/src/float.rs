@@ -36,9 +36,6 @@ impl Format {
     fn inf(self) -> u64 {
         (2 * self.bias + 1) << self.m
     }
-    fn nan(self) -> u64 {
-        self.inf() | 1 << (self.m - 1)
-    }
     /// Two to this power.
     fn two(self, e: u64) -> u64 {
         (self.bias + e) << self.m
@@ -53,6 +50,7 @@ enum Way {
     Down,
     Up,
     ToZero,
+    Nearest,
 }
 
 impl Fun {
@@ -97,10 +95,21 @@ impl Fun {
                 let v = self.float(Class::FMul, product::flags(product::SQRT, !f.wide), a, a);
                 self.mov(d, v);
             }
-            F32Ceil | F64Ceil => self.whole(f, Way::Up, d, a),
-            F32Floor | F64Floor => self.whole(f, Way::Down, d, a),
-            F32Trunc | F64Trunc => self.whole(f, Way::ToZero, d, a),
-            F32Nearest | F64Nearest => self.nearest(f, d, a),
+            F64Ceil => self.whole(f, Way::Up, d, a),
+            F64Floor => self.whole(f, Way::Down, d, a),
+            F64Trunc => self.whole(f, Way::ToZero, d, a),
+            F32Nearest | F64Nearest => self.whole(f, Way::Nearest, d, a),
+            F32Ceil | F32Floor | F32Trunc => {
+                let way = match op {
+                    F32Ceil => Way::Up,
+                    F32Floor => Way::Down,
+                    _ => Way::ToZero,
+                };
+                let (wide, v) = (self.sum(sum::TO_F64, a, a), self.reg());
+                self.whole(F64, way, v, wide);
+                let v = self.sum(sum::DOWN, R(v), R(v));
+                self.mov(d, v);
+            }
         }
     }
 
@@ -112,6 +121,11 @@ impl Fun {
             _ => F64,
         };
         let of = |op| product::flags(op, !f.wide);
+        // As one instruction, so that a branch finds it
+        let mut compare = |so, a, b| {
+            self.i(I::Float(Class::FSum, sum::compare(so, !f.wide), d, a, b));
+            R(d)
+        };
         let v = match op {
             F32Add | F64Add => self.sum(f.sum(), a, b),
             F32Sub | F64Sub => self.sum(f.sum() | sum::SUB, a, b),
@@ -124,170 +138,111 @@ impl Fun {
                 );
                 self.alu(Alu::Or, true, x, s)
             }
-            F32Eq | F64Eq => return self.equal(f, false, d, a, b),
-            F32Ne | F64Ne => return self.equal(f, true, d, a, b),
-            F32Lt | F64Lt => return self.order_of(f, false, d, a, b),
-            F32Gt | F64Gt => return self.order_of(f, false, d, b, a),
-            F32Le | F64Le => return self.order_of(f, true, d, a, b),
-            F32Ge | F64Ge => return self.order_of(f, true, d, b, a),
-            F32Min | F64Min => return self.least(f, true, d, a, b),
-            F32Max | F64Max => return self.least(f, false, d, a, b),
+            F32Eq | F64Eq => compare(sum::EQUAL, a, b),
+            F32Ne | F64Ne => compare(sum::EQUAL | sum::NOT, a, b),
+            F32Lt | F64Lt => compare(sum::LESS, a, b),
+            F32Gt | F64Gt => compare(sum::LESS, b, a),
+            F32Le | F64Le => compare(sum::LESS | sum::EQUAL, a, b),
+            F32Ge | F64Ge => compare(sum::LESS | sum::EQUAL, b, a),
+            F32Min | F64Min => self.sum(sum::pick(false, !f.wide), a, b),
+            F32Max | F64Max => self.sum(sum::pick(true, !f.wide), a, b),
         };
         self.mov(d, v);
     }
 
-    /// Goes on if neither is a NaN, and else elsewhere, with the two without their signs.
-    fn no_nan(&mut self, f: Format, a: V, b: V, other: Block) {
-        for v in [a, b] {
-            let x = self.alu(Alu::And, true, v, K(f.abs()));
-            self.check(Cc::Lt, x, K(f.inf() + 1), other);
-        }
-    }
-
-    fn equal(&mut self, f: Format, not: bool, d: Reg, a: V, b: V) {
-        let all = self.block();
-        let differ = self.fork(Cc::Eq, true, a, b);
-        // The same bits, which are equal but for a NaN
-        let x = self.alu(Alu::And, true, a, K(f.abs()));
-        let cc = if not { Cc::Ge } else { Cc::Lt };
-        self.i(I::Set(cc, true, d, x, K(f.inf() + 1)));
-        self.end(End::Jump(all));
-        self.at = differ;
-        // Two zeros
-        let any = self.alu(Alu::Or, true, a, b);
-        let x = self.alu(Alu::And, true, any, K(f.abs()));
-        let cc = if not { Cc::Ne } else { Cc::Eq };
-        self.i(I::Set(cc, true, d, x, K(0)));
-        self.end(End::Jump(all));
-        self.at = all;
-    }
-
-    /// `a < b`, or `a <= b`.
-    fn order_of(&mut self, f: Format, or_equal: bool, d: Reg, a: V, b: V) {
-        let (all, nan) = (self.block(), self.block());
-        let set = |g: &mut Fun, below: bool, a: V, b: V, next: Block| {
-            // By their bits: a < b, or not b < a
-            let less = if below { Cc::LtS } else { Cc::Lt };
-            g.i(if or_equal {
-                I::Set(less.not(), f.wide, d, b, a)
-            } else {
-                I::Set(less, f.wide, d, a, b)
-            });
-            g.end(End::Jump(all));
-            g.at = next;
-        };
-        self.no_nan(f, a, b, nan);
-        let any = self.alu(Alu::Or, true, a, b);
-        let signs = self.fork(Cc::GeS, f.wide, any, K(0));
-        set(self, false, a, b, signs);
-        let both = self.alu(Alu::And, true, a, b);
-        let one = self.fork(Cc::LtS, f.wide, both, K(0));
-        // The further from zero, the less
-        set(self, false, b, a, one);
-        let x = self.alu(Alu::And, true, any, K(f.abs()));
-        let some = self.fork(Cc::Eq, true, x, K(0));
-        self.done(d, K(or_equal as u64), all, some);
-        set(self, true, a, b, nan);
-        self.done(d, K(0), all, all);
-    }
-
-    /// The lesser of two, or the greater one.
-    fn least(&mut self, f: Format, least: bool, d: Reg, a: V, b: V) {
-        let (all, nan) = (self.block(), self.block());
-        self.no_nan(f, a, b, nan);
-        let any = self.alu(Alu::Or, true, a, b);
-        let both = self.alu(Alu::And, true, a, b);
-        let x = self.alu(Alu::And, true, any, K(f.abs()));
-        let some = self.fork(Cc::Eq, true, x, K(0));
-        // Zeros: a sign wins, or loses
-        self.done(d, if least { any } else { both }, all, some);
-        // Turned around for two with a sign
-        let less = self.reg();
-        self.i(I::Set(Cc::LtS, f.wide, less, a, b));
-        let signs = self.shift(Sh::ShrU, true, both, K(if f.wide { 63 } else { 31 }));
-        let less = self.alu(Alu::Xor, true, R(less), signs);
-        let (x, y) = if least { (a, b) } else { (b, a) };
-        let v = self.reg();
-        self.i(I::Select(v, x, y, less));
-        self.done(d, R(v), all, nan);
-        self.done(d, K(f.nan()), all, all);
-    }
-
-    /// Goes on if there can be a fraction. All else is itself, but a NaN becomes the canonical one: the sum with a zero of its sign.
-    fn fraction(&mut self, f: Format, d: Reg, a: V, x: V, sign: V, all: Block) {
-        let large = self.fork(Cc::Lt, true, x, K(f.two(f.m)));
-        let go = std::mem::replace(&mut self.at, large);
-        let v = self.sum(f.sum(), a, sign);
-        self.done(d, v, all, go);
-    }
-
-    fn nearest(&mut self, f: Format, d: Reg, a: V) {
+    /// Next to a number whose last place is one, a sum has no fraction left. All ways but to the nearest are for an `f64`.
+    fn whole(&mut self, f: Format, way: Way, d: Reg, a: V) {
         let all = self.block();
         let x = self.alu(Alu::And, true, a, K(f.abs()));
         let sign = self.alu(Alu::And, true, a, K(f.sign()));
-        self.fraction(f, d, a, x, sign, all);
-        // Next to a number whose last place is one, a sum has no fraction left
-        let far = self.alu(Alu::Or, true, sign, K(f.two(f.m)));
-        let v = self.sum(f.sum(), a, far);
-        let v = self.sum(f.sum() | sum::SUB, v, far);
+        let large = self.fork(Cc::Lt, true, x, K(f.two(f.m)));
+        let (sum, minus) = (f.sum(), f.sum() | sum::SUB);
+        let v = match way {
+            Way::Nearest | Way::ToZero => {
+                let far = self.alu(Alu::Or, true, sign, K(f.two(f.m)));
+                let cut = if way == Way::ToZero { sum::DIRECTED } else { 0 };
+                let v = self.sum(sum | cut, a, far);
+                self.sum(minus, v, far)
+            }
+            // Above 2^52 and below 2^53, whatever the sign: there, less of a sum is less
+            Way::Down => {
+                let one = self.shift(Sh::ShrU, true, sign, K(63 - f.m));
+                let far = self.alu(Alu::Add, true, one, K(f.two(f.m)));
+                let v = self.sum(sum | sum::DIRECTED, a, far);
+                self.sum(minus, v, far)
+            }
+            // -a, down
+            Way::Up => {
+                let one = self.shift(Sh::ShrS, true, sign, K(63 - f.m));
+                let far = self.alu(Alu::Add, true, one, K(f.two(f.m + 1)));
+                let v = self.sum(minus | sum::DIRECTED, far, a);
+                self.sum(minus, far, v)
+            }
+        };
         let v = self.alu(Alu::Or, true, v, sign);
+        self.done(d, v, all, large);
+        // There is no fraction in it, but a NaN becomes the canonical one: the sum with a zero of its sign
+        let v = self.sum(sum, a, sign);
         self.done(d, v, all, all);
     }
 
-    fn whole(&mut self, f: Format, way: Way, d: Reg, a: V) {
-        let (all, cut) = (self.block(), self.block());
-        let x = self.alu(Alu::And, true, a, K(f.abs()));
-        let sign = self.alu(Alu::And, true, a, K(f.sign()));
-        self.fraction(f, d, a, x, sign, all);
-        let v = self.reg();
-        let more = self.fork(Cc::Lt, true, x, K(f.two(0)));
-        self.done(v, sign, cut, more);
-        let e = self.shift(Sh::ShrU, true, x, K(f.m));
-        let by = self.alu(Alu::Sub, true, e, K(f.bias));
-        let below = self.shift(Sh::ShrU, true, K((1 << f.m) - 1), by);
-        let stays = self.alu(Alu::Xor, true, below, K(u64::MAX));
-        let kept = self.alu(Alu::And, true, a, stays);
-        self.done(v, kept, cut, cut);
-        // Towards zero so far
-        if way != Way::ToZero {
-            let differs = self.fork(Cc::Eq, true, R(v), a);
-            self.done(d, R(v), all, differs);
-            let cc = if way == Way::Down { Cc::Eq } else { Cc::Ne };
-            let other = self.fork(cc, true, sign, K(0));
-            self.done(d, R(v), all, other);
-            let one = f.two(0) | if way == Way::Down { f.sign() } else { 0 };
-            let next = self.sum(f.sum(), R(v), K(one));
-            return self.done(d, next, all, all);
-        }
-        self.done(d, R(v), all, all);
-    }
-
     /// `strict`: what doesn't fit traps, and else it is the nearest that does.
-    fn to_whole(&mut self, f: Format, bits: u64, signed: bool, strict: bool, d: Reg, a: V) {
+    fn to_whole(&mut self, from: Format, bits: u64, signed: bool, strict: bool, d: Reg, a: V) {
         let all = self.block();
-        let wide = bits == 64;
-        let x = self.alu(Alu::And, true, a, K(f.abs()));
-        let e = self.shift(Sh::ShrU, true, x, K(f.m));
-        let some = self.fork(Cc::Lt, true, e, K(f.bias));
-        self.done(d, K(0), all, some);
-        let limit = if signed { bits - 1 } else { bits };
-        let over = self.fork(Cc::Lt, true, e, K(f.bias + limit));
-        // Its first bit at the top, and then where it belongs
-        let top = self.shift(Sh::Shl, true, x, K(63 - f.m));
-        let top = self.alu(Alu::Or, true, top, K(1 << 63));
-        let by = self.alu(Alu::Sub, true, K(f.bias + 63), e);
-        let v = self.shift(Sh::ShrU, true, top, by);
-        let minus = self.fork(Cc::GeS, f.wide, a, K(0));
-        self.done(d, v, all, minus);
-        let large = "a number that is too large for a whole one";
-        if signed {
-            let v = self.alu(Alu::Sub, wide, K(0), v);
-            self.done(d, v, all, over);
-        } else if strict {
-            self.end(End::Trap(large.into()));
-            self.at = over;
+        let (f, wide) = (F64, bits == 64);
+        let a = if from.wide {
+            a
         } else {
-            self.done(d, K(0), all, over);
+            self.sum(sum::TO_F64, a, a)
+        };
+        let room = match (wide, signed) {
+            (true, _) => 52,
+            (false, true) => 31,
+            (false, false) => 32,
+        };
+        let abs = |g: &mut Self| g.alu(Alu::And, true, a, K(f.abs()));
+        let negative = |g: &mut Self| g.fork(Cc::GeS, true, a, K(0));
+        // Of those without a sign only what has none. What is above -1 has another way
+        let x = if signed { abs(self) } else { a };
+        let other = self.fork(Cc::Lt, true, x, K(f.two(room)));
+        // Next to 2^52 it lies in the lowest bits as a whole number does
+        let v = self.sum(sum::DIRECTED, x, K(f.two(52)));
+        let v = self.alu(Alu::And, true, v, K((1 << 52) - 1));
+        if signed {
+            let minus = negative(self);
+            self.done(d, v, all, minus);
+            let v = self.alu(Alu::Sub, wide, K(0), v);
+            self.done(d, v, all, other);
+        } else {
+            self.done(d, v, all, other);
+        }
+
+        let x = if signed { x } else { abs(self) };
+        if !signed {
+            let some = self.fork(Cc::Lt, true, x, K(f.two(0)));
+            self.done(d, K(0), all, some);
+        }
+        let large = "a number that is too large for a whole one";
+        if wide {
+            let e = self.shift(Sh::ShrU, true, x, K(f.m));
+            let limit = if signed { bits - 1 } else { bits };
+            let over = self.fork(Cc::Lt, true, e, K(f.bias + limit));
+            // Its first bit at the top, and then where it belongs
+            let top = self.shift(Sh::Shl, true, x, K(63 - f.m));
+            let top = self.alu(Alu::Or, true, top, K(1 << 63));
+            let by = self.alu(Alu::Sub, true, K(f.bias + 63), e);
+            let v = self.shift(Sh::ShrU, true, top, by);
+            let minus = negative(self);
+            self.done(d, v, all, minus);
+            if signed {
+                let v = self.alu(Alu::Sub, true, K(0), v);
+                self.done(d, v, all, over);
+            } else if strict {
+                self.end(End::Trap(large.into()));
+                self.at = over;
+            } else {
+                self.done(d, K(0), all, over);
+            }
         }
 
         let lowest = cut(wide, 1 << (bits - 1));
@@ -307,7 +262,7 @@ impl Fun {
             return;
         }
         let nan = self.fork(Cc::Lt, true, x, K(f.inf() + 1));
-        let minus = self.fork(Cc::GeS, f.wide, a, K(0));
+        let minus = negative(self);
         let most = cut(wide, u64::MAX);
         self.done(d, K(if signed { most >> 1 } else { most }), all, minus);
         self.done(d, K(if signed { lowest } else { 0 }), all, nan);
