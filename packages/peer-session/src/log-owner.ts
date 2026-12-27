@@ -443,7 +443,6 @@ export function serveLogApplication(
         stateRoot: view.stateRoot,
         authorityRoot: view.authorityRoot,
         bindingsRoot: view.bindingsRoot,
-        viewRoots: view.viewRoots,
         topics: view.topics,
         states,
         reuse,
@@ -1429,7 +1428,6 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly stateRoot: string
       readonly authorityRoot: string | null
       readonly bindingsRoot: string
-      readonly viewRoots: Readonly<Record<string, string>>
       readonly topics: readonly string[]
       readonly states: Readonly<Record<string, unknown>>
       readonly grants: Readonly<Record<string, readonly string[]>>
@@ -1444,7 +1442,6 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       stateRoot: opened.stateRoot,
       authorityRoot: opened.authorityRoot,
       bindingsRoot: opened.bindingsRoot,
-      viewRoots: opened.viewRoots,
       topics: capturedTopics,
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')

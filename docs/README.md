@@ -58,7 +58,8 @@
 ## Reference
 
 - [CRDT contract](CRDT_CONTRACT.md): the formal invariants every replica must uphold, covering ordering, state roots, encryption partitions, reducers, SQLite, key groups, admission, seals and snapshot verification.
-- [Datalog formal specification](DATALOG_SPEC.md): normative semantics, canonical CBOR encoding, Biscuit-style syntax, prolly-tree proof keys and multi-evaluator parity contract for `@chronolog/datalog`.
+- [The rule language](DATALOG_SPEC.md): what a program of `@chronolog/datalog` can say, which are refused, and how the engine keeps it up.
+- [Derived tables](DERIVED_TABLES.md): a design with a prototype, tables that a topic derives by rules for reducers to look things up in.
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): how builds, published sites, snapshots and checkpoints can be recomputed by anyone, and how a wrong result is challenged.
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
 - [Lazy replicas](LAZY_REPLICAS.md): a replica pays only for what its user observes or acts on: demand leases, verification policy, cost counters and the audit of eager work.
@@ -88,7 +89,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [`@chronolog/state-tree`](../packages/state-tree/README.md): binary Merkle state tree (`tree.wasm` / `tree-check.wasm`), seat and right proofs, cross-log `shown` verification and `StateParts`.
 - [`@chronolog/home-identity`](../packages/home-identity/README.md): Design S faceted identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll` and Sign in with Home.
 - [`@chronolog/zk-seat`](../packages/zk-seat/README.md): Plonky3 BLAKE3 STARK seat prover and verifier (`zk-seat.wasm`).
-- [`@chronolog/datalog`](../packages/datalog/src/index.ts): Biscuit-style stratifiable Datalog authority, SQL/DBSP + DRed incremental evaluator, and prolly-tree commitment proofs.
+- [`@chronolog/datalog`](../packages/datalog/src/index.ts): the rule language that rights are written in, and its incremental engine.
 - [`@chronolog/kernel`](../packages/kernel/src/index.ts): ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy.
 - [`@chronolog/derivations`](../packages/derivations/src/index.ts): ML-DSA-65 signed derivation claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction.
 - [`@chronolog/peer-session`](../packages/peer-session/README.md): the session API (`LogApplicationSession`, `LogSession`, `LogService`), key groups, admission, HTTP sync, browser tab owners, zero-key hosting and content mirrors.

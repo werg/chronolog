@@ -1325,8 +1325,7 @@ The 10k cold open gets a budget test against the numbers above.
   preset.
 - **Rotations** under this design are incremental deltas, where the jet is a full re-evaluation.
 
-So the authority fold has no jet. `delegation-workload.ts` is the workload of the Reference vs SQL/DBSP
-differential tests and the benchmarks.
+So the authority fold has no jet.
 
 ## 11. Privacy: who reads the rights
 

@@ -124,7 +124,7 @@ describe('rule sets', () => {
     expect(can(stateOf({ ...basePage, grants: [[writer, 'writer', 'topic:social']] }), writer, 'courier', 'keys:default', 0)).toBe(false)
   })
 
-  it('refuses malformed rule sets: missing outputs, a derived input, a wrong arity, a check, a builtin, unbounded recursion', () => {
+  it('refuses malformed rule sets: missing outputs, a derived input, a wrong arity, a check, a question to the host, unbounded recursion', () => {
     const refusal = (source: string): string => {
       try {
         analyzeAuthorityRules('x', source)
@@ -139,10 +139,12 @@ describe('rule sets', () => {
     expect(refusal(STANDARD_AUTHORITY_RULES.replace('relation grant(Subject, Role, Target, Until) base;', 'relation grant(Subject, Role, Target) base;')
       .replace('grant(Subject, Role, Target, Until), role_cap', 'grant(Subject, Role, Target), role_cap(Role, Cap), grant(Subject, Role, Target), role_cap')))
       .toMatch(/INPUT_ARITY|UNSAFE|ARITY/u)
-    expect(refusal(`${STANDARD_AUTHORITY_RULES} check if grant("x", "y", "z", 0);`)).toBe('CHECKS')
-    expect(refusal(`${STANDARD_AUTHORITY_RULES} relation trusted(I) base; subject_cap(S, "read", "page", 0) :- trusted(S), attests(S, S).`)).toBe('HOST_HOOK')
+    expect(refusal(`${STANDARD_AUTHORITY_RULES} check if grant("x", "y", "z", 0);`)).toBe('PARSE')
+    expect(refusal(`${STANDARD_AUTHORITY_RULES} relation trusted(I) base; subject_cap(S, "read", "page", 0) :- trusted(S), attests(S, S).`)).toBe('PARSE')
     expect(refusal(`${STANDARD_AUTHORITY_RULES} subject_cap(S, C, T, V) :- subject_cap(S, C, T, U), V = U + 1.`)).toBe('UNBOUNDED_RECURSION')
-    expect(refusal('this is not datalog')).not.toBe('accepted')
+    // An input that the set itself makes rows of, declared base or not
+    expect(refusal(`${STANDARD_AUTHORITY_RULES} grant(S, R, "page", U) :- grant(S, R, _, U).`)).toBe('BASE_WITH_RULE')
+    expect(refusal('this is not datalog')).toBe('PARSE')
   })
 })
 

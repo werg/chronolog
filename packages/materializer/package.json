@@ -42,7 +42,6 @@
     "@chronolog/authority": "workspace:*",
     "@chronolog/canonical": "workspace:*",
     "@chronolog/crypto": "workspace:*",
-    "@chronolog/datalog": "workspace:*",
     "@chronolog/derivations": "workspace:*",
     "@chronolog/kernel": "workspace:*",
     "@chronolog/prolly": "workspace:*",

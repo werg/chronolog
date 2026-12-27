@@ -1,7 +1,7 @@
 /**
  * Deterministic algorithmic & hot-path regression guard (`pnpm bench:check`).
  *
- * Uses exact counters (`perfCounters()`, Datalog `sqlSteps`, SQL/DBSP page writes, CAS reads) to
+ * Uses exact counters (`perfCounters()`, the rows that rules looked at, CAS reads) to
  * assert that core Chronolog invariants never silently regress to O(N) or O(N^2). Every algorithmic
  * assertion is a counter, so it does not flake on noisy CI runners. Timings in the report are
  * informational only, except the notification check's (it once took 700 ms a write):
@@ -10,10 +10,7 @@
  *   3. Duplicate peer delivery leaves the fold untouched.
  *   4. A single Prolly mutation rewrites only the affected paths.
  *   5. SQLite-CAS clean-fork reconstruction scaling + zero deleted-secret leakage.
- *   6. Datalog semi-naive + hash-index joins: the delegation benchmark takes O(|E| + |can|) reference
- *      `sqlSteps` (<= 10k at 501 nodes, < 2.5x per doubling), and a 10k-member roster takes <= 5N.
- *   7. Page-log authority: an admission fact costs the same incremental Datalog fuel at 250 and 500
- *      members (counter).
+ *   6. Page-log authority: an admission costs the rules the same work at 250 and 500 members (counter).
  */
 // First: this run's temporary files (its tools' included) live in an owned run directory
 import './lib/contain-tmp.ts'
@@ -21,15 +18,6 @@ import { readFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
-import {
-  delegationWorkloadFacts,
-  delegationWorkloadProgram,
-  evaluateProgram,
-  evaluateSqlDbsp,
-  vInt,
-  vString,
-} from '@chronolog/datalog'
-import type { DelegationWorkloadInput, WorkloadGrant } from '@chronolog/datalog'
 import { NegentropyReconciler } from '@chronolog/kernel/negentropy'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import {
@@ -155,105 +143,10 @@ async function checkProllyOlogNMutationAndDiff(): Promise<Record<string, number>
   }
 }
 
-async function checkDatalogO1DeltaAndSemiNaive(): Promise<Record<string, number>> {
-  const analyzed = delegationWorkloadProgram()
-  const grants: WorkloadGrant[] = Array.from({ length: 500 }, (_, i) => ({
-    hash: `g_${i}`,
-    issuer: 'root',
-    subject: `u_${i}`,
-    cap: 'write',
-    resource: 'doc1',
-    from: 1n,
-    until: 1000n,
-  }))
-  const input: DelegationWorkloadInput = {
-    evalPos: 50n,
-    grants,
-    revokes: [],
-    implies: [
-      { parentCap: 'admin', childCap: 'write' },
-      { parentCap: 'write', childCap: 'read' },
-    ],
-  }
-  const sqlEval = evaluateSqlDbsp(analyzed, { facts: delegationWorkloadFacts(input) })
-  try {
-    // Incremental 1-member grant & revoke delta must write O(1) pages (never recompute 500-row `can`!)
-    const t0 = performance.now()
-    const ins = sqlEval.applyDeltas([
-      {
-        relation: 'grant',
-        tuple: [vString('g_new'), vString('root'), vString('u_new'), vString('write'), vString('doc1'), vInt(1n), vInt(1000n)],
-        weight: 1,
-      },
-    ])
-    const rev = sqlEval.applyDeltas([
-      { relation: 'revoke', tuple: [vString('g_new'), vInt(20n)], weight: 1 },
-    ])
-    const deltaMs = Math.round((performance.now() - t0) * 100) / 100
-    assert(ins.usage.pageWrites <= 6, `SQL/DBSP 1-member grant expected pageWrites<=6 (O(1)), got ${ins.usage.pageWrites}`)
-    assert(rev.usage.pageWrites <= 6, `SQL/DBSP 1-member revoke expected pageWrites<=6 (O(1)), got ${rev.usage.pageWrites}`)
-
-    // Semi-naive indexed evaluation of a delegation tree (root -> lead -> teams -> 49 workers each)
-    // must take O(|E| + |can|) steps, never O(N^2): <= 10k at 501 nodes, and doubling the tree at most
-    // ~doubles them.
-    const delegation = (teams: number): WorkloadGrant[] => {
-      const out: WorkloadGrant[] = [
-        { hash: 'g_root', issuer: 'root', subject: 'lead', cap: 'admin', resource: 'doc1', from: 1n, until: 1000n },
-      ]
-      for (let t = 0; t < teams; t++) {
-        out.push({ hash: `gt_${t}`, issuer: 'lead', subject: `team_${t}`, cap: 'delegate', resource: 'doc1', from: 1n, until: 1000n })
-        for (let w = 0; w < 49; w++) {
-          out.push({ hash: `gw_${t}_${w}`, issuer: `team_${t}`, subject: `w_${t}_${w}`, cap: 'delegate', resource: 'doc1', from: 1n, until: 1000n })
-        }
-      }
-      return out
-    }
-    const t1 = performance.now()
-    const ref501 = evaluateProgram(analyzed, { facts: delegationWorkloadFacts({ ...input, grants: delegation(10) }) })
-    const delegation501Ms = Math.round((performance.now() - t1) * 100) / 100
-    const can501 = ref501.query('can').length
-    assert(can501 === 501 * 3, `expected 1503 can tuples, got ${can501}`)
-    assert(ref501.usage.sqlSteps <= 10_000, `semi-naive expected sqlSteps<=10000 on 501-node delegation, got ${ref501.usage.sqlSteps}`)
-    const ref1001 = evaluateProgram(analyzed, { facts: delegationWorkloadFacts({ ...input, grants: delegation(20) }) })
-    const can1001 = ref1001.query('can').length
-    assert(can1001 === 1001 * 3, `expected 3003 can tuples, got ${can1001}`)
-    const doubling = ref1001.usage.sqlSteps / ref501.usage.sqlSteps
-    assert(doubling < 2.5, `sqlSteps must grow linearly: steps(1001)/steps(501) = ${ref1001.usage.sqlSteps}/${ref501.usage.sqlSteps} = ${doubling.toFixed(2)} >= 2.5`)
-
-    // A 10,000-member roster: semi-naive evaluation derives each `can` tuple once, and the steps count
-    // each grant read, its indexed `config` probe, and each derived tuple read once as the delta of the
-    // one rule that can join it (`implies`; the delegation rules skip an empty `delegate_edge`) plus its
-    // probe: 5N here, never N^2.
-    const N = 10_000
-    const roster: WorkloadGrant[] = Array.from({ length: N }, (_, i) => ({
-      hash: `g_${i}`, issuer: 'root', subject: `user-${i}`, cap: 'write', resource: 'doc', from: 1n, until: 1000n,
-    }))
-    const t2 = performance.now()
-    const ref10k = evaluateProgram(analyzed, {
-      facts: delegationWorkloadFacts({ evalPos: 50n, grants: roster, revokes: [], implies: [{ parentCap: 'write', childCap: 'read' }] }),
-    })
-    const roster10kMs = Math.round((performance.now() - t2) * 100) / 100
-    assert(ref10k.query('can').length === N * 2, `10k-member roster expected ${N * 2} can tuples, got ${ref10k.query('can').length}`)
-    assert(ref10k.usage.sqlSteps <= 5 * N, `10k-member roster expected sqlSteps<=${5 * N} (O(|can|)), got ${ref10k.usage.sqlSteps}`)
-    return {
-      deltaMs,
-      insPageWrites: ins.usage.pageWrites,
-      revPageWrites: rev.usage.pageWrites,
-      delegationSteps: ref501.usage.sqlSteps,
-      delegation1001Steps: ref1001.usage.sqlSteps,
-      delegation501Ms,
-      roster10kSteps: ref10k.usage.sqlSteps,
-      roster10kMs,
-    }
-  } finally {
-    sqlEval.close()
-  }
-}
-
 /**
  * A page log's authority: admit `members` devices (50 per fact), then time `samples` single-device
  * admission facts end to end (`evaluationOf` + `applyAuthorityEntry`, signature check included)
- * and record the incremental Datalog fuel each charged. Devices carry 1952-byte (3904-hex) keys, as
+ * and record how many rows the rules looked at and changed for each. Devices carry 1952-byte (3904-hex) keys, as
  * ML-DSA-65 devices do.
  */
 function measureAuthorityAdmission(members: number, samples: number): { readonly medianMs: number; readonly fuel: number; readonly replayMs: number } {
@@ -287,7 +180,7 @@ function measureAuthorityAdmission(members: number, samples: number): { readonly
     if (!res.ok) throw new Error('unreachable')
     regs = res.registers
     history.push({ entry, timeMs: t })
-    return { ms, fuel: res.evaluation.totalFuel }
+    return { ms, fuel: res.evaluation.work }
   }
   const bulk = members - samples
   for (let i = 0; i < bulk; i += 50) {
@@ -631,7 +524,6 @@ const report = {
   ok: true,
   logAppend: await checkLogAppend(),
   prollyOlogNMutationAndDiff: await checkProllyOlogNMutationAndDiff(),
-  datalogO1DeltaAndSemiNaive: await checkDatalogO1DeltaAndSemiNaive(),
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
   keyDeliveryRequests: await checkKeyDeliveryRequests(),
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),

@@ -139,7 +139,7 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
   datalog: {
     name: '@chronolog/datalog',
     slug: 'chronolog-datalog',
-    description: 'Biscuit-style stratifiable Datalog authority engine with a JS reference interpreter and an incremental SQL/DBSP evaluator',
+    description: 'A small Datalog whose results are kept up with what changes, for the rights of a Chronolog log',
     repositoryDirectory: 'packages/datalog',
     workspacePackageJson: 'packages/datalog/package.json',
     readmePath: 'packages/datalog/README.md',
@@ -147,7 +147,7 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       index: 'packages/datalog/src/index.ts',
     },
     portableEntries: ['index'],
-    keywords: ['chronolog', 'datalog', 'authorization', 'dbsp'],
+    keywords: ['chronolog', 'datalog', 'authorization', 'incremental'],
     async smokeTest(dir) {
       runNode(dir, `
         import assert from 'node:assert/strict'

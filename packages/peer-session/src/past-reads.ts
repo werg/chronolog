@@ -66,7 +66,7 @@ export interface PastReadsAccess {
   registerStatePrograms(engine: DomainFoldEngine, domain: string, programs?: ModulePrograms | null): Promise<void>
   foldRows(engine: DomainFoldEngine, domain: string, rows: readonly LogRow[], options?: FoldRowsOptions): Promise<readonly CommandOutcomeRecord[]>
   evidenceOf(domain: string, folded: Pick<FoldedCut, 'settledCount' | 'provisional' | 'decided'>, refused: number): DomainReadEvidence
-  commitmentParts(engines: ReadonlyMap<string, DomainFoldEngine>, grantsAtMs: number, withViews: boolean): Pick<LogSessionSnapshot, 'authorityRoot' | 'bindingsRoot' | 'viewRoots' | 'stateRoot'>
+  commitmentParts(engines: ReadonlyMap<string, DomainFoldEngine>, grantsAtMs: number): Pick<LogSessionSnapshot, 'authorityRoot' | 'bindingsRoot' | 'stateRoot'>
 }
 
 /** A branch's base at a past moment (`LogSession.branchBaseAt`). */
@@ -384,7 +384,7 @@ export class PastReads {
       const evidence = this.#at.evidenceOf(domain, at.folded, refused)
       domains.set(domain, { label: engine.label, stateRoot: bytesToHex(this.#at.states.root(domain, foldRows, cut.t)), states: engine.topicStates(true), topicPrograms, programOf, topicRoots: this.#at.states.topicRoots(domain, foldRows, cut.t), foldHeads: engine.foldHeads(), results: engine.topicResults(), folded: at.folded, evidence })
     }
-    const parts = this.#at.commitmentParts(engines, cut.t, false)
+    const parts = this.#at.commitmentParts(engines, cut.t)
     const rawGrants = view?.grants(cut.t)
     const snapshot: LogSessionSnapshot = {
       // Never pinned: it holds no local view roots
@@ -392,7 +392,6 @@ export class PastReads {
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
-      viewRoots: parts.viewRoots,
       domains,
       authorityGrants: rawGrants === undefined ? undefined : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])]))),
       declaredCapabilities: view?.declaredCapabilities(cut.t),

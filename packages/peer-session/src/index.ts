@@ -10,7 +10,6 @@ export * from './device.js'
 export * from '@chronolog/authority'
 // The fact kernel, Prolly trees and Datalog, from this one entry (the portable authority codec carries none of them).
 export * from '@chronolog/prolly'
-export * from '@chronolog/datalog'
 export * from '@chronolog/kernel'
 
 /**

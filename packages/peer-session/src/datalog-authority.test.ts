@@ -2037,7 +2037,7 @@ describe('evaluation work', () => {
       return {
         evaluations: authorityEvaluationCounters.evaluations,
         lookups: authorityCounters.lookups,
-        fuel: res.evaluation.totalFuel,
+        fuel: res.evaluation.work,
       }
     }
     const [small, large] = [measure(1_000), measure(10_000)]

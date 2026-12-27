@@ -924,7 +924,6 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
 | Guest attestation clock | Author time in both. Expiry is bounded by what is closed |
 | Notices | The service's unsigned `atMs`: a wake-up hint only |
 | Pruning | Behind a checkpoint at a final cut |
-| sql-dbsp, read views | Final view at the final cut. Provisional view as before |
 
 ## The service's role
 

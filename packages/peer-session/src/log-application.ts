@@ -647,7 +647,6 @@ export interface LogReadView {
   /** Active topic bindings commitment at this snapshot. */
   readonly bindingsRoot: string
   /** Registered incremental Prolly view roots at this snapshot (`<domain>:<relation> -> root`). */
-  readonly viewRoots: Readonly<Record<string, string>>
   /** All active topic names captured in this snapshot (genesis + dynamically bound topics). */
   readonly topics: readonly string[]
   topic<T = unknown>(name: string): T | undefined
@@ -2153,7 +2152,6 @@ export class LogApplicationSession {
       stateRoot: snapshot.stateRoot,
       authorityRoot: snapshot.authorityRoot,
       bindingsRoot: snapshot.bindingsRoot,
-      viewRoots: snapshot.viewRoots,
       get topics() { return topics ??= Object.freeze([...new Set([...snapshot.domains.values()].flatMap(d => [...d.states.keys()]))].sort()) },
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
@@ -3248,24 +3246,6 @@ export class LogApplicationSession {
 
   isMember(principalHex: string = this.id): boolean {
     return this.#grants(principalHex).length > 0
-  }
-
-  // --- incremental Datalog / Prolly views ---
-
-  registerViewEngine(name: string, views: Parameters<LogSession['registerViewEngine']>[1]): void {
-    this.session.registerViewEngine(name, views)
-  }
-
-  getViewEngine(name?: string): ReturnType<LogSession['getViewEngine']> {
-    return this.session.getViewEngine(name)
-  }
-
-  subscribeView(
-    name: string,
-    relation: string,
-    listener: Parameters<LogSession['subscribeView']>[2],
-  ): () => void {
-    return this.session.subscribeView(name, relation, listener)
   }
 
   // --- members and keys ---

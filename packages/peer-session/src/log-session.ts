@@ -88,7 +88,6 @@ import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
-import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
@@ -998,8 +997,7 @@ export class LogSession {
   readonly #genesis: DomainLogGenesis
   readonly #domainSpecs = new Map<string, DomainRecord>()
   readonly #engines = new Map<string, DomainFoldEngine>()
-  readonly #viewEngines = new Map<string, IncrementalDatalogViews>()
-  readonly #pinnedSnapshots = new Map<number, { readonly stateRoot: string; readonly viewRoots: Readonly<Record<string, string>> }>()
+  readonly #pinnedSnapshots = new Map<number, { readonly stateRoot: string }>()
   #nextSnapshotPinId = 1
   /** Each domain's settled prefix, applied once: a sync applies only the records it added. `withdrawn`: the withdrawals it was folded under. */
   readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number; readonly withdrawn: ReadonlySet<string> }>()
@@ -2510,7 +2508,6 @@ export class LogSession {
       this.#latestAnswers.clear()
       this.#engines.clear()
       this.#settledEngines.clear()
-      this.#viewEngines.clear()
       this.#shownFolds.clear()
       this.#states.close()
       this.#pinnedSnapshots.clear()
@@ -3088,24 +3085,6 @@ export class LogSession {
     return hash === undefined ? undefined : this.#modulePrograms?.get(hash, domain)
   }
 
-  /** Register an incremental Datalog/Prolly view engine for `domain`; reducers cannot read it. */
-  registerViewEngine(name: string, views: IncrementalDatalogViews): void {
-    const domain = this.domainOf(name)
-    this.#viewEngines.set(domain, views)
-  }
-
-  getViewEngine(name = ROOT_TOPIC): IncrementalDatalogViews | undefined {
-    const domain = this.domainOf(name)
-    return this.#viewEngines.get(domain)
-  }
-
-  subscribeView(name: string, relation: string, listener: RelationDeltaListener): () => void {
-    const domain = this.domainOf(name)
-    const views = this.#viewEngines.get(domain)
-    if (views === undefined) throw new Error(`SESSION_UNKNOWN_VIEW_DOMAIN:${domain}`)
-    return views.subscribe(relation, listener)
-  }
-
   /** The domains' states as trees, and where their parts are. */
   readonly #states = new DomainStates({
     logId: () => this.logId,
@@ -3158,11 +3137,10 @@ export class LogSession {
     return root
   }
 
-  /** The commitments of `engines` (the live ones by default), the authority as of `grantsAtMs` and, when `withViews`, the local views. */
-  #computeCommitmentParts(engines: ReadonlyMap<string, DomainFoldEngine> = this.#engines, grantsAtMs = Number.MAX_SAFE_INTEGER, withViews = true): {
+  /** The commitments of `engines` (the live ones by default) and the authority as of `grantsAtMs`. */
+  #computeCommitmentParts(engines: ReadonlyMap<string, DomainFoldEngine> = this.#engines, grantsAtMs = Number.MAX_SAFE_INTEGER): {
     readonly authorityRoot: string | null
     readonly bindingsRoot: string
-    readonly viewRoots: Readonly<Record<string, string>>
     readonly stateRoot: string
   } {
     const rootEntries: Array<[string, string]> = []
@@ -3181,29 +3159,16 @@ export class LogSession {
             .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
             .map(([p, caps]) => [p, [...caps].sort()]),
         ])))
-    const viewRootEntries: Array<[string, string]> = []
-    const viewRoots: Record<string, string> = {}
-    for (const [domain, views] of [...(withViews ? this.#viewEngines : new Map<string, IncrementalDatalogViews>()).entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      for (const rel of [...views.analyzed.relations.keys()].sort()) {
-        const r = views.rootOf(rel)
-        if (r !== null) {
-          const k = `${domain}:${rel}`
-          viewRoots[k] = r
-          viewRootEntries.push([k, r])
-        }
-      }
-    }
     const stateRoot = bytesToHex(sha256Sync(encodeKernelCbor([
       'chronolog/session-state/v2',
       rootEntries,
       authorityRoot,
       bindingsRoot,
-      viewRootEntries,
+      [],
     ])))
     return {
       authorityRoot,
       bindingsRoot,
-      viewRoots: Object.freeze(viewRoots),
       stateRoot,
     }
   }
@@ -3488,13 +3453,12 @@ export class LogSession {
       : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])])))
     const parts = this.#computeCommitmentParts()
     const pinId = this.#nextSnapshotPinId++
-    this.#pinnedSnapshots.set(pinId, { stateRoot: parts.stateRoot, viewRoots: parts.viewRoots })
+    this.#pinnedSnapshots.set(pinId, { stateRoot: parts.stateRoot })
     return {
       pinId,
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
-      viewRoots: parts.viewRoots,
       domains,
       authorityGrants,
       declaredCapabilities: this.#authorityView?.declaredCapabilities(Number.MAX_SAFE_INTEGER),

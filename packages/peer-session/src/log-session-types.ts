@@ -671,7 +671,6 @@ export interface LogSessionSnapshot {
   readonly stateRoot: string
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
-  readonly viewRoots: Readonly<Record<string, string>>
   readonly domains: ReadonlyMap<string, {
     readonly label: string
     readonly stateRoot: string
