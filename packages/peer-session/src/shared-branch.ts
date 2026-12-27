@@ -1,14 +1,16 @@
 /**
  * Branches that several share: a log of their own, forked from what this one shows (`LogApplicationSession.branch({ shared: true })`, `joinBranch`). Loaded with the first one.
  */
-import { isTemplate } from '@chronolog/canonical'
+import { isTemplate, ROOT_TOPIC } from '@chronolog/canonical'
 import { BranchHistory, branchEntry } from './branch-history.js'
 import { branchWrite } from './branch-write.js'
+import { domainUsesAt, registryAt, type BindRegister } from './datalog-authority.js'
 import type { LogApplicationSession } from './log-application.js'
 import { commandOfUpdate, forkStateDigest, type LogBranch, type LogBranchEntry, type LogBranchOutcome, type LogBranchSubmitResult } from './log-branch.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 import { SessionError } from './operation-error.js'
+import { DEFAULT_INTERPRETER, REDUCER_SANDBOX_PROFILE } from './program-registry.js'
 
 export interface SharedBranchParent {
   readonly app: LogApplicationSession
@@ -39,6 +41,7 @@ export async function openSharedBranch(parent: SharedBranchParent, domain: strin
       const res = await child.session.bindTopic({
         topic,
         module: b.module,
+        interpreter: await interpreterIn(child.session, b),
         exportName: b.exportName,
         imports: b.imports,
         builtins: b.builtins,
@@ -53,6 +56,23 @@ export async function openSharedBranch(parent: SharedBranchParent, domain: strin
     await child.sync()
   }
   return wrapSharedBranch(parent, domain, child, forked.childGenesis)
+}
+
+/** The name that the branch's log has for the interpreter of `b`. Where the parent's stands for another there, it is named first, and allowed. */
+async function interpreterIn(session: LogSession, { interpreter, interpreterRef, domain }: BindRegister): Promise<string> {
+  const now = () => session.authority!.latest().registers, last = Number.MAX_SAFE_INTEGER
+  const known = [interpreter, DEFAULT_INTERPRETER].find(name => registryAt(now(), name, last)?.ref === interpreterRef)
+  if (known !== undefined) return known
+  const must = async (...says: Parameters<LogSession['submitAuthority']>[0]) => {
+    const said = await session.submitAuthority(says)
+    if (!said.ok) throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${interpreter}:${said.code}`)
+  }
+  await must({ relation: 'registry_entry', registry: 'interpreter', name: interpreter, ref: interpreterRef, profile: REDUCER_SANDBOX_PROFILE })
+  for (const topic of new Set([ROOT_TOPIC, domain])) {
+    const uses = domainUsesAt(now(), topic, last) ?? []
+    if (!uses.includes(interpreter)) await must({ relation: 'settings', topic, allows: [...uses, interpreter].sort() })
+  }
+  return interpreter
 }
 
 /** `LogApplicationSession.joinBranch`. */

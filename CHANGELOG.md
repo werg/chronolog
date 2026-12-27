@@ -39,6 +39,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   with 10,000, folding a setting took 58 to 140 ms and takes under 1 ms (`bench/many-domains.bench.ts`).
 - Settings of `game/*` that change later also reach the domains there that began before.
 - **A trial of a command that somebody else has to sign is no longer refused.** `openCandidate().simulate` (and a branch) left the other signers' names out of the entry, so a batch program answered `ENTRY_NEEDS_KEY`. As a write, it needs their keys (`ENTRY_KEY_UNKNOWN`).
+- **Breaking: a log can carry the interpreter of its JavaScript reducers** ([SOVEREIGN_DOMAINS.md](docs/SOVEREIGN_DOMAINS.md#interpreters-of-javascript-reducers)). A binding pinned to a build that a device wasn't built with was refused there. Now the device fetches that build by its hash, checks it and runs it,
+  and waits while it can't be had. A shared branch takes the interpreters of its topics along. An interpreter's ref is the hash of QuickJS's bytes with the prelude and the name of the host bridge, no longer of a build's name, so every binding has another program hash. `DEFAULT_RUNTIME_MANIFEST.js` names the host bridge (`quickjs-bridge@1`).
 - **Breaking:** the protocol's number is 6.
 
 ### On-log modules

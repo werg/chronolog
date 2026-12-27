@@ -1,13 +1,6 @@
-import {
-  newQuickJSWASMModuleFromVariant,
-  newVariant,
-  type QuickJSContext,
-  type QuickJSRuntime,
-  type QuickJSSyncVariant,
-  type QuickJSWASMModule,
-} from 'quickjs-emscripten-core'
-import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
+import type { QuickJSContext, QuickJSRuntime, QuickJSWASMModule } from 'quickjs-emscripten-core'
 import { perfCount } from '@chronolog/canonical'
+import type { QuickJsEngine } from './quickjs-engine.js'
 
 /**
  * Warm QuickJS memory images.
@@ -319,48 +312,43 @@ interface SlotSet {
   readonly pending: (Promise<void> | undefined)[]
 }
 
-const defaultSlots: SlotSet = { slots: [], pending: [] }
-const moduleSlots = new WeakMap<WebAssembly.Module, SlotSet>()
+const engineSlots = new WeakMap<QuickJsEngine, SlotSet>()
 
-function slotSet(wasmModule: WebAssembly.Module | undefined): SlotSet {
-  if (wasmModule === undefined) return defaultSlots
-  let set = moduleSlots.get(wasmModule)
+function slotSet(engine: QuickJsEngine): SlotSet {
+  let set = engineSlots.get(engine)
   if (set === undefined) {
     set = { slots: [], pending: [] }
-    moduleSlots.set(wasmModule, set)
+    engineSlots.set(engine, set)
   }
   return set
 }
 
 /** The idle image slot for `depth`, or undefined (then starts instantiating one for next time). */
-export function vmImageSlot(wasmModule: WebAssembly.Module | undefined, depth: number): VmImageSlot | undefined {
+export function vmImageSlot(engine: QuickJsEngine, depth: number): VmImageSlot | undefined {
   if (budgetBytes === 0 || depth >= MAX_DEPTH) return undefined
-  const set = slotSet(wasmModule)
+  const set = slotSet(engine)
   const slot = set.slots[depth]
   if (slot !== undefined && !slot.retired) return slot.busy ? undefined : slot
-  void ensureVmImageSlot(wasmModule, depth)
+  void ensureVmImageSlot(engine, depth)
   return undefined
 }
 
 /** Whether the image slot for `depth` is already instantiated (sync fast-path check). */
-export function hasVmImageSlot(wasmModule: WebAssembly.Module | undefined, depth: number): boolean {
+export function hasVmImageSlot(engine: QuickJsEngine, depth: number): boolean {
   if (budgetBytes === 0 || depth >= MAX_DEPTH) return true
-  const existing = slotSet(wasmModule).slots[depth]
+  const existing = slotSet(engine).slots[depth]
   return existing !== undefined && !existing.retired
 }
 
 /** Instantiate the image slot for `depth` (idempotent). */
-export function ensureVmImageSlot(wasmModule: WebAssembly.Module | undefined, depth: number): Promise<void> {
+export function ensureVmImageSlot(engine: QuickJsEngine, depth: number): Promise<void> {
   if (budgetBytes === 0 || depth >= MAX_DEPTH) return Promise.resolve()
-  const set = slotSet(wasmModule)
+  const set = slotSet(engine)
   const existing = set.slots[depth]
   if (existing !== undefined && !existing.retired) return Promise.resolve()
   const pending = set.pending[depth]
   if (pending !== undefined) return pending
-  const syncBase = baseVariant as unknown as QuickJSSyncVariant
-  const created = (wasmModule === undefined
-    ? newQuickJSWASMModuleFromVariant(syncBase)
-    : newQuickJSWASMModuleFromVariant(newVariant(syncBase, { wasmModule })))
+  const created = engine.create()
     .then(qjs => { set.slots[depth] = new VmImageSlot(qjs) })
     .catch(() => { /* images are an optimization; invocations take the fresh path */ })
     .finally(() => { set.pending[depth] = undefined })

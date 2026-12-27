@@ -53,8 +53,8 @@ import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, D
 import type { OrderedRules } from './ordered-rules.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
-import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF } from './program-registry.js'
-import { programRef } from './program-bodies.js'
+import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, ZK_SHOWN_PROFILE, ZK_SHOWN_VERIFIER_REF, type RegistryKind } from './program-registry.js'
+import { PROGRAM_MAX_BYTES, programRef } from './program-bodies.js'
 import type { ExportCache, ExportCacheStats } from './domain-exports.js'
 
 /** A source of program bodies: a peer link (`PeerFactLink.fetchBody`). */
@@ -94,7 +94,7 @@ import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHos
 import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
+import { CAS_BLOB_ENCODING_HEADER, casRef, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
 import { keysChanged } from './layered-map.js'
 import { isProposable, holdsOrder, needsMore, setsMore, setsOrder, type FoldsOnto, AuthorityRegisters, domainFactKey, domainUsesAt, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
@@ -3605,10 +3605,11 @@ export class LogSession {
     }
     return this.#runOf(b)!
   }
-  /** Fetches what bindings run. What they name themselves anybody may hear, and the rest is asked for by its copy. */
+  /** Fetches what bindings run. What they name themselves anybody may hear, and the rest is asked for by its copy. An interpreter comes as every program that the registry names. */
   async #fetchBound(hashes: readonly string[]): Promise<void> {
-    const open = hashes.filter(hash => !this.#behindCopies.has(hash)), others = hashes.filter(hash => this.#behindCopies.has(hash))
-    await Promise.all([open.length > 0 && this.fetchContent(open, undefined, { isPublic: true }), others.length > 0 && this.fetchContent(others)])
+    const programs = hashes.filter(hash => this.#registryNames(casRef(hash), 'interpreter')), rest = hashes.filter(hash => !programs.includes(hash))
+    const open = rest.filter(hash => !this.#behindCopies.has(hash)), others = rest.filter(hash => this.#behindCopies.has(hash))
+    await Promise.all([...programs.map(hash => this.#interpreterHere(casRef(hash))), open.length > 0 && this.fetchContent(open, undefined, { isPublic: true }), others.length > 0 && this.fetchContent(others)])
   }
 
   /** `program` as a binding of `domain` may name it to anybody (`OwnContent.bound`). It throws where it names private content that would have to go out openly. */
@@ -7377,9 +7378,6 @@ export class LogSession {
   /** Where a lane domain's final prefix stands: what is folded past it is there at least. */
   readonly #lanePositions = new Map<string, FoldPlace>()
 
-  /** Most bytes a finality verifier program body may have (the pinned-wasm profile caps its memory anyway). */
-  static readonly #MAX_PROGRAM_BYTES = 16 << 20
-
   /** Peer links that serve program bodies (`log-peer-entries.ts`). */
   readonly #bodyPeers = new Set<BodyPeer>()
 
@@ -7487,7 +7485,7 @@ export class LogSession {
     const held = this.#authorityView?.programs.held(ref)
     if (held !== undefined) return held
     const cas = this.#modulePrograms?.options.cas
-    return cas === undefined ? null : readBlobDag(cas, parseCasRef(ref), 'public', { maxBytes: LogSession.#MAX_PROGRAM_BYTES })
+    return cas === undefined ? null : readBlobDag(cas, parseCasRef(ref), 'public', { maxBytes: PROGRAM_MAX_BYTES })
   }
 
   /**
@@ -7495,9 +7493,20 @@ export class LogSession {
    * any position) and this device holds itself, so a peer link is never a relay for other content.
    */
   async peerProgramBody(ref: string): Promise<Uint8Array | null> {
+    return this.#registryNames(ref) ? this.#heldProgramBody(ref) : null
+  }
+
+  /** Whether an entry of the log's registry, at any position, names `ref` (as a program of `kind`). */
+  #registryNames(ref: string, kind?: RegistryKind): boolean {
     const registry = this.#authorityView?.latest().registers.registry
-    const named = [...(registry?.values() ?? [])].some(segments => segments.some(s => s.ref === ref))
-    return named ? this.#heldProgramBody(ref) : null
+    return [...(registry?.values() ?? [])].some(segments => segments.some(s => s.ref === ref && (kind === undefined || s.registry === kind)))
+  }
+
+  /** Put the interpreter `ref` where reducers read it, which is this device's CAS. One that can't be had stays missing, and what needs it waits. */
+  async #interpreterHere(ref: string): Promise<void> {
+    const inline = this.#authorityView?.programs.held(ref) !== undefined, cas = this.#modulePrograms?.options.cas
+    const body = await this.#loadProgramBody(ref).catch(() => null)
+    if (inline && body !== null && cas !== undefined) await putBlobDag(cas, body, 'public')
   }
 
   /** Program bodies being fetched, so concurrent loads of one ref share a fetch. */
@@ -7529,7 +7538,7 @@ export class LogSession {
     const cancel = new AbortController()
     const sources: Promise<Uint8Array | null>[] = [...this.#bodyPeers].map(peer => peer.fetchBody(ref, { signal: cancel.signal }))
     if (cas !== undefined) {
-      sources.push(this.#fetchContentInto(cas, [hash], { isPublic: true }).then(() => readBlobDag(cas, hash, 'public', { maxBytes: LogSession.#MAX_PROGRAM_BYTES })).catch(() => null))
+      sources.push(this.#fetchContentInto(cas, [hash], { isPublic: true }).then(() => readBlobDag(cas, hash, 'public', { maxBytes: PROGRAM_MAX_BYTES })).catch(() => null))
     }
     const bytes = await new Promise<Uint8Array | null>(resolve => {
       let open = sources.length

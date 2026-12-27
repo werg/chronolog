@@ -1738,6 +1738,7 @@ export class DerivationTable implements DeriveHost {
         ...(view.topicBindings !== undefined ? { topicBindings: view.topicBindings } : {}),
         builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
         moduleSpecifier: binding.module,
+        ...(binding.interpreter === undefined ? {} : { interpreter: binding.interpreter }),
         ...(binding.closedImports === true ? { closedImports: true } : {}),
         exportName: binding.export ?? 'default',
         method: 'query',

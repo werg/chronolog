@@ -13,7 +13,7 @@
  * standard name): a replica loads only those programs, and a binding may name only a listed one.
  */
 import { utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
+import { QUICKJS_INTERPRETER_REF } from '../../materializer/src/quickjs-interpreter-artifact.js'
 import { RECEIPT_VERIFIER_CAS_REF } from '../../materializer/src/receipt-verifier-artifact.js'
 import { ANCHOR_QUORUM_PROGRAM_REF, SEQUENCE_PROGRAM_REF } from './finality-programs.generated.js'
 import { programRef } from './program-bodies.js'
@@ -47,12 +47,8 @@ export const REDUCER_SANDBOX_PROFILE = 'reducer-sandbox/v1'
 /** The interpreter a binding runs under when it names none. */
 export const DEFAULT_INTERPRETER = 'quickjs'
 
-/**
- * The CAS ref of the reducer runtime this client embeds: its exact build name
- * (`DEFAULT_RUNTIME_MANIFEST.js`, which versions the host bridge and kernel semantics too). A binding
- * whose interpreter resolves to another ref does not run here (`vm:module_rejected`).
- */
-export const QUICKJS_INTERPRETER_REF = programRef(utf8(DEFAULT_RUNTIME_MANIFEST.js))
+/** The interpreter this client was built with, by the hash of its body. Another one is fetched like any program a registry names. */
+export { QUICKJS_INTERPRETER_REF }
 
 /** The interpreter of batch programs (docs/BATCH_PROGRAMS.md), which every client embeds: its name in a binding, and its exact build. */
 export const BATCH_INTERPRETER = 'batch'

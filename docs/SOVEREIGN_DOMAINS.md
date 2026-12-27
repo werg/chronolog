@@ -508,11 +508,9 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   program change, which takes a `rebind` and moves the revision. The identical-`bind` and no-op
   `rebind` checks compare the hash under the resolved ref. A bind of a bound topic is refused as
   existing (`AUTHORITY_BIND_EXISTS`), and a stale rebind as stale (`AUTHORITY_REBIND_STALE`), before
-  the interpreter name is checked. This client runs the QuickJS build it embeds
-  (`QUICKJS_INTERPRETER_REF`, the ref of `DEFAULT_RUNTIME_MANIFEST.js`, profile
-  `reducer-sandbox/v1`) and batch programs (`BATCH_INTERPRETER_REF`, profile `batch-program/v1`,
-  [Batch programs](BATCH_PROGRAMS.md)). A binding pinned to any other ref has its writes and reads refused as
-  `vm:module_rejected`, on every replica of this build.
+  the interpreter name is checked. Batch programs have an interpreter of their own, which every client embeds
+  (`BATCH_INTERPRETER_REF`, profile `batch-program/v1`, [Batch programs](BATCH_PROGRAMS.md)). All others are
+  [interpreters of JavaScript reducers](#interpreters-of-javascript-reducers), which a log can carry.
 - **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned receipt verifier
   (`RECEIPT_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
   Finality verifiers (zk validity, fraud proofs) and process proofs call a verifier only through the registry.
@@ -547,14 +545,33 @@ domain moves to the rotated build only by binding again. Evidence produced under
 therefore keeps verifying with the old ref, which stays named in the record of the cut it decided
 (§7).
 
-The session takes a program's body from one of three places:
+The session takes a verifier's body from one of three places:
 - inline in its registry entry;
 - this device's CAS;
-- the host's content fetch. A peer CAS fetch of program bodies is still to come.
+- every linked peer and the host, asked at once ([program bodies](PAGE_PEERS.md)).
 
 The runtime checks the bytes against the ref before it compiles them. A body that cannot be had,
 or does not hash to its ref, is reported as `FINALITY_PROGRAM_UNAVAILABLE`, and that segment
 decides nothing. No write waits on it.
+
+### Interpreters of JavaScript reducers
+
+An interpreter is one body, and its ref is the hash of it (profile `reducer-sandbox/v1`): the WebAssembly of QuickJS, with one more custom section, `chronolog.interpreter`. The section holds the name of the host bridge that the build is written for, a line break, and the prelude, which every fresh context runs first. `interpreterBody` in `quickjs-interpreter.ts` makes one. `QUICKJS_INTERPRETER_REF` is the one a client was built with, so a change of QuickJS or of the prelude is another interpreter.
+
+**Where it comes from.** If a binding is pinned to the client's own build, nothing is loaded. Any other is taken like every program that the registry names: from its entry, this device's CAS, a linked peer or the host, checked against the ref and kept in the CAS. It is compiled once for all sandboxes of a thread, and the four used last are kept compiled.
+- An entry of an interpreter without its body declares the ref as content, so the service takes it only once the log has the body (`CONTENT_UNAVAILABLE`). That goes for the client's own build too, since later clients won't have it. QuickJS is larger than a body in an entry can be (256 KiB).
+- While a device can't get it, its fold waits (`missing-content`), as for a module. Nothing is refused.
+
+**Going over to another.** An entry under a name that a log uses already, `quickjs` too, gives the name another build from its place on. A topic keeps the build that it was bound under until it is bound again, and a replay runs each write under the build of its place. A shared branch gets the builds of its topics into its own log. A branch from a past moment runs what comes after it under the latest bindings, as it does for programs, so under the interpreters of these.
+
+**What is checked.** The body has to have the section, the memory, imports and exports of the bridge with their exact types, and nothing else to import. It is metered as other WebAssembly is, and has to start: the prelude must answer as the bridge needs it, within 2^30 instructions. A body that fails is refused as `vm:module_rejected`, on every device alike, and so is a call in which the interpreter ends itself (a trap). Fuel is the ticks of QuickJS's interrupt handler, as with the client's own build. A build that runs 2^34 instructions without polling is stopped as a fault of the device, never as an outcome.
+
+**What stays with the device** is the host's side: the functions that the build calls and is called by, JSON views, what a tick costs, how the heap is measured, and the stack sizes. Its name is `DEFAULT_RUNTIME_MANIFEST.js` (`quickjs-bridge@1`), and changes with any of them. A device whose bridge has another name than the one an interpreter is written for can't judge that interpreter: it waits (`UNSUPPORTED_REDUCER_RUNTIME`) and goes on once its client has that bridge. The shims of `chronolog:` modules stay with the device as well. A binding names each by its own id (`builtins`). Clock, time zone, environment and files answer the same everywhere to a build that is loaded.
+
+**Limits.**
+- The genesis names no interpreter. `quickjs` is what the client that reads the log was built with, so two versions with different builds see different programs under that name. A log is safe from that where it names its interpreter in an entry and binds its topics to that.
+- Whoever may write `registry_entry` is trusted with a build that is deterministic. Instances are used again between calls, so one made to tell calls apart could make devices disagree about the topics that it runs.
+- A host that can't compile WebAssembly while it runs (Cloudflare Workers) runs only the build it came with.
 
 Seals only accumulate. `registry:<name>` on `authority` freezes an entry, `settings.allows` on a domain its
 list, and `settings.order` on a domain its binding.

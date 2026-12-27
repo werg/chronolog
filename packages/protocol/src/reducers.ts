@@ -35,8 +35,9 @@ export interface TopicUpdate {
 }
 
 export const DEFAULT_RUNTIME_MANIFEST: RuntimeManifest = Object.freeze({
-  // The suffix versions Chronolog's host bridge and kernel semantics independently of QuickJS.
-  js: 'quickjs-ng@0.32.0-chronolog.4',
+  // The host's side of the interpreter, which stays with a device (`quickjs-interpreter.ts` in `@chronolog/materializer` says what it
+  // comprises). QuickJS itself and the prelude are named by the hash of the interpreter's body.
+  js: 'quickjs-bridge@1',
   builtins: Object.freeze({
     'chronolog:crypto': 'crypto@6',
     'chronolog:cas': 'cas@1',
