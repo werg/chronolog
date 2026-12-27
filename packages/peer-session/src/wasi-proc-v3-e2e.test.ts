@@ -302,6 +302,9 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       expect((await (await app.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: 'live-prolly-input' } })).finalized()).outcome).toBe('accepted')
       expect((await (await app.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
       await shown(app)
+      // By itself it does so after a quiet while
+      await app.session.publishAttestations()
+      await app.sync()
     })).toBe(1)
     expect([await visit(alice, shown), await visit(bob, shown), await visit(bob, shown)]).toEqual([0, 0, 0])
   }, 30_000)

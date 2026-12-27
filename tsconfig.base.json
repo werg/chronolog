@@ -136,6 +136,9 @@
       "@chronolog/materializer/pinned-wasm-compile": [
         "./packages/materializer/src/pinned-wasm-compile.ts"
       ],
+      "@chronolog/materializer/batch-messages": [
+        "./packages/materializer/src/batch-messages.ts"
+      ],
       "@chronolog/materializer/batch-program": [
         "./packages/materializer/src/batch-program.ts"
       ],

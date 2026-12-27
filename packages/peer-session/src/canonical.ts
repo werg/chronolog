@@ -19,5 +19,10 @@ export {
   compileWasm,
   compileWasmSync,
   instantiateWasm,
+  AMOUNT,
+  AMOUNTS,
+  amount,
+  amounts,
+  stepBytes,
 } from '@chronolog/canonical'
-export type { CborValue, CborMapKey, DecodeLimits, KeyHex, PrincipalId } from '@chronolog/canonical'
+export type { CborValue, CborMapKey, DecodeLimits, KeyHex, Path, PrincipalId, Step } from '@chronolog/canonical'

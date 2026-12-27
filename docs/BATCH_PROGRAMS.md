@@ -84,7 +84,7 @@ its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole 
 What others add to without looking is an amount, and **its name says so**: a table of amounts and an amount in it are other keys than a row with the same text. So `balances` / `gold` can be both, side by side,
 and neither ever stands in the other's place. Whether something may be added there is known from the fact's own bytes, before anything is read.
 
-- **How to write one.** `amount("balances", "gold")` gives the path, in TypeScript from `@chronolog/canonical` and for a contract in Rust as in `rust/batch-fixture/src/words.rs`. `about` names the tables: `amounts: ["balances"]`.
+- **How to write one.** `amount("balances", "gold")` gives the path, in TypeScript from `@chronolog/peer-session/canonical` and for a contract in Rust as in `rust/batch-fixture/src/words.rs`. `about` names the tables: `amounts: ["balances"]`.
   Writing to one that isn't named ends the call. In bytes, a table's step has a 5 before it and an amount's a 4 (docs/STATE_TREE.md §1). From the table on every step is marked, so a table can hold tables, and below a plain
   row there is never an amount.
 - **What may stand there** is a whole number from 0 to 2^256 - 1. Whatever else `add` or `set` gives ends the call, and so does an `add` that comes to more in a topic that the fact writes; `at_most(amount, most - n)`
