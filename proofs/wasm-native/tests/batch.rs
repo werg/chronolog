@@ -23,7 +23,7 @@ fn several_proofs_become_one() {
     let module = wat::parse_str(SMALL).unwrap();
     let (hidden, secret) = stated::hide(&module, [7; 32]).unwrap();
     let folded = |what: What, program: &_, run: &_, says: &[u8]| {
-        let with = SetUp::new(what, what.size_for(run).unwrap()).unwrap();
+        let with = SetUp::new(what, what.size_for(program, run).unwrap()).unwrap();
         with.prove(program, run, says, rng()).unwrap()
     };
     let run = |arg: &str| {

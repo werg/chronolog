@@ -154,11 +154,15 @@ impl PinSize {
             log_rows: log_len.saturating_sub(log_lanes).max(4),
         }
     }
-    /// How much tables have to take that stand beside one array of pinned columns, as a power of two of words. `pinned`: how many words each table has pinned.
-    pub fn of_tables(pinned: &[usize]) -> usize {
+    /// `pinned`: how many words each table has pinned.
+    pub fn of_tables(pinned: &[usize]) -> Option<Self> {
         // Two words make an element
         let pins = Pins::new(pinned.iter().map(|words| (words / 2, 0)).collect(), 1);
-        pins.map_or(0, |pins| pins.size.log_rows + LOG_LANES + 1)
+        pins.map(|pins| pins.size)
+    }
+    /// How much tables have to take that stand beside such an array, as a power of two of words.
+    pub fn beside(self) -> usize {
+        self.log_rows + LOG_LANES + 1
     }
 }
 
@@ -244,7 +248,9 @@ impl Pins {
 
     /// Only the root of [`Pins::pin`], in a fraction of the room: four lanes at a time, whose 64 bytes in a leaf are just what its hash takes in one step. `word`: of each table that has some, a word of its
     /// pinned columns, which stand one after the other.
-    pub fn root<P, N>(&self, word: impl Fn(usize, usize) -> u64 + Sync, ntt: &N) -> Root
+    ///
+    /// `gap`: of each `2^gap` rows only the last has anything, and no others are asked for. Then the codeword has each row of a shorter one so many times, one after the other: that of the array without the gaps.
+    pub fn root<P, N>(&self, word: impl Fn(usize, usize) -> u64 + Sync, gap: usize, ntt: &N) -> Root
     where
         P: PackedField<Scalar = B128>,
         N: AdditiveNTT<Field = B128> + Sync,
@@ -263,7 +269,9 @@ impl Pins {
                 B128::new(word(t, first) as u128 | (word(t, first + 1) as u128) << 64)
             })
         };
-        let (code, last) = (self.code(), (1 << log_rows) - 1);
+        let log_rows = log_rows - gap;
+        let code = ReedSolomonCode::<B128>::new(log_rows, self.log_inverse_rate);
+        let last = (1 << log_rows) - 1;
         let platform = blake3::platform::Platform::detect();
         let mut leaves = vec![START; 1 << code.log_len()];
         let n = 1 << (log_lanes - FEW);
@@ -274,7 +282,7 @@ impl Pins {
             lanes.par_iter_mut().enumerate().for_each(|(k, to)| {
                 *to = P::from_fn(|i| {
                     let at = (k << P::LOG_WIDTH) + i;
-                    element((last - (at >> FEW)) << log_lanes | few << FEW | at & ((1 << FEW) - 1))
+                    element(((last - (at >> FEW) + 1 << gap) - 1) << log_lanes | few << FEW | at & ((1 << FEW) - 1))
                 });
             });
             let lanes = code.encode_batch_in_place(ntt, FieldBuffer::new(log_rows + FEW, lanes), FEW);
@@ -293,6 +301,9 @@ impl Pins {
             out.as_chunks_mut::<4>().0.iter_mut().zip(leaf).for_each(|(to, word)| *to = word.to_le_bytes());
             out
         }).collect();
+        for _ in 0..gap {
+            nodes.par_iter_mut().for_each(|node| *node = blake3::hash([*node; 2].as_flattened()).into());
+        }
         while nodes.len() > 1 {
             nodes = nodes.par_chunks(2).map(|two| blake3::hash(two.as_flattened()).into()).collect();
         }
@@ -316,7 +327,12 @@ impl Shape {
         });
         let schedule = OracleSchedule::from_rounds([specs.collect::<Vec<_>>()]);
         // A row of the pad for each query
-        let layout = layout_rounds(&schedule, queries << LOG_LANES).remove(0);
+        let mut layout = layout_rounds(&schedule, queries << LOG_LANES).remove(0);
+        let pins = pins.into_iter().map(|of| Pins::new(of, log_inverse_rate));
+        let pins: Vec<_> = pins.map(|p| p.expect("columns for each root")).collect();
+        // One code opens all of them, so tables that are smaller than what is pinned have empty rows
+        let least = pins.iter().map(|p| p.size.log_rows).max().unwrap_or(0);
+        layout.log_len = layout.log_len.max(least + LOG_LANES);
         let log_rows = layout.log_len - LOG_LANES;
         let scheme = BinaryMerkleTreeScheme::<B128, Suite>::new();
         // The steps that upstream finds best for a mask beside its message are so for one codeword as well
@@ -327,12 +343,6 @@ impl Shape {
         let (like, _) = FRIParams::optimal_for_batch(&scheme, &[like], log_inverse_rate, queries);
         let code = ReedSolomonCode::new(log_rows, log_inverse_rate);
         let fri = FRIParams::new(code, 0, like.fold_arities().to_vec(), queries);
-        let pins = pins.into_iter().map(|of| Pins::new(of, log_inverse_rate));
-        let pins: Vec<_> = pins.map(|p| p.expect("columns for each root")).collect();
-        assert!(
-            pins.iter().all(|p| p.size.log_rows <= log_rows),
-            "more pinned columns than others"
-        );
         Self {
             lens,
             layout,

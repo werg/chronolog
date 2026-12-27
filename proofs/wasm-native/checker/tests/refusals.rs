@@ -153,12 +153,46 @@ fn roots_are_taken_for_what_they_are_of() {
         let bytes = wire::write_root(&root);
         assert_eq!(wire::read_roots(&[bytes, bytes].concat()), Some(vec![root, root]));
         assert!(wire::read_roots(&bytes[1..]).is_none());
-        for (at, wrong) in [(0, 0), (0, 4), (1, 2), (1, 25), (2, 2), (2, 25)] {
+        for (at, wrong) in [(0, 0), (0, 5), (1, 2), (1, 25), (2, 2), (2, 25)] {
             let mut bytes = bytes;
             bytes[at] = wrong;
             assert!(wire::read_roots(&bytes).is_none(), "{at} {wrong}");
         }
     }
+}
+
+/// A command by a folded proof: only by the roots of its modules as folded proofs have them, and by no others, none more and none less.
+#[test]
+fn a_folded_command_is_taken_for_its_modules_alone() {
+    quiet();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/spawn-program-folded");
+    let [proof, run] = ["proof.bin", "run.bin"].map(|f| std::fs::read(dir.join(f)).unwrap());
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let [content, tool] = ["wat/content.wasm", "../../system/fixtures/tool.wasm"].map(|f| std::fs::read(fixtures.join(f)).unwrap());
+    let listed = |beside, module: &[u8]| Listed { beside, root: stated::rooted(beside, module, false).unwrap() };
+    let (own, started, other) = (listed(Beside::Folded, &content), listed(Beside::Folded, &tool), listed(Beside::Folded, &module("private-balance")));
+    let by = |run: &[u8], roots: &[Listed]| takes(&proof, run, By::Roots(roots));
+    assert!(by(&run, &[own, started]));
+    assert_eq!(std::fs::read(dir.join("roots.bin")).unwrap(), [wire::write_root(&own), wire::write_root(&started)].concat());
+    let unfolded = |module: &[u8]| listed(Beside::System, module);
+    let relabelled = Listed { beside: Beside::System, ..started };
+    for wrong in [
+        &[][..],
+        &[own],
+        &[started],
+        &[started, own],
+        &[own, other],
+        &[own, started, other],
+        &[own, started, started],
+        &[own, started, other, other, other],
+        &[unfolded(&content), unfolded(&tool)],
+        &[own, relabelled],
+    ] {
+        assert!(!by(&run, wrong), "{wrong:?}");
+    }
+    let mut changed = run.clone();
+    changed[0] ^= 1;
+    assert!(!by(&changed, &[own, started]) && !takes(&proof, &run, By::Module(&content)));
 }
 
 #[test]
@@ -342,6 +376,19 @@ fn a_proof_in_another_form_is_not_read() {
         assert_eq!(wire::write(with, &shards), f.proof, "{name}");
     }
     assert!(wire::read(&[&f.proof[..], &vec![0; wire::MAX_BYTES]].concat()).is_none());
+}
+
+#[test]
+fn no_proof_is_handed_out_that_a_device_refuses_for_its_size() {
+    let (with, mut shards) = read(&fixture(ALL[0]).proof);
+    let rest = wire::write(with, &shards).len() - shards.proofs[0].len();
+    shards.proofs[0].resize(wire::MAX_BYTES - rest, 0);
+    let bytes = wire::hand_out(with, &shards).expect("just as many as a device takes");
+    assert!(wire::read(&bytes).is_some());
+    shards.proofs[0].push(0);
+    let why = wire::hand_out(with, &shards).unwrap_err().to_string();
+    assert!(why.starts_with(chronolog_wasm_native::stated::TOO_LARGE), "{why}");
+    assert!(wire::read(&wire::write(with, &shards)).is_none());
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use chronolog_run_statement as statement;
-use chronolog_wasi_proof_core::request;
+use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_native::stated::Question;
 use serde_json::Value;
 
@@ -29,4 +29,17 @@ pub fn case(name: &str) -> (Vec<u8>, Question) {
         max_memory: asked.max_memory_bytes,
     };
     (module, of)
+}
+
+/// A case with the system, by its name, or the request of this name in the folder `REQUESTS`: what is asked, and the module.
+#[allow(dead_code)]
+pub fn system_case(name: &str) -> (Invocation, Vec<u8>) {
+    if let Some(dir) = std::env::var_os("REQUESTS") {
+        let dir = Path::new(&dir);
+        return request::read(&std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap(), dir).unwrap();
+    }
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
+    let cases: Value = serde_json::from_slice(&std::fs::read(fixtures.join("../../system/cases.json")).unwrap()).unwrap();
+    let case = cases.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap();
+    request::read(&case["input"].to_string(), &fixtures).unwrap()
 }

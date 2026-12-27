@@ -18,6 +18,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   and could come to another outcome than the log had signed.
 - **Breaking:** the empty text at the top of a topic is the runner's, and a program that asks for it fails. `BatchProgram.follows` takes what the program before says of itself (`amounts` and `below`) instead of `amounts`,
   and `BatchAbout` has `functions` and `below`.
+- **Wasm-native proofs of runs with files and with several programs are folded, too** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): such a run becomes one proof of 0.74 MB, whatever its length, and its check takes a fifth of a second.
+  A device takes it by the roots of its programs. It makes these itself for programs of up to 1 MB, once for each, and has those of larger ones from its list (`moduleRoots`).
+- **Breaking: Wasm-native proofs made with 0.11.0 aren't taken any more.** Make them again.
 
 ### On-log modules
 
@@ -30,6 +33,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: the steps of a process take `elapsedMs`**, the time since it started, for its monotonic clock and its waits. A step from a checkpoint without it
   stops at the first of these (`WASI_PROC_V3_ELAPSED_REQUIRED`). `CLOCK_MONOTONIC` begins at 0. `LiveStepOptions` has `elapsedMs` as well.
 - What was written just before `close()` reaches the service also when it is slow. Only claims were waited for.
+- **A change of the log's rules goes to a slow service once.** Where the answer took longer than a second, a sync sent the change again beside the first, and the next change waited for both.
+- What a caller changes in `processProofs.moduleRoots` after opening a session changes nothing any more, as with the other options.
 - A guest's command and the claim of its run may reach the service in one request. It refused the claim, and the guest's session showed `UNAUTHORIZED` from then on.
 - **A device that starts a batch program's domain from a checkpoint no longer waits for what the domain began with.** Nobody but a device that folds it from the start needs that, and a service may have dropped it long ago.
 - **What a batch program lacks on this device is always waited for.** With no service and no link, a first state or another module that wasn't there passed for content that is no such thing on any device.

@@ -129,6 +129,7 @@ export type WasiProcessEngine =
   /**
    * Our own proof of a program that all may know. `image`: its hash, which the run has to open. The checker goes by the program's root, which it makes itself or has from a list (`moduleRoots`).
    * `modules`: of a run with files or other programs, those that it knows beside the program, in the order of their places in the proof. One too many changes nothing, and with one missing there is no proof.
+   * A folded proof is for just this list.
    */
   | { readonly profile: 'wasm-native/v1'; readonly engine: 'program'; readonly image: string; readonly modules?: readonly RunModule[] }
   /**
@@ -159,6 +160,12 @@ export function showWasiProcessRun(run: Pick<WasiProcessRun, 'fields' | 'stated'
   for (const field of new Set<RunField>(['place', 'rules', ...open])) shown[field] = { key: runKey(run.invocation.salt, field), bytes: run.fields[field] }
   return handOverRun(run.stated.leaves, shown)
 }
+/**
+ * What a device spends on one certificate at most, some 20 seconds. The check itself takes under a million. The rest is for the roots of modules that the device sees for the first time: up to 10 million for the largest that
+ * it makes itself, one million for 100 KB. Those on its list cost nothing.
+ */
+const CHECK_FUEL = 40_000_000
+
 /** The run that a certificate shows. */
 async function shownRun(cas: ContentAddressedStore, runRef: string, fuel: FuelMeter): Promise<{ readonly run: HandedRun; readonly open: OpenFields }> {
   const run = takeRun(await readProofBlob(cas, runRef, MAX_RUN_BYTES, fuel))
@@ -233,10 +240,11 @@ function isOf(image: string, run: HandedRun): void {
 const MOST_RUN_MODULES = 510
 /** What a proof of a program that all may know is checked against: roots, or the program itself for one that is folded. Which it is stands behind the form's name (`With` in proofs/wasm-native/checker/src/wire.rs). */
 async function byModules(cas: ContentAddressedStore, receipt: Uint8Array, modules: readonly RunModule[], roots: ModuleRoots | undefined, fuel: FuelMeter): Promise<{ readonly module: Uint8Array } | { readonly roots: Uint8Array }> {
-  const [first, ...others] = modules, system = receipt[15] === 1
-  if (!system && others.length > 0) throw new Error('WASI_PROCESS_PROOF_FORMAT')
-  if (!system && receipt[15] !== 0) return { module: await readProofBlob(cas, first!.module, WASM_NATIVE_MAX_MODULE_BYTES, fuel) }
-  return { roots: await moduleRoots(cas, modules, system ? 2 : 1, { ...(roots === undefined ? {} : { roots }), fuel }) }
+  const [first, ...others] = modules, beside = ({ 0: 1, 1: 2, 7: 4 } as const)[receipt[15]!]
+  // Only beside the system there are others
+  if ((beside === undefined || beside === 1) && others.length > 0) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  if (beside === undefined) return { module: await readProofBlob(cas, first!.module, WASM_NATIVE_MAX_MODULE_BYTES, fuel) }
+  return { roots: await moduleRoots(cas, modules, beside, { ...(roots === undefined ? {} : { roots }), fuel }) }
 }
 /** What a receipt is checked against, once the caller trusts it for this run. Nothing: the verifier's own image. */
 async function trustedImage(cas: ContentAddressedStore, by: WasiProcessEngine, run: HandedRun, options: Omit<WasiProcessProofOptions, 'verifiedBatches'>, fuel: FuelMeter): Promise<{ readonly image?: Uint8Array; readonly modules?: readonly RunModule[] }> {
@@ -315,7 +323,7 @@ export interface WasiProcessVerdict {
 export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: WasiProcessProof, options: VerifyWasiProcessProofOptions = {}): Promise<WasiProcessVerdict> {
   assertKnownOptions(options, VERIFY_WASI_PROCESS_PROOF_OPTIONS, 'verifyWasiProcessProof')
   if (proof.format !== WASI_PROCESS_PROOF_FORMAT || !isRecord(proof.proof) || !Object.hasOwn(VERIFIERS, proof.proof.profile) || proof.proof.verifierRef !== VERIFIERS[proof.proof.profile]) throw new Error('WASI_PROCESS_PROOF_FORMAT')
-  const { profile } = proof.proof, fuel = options.fuel ?? new FuelMeter(8_000_000)
+  const { profile } = proof.proof, fuel = options.fuel ?? new FuelMeter(CHECK_FUEL)
   const { run, open } = await shownRun(cas, proof.runRef, fuel)
   if (open.place === undefined || !equal(open.place, options.place ?? new Uint8Array())) throw new Error('WASI_PROCESS_PLACE_MISMATCH')
   // By other rules the same program does something else, and a prover of those has pinned guests, too
@@ -1265,7 +1273,7 @@ export async function adoptWasiProcessProof(
   proof: WasiProcessProof,
   options: WasiProcessProofOptions = {},
 ): Promise<AdoptedWasiProcess> {
-  const { verifiedBatches: _batches, ...verifier } = options, fuel = options.fuel ?? new FuelMeter(8_000_000)
+  const { verifiedBatches: _batches, ...verifier } = options, fuel = options.fuel ?? new FuelMeter(CHECK_FUEL)
   const { run, open } = await shownRun(cas, proof.runRef, fuel), programs = (await question(cas, partition, descriptor, inputs))(run, open)
   // Bound first, then verified: the verifier is loaded only for a proof that names this run
   if (programs === undefined) throw new Error('WASI_PROCESS_INVOCATION_MISMATCH')

@@ -22,18 +22,22 @@ pub enum Entry {
     Run { name: [u8; 32], program: [u8; 32] },
     /// That what a program is known by belongs to a module.
     Translation { program: [u8; 32] },
+    /// That there is a run with this name which uses no modules but those of the list that is known by `list`.
+    Process { name: [u8; 32], list: [u8; 32] },
 }
 impl Entry {
     fn what(&self) -> What {
         match self {
             Self::Run { .. } => What::Run,
             Self::Translation { .. } => What::Translation,
+            Self::Process { .. } => What::Process,
         }
     }
     fn says(&self) -> Vec<u8> {
         match self {
             Self::Run { name, program } => [*name, *program].concat(),
             Self::Translation { program } => program.to_vec(),
+            Self::Process { name, list } => [*name, *list].concat(),
         }
     }
 }
@@ -44,6 +48,7 @@ fn label(what: What) -> u128 {
     match what {
         What::Run => 1,
         What::Translation => 2,
+        What::Process => 5,
     }
 }
 fn hash(label: u128, of: &[u8]) -> [u8; 32] {

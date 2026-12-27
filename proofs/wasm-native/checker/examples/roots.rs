@@ -1,4 +1,4 @@
-//! `roots <nothing|system|slices> <module>...`: for each module its hash, whether that root is for programs with exceptions, which only makes a difference for a library, and its root beside that, as the checker takes it (`wire::write_root`). A module that no run can begin with, or that has no proof, is named on stderr.
+//! `roots <nothing|system|slices|folded> <module>...`: for each module its hash, whether that root is for programs with exceptions, which only makes a difference for a library, and its root beside that, as the checker takes it (`wire::write_root`). A module that no run can begin with, or that has no proof, is named on stderr.
 //!
 //! This is what a list of the modules of an OS image is made of. Whoever checks by such a list trusts it like the checker itself.
 
@@ -12,6 +12,7 @@ fn main() {
         Some("nothing") => Beside::Nothing,
         Some("system") => Beside::System,
         Some("slices") => Beside::Slices,
+        Some("folded") => Beside::Folded,
         _ => panic!("beside what?"),
     };
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();

@@ -181,6 +181,24 @@ fn a_root_is_the_one_of_the_commitment() {
     }
 }
 
+/// A root in much larger tables is made without most of their rows, and it is that of the whole tables all the same. Whichever rows a module has something in, none is there twice.
+#[test]
+fn a_small_module_has_its_root_in_large_tables() {
+    let tool = Modules::of(&stated::program(&fixture("tool.wasm")).unwrap()).unwrap().1.0;
+    let of_tool: Vec<[u64; 6]> = tool.last().unwrap().pins[0].as_chunks::<6>().0.iter().map(|line| [line[0], !line[1], line[2], line[3], line[4], line[5]]).collect();
+    for n in [0, 1, 42, 43, 1344, 1345, 20_000, of_tool.len()] {
+        let lines = &of_tool[..n];
+        for log_rows in [[9, 3], [10, 5], [11, 7], [13, 11]] {
+            let Ok(module) = Module::within(lines, &[], &[], log_rows) else { continue };
+            for rate in [1, 2] {
+                assert_eq!(module.root(rate), module.pin(rate).root, "{n} lines in {log_rows:?} at {rate}");
+            }
+            let rows: std::collections::BTreeSet<_> = (0..n.div_ceil(42)).map(|i| module.row(i)).collect();
+            assert!(rows.len() == n.div_ceil(42) && rows.iter().all(|row| *row < 1 << log_rows[0]));
+        }
+    }
+}
+
 /// What is said of a module depends on nothing else that the run knows, wherever it stands.
 #[test]
 fn a_module_has_the_same_tables_in_every_place() {
