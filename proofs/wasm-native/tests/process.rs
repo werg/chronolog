@@ -261,7 +261,7 @@ fn sizes_past_4_gib_are_the_runtimes() {
 fn folders_of_the_log_are_the_runtimes() {
     let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
-    for name in ["log-in-the-root", "log-source", "log-source-branches", "log-site", "log-database", "log-topics", "own-pipe", "own-pipe-stops"] {
+    for name in ["log-in-the-root", "log-source", "log-source-branches", "log-site", "log-database", "log-topics", "own-pipe", "own-pipe-stops", "job-devices"] {
         named_by_the_runtime(&cases, name);
     }
 }

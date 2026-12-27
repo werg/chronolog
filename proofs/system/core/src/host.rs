@@ -1937,7 +1937,7 @@ impl Process {
                     set_u64(mem, p + 32, size)?;
                     return Ok(ERRNO_SUCCESS);
                 }
-                let Some(st) = sh.vfs.stat(&path)? else { return Ok(vfs::ERRNO_NOENT) };
+                let Some(st) = sh.vfs.shown(&path)? else { return Ok(vfs::ERRNO_NOENT) };
                 write_filestat(inst.memory(), p, &st)?;
                 Ok(ERRNO_SUCCESS)
             }
@@ -2128,7 +2128,7 @@ impl Process {
                     }
                     return Ok(ERRNO_NOENT);
                 }
-                let Some(st) = sh.vfs.stat(&full)? else { return Ok(ERRNO_NOENT) };
+                let Some(st) = sh.vfs.shown(&full)? else { return Ok(ERRNO_NOENT) };
                 write_filestat(inst.memory(), u64::from(u(4)), &st)?;
                 Ok(ERRNO_SUCCESS)
             }
@@ -2891,7 +2891,7 @@ impl Process {
         let path = sh.descs[i].path.clone();
         let items = match sh.descs[i].package_dir.clone() {
             Some(items) => items,
-            None => match sh.vfs.readdir(&path)? {
+            None => match sh.vfs.listed(&path)? {
                 Some(items) => items,
                 None => return Ok(vfs::ERRNO_NOENT),
             },
@@ -2975,6 +2975,21 @@ impl Process {
         let append = fdflags & 1 != 0;
         let writes = rights == 0 || rights & RIGHT_FD_WRITE != 0;
         let reads = rights == 0 || rights & RIGHT_FD_READ != 0;
+        if let Some(device) = sh.vfs.job_device(&full) {
+            if creat && excl {
+                return Ok(ERRNO_EXIST);
+            }
+            if device.kind != NodeKind::Dir {
+                // What is behind it is not in the statement: a terminal, or an exchange with the outside
+                return if want_dir { Ok(ERRNO_NOTDIR) } else { unsupported(&full) };
+            }
+            if creat || trunc {
+                return Ok(vfs::ERRNO_ISDIR);
+            }
+            self.install(sh, fd, OpenFd::new(FdKind::Dir, &full, false, false, Vec::new()));
+            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
+            return Ok(ERRNO_SUCCESS);
+        }
         if sh.vfs.shows_log(&full) {
             let opened = match sh.vfs.open_log(&full, oflags, writes)? {
                 Ok(opened) => opened,
@@ -3190,7 +3205,7 @@ impl Process {
             set_u64(mem, p + 32, size)?;
             return Ok(ERRNO_SUCCESS);
         }
-        let Some(st) = sh.vfs.stat(&path)? else { return Ok(vfs::ERRNO_NOENT) };
+        let Some(st) = sh.vfs.shown(&path)? else { return Ok(vfs::ERRNO_NOENT) };
         let mem = inst.memory();
         Self::write_posix_mode(mem, p, &st)?;
         write_filestat(mem, p, &st)?;
@@ -3210,7 +3225,7 @@ impl Process {
             }
             return Ok(ERRNO_NOENT);
         }
-        let Some(st) = sh.vfs.stat(&full)? else { return Ok(ERRNO_NOENT) };
+        let Some(st) = sh.vfs.shown(&full)? else { return Ok(ERRNO_NOENT) };
         let mem = inst.memory();
         Self::write_posix_mode(mem, u64::from(out_ptr), &st)?;
         write_filestat(mem, u64::from(out_ptr), &st)?;

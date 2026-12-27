@@ -54,6 +54,9 @@ pub const DEVICES: [(&str, i64); 9] = [
     ("zero", 26),
 ];
 
+/// Those that only a job with signals has (`devicesIn`). None can be opened in a run that is proved, but for the directory.
+const JOB_DEVICES: [(&str, i64); 3] = [("http", 33), ("ptmx", 31), ("pts", 32)];
+
 /// A committed drive entry (`VfsEntry`), field for field; `None` is an absent JSON member.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct VfsEntry {
@@ -776,9 +779,6 @@ impl Vfs {
             Ns::Root => Some(dir(1, 0o555)),
             Ns::Log => self.log_tree().stat(&sub)?.map(|found| found.stat),
             Ns::Dev => {
-                if self.posix && matches!(sub.as_str(), "/ptmx" | "/pts") {
-                    return Err(Stop::Unsupported(alloc::format!("/dev{sub}")));
-                }
                 if sub == "/" {
                     Some(dir(20, 0o555))
                 } else {
@@ -843,6 +843,34 @@ impl Vfs {
         node.map(|n| (n.bytes.clone(), n.base)).unwrap_or_default()
     }
 
+    /// The device of a job with signals at `path` (`deviceAt` of the runtime): `/dev/http` and those of the terminals.
+    pub fn job_device(&self, path: &str) -> Option<Stat> {
+        let &(name, ino) = JOB_DEVICES.iter().find(|(name, _)| self.posix && path.strip_prefix("/dev/") == Some(name))?;
+        let (kind, mode) = if name == "pts" { (NodeKind::Dir, 0o755) } else { (NodeKind::Device, 0o666) };
+        Some(Stat { kind, ino, size: 0, mode, updated_at_ms: 0, mtime_ns: None, target: None, read_only: false, committed: false })
+    }
+
+    /// What is at `path` for who looks at it: such a device, else what `stat` says. Calls that change something know of no such device.
+    pub fn shown(&mut self, path: &str) -> Result<Option<Stat>, Stop> {
+        match self.job_device(path) {
+            Some(device) => Ok(Some(device)),
+            None => self.stat(path),
+        }
+    }
+
+    /// What the directory at `path` has, those devices among it. No run that opens a terminal is proved, so `/dev/pts` has none.
+    pub fn listed(&mut self, path: &str) -> Result<Option<Vec<DirItem>>, Stop> {
+        if self.posix && path == "/dev/pts" {
+            return Ok(Some(Vec::new()));
+        }
+        let mut items = self.readdir(path)?;
+        if let (true, "/dev", Some(items)) = (self.posix, path, &mut items) {
+            items.extend(JOB_DEVICES.map(|(name, ino)| DirItem { name: String::from(name), kind: if name == "pts" { NodeKind::Dir } else { NodeKind::Device }, ino, fifo: false }));
+            items.sort_by(|a, b| js_cmp(&a.name, &b.name));
+        }
+        Ok(items)
+    }
+
     pub fn readdir(&mut self, raw: &str) -> Result<Option<Vec<DirItem>>, Stop> {
         let Some((ns, sub)) = self.place(raw) else { return Ok(None) };
         let item = |name: &str, kind: NodeKind, ino: i64| DirItem { name: String::from(name), kind, ino, fifo: false };
@@ -857,8 +885,6 @@ impl Vfs {
                 Some(out)
             }
             Ns::Log => self.log_tree().readdir(&sub)?,
-            // Terminals are among the devices then, and none is proved
-            Ns::Dev if self.posix && matches!(sub.as_str(), "/" | "/pts") => return Err(Stop::Unsupported(String::from("/dev"))),
             Ns::Dev => (sub == "/").then(|| DEVICES.iter().map(|(name, ino)| item(name, NodeKind::Device, *ino)).collect()),
             Ns::Tmp | Ns::Nix => {
                 let nodes = if ns == Ns::Tmp { &self.tmp_nodes } else { &self.nix_nodes };

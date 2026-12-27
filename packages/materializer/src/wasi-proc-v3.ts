@@ -2707,10 +2707,9 @@ function buildProcessHost(
     chargeOps(WASI_PROC_V3_PROCESS_START_FUEL)
     syncFuelToWasm()
   }
-  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. The proof guest shows none. */
+  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. */
   const deviceAt = (full: string) => {
-    const { schedule, signals, halts } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
-    if (node !== undefined) halts?.(full)
+    const { schedule, signals } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
     return node === undefined ? null : { ...node, size: 0, mode: node.kind === 'dir' ? 0o755 : 0o666, updatedAtMs: 0, readOnly: false }
   }
   const ext = new WasiExt(table, {
@@ -2739,9 +2738,8 @@ function buildProcessHost(
 
   /** What the directory at `path` has. */
   const directory = (path: string): ReturnType<DemandVfs['readdir']> => {
-    const { schedule, signals, halts } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
+    const { schedule, signals } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
     if (signals === undefined || items === null || (path !== '/dev' && path !== '/dev/pts')) return items
-    halts?.(path)
     return [...items, ...table.net.devicesIn(path, schedule.placeOf(table.pid)!.session)].sort((a, b) => (a.name < b.name ? -1 : 1))
   }
 

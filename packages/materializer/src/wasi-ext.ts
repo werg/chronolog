@@ -835,7 +835,7 @@ export class WasiExt<F extends FileDescription> {
     const n = path === PTMX ? null : own === undefined ? node.ino - PTS_INO : [...ptys].find(([, { terminal }]) => terminal === own)?.[0]
     // The one that the job is at is its host's
     if (n === undefined) return undefined
-    halts?.('a pseudo-terminal')
+    halts?.(path)
     if (this.endpoints.size >= MAX_JOB_ENDPOINTS) return MFILE
     const [pty, { input, output, unopened }] = n === null ? this.net.pty(schedule, pid) : [n, ptys.get(n)!] as const
     const ep = this.net.create(reads === writes ? 'both' : reads ? 'read' : 'write', n === null ? { pty, master: true, reads: output, writes: input } : { pty, reads: input, writes: output })

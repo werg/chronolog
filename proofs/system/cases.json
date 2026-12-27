@@ -25202,5 +25202,158 @@
   ],
   "hidden": "239afe631be058c928711b23e8dc9d56683b86d75643f076baead96c632d8d59",
   "refused": "the log as files (/proc)"
+ },
+ {
+  "name": "job-devices",
+  "scenario": {
+   "module": "tool.wasm",
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 60000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1",
+   "args": [
+    "tool",
+    "ls",
+    "/dev",
+    ";;",
+    "ls",
+    "/dev/pts",
+    ";;",
+    "stat",
+    "/dev/http",
+    ";;",
+    "stat",
+    "/dev/pts",
+    ";;",
+    "stat",
+    "/dev/ptmx",
+    ";;",
+    "stat",
+    "/dev/tty",
+    ";;",
+    "ls",
+    "/dev/pts/0"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "ls",
+    "/dev",
+    ";;",
+    "ls",
+    "/dev/pts",
+    ";;",
+    "stat",
+    "/dev/http",
+    ";;",
+    "stat",
+    "/dev/pts",
+    ";;",
+    "stat",
+    "/dev/ptmx",
+    ";;",
+    "stat",
+    "/dev/tty",
+    ";;",
+    "ls",
+    "/dev/pts/0"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 60000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "138862a1632a1786de9bb9b919fe625d72b884f7a959e6762bdf50a4ed771b08",
+  "leaves": [
+   "4365ff1cdac2c0a232453a2e601ee783dbd37d3d6ced6f8d7fb340db44c81339",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "c77d317376baea69af5e5fa796780c19ea85fb73103570133f8c089293a9d945",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "56b4386f511573f6edc1c41ee1932a7f11edc82177a554202aed5363a291d80f",
+   "c58bd11b65ace2f174ce8224aa3883cfdcca51744a48a155f7010a7ff508bbcd",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "abf4f98669a2c7795b7ec7c944bb90b7ea94366140150afb6ca05636ae310264",
+   "028b3a8f60532789a4e0bdd54aeab0f8a592724c360c323826d016445a713de2",
+   "e5e15ace2320bb704ab1337021f20946a36d1ff650be3abd692b68730dbc9ac5",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "712ddfb9e8858efe265929f7926a6d38eacfaaf02163280cd9d23b1d3a2890da",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "aa141e09b8b8ab12d8aa13cb4af8a9de21f7d2d34a56e50123dc780ac8eb66e7",
+  "output": {
+   "stdout": "-      0 0 chronolog\n-      0 0 full\n-      0 0 http\n-      0 0 null\n-      0 0 ptmx\nd      0 0 pts\n-      0 0 random\n-      0 0 stderr\n-      0 0 stdin\n-      0 0 stdout\n-      0 0 urandom\n-      0 0 zero\n/dev/http: dir=false size=0 mtime=0\n/dev/pts: dir=true size=0 mtime=0\n/dev/ptmx: dir=false size=0 mtime=0\n/dev/tty: No such file or directory (os error 44)\n",
+   "exitCode": 1
+  }
+ },
+ {
+  "name": "job-devices-ptmx",
+  "scenario": {
+   "module": "tool.wasm",
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 60000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1",
+   "args": [
+    "tool",
+    "cat",
+    "/dev/ptmx"
+   ]
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:/dev/ptmx"
+ },
+ {
+  "name": "job-devices-http",
+  "scenario": {
+   "module": "tool.wasm",
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 60000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1",
+   "args": [
+    "tool",
+    "cat",
+    "/dev/http"
+   ]
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:/dev/http"
  }
 ]
