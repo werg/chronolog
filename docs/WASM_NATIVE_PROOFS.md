@@ -41,16 +41,21 @@ The bytes of a proof are written and read in one place, `checker/src/wire.rs`. T
 **What a check takes.** The module has 2.3 MB, or 3.2 MB metered; a page loads it with the first such proof. The four fixtures, on one thread of a busy laptop: 1 to 1.5 s, about 440,000 of the 4,000,000 units of fuel that one check may use (`ZK_VERIFY_BUDGET`), and 80 MB of memory, at most 96. A Worker has
 128 MB for everything: one check at a time fits, two don't. The lines of the program aren't pinned in these proofs: the checker keeps nothing from one check to the next and would make the commitment to them each time, for more than twice the memory.
 
+## In a session and in the OS
+
+- **`app.privateStep` makes the proof of its own run** ([PRIVATE_STATE.md](PRIVATE_STATE.md#the-owners-side)). The prover is WebAssembly without imports too (`proofs/wasm-native/prover`, `node tools/build-wasm-native-prover.ts`), and is loaded with the first proof. Nobody has to trust it.
+  Each proof has a worker of its own (`WasiRunLane.prove`), one after another, whose memory goes with it. On one thread, in Node and in Chromium: 7 to 8 s and 0.5 GB for a step of `private-balance`, 47 to 61 s and 2.9 GB for one of
+  `private-notes` (`node tools/test-wasm-native-prover.ts`, on a busy ARM server). A phone has no 2.9 GB for a page. A longer run doesn't fit into the 4 GB of a WebAssembly module: `proven` is refused as `PRIVATE_STEP_TOO_LARGE` once the run was made, before anything is proved, and the log keeps the step without a proof.
+- **`zk verify`** (`proofs/system/zk`) checks such a proof for a program in the OS, and no other kind. It asks with `chronolog_proc.zk_verify_module(proof, run, module)`, or with `zk_verify` and the commitment for a hidden program (`--trust`). A run that makes such a call has no proof itself yet.
+
 ## Left before it is the default for private state
 
 What programs with private state need and don't have yet:
 
-1. **A prover that a session starts.** Proofs are made on the command line. `log-session.ts` has a client for SP1's prover and none for this.
-2. **Translations of hidden programs in a certificate**, folded to the size of one proof. Until then a hidden program is taken only by who checked its translation elsewhere. Programs that all may know, with hidden runs, don't need it.
-3. **Proofs inside of runs** (`given`). `private-history` checks another proof, and has no proof here. It needs folding, and `zk_verify` for this profile (next point).
-4. **`zk verify` in the OS.** `chronolog_proc.zk_verify` takes at most 1 MiB and an image of 32 bytes, and these proofs have 1.1 to 1.3 MB and need the module. It needs a call with the module's bytes, a larger limit, `zk` built again, and the same in the other provers' guests, which say what a run was told.
-5. **Checks of runs with files**, and proofs of runs that start other programs.
-6. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it.
+1. **Translations of hidden programs in a certificate**, folded to the size of one proof. Until then a hidden program is taken only by who checked its translation elsewhere. Programs that all may know, with hidden runs, don't need it.
+2. **Proofs inside of runs** (`given`). `private-history` checks another proof, and has no proof here. It needs folding, and a proof of a run that asks `zk_verify_module`.
+3. **Checks of runs with files**, and proofs of runs that start other programs.
+4. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it.
 
 ## How it works
 

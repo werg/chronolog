@@ -1,0 +1,27 @@
+[package]
+name = "chronolog-wasm-native-prover"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Makes the proofs of docs/WASM_NATIVE_PROOFS.md, as WebAssembly without imports"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+chronolog-wasm-native = { path = ".." }
+chronolog-wasm-native-checker = { path = "../checker" }
+rand = { version = "0.10.1", features = ["std_rng"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 2

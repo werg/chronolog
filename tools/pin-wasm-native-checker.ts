@@ -21,6 +21,9 @@ await writeFile(
 export const WASM_NATIVE_CHECKER_CAS_REF = '${casRef(computeCasHash(raw))}'
 export const WASM_NATIVE_CHECKER_SHA256 = '${bytesToHex(sha256Sync(raw))}'
 export const WASM_NATIVE_CHECKER_METERED_SHA256 = '${bytesToHex(sha256Sync(metered))}'
+/** assets/wasi-process-zk.wasm: the command that the OS installs as /pkg/zk. */
+export const WASI_PROCESS_ZK_COMMAND_SHA256 = '${bytesToHex(sha256Sync(await readFile(`${root}packages/materializer/assets/wasi-process-zk.wasm`)))}'
+/** What the checker was built from (tools/lib/receipt-verifier-inputs.ts). */
 export const WASM_NATIVE_CHECKER_SOURCES_SHA256 = '${wasmNativeCheckerSources(root)}'
 `,
 )

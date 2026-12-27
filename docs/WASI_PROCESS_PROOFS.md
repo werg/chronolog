@@ -303,14 +303,13 @@ takes an explicitly named jet image. `tools/build-wasi-process-proof.mjs` pins a
 and rebuilds the checker with it. `tools/test-receipt-verifier.ts` checks the committed receipts
 with the same fuel in Node, Chromium and workerd.
 
-`proofs/wasi/verifier` builds the `zk` WASI command Chronolog OS installs as `/pkg/zk`.
+`proofs/system/zk` is the `zk` command that Chronolog OS installs as `/pkg/zk`. It checks Wasm-native proofs only ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md#in-a-session-and-in-the-os)).
 
-**In-OS verification.** Interpreting the verifier inside a process costs about 522 M fuel,
-above the default 500 M budget. The runtime therefore provides `chronolog_proc.zk_verify`
-(`ZK_VERIFY_FUEL`, a fixed 20 M charge plus the per-byte host charge), and `zk verify` costs
-about 70 M in all:
+**In-OS verification.** Interpreting the verifier inside a process would cost more than the
+default budget of 500 M fuel. The runtime therefore provides `chronolog_proc.zk_verify` and
+`zk_verify_module` (`ZK_VERIFY_FUEL`, a fixed 20 M charge plus the per-byte host charge):
 - it runs the pinned verifier natively on a fixed verifier budget (`ZK_VERIFY_BUDGET`, 4 M
-  sandbox units; one receipt uses 51,403), so the verdict is a function of the bytes;
+  sandbox units; a RISC Zero receipt uses 51,403, a Wasm-native proof about 440,000), so the verdict is a function of the bytes;
 - it returns 1 (valid), 0 (invalid), -2 (bad arguments) or -3 (over the fixed budget);
 - the verifier is a part of the package (`receipt-verifier-wasm.ts`, over 400 kB), and no option. It
   loads with the first call that needs it, the run starts again once it is there, and no other run
@@ -326,7 +325,7 @@ which jet images a replica trusts (`trustedJetImages`).
 A program outside of a log checks a run that somebody hands it with `verifyWasiProcessProof` from `@chronolog/peer-session/proofs`. It names the `place` it takes the proof
 for and the fields it expects, and reads the open ones with `wasiProcessOutput` and `wasiProcessFuel`.
 
-`zk verify` uses it by default; `--portable` runs the verifier compiled into the command. Both
+Both
 metering rewriters admit the import, so the reference cannot prove a false `module_rejected`
 for a module that imports it. A run that calls `zk_verify` is itself provable if the
 proofs it checks hold ([Runs that take other proofs](#runs-that-take-other-proofs)).
@@ -457,13 +456,7 @@ A mutation of the jet guest (trap depth read as 0) turns `recurse` from `stack_e
 
 Verifying the `pipeline` receipt:
 - `verifyWasiProcessProof` (TypeScript, pinned verifier Wasm): 51,403 sandbox fuel units and about
-  100 ms, against the fixed `ZK_VERIFY_BUDGET` of 4,000,000;
-- `zk verify` in a `wasi-proc-v3` process through `chronolog_proc.zk_verify`: about 69.9 M fuel
-  (between 69,843,750 and 70,000,000), 14% of the default 500 M budget. 20,000,000 is the fixed
-  charge; the rest (49.9 M metered instructions) is the guest decoding the 302 KB bundle and
-  hashing its blob DAGs;
-- `zk verify --portable` (the verifier interpreted in the process): over the default 500 M
-  (stage 1 measured about 522 M, 0.3–0.7 s).
+  100 ms, against the fixed `ZK_VERIFY_BUDGET` of 4,000,000.
 
 **stdio runs** (stage 1, statement v1 image; the engines' per-module and per-instruction costs
 are unchanged):
@@ -635,7 +628,3 @@ Measured with earlier guests, whose instruction counts were up to 13% lower.
   Lean 4 `ChronologCore.lean` (`chain_telescope`, `chain_append_valid`, `revocation_monotone`,
   `compile_binding_authorizes`, verified by `nanoda-lean4.wasm`), and `.github/workflows/process-proof.yml`
   (`sp1-guests` two-path ELF reproducibility matrix via `node tools/build-sp1-guests.mjs --guest all --check`).
-- **In-OS `zk verify`**: Verifies `chronolog-wasi-process-proof/v3` (`risc0-wasi/v1` + `sp1-rv64-wasi/v1`),
-  `chronolog-wasi-process-batch-proof/v2`, `chronolog-wasi-sp1-compile-proof/v1`, and
-  `chronolog-wasi-process-chain-proof/v1` (`--step-vk`, `--compiler-vk`, `--aggregator-vk`). The aggregator folds the proofs of
-  any key, so a batch with others than the reference's is refused unless `--vk` names each (with commas between), and a chain unless its steps are by the pinned quantum guest or by `--step-vk`.

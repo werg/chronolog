@@ -3,11 +3,11 @@
  * The one thing that is stood in for is the check of the receipt: `checker` checks all else that `zk verify` does.
  */
 import { readFileSync } from 'node:fs'
-import { base64ToBytes, bytesToBase64, bytesToHex, type RunField, runJournal, seeRun, sha256Sync, stateRun, takeRun, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, type RunField, runJournal, seeRun, sha256Sync, stateRun, takeRun, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { expect } from 'vitest'
-import type { DeriveHost } from '../../materializer/src/derive-bridge.js'
+import { type DeriveHost, deriveInputsRef } from '../../materializer/src/derive-bridge.js'
 import { QuickJsSandbox } from '../../materializer/src/quickjs-sandbox.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '../../protocol/src/reducers.js'
 import { seedStandardModules } from '../../materializer/src/std-modules.js'
@@ -24,15 +24,17 @@ const BUILTINS = Object.fromEntries(['crypto', 'blob', 'prolly'].map(name => [`c
 export const h = (n: number) => n.toString(16).padStart(64, '0')
 export const amount = (n: bigint) => { const out = new Uint8Array(8); new DataView(out.buffer).setBigUint64(0, n, true); return out }
 
-const checker: DeriveHost = {
+const checkerOf = (content: ReadonlyMap<string, Uint8Array>): DeriveHost => ({
   answer({ fn, inputs }) {
-    const { args, stdin } = inputs as { args: string[]; stdin: string }, { shown } = JSON.parse(stdin) as { shown: string }
+    // As a real one: more than 64 KiB is refused here
+    deriveInputsRef(inputs)
+    const { args, stdinRef } = inputs as { args: string[]; stdinRef: string }, { shown } = JSON.parse(decodeUtf8(content.get(stdinRef)!)) as { shown: string }
     expect([fn, ...args.slice(0, 5)]).toEqual([CHECKER, 'zk', 'verify', '-', '--json', '--place'])
     const seen = seeRun(bytes => bytesToHex(sha256Sync(bytes)), base64ToBytes(shown))!
     return { output: seen.place !== args[5] ? { exitCode: 1, stdout: '', stderr: 'zk: the proof is for something else (--place)\n' } : { exitCode: 0, stdout: `${JSON.stringify(seen)}\n`, stderr: '' } }
   },
   resolve: () => Promise.reject(new Error('it answers at once')),
-}
+})
 
 /** A run as its owner shows it. */
 export type SealedStandIn = Uint8Array
@@ -48,12 +50,14 @@ export const checkSealed = (proof: SealedStandIn, { place }: { readonly place: s
 /** A topic with the module, and whoever proves for it. */
 export async function topicOf(name: 'kept-code' | 'private-balance' | 'private-history' | 'private-notes' | 'run-axioms', state: JsonValue, topic = 'purse', counts = { 'kept-code': KEPT_CODE_REF, 'private-history': PRIVATE_HISTORY_REF, 'private-notes': PRIVATE_NOTES_REF, 'private-balance': PRIVATE_BALANCE_REF, 'run-axioms': RUN_AXIOMS_REF }[name], by: JsonValue = { checker: CHECKER }) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), imports = await seedStandardModules(cas), sandbox = new QuickJsSandbox()
-  const put = async (module: Uint8Array) => casRef((await putBlobDag(cas, module, 'public')).hash), program = await put(new Uint8Array(readFileSync(new URL(`../wasm/${name}.wasm`, import.meta.url))))
+  const content = new Map<string, Uint8Array>()
+  const put = async (bytes: Uint8Array) => { const ref = casRef((await putBlobDag(cas, bytes, 'public')).hash); content.set(ref, bytes); return ref }
+  const program = await put(new Uint8Array(readFileSync(new URL(`../wasm/${name}.wasm`, import.meta.url))))
   let now = state, seq = 0
   const invoke = async (method: 'reduce' | 'query', author: string, intent: string, payload: JsonValue) => {
     const opId = h(++seq)
     const res = await sandbox.invoke({
-      imports, builtins: BUILTINS, moduleSpecifier: 'chronolog/private-state', exportName: 'default', method, logId: LOG, state: now, payload, topics: { [topic]: now }, derive: checker,
+      imports, builtins: BUILTINS, moduleSpecifier: 'chronolog/private-state', exportName: 'default', method, logId: LOG, state: now, payload, topics: { [topic]: now }, derive: checkerOf(content),
       config: { program: counts, ...by as object, adds: 'publisher' },
       tx: { logId: LOG, author, authorTimestampMs: 1, operationId: opId, opId, intent, updates: [{ topic, input: payload, intent }], updateIndex: 0, visibility: 'public' },
       authorityGrants: { [ANN]: ['publisher'] }, cas, casPartition: 'public', readOnly: false, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 50_000_000,

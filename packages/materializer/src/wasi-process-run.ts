@@ -313,10 +313,9 @@ export async function runWasiProcessForProof(
           return guardImports(imports, captured)
         },
         fuelRemaining: rem => { captured.fuelRemaining = rem },
-        proofChecked: ({ receipt, journal, image }, told) => {
-          // A guest can show that a proof holds and not that one doesn't, and only of its own proof system
-          const sp1 = receipt[0] === 0x43 && receipt[1] === 0x47 && receipt[2] === 0x5a && receipt[3] === 0x31
-          if (told !== 1 || sp1 !== (options.allowSp1HostImports === true)) { captured.violations.push('chronolog_proc.zk_verify'); return }
+        proofChecked: ({ profile, receipt, journal, image }, told) => {
+          // A guest can show that a proof holds and not that one doesn't, and only of its own proof system. What was told of a Wasm-native proof has no place in a name yet
+          if (told !== 1 || profile !== (options.allowSp1HostImports === true ? 'sp1-rv64-wasi/v1' : 'risc0-wasi/v1')) { captured.violations.push('chronolog_proc.zk_verify'); return }
           const imageHex = bytesToHex(image ?? reference), journalHex = bytesToHex(journal), key = `${imageHex} ${journalHex}`
           if (!captured.proofs.has(key)) captured.proofs.set(key, { receiptBase64: bytesToBase64(receipt), journalHex, imageHex })
         },
