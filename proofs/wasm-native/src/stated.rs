@@ -25,7 +25,7 @@ use crate::{
     machine::{self, BLIND, COMMITMENT, HIDDEN, LINES, MOST_STEPS, OPEN, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     known::{self, LINE_BITS, Module},
     listed::Beside,
-    modules::{self, Checked, Modules, Outline, Rooted, Whose},
+    modules::{self, Checked, Modules, Outline, Parts, Rooted, Whose},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, has_places, log_committed, time},
     wide::{Pinned, Root},
@@ -168,10 +168,30 @@ pub fn in_order<'a>(module: &'a [u8], others: &[&'a [u8]]) -> Vec<(&'a [u8], boo
     all
 }
 
+/// The system with these modules in places 1, 2 and so on, in any order, and some places empty. With each stands what [`in_order`] says of it. The system finds a module by its hash, so whichever place a program or a
+/// library has, a run has the same name. It has none if it needs a module that isn't there.
+pub fn in_places(places: &[Option<(&[u8], bool)>]) -> Result<Program, Error> {
+    if places.len() > MOST_MODULES {
+        return Err("too many programs".into());
+    }
+    let mut facts = Facts::of(places.len());
+    let mut others = vec![];
+    for one in places {
+        let place = Place::Beside(facts.said + 1);
+        match one {
+            None => facts.said += 1,
+            Some((module, exceptions)) => others.extend(facts.say(module, Some(place), *exceptions)?),
+        }
+    }
+    Ok(Program { first: system(), others, facts: facts.cells, ..Default::default() })
+}
+fn system() -> Unit {
+    static ONCE: OnceLock<Unit> = OnceLock::new();
+    ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own")).clone()
+}
+
 /// A program that all may know, with the system: its runs may use whatever the reference has for them. `others`: the modules that the run may start, or load as libraries.
 pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
-    static ONCE: OnceLock<Unit> = OnceLock::new();
-    let first = ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"));
     let all = in_order(module, others);
     if all.len() >= MOST_MODULES {
         return Err("too many programs".into());
@@ -185,7 +205,7 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
         units.extend(facts.say(one, at, exceptions)?);
     }
     Ok(Program {
-        first: first.clone(),
+        first: system(),
         guest,
         others: units,
         hidden: false,
@@ -217,6 +237,10 @@ fn in_slices(module: &[u8]) -> Result<(Unit, Facts), Error> {
 /// The root of a module, made from the module itself and nothing of what else a run knows. Whoever has it from a list ([`crate::listed`]) needs neither. `exceptions`: of a library, whether it's for programs with
 /// exceptions, as [`in_order`] says.
 pub fn rooted(beside: Beside, module: &[u8], exceptions: bool) -> Result<Rooted, Error> {
+    Rooted::of(alone(beside, module, exceptions)?, RATE)
+}
+/// The tables of a module by itself, as [`rooted`].
+pub fn alone(beside: Beside, module: &[u8], exceptions: bool) -> Result<Parts, Error> {
     // Any place but the first will do. There only a module can be that has lines, and this has to be the root of others, too
     let n = if beside == Beside::System { 2 } else { 1 };
     let (unit, facts) = match beside {
@@ -231,9 +255,7 @@ pub fn rooted(beside: Beside, module: &[u8], exceptions: bool) -> Result<Rooted,
             (Some(unit), facts.cells)
         }
     };
-    let parts = modules::one(unit.as_ref(), n as u64, &facts, beside != Beside::Nothing);
-    drop(unit);
-    Rooted::of(parts, RATE)
+    Ok(modules::one(unit.as_ref(), n as u64, &facts, beside != Beside::Nothing))
 }
 
 /// The first cells of [`Space::Facts`]: how many modules there are, and then room of the same size for each.
@@ -596,7 +618,9 @@ struct Known {
 }
 impl Known {
     fn of(program: &Program, log_inverse_rate: usize) -> Result<Self, Error> {
-        let (outline, Modules(modules)) = Modules::of(program)?;
+        Self::by(Modules::of(program)?, log_inverse_rate)
+    }
+    fn by((outline, Modules(modules)): (Outline, Modules), log_inverse_rate: usize) -> Result<Self, Error> {
         let hash = |m: &Module| {
             let mut hash = blake3::Hasher::new();
             for pins in &m.pins {
@@ -661,21 +685,31 @@ pub(crate) struct Class {
     known: Known,
     class: usize,
     pub(crate) shards: usize,
+    /// The tables of the modules from place 1 on. They are others in each run, so the roots that `known` and `system` have for them, which are of empty places, stand for nothing.
+    pub(crate) modules: &'static [[usize; 2]],
     pub(crate) system: Arc<System>,
+}
+/// The proofs of a run's shards, and the system that they are by: with these roots, which are those of the run's modules.
+pub(crate) struct Proved {
+    pub(crate) system: System,
+    pub(crate) roots: Vec<Root>,
+    pub(crate) shards: Vec<Vec<u8>>,
 }
 impl Class {
     pub(crate) fn new(
         program: Program,
         class: usize,
         shards: usize,
+        modules: &'static [[usize; 2]],
         log_inverse_rate: usize,
     ) -> Result<Self, Error> {
-        let known = Known::of(&program, log_inverse_rate)?;
+        let known = Known::by(Modules::within(&program, modules)?, log_inverse_rate)?;
         let system = setup(&known.checked, &Sizes::Class(class), shards, log_inverse_rate, false)?;
         Ok(Self {
             known,
             class,
             shards,
+            modules,
             system,
         })
     }
@@ -684,12 +718,32 @@ impl Class {
     }
 
     /// `program`: the one that this is a run of. Unlike the one that a verifier has it knows its own lines.
-    pub(crate) fn prove(&self, program: &Program, run: &Run, mut rng: impl CryptoRng) -> Vec<Vec<u8>> {
+    pub(crate) fn prove(&self, program: &Program, run: &Run, mut rng: impl CryptoRng) -> Result<Proved, Error> {
+        let own;
+        let known = if self.modules.is_empty() {
+            &self.known
+        } else {
+            own = Known::by(Modules::within(program, self.modules)?, self.known.log_inverse_rate)?;
+            &own
+        };
+        if known.checked.outline != *self.outline() {
+            return Err("a program of another kind".into());
+        }
         let sizes = of_class(self.outline().kind(), self.class, self.shards);
         let shards = run.split_into(program, self.shards, sizes, &mut rng);
         let boundary = self.outline().boundary(&run.shown);
-        prove_shards(&self.system, &self.known, &boundary, run, &shards, rng)
+        let roots = known.checked.roots.clone();
+        let system = (*self.system).clone().with_roots(roots.clone());
+        let shards = prove_shards(&system, known, &boundary, run, &shards, rng);
+        Ok(Proved { system, roots, shards })
     }
+}
+
+/// How many words a shard of a class commits to with the tables of its modules.
+pub fn committed(outline: &Outline, class: usize, shards: usize) -> usize {
+    let own = with_rows(&of_class(outline.kind(), class, shards), &[]);
+    let all = own.into_iter().chain(tables_of(outline).into_iter().flatten());
+    all.map(|(chip, rows)| chip.n_committed() << rows).sum()
 }
 
 fn system_at(
