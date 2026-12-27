@@ -3,11 +3,11 @@
 use chronolog_wasi_proof_core::host::Stop;
 use chronolog_wasi_proof_core::vfs::{DriveWitness, Vfs, VfsEntry};
 
-fn open(size: i64) -> Result<Option<Vec<u8>>, Stop> {
+fn open(size: i64) -> Result<Option<u64>, Stop> {
     let mut drive = DriveWitness { mounted: true, ..Default::default() };
     let entry = VfsEntry { kind: "file".into(), size: Some(size), ..Default::default() };
     drive.entries.insert("/f".into(), Some(entry));
-    Vfs::new(drive, Vec::new(), false, 0).open_committed("/mnt/f")
+    Ok(Vfs::new(drive, Vec::new(), false, 0).open_stored("/mnt/f")?.map(|file| file.len()))
 }
 
 #[test]

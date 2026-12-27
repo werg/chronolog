@@ -1118,7 +1118,7 @@ struct Cell {
 pub struct Run {
     pub shown: Shown,
     pub steps: u64,
-    /// What the program's lines cost.
+    /// What the time says that it cost.
     pub fuel: u64,
     /// Inputs of the rows of every chip.
     rows: Vec<Vec<u64>>,
@@ -1737,7 +1737,7 @@ impl Runs for Program {
         Ok(Run {
             shown,
             steps,
-            fuel,
+            fuel: now >> FUEL_BIT,
             rows,
             logs,
         })

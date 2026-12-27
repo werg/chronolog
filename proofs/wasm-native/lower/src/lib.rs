@@ -15,6 +15,7 @@ use chronolog_wasm_compiler::{
 
 mod float;
 pub mod program;
+mod slots;
 pub mod stops;
 use program::*;
 
@@ -208,6 +209,7 @@ impl End {
 }
 
 /// A function on its way: blocks over slots.
+#[derive(Clone)]
 struct Fun {
     blocks: Vec<(Vec<I>, End)>,
     at: Block,
@@ -1769,6 +1771,8 @@ fn join(
 /// Writes functions down as lines.
 #[derive(Default)]
 struct Out {
+    /// From how many slots on the values of a function share them.
+    room: Reg,
     first: u32,
     lines: Vec<Inst>,
     missing: Vec<(u32, String)>,
@@ -1839,7 +1843,7 @@ impl Out {
             return Err(format!("slot {r} is read before it is written"));
         }
         // Slots in the order of their use, after the parameters and results
-        let spare = pack(f)?;
+        let spare = pack(f, self.room)?;
         // Blocks that only go on to another one have no line, unless they cost fuel
         let mut alias: Vec<Block> = (0..f.blocks.len()).collect();
         for b in 0..alias.len() {
@@ -2214,7 +2218,8 @@ impl Out {
 }
 
 /// Numbers the slots that are still in use, so that a frame has room for them. Returns the first that is free: four are left for constants.
-fn pack(f: &mut Fun) -> Result<Reg, String> {
+/// With more than `room` of them, values share theirs.
+fn pack(f: &mut Fun, room: Reg) -> Result<Reg, String> {
     let keep = f.params.max(f.results);
     let mut to = vec![NONE; f.regs as usize];
     let mut next = keep;
@@ -2244,6 +2249,14 @@ fn pack(f: &mut Fun) -> Result<Reg, String> {
                 name(r)
             }
         });
+    }
+    if next + 4 >= room {
+        f.regs = next;
+        let before = cfg!(debug_assertions).then(|| f.clone());
+        next = slots::share(f, keep);
+        if let Some(before) = before {
+            slots::agree(&before, f, keep).expect("every value is where it is read");
+        }
     }
     if next + 4 >= BRIDGE {
         Err(format!("a function with {next} slots"))
@@ -2292,6 +2305,12 @@ pub fn facts(module: Option<&[u8; 32]>) -> Vec<(u64, u64)> {
 
 /// Lowers a module. What can't be lowered at all is an error; what can't be proved yet only matters if a run comes to it.
 pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
+    unit_with(m, role, BRIDGE)
+}
+
+/// The same, and the values of a function share their slots from `room` slots on. Everybody has to take the same number: this one is for tests, where small functions share too.
+#[doc(hidden)]
+pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
         Role::Guest | Role::Run => GUEST,
@@ -2467,6 +2486,7 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
     let mut out = Out {
         first: if guest { GUEST_LINES } else { 0 },
         traps: guest.then_some(l.funcs),
+        room,
         ..Default::default()
     };
     let (mut entries, mut calls) = (vec![], vec![]);
@@ -2565,7 +2585,11 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         Role::Guest | Role::Run => (NOWHERE as usize - out.missing.len(), GUEST_ROOM as usize),
     };
     if out.here() as usize >= lines || globals.len() + FIRST_GLOBAL as usize > most_globals {
-        return Err("a program with too many lines or globals".into());
+        return Err(format!(
+            "a program with too many lines or globals: {} and {}",
+            out.here(),
+            globals.len()
+        ));
     }
     if ours {
         out.lines.iter_mut().for_each(|i| i.fuel = 0);
