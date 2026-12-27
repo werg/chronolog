@@ -87,11 +87,10 @@ fn one(
         }
     };
     let start = Instant::now();
-    let (run, said) =
-        stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
+    let (steps, said) =
+        stated::look_at_process(&program, &module, of, 1 << 29).map_err(|e| e.to_string())?;
     let mut out = format!(
-        "{} steps, lowered in {lowered:.2?}, ran in {:.2?}",
-        run.steps,
+        "{steps} steps, lowered in {lowered:.2?}, ran in {:.2?}",
         start.elapsed()
     );
     if hex(&said) != journal[..64] {
@@ -119,9 +118,12 @@ fn one(
             println!("  {} left", left.len());
         }
         // Every row by itself, unless that would take too much memory
-        if run.steps > 1 << 20 {
+        if steps > 1 << 20 {
             return Ok(out);
         }
+        let of = read()?.0;
+        let (run, _) =
+            stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
         let used = chips()
             .into_iter()
             .zip(&run.logs)
@@ -132,7 +134,10 @@ fn one(
         }
         return Ok(out);
     }
-    drop(run);
+    // A proof has all rows of a run at once
+    if steps > 1 << 25 {
+        return Err("RIGHT, AND TOO LONG TO PROVE HERE".into());
+    }
     let start = Instant::now();
     let proof = stated::prove_process(&program, &module, read()?.0, 1 << 28, words, rand::rng())
         .map_err(|e| e.to_string())?;
