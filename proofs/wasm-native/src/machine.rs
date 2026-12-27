@@ -2955,3 +2955,40 @@ impl Run {
         &mut self.rows[at]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{slices, stated};
+
+    /// Between the end of a space and the first cell of the next lies at least one number. If they touched, two links of the chain of cells would cross there, and one of them could open a cell twice.
+    #[test]
+    fn spaces_lie_apart() {
+        let module = |table: usize, globals: usize| {
+            let globals = "(global (mut i32) (i32.const 1))".repeat(globals);
+            let text = format!(
+                r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1 65535) (table {table} funcref) {globals}
+                (func (export "_start") (call $exit (i32.const 0))))"#
+            );
+            wat::parse_str(text).unwrap()
+        };
+        let [a, b, c] = [module(1, 0), module(0, 1), module(9, 900)];
+        let programs = [
+            ("one", stated::program(&a).unwrap()),
+            ("three", stated::process(&a, &[&b, &c]).unwrap()),
+            ("a slice", slices::program(&c).unwrap()),
+            ("hidden", stated::hidden()),
+            ("hidden, for whoever has it", stated::hide(&a, [1; 32]).unwrap().0),
+            ("a translation", stated::translation()),
+        ];
+        for (what, program) in programs {
+            let mut spaces = program.spaces();
+            spaces.retain(|s| s.end > s.start);
+            spaces.sort_by_key(|s| s.start);
+            for two in spaces.windows(2) {
+                assert!(two[0].end < two[1].start, "{what}: {:x} and {:x}", two[0].end, two[1].start);
+            }
+            assert!(spaces.len() > 5, "{what}");
+        }
+    }
+}

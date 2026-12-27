@@ -53,7 +53,8 @@ impl Brought {
 /// Nodes of the tree before, in the order in which they are asked for.
 impl Nodes for Brought {
     fn children(&mut self, _: &Digest) -> Children {
-        core::array::from_fn(|_| self.digest())
+        let all = self.bytes(size_of::<Children>() as u64);
+        *all.as_chunks::<32>().0.first_chunk().unwrap_or_else(|| no())
     }
 }
 

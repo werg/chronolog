@@ -45,25 +45,18 @@ So a slice touches a small part of its memory, and the part grows much more slow
 
 Processes ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)) need cells that begin with what another memory has: a forked child inherits its parent's cells at the time of the fork, one by one, when they are first touched. A program's first memory belongs to a number that no process has.
 
-A slice is the same with one difference: the first memory comes from a state and not from the module.
+A slice needs less. Its memory comes from a state and not from the module, and of that state the prover says which pages the slice uses:
 
-1. **Kept memory.** The prover brings cells of a memory that nothing writes to. The process inherits from it at time 0.
-2. **Its pages are declared.** A trusted line says "this page of 4 KiB belongs to the state". A row that opens a cell of a process looks its page up there. So no cell can be opened as zero, or with another value, without its page being declared.
-3. **Declared pages are hashed.** The trusted code hashes each declared page as the kept memory has it, and follows it to the start root. If the page was written it hashes it once more as the process left it, and makes the end root from these.
-4. **A page that isn't declared** has the same hash in both roots. So it costs nothing, and the end root follows from the start root and the pages written.
+1. **Its pages are brought.** The trusted code hashes each of them as it was brought, puts it into the memory, and follows it to the root before. Of a page that has other bytes at the end it makes the new hash.
+2. **Of all others it shows that nobody opens them.** Every memory has its cells in one chain, which only rises. A row `Rest` is a link of that chain which opens nothing: between its two ends no other link has room, in the whole run. So
+   there is no page that a slice could read as zero, or with other bytes, without having brought it. The argument is in [WASM_NATIVE_SECURITY.md](WASM_NATIVE_SECURITY.md), "Cells that nobody opened".
+3. **A page that isn't brought** has the same hash in both roots, and costs nothing. One row speaks for all between two that are brought.
 
-What says that a declared page wasn't written: the rows that open its cells show that first and last value are the same. A page counts as written if one of them doesn't.
+This replaced the plan of a row that looks its page up for each cell: it needs nothing of the rows that open cells, and one row in place of one for each.
 
 **Shards need no state.** All shards of a proof share one bus, and a row can lie in any of them.
 
-**Parts do.** One bus can't hold a slice of the OS: it is limited to about 2^24 steps by the soundness that we want, and all shards have to be committed to before the first can be proved. So a run is cut into parts, each a proof by itself. Between two parts lies the state of the machine as it is: slots, globals, memories of all processes and of the trusted code, all of them cells, in pages under one root by the same mechanism, with the line, the frame and the time. A part can end after any line. Files, pipes, children and signals need nothing of their own, since they are in the memory of the trusted code. A part's state is internal to the proof of the run, like a shard. It is salted and has no name of its own.
-
-| | Between two slices | Between two parts of one run |
-| --- | --- | --- |
-| Whose state it is | the runtime's, which any engine can go on from | the machine's |
-| Where it can lie | where the runtime stops | after any line |
-| Call stack | canonical frames | the slots as they are |
-| Who sees it | named in the run's statement | only the proof's own check |
+**A run isn't cut into parts.** The first plan was to do so, with the machine's state hashed at each border, for two reasons that don't hold. All shards have to be committed to before the first is proved, but that takes time and no memory: the prover makes the rows of each shard again (`prove_pinned`). And time has room for 2^29 steps, which `system_at` holds against the rows that the tables have room for. So a slice is one proof with as many shards as it needs, and has no borders inside at which anybody could cheat. How many shards the soundness allows is said in [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 
 ### The runtime's page tree, as it is
 
@@ -136,13 +129,7 @@ This needs one addition to the form: these ends. No name that exists changes.
 
 These are reckoned and not measured, without what pages add. A device runs 1 billion fuel in a few seconds, so the prover is the limit, and its speed is a task of its own.
 
-**Parts at the same time.** The prover first runs the slice once without proving anything, as fast as an interpreter does, and keeps the machine's state at each border. After that no part waits for another: each can be proved on any core or computer, in any order. Only folding them needs all.
-
-- **How many.** One proof holds about 16 million steps at the soundness that we want ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)), and fewer if a run does much more of one thing than the size classes expect. So 1 billion fuel is more than 60 parts, and only a slice of up to about 10 million fuel is one part. Where to cut is decided by the rows counted, not by the steps.
-- **What a border costs.** The pages that a part touches, as in the table above: between 2.5 and 26 % for a part of 10 million. The machine's own state isn't bound to the store's format. So its pages can be hashed with BLAKE3 in blocks of 1 KiB, which takes about a tenth.
-- **Memory.** A shard of 2^24 words takes 1.4 GB, and one of 2^23 0.8 GB. A part of 16 million steps has about 25 shards of the larger kind. A prover holds one at a time, and beside it the run of its part: a few bytes for each step.
-- **Inside a part** all shards are committed to first, and then proved. Both can be spread over cores or computers, with one meeting between them, where the random numbers are drawn from all commitments.
-- **One shape.** Every part has the same kind of proof, so that folding needs one circuit: a part without a state before it, or without a name, has a fixed value there.
+**Shards at the same time.** The prover runs the slice once and commits to each shard, and all random numbers are drawn from these commitments. Then no shard waits for another. Both passes can be spread over cores or computers, with that one meeting between them. A shard of 2^24 words takes 1.4 GB, and one of 2^23 0.8 GB. A prover holds one at a time.
 
 **How large a job's slices should be if it is to be proved.** 10 to 100 million fuel. Below 10 million, pages cost a noticeable part of the proof. Above 100 million they cost next to nothing already. What it costs to save so often without any proof, for an SQLite query of 1.9 billion fuel (`bench/pausing/job.ts`, on a busy laptop, one run each):
 
@@ -159,16 +146,16 @@ These are reckoned and not measured, without what pages add. A device runs 1 bil
 | --- | --- |
 | a start state other than the last end | the state is in the name, and the chain compares |
 | another value in a page of the state | the page's hash |
-| a page of the state left out: a cell opened as zero | the row looks its page up |
-| a page written and not said to be | the row shows that first and last value are equal |
-| a page declared twice, with two contents | the kept memory has one cell for each address; pages are declared in rising order |
+| a page of the state left out: a cell opened as zero | the row that shows the page untouched is the one link that crosses it |
+| a page written and not said to be | the trusted code compares all its bytes with those that were brought |
+| a page declared twice, with two contents | the numbers of the pages only rise |
 | a slice left out, twice, or out of order | index and state in the name |
 | other input | `input` is in the name |
 | the last slice from an invented state, as if it were a whole run | its outcome is one that no whole run has |
 | a stop before the fuel is used, or a later one | the trusted code compares; each stop is a line |
 | frames of another site, or other values in them | they are made by the program's lines, from its slots |
 | a slice of another program or with other limits | the chain compares the fields |
-| a part left out, or of another run | the proof's own check compares the states of the parts |
+| a shard left out, or of another proof | all shards share one bus, and random numbers drawn from all of them |
 
 Each has a test that tries it and has to fail, with a proof that holds next to it.
 
@@ -177,7 +164,7 @@ Each has a test that tries it and has to fail, with a proof that holds next to i
 - **Stops** (`proofs/system/core/src/stops.rs`): where a program can stop, and what its frames hold there.
 - **State** (`proofs/wasm-native/state`): the tree of memory pages, and a state's hash.
 - **Lines for frames** (`lower/src/slices.rs`): for each stop some that write its frame as the runtime has it, and some that read it. A table of public cells (`Space::Sites`) says which lines belong to which stop. The system goes to them between slices, and they talk to it through a few cells (`Space::Border`).
-- **The system** (`seal/system/src/slices.rs`, built as `slices.wasm`): takes the state before in, runs the slice, hashes the state after it, and says the slice's name.
+- **The system** (`seal/system/src/slices.rs`, built as `slices.wasm`): takes the state before in, runs the slice, hashes the state after it, and says the slice's name. It looks only at the pages that the prover names, and has a row for all others.
 - **The chain** (`src/slices.rs`): `follow` makes each name from the end of the slice before, so nothing that somebody hands in is compared with anything but a name.
 - **On a device** (`packages/materializer/src/job-slices.ts`): the same names in TypeScript, and from each slice the checkpoint that the runtime would have saved, to the byte. The runtime goes on from it, and `ContinuationChain.advanceFromSlices` moves a chain by it. Whether a slice is proved is asked of the caller.
 
@@ -185,9 +172,18 @@ Each has a test that tries it and has to fail, with a proof that holds next to i
 
 **The attempt above, made for real.** Somebody stops the program of a private balance after 17,047 fuel, writes 1,000,000 where 70 is left, and proves the last slice from there. The proof is right. The checker refuses it for a run, and so does a private topic (`last_slice` in `checker/examples/fixtures.rs`, `private-history-slice.test.ts`).
 
-**What a slice costs.** The second slice of `sum --sort` with 200,000 fuel takes 1.27 million steps. The program has 1 MiB of memory or a little more, of which 15 pages of 4 KiB aren't zeros. 0.52 million of the steps look for these in the whole memory once the slice is over, 27 steps for 64 bytes. A small program (`private-balance.wasm`), stopped after about 400 fuel, takes 0.3 million.
+**What a slice costs.** Steps of the second slice of a job, before and since a slice looks only at the pages that it uses:
 
-Proofs were measured before one of two such passes over the memory was gone and hashing got cheaper, on 8 cores of a server (x86-64), each the second slice of its job:
+| Job | Fuel | Pages in the state | Steps before | Steps now |
+| --- | --- | --- | --- | --- |
+| three pages of 4 MiB used, all of it filled | 60,018 | 1,024 | 19.54 million | 0.36 million |
+| the same with 16 MiB | 60,018 | 4,096 | more than 6 GB of memory had room for | 0.38 million |
+| `sum --sort` | 200,008 | 15 | 1.27 million | 0.47 million |
+| `private-balance.wasm` | 413 | 3 | 0.30 million | 0.18 million |
+
+About 0.33 million of those with a tree of two levels don't come from the program's own fuel: seven nodes of the tree are hashed, three pages, the invocation and the names. The slice that fills the 4 MiB takes 6.2 million steps, about 6,000 for a page.
+
+Proofs were measured before all that, on 8 cores of a server (x86-64), each the second slice of its job:
 
 | Program | Fuel | Steps then | Proof |
 | --- | --- | --- | --- |
@@ -200,8 +196,7 @@ It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about 
 
 **Limits of this version**
 
-- It hashes all memory that isn't zero at both ends, and looks through the whole memory for it, and not only at the pages that the slice touches. For a program with 20 MiB that is far too much. The lookup of pages in [the choices](#the-choices) replaces it.
-- A slice is one proof, so it has at most about 2^24 steps. Parts lift that.
+- A slice is one proof. How many steps that can have is in [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 - One process, without files. It may read its input, write its outputs, and ask for its arguments, environment and descriptors. Any other call is refused before anything is proved.
 - Refused by name: programs that take signals or drop a data segment, and those with a vector in a global or in a frame at a stop.
 
@@ -209,7 +204,6 @@ It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about 
 
 1. **The canonical stops in the lowering.** Built.
 2. **The state.** Built.
-3. **One process without files.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. Missing: slices in the pinned checker, and the lookup of pages.
-4. **Parts.**
-5. **Files and processes**, with the trusted system.
-6. **One proof for many slices** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)): the names of the first state, the last one and the number of slices, whose check is the chain's.
+3. **One process without files.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. A slice looks only at the pages that it uses: built. Missing: slices in the pinned checker.
+4. **Files and processes**, with the trusted system.
+5. **One proof for many slices** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)): the names of the first state, the last one and the number of slices, whose check is the chain's.
