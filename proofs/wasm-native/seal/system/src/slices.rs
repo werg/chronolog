@@ -92,8 +92,7 @@ impl Looked {
     }
     /// Puts them where they belong. Everything else there is zero, but for what the program itself begins with.
     fn put(&self, memory: &mut [u8]) {
-        let data = site(sites::DATA);
-        let data = low(data)..high(data);
+        let data = data();
         for (number, at, _) in &self.all {
             let to = |memory: &mut [u8]| -> *mut [u8] { &mut memory[*number as usize * PAGE..][..PAGE] };
             match at {
@@ -141,6 +140,11 @@ impl Looked {
             from = to + (to < pages) as u32;
         }
     }
+}
+/// The pages of 4 KiB from the first to the last one with something that the program itself begins with.
+fn data() -> core::ops::Range<u32> {
+    let data = site(sites::DATA);
+    low(data)..high(data)
 }
 /// The memory of a program that runs alone.
 const FIRST: u32 = 1;
@@ -416,6 +420,11 @@ pub fn main() {
         // What it went on from was the state before, though nothing is left of it
         it.live.measure();
         must(follow(sha256, &memory, it.live.len as u64, &looked.changes(None), &mut brought).is_ok());
+    }
+    if begins && matches!(how, How::Suspended(_)) {
+        // To say of one of these that it is untouched would say that it's empty
+        let data = data();
+        must(looked.all.iter().filter(|(number, ..)| data.contains(number)).count() == data.len());
     }
     if !begins || matches!(how, How::Suspended(_)) {
         let first = it.live.module.first_pages * (PAGE_SIZE / PAGE as u64);

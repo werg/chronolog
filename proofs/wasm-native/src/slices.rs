@@ -190,6 +190,10 @@ pub fn looks(program: &Program, module: &[u8], of: &Invocation, slice: &Slice, m
     // Which others the slice uses, a run finds out in which all of them are simply there
     let cells = guest.cells().filter(|(at, _)| at >> 53 == first >> 53);
     let mut looked: BTreeSet<u32> = cells.map(|(at, _)| number(at)).collect();
+    if let (None, Some(first), Some(last)) = (slice.from, looked.first().copied(), looked.last().copied()) {
+        // The first slice has to say what lies between them, too
+        looked.extend(first..=last);
+    }
     let mut given = lower::request(&asked(&of.encode(&blob_dag_hash(module)), slice, &looked)?);
     let memory = slice.from.into_iter().flat_map(|was| &was.memory);
     for (n, page) in memory.filter(|(n, _)| !looked.contains(n)) {

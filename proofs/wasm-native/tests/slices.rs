@@ -614,3 +614,29 @@ fn a_slice_shows_which_pages_it_leaves_alone() {
     // Pages of both kinds are used
     assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 15, 17]);
 }
+
+/// The first slice says what a page has that the program itself begins with. It can't leave that to a page that nobody opened, and so it looks at every page between the first and the last one of these.
+#[test]
+fn a_first_slice_looks_at_what_the_program_begins_with() {
+    let module = wat::parse_str(
+        r#"(module (memory (export "memory") 1) (data (i32.const 1000) "a") (data (i32.const 9000) "b")
+        (func (export "_start") (local $i i32) (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 1000))))))"#,
+    )
+    .unwrap();
+    let program = slices::program(&module).unwrap();
+    let mut slice = Slice { from: None, quantum: 1000, salt: [1; 32] };
+    let looked = slices::looks(&program, &module, &asked(b""), &slice, MOST).unwrap();
+    assert_eq!(looked.iter().copied().collect::<Vec<_>>(), [0, 1, 2]);
+    let run = |slice: &Slice, looked: &[u32]| {
+        slices::run_looking(&program, &module, asked(b""), slice, &looked.iter().copied().collect(), MOST)
+    };
+    let (_, _, came, kept) = run(&slice, &[0, 1, 2]).unwrap();
+    assert!(came.state.is_some());
+    // The program's data has nothing on page 1, so nobody opens it. Only the system asks for it
+    let no = run(&slice, &[0, 2]).err().unwrap().to_string();
+    assert!(!no.contains("nobody was to open"), "{no}");
+    // The next slice has all of them from the state. It looks only at those that the verifier gives cells for
+    slice.from = kept.as_ref();
+    let looked = slices::looks(&program, &module, &asked(b""), &slice, MOST).unwrap();
+    assert_eq!(looked.into_iter().collect::<Vec<_>>(), [0, 2]);
+}

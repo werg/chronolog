@@ -54,7 +54,9 @@ brought nor looked at.
 6. **What the line doesn't say.** It speaks of one chain. The third word of a link says which, and every link keeps it. The pages that a module begins with are opened on the first chain only, since `memory.grow` adds only pages above them, and all
    others on the second one only. A `Rest` on the second chain over a module's first pages holds and says nothing about them. So whoever uses it splits the range there, by the module that it compiled itself. And it says nothing about a region that was born, whose cells `inherited` opens: slices have one
    process and none is born in them, and stages with more of them need another rule first.
-7. **Cells of the image** are always opened, since the verifier's tuple for their first value has to be taken. So no `Rest` can cover one, and pages with a module's data are always looked at.
+7. **Cells of the image.** The verifier gives the first value of each cell of a module's data. Its tuple has to be taken, so each is opened, and no `Rest` can cover one. A proof that lists what it used of its programs (`opened.rs`) leaves
+   the cells of all other chunks out of the spaces, so no link crosses them, a `Rest` neither. So a page with data can't be called untouched in the first slice of a job, where that would say that it's empty. The system doesn't rely on
+   this: in a first slice it asks for every page from the first to the last one with data (`sites::DATA`).
 
 ## Error in bits
 
