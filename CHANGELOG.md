@@ -43,6 +43,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - Settings of `game/*` that change later also reach the domains there that began before.
 - **A trial of a command that somebody else has to sign is no longer refused.** `openCandidate().simulate` (and a branch) left the other signers' names out of the entry, so a batch program answered `ENTRY_NEEDS_KEY`. As a write, it needs their keys (`ENTRY_KEY_UNKNOWN`).
 - **Breaking:** the protocol's number is 6.
+- **A step of a program with much memory no longer reads that memory to publish it.** The store remembers which nodes link nothing, and their size (`ContentAddressedStore.leafSize`), so
+  the walks before a write or a claim, and the fetch of a checkpoint that is here already, leave the pages of its memory unread. Of `npm install` with 60 MB in use, the small steps
+  take 0.3 to 0.6 s instead of 2.5 to 6 s.
 
 ### On-log modules
 
