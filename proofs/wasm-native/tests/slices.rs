@@ -253,9 +253,46 @@ fn calls_that_nothing_follows_have_frames_of_their_own() {
     let slices = Slices::of(&program, &module, b"", 40);
     assert!(slices.names.len() > 3);
     let job = slices.follow(&module, b"", &slices.came).unwrap();
-    assert_eq!(job.now, Err(slice_outcome(SliceEnd::Ended(End::Exit), 3, 0)));
+    assert_eq!(
+        job.now,
+        Err(slice_outcome(SliceEnd::Ended(End::Exit), 3, 0))
+    );
     let whole = exec::run(asked(b""), &module).unwrap().result;
     assert_eq!(job.fuel, whole.fuel_used);
+}
+
+/// A state has no place for a vector yet. Between two stops a program may have some.
+#[test]
+fn vectors_are_only_between_stops() {
+    let of = |global: &str, body: &str| {
+        let text = format!(
+            r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1) {global}
+  (func (export "_start") (local $n i32) (local $v v128)
+    (local.set $n (i32.const 40))
+    (loop $l {body}
+      (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1)))))
+    (call $exit (i32.load8_u (i32.const 5)))))"#
+        );
+        wat::parse_str(text).unwrap()
+    };
+    let add = "(v128.store (i32.const 0) (i8x16.add (v128.load (i32.const 0)) (i8x16.splat (i32.const 3))))";
+    let module = of("", add);
+    let program = slices::program(&module).unwrap();
+    let slices = Slices::of(&program, &module, b"", 50);
+    assert!(slices.names.len() > 3);
+    let job = slices.follow(&module, b"", &slices.came).unwrap();
+    assert_eq!(
+        job.now,
+        Err(slice_outcome(SliceEnd::Ended(End::Exit), 120, 0))
+    );
+
+    let kept = "(local.set $v (i8x16.add (local.get $v) (i8x16.splat (i32.const 3)))) (v128.store (i32.const 0) (local.get $v))";
+    let refused = |m: &[u8]| slices::program(m).err().unwrap().to_string();
+    assert!(refused(&of("", kept)).contains("a vector in a frame has no slices yet"));
+    let global = "(global $g (mut v128) (v128.const i64x2 1 2))";
+    let changed = "(global.set $g (i8x16.add (global.get $g) (i8x16.splat (i32.const 3))))";
+    assert!(refused(&of(global, changed)).contains("a global that is no number has no slices yet"));
 }
 
 #[test]

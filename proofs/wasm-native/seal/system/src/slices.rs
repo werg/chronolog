@@ -326,7 +326,6 @@ pub fn main() {
     let words: [u64; at_border::CAME_WORDS] = [u64::from_le_bytes(outcome), came.fuel, came.instructions, out[0], out[1], err[0], err[1]];
     runtime::give_at(at_border::CAME, &words);
     say(stated.names.run.to_vec());
-    core::mem::forget(came);
 }
 
 /// The pages that were brought, and zeros everywhere else.

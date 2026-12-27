@@ -5,10 +5,12 @@ set -eu; cd "$(dirname "$0")"; root=$(git rev-parse --show-toplevel); cargo=${CA
 toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$root/rust-toolchain.toml")
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=/chronolog"$'\x1f'"--remap-path-prefix=$cargo=/cargo"$'\x1f'"-Clink-arg=--initial-memory=536870912"$'\x1f'"-Clink-arg=--max-memory=536870912"$'\x1f'"-Clink-arg=-zstack-size=1048576"$'\x1f'"-Clink-arg=--export=__heap_base"
 export RUSTC_WRAPPER=$PWD/rustc.sh
+# Cargo doesn't build again what an earlier rustc.sh has built, so each has a folder of its own.
+export CARGO_TARGET_DIR=$PWD/target/$(sha256sum rustc.sh | cut -c1-12)
 build() { "$cargo/bin/cargo" "+$toolchain" build --release --target wasm32-unknown-unknown "$@"; }
-build; made=target/wasm32-unknown-unknown/release
+build; made=$CARGO_TARGET_DIR/wasm32-unknown-unknown/release
 # The same system for one slice of a job
-cp $made/system.wasm target/whole.wasm; build -p chronolog-wasm-native-system --features chronolog-wasm-native-system/slices; mv $made/system.wasm $made/slices.wasm; mv target/whole.wasm $made/system.wasm
+cp $made/system.wasm $CARGO_TARGET_DIR/whole.wasm; build -p chronolog-wasm-native-system --features chronolog-wasm-native-system/slices; mv $made/system.wasm $made/slices.wasm; mv $CARGO_TARGET_DIR/whole.wasm $made/system.wasm
 for f in seal translate system slices; do
   if [ "${1:-}" = --check ]; then cmp $made/$f.wasm ../$f.wasm || { echo "$f.wasm isn't what its sources give: run seal/build.sh" >&2; exit 1; }
   else cp $made/$f.wasm ..; ls -l ../$f.wasm; fi
