@@ -178,6 +178,35 @@ describe('a noted step', () => {
     await expect(next()).rejects.toThrow()
   })
 
+  it.each(['another device in the same thread', 'its own store after a cleanup'])('goes on in a kept program where %s lacks the image that was made again, which no checkpoint names', async where => {
+    const s = await setup(), outputs = await s.type(['1', 'A', 'Q'], () => ({ cas: s.cas })), named = await s.store.keys()
+    const deviceOf = async (keys: readonly string[]) => {
+      const store = new MemoryBytesStore()
+      for (const key of keys) await store.put(key, (await s.store.get(key))!)
+      return { store, cas: new ContentAddressedStore({ store, maxCacheBytes: 1 }) }
+    }
+    clearWarmContinuationInstances()
+    const first = await deviceOf(named)
+    const next = (on: ContentAddressedStore, from: Output, data: string, now: number) => s.step(on, { checkpointRoot: from.checkpointRoot!, deliveries: [{ kind: 'stdin', data }] }, undefined, now)
+    // It makes the last step before again, and keeps the program with what that came to
+    const before = await next(first.cas, outputs[2]!, 'Q', 50)
+    expect(noted([before])).toEqual([true])
+    const made = [], note = parseCasRef(before.checkpointRoot as string)
+    for (const key of await first.store.keys()) if (!named.includes(key) && key.slice(-64) !== note) made.push(key.slice(-64))
+    expect(made.length).toBeGreaterThan(0)
+    let { cas } = first
+    if (where.startsWith('its own')) await cas.deleteNodes(made, 'public')
+    else {
+      ({ cas } = await deviceOf(named))
+      const { bytes, links } = (await first.cas.get(note, 'public'))!
+      await cas.put(bytes, links, 'public')
+    }
+    // Prints the sum over all pages, so it reads those the kept program lacks
+    const after = await next(cas, before, 'a', 51)
+    expect(after.stdout).toBe('004\n')
+    expect(await next(cold(s)().cas, await next(s.fresh(), outputs[2]!, 'Q', 50), 'a', 51)).toEqual(after)
+  })
+
   it('ends alike in a worker, whose store keeps nothing it wrote', async () => {
     const s = await setup(), texts = ['1', 'a', 'g', 'Q', 'b'], outputs = await s.type(texts, () => ({ cas: s.cas }))
     // The last step also saves its memory

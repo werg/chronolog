@@ -43,6 +43,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A command of a batch program can stand beside others in one write** ([PARALLEL_FOLDS.md](docs/PARALLEL_FOLDS.md#batch-programs)): a payment with the order that it pays for. All of them count or none, and each has an outcome of its own, so
   it shows which one refused. The batch command runs last, wherever it stands. If its program refuses and takes a fee, only the fee stays. Two batch commands in one write are refused (`topic:one_command`).
 - An engine that takes over the outcomes of commands that introduced a topic gets that topic's program too. Before, the next command there failed with `TOPIC_PROGRAM_MISSING`.
+- A process that is kept in memory after steps that saved none goes on where the image they were made again from is gone: another session in the same thread, or one's own store after a cleanup. Its log waited for content that nobody has.
 - **Proofs of process runs wait for the next release.** The rules of metering changed, and the pinned provers and verifiers are still those of the old ones: a proof of a run (RISC Zero or SP1) can't be made or checked with
   this version, nor can what relies on a sealed proof (`private-state`, `run-axioms`, `kept-code`, `root-follows`, `private-history`). Running programs and logs without proofs is as before. A run that watches files can't be proved yet.
 - **Breaking:** the protocol's number is 5.

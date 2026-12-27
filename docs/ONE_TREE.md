@@ -21,7 +21,8 @@ Rights go down the tree already. A setting that is missing is that of the neares
 so they are folded, signed, sent and stored apart, each as a domain is now. A line is named by the topic that sets it: `ledger` is the line of all that is below `ledger`, and the line below the root has the empty name.
 
 **The rules** are the root's own state: rights, reducers, settings, who signs. They have a line of their own, `/`, and all other lines go by it. The root's reducer is part of Chronolog. It is run when a rule changes and never for another command.
-A log may put a guard before it, so that a program of its own decides which changes of the rules it takes.
+A log may put a guard before it, so that a program of its own decides which changes of the rules it takes. A program can refuse everything, so whoever has the last word there today (the quorum in force, and its `fallback`) takes that guard
+away without asking it.
 
 ## Names
 
@@ -64,7 +65,8 @@ step deep: it writes.
 ## What goes
 
 - In a genesis: `domains`, `isDefaultDomain`, `domainRefs`, `authorityFinality`, `signals`, and `privacy.author`, `hostView` and `disclosure`, which nothing reads today.
-- In the authority: `domain_finality`, `domain_privacy`, `domain_uses`, `domain_guest_limits` and the target `domain:<name>`. One relation is left, `settings { topic, … }`.
+- In the authority: `domain_finality`, `domain_privacy`, `domain_uses`, `domain_guest_limits` and the target `domain:<name>`. One relation is left, `settings { topic, … }`, and
+  what needs more voices or has to wait names a setting where it named a relation (`settings.order`), so a change of `order` can still need more than a tighter `limits`.
 - In every call: the `domain`. A call names a topic. What is about a line (`finality`, `finalState`, checkpoints) takes any name in it.
 - The two extra ways to find a topic's domain, `CROSS_DOMAIN_*` as a set of its own, and the outbox's own form of address.
 - `AUTHORITY_DOMAIN` as a special case wherever the root is just another line. What stays special: the rules are folded by Chronolog itself, and everything else goes by them.

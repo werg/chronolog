@@ -81,7 +81,7 @@ declare module 'chronolog:derive' {
     readonly signal?: number
     readonly value?: unknown
     readonly output?: unknown
-    readonly reads?: readonly unknown[]
+    readonly reads?: { readonly entries?: Readonly<Record<string, unknown>> } | null
     readonly [key: string]: unknown
   }
   /** The derivation's output (with `reads: true`, `{ output, reads }`): the same whether this replica ran it or took a claim. */

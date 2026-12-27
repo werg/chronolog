@@ -4758,6 +4758,10 @@ const STEPS_REMEMBERED = 16
 /** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
 interface QuantumAttempts {
   lazyRestarts: number
+  /** It goes on in a kept program, whose other pages are in an image that no checkpoint names. */
+  unnamed: boolean
+  /** Such an image has lost parts: the steps are made again. */
+  madeAgain: boolean
   /** The turn in which a process traps, by PID: it runs again with its fuel exact at the trap. */
   readonly traps: Map<number, number>
   readonly sides: StepSideBuilds
@@ -4788,6 +4792,8 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   let paused = '', compilePauses = 0
   const attempts: QuantumAttempts = {
     lazyRestarts: 0,
+    unnamed: false,
+    madeAgain: false,
     traps: new Map(),
     sides: new StepSideBuilds(options.builds, options.pinnedBuilds ?? NO_PINS, cas, partition, options.workers),
     loadMissing: error => {
@@ -4838,7 +4844,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     }
     // What a step stops for says what this device holds. Content it lacked is progress each time; a
     // compile or a page may be missing again. Its queries are counted by the step.
-    let lost = { hash: '', times: 0 }, madeAgain = false
+    let lost = { hash: '', times: 0 }
     await attempts.sides.prepare()
     for (let stops = 0; stops < 256;) {
       try {
@@ -4859,14 +4865,15 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         }
         if (!(error instanceof MissingDependencyError)) throw error
         lost = { hash: error.hash, times: error.hash === lost.hash ? lost.times + 1 : 1 }
-        const repeated = madeAgain ? undefined : repeatedStates.get(cas), at = `${partition}:${String(options.quantum.checkpointRoot)}`
+        const repeated = repeatedStates.get(cas), at = `${partition}:${String(options.quantum.checkpointRoot)}`
+        const own = !attempts.madeAgain && (attempts.unnamed || repeated?.has(at) === true)
         let found = false
-        try { found = lost.times <= 8 && await load(error) } catch (cause) { if (repeated?.has(at) !== true) throw cause }
+        try { found = lost.times <= 8 && await load(error) } catch (cause) { if (!own) throw cause }
         if (!found) {
-          // Only this device has the state it made again, and nothing names it, so its store may have let go of parts: make it again, once
-          if (repeated?.has(at) !== true) throw error
-          repeated.clear()
-          madeAgain = true
+          // Only the device that made the state again has it, and nothing names it, so its store may have let go of parts: make it again, once
+          if (!own) throw error
+          repeated?.clear()
+          attempts.madeAgain = true
           perfCount('wasi-proc-v3.repeated-state-lost')
           continue
         }
@@ -5602,8 +5609,12 @@ async function readStanding(
   // Kept with the instance: nothing is read again. That this store has the checkpoint is asked all the same
   const warm = program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM && options.live === undefined && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS
     ? peekWarmContinuationState(programCommitment(program), key) : undefined
-  if (warm !== undefined) {
-    const at = warm.state as KeptState, { image, links, frames, noted } = at
+  const kept = warm?.state as KeptState | undefined
+  // Pages it lacks are read from this image. Where the steps before were made again, only the store in which that was done has it, until it lets go of it
+  const unnamed = kept?.noted !== undefined && kept.image.memoryRoot !== kept.noted.image.memoryRoot
+  attempts.unnamed = unnamed && !attempts.madeAgain && await cas.get(parseCasRef(kept.image.memoryRoot), readPart) !== null
+  if (warm !== undefined && kept !== undefined && (!unnamed || attempts.unnamed)) {
+    const at = kept, { image, links, frames, noted } = at
     if (noted === undefined) return { at, saved: { ref, links: new Set(links), ...(at.tmpRoot === undefined ? {} : { tmpRoot: at.tmpRoot }) }, note: undefined, first: { kind: 'image', image, links, key, frames } }
     const { note, saved, image: savedImage, touched, backingBytes } = noted
     return {
