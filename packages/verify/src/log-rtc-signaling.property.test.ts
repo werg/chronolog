@@ -98,7 +98,7 @@ function relay(actions: readonly Action[], mallory: Identity) {
         seal: (_topic, text) => Promise.resolve({ kind: 'clear', text }),
         open: (_topic, body) => Promise.resolve(body.kind === 'clear' ? body.text : null),
         relay: (bytes, to) => { if (to !== null) send({ to, bytes }); return Promise.resolve() },
-        wakeRelay: () => undefined,
+        claimsAsked: () => undefined, wakeRelay: () => undefined,
       }
       // A fresh engine per attempt (a reopened page): replays of earlier attempts pass its dedupe
       const engine = new LogSignals(host)

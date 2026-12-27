@@ -10,12 +10,13 @@ import {
   hashDomainSync,
   hexToBytes,
   perfCount,
+  reportFault,
   type CborValue,
 } from '@chronolog/canonical'
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
-import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBodyAsync, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
+import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBodyAsync, isCompressedCasBody, NATIVE_STREAM_MIN_BYTES, type CasCompression } from './cas-body-encoding.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -27,7 +28,8 @@ export interface CasNode {
 const BATCH = Symbol('chronolog.casBatch')
 /** A staged replay has its own lifetime even when several kernels share one CAS cache. */
 export interface CasBatch { readonly [BATCH]: true }
-interface StagedNode { readonly encoded: Uint8Array; readonly node: CasNode; readonly partitions: Set<CasPartition> }
+/** `body` as in `WriteNode`. */
+interface StagedNode { readonly encoded: Uint8Array; readonly node: CasNode; readonly partitions: Set<CasPartition>; readonly body?: Uint8Array }
 interface BatchData { readonly items: Map<string, StagedNode>; readonly publication?: PublicationData; flushing: boolean }
 interface PublicationData { readonly owner: string | null; readonly children: Set<string>; active: boolean; closing: boolean; finishing: Promise<unknown> | null; pending: number }
 export interface CasPublication {
@@ -41,7 +43,7 @@ export interface CasPublication {
   abort(): Promise<void>
 }
 /** `brief`: it is not kept for long, so it is stored as it is instead of compressed. */
-interface CasPutOptions { readonly cache?: boolean; readonly staged?: boolean; readonly brief?: boolean }
+interface CasPutOptions { readonly cache?: boolean; readonly staged?: boolean; readonly brief?: boolean; readonly soon?: boolean }
 /** `body`: a compressed frame that inflates to `encoded` (a transferred one), or `encoded` itself, stored as it is instead of compressing `encoded`. */
 interface WriteNode { readonly hash: string; readonly encoded: Uint8Array; readonly node: CasNode; readonly partition: CasPartition; readonly force?: boolean; readonly body?: Uint8Array }
 
@@ -150,22 +152,30 @@ function rememberVerifiedBytes(hash: string, encoded: Uint8Array): void {
   }
 }
 
-/** Return the actual hash; an expected hash only selects an exact-byte comparison candidate. */
-function hashAgainstExpected(expected: string, encoded: Uint8Array): string {
+/** Return the actual hash; an expected hash only selects an exact-byte comparison candidate. `own`: nobody else holds `encoded`, or ever changes it. */
+function hashAgainstExpected(expected: string, encoded: Uint8Array, own = false): string {
   const known = verifiedNodes.get(expected)
   if (known !== undefined && equalBytes(known, encoded)) {
     verifiedNodes.delete(expected)
     verifiedNodes.set(expected, known)
     return expected
   }
-  return hashCasNode(encoded)
+  return own ? hashFreshCasNode(encoded) : hashCasNode(encoded)
 }
 
+/** So many of those are under way at once: a store answers one after a round trip, on a thread that has other things to do. */
+const CAS_READS_AT_ONCE = 4
+/** Bytes of nodes that one transaction writes, beyond its first node. */
+const CAS_WRITE_BYTES = 8 * 1024 * 1024
+/** Trees known to be whole that are kept in mind (`isWhole`), 100 bytes each. */
+const MAX_WHOLE = 16_384
 /** Max keys per single `BytesStore.getMany` call (`BYTES_STORE_CONDITIONAL_BATCH_LIMIT`). */
 const CAS_GET_MANY_CHUNK = 128
+/** What `getMany` reads side by side. Who reads a graph level by level asks for so many at a time: with fewer, each batch waits for the one before. */
+export const CAS_NODES_AT_ONCE = CAS_READS_AT_ONCE * CAS_GET_MANY_CHUNK
 
-/** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. */
-async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[]): Promise<void> {
+/** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. `own`: as `hashAgainstExpected`'s. */
+async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[], own = false): Promise<void> {
   const toHash: { readonly hash: string; readonly raw: Uint8Array }[] = []
   for (const item of items) {
     const known = verifiedNodes.get(item.hash)
@@ -177,7 +187,7 @@ async function assertCasHashesMatch(items: readonly { readonly hash: string; rea
     toHash.push(item)
   }
   if (toHash.length === 0) return
-  const actual = await hashCasNodes(toHash.map(item => item.raw))
+  const actual = await hashEncodings(toHash.map(item => item.raw), own)
   for (let i = 0; i < toHash.length; i++) {
     if (actual[i] !== toHash[i]!.hash) throw new Error(`CAS_CORRUPT: ${toHash[i]!.hash}`)
   }
@@ -231,10 +241,16 @@ function assertStrictlyAscendingLinks(links: readonly string[]): void {
 }
 
 export function decodeCasNode(encoded: Uint8Array): CasNode {
+  const { bytes, links } = checkedNodeView(encoded)
+  return { bytes: copyBytes(bytes), links }
+}
+
+/** `decodeCasNode`, whose data is a view of `encoded`: for bytes the store holds as its own, and never hands out to be changed. */
+function checkedNodeView(encoded: Uint8Array): CasNode {
   // The framing says all there is to check. What it refuses, the decoder below names.
   try {
     const { data, end, links } = casNodeFrame(encoded, true)
-    return { bytes: copyBytes(encoded.subarray(data, end)), links }
+    return { bytes: encoded.subarray(data, end), links }
   } catch { /* below */ }
   const decoded = assertCanonicalCbor(encoded, DEFAULT_DECODE_LIMITS)
   if (!Array.isArray(decoded) || decoded.length !== 2) throw new Error('CAS_NODE_INVALID')
@@ -245,7 +261,7 @@ export function decodeCasNode(encoded: Uint8Array): CasNode {
     if (!(item instanceof Uint8Array) || item.length !== 32) throw new Error('CAS_NODE_LINK_INVALID')
     links.push(bytesToHex(item))
   }
-  return { bytes: copyBytes(bytes), links }
+  return { bytes, links }
 }
 
 /**
@@ -313,8 +329,12 @@ function decodeCasNodeTrusted(encoded: Uint8Array): CasNode {
   return { bytes, links }
 }
 
+/** Every node hash that is computed (`cas.hash`), not one compared with bytes verified before. */
+const countHash = (nodes: number): void => { perfCount('cas.hash', nodes) }
+
 /** Hash an internally created, unshared encoded CAS node buffer without copying it again. */
 function hashFreshCasNode(encoded: Uint8Array): string {
+  countHash(1)
   const hash = bytesToHex(hashDomainSync('cas', encoded))
   if (encoded.byteLength <= MAX_VERIFIED_NODE_BYTES) rememberVerifiedBytes(hash, encoded)
   return hash
@@ -324,6 +344,7 @@ export function hashCasNode(encoded: Uint8Array): string {
   // Capture before hashing so a shared caller buffer cannot change the verification evidence
   // between the digest calculation and memo publication.
   const captured = encoded.byteLength <= MAX_VERIFIED_NODE_BYTES ? copyBytes(encoded) : null
+  countHash(1)
   const hash = bytesToHex(hashDomainSync('cas', captured ?? encoded))
   if (captured !== null) rememberVerifiedBytes(hash, captured)
   return hash
@@ -335,13 +356,18 @@ export function hashCasNode(encoded: Uint8Array): string {
  * bytes against its hash (`casNodeHashMatches`, `putManyVerified`) compares them instead of hashing
  * again. `webCrypto` is `hashDomainMany`'s.
  */
-export async function hashCasNodes(encoded: readonly Uint8Array[], options: { readonly webCrypto?: boolean } = {}): Promise<string[]> {
+export function hashCasNodes(encoded: readonly Uint8Array[], options: { readonly webCrypto?: boolean } = {}): Promise<string[]> {
+  return hashEncodings(encoded, false, options)
+}
+
+async function hashEncodings(encoded: readonly Uint8Array[], own: boolean, options: { readonly webCrypto?: boolean } = {}): Promise<string[]> {
   // Captured before hashing, as `hashCasNode` does: what is remembered is what was hashed
-  const captured = encoded.map(bytes => bytes.byteLength <= MAX_VERIFIED_NODE_BYTES ? copyBytes(bytes) : bytes)
+  const captured = own ? encoded : encoded.map(bytes => bytes.byteLength <= MAX_VERIFIED_NODE_BYTES ? copyBytes(bytes) : bytes)
+  countHash(captured.length)
   const digests = await hashDomainMany('cas', captured, options)
   return captured.map((bytes, index) => {
     const hash = bytesToHex(digests[index]!)
-    if (bytes !== encoded[index]) rememberVerifiedBytes(hash, bytes)
+    if (bytes.byteLength <= MAX_VERIFIED_NODE_BYTES) rememberVerifiedBytes(hash, bytes)
     return hash
   })
 }
@@ -437,6 +463,20 @@ export function inflateCasTransferFrame(frame: Uint8Array, maxPlainBytes: number
   return plain
 }
 
+/**
+ * The canonical bytes of each transfer body, a frame remembered as `inflateCasTransferFrame` does,
+ * so that the store keeps it as it came. A body that does not inflate within `maxPlainBytes`
+ * throws. The caller bounds what the bodies declare together, and checks each node's hash.
+ */
+export async function inflateCasTransferFrames(bodies: readonly Uint8Array[], maxPlainBytes: number): Promise<Uint8Array[]> {
+  return Promise.all(bodies.map(async body => {
+    if (!isCompressedCasBody(body)) return body
+    const plain = await decodeCasBodyAsync(body, maxPlainBytes)
+    transferFrames.set(plain, body)
+    return plain
+  }))
+}
+
 /** A node's transfer body, as `getTransferBody` gives it. */
 /** `links` and `bytes`: the node itself, where whoever reads asks for its links. */
 export interface TransferBody { readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[]; readonly bytes?: Uint8Array }
@@ -510,12 +550,19 @@ export class ContentAddressedStore {
    * durable store then missed them (MISSING_DEPENDENCY).
    */
   readonly #loose = new Map<string, StagedNode>()
+  /** Ends when those written now are stored. */
+  #looseRound: Promise<void> = Promise.resolve()
   #looseWrite: Promise<void> | null = null
   readonly #batches = new Map<CasBatch, BatchData>()
   readonly #publications = new WeakMap<CasPublication, PublicationData>()
   readonly #known = new Map<string, Set<CasPartition>>()
   /** Of those, the ones read or written here that link nothing, with the size of their payload (`leafSize`). */
   readonly #leaves = new Map<string, number>()
+  /** Public nodes known to be here with all they link, the one asked for last at the end. */
+  readonly #whole = new Set<string>()
+  /** As of which `readCacheIdentity` `#whole` has what earlier pages found, and how many are new since it was kept. */
+  #wholeOf: object | null = null
+  #wholeNew = 0
   readonly #pinned = new Set<string>()
   readonly #pinOwners = new Map<string, Promise<string | null>>()
   #sweepEpoch = 0n
@@ -679,6 +726,65 @@ export class ContentAddressedStore {
     this.#grantRead(hash, partition)
     // JSON is left out: it may name content that it doesn't link (a program's descriptor), so whoever walks reads it
     if (node !== undefined && node.links.length === 0 && node.bytes[0] !== 0x7b) this.#leaves.set(hash, node.bytes.byteLength)
+    else if (node !== undefined && partition === 'public') this.#lookWhole(hash, node)
+  }
+
+  /** What comes from the leaves up is known to be whole as it comes: the memory of a program, a file. */
+  #lookWhole(hash: string, node: CasNode): void {
+    if (node.links.every(link => this.#whole.has(link) || (this.#leaves.has(link) && this.#persisted(link, 'public')) || this.#loose.get(link)?.node.links.length === 0)) this.#sayWhole(hash)
+  }
+
+  #sayWhole(hash: string): void {
+    if (!this.#whole.delete(hash)) this.#wholeNew++
+    this.#whole.add(hash)
+    if (this.#whole.size > MAX_WHOLE) this.#whole.delete(this.#whole.values().next().value!)
+  }
+
+  /**
+   * Whether the public node `hash` and all it links, down to the leaves, can be read here. False: nobody knows, so whoever needs them looks.
+   * It ends with any deletion (`readCacheIdentity`), except for what the collection itself found reachable.
+   */
+  isWhole(hash: string): boolean {
+    if (!this.#whole.has(hash)) return false
+    this.#whole.delete(hash)
+    this.#whole.add(hash)
+    return true
+  }
+
+  /** `roots` were found whole, by somebody who began to look when `readCacheIdentity` was `since`. */
+  noteWhole(roots: Iterable<string>, since: object): void {
+    if (since !== this.#readCacheIdentity) return
+    for (const hash of roots) this.#sayWhole(hash)
+  }
+
+  /** Brings in what an earlier page found whole in this store (`keepWhole`). Null: that is here already. */
+  loadWhole(): Promise<void> | null {
+    if (this.#wholeComing !== null) return this.#wholeComing
+    if (this.#wholeOf === this.#readCacheIdentity || !this.retention.supported || this.#overlayStore !== null) return null
+    return this.#wholeComing = this.#bringWhole().finally(() => { this.#wholeComing = null })
+  }
+  #wholeComing: Promise<void> | null = null
+
+  async #bringWhole(): Promise<void> {
+    this.#observeRevision(await this.retention.revision())
+    const since = this.#wholeOf = this.#readCacheIdentity
+    const known = await this.retention.whole(this.#observedSweep).catch(() => [])
+    if (since !== this.#readCacheIdentity) return
+    const found = [...this.#whole]
+    this.#whole.clear()
+    for (const hash of [...known, ...found]) this.#whole.add(hash)
+  }
+
+  /** Remembers for the next page what is whole, unless too little is new to be worth a write. */
+  async keepWhole(least = 64): Promise<void> {
+    if (this.#wholeNew < least || !this.retention.supported || this.#overlayStore !== null) return
+    const since = this.#readCacheIdentity, sweep = this.#observedSweep
+    if (this.#wholeOf !== since) await this.loadWhole()
+    // It outlives the page, so all of it has to be stored first
+    const whole = [...this.#whole]
+    if (!await this.stored() || since !== this.#readCacheIdentity) return
+    this.#wholeNew = 0
+    await this.retention.noteWhole(whole, sweep)
   }
 
   /**
@@ -746,9 +852,12 @@ export class ContentAddressedStore {
     return { key, value: encodePrivateCasEnvelope(body, scopes, { maxBodyBytes: this.#maxChunkBytes + 65_536 }) }
   }
 
+  /** The store below packs what it writes (`BytesStore.packsValues`): nodes the size of a memory's pages lie there as they are, and are compressed when they are sent. */
+  get packsValues(): boolean { return this.#store.packsValues === true }
+
   async #encodeBody(node: WriteNode): Promise<Uint8Array> {
     return node.body !== undefined && this.#compression === 'deflate-raw' ? node.body
-      : this.#compressWrites ? await encodeCasBodyAsync(node.encoded, this.#compression) : node.encoded
+      : this.#compressWrites && !(this.packsValues && node.encoded.byteLength < NATIVE_STREAM_MIN_BYTES) ? await encodeCasBodyAsync(node.encoded, this.#compression) : node.encoded
   }
 
   #nodeOf(entry: CacheEntry): CasNode {
@@ -965,6 +1074,13 @@ export class ContentAddressedStore {
     this.#observedSweep = sweep
     this.#sweepEpoch++
     this.#readCacheIdentity = {}
+    this.#whole.clear()
+  }
+
+  /** Nodes of a batch that could be read are gone. */
+  #gaveUp(): void {
+    this.#readCacheIdentity = {}
+    this.#whole.clear()
   }
 
   #observeRevision(revision: CasRetentionRevision): void {
@@ -1027,7 +1143,7 @@ export class ContentAddressedStore {
     if (publication !== undefined) publication.pending++
     try {
       let joint = this.#joinable
-      if (joint === null || joint.publication !== publication || joint.partition !== node.partition || joint.nodes.length >= 126) {
+      if (joint === null || joint.publication !== publication || joint.partition !== node.partition || joint.nodes.length >= this.retention.batchLimit - 2) {
         const nodes: WriteNode[] = []
         this.#writeTail = this.#writeTail.then(() => {
           if (this.#joinable?.nodes === nodes) this.#joinable = null
@@ -1046,11 +1162,22 @@ export class ContentAddressedStore {
     }
   }
 
+  /** `nodes` by transactions: as many as the store takes in one, and no more bytes than are copied without a stall. */
+  *#writeChunks(nodes: readonly WriteNode[]): Generator<readonly WriteNode[]> {
+    // One mutation for the revision and one for the owner that holds them
+    const most = this.retention.batchLimit - 2
+    let from = 0, bytes = 0
+    for (const [at, { encoded }] of nodes.entries()) {
+      if (at > from && (at - from === most || bytes + encoded.byteLength > CAS_WRITE_BYTES)) { yield nodes.slice(from, at); from = at; bytes = 0 }
+      bytes += encoded.byteLength
+    }
+    if (from < nodes.length) yield nodes.slice(from)
+  }
+
   async #persistNodesInLane(input: readonly WriteNode[], publication?: PublicationData): Promise<number> {
     const nodes = [...new Map(input.map(node => [this.#key(node.partition, node.hash), node])).values()]
     let written = 0
-    for (let offset = 0; offset < nodes.length; offset += 126) {
-      const chunk = nodes.slice(offset, offset + 126)
+    for (const chunk of this.#writeChunks(nodes)) {
       if (!this.retention.supported) {
         const missing = chunk.filter(node => node.force === true || !this.#persisted(node.hash, node.partition))
         const writes = await Promise.all(missing.map(node => this.#prepareWrite(node)))
@@ -1241,7 +1368,7 @@ export class ContentAddressedStore {
     const data = this.#batches.get(batch)
     if (data === undefined) return
     if (data.flushing) throw new Error('CAS_BATCH_FLUSH_IN_PROGRESS')
-    if (data.items.size > 0) this.#readCacheIdentity = {}
+    if (data.items.size > 0) this.#gaveUp()
     const publication = data.publication
     if (publication !== undefined) publication.pending--
     this.#batches.delete(batch)
@@ -1265,20 +1392,19 @@ export class ContentAddressedStore {
     // A local hold spans all chunks. A surrounding publication additionally owns the result.
     let publication: CasPublication | null = null
     try {
+      if (this.#loose.size > 0) await this.#linksStored(items)
       publication = await this.beginPublication()
       // Reuse already verified immutable bytes, without re-encoding or hashing the staged graph.
       await this.#persistNodes(items, this.#publications.get(publication))
       const owners = options.retention === undefined ? [] : [{ owner: options.retention.owner, roots: options.retention.roots }]
       if (data.publication?.owner !== undefined && data.publication.owner !== null) {
         // A batch inside a build/upload scope must keep its output until that outer reference commits.
-        for (let offset = 0; offset < items.length; offset += 126) {
-          await this.#persistNodes(items.slice(offset, offset + 126), data.publication)
-        }
+        await this.#persistNodes(items, data.publication)
       }
       await publication.finish({ owners })
       for (const item of items) this.#touchCache(item.hash, item.encoded, item.partition, true)
       if (data.publication !== undefined) data.publication.pending--
-      if (discarded) this.#readCacheIdentity = {}
+      if (discarded) this.#gaveUp()
       this.#batches.delete(batch)
       this.#rebuildStaged()
     } catch (error) {
@@ -1304,24 +1430,105 @@ export class ContentAddressedStore {
     if (!adopted) { put(this.#loose); this.#persistLoose() }
   }
 
+  /**
+   * Nodes that this device's own worker made and hashed, in the bodies its store would keep: they can be read here at once,
+   * and are stored right after (`stored`). The caller hands the buffers over. Nothing is hashed again, so
+   * this is only for what our own code just hashed, never for what came from elsewhere (`putManyVerified`).
+   */
+  adopt(items: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }[]): void {
+    for (const { hash, bytes, partition } of items) {
+      assertHashHex(hash)
+      if (this.#persisted(hash, partition) || isIn(this.#loose.get(hash), partition)) continue
+      const framed = isCompressedCasBody(bytes), encoded = framed ? decodeCasBody(bytes, this.#maxChunkBytes + 65_536) : bytes
+      this.#stageLoose(hash, decodeCasNodeTrusted(encoded), encoded, partition, framed ? bytes : undefined)
+    }
+    if (this.#loose.size > 0) this.#persistLoose()
+  }
+
+  /** Beside every open batch, which its owner may give up. */
+  #stageLoose(hash: string, node: CasNode, encoded: Uint8Array, partition: CasPartition, body?: Uint8Array): void {
+    if (this.#scope !== null && partition === 'private' && !this.retention.supported) throw new Error('CAS_SCOPE_REQUIRES_ATOMIC_STORE')
+    for (const items of [this.#staged, this.#loose]) {
+      const existing = items.get(hash)
+      if (existing === undefined) items.set(hash, { encoded, node, partitions: new Set([partition]), ...(body === undefined ? {} : { body }) })
+      else existing.partitions.add(partition)
+    }
+    for (const hashes of this.#writeRecords) hashes.add(hash)
+    if (partition === 'public' && node.links.length > 0) this.#lookWhole(hash, node)
+  }
+
+  /** Whether some nodes can be read here that aren't stored yet (`adopt`, `put` with `soon`). */
+  get storing(): boolean { return this.#loose.size > 0 }
+
+  /**
+   * Once `roots` and all they name are stored, or everything that can be read here now. False where it couldn't be stored: it can
+   * still be read here, and whoever asks next, or writes next, has it tried again. What isn't here at all counts for nothing.
+   */
+  async stored(roots?: Iterable<string>): Promise<boolean> {
+    if (this.#loose.size === 0) return true
+    const waiting = roots === undefined ? [...this.#loose.keys()] : this.#looseUnder(roots), left = (): boolean => waiting.some(hash => this.#loose.has(hash))
+    if (left() && this.#looseWrite === null) this.#persistLoose()
+    while (left() && this.#looseWrite !== null) await Promise.race([this.#looseWrite, this.#looseRound])
+    return !left()
+  }
+
+  /**
+   * What everybody awaits who names content to somebody else or in what outlives this page: an entry, a claim, a checkpoint, a
+   * record of this device. The person here is shown a result before that. Throws `CONTENT_NOT_STORED` where it can't be stored:
+   * then nothing that names it may go out, as this page may be the only one that has it.
+   */
+  async assertStored(roots?: Iterable<string>): Promise<void> {
+    if (!await this.stored(roots)) throw new Error('CONTENT_NOT_STORED', { cause: this.#looseFault })
+  }
+
+  /** Those of `roots` and of what they name that aren't stored yet. A node is stored after all that it names, so nothing is left under one that is. */
+  #looseUnder(roots: Iterable<string>): string[] {
+    const found = new Set<string>(), way = [...roots]
+    for (let hash = way.pop(); hash !== undefined; hash = way.pop()) {
+      const item = found.has(hash) ? undefined : this.#loose.get(hash)
+      if (item === undefined) continue
+      found.add(hash)
+      way.push(...item.node.links)
+    }
+    return [...found]
+  }
+
+  /** Before `nodes` are stored together: what they name besides each other and what isn't stored yet. */
+  async #linksStored(nodes: readonly { readonly hash: string; readonly node: CasNode }[]): Promise<void> {
+    const own = new Set(nodes.map(node => node.hash)), named = nodes.flatMap(({ node }) => node.links.filter(link => this.#loose.has(link) && !own.has(link)))
+    if (named.length > 0) await this.assertStored(named)
+  }
+
+  /** Why the last write of loose nodes failed, until one succeeds. */
+  #looseFault: unknown = null
+
   /** Write loose nodes durably, coalescing a reducer's synchronous puts into one write. */
   #persistLoose(): void {
     if (this.#looseWrite !== null) return
+    let next = (): void => {}
+    this.#looseRound = new Promise(resolve => { next = resolve })
     this.#looseWrite = (async () => {
       await Promise.resolve()
       while (this.#loose.size > 0) {
         const taken = [...this.#loose]
         const items: WriteNode[] = []
         for (const [hash, item] of taken) for (const partition of item.partitions) items.push({ hash, ...item, partition })
-        await this.#persistNodes(items)
+        // Whoever writes something else meanwhile waits for one transaction, not for all
+        for (const chunk of this.#writeChunks(items)) await this.#persistNodes(chunk)
         for (const [hash, item] of taken) {
           if (this.#loose.get(hash) === item) this.#loose.delete(hash)
           for (const partition of item.partitions) this.#touchCache(hash, item.encoded, partition, true)
         }
         this.#rebuildStaged()
+        this.#looseFault = null
+        const written = next
+        this.#looseRound = new Promise(resolve => { next = resolve })
+        written()
       }
-    })().catch(() => {
-      // Still staged: the next open batch copies them and persists them with its flush.
+    })().catch((error: unknown) => {
+      // Still staged: the next write tries it again, and whoever names them learns it (`assertStored`). Said once, as nobody else may ask
+      if (this.#looseFault === null) reportFault(new Error('CONTENT_NOT_STORED', { cause: error }))
+      this.#looseFault = error
     }).finally(() => { this.#looseWrite = null })
   }
 
@@ -1343,6 +1550,7 @@ export class ContentAddressedStore {
    * Async durable put. An explicit `staged` write joins an active replay batch instead;
    * without an active batch it remains durable. Ordinary concurrent callers are unaffected.
    * `brief`: another node will soon take the place of this one, so it is stored without compressing it.
+   * `soon`: resolves once it can be read here, and it is stored right after (`stored`).
    */
   put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private', options: CasPutOptions = {}): Promise<string> {
     return this.#put(bytes, links, partition, options)
@@ -1358,6 +1566,12 @@ export class ContentAddressedStore {
     const node: CasNode = { bytes: copyBytes(bytes), links: unique }
     const encoded = encodeSortedCasNode(node.bytes, node.links)
     const hash = hashFreshCasNode(encoded)
+    if (options.soon === true && publication === undefined) {
+      this.#stageLoose(hash, node, encoded, partition)
+      this.#persistLoose()
+      return hash
+    }
+    if (this.#loose.size > 0) await this.#linksStored([{ hash, node }])
     await this.#persistOne({ hash, encoded, node, partition, ...(options.brief === true ? { body: encoded } : {}) }, publication)
     if (options.cache !== false) this.#touchCache(hash, encoded, partition, true)
     return hash
@@ -1384,6 +1598,7 @@ export class ContentAddressedStore {
     }
     if (node.bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const hash = prepared.hash
+    if (this.#loose.size > 0) await this.#linksStored([{ hash, node }])
     await this.#persistOne({ hash, encoded, node, partition }, publication)
     if (options.cache !== false) this.#touchCache(hash, encoded, partition, true)
     return hash
@@ -1420,14 +1635,14 @@ export class ContentAddressedStore {
     assertHashHex(expectedHash)
     if (encoded.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
     let captured = copyBytes(encoded)
-    let actual = hashAgainstExpected(expectedHash, captured)
+    let actual = hashAgainstExpected(expectedHash, captured, true)
     if (actual !== expectedHash && isCompressedCasBody(captured)) {
       // A compressed transfer body: only its inflated canonical bytes are hashed and stored.
       const plain = this.#inflateTransferred(captured, { inflated: 0 })
-      if (plain !== null) { captured = plain; actual = hashAgainstExpected(expectedHash, plain) }
+      if (plain !== null) { captured = plain; actual = hashAgainstExpected(expectedHash, plain, true) }
     }
     if (actual !== expectedHash) throw new Error(`CAS_HASH_MISMATCH: expected ${expectedHash}, got ${actual}`)
-    const node = decodeCasNode(captured)
+    const node = checkedNodeView(captured)
     assertStrictlyAscendingLinks(node.links)
     await this.#persistNodes([{ hash: expectedHash, encoded: captured, node, partition, force: true }], publication)
     this.#touchCache(expectedHash, captured, partition, true)
@@ -1470,7 +1685,7 @@ export class ContentAddressedStore {
       let captured = copyBytes(item.bytes)
       if (isCompressedCasBody(captured)) {
         const plain = this.#inflateTransferred(captured, budget)
-        if (plain !== null && hashAgainstExpected(item.hash, plain) === item.hash) { frame = captured; captured = plain }
+        if (plain !== null && hashAgainstExpected(item.hash, plain, true) === item.hash) { frame = captured; captured = plain }
       }
       let encoded: Uint8Array
       let node: CasNode
@@ -1484,17 +1699,17 @@ export class ContentAddressedStore {
         // Canonical [bytes, links] starts with 0x82. Use that only to choose
         // which representation to check first. A leaf may start with any byte.
         const canonicalFirst = captured[0] === 0x82
-        const canonical = canonicalFirst && hashAgainstExpected(item.hash, captured) === item.hash
+        const canonical = canonicalFirst && hashAgainstExpected(item.hash, captured, true) === item.hash
         const leaf = canonical ? null : encodeCasNode(captured)
-        if (leaf !== null && hashAgainstExpected(item.hash, leaf) === item.hash) {
+        if (leaf !== null && hashAgainstExpected(item.hash, leaf, true) === item.hash) {
           if (captured.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
           encoded = leaf
           node = { bytes: captured, links: [] }
-        } else if (canonical || (!canonicalFirst && hashAgainstExpected(item.hash, captured) === item.hash)) {
+        } else if (canonical || (!canonicalFirst && hashAgainstExpected(item.hash, captured, true) === item.hash)) {
           // A malformed node whose bytes match the supplied hash still gets
           // its precise decoder error, even with a noncanonical array header.
           if (captured.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
-          node = decodeCasNode(captured)
+          node = checkedNodeView(captured)
           assertStrictlyAscendingLinks(node.links)
           encoded = captured
         } else {
@@ -1591,7 +1806,7 @@ export class ContentAddressedStore {
 
   /**
    * Load the whole graph under `root` into the nodes this store's readers retain, breadth first,
-   * 128 reads at a time, for a reader holding `retainReads()` that would otherwise restart once per
+   * `CAS_NODES_AT_ONCE` at a time, for a reader holding `retainReads()` that would otherwise restart once per
    * missing node. Best effort: a node the store does not hold is skipped (a read that needs it
    * still faults on it). A graph past the retained bound is not held: loading stops at the bound
    * and releases what it added. Returns whether the whole graph is held. Loading changes what is in memory, never what a read returns.
@@ -1606,8 +1821,8 @@ export class ContentAddressedStore {
     let complete = true
     while (level.length > 0) {
       const next: string[] = []
-      for (let at = 0; at < level.length; at += 128) {
-        const batch = level.slice(at, at + 128)
+      for (let at = 0; at < level.length; at += CAS_NODES_AT_ONCE) {
+        const batch = level.slice(at, at + CAS_NODES_AT_ONCE)
         // Read without caching: the retained set holds them, and the LRU keeps serving other readers.
         const nodes = await this.getMany(batch, allowedPartition, { cache: false, view: true })
         for (const [i, node] of nodes.entries()) {
@@ -1723,9 +1938,9 @@ export class ContentAddressedStore {
         return raw === null ? null : { hash, partition, raw }
       }))
       const held = read.filter(item => item !== null)
-      await assertCasHashesMatch(held)
+      await assertCasHashesMatch(held, true)
       for (const { hash, partition, raw } of held) {
-        const node = decodeCasNode(raw)
+        const node = checkedNodeView(raw)
         this.#learn(hash, partition, node)
         this.#touchCache(hash, raw, partition)
         // Read-ahead is a guess: it may fill only half the retained bound, so the nodes a reader
@@ -1877,13 +2092,11 @@ export class ContentAddressedStore {
       if (stored === null) continue
       const raw = await this.#readBodyAsync(stored, partition, hash)
       if (raw === null) continue
-      await assertCasHashesMatch([{ hash, raw }])
+      await assertCasHashesMatch([{ hash, raw }], true)
       if (epoch !== this.#sweepEpoch) return this.get(hash, allowedPartition, options)
-      const node = decodeCasNode(raw)
+      const node = checkedNodeView(raw)
       this.#learn(hash, partition, node)
-      // decodeCasNode already returned a fresh copy; only a cached node needs a defensive one.
-      if (options.cache === false) return node
-      this.#touchCache(hash, raw, partition)
+      if (options.cache !== false) this.#touchCache(hash, raw, partition)
       return { bytes: copyBytes(node.bytes), links: [...node.links] }
     }
     return null
@@ -1927,37 +2140,23 @@ export class ContentAddressedStore {
     for (const partition of partitions) {
       if (remaining.length === 0) break
       const nextRemaining: string[] = []
-      for (let at = 0; at < remaining.length; at += CAS_GET_MANY_CHUNK) {
-        const chunk = remaining.slice(at, at + CAS_GET_MANY_CHUNK)
-        const stored = await readBytesMany(this.#store, chunk.map(h => this.#key(partition, h)))
-        if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
-        const raws = await Promise.all(chunk.map((hash, i) => {
-          const bytes = stored[i] ?? null
-          return bytes === null ? Promise.resolve(null) : this.#readBodyAsync(bytes, partition, hash)
-        }))
-        if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
-        for (let i = 0; i < chunk.length; i++) {
-          const hash = chunk[i]!
-          const raw = raws[i] ?? null
-          if (raw === null) nextRemaining.push(hash)
-          else fetched.push({ hash, partition, raw })
-        }
+      const raws = await this.#readBodies(remaining, partition, epoch, true)
+      if (raws === null) return this.getMany(hashes, allowedPartition, options)
+      for (const [i, hash] of remaining.entries()) {
+        const raw = raws[i] ?? null
+        if (raw === null) nextRemaining.push(hash)
+        else fetched.push({ hash, partition, raw })
       }
       remaining = nextRemaining
     }
     if (fetched.length > 0) {
-      await assertCasHashesMatch(fetched)
+      await assertCasHashesMatch(fetched, true)
       if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
       for (const { hash, partition, raw } of fetched) {
-        const node = decodeCasNode(raw)
+        const node = checkedNodeView(raw)
         this.#learn(hash, partition, node)
         if (options.cache !== false) this.#touchCache(hash, raw, partition)
-        const positions = missingPositions.get(hash)!
-        for (const pos of positions) {
-          out[pos] = options.view === true || (options.cache === false && positions.length === 1)
-            ? node
-            : { bytes: copyBytes(node.bytes), links: [...node.links] }
-        }
+        for (const pos of missingPositions.get(hash)!) out[pos] = options.view === true ? node : { bytes: copyBytes(node.bytes), links: [...node.links] }
       }
     }
     return out
@@ -1994,6 +2193,23 @@ export class ContentAddressedStore {
     return this.#readMany(requests, false)
   }
 
+  /** What the store has of `hashes` in `partition`, in their order, `opened` or as it is stored. Null where a sweep came between: to be read again. */
+  async #readBodies(hashes: readonly string[], partition: CasPartition, epoch: bigint, opened: boolean): Promise<readonly (Uint8Array | null)[] | null> {
+    const out = new Array<Uint8Array | null>(hashes.length).fill(null)
+    let next = 0
+    const read = async (): Promise<void> => {
+      while (next < hashes.length && epoch === this.#sweepEpoch) {
+        const at = next, chunk = hashes.slice(at, next += CAS_GET_MANY_CHUNK)
+        const stored = await readBytesMany(this.#store, chunk.map(hash => this.#key(partition, hash)))
+        if (epoch !== this.#sweepEpoch) return
+        const bodies = opened ? await Promise.all(chunk.map(async (hash, i) => stored[i] ? this.#readBodyAsync(stored[i], partition, hash) : null)) : stored
+        for (const [i, body] of bodies.entries()) out[at + i] = body ?? null
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(CAS_READS_AT_ONCE, Math.ceil(hashes.length / CAS_GET_MANY_CHUNK)) }, read))
+    return epoch === this.#sweepEpoch ? out : null
+  }
+
   /** `asStored`: a public node that has to be read comes as it is stored, and unchecked (`getStoredMany`). */
   async #readMany(requests: readonly { readonly hash: string; readonly partition: CasPartition | 'any' }[], asStored: boolean): Promise<(Uint8Array | null)[]> {
     for (const req of requests) assertHashHex(req.hash)
@@ -2022,18 +2238,14 @@ export class ContentAddressedStore {
     for (const [from, found] of [['public', byPublic], ['private', byPrivate]] as const) {
       const hashes = [...new Set(missingIndices.map(i => requests[i]!).filter(({ hash, partition }) => partition === from || (partition === 'any' && !byPublic.has(hash))).map(({ hash }) => hash))]
       const opened = from === 'private' || !asStored
-      for (let at = 0; at < hashes.length; at += CAS_GET_MANY_CHUNK) {
-        const chunk = hashes.slice(at, at + CAS_GET_MANY_CHUNK)
-        const stored = await readBytesMany(this.#store, chunk.map(h => this.#key(from, h)))
-        const raws = opened ? await Promise.all(chunk.map(async (hash, i) => stored[i] ? this.#readBodyAsync(stored[i], from, hash) : null)) : stored
-        if (epoch !== this.#sweepEpoch) return this.#readMany(requests, asStored)
-        chunk.forEach((hash, i) => {
-          const raw = raws[i]
-          if (!raw) return
-          found.set(hash, raw)
-          if (opened) fetched.push({ hash, partition: from, raw })
-        })
-      }
+      const raws = await this.#readBodies(hashes, from, epoch, opened)
+      if (raws === null) return this.#readMany(requests, asStored)
+      hashes.forEach((hash, i) => {
+        const raw = raws[i]
+        if (!raw) return
+        found.set(hash, raw)
+        if (opened) fetched.push({ hash, partition: from, raw })
+      })
     }
     if (fetched.length > 0) {
       await assertCasHashesMatch(fetched)
@@ -2074,8 +2286,9 @@ export class ContentAddressedStore {
 
   /**
    * A public node for transfer: its stored compressed body (checked by inflating and hashing it)
-   * when it is stored compressed, else its plain bytes as `getRaw` returns them. Never compresses
-   * anything itself: a body stored plain did not save enough to be worth it.
+   * when it is stored compressed, else its plain bytes as `getRaw` returns them. It compresses only a
+   * small node of a store that packs its values itself (`packsValues`): elsewhere a body stored plain
+   * did not save enough to be worth it.
    */
   async getTransferBody(hash: string, compression?: CasCompression): Promise<{ readonly body: Uint8Array; readonly plainByteLength: number } | null>
   /** With `links`: also the node's links, read from the bytes just checked (no second read of the node). */
@@ -2147,9 +2360,16 @@ export class ContentAddressedStore {
     // plain: one read each, which a host pays for in storage round trips)
     if (stored === null) {
       const held = this.#staged.get(hash) ?? this.#cache.get(hash)
-      return held !== undefined && held.partitions.has('public') ? copyBytes(held.encoded) : null
+      if (held === undefined || !held.partitions.has('public')) return null
+      const plain = copyBytes(held.encoded), body = this.#staged.get(hash)?.body ?? (this.#compressWrites ? await encodeCasBodyAsync(plain, this.#compression) : plain)
+      return body === plain || !isCompressedCasBody(body) ? plain : { plain, body: copyBytes(body) }
     }
-    if (!isCompressedCasBody(stored)) return this.#storedRaw(hash, 'public', stored)
+    if (!isCompressedCasBody(stored)) {
+      const raw = this.#storedRaw(hash, 'public', stored)
+      if (raw === null || !this.packsValues || this.#compression === 'none' || raw.byteLength >= NATIVE_STREAM_MIN_BYTES) return raw
+      const body = await encodeCasBodyAsync(raw, this.#compression)
+      return body === raw ? raw : { plain: raw, body }
+    }
     const epoch = this.#sweepEpoch, plain = (await this.#readBodyAsync(stored, 'public', hash))!
     if (hashAgainstExpected(hash, plain) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
     // The bytes are the node's whatever a sweep removed meanwhile; whether the store holds it is known only without one
@@ -2211,13 +2431,12 @@ export class ContentAddressedStore {
           reach(staged?.node.links ?? cached?.node?.links ?? trustedCasNodeLinks(held.encoded), next)
         } else unheld.push(hash)
       }
-      for (let at = 0; at < unheld.length; at += CAS_GET_MANY_CHUNK) {
-        const chunk = unheld.slice(at, at + CAS_GET_MANY_CHUNK)
-        const stored = await readBytesMany(this.#store, chunk.map(hash => this.#key('public', hash)))
+      for (let at = 0; at < unheld.length; at += CAS_NODES_AT_ONCE) {
+        const chunk = unheld.slice(at, at + CAS_NODES_AT_ONCE)
+        const stored = await this.#readBodies(chunk, 'public', epoch, false)
         // A sweep between reads may have removed what was read: start again, as reads do
-        if (epoch !== this.#sweepEpoch) return this.exportOwnBodies(rootList)
-        for (let i = 0; i < chunk.length; i++) {
-          const body = stored[i] ?? null
+        if (stored === null) return this.exportOwnBodies(rootList)
+        for (const [i, body] of stored.entries()) {
           if (body === null) return null
           const plain = isCompressedCasBody(body) ? this.#readBody(body, 'public', chunk[i]!)! : body
           out.push({ hash: chunk[i]!, body: copyBytes(body) })
@@ -2237,7 +2456,7 @@ export class ContentAddressedStore {
       if (HEX32.test(hash) && !visited.has(hash)) { visited.add(hash); queue.push(hash) }
     }
     while (queue.length > 0) {
-      const batch = queue.splice(0, CAS_GET_MANY_CHUNK)
+      const batch = queue.splice(0, CAS_NODES_AT_ONCE)
       const nodes = await this.getMany(batch, 'any', { cache: false, view: true })
       for (const node of nodes) {
         if (node === null) continue
@@ -2261,7 +2480,7 @@ export class ContentAddressedStore {
       if (HEX32.test(hash) && !known.has(hash) && !visited.has(hash)) { visited.add(hash); queue.push(hash) }
     }
     while (queue.length > 0) {
-      const batch = queue.splice(0, CAS_GET_MANY_CHUNK)
+      const batch = queue.splice(0, CAS_NODES_AT_ONCE)
       const nodes = await this.getMany(batch, 'any', { cache: false, view: true })
       for (const node of nodes) {
         if (node === null) continue
@@ -2431,6 +2650,9 @@ export class ContentAddressedStore {
         await physical.indexAll()
         const keep = await physical.reachable(snapshot.roots)
         kept = keep.size
+        // What is whole and reachable stays whole: all it links is reachable too
+        await this.loadWhole()
+        const whole = [...this.#whole].filter(hash => keep.has(hash))
         // Preserve the existing diagnostic count: recent-only grace is not durable ownership.
         for (const hash of await physical.reachable(spared)) keep.add(hash)
         const candidates: CasRetentionNode[] = []
@@ -2455,7 +2677,14 @@ export class ContentAddressedStore {
           deleted += chunk.length
           revision = next
         }
-        if (!retry) return { kept, deleted }
+        if (!retry) {
+          if (deleted > 0) {
+            this.#wholeOf = this.#readCacheIdentity
+            this.noteWhole(whole, this.#readCacheIdentity)
+            await this.keepWhole(1).catch(() => {})
+          }
+          return { kept, deleted }
+        }
       }
       // Some garbage may remain under sustained contention; every completed deletion was fenced.
       return { kept, deleted }

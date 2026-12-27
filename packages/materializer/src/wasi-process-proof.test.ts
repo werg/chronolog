@@ -12,7 +12,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
-import { type Case, caseHiddenName, EARLIER_RULES, restated, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
+import { type Case, caseHiddenName, earlier, restated, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
@@ -73,15 +73,6 @@ describe('wasi-proc-v3 process proof statements', () => {
     }, 60_000)
   }
 
-  it('has one run for one name, whether PWD is given or not', async () => {
-    // Its children start in another folder, without an environment and with one
-    const plain = scenario('folder-of-a-child'), [without, given, other] = await Promise.all([undefined, '/mnt', '/tmp'].map(PWD => runScenario(PWD === undefined ? plain : { ...plain, env: { PWD } })))
-    expect(given!.output).toEqual(without!.output)
-    expect(given!.journal).toEqual(without!.journal)
-    expect(other!.output).not.toEqual(without!.output)
-    expect(other!.journal).not.toEqual(without!.journal)
-  }, 60_000)
-
   it('takes an answer of more than 64 KiB, and none that the log gives in another order', async () => {
     const asks = scenario('asks-300'), run = (value: JsonValue) => runScenario({ ...asks, args: ['asks', '1'], answers: [{ topic: 't', query: { n: 10000 }, value }] })
     const { input } = await run('x'.repeat(100_000))
@@ -130,15 +121,17 @@ describe('wasi-proc-v3 process proof statements', () => {
   }, 60_000)
 
   it('names a program with threads by its plain module too, and one that also throws by both lowerings', async () => {
-    const st = await scenarioStore(scenario('threads-order')), text = readFileSync(new URL('../../../proofs/wasi/fixtures/threads.wat', import.meta.url), 'utf8')
+    const st = await scenarioStore(scenario('threads-order')), before = readFileSync(new URL('../../../proofs/wasi/fixtures/threads.wat', import.meta.url), 'utf8')
+    // `pipe` takes flags now
+    const text = before.replace('(func $pipe (param i32) (result i32))', '(func $pipe (param i32 i32) (result i32))').replaceAll(/\(call \$pipe (\(i32\.const \d+\))\)/gu, '(call $pipe $1 (i32.const 0))')
     const threads = assembled(text), lowered = lowerWasmThreads(threads)
     // What `WASM_THREADS_LOWERING` makes, to the byte: proofs name it
-    expect([WASM_THREADS_LOWERING, bytesToBase64(lowered)]).toEqual(['chronolog-wasm-threads-lowering/v1', readFileSync(new URL('../../../proofs/wasi/fixtures/threads.wasm', import.meta.url)).toString('base64')])
+    expect([WASM_THREADS_LOWERING, bytesToBase64(lowerWasmThreads(assembled(before)))]).toEqual(['chronolog-wasm-threads-lowering/v1', readFileSync(new URL('../../../proofs/wasi/fixtures/threads.wasm', import.meta.url)).toString('base64')])
     const run = async (bytes: Uint8Array) => {
       const program = casRef((await putBlobDag(st.cas, bytes, 'public')).hash)
       return runWasiProcessForProof({ cas: st.cas, descriptor: { ...st.descriptor, program }, inputs: st.inputs, context: st.context, partition: 'public' })
     }
-    const plain = await runScenario(scenario('threads-order')), named = await run(threads)
+    const plain = await run(lowered), named = await run(threads)
     // The same module does the same work, whatever the program is called by
     expect([ended(named), named.module]).toEqual([ended(plain), plain.module])
     expect(named.output).toEqual(plain.output)
@@ -151,7 +144,7 @@ describe('wasi-proc-v3 process proof statements', () => {
 
   it('proves that a cut-off program is refused, with exceptions or without', async () => {
     const st = await scenarioStore(scenario('pipe-no-package'))
-    for (const file of ['./fixtures/cxx-exceptions/main.wasm', '../../../proofs/wasi/fixtures/tool.wasm']) {
+    for (const file of ['./fixtures/cxx-exceptions/main.wasm', '../../../proofs/system/fixtures/tool.wasm']) {
       const whole = new Uint8Array(readFileSync(new URL(file, import.meta.url)))
       const run = async (bytes: Uint8Array, args: string[], asChild = false) => {
         const ref = casRef((await putBlobDag(st.cas, bytes, 'public')).hash)
@@ -256,7 +249,7 @@ describe('wasi-proc-v3 process proof statements', () => {
     const dynRun = await runWasiProcessForProof({
       cas,
       descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 20_000_000, maxMemoryBytes: 16 * 1024 * 1024 },
-      inputs: { args: ['dyn-parity'], cwd: '/mnt', timeMs: 1_765_584_000_000, intentId: '0'.repeat(64) },
+      inputs: { args: ['dyn-parity'], timeMs: 1_765_584_000_000, intentId: '0'.repeat(64) },
       context: { drive: { treeRoot } },
       partition: 'public',
     })
@@ -399,7 +392,7 @@ describe('a proof by the rules before', () => {
     it(`by ${profile} is refused and no answer to a derivation, though its receipt holds`, async () => {
       const file = (of: string) => new Uint8Array(readFileSync(new URL(`../../../proofs/wasi/fixtures/${dir}/${of}`, import.meta.url)))
       const st = await scenarioStore(scenario(name)), run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
-      const before = restated(run, { rules: EARLIER_RULES }), receipt = file('receipt.bin'), image = profile === 'risc0-wasi/v1' ? WASI_PROCESS_REFERENCE_IMAGE_ID : bytesToHex(file('vk.bin'))
+      const before = await earlier(name, run), receipt = file('receipt.bin'), image = profile === 'risc0-wasi/v1' ? WASI_PROCESS_REFERENCE_IMAGE_ID : bytesToHex(file('vk.bin'))
       expect(bytesToHex(file('journal.bin'))).toBe(bytesToHex(before.journal))
       await expect(verifyWasiProcessReceipt({ receipt, journal: before.journal, ...(profile === 'risc0-wasi/v1' ? {} : { image: hexToBytes(image) }) }, { profile })).resolves.toBeUndefined()
       const refused = async (of: WasiProcessRun, why: string, taken: string) => {

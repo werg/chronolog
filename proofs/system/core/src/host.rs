@@ -16,11 +16,13 @@
 use crate::content::{Content, Hash};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
 use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
+use crate::script::{is_script, program_of, Holds, Not, ProgramFiles, SCRIPT_HEAD};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
+use crate::signals::{Begins, Signals};
 use crate::sockets::{self, Passed, Endpoint, EndpointKind, Net};
 use crate::vfs::{self, NodeKind, Stat, Vfs};
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -69,7 +71,8 @@ const ERRNO_PERM: u32 = 63;
 const ERRNO_NOTTY: u32 = 59;
 const ERRNO_PIPE: u32 = 64;
 const ERRNO_ROFS: u32 = 69;
-const SIGNALS_NOT_CAUGHT: u64 = (1u64 << 8) | (1u64 << 18); // SIGKILL (9), SIGSTOP (19)
+const ERRNO_RANGE: u32 = 68;
+pub const SIGCHLD: i32 = 17;
 const FILETYPE_CHARACTER_DEVICE: u8 = 2;
 const FILETYPE_DIRECTORY: u8 = 3;
 const FILETYPE_REGULAR_FILE: u8 = 4;
@@ -307,13 +310,30 @@ pub(crate) struct Sink {
     stderr_total: u64,
 }
 
-/// `ExtDescriptors`: a process's descriptor table.
+/// In place of a descriptor: the directory of the process, as on Linux.
+const AT_FDCWD: i32 = -100;
+/// The descriptor is closed for a program that takes the place of the one that has it, or that is started.
+const CLOEXEC: i32 = 0x80000;
+/// The umask that every run begins with.
+const FIRST_UMASK: i32 = 0o022;
+/// `WASM_ENGINE_LIMITS.module_size`: no longer file starts anything.
+const MODULE_BYTES: i64 = 1 << 30;
+
+/// `ExtDescriptors`: a process's descriptor table, and what else a process hands on to one that it starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Table {
     files: BTreeMap<i32, usize>,
     handles: BTreeMap<i32, u32>,
     /// The pipe ends that answer `EAGAIN` instead of waiting (`O_NONBLOCK`).
     nonblock: BTreeSet<i32>,
+    /// Those that a program which takes this one's place, or is started, does not get.
+    cloexec: BTreeSet<i32>,
+    /// The description of the directory where paths begin that don't begin with `/`: a rename moves it. A process and its copies may have one.
+    cwd: usize,
+    /// The permissions that nothing gets which the process makes.
+    umask: i32,
+    /// For a table that no program has yet: the signals that it begins with.
+    begins: Begins,
     net: usize,
     pub pid: i32,
     pub ppid: i32,
@@ -321,6 +341,10 @@ pub struct Table {
 }
 
 impl Table {
+    /// The signals that the program begins with which gets it.
+    pub fn begins(&self) -> Begins {
+        self.begins
+    }
     fn free(&self, start: i32) -> i32 {
         (start.max(0)..MAX_FDS).find(|&fd| fd != ROOT_FD && !self.files.contains_key(&fd) && !self.handles.contains_key(&fd)).unwrap_or(-1)
     }
@@ -377,8 +401,10 @@ pub struct Shared {
     pub(crate) anon_buffers: Vec<Vec<u8>>,
     /// Per-process `MAP_SHARED` mapping tables, keyed by PID.
     pub(crate) all_maps: BTreeMap<i32, ProcessMaps>,
-    /// Per-process caught signal mask (`sig_catch`) and queued signals (`sig_next`), keyed by PID.
-    pub(crate) signals: BTreeMap<i32, (u64, VecDeque<i32>)>,
+    /// What each process does with signals, by PID: none that does nothing special.
+    pub(crate) signals: BTreeMap<i32, Signals>,
+    /// The directory in which the run's first process ended, if it is there and not `/`, where every run begins.
+    pub(crate) last: Option<String>,
     /// PIDs killed by another process via `proc_kill` since the last turn check.
     pub killed_pids: Vec<u32>,
     /// Signal that ended the root process (other than `SIGXCPU`), if any.
@@ -695,9 +721,11 @@ impl Shared {
         self.descs.push(OpenFd::new(FdKind::Stdout, "/dev/stdout", true, true, Vec::new()));
         self.descs.push(OpenFd::new(FdKind::Stderr, "/dev/stderr", true, true, Vec::new()));
         self.descs.push(OpenFd::root());
+        // Every run begins there
+        self.descs.push(OpenFd::new(FdKind::Dir, "/", true, false, Vec::new()));
         self.nets.push(Net::new());
         let files = (0..4).map(|fd| (fd, base + fd as usize)).collect();
-        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes { 0 } else { 4 } }
+        Table { files, handles: BTreeMap::new(), nonblock: BTreeSet::new(), cloexec: BTreeSet::new(), cwd: base + 4, umask: FIRST_UMASK, begins: Begins::default(), net: self.nets.len() - 1, pid: 1, ppid: 0, first: if self.posix_processes { 0 } else { 4 } }
     }
 
     /// `FileLocks.take`: flock's operations on the description `desc`; with 16, whether it could be taken.
@@ -732,6 +760,7 @@ impl Shared {
     }
 
     fn close(&mut self, table: &mut Table, fd: i32) -> u32 {
+        table.cloexec.remove(&fd);
         match table.handles.remove(&fd) {
             Some(id) => {
                 let ends = self.nets[table.net].endpoints.get(&id).map(Endpoint::ends).unwrap_or_default();
@@ -867,6 +896,38 @@ impl Shared {
         for fd in held {
             self.close(table, fd);
         }
+        // The first job's network is the first
+        if table.pid == 1 && table.net == 0 {
+            self.last = Some(&self.descs[table.cwd]).filter(|dir| !dir.detached && dir.path != "/").map(|dir| dir.path.clone());
+        }
+        self.descs[table.cwd].refs -= 1;
+    }
+
+    /// The process of `table` goes on in the directory at `path`.
+    fn enter(&mut self, table: &mut Table, path: &str, detached: bool) {
+        let dir = OpenFd { detached, ..OpenFd::new(FdKind::Dir, path, true, false, Vec::new()) };
+        if self.descs[table.cwd].refs == 1 {
+            self.descs[table.cwd] = dir;
+        } else {
+            self.descs[table.cwd].refs -= 1;
+            self.descs.push(dir);
+            table.cwd = self.descs.len() - 1;
+        }
+    }
+    /// The same in the directory `found`, if it is one: an errno.
+    fn enters(&mut self, table: &mut Table, found: Result<String, u32>) -> HostResult {
+        let path = match found {
+            Ok(path) => path,
+            Err(errno) => return Ok(errno),
+        };
+        Ok(match self.vfs.shown(&path)?.map(|st| st.kind) {
+            None => ERRNO_NOENT,
+            Some(NodeKind::Dir) => {
+                self.enter(table, &path, false);
+                ERRNO_SUCCESS
+            }
+            Some(_) => ERRNO_NOTDIR,
+        })
     }
 
     /// `table.inherit(pid)`: the slots are copied; every endpoint gains a reference.
@@ -876,31 +937,11 @@ impl Shared {
             ep.refs += 1;
             *ep.holders.entry(pid).or_default() += 1;
         }
-        for &desc in table.files.values() {
+        for &desc in table.files.values().chain([&table.cwd]) {
             self.descs[desc].refs += 1;
         }
-        Table { files: table.files.clone(), handles: table.handles.clone(), nonblock: BTreeSet::new(), net: table.net, pid, ppid: table.pid, first: table.first }
-    }
-
-    /// Whether a catchable signal is queued for `pid`.
-    pub(crate) fn signalled(&self, pid: i32) -> bool {
-        self.signals.get(&pid).is_some_and(|(_, q)| !q.is_empty())
-    }
-
-    /// Queue `signal` for `pid` if it catches it. Returns true if caught.
-    pub fn queue_signal(&mut self, pid: i32, signal: i32) -> bool {
-        if !(1..=64).contains(&signal) {
-            return false;
-        }
-        let entry = self.signals.entry(pid).or_default();
-        if ((entry.0 >> (signal - 1) as u32) & 1) == 0 {
-            return false;
-        }
-        if !entry.1.contains(&signal) {
-            entry.1.push_back(signal);
-        }
-        self.schedule.interrupt_process(pid as u32);
-        true
+        let begins = self.hands_on(table.pid);
+        Table { files: table.files.clone(), handles: table.handles.clone(), nonblock: BTreeSet::new(), cloexec: table.cloexec.clone(), cwd: table.cwd, umask: table.umask, begins, net: table.net, pid, ppid: table.pid, first: table.first }
     }
 
     /// Copy `parent`'s shared memory mappings to `child` on `fork`.
@@ -910,30 +951,9 @@ impl Shared {
         }
     }
 
-    /// Copy `parent`'s caught signal mask to `child` on `fork`, with an empty pending queue.
-    pub fn fork_signals(&mut self, parent: i32, child: i32) {
-        let caught = self.signals.get(&parent).map_or(0, |&(mask, _)| mask);
-        if caught != 0 {
-            self.signals.insert(child, (caught, VecDeque::new()));
-        } else {
-            self.signals.remove(&child);
-        }
-    }
-
-    /// Reset caught signal dispositions on `proc_exec` while preserving any queued pending signals.
-    pub fn exec_signals(&mut self, pid: i32) {
-        if let Some((caught, _)) = self.signals.get_mut(&pid) {
-            *caught = 0;
-        }
-    }
-
-    /// Drop per-process shared maps and signal state when a process ends or calls `proc_exec`.
+    /// Drop per-process shared maps when a process ends or calls `proc_exec`.
     pub fn drop_maps(&mut self, pid: i32) {
         self.all_maps.remove(&pid);
-    }
-
-    pub fn drop_signals(&mut self, pid: i32) {
-        self.signals.remove(&pid);
     }
 
     /// Resolve a guest address to a local or shared futex word.
@@ -1287,6 +1307,8 @@ fn list_fuel(count: u64) -> u64 {
 struct Room {
     ptr: i32,
     cap: i32,
+    /// Of the call, `CLOEXEC` among them.
+    flags: i32,
     received: u32,
     /// Some had no room.
     lost: bool,
@@ -1442,7 +1464,7 @@ fn resolve_path(sh: &mut Shared, path: &str, follow: bool) -> Result<Result<Stri
             Ok(at) => at,
             Err(errno) => return Ok(Err(errno)),
         };
-        match sh.vfs.stat(&at)? {
+        match sh.vfs.shown(&at)? {
             None => return Ok(Err(ERRNO_NOENT)),
             Some(st) if st.kind != NodeKind::Dir => return Ok(Err(ERRNO_NOTDIR)),
             Some(_) => {}
@@ -1480,7 +1502,6 @@ pub struct Launch {
     pub args: Vec<String>,
     /// `{ ...defaults, ...env }`, insertion order with later keys overriding.
     pub env: Vec<(String, String)>,
-    pub cwd: String,
 }
 
 fn merge_env(base: &[(String, String)], over: &[(String, String)]) -> Vec<(String, String)> {
@@ -1494,14 +1515,9 @@ fn merge_env(base: &[(String, String)], over: &[(String, String)]) -> Vec<(Strin
     out
 }
 
-/// `{ PWD: cwd, ...env }`: a program that is given no `PWD` has its folder there, and hands it on like one that it was given.
-pub fn env_in(cwd: &str, env: &[(String, String)]) -> Vec<(String, String)> {
-    merge_env(&[(String::from("PWD"), String::from(cwd))], env)
-}
-
-/// `Object.entries(env_in(cwd, env)).sort().map(([k, v]) => `${k}=${v}`)`.
-pub fn env_list(cwd: &str, env: &[(String, String)]) -> Vec<String> {
-    let mut entries = env_in(cwd, env);
+/// `Object.entries(env).sort().map(([k, v]) => `${k}=${v}`)`.
+pub fn env_list(env: &[(String, String)]) -> Vec<String> {
+    let mut entries = env.to_vec();
     entries.sort_by(|a, b| js_cmp(&a.0, &b.0));
     entries.into_iter().map(|(k, v)| alloc::format!("{k}={v}")).collect()
 }
@@ -1510,9 +1526,8 @@ pub fn env_list(cwd: &str, env: &[(String, String)]) -> Vec<String> {
 pub struct Process {
     args: Vec<Vec<u8>>,
     env_bytes: Vec<Vec<u8>>,
-    /// The variables, `PWD` among them, for children that inherit them.
+    /// The variables, for children that inherit them.
     env: Vec<(String, String)>,
-    cwd: String,
     rng_counter: u64,
     last_out: Vec<u8>,
     table: Table,
@@ -1524,8 +1539,10 @@ pub struct Process {
 }
 
 impl Process {
-    pub fn cwd(&self) -> &str {
-        &self.cwd
+    /// The path of its directory, if that was not removed.
+    pub fn cwd<'a>(&self, sh: &'a Shared) -> Option<&'a str> {
+        let dir = &sh.descs[self.table.cwd];
+        (!dir.detached).then_some(&*dir.path)
     }
     pub fn env_var(&self, key: &str) -> Option<&str> {
         self.env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
@@ -1534,9 +1551,8 @@ impl Process {
     pub fn build(launch: Launch, table: Table, sink: usize, depth: u32) -> Process {
         Process {
             args: launch.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
-            env_bytes: env_list(&launch.cwd, &launch.env).into_iter().map(String::into_bytes).collect(),
-            env: env_in(&launch.cwd, &launch.env),
-            cwd: launch.cwd,
+            env_bytes: env_list(&launch.env).into_iter().map(String::into_bytes).collect(),
+            env: launch.env,
             rng_counter: 0,
             last_out: Vec::new(),
             table,
@@ -1554,7 +1570,6 @@ impl Process {
             args: self.args.clone(),
             env_bytes: self.env_bytes.clone(),
             env: self.env.clone(),
-            cwd: self.cwd.clone(),
             rng_counter: 0,
             last_out: self.last_out.clone(),
             table,
@@ -1625,12 +1640,19 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn resolve_rel(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32, follow: bool, follow_slash: bool) -> Result<Result<(String, bool), u32>, Stop> {
         let base = match self.entry(sh, dir_fd) {
-            _ if self.is_root(sh, dir_fd) => "/",
-            Some(dir) if dir.kind == FdKind::Dir => &dir.path,
+            _ if dir_fd == AT_FDCWD => Some(self.table.cwd),
+            _ if self.is_root(sh, dir_fd) => None,
+            Some(dir) if dir.kind == FdKind::Dir => Some(self.table.files[&dir_fd]),
             _ => return Ok(Err(ERRNO_INVAL)),
         };
         let rel = read_str(mem, ptr, len)?;
-        if rel.is_empty() {
+        Self::resolve_from(sh, base, rel, follow, follow_slash)
+    }
+
+    /// The same for the path `rel` that counts from the directory `base`, or from the root.
+    fn resolve_from(sh: &mut Shared, base: Option<usize>, rel: String, follow: bool, follow_slash: bool) -> Result<Result<(String, bool), u32>, Stop> {
+        let (base, removed) = base.map_or(("/", false), |i| (&*sh.descs[i].path, sh.descs[i].detached));
+        if rel.is_empty() || removed && !rel.starts_with('/') {
             return Ok(Err(ERRNO_NOENT));
         }
         let slash = vfs::names_directory(&rel);
@@ -1651,11 +1673,15 @@ impl Process {
     /// `resolveRel` for a call that looks at what is there: a directory's name names no file.
     #[allow(clippy::too_many_arguments)]
     fn resolve_there(&self, sh: &mut Shared, mem: &[u8], dir_fd: i32, ptr: u32, len: u32, follow: bool, follow_slash: bool) -> Result<Result<String, u32>, Stop> {
-        let (full, slash) = match self.resolve_rel(sh, mem, dir_fd, ptr, len, follow, follow_slash)? {
+        let found = self.resolve_rel(sh, mem, dir_fd, ptr, len, follow, follow_slash)?;
+        Self::there(sh, found)
+    }
+    fn there(sh: &mut Shared, found: Result<(String, bool), u32>) -> Result<Result<String, u32>, Stop> {
+        let (full, slash) = match found {
             Ok(found) => found,
             Err(errno) => return Ok(Err(errno)),
         };
-        if slash && sh.vfs.stat(&full)?.is_some_and(|st| st.kind != NodeKind::Dir) {
+        if slash && sh.vfs.shown(&full)?.is_some_and(|st| st.kind != NodeKind::Dir) {
             return Ok(Err(ERRNO_NOTDIR));
         }
         Ok(Ok(full))
@@ -1697,6 +1723,37 @@ impl Process {
             }
         }
         sh.unlock_path(self.table.net, path);
+    }
+    /// The directory at `path` is removed or replaced: nothing is found from it any more.
+    fn detach_directory(sh: &mut Shared, path: &str) {
+        for d in sh.descs.iter_mut().filter(|d| d.refs > 0 && d.kind == FdKind::Dir && d.path == path) {
+            d.detached = true;
+        }
+    }
+    /// What is known of the directory or device that the description `i` is of.
+    fn stat_open(sh: &mut Shared, i: usize) -> Result<Option<Stat>, Stop> {
+        if sh.descs[i].detached {
+            return Ok(Some(Stat { kind: NodeKind::Dir, ino: 10, size: 0, mode: 0o755, updated_at_ms: 0, mtime_ns: None, target: None, read_only: false, committed: false }));
+        }
+        let path = sh.descs[i].path.clone();
+        sh.vfs.shown(&path)
+    }
+
+    /// `fd` is new: whether a program that takes this one's place gets it.
+    fn made(&mut self, fd: i32, flags: i32) {
+        if flags & CLOEXEC != 0 {
+            self.table.cloexec.insert(fd);
+        }
+    }
+    /// The process that runs ends by `signal`, if there is one, in place of the answer of its call.
+    fn unless(sh: &mut Shared, inst: &mut dyn Instance, signal: Option<i32>) -> HostResult {
+        match signal {
+            None => Ok(ERRNO_SUCCESS),
+            Some(signal) => {
+                sh.sync_from(inst)?;
+                turn(Turn::KillSelf(signal))
+            }
+        }
     }
 
     /// Change the content of the file and of all who have it open: `keep` bytes of it stay at most.
@@ -1955,7 +2012,7 @@ impl Process {
                     set_u64(mem, p + 32, size)?;
                     return Ok(ERRNO_SUCCESS);
                 }
-                let Some(st) = sh.vfs.shown(&path)? else { return Ok(vfs::ERRNO_NOENT) };
+                let Some(st) = Self::stat_open(sh, i)? else { return Ok(vfs::ERRNO_NOENT) };
                 write_filestat(inst.memory(), p, &st)?;
                 Ok(ERRNO_SUCCESS)
             }
@@ -2140,7 +2197,7 @@ impl Process {
                             set_u64(mem, p + 32, size)?;
                             return Ok(ERRNO_SUCCESS);
                         }
-                        let Some(st) = sh.vfs.stat(&path)? else { return Ok(vfs::ERRNO_NOENT) };
+                        let Some(st) = Self::stat_open(sh, i)? else { return Ok(vfs::ERRNO_NOENT) };
                         write_filestat(inst.memory(), p, &st)?;
                         return Ok(ERRNO_SUCCESS);
                     }
@@ -2167,9 +2224,15 @@ impl Process {
                 match field {
                     "path_create_directory" => {
                         sh.sync_vfs_clock();
-                        sh.vfs.mkdir(&full, 0o755)
+                        sh.vfs.mkdir(&full, i64::from(0o777 & !self.table.umask))
                     }
-                    "path_remove_directory" => sh.vfs.unlink(&full, true),
+                    "path_remove_directory" => {
+                        let rc = sh.vfs.unlink(&full, true)?;
+                        if rc == vfs::ERRNO_SUCCESS {
+                            Self::detach_directory(sh, &full);
+                        }
+                        Ok(rc)
+                    }
                     _ => {
                         let rc = sh.vfs.unlink(&full, false)?;
                         if rc == vfs::ERRNO_SUCCESS {
@@ -2203,6 +2266,7 @@ impl Process {
                 let rc = sh.vfs.rename(&from, &to)?;
                 if rc == vfs::ERRNO_SUCCESS && from != to {
                     self.detach(sh, &to);
+                    Self::detach_directory(sh, &to);
                     // What is open of what moved goes with it
                     for ep in sh.nets[self.table.net].endpoints.values_mut() {
                         if let Some(next) = ep.fifo.as_deref().and_then(|at| vfs::moved_path(at, &from, &to)) {
@@ -2430,6 +2494,9 @@ impl Process {
             }
             ("wasi_ext", "pipe") => {
                 sh.charge_host(inst, 0)?;
+                if s(1) & !CLOEXEC != 0 {
+                    return Ok(ERRNO_INVAL);
+                }
                 if !valid(inst.memory(), s(0), 8) {
                     return Ok(ERRNO_FAULT);
                 }
@@ -2444,6 +2511,8 @@ impl Process {
                 let writer = sh.nets[net].create_pipe_end((pipe, PipeSide::Write));
                 sh.hold(&mut self.table, r, reader);
                 sh.hold(&mut self.table, w, writer);
+                self.made(r, s(1));
+                self.made(w, s(1));
                 let mem = inst.memory();
                 set_u32(mem, u64::from(u(0)), r as u32)?;
                 set_u32(mem, u64::from(u(0)) + 4, w as u32)?;
@@ -2451,8 +2520,15 @@ impl Process {
             }
             ("wasi_ext", "dup2") => {
                 sh.charge_host(inst, 0)?;
+                if s(2) & !CLOEXEC != 0 || s(2) != 0 && s(0) == s(1) {
+                    return Ok(ERRNO_INVAL);
+                }
                 // No `flush` host hook in a run: the replaced description needs no write-back.
-                Ok(sh.dup2(&mut self.table, s(0), s(1)))
+                let rc = sh.dup2(&mut self.table, s(0), s(1));
+                if rc == ERRNO_SUCCESS {
+                    self.made(s(1), s(2));
+                }
+                Ok(rc)
             }
             ("wasi_ext", "posix_spawn") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), Some(s(6))),
             ("wasi_ext", "proc_exec") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), None),
@@ -2505,6 +2581,7 @@ impl Process {
                 }
                 Ok(match sh.schedule.start_thread(self.table.pid as u32) {
                     Ok(tid) => {
+                        sh.thread_begins(self.table.pid, tid);
                         inst.start_thread(tid, u(0));
                         tid
                     }
@@ -2564,19 +2641,18 @@ impl Process {
                 if (19..=22).contains(&sig) {
                     return unsupported("a signal to stop");
                 }
-                const NOT_ENDING: &[i32] = &[17, 18, 23, 28];
+                // The one that runs comes last
                 for at in targets {
-                    if sh.queue_signal(at as i32, sig) || NOT_ENDING.contains(&sig) {
+                    if !sh.send_signal(at as i32, sig) {
                         continue;
                     }
                     if at as i32 == self.table.pid {
-                        sh.sync_from(inst)?;
-                        return turn(Turn::KillSelf(sig));
+                        return Self::unless(sh, inst, Some(sig));
                     }
                     let parent = sh.schedule.parent_of(at);
                     if sh.schedule.kill_other(at, sig) {
                         if let Some(p) = parent {
-                            sh.queue_signal(p as i32, 17); // SIGCHLD
+                            sh.send_signal(p as i32, SIGCHLD);
                         }
                         sh.killed_pids.push(at);
                     }
@@ -2588,8 +2664,105 @@ impl Process {
                 if !sh.posix_processes {
                     return Ok(ERRNO_NOSYS);
                 }
-                let mask = (u64::from(u(0)) | (u64::from(u(1)) << 32)) & !SIGNALS_NOT_CAUGHT;
-                sh.signals.entry(self.table.pid).or_default().0 = mask;
+                let ends = sh.dispose(self.table.pid, halves(u(0), u(1)), halves(u(2), u(3)));
+                Self::unless(sh, inst, ends)
+            }
+            ("wasi_ext", "sig_mask") => {
+                sh.charge_host(inst, 0)?;
+                if !sh.posix_processes {
+                    return Ok(ERRNO_NOSYS);
+                }
+                if !(0..=2).contains(&s(0)) {
+                    return Ok(ERRNO_INVAL);
+                }
+                if !valid(inst.memory(), s(3), 8) {
+                    return Ok(ERRNO_FAULT);
+                }
+                let (before, ends) = sh.mask(self.table.pid, s(0), halves(u(1), u(2)));
+                set_u64(inst.memory(), u64::from(u(3)), before)?;
+                Self::unless(sh, inst, ends)
+            }
+            ("wasi_ext", "sig_state") => {
+                sh.charge_host(inst, 0)?;
+                if !sh.posix_processes {
+                    return Ok(ERRNO_NOSYS);
+                }
+                if !valid(inst.memory(), s(0), 16) {
+                    return Ok(ERRNO_FAULT);
+                }
+                let (waiting, ignored) = sh.signals.get(&self.table.pid).map_or((0, 0), Signals::state);
+                set_u64(inst.memory(), u64::from(u(0)), waiting)?;
+                set_u64(inst.memory(), u64::from(u(0)) + 8, ignored)?;
+                Ok(ERRNO_SUCCESS)
+            }
+            ("wasi_ext", "proc_chdir") => {
+                sh.charge_host(inst, u64::from(u(2)))?;
+                let fd = s(0);
+                if u(2) != 0 || fd == AT_FDCWD {
+                    let found = self.resolve_there(sh, inst.memory(), fd, u(1), u(2), true, true)?;
+                    return sh.enters(&mut self.table, found);
+                }
+                if self.is_root(sh, fd) {
+                    return sh.enters(&mut self.table, Ok(String::from("/")));
+                }
+                match self.entry(sh, fd) {
+                    Some(dir) if dir.kind == FdKind::Dir => {
+                        let (path, detached) = (dir.path.clone(), dir.detached);
+                        sh.enter(&mut self.table, &path, detached);
+                        Ok(ERRNO_SUCCESS)
+                    }
+                    None if !self.table.handles.contains_key(&fd) => Ok(ERRNO_BADF),
+                    _ => Ok(ERRNO_NOTDIR),
+                }
+            }
+            ("wasi_ext", "proc_getcwd") => {
+                let path = self.cwd(sh).map(|path| path.as_bytes().to_vec());
+                let fits = path.as_ref().filter(|path| path.len() as u64 <= u64::from(u(1)));
+                sh.charge_host(inst, fits.map_or(0, |path| path.len() as u64))?;
+                if !valid(inst.memory(), s(0), i64::from(u(1))) || !valid(inst.memory(), s(2), 4) {
+                    return Ok(ERRNO_FAULT);
+                }
+                let Some(bytes) = &path else { return Ok(ERRNO_NOENT) };
+                set_u32(inst.memory(), u64::from(u(2)), bytes.len() as u32)?;
+                let Some(path) = fits else { return Ok(ERRNO_RANGE) };
+                set_bytes(inst.memory(), path, u64::from(u(0)))?;
+                Ok(ERRNO_SUCCESS)
+            }
+            ("wasi_ext", "proc_umask") => {
+                sh.charge_host(inst, 0)?;
+                if !sh.posix_processes {
+                    return Ok(ERRNO_NOSYS);
+                }
+                if s(0) != -1 && s(0) & !0o777 != 0 {
+                    return Ok(ERRNO_INVAL);
+                }
+                if !valid(inst.memory(), s(1), 4) {
+                    return Ok(ERRNO_FAULT);
+                }
+                set_u32(inst.memory(), u64::from(u(1)), self.table.umask as u32)?;
+                if s(0) != -1 {
+                    self.table.umask = s(0);
+                }
+                Ok(ERRNO_SUCCESS)
+            }
+            ("wasi_ext", "fd_flags") => {
+                sh.charge_host(inst, 0)?;
+                let (fd, flags) = (s(0), s(1));
+                if !self.table.files.contains_key(&fd) && !self.table.handles.contains_key(&fd) {
+                    return Ok(ERRNO_BADF);
+                }
+                if !(-1..=1).contains(&flags) {
+                    return Ok(ERRNO_INVAL);
+                }
+                if !valid(inst.memory(), s(2), 4) {
+                    return Ok(ERRNO_FAULT);
+                }
+                set_u32(inst.memory(), u64::from(u(2)), u32::from(self.table.cloexec.contains(&fd)))?;
+                match flags {
+                    0 => self.table.cloexec.remove(&fd),
+                    1 => self.table.cloexec.insert(fd),
+                    _ => false,
+                };
                 Ok(ERRNO_SUCCESS)
             }
             ("wasi_ext", "fd_lock") => {
@@ -2648,7 +2821,7 @@ impl Process {
             ("wasi_ext", "sock_bind") => self.ext_sock_bind(sh, inst, s(0), s(1), s(2)),
             ("wasi_ext", "sock_connect") => self.ext_sock_connect(sh, inst, s(0), s(1), s(2)),
             ("wasi_ext", "sock_listen") => self.ext_sock_listen(sh, inst, s(0), s(1)),
-            ("wasi_ext", "sock_accept") => self.ext_sock_accept(sh, inst, s(0), s(1)),
+            ("wasi_ext", "sock_accept") => self.ext_sock_accept(sh, inst, s(0), s(1), s(2)),
             ("wasi_ext", "sock_shutdown") => self.ext_sock_shutdown(sh, inst, s(0), s(1)),
             ("wasi_ext", "sock_name") => self.ext_sock_name(sh, inst, s(0), s(1), s(2), s(3), s(4)),
             ("wasi_ext", "sock_send") => self.ext_sock_send(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), 0, 0, s(6)),
@@ -2708,7 +2881,7 @@ impl Process {
                     return Ok(ERRNO_PERM);
                 }
                 sh.sync_vfs_clock();
-                sh.vfs.write_file_shared(&full, Content::default(), false, Some(vfs::MODE_FIFO | i64::from(u(3))))
+                sh.vfs.write_file_shared(&full, Content::default(), false, Some(vfs::MODE_FIFO | i64::from(s(3) & !self.table.umask)))
             }
             ("wasi_ext", "fifo_opened") => {
                 sh.charge_host(inst, 0)?;
@@ -2740,7 +2913,7 @@ impl Process {
                     return Ok(ERRNO_FAULT);
                 }
                 let sig = if field == "sig_next" {
-                    sh.signals.get_mut(&self.table.pid).and_then(|(_, q)| q.pop_front()).unwrap_or(0) as u32
+                    sh.next_signal(self.table.pid) as u32
                 } else {
                     0
                 };
@@ -2906,6 +3079,9 @@ impl Process {
         if cookie < 0 {
             return Ok(ERRNO_INVAL);
         }
+        if sh.descs[i].detached {
+            return Ok(ERRNO_NOENT);
+        }
         let path = sh.descs[i].path.clone();
         let items = match sh.descs[i].package_dir.clone() {
             Some(items) => items,
@@ -2955,13 +3131,26 @@ impl Process {
     #[allow(clippy::too_many_arguments)]
     fn path_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, dir_fd: i32, lookup: i32, path_ptr: u32, path_len: u32, oflags: i32, rights: u64, fdflags: i32, out_fd: u32) -> HostResult {
         sh.charge_host(inst, u64::from(path_len))?;
+        let rc = self.opens(sh, inst.memory(), dir_fd, lookup, path_ptr, path_len, oflags, rights, fdflags)?;
+        if rc != ERRNO_SUCCESS {
+            return Ok(rc);
+        }
+        let fd = self.next_fd - 1;
+        self.made(fd, fdflags);
+        set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
+        Ok(ERRNO_SUCCESS)
+    }
+
+    /// Opens what a path leads to as the descriptor before `next_fd`: an errno.
+    #[allow(clippy::too_many_arguments)]
+    fn opens(&mut self, sh: &mut Shared, mem: &[u8], dir_fd: i32, lookup: i32, path_ptr: u32, path_len: u32, oflags: i32, rights: u64, fdflags: i32) -> HostResult {
         let exclusive = (oflags & 5) == 5;
         let follow = (lookup & 1) != 0 && !exclusive;
         // `O_CREAT` of a directory's name makes nothing
         let found = if oflags & 1 == 0 {
-            self.resolve_there(sh, inst.memory(), dir_fd, path_ptr, path_len, follow, true)?
+            self.resolve_there(sh, mem, dir_fd, path_ptr, path_len, follow, true)?
         } else {
-            match self.resolve_rel(sh, inst.memory(), dir_fd, path_ptr, path_len, follow, false)? {
+            match self.resolve_rel(sh, mem, dir_fd, path_ptr, path_len, follow, false)? {
                 Ok((full, true)) => Err(match sh.vfs.stat(&vfs::parent_of(&full))? {
                     None => ERRNO_NOENT,
                     Some(above) if above.kind == NodeKind::Dir => vfs::ERRNO_ISDIR,
@@ -2983,7 +3172,6 @@ impl Process {
                 return Ok(ERRNO_NOENT);
             }
             self.next_fd = fd + 1;
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         let creat = oflags & 1 != 0;
@@ -3005,7 +3193,6 @@ impl Process {
                 return Ok(vfs::ERRNO_ISDIR);
             }
             self.install(sh, fd, OpenFd::new(FdKind::Dir, &full, false, false, Vec::new()));
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         if sh.vfs.shows_log(&full) {
@@ -3016,10 +3203,10 @@ impl Process {
             let kind = if opened.stat.kind == NodeKind::Dir { FdKind::Dir } else { FdKind::File };
             let desc = OpenFd { data: opened.content, base: true, file: sh.descs.len(), write_only: !reads, ..OpenFd::new(kind, &full, false, append, Vec::new()) };
             self.install(sh, fd, desc);
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         let mut st = sh.vfs.stat(&full)?;
+        let is_new = st.is_none();
         if st.is_some() && creat && excl {
             return Ok(ERRNO_EXIST);
         }
@@ -3028,7 +3215,9 @@ impl Process {
                 return Ok(ERRNO_NOENT);
             }
             sh.sync_vfs_clock();
-            let rc = sh.vfs.write_file(&full, Vec::new())?;
+            // By the first umask it has the mode of any new file, by which a linked program can run (`madeWith`)
+            let mode = (self.table.umask != FIRST_UMASK).then(|| i64::from(0o666 & !self.table.umask));
+            let rc = sh.vfs.write_file_shared(&full, Content::default(), false, mode)?;
             if rc != ERRNO_SUCCESS {
                 return Ok(rc);
             }
@@ -3046,7 +3235,6 @@ impl Process {
                 return Ok(vfs::ERRNO_ISDIR);
             }
             self.install(sh, fd, OpenFd::new(FdKind::Dir, &full, !st.read_only, false, Vec::new()));
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         if st.kind == NodeKind::Device {
@@ -3068,14 +3256,13 @@ impl Process {
                     self.next_fd = fd + 1;
                 }
             }
-            set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             return Ok(ERRNO_SUCCESS);
         }
         if trunc && st.read_only {
             return Ok(ERRNO_ROFS);
         }
         // A file without its owner's write bit is opened to read. One made here is written through this descriptor
-        let sealed = !st.read_only && st.mode & 0o200 == 0 && !sh.superuser;
+        let sealed = !is_new && !st.read_only && st.mode & 0o200 == 0 && !sh.superuser;
         if sealed && (trunc || rights & RIGHT_FD_WRITE != 0) {
             return Ok(ERRNO_ACCES);
         }
@@ -3084,7 +3271,6 @@ impl Process {
             let rc = self.open_fifo(sh, &full, fd, reads, writes, fdflags & 4 != 0);
             if rc == ERRNO_SUCCESS {
                 self.next_fd = fd + 1;
-                set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
             }
             return Ok(rc);
         }
@@ -3116,7 +3302,6 @@ impl Process {
         let file = shared.map_or(sh.descs.len(), |i| sh.descs[i].file);
         let desc = OpenFd { data, base, file, write_only: !reads, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
         self.install(sh, fd, desc);
-        set_u32(inst.memory(), u64::from(out_fd), fd as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
@@ -3223,7 +3408,7 @@ impl Process {
             set_u64(mem, p + 32, size)?;
             return Ok(ERRNO_SUCCESS);
         }
-        let Some(st) = sh.vfs.shown(&path)? else { return Ok(vfs::ERRNO_NOENT) };
+        let Some(st) = Self::stat_open(sh, i)? else { return Ok(vfs::ERRNO_NOENT) };
         let mem = inst.memory();
         Self::write_posix_mode(mem, p, &st)?;
         write_filestat(mem, p, &st)?;
@@ -3644,6 +3829,7 @@ impl Process {
                     self.table.files.insert(slot, desc);
                 }
             }
+            self.made(slot, room.flags);
             set_u32(inst.memory(), u64::from(room.ptr as u32) + u64::from(room.received) * 4, slot as u32)?;
             room.received += 1;
         }
@@ -3852,8 +4038,9 @@ impl Process {
         }
     }
 
-    fn ext_sock_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, domain: i32, sock_type: i32, out: i32) -> HostResult {
+    fn ext_sock_open(&mut self, sh: &mut Shared, inst: &mut dyn Instance, domain: i32, kind: i32, out: i32) -> HostResult {
         sh.charge_host(inst, 0)?;
+        let sock_type = kind & !CLOEXEC;
         if domain != sockets::UNIX && domain != sockets::INET {
             return Ok(ERRNO_AFNOSUPPORT);
         }
@@ -3871,12 +4058,14 @@ impl Process {
         let reads = (sock_type == sockets::DGRAM).then(|| sh.schedule.pipe(self.table.pid as u32));
         let id = sh.nets[net].create_socket(domain, sock_type, reads, None);
         sh.hold(&mut self.table, fd, id);
+        self.made(fd, kind);
         set_u32(inst.memory(), u64::from(out as u32), fd as u32)?;
         Ok(ERRNO_SUCCESS)
     }
 
-    fn ext_sock_pair(&mut self, sh: &mut Shared, inst: &mut dyn Instance, sock_type: i32, out: i32) -> HostResult {
+    fn ext_sock_pair(&mut self, sh: &mut Shared, inst: &mut dyn Instance, kind: i32, out: i32) -> HostResult {
         sh.charge_host(inst, 0)?;
+        let sock_type = kind & !CLOEXEC;
         if sock_type != sockets::STREAM && sock_type != sockets::DGRAM {
             return Ok(ERRNO_INVAL);
         }
@@ -4052,7 +4241,7 @@ impl Process {
         Ok(ERRNO_SUCCESS)
     }
 
-    fn ext_sock_accept(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, out: i32) -> HostResult {
+    fn ext_sock_accept(&mut self, sh: &mut Shared, inst: &mut dyn Instance, fd: i32, out: i32, flags: i32) -> HostResult {
         sh.charge_host(inst, 0)?;
         let ep_id = match self.socket_ep(sh, fd) {
             Ok(id) => id,
@@ -4066,7 +4255,7 @@ impl Process {
         if sock_type != sockets::STREAM {
             return Ok(ERRNO_OPNOTSUPP);
         }
-        if !listening {
+        if !listening || flags & !CLOEXEC != 0 {
             return Ok(ERRNO_INVAL);
         }
         if !valid(inst.memory(), out, 4) {
@@ -4088,6 +4277,7 @@ impl Process {
         let other_id = sh.nets[net_idx].endpoints.get_mut(&ep_id).expect("ep").pending.remove(0);
         let other_ends = sh.nets[net_idx].endpoints[&other_id].ends();
         sh.hold(&mut self.table, accepted, other_id);
+        self.made(accepted, flags);
         for end in other_ends {
             sh.schedule.open(pid, end);
             sh.schedule.leave(end);
@@ -4212,7 +4402,7 @@ impl Process {
             Ok(id) => id,
             Err(e) => return Ok(e),
         };
-        if (flags & !(sockets::RECV_PEEK | sockets::DONT_WAIT)) != 0 || fds_cap < 0 || fds_cap as usize > sockets::MAX_SCM_RIGHTS {
+        if (flags & !(sockets::RECV_PEEK | sockets::DONT_WAIT | if counts { CLOEXEC } else { 0 })) != 0 || fds_cap < 0 || fds_cap as usize > sockets::MAX_SCM_RIGHTS {
             return Ok(ERRNO_INVAL);
         }
         if !valid(inst.memory(), ptr, i64::from(len)) || !valid(inst.memory(), addr_ptr, i64::from(cap))
@@ -4221,7 +4411,7 @@ impl Process {
         }
         let sock_type = sh.nets[self.table.net].endpoints[&ep_id].sock_type;
         let vectors = [(u64::from(ptr as u32), len as u64)];
-        let mut room = Room { ptr: fds_ptr, cap: fds_cap, received: 0, lost: false };
+        let mut room = Room { ptr: fds_ptr, cap: fds_cap, flags, received: 0, lost: false };
         if sock_type == sockets::DGRAM {
             let rc = self.recv_dgram(sh, inst, ep_id, fd, &vectors, out, flags, Some((addr_ptr, cap)), Some(&mut room))?;
             if rc != ERRNO_SUCCESS {
@@ -4465,8 +4655,7 @@ impl Process {
         }
         sh.charge_host(inst, (path_len + len + count * 12) as u64)?;
         let Some(path) = ext_text(inst.memory(), path_ptr, path_len) else { return Ok(ERRNO_INVAL) };
-        // An absolute path, as the caller resolved it against its own working directory.
-        if !path.starts_with('/') || path.contains('\0') {
+        if path.contains('\0') {
             return Ok(ERRNO_NOENT);
         }
         let Some(arg_text) = ext_text(inst.memory(), argv, len) else { return Ok(ERRNO_INVAL) };
@@ -4483,7 +4672,6 @@ impl Process {
             None => sh.replacement(&self.table),
         };
         let mut env: Option<Vec<(String, String)>> = None;
-        let mut cwd: Option<String> = None;
         let mut max_fuel: Option<u64> = None;
         let mut group: Option<i32> = None;
         let mut started = None;
@@ -4494,12 +4682,17 @@ impl Process {
                     let mem = inst.memory();
                     (get_i32(mem, at)?, get_i32(mem, at + 4)?, get_i32(mem, at + 8)?)
                 };
+                let signals = halves(from as u32, to as u32);
                 let rc = if op == 1 {
-                    sh.dup2(&mut child, from, to)
+                    let rc = sh.dup2(&mut child, from, to);
+                    child.cloexec.remove(&to);
+                    rc
                 } else if op == 2 && to == 0 {
                     sh.close(&mut child, from)
-                } else if op == 3 || op == 4 {
-                    launch_option(sh, inst, op, from, to, max_env_bytes, &mut env, &mut cwd)?
+                } else if op == 3 {
+                    launch_environment(sh, inst, from, to, max_env_bytes, &mut env)?
+                } else if op == 4 {
+                    starts_at(sh, inst, from, to, &mut child)?
                 } else if op == 5 {
                     let fuel = u64::from(to as u32) << 32 | u64::from(from as u32);
                     max_fuel = Some(fuel);
@@ -4507,6 +4700,12 @@ impl Process {
                 } else if op == 6 && to == 0 && from >= -1 && out.is_some() {
                     group = Some(from);
                     if sh.schedule.may_start_in(self.table.pid as u32, from) { 0 } else { ERRNO_PERM }
+                } else if op == 7 && sh.posix_processes {
+                    child.begins.blocked = signals;
+                    0
+                } else if op == 8 && sh.posix_processes {
+                    child.begins.ignored &= !signals;
+                    0
                 } else {
                     ERRNO_INVAL
                 };
@@ -4514,43 +4713,21 @@ impl Process {
                     return Ok(rc);
                 }
             }
+            for fd in core::mem::take(&mut child.cloexec) {
+                sh.close(&mut child, fd);
+            }
             // A libc looks for its files there, and asks what it may do with them
             if !child.files.contains_key(&ROOT_FD) && !child.handles.contains_key(&ROOT_FD) {
                 child.files.insert(ROOT_FD, sh.descs.len());
                 sh.descs.push(OpenFd::root());
             }
-            let resolved = match sh.vfs.resolve(&path, true)? {
-                Ok(p) => p,
-                Err(errno) => return Ok(errno),
+            let mut files = Startable { sh: &mut *sh, inst: &mut *inst, cwd: child.cwd };
+            let (exe, args) = match program_of(&path, args.clone(), &mut files) {
+                Ok(found) => found,
+                Err(Not::Found(errno)) => return Ok(errno),
+                Err(Not::Stop(stop)) => return Err(stop),
             };
-            let mapped = if sh.posix_processes {
-                if let Some(rest) = resolved.strip_prefix("/usr/bin/").or_else(|| resolved.strip_prefix("/bin/")) {
-                    alloc::format!("/pkg/{rest}")
-                } else {
-                    resolved.clone()
-                }
-            } else {
-                resolved.clone()
-            };
-            let Some(name) = package_command(&mapped) else {
-                // The runtime runs a program file by its path; posix/v1 proves no such run.
-                return match sh.vfs.stat(&resolved)? {
-                    None => Ok(ERRNO_NOENT),
-                    Some(_) => unsupported("wasi_ext.posix_spawn of a program file"),
-                };
-            };
-            let Some(pkg) = sh.package_ref(name).map(String::from) else {
-                return Ok(ERRNO_NOENT);
-            };
-            let exe = match sh.resolve(&pkg, name) {
-                Err(_) if sh.vfs.packages.only_files(name)? => return Ok(ERRNO_NOEXEC),
-                exe => exe?,
-            };
-            let launch = Launch {
-                args: args.clone(),
-                env: merge_env(&sh.executables[exe].env, env.as_deref().unwrap_or(&self.env)),
-                cwd: cwd.clone().unwrap_or_else(|| self.cwd.clone()),
-            };
+            let launch = Launch { args, env: merge_env(&sh.executables[exe].env, env.as_deref().unwrap_or(&self.env)) };
             started = Some((exe, launch));
             Ok(ERRNO_SUCCESS)
         })();
@@ -4624,11 +4801,7 @@ impl Process {
             Some(Json::Object(m)) => m.iter().map(|(k, v)| Ok((k.clone(), js_string(v)?))).collect::<Result<_, Stop>>()?,
             _ => self.env.clone(),
         };
-        let cwd = match req.get("cwd") {
-            Some(Json::Str(c)) => c.clone(),
-            _ => self.cwd.clone(),
-        };
-        let launch = Launch { args, env: merge_env(&sh.executables[exe].env, &base_env), cwd };
+        let launch = Launch { args, env: merge_env(&sh.executables[exe].env, &base_env) };
         let child = Process::root(sh, launch, stdin);
         let child = Process { depth: self.depth + 1, ..child };
         let sink = child.sink;
@@ -4655,26 +4828,38 @@ impl Process {
     }
 }
 
-/// `WasiExt.launchOption`: a replaced environment (3) or working directory (4).
-#[allow(clippy::too_many_arguments)]
-fn launch_option(sh: &mut Shared, inst: &mut dyn Instance, op: i32, ptr: i32, len: i32, max_env_bytes: i32, env: &mut Option<Vec<(String, String)>>, cwd: &mut Option<String>) -> HostResult {
-    if len < 0 || len > (if op == 3 { max_env_bytes } else { 4096 }) || (op == 4 && len < 1) {
-        return Ok(ERRNO_INVAL);
+/// `WasiExt.actionText`: the text of a start's action, whose bytes are paid, or an errno.
+fn action_text(sh: &mut Shared, inst: &mut dyn Instance, ptr: i32, len: i32, bounds: core::ops::RangeInclusive<i32>) -> Result<Result<String, u32>, Stop> {
+    if !bounds.contains(&len) {
+        return Ok(Err(ERRNO_INVAL));
     }
     if !valid(inst.memory(), ptr, i64::from(len)) {
-        return Ok(ERRNO_FAULT);
+        return Ok(Err(ERRNO_FAULT));
     }
     sh.charge_host(inst, len as u64)?;
-    let Some(text) = ext_text(inst.memory(), ptr, len) else { return Ok(ERRNO_INVAL) };
-    if op == 3 && len > 0 && !text.ends_with('\0') {
+    Ok(ext_text(inst.memory(), ptr, len).ok_or(ERRNO_INVAL))
+}
+
+/// `WasiExt.startsAt`: the child starts in another directory (4), which counts from the one that it would have.
+fn starts_at(sh: &mut Shared, inst: &mut dyn Instance, ptr: i32, len: i32, child: &mut Table) -> HostResult {
+    let text = match action_text(sh, inst, ptr, len, 1..=4096)? {
+        Ok(text) if text.contains('\0') => return Ok(ERRNO_INVAL),
+        Ok(text) => text,
+        Err(errno) => return Ok(errno),
+    };
+    let found = Process::resolve_from(sh, Some(child.cwd), text, true, true)?;
+    let found = Process::there(sh, found)?;
+    sh.enters(child, found)
+}
+
+/// `WasiExt.environment`: replaced variables (3).
+fn launch_environment(sh: &mut Shared, inst: &mut dyn Instance, ptr: i32, len: i32, max_env_bytes: i32, env: &mut Option<Vec<(String, String)>>) -> HostResult {
+    let text = match action_text(sh, inst, ptr, len, 0..=max_env_bytes)? {
+        Ok(text) => text,
+        Err(errno) => return Ok(errno),
+    };
+    if len > 0 && !text.ends_with('\0') {
         return Ok(ERRNO_INVAL);
-    }
-    if op == 4 {
-        if !text.starts_with('/') || text.contains('\0') {
-            return Ok(ERRNO_INVAL);
-        }
-        *cwd = Some(text);
-        return Ok(ERRNO_SUCCESS);
     }
     let mut map: Vec<(String, String)> = Vec::new();
     if len > 0 {
@@ -4689,6 +4874,118 @@ fn launch_option(sh: &mut Shared, inst: &mut dyn Instance, op: i32, ptr: i32, le
     }
     *env = Some(map);
     Ok(ERRNO_SUCCESS)
+}
+
+/// Signals 1-32 and 33-64 as one mask.
+fn halves(low: u32, high: u32) -> u64 {
+    u64::from(low) | u64::from(high) << 32
+}
+
+/// What a process starts: the programs of packages, and scripts that such a program reads (`startOf`).
+struct Startable<'a> {
+    sh: &'a mut Shared,
+    inst: &'a mut dyn Instance,
+    /// The description of the directory where paths begin that don't begin with `/`.
+    cwd: usize,
+}
+
+struct Place {
+    path: String,
+    called: String,
+    command: Option<String>,
+}
+
+impl From<Stop> for Not<Stop> {
+    fn from(stop: Stop) -> Self {
+        Not::Stop(stop)
+    }
+}
+
+impl Startable<'_> {
+    /// Whether a file with this mode may be run.
+    fn may_run(&self, mode: i64) -> bool {
+        !self.sh.posix_processes || mode & if self.sh.superuser { 0o111 } else { 0o100 } != 0
+    }
+    /// The first bytes of the file at `path`.
+    fn head(&mut self, path: &str) -> Result<Vec<u8>, Stop> {
+        let sh = &mut *self.sh;
+        let file = match sh.descs.iter().find(|d| d.opens(path)) {
+            Some(open) => open.data.clone(),
+            None => match sh.vfs.open_stored(path)? {
+                Some(file) => file,
+                None => sh.vfs.read_overlay(path).0,
+            },
+        };
+        let mut head = alloc::vec![0; crate::fit(file.len().min(SCRIPT_HEAD as u64))];
+        file.read(0, &mut head)?;
+        sh.vfs.note_read(path);
+        Ok(head)
+    }
+}
+
+impl ProgramFiles for Startable<'_> {
+    type Place = Place;
+    type Program = usize;
+    type Stop = Stop;
+
+    fn find(&mut self, called: &str, interpreter: bool) -> Result<Place, Not<Stop>> {
+        let found = Process::resolve_from(self.sh, Some(self.cwd), String::from(called), true, true)?;
+        let path = Process::there(self.sh, found)??;
+        let bin = path.strip_prefix("/usr/bin/").or_else(|| path.strip_prefix("/bin/")).filter(|_| self.sh.posix_processes);
+        let command = package_command(&bin.map_or_else(|| path.clone(), |rest| alloc::format!("/pkg/{rest}"))).map(String::from);
+        if let Some(name) = &command {
+            self.sh.package_ref(name).ok_or(ERRNO_NOENT)?;
+        } else {
+            let st = self.sh.vfs.stat(&path)?.ok_or(ERRNO_NOENT)?;
+            if st.kind != NodeKind::File || vfs::is_fifo(st.kind, st.mode) || interpreter && !self.may_run(st.mode) {
+                return Err(ERRNO_ACCES.into());
+            }
+        }
+        Ok(Place { path, called: String::from(called), command })
+    }
+
+    fn read(&mut self, Place { path, called, command }: Place) -> Result<Holds<usize>, Not<Stop>> {
+        let Some(name) = command else {
+            let st = self.sh.vfs.stat(&path)?.ok_or(ERRNO_NOENT)?;
+            let mode = st.mode;
+            if st.size > MODULE_BYTES {
+                return Err(if self.may_run(mode) { ERRNO_NOEXEC } else { ERRNO_ACCES }.into());
+            }
+            let head = self.head(&path)?;
+            self.sh.charge_host(self.inst, head.len() as u64)?;
+            return if head.starts_with(b"\0asm") {
+                // The runtime runs a program file by its path; posix/v1 proves no such run.
+                unsupported("wasi_ext.posix_spawn of a program file").map_err(Not::Stop)
+            } else if !self.may_run(mode) {
+                Err(ERRNO_ACCES.into())
+            } else if is_script(&head) {
+                Ok(Holds::Script { head, path: called })
+            } else {
+                Err(ERRNO_NOEXEC.into())
+            };
+        };
+        let package = self.sh.package_ref(&name).map(String::from).ok_or(ERRNO_NOENT)?;
+        let exe = self.sh.resolve(&package, &name);
+        // A command that is no program may be a script, whose file its interpreter finds in `/bin`
+        let file = alloc::format!("/bin/{name}");
+        let no_program = match exe {
+            Ok(exe) => return Ok(Holds::Program(exe)),
+            Err(stop) => stop,
+        };
+        if self.sh.vfs.stat(&file)?.is_none_or(|st| st.kind != NodeKind::File) {
+            return Err(if self.sh.vfs.packages.only_files(&name)? { ERRNO_NOEXEC.into() } else { Not::Stop(no_program) });
+        }
+        let head = self.head(&file)?;
+        // A program that whoever proves this didn't name
+        if head.starts_with(b"\0asm") {
+            return Err(Not::Stop(no_program));
+        }
+        if !is_script(&head) {
+            return Err(ERRNO_NOEXEC.into());
+        }
+        self.sh.charge_host(self.inst, head.len() as u64)?;
+        Ok(Holds::Script { head, path: if path.starts_with("/pkg/") { file } else { called } })
+    }
 }
 
 /// `packageCommand`: the package `/pkg/<name>` names, or none for any other path.

@@ -86,6 +86,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
     clearPureWasiProcV3Memo()
     resetPerfCounters()
     await s.authorCommand({ topic: 'proc', command: 'run', input: { stdin, run: String(++runs) } })
+    await s.publishAttestations()
     await s.syncWithHost()
     return { out: (await s.query('proc', null) as string[]).at(-1), taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
   }
@@ -181,7 +182,7 @@ describe('one-shot program builds', () => {
       clearCompiledWasiProcV3Modules()
       clearPureWasiProcV3Memo()
       resetPerfCounters()
-      const { topicStates } = await branch.apply([{ topic: 'proc', command: 'run', input: { stdin, run: stdin } }])
+      const { topicStates } = await branch.apply([{ topic: 'proc', command: 'run', input: { stdin, run: stdin } }], { states: ['proc'] })
       return { out: (topicStates.proc as string[]).at(-1), taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
     }
     const pinned = await page(context, built(MEMORY))

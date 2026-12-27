@@ -1,4 +1,5 @@
-import { decodeCasNode, hashCasNodes } from './cas.js'
+import { compressedCasBodyPlainLength } from './cas-body-encoding.js'
+import { decodeCasNode, hashCasNodes, inflateCasTransferFrames } from './cas.js'
 
 /** Wire MIME type for streamed Chronolog CAS subgraph packs (`GET /getBlob?...&t=pack`). */
 export const CAS_PACK_MEDIA_TYPE = 'application/vnd.chronolog-pack'
@@ -15,7 +16,10 @@ export const CAS_PACK_END_PARTIAL = 0xffffffff
 const VERIFY_BATCH_FRAMES = 256
 const VERIFY_BATCH_BYTES = 4 * 1024 * 1024
 
-/** Encode one canonical CAS node frame: 4-byte u32le length + encoded node bytes. */
+/**
+ * Encode one CAS node frame: 4-byte u32le length + the node's transfer body, its canonical bytes or
+ * the compressed body a store keeps of them (`encodeCasBody`), which the receiver keeps as it came.
+ */
 export function encodeCasPackFrame(encoded: Uint8Array): Uint8Array {
   const len = encoded.byteLength
   if (len === 0 || len >= CAS_PACK_END_PARTIAL) throw new Error('CAS_PACK_FRAME_LENGTH_INVALID')
@@ -42,10 +46,12 @@ export interface VerifiedPackNode {
 
 export interface StreamDecodeCasPackOptions {
   readonly rootHash: string
+  /** Of all nodes together, by their canonical bytes. */
   readonly maxBytes: number
   readonly maxNodes: number
   readonly maxNodeBytes: number
   readonly signal?: AbortSignal
+  /** One call after the other. The next nodes are read and checked while it works on these, so at most two batches are held. */
   readonly onBatch: (nodes: readonly VerifiedPackNode[]) => Promise<void>
 }
 
@@ -62,7 +68,11 @@ export interface StreamDecodeCasPackResult {
  * Incrementally parse, cryptographically hash (parallel WebCrypto SHA-256 via `hashCasNodes`),
  * and BFS-reachability-verify a `CLPK` v1 streaming CAS subgraph pack.
  *
- * Every emitted frame must be canonical, unique, and reachable from `rootHash` in topological order
+ * A frame is a transfer body: a compressed one is inflated and only its canonical bytes are hashed;
+ * `putManyVerified` of what `onBatch` gets then stores the body as it came. Its declared length
+ * counts toward every bound before it is inflated.
+ *
+ * Every emitted node must be canonical, unique, and reachable from `rootHash` in topological order
  * (root first, each child only after a parent naming it). When the stream ends with `PACK_COMPLETE`,
  * every linked hash must have been emitted, proving completeness of the entire transitive closure.
  */
@@ -80,16 +90,19 @@ export async function streamDecodeCasPack(
 
   let pendingFrames: Uint8Array[] = []
   let pendingBytes = 0
+  /** What `onBatch` is at. */
+  let taking: Promise<void> = Promise.resolve()
 
   const flushPending = async (): Promise<void> => {
     if (pendingFrames.length === 0) return
     const batch = pendingFrames
     pendingFrames = []
     pendingBytes = 0
-    const hashes = await hashCasNodes(batch)
+    const plains = await inflateCasTransferFrames(batch, maxNodeBytes).catch((cause: unknown) => { throw new Error('CAS_PACK_INVALID:body', { cause }) })
+    const hashes = await hashCasNodes(plains)
     const verified: VerifiedPackNode[] = []
     for (let i = 0; i < batch.length; i++) {
-      const encoded = batch[i]!
+      const encoded = plains[i]!
       const hash = hashes[i]!
       if (!allowed.has(hash) || received.has(hash)) {
         throw new Error(`CAS_PACK_INVALID:${hash}`)
@@ -103,7 +116,11 @@ export async function streamDecodeCasPack(
       for (const link of decoded.links) allowed.add(link)
       verified.push({ hash, encoded, payloadBytes: decoded.bytes.byteLength, links: decoded.links })
     }
-    await onBatch(verified)
+    await taking
+    signal?.throwIfAborted()
+    taking = onBatch(verified)
+    // Heard by whoever awaits it next
+    taking.catch(() => undefined)
   }
 
   let carry: Uint8Array = new Uint8Array(0)
@@ -158,13 +175,15 @@ export async function streamDecodeCasPack(
         if (carry.byteLength - offset < 4 + frameLen) break
         nodeCount++
         if (nodeCount > maxNodes) throw new Error('CAS_PACK_LIMIT_EXCEEDED:nodes')
-        if (frameLen > maxBytes - totalBytes) throw new Error('CAS_PACK_LIMIT_EXCEEDED:bytes')
-        totalBytes += frameLen
         // Copy out an owned slice so we never retain an oversized parent transport chunk buffer.
         const encoded = carry.slice(offset + 4, offset + 4 + frameLen)
         offset += 4 + frameLen
+        const plainLength = compressedCasBodyPlainLength(encoded) ?? frameLen
+        if (plainLength > maxNodeBytes) throw new Error('CAS_PACK_LIMIT_EXCEEDED:node')
+        if (plainLength > maxBytes - totalBytes) throw new Error('CAS_PACK_LIMIT_EXCEEDED:bytes')
+        totalBytes += plainLength
         pendingFrames.push(encoded)
-        pendingBytes += frameLen
+        pendingBytes += plainLength
         if (pendingFrames.length >= VERIFY_BATCH_FRAMES || pendingBytes >= VERIFY_BATCH_BYTES) {
           await flushPending()
         }
@@ -180,6 +199,7 @@ export async function streamDecodeCasPack(
 
     if (ended === null) throw new Error('CAS_PACK_TRUNCATED')
     await flushPending()
+    await taking
     if (!received.has(rootHash)) throw new Error('CAS_PACK_INCOMPLETE:missing_root')
     const frontier: string[] = []
     for (const hash of allowed) {
@@ -196,6 +216,8 @@ export async function streamDecodeCasPack(
       frontier,
     }
   } catch (err) {
+    // Nobody works on a batch any more once this has failed
+    await taking.catch(() => undefined)
     try { await reader.cancel() } catch { /* ignore cancel errors */ }
     throw err
   } finally {

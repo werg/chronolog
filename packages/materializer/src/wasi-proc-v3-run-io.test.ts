@@ -213,7 +213,8 @@ describe('programs started by their path', () => {
     const { run, mounted, hello } = await setup()
     const drive1 = mounted(hello)
     const result = await run.resident(drive1)
-    expect(result.output).toMatchObject({ status: 'exited', stdout: expected })
+    // A job's processes have modes: who may not run a file does not hear that it is no program (EACCES, not ENOEXEC)
+    expect(result.output).toMatchObject({ status: 'exited', stdout: expected.replace('44 45', '44 02') })
     expect(result.reads.entries['/bin/hello']).toMatch(/^[0-9a-f]{64}$/u)
     // Starting a program needs the authority to read it: outside `vfsAllow` the drive answers
     // ENOTCAPABLE (76) and records no read, while packages stay reachable.
@@ -230,7 +231,7 @@ describe('programs started by their path', () => {
 })
 
 describe('cold package and drive trees', () => {
-  const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+  const tool = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
 
   /** Deterministic printable text of exactly `n` bytes. */
   function text(n: number, seed: number): string {

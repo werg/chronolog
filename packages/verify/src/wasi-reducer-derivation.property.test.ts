@@ -103,15 +103,16 @@ describe('Layer 3 — reducer WASI derivations', () => {
         await warm.syncWithHost()
         const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheEntries: 1 })
         const cold = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
-          modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'execute' }, attest: false } },
+          modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'execute' }, attest: 'own' } },
         })
         await cold.bootFromHost()
         await cold.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
         expect(await coldCas.get(wasm.hash, 'public')).toBeNull()
         const authored = await cold.authorCommand({ topic: 'process', command: 'run',
-          input: { stdin: text }, attest: true,
+          input: { stdin: text },
         })
         expect(authored.provisionalOutcome?.status).toBe('accepted')
+        await cold.publishAttestations()
         await cold.syncWithHost()
         expect(claimsAbout(cold, '/', authored.factId)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
         await warm.syncWithHost()

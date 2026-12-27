@@ -106,6 +106,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     getLatestCheckpoint: host => host.getLatestCheckpoint(logId, domain, reader()),
     publishCheckpoint: host => host.publishCheckpoint(logId, req('publish_checkpoint', { domain, throughMs: at, before: [], votes: [], state: null })),
     pullAfter: host => host.pullAfter(logId, domain, '', reader()),
+    newsSince: host => host.newsSince(logId, { [domain]: { entries: '', votes: '' } }, reader()),
     keys: host => host.keys(logId, [about], reader()),
     certificatesAfter: host => host.certificatesAfter(logId, domain, 0, reader()),
     putCertificates: host => host.putCertificates(logId, domain, [{} as never]),
@@ -469,7 +470,8 @@ describe('one signed read request serves for the log until it is five minutes ol
     for (let i = 0; i < 4; i++) await app.sync()
     expect(calls).toContain('boot')
     expect(new Set(shown.map(r => bytesToHex(r.signature))).size).toBe(1)
-    expect(shown.length).toBeGreaterThan(4)
+    // Each sync asks once for all domains
+    expect(shown.length).toBeGreaterThanOrEqual(4)
     const kept = textOf(await Promise.all((await store.keys('')).map(key => store.get(key))))
     for (const r of shown) expect(kept).not.toContain(bytesToHex(r.signature).slice(0, 64))
   })

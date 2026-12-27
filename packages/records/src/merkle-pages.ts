@@ -1,5 +1,5 @@
 import { equalBytes, bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
-import { computeCasHash, encodeCasNode, hashCasNodes, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
+import { CAS_NODES_AT_ONCE, computeCasHash, encodeCasNode, hashCasNodes, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
 import { CasContentInvalidError, CasMissingNodeError } from './cas-errors.js'
 
 export const MERKLE_PAGE_SIZE = 4096
@@ -886,8 +886,8 @@ export async function readMerklePageFile(
         missingHashes.push(item.hash)
       }
     }
-    for (let offset = 0; offset < missingHashes.length; offset += 128) {
-      const batch = missingHashes.slice(offset, offset + 128)
+    for (let offset = 0; offset < missingHashes.length; offset += CAS_NODES_AT_ONCE) {
+      const batch = missingHashes.slice(offset, offset + CAS_NODES_AT_ONCE)
       const nodes = await getNodes(batch)
       for (let i = 0; i < batch.length; i++) {
         const node = nodes[i]
@@ -923,8 +923,8 @@ export async function readMerklePageFile(
     indices.push(item.basePageIndex)
   }
   const uniqueLeafHashes = [...leafByHash.keys()]
-  for (let offset = 0; offset < uniqueLeafHashes.length; offset += 128) {
-    const batch = uniqueLeafHashes.slice(offset, offset + 128)
+  for (let offset = 0; offset < uniqueLeafHashes.length; offset += CAS_NODES_AT_ONCE) {
+    const batch = uniqueLeafHashes.slice(offset, offset + CAS_NODES_AT_ONCE)
     const nodes = await getNodes(batch)
     for (let i = 0; i < batch.length; i++) {
       const node = nodes[i]

@@ -2,7 +2,7 @@ import { handIn, said, written, badlySigned } from './entries.fixture.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { decodeEntry, encodeEntry, type DomainProgram } from '@chronolog/kernel'
-import { KEY_SCHEME, bytesToHex, perfCounters, type PrincipalId, utf8 } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, perfCounters, resetPerfCounters, type PrincipalId, utf8 } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
@@ -1667,7 +1667,7 @@ it('GET /getBlob?...&t=pack streams verified arbitrary CAS subgraphs and LogSess
       expect(got).toEqual(expectedBytes)
     }
 
-    // Step 3c: Second fetchContent([treeRoot]) hits completeTrees with 0 network calls
+    // Step 3c: what is known to be here whole asks nobody again
     getBlobCalls = 0
     getContentCalls = 0
     expect(await reader.session.fetchContent([treeRoot])).toBe(0)
@@ -1701,6 +1701,68 @@ it('GET /getBlob?...&t=pack streams verified arbitrary CAS subgraphs and LogSess
   } finally {
     await fallbackReader.close()
   }
+})
+
+it('several graphs come as packs side by side, each node as the host stores it, nobody compresses one again, and the next page reads none of them again', async () => {
+  const { isCompressedCasBody } = await import('@chronolog/records')
+  const owner = createLogIdentity(), store = new MemoryBytesStore(), host = openLogServiceHost({ origins: [HERE], identity: createLogIdentity(), store })
+  const genesis = await createLog(host.service, { creator: owner }), from = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const roots: string[] = [], pages: string[] = []
+  for (let root = 0; root < 4; root++) {
+    const links: string[] = []
+    for (let i = root * 80; i < root * 80 + 80; i++) links.push(await from.put(new Uint8Array(4096).fill(1 + i % 255, 0, 3000 + i), [], 'public'))
+    pages.push(...links)
+    roots.push(await from.put(new TextEncoder().encode(`root ${root}`), links, 'public'))
+  }
+  for (const root of roots) {
+    const nodes = await from.collectSubgraph([root], { allowedPartition: 'public', compression: 'deflate-raw' })
+    await host.service.putContent(signHostRequest({
+      to: HERE, logId: genesis.logId, action: 'put_content', issuedAtMs: Date.now(), signer: owner,
+      body: { nodes: nodes.map(n => ({ hash: n.hash, encoded: n.bytes, partition: 'public' as const })), roots: [root] },
+    }))
+  }
+  const handler = createLogServiceHandler(host)
+  let under = 0, most = 0, packs = 0, others = 0
+  const client = connectLogService('http://service.test/log', {
+    signals: false,
+    fetch: async (input, init) => {
+      const { pathname } = new URL(input)
+      if (pathname.endsWith('/getContent')) others += 1
+      if (!pathname.endsWith('/getBlob')) return (await handler(new Request(input, init)))!
+      packs += 1
+      most = Math.max(most, under += 1)
+      const answer = (await handler(new Request(input, init)))!, bytes = await answer.arrayBuffer()
+      await new Promise(done => setTimeout(done, 20))
+      under -= 1
+      return new Response(bytes, { headers: answer.headers })
+    },
+  })
+  const readerStore = new MemoryBytesStore(), identity = createLogIdentity()
+  const open = () => LogApplicationSession.open({ genesis, identity, host: client, store: readerStore, syncIntervalMs: 0, prefetch: false })
+  const reader = await open()
+  try {
+    await reader.session.fetchContent(roots, undefined, { links: false })
+    ;[under, most, packs, others] = [0, 0, 0, 0]
+    resetPerfCounters()
+    expect(await reader.session.fetchContent(roots)).toBe(pages.length)
+    expect([packs, others, most]).toEqual([4, 0, 3])
+    expect(perfCounters()['cas.deflate'] ?? 0).toBe(0)
+    const held = await Promise.all(pages.map(hash => readerStore.get(`cas/pub/${hash}`)))
+    expect(held.every(body => body !== null && isCompressedCasBody(body))).toBe(true)
+  } finally { await reader.close() }
+  // The next page of this device: it knows that they are here
+  const next = await open(), read: string[] = [], get = readerStore.get.bind(readerStore)
+  readerStore.get = key => { if (key.startsWith('cas/pub/')) read.push(key); return get(key) }
+  try {
+    expect(await next.session.fetchContent(roots)).toBe(0)
+    expect(read).toEqual([])
+    // Somebody deletes one page: then it looks again, and brings what is missing
+    readerStore.get = get
+    const other = new ContentAddressedStore({ store: readerStore })
+    expect(await other.deleteNodes([pages[5]!], 'public')).toBe(1)
+  } finally { await next.close() }
+  const last = await open()
+  try { expect(await last.session.fetchContent(roots)).toBe(1) } finally { await last.close() }
 })
 
 it('GET /getBlob returns 404 while a multi-node root is incomplete, and publishContent uploads children before parents', async () => {

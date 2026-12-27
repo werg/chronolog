@@ -823,10 +823,21 @@ interface PackageMount {
   readonly lib?: string
   /** The library's files, once the run looked below `/lib`. */
   library?: FileIndex
+  /** The package's list of the library files that its programs read when they start (`START_FILES`). */
+  readonly start?: string
   /** The program file each of the package's commands runs, and the one any other name runs. */
   readonly bin?: Readonly<Record<string, string>>
   readonly entry?: string
 }
+
+/**
+ * A file of a package that names, a line each, the files of its library that its programs read when they start, as somebody saw them do
+ * it. A device that lacks one of them brings those, and the whole library only for a file that is not among them. It is advice: a wrong
+ * list costs time and bytes, and no run reads anything else for it. The programs see it as they see any file of the package.
+ */
+export const START_FILES = 'start-files'
+/** A list that is longer than one node, or names more, is none. */
+const MAX_START_FILES = 4096
 
 /** The index of `entries` below `prefix`; `dir` is a directory of it even when it holds nothing. */
 function fileIndex(entries: Readonly<Record<string, string>>, prefix = '', dir?: string): FileIndex {
@@ -856,6 +867,39 @@ function fileIndex(entries: Readonly<Record<string, string>>, prefix = '', dir?:
 /** Package and tree nodes' files, and libraries' (below `/lib`), by the node's hash. */
 const packageIndexes = new Map<string, FileIndex>()
 const libraryIndexes = new Map<string, FileIndex>()
+const startLists = new Map<string, ReadonlySet<string>>()
+/** The content of the library's files that the list `bytes` names. */
+function startContents(bytes: Uint8Array, contentOf: (path: string) => string | undefined): Set<string> {
+  return new Set(new TextDecoder().decode(bytes).split('\n', MAX_START_FILES).flatMap(path => contentOf(path) ?? []))
+}
+
+/**
+ * Bring what `program` reads of its package's library when it starts, if one of `packages` has it as a program of its own and says so
+ * (`START_FILES`): in at most three requests, before the run asks for it.
+ */
+export async function prefetchStartFiles(
+  cas: ContentAddressedStore, program: string, packages: Iterable<string>,
+  fetch: (hashes: readonly string[], options: { readonly links: false }) => Promise<unknown>, partition: CasPartition | 'any' = 'public',
+): Promise<void> {
+  const bring = async (hashes: Iterable<string>) => {
+    const all = [...hashes], held = await cas.getMany(all, partition), lacking = all.filter((_, i) => held[i] === null)
+    if (lacking.length > 0) await fetch(lacking, { links: false })
+    return cas.getMany(all, partition)
+  }
+  const refs = [...new Set(packages)], nodes = await cas.getMany(refs.map(parseCasRef), partition)
+  for (const [i, node] of nodes.entries()) {
+    const pkg = node === null ? null : packageNodeOf(node), lib = pkg?.tool?.libRoot
+    if (lib === undefined || !Object.hasOwn(pkg!.files, START_FILES)) continue
+    if (refs[i] !== program && ![...Object.values(pkg!.files), ...Object.values(pkg!.tool?.continuation ?? {})].includes(program)) continue
+    const [tree, list] = await bring([parseCasRef(lib), parseCasRef(pkg!.files[START_FILES]!)])
+    if (!tree || !list || list.links.length > 0) return
+    const { entries } = treeNodeOf(tree)
+    const files = await bring(startContents(list.bytes, path => Object.hasOwn(entries, path) ? parseCasRef(entries[path]!) : undefined))
+    await bring(new Set(files.flatMap(file => file?.links ?? [])))
+    return
+  }
+}
+const NO_FILES: ReadonlySet<string> = new Set()
 const MAX_INDEXES = 128
 const blobSizes = new Map<string, number>()
 /** Inodes by path below `/pkg`. */
@@ -963,7 +1007,9 @@ export class PackageMounts {
     const libs: string[] = []
     for (const name of this.#libraries) {
       const mount = this.#mounts.get(name)
-      if (mount?.lib !== undefined && mount.library === undefined && this.#cas.getSyncView(mount.lib, this.#partition) === null) libs.push(mount.lib)
+      if (mount?.lib === undefined || mount.library !== undefined || this.#cas.getSyncView(mount.lib, this.#partition) !== null) continue
+      libs.push(mount.lib)
+      if (mount.start !== undefined) libs.push(mount.start)
     }
     throw new MissingContentNodesError(hash, libs)
   }
@@ -992,14 +1038,14 @@ export class PackageMounts {
         }
       }
       mount = {
-        root, ...(lib !== undefined ? { lib } : {}),
+        root, ...(lib !== undefined ? { lib } : {}), ...(lib !== undefined && root.files.has('/' + START_FILES) ? { start: root.files.get('/' + START_FILES)! } : {}),
         ...(pkg?.tool?.bin !== undefined ? { bin: pkg.tool.bin } : {}), ...(pkg?.wasm !== undefined ? { entry: pkg.wasm.entry } : {}),
       }
       this.#mounts.set(name, mount)
     }
     if (mount.lib !== undefined && mount.library === undefined && below) {
       const tree = this.#cas.getSyncView(mount.lib, this.#partition)
-      if (tree === null) return this.#unheldLibraries(mount.lib)
+      if (tree === null) { this.#libraries.add(name); return this.#unheldLibraries(mount.lib) }
       mount.library = kept(libraryIndexes, MAX_INDEXES, mount.lib, () => fileIndex(treeNodeOf(tree).entries, '/lib'))
     }
     return mount
@@ -1053,6 +1099,21 @@ export class PackageMounts {
     return hash === undefined ? null : this.#fileNode(idx, rel, hash, sub)
   }
 
+  /** The content of the files that `START_FILES` of this package names; none where it has no list, or nobody gave it. */
+  #startOf(idx: PackageMount): ReadonlySet<string> {
+    const { lib, start, library } = idx, list = start === undefined || library === undefined ? null : this.#cas.getSyncView(start, this.#partition)
+    if (list === null || list.links.length > 0) return NO_FILES
+    return kept(startLists, MAX_INDEXES, `${lib!}/${start!}`, () => startContents(list.bytes, path => library!.files.get('/lib/' + path)))
+  }
+
+  /** `missing`, of the library's file `hash`, is not held: the files of a start come together, first what each begins with and then the rest of them. */
+  #lackedOfLibrary(idx: PackageMount, hash: string, missing: string): never {
+    const start = this.#startOf(idx)
+    if (!start.has(hash)) return missingInTree(idx.lib!)(missing)
+    const held = (node: string) => this.#cas.getSyncView(node, this.#partition), all = [...start]
+    throw new MissingContentNodesError(missing, (missing === hash ? all : all.flatMap(root => held(root)?.links ?? [])).filter(node => held(node) === null))
+  }
+
   /**
    * The reader of the file at `rel` (blob `hash`), which is read alone. Opening it, which a lookup
    * does for its size, needs its blob's root node only: a fault there loads that node and the unheld
@@ -1060,13 +1121,14 @@ export class PackageMounts {
    * content then loads the file whole, never the rest of the package: a program that only looks at
    * its executable (CPython resolving `sys.executable`) loads one node of it.
    *
-   * An import system reads many of the files below the package's `/lib`. A run that pauses for what it
-   * lacks loads those it reads and what `FaultReadAhead` reads ahead; where no run can pause, a fault
-   * loads the library whole. A device without a file of it asks the log for the library in either case.
+   * An import system reads many of the files below the package's `/lib`. Those that a start reads
+   * (`START_FILES`) come together. Of the others, a run that pauses for what it lacks loads those it
+   * reads and what `FaultReadAhead` reads ahead, and a device without them asks the log for the
+   * library; where no run can pause, a fault loads the library whole.
    */
   #open(idx: PackageMount, rel: string, hash: string, near: string): BlobDagReader {
     const lib = inLibTree(idx, rel) ? idx.lib : undefined
-    if (lib !== undefined && !canPause()) return openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(lib))
+    if (lib !== undefined && (!canPause() || this.#startOf(idx).has(hash))) return openBlobDagSync(this.#cas, hash, this.#partition, missing => this.#lackedOfLibrary(idx, hash, missing))
     return openBlobDagSync(this.#cas, hash, this.#partition, missing => {
       if (missing !== hash) throw new MissingContentTreeError(missing, hash, lib)
       throw new MissingContentNodesError(hash, this.#unheldBeside(idx, near), lib)

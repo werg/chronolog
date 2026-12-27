@@ -51,7 +51,7 @@ const rowsOf = async (app: LogApplicationSession) =>
   (await app.query<{ rows: { id: string }[] }>('tasks', { query: 'sql', arguments: { sql: 'SELECT id FROM tasks ORDER BY id', format: 'objects' } })).rows.map(r => r.id)
 
 describe('the application session over a log service', () => {
-  it('uses complete boot pages once and still polls every domain on explicit sync', async () => {
+  it('uses complete boot pages once and still asks for every domain on explicit sync, in one request', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
@@ -59,9 +59,10 @@ describe('the application session over a log service', () => {
     const genesis = await createLog(host, { creator: identity, initialGroups: [groupEpoch(group, secret)], settings: { vfs: { readers: { group } } } })
     // Count only client requests. The service also calls its own pullAfter
     // to return the authority page with the owner's wrap key submission.
-    const pulls = vi.fn(host.pullAfter.bind(host))
+    const pulls = vi.fn(host.pullAfter.bind(host)), news = vi.fn(host.newsSince.bind(host))
     const link = new Proxy(host, { get(target, key) {
       if (key === 'pullAfter') return pulls
+      if (key === 'newsSince') return news
       const value = Reflect.get(target, key, target) as unknown
       return typeof value === 'function' ? value.bind(target) : value
     } })
@@ -70,9 +71,10 @@ describe('the application session over a log service', () => {
     await app.caughtUp()
     const domains = [AUTHORITY_DOMAIN, 'vfs', '/'].sort()
     expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual([])
-    pulls.mockClear()
+    pulls.mockClear(); news.mockClear()
     await app.sync()
-    expect(pulls.mock.calls.map(call => call[1]).sort()).toEqual(domains)
+    expect(news.mock.calls.map(call => Object.keys(call[1]).sort())).toEqual([domains])
+    expect(pulls.mock.calls).toEqual([])
     await app.close()
   })
 
@@ -2420,7 +2422,7 @@ describe('a session served over a message port', () => {
     expect((await remote.history({ cursor: page.next })).commands.length).toBeGreaterThan(0)
     // A simulation folds into a fork: the live state and the log do not change
     const before = remote.topic<unknown[]>('notes')!.length
-    const sim = await remote.simulate({ operationId: 'owner-preview', authorTimeMs: Date.now(), updates: [{ topic: 'notes', command: 'add', input: { text: 'what if' } }] })
+    const sim = await remote.simulate({ operationId: 'owner-preview', authorTimeMs: Date.now(), updates: [{ topic: 'notes', command: 'add', input: { text: 'what if' } }], states: ['notes'] })
     expect(sim.outcomes).toMatchObject([{ topic: 'notes', command: 'add', outcome: 'accepted', reason: null }])
     expect((sim.states.notes as unknown[]).at(-1)).toEqual({ text: 'what if' })
     await remote.sync()

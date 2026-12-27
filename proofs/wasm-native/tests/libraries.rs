@@ -26,7 +26,6 @@ const MOST: u64 = 1 << 25;
 fn asked(files: &[(&str, &[u8])]) -> Invocation {
     let mut of = Invocation {
         args: vec!["prog".into()],
-        cwd: "/tmp".into(),
         time_ms: 1_765_584_000_000,
         intent_id: "42".repeat(32),
         max_fuel: 20_000_000,

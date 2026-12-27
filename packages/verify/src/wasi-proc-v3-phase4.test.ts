@@ -65,7 +65,7 @@ export default {
     const fn = ctx.config.derive.descriptors[0];
     const out = derive({
       fn,
-      inputs: { args: ['pure'], cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) },
+      inputs: { args: ['pure'], timeMs: 0, intentId: '0'.repeat(64) },
       context: {},
     });
     if (out.rejected) return { ok: false, code: out.rejected };
@@ -287,7 +287,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 1. Spawn p1 with bounded quantumFuel = 20 (must suspend mid-loop!)
     const spawn1 = await writer.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -303,6 +302,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         },
       }],
     })
+    await writer.session.publishAttestations()
     await writer.sync()
     expect((await spawn1.finalized()).outcome).toBe('accepted')
 
@@ -319,6 +319,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const fk = await writer.submit({
       updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'p1', childPid: 'p2' } } }],
     })
+    await writer.session.publishAttestations()
     await writer.sync()
     expect((await fk.finalized()).outcome).toBe('accepted')
     const p2Start = await writer.query<{ readonly status: string; readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'p2' } })
@@ -336,7 +337,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
           consumedStepId: cur.pendingContinuation.stepId,
         } : undefined
         const step = await writer.submit({
-          attest: true,
           updates: [{
             topic: 'procs',
             input: {
@@ -349,6 +349,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
             },
           }],
         })
+        await writer.session.publishAttestations()
         await writer.sync()
         expect((await step.finalized()).outcome).toBe('accepted')
       }
@@ -479,7 +480,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 1. Spawn resident WASI process in ONE fact with halt & per-process permissions
     const sp = await aliceApp.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -495,6 +495,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         },
       }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await sp.finalized()).outcome).toBe('accepted')
     const p1 = await aliceApp.query<{ readonly status: string; readonly waitReason: string; readonly stdout: string; readonly checkpointRoot: string; readonly ramRoot: string; readonly nextDeadlineMs: number | null }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })
@@ -515,12 +516,12 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 3. Alice delivers stdin + steps immediately in ONE fact -> WASI continuation wakes, echoes stdin, suspends for signal!
     const d1 = await aliceApp.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: { command: 'deliver', arguments: { pid: 'worker-1', kind: 'stdin', data: 'from-inbox\n', step: true } },
       }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await d1.finalized()).outcome).toBe('accepted')
     const p2 = await aliceApp.query<{ readonly status: string; readonly stdout: string; readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })
@@ -531,6 +532,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const fk = await aliceApp.submit({
       updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'worker-1', childPid: 'worker-1-clone' } } }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await fk.finalized()).outcome).toBe('accepted')
     const clone = await aliceApp.query<{ readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'worker-1-clone' } })
@@ -539,12 +541,12 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 5. Alice sends catchable SIGUSR1 to worker-1 with step: true -> guest catches it via poll_event() and exits 0!
     const sig = await aliceApp.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: { command: 'signal', arguments: { pid: 'worker-1', signal: 'SIGUSR1', step: true } },
       }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await sig.finalized()).outcome).toBe('accepted')
     const pDone = await aliceApp.query<{ readonly status: string; readonly exitCode: number; readonly stdout: string }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })
@@ -651,7 +653,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const readFile = () => app.query('vfs', { query: 'readRange', arguments: { path: '/stream.log', encoding: 'utf8' } })
 
     const s1 = await app.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -675,7 +676,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // Resume on next fact: must continue writing to the EXACT open fd=4 at offset 6!
     const s2 = await app.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: { command: 'deliver', arguments: { pid: 'fd-worker', kind: 'message', data: 'go', step: true } },
@@ -772,7 +772,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 1. Spawn interactive TTY process -> should auto-suspend on fd_read(0) with waitReason: 'stdin'
     const sp = await app.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -800,7 +799,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 2. O(1) CoW fork preserves tty + frame before resizing/delivering to original
     const fk = await app.submit({
-      attest: true,
       updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'tui-1', childPid: 'tui-fork' } } }],
     })
     await app.sync()
@@ -811,7 +809,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 3. Resize tui-1 to 120x40 and deliver stdin -> resumes, echoes delta, sees new tty_size(), presents frame #2
     const rs = await app.submit({
-      attest: true,
       updates: [
         { topic: 'procs', input: { command: 'resize', arguments: { pid: 'tui-1', cols: 120, rows: 40, step: false } } },
         { topic: 'procs', input: { command: 'deliver', arguments: { pid: 'tui-1', kind: 'stdin', data: 'hi!', step: true } } },

@@ -75,7 +75,6 @@ it('waits for a claim as long as it is told to, and is then made here', async ()
 /** The root that somebody would sign for all that is final, and that of what is shown. */
 async function roots(app: LogApplicationSession) {
   const final = (await app.session.exportCheckpoint('/'))?.base, shown = app.session.captureSnapshot()
-  app.session.releaseSnapshot(shown.pinId)
   return { final: final?.stateRoot, throughMs: final?.throughMs, shown: shown.domains.get('/')!.stateRoot }
 }
 

@@ -15,7 +15,6 @@ use chronolog_wasm_native::{
 fn reference(wasm: &[u8], args: &[&str], stdin: &[u8]) -> (String, u64, u64) {
     let inv = Invocation {
         args: args.iter().map(|a| a.to_string()).collect(),
-        cwd: "/".into(),
         stdin: stdin.to_vec(),
         max_fuel: 1 << 40,
         max_memory_bytes: 1 << 26,

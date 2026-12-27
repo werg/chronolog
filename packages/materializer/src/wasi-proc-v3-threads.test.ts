@@ -21,7 +21,7 @@ function program(body: string): Uint8Array {
     (import "wasi_ext" "thread_exit" (func $leave (result i32)))
     (import "wasi_ext" "thread_interrupt" (func $interrupt (param i32) (result i32)))
     (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
-    (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+    (import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
     (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
@@ -163,7 +163,7 @@ describe('threads of a program', () => {
         (i32.store8 (i32.const 60) (i32.add (i32.eq (call $io (i32.const 1) (i32.load (i32.const 36)) (i32.const 65536) (local.get $arg)) (local.get $arg)) (i32.load8_u (i32.const 60))))
         (call $done))
       (func $main (local $n i32) (local $got i32)
-        (drop (call $pipe (i32.const 32)))
+        (drop (call $pipe (i32.const 32) (i32.const 0)))
         (drop (call $start (i32.const 70000))) (drop (call $start (i32.const 90000)))
         (loop $on
           (local.set $got (call $io (i32.const 0) (i32.load (i32.const 32)) (i32.const 4096) (i32.const 10000)))
@@ -178,7 +178,7 @@ describe('threads of a program', () => {
     expect(await run(`
       (func $thread (param $id i32) (param $arg i32) (call $say (global.get $own)) (call $wait (i32.const 40) (i32.const 0)) (call $say (i32.add (i32.const 10) (global.get $own))) (call $done))
       (func $main (local $n i32) (local $i i32)
-        (drop (call $pipe (i32.const 32)))
+        (drop (call $pipe (i32.const 32) (i32.const 0)))
         (drop (call $start (i32.const 0))) (drop (call $start (i32.const 0))) (drop (call $yield))
         (loop $on
           (if (i32.eqz (call $forks)) (then (drop (call $io (i32.const 0) (i32.load (i32.const 32)) (i32.const 4096) (i32.const 1))) (call $exit (i32.const 0))))

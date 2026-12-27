@@ -232,7 +232,8 @@ answer like any other there, so a call that does not wait is made once. The host
 with the first one where it stopped. It makes the call again then, as often as the host says to stop. For a `fork` the host keeps memory
 and globals too and runs the copy from them in an instance of its own; each asks `fork` once more and gets its own answer.
 All of it happens within the run (`StoppableCalls.runNow`).
-What is run, stored and hashed as the program is its source: the build (`wasm-fork-build.ts`) is one more thing made of it.
+What is run, stored and hashed as the program is its source: the build (`wasm-fork-build.ts`) is one more thing made of it, and names it
+without holding it.
 
 ## A frame
 

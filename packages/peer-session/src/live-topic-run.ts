@@ -67,6 +67,21 @@ export interface LiveStep {
   readonly tell?: boolean
   /** The most ticks that fit in one command of the log. */
   readonly most?: number
+  /** Give what to keep on this device, if it is anything new (`LiveKept`). */
+  readonly keep?: boolean
+}
+
+/**
+ * What a device that plays keeps beside the log: the record that isn't there yet. Its page may end at any moment, and the run that it
+ * opens next goes on from this. It is good only on a state of the log that it names; on another one it says nothing but whose record it was.
+ */
+export interface LiveKept {
+  readonly v: 1
+  /** The log's state that the rows begin at, and the one it comes to with a command that is on its way. */
+  readonly on: readonly (readonly [tick: number, digest: string])[]
+  readonly k: LiveFrame['k']
+  readonly from: number
+  readonly rows: LiveRows
 }
 
 export interface LiveFrames {
@@ -106,6 +121,7 @@ export interface LiveReport extends LiveView {
   readonly sealable: boolean
   /** Whoever watches lacks rows, and has to say again that they watch. */
   readonly lacks: boolean
+  readonly kept?: LiveKept
 }
 
 /** A run where it is, or by messages. */
@@ -116,7 +132,8 @@ export interface LiveRunner {
   sealing(all: boolean, most?: number): Promise<LiveSealing | null>
   close(): void
 }
-export type LiveSealing = Required<Pick<LiveCommand, 'from' | 'runs' | 'digest'>>
+/** `kept` has to be stored before the command goes anywhere: it is good on the state after it too. */
+export type LiveSealing = Required<Pick<LiveCommand, 'from' | 'runs' | 'digest'>> & { readonly kept: LiveKept }
 
 interface Fact { readonly key: string; readonly value: unknown }
 type Row = readonly Fact[]
@@ -195,6 +212,11 @@ export class LiveRun implements LiveRunner {
   #seats: readonly (string | null)[] = []
   #tick = 0
   #sealed = 0
+  /** The digest of the log's state at `#sealed`, and where a command on its way takes it. */
+  #sealedDigest = ''
+  #sealing: readonly [tick: number, digest: string] | null = null
+  /** What was given to be kept last. */
+  #keptAs = ''
   /** The closed rows, from `KEPT_ROWS` before `#sealed` on: whoever hears of the log later still gets them. It ends where nothing is closed yet. */
   #record = new Rows()
   /** Inputs heard for ticks not closed yet, by seat. */
@@ -211,7 +233,11 @@ export class LiveRun implements LiveRunner {
   #given = 0
   /** What was shown last is not the state any more. */
   #stale = true
+  /** What came out of ticks that ran for the log before they were due: the next step gives it. */
+  #owed: LiveReport['out']
   #keeper = { turn: 0, seat: -1, from: 0 }
+  /** It played before its page was loaded again. The others may have gone on meanwhile, so it keeps the record only once nobody else does. */
+  #returning = false
   #keeperAt: number | null = null
   readonly #barred = new Set<string>()
   readonly #peers = new Map<string, { closed: number; at: number }>()
@@ -229,20 +255,55 @@ export class LiveRun implements LiveRunner {
     this.#neutral = this.#fact(neutral)
   }
 
-  /** A run that goes on from `state`, the topic's in the log. */
-  static async open(program: LiveProgram, options: LiveRunOptions, state: unknown): Promise<LiveRun> {
+  /** A run that goes on from `state`, the topic's in the log, and from what this device has `kept` of the run before. */
+  static async open(program: LiveProgram, options: LiveRunOptions, state: unknown, kept?: LiveKept): Promise<LiveRun> {
     const run = new LiveRun(program, options), sum = await program.logged(state)
     await program.load(state)
     run.#seat(sum.seats)
     run.#startAt(sum.tick)
+    run.#sealedDigest = sum.digest
     run.#given = sum.tick
+    if (kept?.v === 1 && run.#own >= 0) {
+      try { await run.#goOn(kept) } catch {
+        // It is no use here: the game starts where the log has it
+        await program.load(state)
+        run.#record = new Rows(sum.tick)
+        run.#used = new Rows(sum.tick)
+        run.#startAt(sum.tick)
+        run.#given = sum.tick
+        run.#stale = true
+      }
+    }
     return run
+  }
+
+  async #goOn({ on, k: [turn, seat, from], from: first, rows }: LiveKept): Promise<void> {
+    if (natural(turn) && natural(from) && (this.#seats[seat] ?? null) !== null) this.#keeper = { turn, seat, from }
+    this.#returning = true
+    if (!on.some(([tick, digest]) => tick === this.#sealed && digest === this.#sealedDigest) || !natural(first) || first > this.#sealed) return
+    let t = first
+    for (const [count, values] of counted(rows, MAX_JUMP)) {
+      if (values.length !== this.#seats.length) throw new Error('LIVE_ROW_INVALID')
+      const at = Math.max(t, this.#closed)
+      t += count
+      if (t > at) this.#record.push(values.map(value => this.#fact(value)), t - at)
+    }
+    await this.#advance(this.#closed, false)
+  }
+
+  /** What to keep now; undefined: nothing new. */
+  #kept(always: boolean): LiveKept | undefined {
+    const to = Math.max(this.#active, this.#sealed), { turn, seat, from } = this.#keeper
+    const on = [[this.#sealed, this.#sealedDigest] as const, ...(this.#sealing === null ? [] : [this.#sealing])], as = JSON.stringify([to, on, turn, seat])
+    if (!always && as === this.#keptAs) return undefined
+    this.#keptAs = as
+    return { v: 1, on, k: [turn, Math.max(seat, 0), from], from: this.#sealed, rows: valuesOf(this.#record.between(this.#sealed, to)) }
   }
 
   get #closed(): number { return this.#record.to }
   /** This device's seat, or -1: it watches. */
   get #own(): number { return this.#seats.indexOf(this.#self) }
-  get #keeps(): boolean { return this.#own >= 0 && this.#keeper.seat === this.#own }
+  get #keeps(): boolean { return this.#own >= 0 && this.#keeper.seat === this.#own && !this.#returning }
 
   view(): LiveView {
     return { tick: this.#tick, closed: this.#closed, sealed: this.#sealed, seats: this.#seats, keeps: this.#keeps, counts: { ...this.#counts, dropped: { ...this.#counts.dropped } } }
@@ -386,13 +447,15 @@ export class LiveRun implements LiveRunner {
    * Take what was heard, correct what it changes, and go on by `ticks` with this device's `input`. It waits while nobody has closed a
    * tick for too long.
    */
-  step({ now, ticks, input, heard = [], silenced = [], alone = false, tell = false, most }: LiveStep): Promise<LiveReport> {
+  step({ now, ticks, input, heard = [], silenced = [], alone = false, tell = false, keep = false, most }: LiveStep): Promise<LiveReport> {
     return this.#inTurn(async () => {
       this.#keeperAt ??= now
       for (const author of silenced) this.#silence(author)
       for (const [author, frame, may] of heard) this.#receive(author, frame, now, may)
       const own = this.#own
-      if (own >= 0 && this.#keeper.seat !== own && (alone || now - this.#keeperAt > this.#o.keeperMs * (1 + this.#rank()))) this.#takeOver()
+      // (Alone it goes on with its own turn: whoever took over meanwhile has a later one)
+      if (this.#returning && alone && this.#keeper.seat === own) this.#returning = false
+      if (own >= 0 && !this.#keeps && (alone || now - this.#keeperAt > this.#o.keeperMs * (1 + this.#rank()))) this.#takeOver()
       const to = Math.min(this.#tick + ticks, this.#closed + MAX_AHEAD)
       if (own >= 0 && to > this.#tick) {
         const facts = this.#facts[own]!, last = to - 1 + this.#o.delay, said = this.#fact(input)
@@ -405,9 +468,11 @@ export class LiveRun implements LiveRunner {
         }
       }
       if (this.#keeps) this.#close(to - this.#o.window)
-      const out = await this.#advance(to, true), lacks = this.#lacks && this.#own < 0
+      const out = joined(this.#owed, await this.#advance(to, true)), lacks = this.#lacks && this.#own < 0
+      this.#owed = undefined
       this.#lacks = false
-      return { ...this.view(), ...(out === undefined ? {} : { out }), ...(tell ? { frames: this.#frames(now) } : {}), sealable: this.#sealTo(false, most) !== null, lacks }
+      const kept = keep && this.#own >= 0 ? this.#kept(false) : undefined
+      return { ...this.view(), ...(kept === undefined ? {} : { kept }), ...(out === undefined ? {} : { out }), ...(tell ? { frames: this.#frames(now) } : {}), sealable: this.#sealTo(false, most) !== null, lacks }
     })
   }
 
@@ -417,7 +482,7 @@ export class LiveRun implements LiveRunner {
     for (let s = 0; s < this.#own; s++) if (this.#seats[s] !== null && s !== this.#keeper.seat) rank += 1
     return rank
   }
-  #takeOver(): void { this.#keeper = { turn: this.#keeper.turn + 1, seat: this.#own, from: this.#closed } }
+  #takeOver(): void { this.#returning = false; this.#keeper = { turn: this.#keeper.turn + 1, seat: this.#own, from: this.#closed } }
 
   /** The keeper: close what everybody spoke for, and whatever is before `limit`. */
   #close(limit: number): void {
@@ -479,6 +544,7 @@ export class LiveRun implements LiveRunner {
       }
     }
     this.#keeperAt = now
+    this.#returning = false
     // The rows in between come once it hears how far this one is
     if (from > this.#closed) { this.#lacks = true; return }
     let t = from
@@ -550,10 +616,12 @@ export class LiveRun implements LiveRunner {
     return { i: [from, runs.map(([n, fact]) => [n, fact.value] as const)] }
   }
 
+  /** The tick after the last closed one somebody did something in. */
+  get #active(): number { return this.#record.after(row => row.some(f => f.key !== this.#neutral.key)) }
+
   /** Up to where the next command for the log goes: the end of the last whole segment somebody did something in. Null: nobody did. */
   #sealTo(all: boolean, most = Infinity): number | null {
-    const { segment } = this.#o, done = Math.min(this.#closed, this.#tick)
-    const active = this.#record.after(row => row.some(f => f.key !== this.#neutral.key))
+    const { segment } = this.#o, done = Math.min(this.#closed, this.#tick), active = this.#active
     if (!all && active <= this.#sealed) return null
     const end = all ? done : Math.min(Math.floor(done / segment) * segment, Math.ceil(active / segment) * segment)
     const to = end - this.#sealed <= most ? end : this.#sealed + (all && most < segment ? most : Math.max(1, Math.floor(most / segment)) * segment)
@@ -562,14 +630,19 @@ export class LiveRun implements LiveRunner {
 
   /**
    * The ordinary command that puts the record in the log: everything up to the end of the last segment with inputs, however long
-   * nobody did anything before it, as far as `most` ticks allow. With `all`, up to the newest tick. The digest is made of a save,
-   * beside the ticks and not in one.
+   * nobody did anything before it, as far as `most` ticks allow. With `all`, up to the newest tick, or to the last one there is an
+   * input for: who closes the window right after a click has its tick still to come. The digest is made of a save, beside the ticks
+   * and not in one.
    */
   async sealing(all: boolean, most?: number): Promise<LiveSealing | null> {
     const part = await this.#inTurn(async () => {
       if (all) {
-        if (this.#keeps) this.#close(this.#tick)
-        await this.#advance(this.#tick, false)
+        let end = Math.max(this.#tick, this.#active)
+        if (this.#keeps) {
+          for (const [t, fact] of this.#facts[this.#own]!) if (t >= end && fact.key !== this.#neutral.key) end = t + 1
+          this.#close(end)
+        }
+        this.#owed = joined(this.#owed, await this.#advance(end, end > this.#tick))
       }
       const to = this.#sealTo(all, most)
       if (to === null) return null
@@ -584,11 +657,12 @@ export class LiveRun implements LiveRunner {
         this.#counts.ran += to - back
         this.#counts.again += to - back
       }
-      return { from: this.#sealed, runs: valuesOf(this.#record.between(this.#sealed, to)), saved: this.#saves.get(to) }
+      return { from: this.#sealed, to, runs: valuesOf(this.#record.between(this.#sealed, to)), saved: this.#saves.get(to) }
     })
     if (part === null) return null
     const { digest } = await this.#sum(part.saved)
-    return { from: part.from, runs: part.runs, digest }
+    this.#sealing = [part.to, digest]
+    return { from: part.from, runs: part.runs, digest, kept: this.#kept(true)! }
   }
 
   /**
@@ -600,23 +674,31 @@ export class LiveRun implements LiveRunner {
     const sum = await this.#program.logged(state), own = this.#saves.get(sum.tick)
     const agrees = own !== undefined && (await this.#sum(own)).digest === sum.digest
     await this.#inTurn(async () => {
-      if (agrees && this.#saves.get(sum.tick) === own && sum.tick <= Math.min(this.#closed, this.#tick, this.#dirty)) this.#sealed = Math.max(this.#sealed, sum.tick)
-      else {
+      if (agrees && this.#saves.get(sum.tick) === own && sum.tick <= Math.min(this.#closed, this.#tick, this.#dirty)) {
+        if (sum.tick >= this.#sealed) { this.#sealed = sum.tick; this.#sealedDigest = sum.digest }
+      } else {
         const was = this.#tick
         this.#counts.rebased += 1
         this.#seat(sum.seats)
         await this.#program.load(state)
         this.#startAt(sum.tick)
+        this.#sealedDigest = sum.digest
         for (const facts of this.#facts) for (const t of facts.keys()) if (t < this.#closed) facts.delete(t)
         this.#dirty = Infinity
         this.#stale = true
         await this.#advance(Math.min(was, this.#closed + MAX_AHEAD), false)
       }
+      if (this.#sealing !== null && this.#sealing[0] <= this.#sealed) this.#sealing = null
       this.#record.forget(Math.min(this.#sealed - KEPT_ROWS, this.#closed))
       this.#prune()
     })
     return this.view()
   }
+}
+
+/** One output of two after another. */
+function joined(first: LiveReport['out'], then: LiveReport['out']): LiveReport['out'] {
+  return first === undefined || then === undefined ? first ?? then : { picture: then.picture ?? first.picture, events: [...first.events, ...then.events] }
 }
 
 function counted<T>(runs: LiveRuns<T>, most: number): LiveRuns<T> {

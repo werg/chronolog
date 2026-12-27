@@ -176,18 +176,18 @@ describe('LogBranch with an AbortSignal', () => {
       await branch.simulate({ ...run('preview-' + before, 1), signal })
       expect(started).toBe(before + 2)
       const pending = branch.pending
-      const state = await branch.topicState('tool')
+      const state = await branch.topic('tool')
       expect(state).toMatchObject({ short: expect.anything() })
       await abortWhileRunning(signal => branch.submit({ ...run('gone', 0), signal }))
       await abortWhileRunning(signal => branch.simulate({ ...run('gone', 0), signal }))
       // The branch kept nothing of either: no pending entry, no state change.
       expect(branch.pending).toEqual(pending)
-      expect(await branch.topicState('tool')).toEqual(state)
+      expect(await branch.topic('tool')).toEqual(state)
       // The nearest refusal: with a signal never aborted, the same kind of batch is kept as without one.
       const kept = new AbortController()
       expect(await branch.submit({ ...run('lane', 1), signal: kept.signal })).toMatchObject({ accepted: true })
       expect(branch.pending).toHaveLength(pending.length + 1)
-      expect(await branch.topicState('tool')).toEqual({ ...(state as object), lane: (state as Record<string, unknown>).short })
+      expect(await branch.topic('tool')).toEqual({ ...(state as object), lane: (state as Record<string, unknown>).short })
     }
     // The parent log has nothing of any branch.
     expect(await app.query('tool', null)).toBeNull()
@@ -222,7 +222,7 @@ async function stepScratchpad(context: TestContext) {
   context.onTestFinished(() => branch.close())
   const at = Date.now()
   const command = (data: string, offset: number, extra: Record<string, unknown> = {}) =>
-    ({ updates: [{ topic: 'steps', command: 'deliver', input: { data, ...extra } }], authorTimeMs: at + offset })
+    ({ updates: [{ topic: 'steps', command: 'deliver', input: { data, ...extra } }], authorTimeMs: at + offset, states: ['steps'] })
   type Steps = { readonly step: number; readonly stepId: string; readonly ids: readonly string[]; readonly typed: string }
   return { branch, command, steps: (result: { readonly states?: Readonly<Record<string, unknown>> }) => result.states!.steps as Steps }
 }
@@ -276,7 +276,7 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => branch.close())
 
     let notifications = 0
-    const unsub = branch.subscribe(() => { notifications++ })
+    const unsub = branch.onChange(() => { notifications++ })
 
     // Local writes stay isolated from the parent log
     const r1 = await branch.write('counter', 'add', { delta: 5, tag: 'b1' })
@@ -363,7 +363,7 @@ describe('LogApplicationSession.branch', () => {
     expect(await app.session.publishAttestations()).toBe(0)
 
     // Publishing promotes the branch command to the parent log cleanly
-    const ops = await branch.publish({ attest: true })
+    const ops = await branch.publish()
     await app.sync()
     expect((await ops[0]!.finalized()).outcome).toBe('accepted')
     expect(await app.query('proc', null)).toEqual({ runs: 1, last: 'echo\0from-local-branch' })
@@ -428,7 +428,7 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => shared.close())
     // Resolves from the fold, well inside the deadline; a submit that waits for finality is still pending
     const answered = await Promise.race([
-      shared.write('counter', 'add', { delta: 3, tag: 'shared' }),
+      shared.submit({ updates: [{ topic: 'counter', command: 'add', input: { delta: 3, tag: 'shared' } }], states: ['counter'] }),
       new Promise<'pending'>(resolve => setTimeout(() => resolve('pending'), 8_000)),
     ])
     expect(answered).not.toBe('pending')
@@ -592,7 +592,7 @@ describe('LogApplicationSession.branch', () => {
 
   it('resolves an unnamed command identically on the parent, scratchpad and durable branch', async context => {
     const { app } = await setupCounter(context)
-    const intent = { updates: [{ topic: 'counter', input: { delta: 1 } }] }
+    const intent = { updates: [{ topic: 'counter', input: { delta: 1 } }], states: ['counter'] }
     const expected = await app.simulate(intent)
     expect(expected.outcomes[0]?.command).toBe('update')
     for (const options of [{ scratchpad: true }, { persist: 'default-command' }]) {
@@ -719,7 +719,7 @@ describe('LogApplicationSession.branch', () => {
     expect(branch.persisted).toBe(true)
     expect(branch.persistId).toBe('tab-private')
     let changes = 0
-    const unsub = branch.subscribe(() => { changes++ })
+    const unsub = branch.onChange(() => { changes++ })
     expect((await branch.write('counter', 'add', { delta: 3, tag: 'a' })).accepted).toBe(true)
     expect((await branch.write('counter', 'add', { delta: 4, tag: 'b' })).accepted).toBe(true)
     expect(await branch.query('counter', null)).toBe(7)
@@ -728,7 +728,9 @@ describe('LogApplicationSession.branch', () => {
     ])
 
     const preview = await branch.openPreview!()
-    const update = { updates: [{ topic: 'counter', command: 'add', input: { delta: 1 } }] }
+    const update = { updates: [{ topic: 'counter', command: 'add', input: { delta: 1 } }], states: ['counter'] }
+    // Nobody named a topic, so no state crosses the port
+    expect((await branch.simulate({ updates: update.updates })).states).toEqual({})
     expect((await preview.submit(update)).states.counter).toMatchObject({ count: 8 })
     expect((await preview.submit(update)).states.counter).toMatchObject({ count: 9 })
     await preview.close()
@@ -813,7 +815,7 @@ describe('LogApplicationSession.branch', () => {
 
     // 1. Simulate without explicit authorTimeMs -> stamps and returns authorTimeMs.
     const foldsBeforeSim = app.session.costs().foldedFacts
-    const sim = await branch.simulate({ updates: [{ topic: 'counter', command: 'inc', input: { delta: 7, tag: '+7' } }] })
+    const sim = await branch.simulate({ updates: [{ topic: 'counter', command: 'inc', input: { delta: 7, tag: '+7' } }], states: ['counter'] })
     expect(typeof sim.authorTimeMs).toBe('number')
     expect(sim.outcomes[0]?.outcome).toBe('accepted')
     expect(sim.states.counter).toEqual({ count: 7, log: ['+7'] })
@@ -826,6 +828,7 @@ describe('LogApplicationSession.branch', () => {
     const sub = await branch.submit({
       updates: [{ topic: 'counter', command: 'inc', input: { delta: 7, tag: '+7' } }],
       ...(sim.authorTimeMs !== undefined ? { authorTimeMs: sim.authorTimeMs } : {}),
+      states: ['counter'],
     })
     expect(sub.accepted).toBe(true)
     expect(sub.states.counter).toEqual({ count: 7, log: ['+7'] })
@@ -833,7 +836,7 @@ describe('LogApplicationSession.branch', () => {
     expect(await branch.query('counter', null)).toBe(7)
 
     // 3. A subsequent different submit after another simulate does NOT reuse a mismatched preview.
-    const sim2 = await branch.simulate({ updates: [{ topic: 'counter', command: 'inc', input: { delta: 3, tag: '+3' } }], authorTimeMs: (sim.authorTimeMs ?? 0) + 10 })
+    const sim2 = await branch.simulate({ updates: [{ topic: 'counter', command: 'inc', input: { delta: 3, tag: '+3' } }], authorTimeMs: (sim.authorTimeMs ?? 0) + 10, states: ['counter'] })
     expect(sim2.states.counter).toEqual({ count: 10, log: ['+7', '+3'] })
     const foldsBeforeOther = app.session.costs().foldedFacts
     const subOther = await branch.submit({
@@ -895,7 +898,7 @@ describe('a branch write declares content as a log write does', () => {
     expect((await bareOp.materialized()).rejectionCode).toBe(`content:undeclared: ${hash}`)
 
     // Declared: a preview and the write read it, and the entry keeps the declaration
-    const sim = await branch.simulate({ updates, content: [hash] })
+    const sim = await branch.simulate({ updates, content: [hash], states: ['reader'] })
     expect(sim.outcomes[0]?.outcome).toBe('accepted')
     expect(sim.states.reader).toEqual({ reads: ['staged-bytes'] })
     const declared = await branch.submit({ updates, content: [hash] })

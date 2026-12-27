@@ -119,6 +119,8 @@ export class PersistentOverlayBytesStore extends OverlayBase implements BytesSto
   readonly #base: BytesStore
   readonly #prefix: string
 
+  readonly conditionalBatchLimit?: number
+  readonly packsValues?: boolean
   readonly conditionalBatch?: NonNullable<BytesStore['conditionalBatch']>
   readonly compareAndSwap?: NonNullable<BytesStore['compareAndSwap']>
 
@@ -127,6 +129,8 @@ export class PersistentOverlayBytesStore extends OverlayBase implements BytesSto
     if (!prefix || !prefix.endsWith('/')) throw new Error('PERSISTENT_OVERLAY_INVALID_PREFIX')
     this.#base = base
     this.#prefix = prefix
+    if (base.conditionalBatchLimit !== undefined) this.conditionalBatchLimit = base.conditionalBatchLimit
+    if (base.packsValues !== undefined) this.packsValues = base.packsValues
     if (base.conditionalBatch) {
       this.conditionalBatch = this.#conditionalBatch.bind(this)
       this.compareAndSwap = (key, expected, value) => this.#conditionalBatch({ key, expected }, [{ key, value }])
@@ -182,7 +186,7 @@ export class PersistentOverlayBytesStore extends OverlayBase implements BytesSto
   }
 
   #conditionalBatch(condition: BytesStoreCondition | null, mutations: readonly BytesStoreMutation[]): Promise<boolean> {
-    if (condition !== null && mutations.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
+    if (condition !== null && mutations.length > (this.conditionalBatchLimit ?? BYTES_STORE_CONDITIONAL_BATCH_LIMIT)) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
     const expected = condition?.expected ? Uint8Array.from(condition.expected) : null
     const changes = mutations.map(m => ({ key: this.#key(m.key), value: this.#encode(m.value) }))
     if (new Set(changes.map(item => item.key)).size !== changes.length) return Promise.reject(new Error('BYTES_STORE_DUPLICATE_KEY'))

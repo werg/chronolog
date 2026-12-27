@@ -21,9 +21,16 @@ There is one program and one state. The reducer takes part with a single command
 - **The log gets a segment at a time**, as one ordinary signed command with the inputs and the digest of the state they lead to. Its reducer runs them again and refuses the command if it comes to
   another digest. A stretch in which nobody did anything waits for the next command.
 - **A late device** starts from the topic's state in the log and gets the record since then from the keeper.
+  For that the keeper has to go on calling `step`: a page that stops while nothing happens may do so only when nobody else has the topic open.
+- **A new input** goes out with the step whose tick takes it, whenever the last frame went; the bound is 18 frames in a second on average, with up to three at once. A tab that ends
+  right after it has told the others. An input shows `delay` ticks later: a page that stops while nothing happens goes on until then.
+- **Closing right after an input** loses nothing that is sealed: `seal` runs the ticks that this input counts for before they are due. Whoever watches is shown what the log says, even if
+  nobody plays any more.
+- **A page that is loaded again** goes on where it was. A device that plays keeps the record that the log doesn't have yet beside the log, up to four times a second and only when somebody did something. The run it
+  opens next goes on from there, if the log is still where these inputs began. It leaves the record to whoever took it over meanwhile, and keeps it again itself only when nobody does.
 - **Nothing runs idle.** No tick is due, no input came: then nothing is computed, saved or sent. Time slept through alone is skipped.
 
-With a `worker` the program and its saves are in another thread, and a step is one message there and one back.
+With a `worker` the program and its saves are in another thread, and a step is one message there and one back. The content it reads comes from the page's store, and what is not there from the log's host and peers.
 
 A reducer that declares its commands (`defineReducer`) is driven with `named: true`.
 
@@ -48,5 +55,5 @@ games this way (`live-process.ts` there).
 
 - **Nobody signed the inputs.** The log checks that the ticks lead to that state. It doesn't know who pressed what: the keeper signs for all seats, and one that lies can put an input in the log that
   a seat never gave. That seat's device notices and stops following this keeper, but the command stands. Where it matters who did what, use ordinary commands.
-- **Nothing before the seal is kept.** If all devices close before it, the ticks since the last one are gone.
+- **Before the seal only the devices that play have it.** If none of them opens the topic again, the ticks since the last seal are gone, and so is what was done in the last quarter of a second before all of them ended.
 - **Rights are the log's.** Only who holds a seat in the state and may write to the topic is heard, and only over a direct link.

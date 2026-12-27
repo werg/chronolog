@@ -95,7 +95,7 @@ const later = [
   {
     // A page's tab takes no part in the log by itself
     entries: ['browser'],
-    inputs: /^packages\/peer-session\/src\/(?:browser-device|log-service-runtime|log-application)\.ts$/u,
+    inputs: /^packages\/peer-session\/src\/(?:log-service-runtime|log-application)\.ts$/u,
   },
   {
     // `log-service` opens the page's session: SQLite-CAS comes from its provider (`builtin-providers.ts`)

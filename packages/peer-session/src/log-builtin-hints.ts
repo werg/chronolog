@@ -203,14 +203,17 @@ export class LogBuiltinHints {
   async #machineRefs(descriptors: readonly string[], fetch: boolean): Promise<{ refs: string[]; complete: boolean }> {
     const refs: string[] = []
     let complete = true
-    for (const ref of descriptors) {
-      const hash = hashOf(ref)
-      if (hash === null) continue
-      let node = await this.#o.cas.get(hash, 'public')
-      if (node === null && fetch) {
-        await this.#o.session.fetchContent([hash], undefined, { links: false, signal: this.#lifetime.signal }).catch(() => 0)
-        node = await this.#o.cas.get(hash, 'public')
-      }
+    const named = descriptors.flatMap(ref => { const hash = hashOf(ref); return hash === null ? [] : [{ ref, hash }] })
+    const read = (): Promise<readonly ({ readonly bytes: Uint8Array } | null)[]> => this.#o.cas.getMany(named.map(({ hash }) => hash), 'public', { view: true })
+    let nodes = await read()
+    const missing = named.flatMap(({ hash }, i) => nodes[i] === null ? [hash] : [])
+    if (missing.length > 0 && fetch) {
+      // One that nobody has fails this, and the others are here
+      await this.#o.session.fetchContent(missing, undefined, { links: false, signal: this.#lifetime.signal }).catch(() => 0)
+      nodes = await read()
+    }
+    for (const [i, { ref }] of named.entries()) {
+      const node = nodes[i] ?? null
       if (node === null) { complete = false; continue }
       // This is an advisory classification, never descriptor admission. The derivation table
       // validates the exact descriptor when executing; the hint stays small and dependency-free.

@@ -1,7 +1,8 @@
 ---- MODULE PendingFold ----
 \* A lazy replica folding a domain whose facts each ask for a derivation (a process step) that
 \* another device ran (packages/peer-session/src/log-session.ts, `deferUnclaimedMs`, and
-\* `announced-runs.ts`: how long a step is waited for goes by what its author said of it;
+\* `claims-needed.ts`: how long a step is waited for goes by what the run would take here. That is
+\* `grace`, which may pass at any time, also at once, and whom the replica asks changes nothing but when a claim arrives;
 \* packages/materializer/src/derivation-table.ts; docs/LAZY_REPLICAS.md). The fold is sequential:
 \* it takes a fact's step from a claim when one arrived, runs it when the user acts on the domain
 \* (a write or a simulation) or the grace for a late claim passed, and otherwise stops before that

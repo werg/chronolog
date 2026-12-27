@@ -38,7 +38,7 @@ describe('programs a reducer runs', () => {
     expect(await a.cas.get(stdin.hash, 'public')).toBeNull()
     const request = { ...b.request, inputs: { ...b.request.inputs, stdinRef: casRef(stdin.hash) } }
     await b.table.resolve(request)
-    expect(b.table.known(request)?.output).toMatchObject({ exitCode: 7, stdout: 'echo\0only in the second store', stderr: 'LANG=C\0PWD=/mnt\0' })
+    expect(b.table.known(request)?.output).toMatchObject({ exitCode: 7, stdout: 'echo\0only in the second store', stderr: 'LANG=C\0' })
   })
 
   it('keeps its store and partition when the caller changes the options it passed', async () => {
@@ -61,7 +61,7 @@ describe('programs a reducer runs', () => {
       const request = { ...env.request, inputs: { ...env.request.inputs, env: Object.fromEntries([[name, value]]) } }
       await env.table.resolve(request)
       const answer = env.table.known(request)!
-      expect((answer.output as { stderr: string }).stderr.split('\0').slice(0, 2).sort()).toEqual([`${name}=${value}`, 'PWD=/mnt'].sort())
+      expect((answer.output as { stderr: string }).stderr.split('\0')[0]).toBe(`${name}=${value}`)
       const cold = new ContentAddressedStore({ store: env.store, maxCacheEntries: 1, maxCacheBytes: 1 })
       expect((await evaluateDerivation({ cas: cold, drvRefOrHash: (await putWasiProcV3Derivation(env.cas, request)).ref })).outputRef).toBe(answer.outputRoot)
     }
@@ -70,7 +70,7 @@ describe('programs a reducer runs', () => {
   it('refuses text that has no UTF-8 and stores nothing of the run, and takes a pair of surrogates', async () => {
     const env = await setup(), bad = '\ud800'
     const before = new Set(await env.store.keys(''))
-    for (const change of [{ args: [bad] }, { env: { [bad]: '1' } }, { env: { LANG: '\udfff' } }, { cwd: `/${bad}` }]) {
+    for (const change of [{ args: [bad] }, { env: { [bad]: '1' } }, { env: { LANG: '\udfff' } }]) {
       const answer = await env.table.verifyRequest({ ...env.request, inputs: { ...env.request.inputs, ...change } })
       expect(answer?.output).toEqual({ rejected: 'wasi:invalid_input' })
     }
@@ -109,6 +109,7 @@ describe('programs a reducer runs', () => {
     const before = new Set(await env.store.keys(''))
     await env.table.resolve(env.request)
     expect(env.table.known(env.request)?.output).toEqual({ rejected })
+    await env.cas.assertStored() // it is known at once, and stored right after
     expect(await added(env.store, before)).toHaveLength(2) // the refusal and its reads
   })
 })

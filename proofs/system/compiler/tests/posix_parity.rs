@@ -8,7 +8,6 @@ fn base_posix_invocation(arg0: &str) -> Invocation {
     Invocation {
         args: vec![arg0.to_string()],
         env: vec![],
-        cwd: "/tmp".to_string(),
         stdin: vec![],
         time_ms: 1_765_584_000_000,
         intent_id: "42".repeat(32),
@@ -24,7 +23,7 @@ fn base_posix_invocation(arg0: &str) -> Invocation {
 fn real_c_wasi_posix_ipc_binary_runs_in_sp1_ref_and_matches_reference() {
     let wasm = std::fs::read(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../wasi/fixtures/posix_ipc_c.wasm"
+        "/../fixtures/posix_ipc_c.wasm"
     ))
     .expect("read posix_ipc_c.wasm");
 

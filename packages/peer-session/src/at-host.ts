@@ -76,6 +76,10 @@ export class AtHost {
 
   /** Per domain, this host's own page cursor (it only pages: nothing rests on it). */
   readonly cursors = new Map<string, string>()
+  /** The domains of which this device had all when it last asked, and heard of nothing since that it hasn't (`LogSession.mayLack`). */
+  readonly atEnd = new Set<string>()
+  /** Something may have come to any domain since: it is asked which (`LogService.newsSince`). */
+  unsure = true
   /** Per domain, its cursor over the votes. */
   readonly voteCursors = new Map<string, string>()
   /**

@@ -1,6 +1,5 @@
 import { rootNamed, type WrongRoot } from './signed-root.js'
 import { SET_REDUCER } from '@chronolog/kernel'
-import { CLAIMS_TOGETHER_MS } from './announced-runs.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import { operationError } from './operation-error.js'
@@ -22,7 +21,7 @@ import { createBuiltinRuntime } from './builtin-providers.js'
 import type { LogBuiltinHints } from './log-builtin-hints.js'
 import type { TagRelay } from './log-session-tags.js'
 import type { TagMailer } from './tag-mail.js'
-import { LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
+import { LOG_CLAIMS_TOPIC, LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
@@ -46,7 +45,7 @@ import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import type { SqlJoinCache, SqlJoinCacheStats, SqlJoinResult, SqlJoinSources } from './sql-join.js'
 import type { OutboxAckResult, OutboxCourierResult } from './outbox-courier.js'
-import { hasPendingOutbox, type OutboxCourierOptions } from './outbox-pending.js'
+import { hasPendingOutbox } from './outbox-pending.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import type { DeviceActsDesk } from './device-acts.js'
 import type { PrivateStep, PrivateStepMade } from './private-steps.js'
@@ -78,7 +77,7 @@ import type { RecoveryGuardianSpec } from './recovery-shares.js'
 import type { LogJoin } from './log-entrance.js'
 import type { LogStanding } from './authority-standing.js'
 import type { SharedBranchParent } from './shared-branch.js'
-import type { createEffectDeliverySupervisor, EffectSink, LogEffectDeliveryPass } from './effect-delivery.js'
+import type { EffectSink, LogEffectDeliveryPass } from './effect-delivery.js'
 import {
   ENTRY_OFFER_SIGNAL,
   type EntryOffer,
@@ -117,12 +116,13 @@ import {
 import type { IdleHandle } from './idle-prefetch.js'
 import type { ShowRow, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { RemovalStands } from './early-word.js'
-import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogCheckpoint, LogSessionSnapshot, OwnChange, ShownWithKeys, StartingEpochKey, TopicOptions } from './log-session-types.js'
+import type { GivenEntry, DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogCheckpoint, LogSessionSnapshot, StateSnapshot, OwnChange, ShownWithKeys, StartingEpochKey, TopicOptions } from './log-session-types.js'
 import type { HostChoice, LogHostsOptions } from './log-host-choice.js'
 import type { LogHost } from './log-hosts.js'
 import type { HostState } from './log-host-list.js'
 import type { CopySize } from './log-service-runtime.js'
 import { backoffMs } from './backoff.js'
+import { DueWork } from './due-work.js'
 import type { FollowedLine } from './release-lines.js'
 import { unpackCertificate } from './settled-sequence.js'
 import type { AuthorityAt } from './log-authority-view.js'
@@ -312,22 +312,40 @@ export interface LogTopicUpdate {
   readonly command?: string
 }
 
+/** Whoever hears later that somebody waits for claims needn't act on it. */
+const CLAIMS_ASKED_TTL_MS = 10_000
+
+/** Simulations whose time `submit` still knows. */
+const SIMULATIONS_KEPT = 64
+
 /** The names a caller may give its writes (`LogSubmission.operationId`). */
 const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:#-]{0,127}$/u
 
-/** What a submission would do (`LogApplicationSession.simulate`). */
+/** What a submission would do (a local branch's `simulate`). */
 export interface LogSimulation {
   readonly outcomes: readonly LogBranchOutcome[]
+  /** The states after it of the topics that the caller named (`states`), and of no others. */
   readonly states: Readonly<Record<string, unknown>>
-  /** The operation id and author time the simulation ran under: the caller's, or ones chosen for it. A local branch's has no id. */
-  readonly operationId?: string
+  /** The author time it ran under: the caller's, or one chosen for it. */
   readonly authorTimeMs?: number
 }
 
-/** What `LogApplicationSession.simulate` found. `submit({ ...asked, from: trial })` makes it. */
+/** What a preview, or a write on a branch, is to answer besides its outcomes. */
+export interface NamedStates {
+  /** Topics whose states after it the answer brings. Without it there are none: ask for what you need with `query`. */
+  readonly states?: readonly string[]
+}
+
+/** What `LogApplicationSession.simulate` found. `submit({ ...asked, operationId: trial.operationId })` makes it. */
 export interface LogTrial extends LogSimulation {
+  /** The caller's, or one chosen for it. */
   readonly operationId: string
   readonly authorTimeMs: number
+}
+
+/** What a submission answered that changed nothing (`LogAsking`): nobody was sent anything. Each command's answer is its outcome's `result`. */
+export interface LogAnswer extends Omit<LogTrial, 'states'> {
+  readonly stored: false
 }
 
 /**
@@ -433,6 +451,10 @@ export interface LogSubmission {
    * reload, a lost reply) returns the write already made instead of making another. It is signed
    * into the write as its request's id, so programs see it as `tx.operationId` and a retry signed
    * elsewhere (another device of the author) is the same request to them.
+   *
+   * With the id of a simulation of the same updates (`LogTrial.operationId`) it makes that one: its programs see the clock they saw then (`tx.clockMs`) where their
+   * bindings allow one that old (`config.clockBehindMs`), so nothing runs again unless what it read has changed. It is dated when it goes out. Any number of
+   * simulations may wait at once.
    */
   readonly operationId?: string
   /**
@@ -443,17 +465,6 @@ export interface LogSubmission {
    */
   readonly once?: { readonly name: string; readonly ends: number | null }
   readonly authorTimeMs?: number
-  /**
-   * The simulation of this write, to make it now: `submit({ ...asked, from: await app.simulate(asked) })`. It takes over the operation id, and the time as the
-   * clock its programs see (`tx.clockMs`) where their bindings allow one that old (`config.clockBehindMs`), so nothing runs again unless what it read has changed.
-   * It is dated when it goes out. Any number of simulations may wait at once. Submitting one twice makes one write.
-   */
-  readonly from?: Pick<LogTrial, 'operationId' | 'authorTimeMs'>
-  /**
-   * Claim what this device runs for the write (`chronolog:derive`), in an entry that follows it. Defaults to the session's `derive.attest`.
-   * An `operationId` retry returns the original write unchanged.
-   */
-  readonly attest?: boolean
   /**
    * `family`: the write is valid in every log of this log's fork family (docs/FORKS.md), so copies
    * that follow this log, or this log's parent merging from it, can admit it with its signature.
@@ -495,8 +506,9 @@ export interface LogSubmission {
    */
   readonly approved?: boolean | Approver
   /**
-   * Abort this write as long as nobody has it: before it is stored, which takes a moment. Its programs run after that, here and
-   * wherever it arrives, and nobody takes it back. For a run that the person may stop: `simulate` it with a signal, then `submit` it `from` that. Never part of the fact.
+   * Abort this write as long as nobody has it: before it is stored, which takes a moment, or the head start of one that perhaps only reads (`LogAsking`), whose
+   * programs it stops. After that they run wherever it arrives, and nobody takes it back. What may take long and should be stopped then is a process
+   * (docs/WASI_PROCESSES.md): it is asked to end by another write. Never part of the fact.
    */
   readonly signal?: AbortSignal
   /**
@@ -519,6 +531,15 @@ export interface LogSubmission {
   readonly onLateRefusal?: 'report' | 'rebase'
   /** Rejection codes `rebase` signs again on (each equal to the code, or `<code>:<detail>`). Default `['ASSUMPTION_FAILED']`. */
   readonly rebaseOn?: readonly string[]
+}
+
+/**
+ * A submission that perhaps changes nothing. Its programs begin at once, and if they end in a moment (`HEAD_START_MS`) and only read, `submit` gives their answer and
+ * nobody is sent anything. Otherwise it goes out as every write does, while the same run goes on. It only read if each command was accepted, returned `keep: true`
+ * (with what it answers as `result`) and sent nothing to another topic.
+ */
+export interface LogAsking extends LogSubmission {
+  readonly mayOnlyRead: true
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -675,6 +696,9 @@ export interface LogReadView {
   can(capability: string, principalHex?: string): boolean
   release(): void
 }
+
+/** What a view shows of any place, the log or a branch. What only the log has is how final it is, and the writes of others: a branch has its own as `pending`. */
+export type LogPlaceView = Omit<LogReadView, 'readEvents' | 'evidenceForDomain'>
 
 /** A read of a past moment (`LogApplicationSession.readViewAt`): the view, the moment it shows, and what it cost. */
 export interface LogMomentView extends LogReadView {
@@ -882,6 +906,8 @@ const CHANGE_LINK_GRACE_MS = 400
 /** One that votes waits less: everybody waits for its votes. */
 const CHANGE_VOTER_GRACE_MS = 100
 const CHANGE_SYNC_LINKED_MS = 10 * 60_000
+/** The service tells everybody of a write, its author too. Where that takes longer, the stream is dead and doesn't show it. */
+const OWN_NOTICE_MS = 10_000
 
 const isRecordLike = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const NOTICE_TAG = new RegExp(`^[0-9a-f]{${NOTICE_TAG_HEX}}$`, 'u')
@@ -907,6 +933,10 @@ function noticeTags(notice: unknown): [string | null, string][] | null {
   }
   return count > NOTICE_MAX_ENTRIES ? null : out
 }
+
+/** The domains a change notice is about, or null where it doesn't say. */
+const noticeDomains = (notice: unknown): readonly string[] | null =>
+  isRecordLike(notice) && Array.isArray(notice.domains) && notice.domains.every(domain => typeof domain === 'string') ? notice.domains : null
 
 interface StoredOperation {
   readonly domain: string
@@ -1056,7 +1086,6 @@ const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferInitialSync', 'lockboxes', 'hosts', 'outboxCourier',
 ])
-const OUTBOX_COURIER_OPTIONS = optionKeys<OutboxCourierOptions>()(['minJitterMs', 'maxJitterMs', 'ack'])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
   'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
@@ -1073,9 +1102,6 @@ function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): vo
   assertKnownOptions(options.peers, PEERS_OPTIONS, `${where} peers`)
   assertKnownOptions(options.peers?.retry, PEERS_RETRY_OPTIONS, `${where} peers.retry`)
   assertKnownOptions(options.presence, PRESENCE_OPTIONS, `${where} presence`)
-  if (typeof options.outboxCourier === 'object' && options.outboxCourier !== null) {
-    assertKnownOptions(options.outboxCourier, OUTBOX_COURIER_OPTIONS, `${where} outboxCourier`)
-  }
 }
 
 export interface OpenLogApplicationOptions {
@@ -1149,7 +1175,8 @@ export interface OpenLogApplicationOptions {
    * claimed by an owner or admin of the log and fetches only what came after it (`trust:
    * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
    * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
-   * facts settled past the last one (default 256; 0 never), once many votes did
+   * facts settled past the last one (default 256; 0 never), or once the runs of fewer took long
+   * (`CHECKPOINT_TAIL_FUEL`), once many votes did
    * (`CHECKPOINT_VOTES`), or once any did and nothing more for `quietMs` (default 15 s) and the last
    * one is five minutes old (`CHECKPOINT_RENEW_MS`), so a small page has one too. An invitation, and a key sealed to a new device, wait for no quiet. `minIntervalMs` also spaces
    * publications by elapsed time (default 0); a withdrawal does not wait, and neither does a tail
@@ -1204,7 +1231,7 @@ export interface OpenLogApplicationOptions {
    * (zero idle cost when no domain has open `out` rows). Pass `false` to drive delivery/GC manually via
    * `deliverOutbox()` / `ackOutbox()`.
    */
-  readonly outboxCourier?: boolean | OutboxCourierOptions
+  readonly outboxCourier?: boolean
 }
 
 const commandIdsOf = (entry: LogEntry): string[] => (entry.takes?.entry ?? entry).commands.map((_, i) => commandIdOf(entry, i))
@@ -1295,6 +1322,9 @@ export const DEFAULT_CHECKPOINT_EVERY = 256
  * `minIntervalMs`: the interval bounds what checkpoints cost, never how much a reader folds.
  */
 export const CHECKPOINT_TAIL_BOUND = 8
+/** A tail is also published, however few entries it has, once their runs computed this much, about a second for a device that starts before them, and the last one is a minute old. */
+export const CHECKPOINT_TAIL_FUEL = 25_000
+const CHECKPOINT_RUNS_MS = 60_000
 /** How long a closing page waits for its host to answer what is under way. */
 const CLOSE_WAIT_MS = 2_000
 /** So long after it opened a device begins to check the states it took on others' signatures. */
@@ -1307,8 +1337,25 @@ export const CHECK_ENTRIES = 5_000
  * authority's checkpoint is small and nearly every log's authority is quiet, so it is renewed sooner.
  */
 export const CHECKPOINT_VOTES = 64, AUTHORITY_CHECKPOINT_VOTES = 8
-/** Why a checkpoint is owed: `facts` or `votes` past the last; `atOnce`: `minIntervalMs` does not hold it back. */
-interface CheckpointOwed { readonly by: 'facts' | 'votes'; readonly atOnce: boolean }
+/** What a device knows of the last checkpoint of a domain. */
+interface LastCheckpoint {
+  /** Its cut. */
+  readonly throughMs: number
+  /** How many settled entries it covers. */
+  readonly covers: number
+  /** Up to how many settled entries none is owed: what it covers, or all that had settled when somebody else had published one or a try failed. */
+  readonly settled: number
+  /** How many withdrawn facts it leaves out. */
+  readonly withdrawn: number
+  /** The height it stands at in an ordered domain. */
+  readonly height: number
+  /** When this device published it or went on from it. */
+  readonly atMs: number
+  /** The cut when this device last tried to publish one, whatever came of it. */
+  readonly triedMs: number
+}
+/** Why a checkpoint is owed: `facts`, what their `runs` computed, or `votes` past the last; `atOnce`: `minIntervalMs` does not hold it back. */
+interface CheckpointOwed { readonly by: 'facts' | 'runs' | 'votes'; readonly atOnce: boolean }
 /**
  * How long a domain settles nothing new before what it settled since its last checkpoint is published, however little
  * (`checkpoints.quietMs`): a new device reads one small checkpoint in place of the entries with their signatures.
@@ -1509,10 +1556,10 @@ export class LogApplicationSession {
   readonly #operations = new Map<string, StoredOperation>()
   #revision = 0
   readonly #statusListeners = new Set<(status: LogApplicationStatus) => void>()
-  readonly #settleWaiters = new Set<() => void>()
+  readonly #settleWaiters = new Map<() => void, string>()
   /** Callers awaiting a write's local outcome (`materialized`): woken by every change, never a sync. */
-  readonly #foldWaiters = new Set<() => void>()
-  #timer: ReturnType<typeof setTimeout> | null = null
+  readonly #foldWaiters = new Map<() => void, string>()
+  readonly #due = new DueWork()
   #syncing: Promise<void> | null = null
   #syncAgain = false
   #lastSyncAtMs: number | null = null
@@ -1535,24 +1582,15 @@ export class LogApplicationSession {
   readonly #checkpointQuietMs: number
   readonly #firstQueries: readonly PictureQuestion[]
   readonly #checkpointServiceWaitMs: number
-  readonly #checkpointTime = new Map<string, number>()
-  /** Each domain's settled entry count at the last checkpoint this device published or started from. */
-  readonly #checkpointedAt = new Map<string, number>()
-  /** Each domain's settled entry count in the newest checkpoint this device published or started from (not a failed attempt). */
-  readonly #checkpointCovers = new Map<string, number>()
-  /** Each domain's cut in the last checkpoint this device published or started from. */
-  readonly #checkpointThrough = new Map<string, number>()
-  /** Each domain's cut when this device last tried to publish one, whatever came of it. */
-  readonly #checkpointTried = new Map<string, number>()
+  /** By domain, what this device learned of its last checkpoint since it opened (`#lastCheckpoint`). */
+  readonly #checkpoints = new Map<string, Partial<LastCheckpoint>>()
   /** How many entries of the log have settled, and since when it has been that many (`#quietIn`). */
   #settledSince = { count: -1, atMs: 0 }
   /** Whether somebody new is about to read the log: what settled is published without waiting for quiet. */
   #newReader = false
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
-  readonly #outboxCourier: OutboxCourierOptions | null
-  #outboxTimer: ReturnType<typeof setTimeout> | null = null
-  #outboxDueAt = Number.POSITIVE_INFINITY
+  readonly #outboxCourier: boolean
   #outboxRunning = false
   #lastOutboxError: string | null = null
   /** Made with the first join. */
@@ -1566,7 +1604,20 @@ export class LogApplicationSession {
    */
   checkpointedCount(name = ROOT_TOPIC): number {
     const domain = this.session.domainOf(name)
-    return this.#checkpointCovers.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0
+    return this.#lastCheckpoint(domain).covers
+  }
+
+  /** The newest checkpoint of `domain` that this device published, started from or heard of. */
+  #lastCheckpoint(domain: string): LastCheckpoint {
+    const base = this.session.checkpointBaseOf(domain), covers = base?.entryCount ?? 0
+    return {
+      throughMs: base?.throughMs ?? Number.NEGATIVE_INFINITY, covers, settled: covers, withdrawn: base?.withdrawn ?? 0, height: 0,
+      atMs: Number.NEGATIVE_INFINITY, triedMs: Number.NEGATIVE_INFINITY, ...this.#checkpoints.get(domain),
+    }
+  }
+
+  #noteCheckpoint(domain: string, learned: Partial<LastCheckpoint>): void {
+    this.#checkpoints.set(domain, { ...this.#checkpoints.get(domain), ...learned })
   }
   readonly #unsubscribe: () => void
   readonly content: LogContent
@@ -1577,18 +1628,15 @@ export class LogApplicationSession {
   readonly #makeContent: () => Promise<ApplicationContent>
   readonly #unpublished = new Set<string>()
   readonly #openOptions: OpenLogApplicationOptions
-  readonly #attests: boolean
 
   private constructor(
     session: LogSession,
-    attests: boolean,
     options: OpenLogApplicationOptions,
     cas: ContentAddressedStore,
     sandbox: ReducerSandbox,
   ) {
     this.session = session
     session.checkEntries = options.checkpoints?.checkEntries ?? CHECK_ENTRIES
-    this.#attests = attests
     const defaultGroup = (): string | undefined =>
       domainLabel(this.session.domains.find(d => domainLabel(d) !== 'public')) ?? this.session.authority?.latest().registers.groups.keys().next().value
     const logId = options.genesis.logId
@@ -1754,7 +1802,7 @@ export class LogApplicationSession {
     this.#firstQueries = options.firstQueries ?? []
     this.#checkpointQuietMs = Math.max(0, options.checkpoints?.quietMs ?? DEFAULT_CHECKPOINT_QUIET_MS)
     this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
-    this.#outboxCourier = options.outboxCourier === false ? null : (typeof options.outboxCourier === 'object' ? options.outboxCourier : {})
+    this.#outboxCourier = options.outboxCourier !== false
     this.#store = options.store
     this.#clock = options.now ?? Date.now
     this.#own = new OwnWrites({
@@ -1799,8 +1847,8 @@ export class LogApplicationSession {
           // A listener's failure is its own
         }
       }
-      for (const w of [...this.#settleWaiters]) w()
-      for (const w of [...this.#foldWaiters]) w()
+      for (const w of [...this.#settleWaiters.keys()]) w()
+      for (const w of [...this.#foldWaiters.keys()]) w()
       // A write of this device the change refused (or accepted after all) is rebased or reported
       this.#own.schedule()
       // What became final of the authority may refuse a member this device already gave a key
@@ -1906,7 +1954,7 @@ export class LogApplicationSession {
       ...(options.jetRegistry !== undefined ? { finalityJets: options.jetRegistry ?? new JetRegistry() } : {}),
     })
     if (options.lockboxes !== undefined) await session.ingestPeerLockboxes(options.lockboxes)
-    const app = new LogApplicationSession(session, derive?.attest !== undefined && derive.attest !== false, options, cas, sandbox)
+    const app = new LogApplicationSession(session, options, cas, sandbox)
     prefetchReporter.report = error => {
       const message = error instanceof Error ? error.message : String(error)
       if (app.#closed || app.#lastPrefetchError === message) return
@@ -1933,7 +1981,12 @@ export class LogApplicationSession {
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     if (options.deferInitialSync !== true) app.#kick(0)
     app.session.tagRelay = app.#tagRelay
+    app.session.claimPeers = {
+      online: id => app.#signalEngine?.presence.active === true && app.#signalEngine.presence.online().some(e => e.device === id),
+      ask: () => { app.#signalEngine?.sendReserved(LOG_CLAIMS_TOPIC, null, CLAIMS_ASKED_TTL_MS).catch(() => undefined) },
+    }
     app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
+    app.session.onClaimed(() => { if (!app.#closed) app.#publicationDue() })
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
       app.#giveCertificate(domain)
       if (why === 'content' && !app.#closed) app.#scheduleVoteDue()
@@ -2136,89 +2189,19 @@ export class LogApplicationSession {
   }
 
   #viewOf(snapshot: LogSessionSnapshot, revision: LogRevision): LogReadView {
-    let topics: readonly string[] | null = null
-    const selfHex = this.id
-    /** What the domain of a topic was, where the topic was there. */
-    const domainAt = (topic: string) => domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true)
-    const capturedAt = (topic: string) => snapshot.domains.get(domainAt(topic) ?? '')
-    let released = false
+    const open = { released: false }
     let events: readonly LogEvent[] | null = null
     const eventsOf = (): readonly LogEvent[] => (events ??= foldedEvents([...snapshot.domains.keys()].flatMap(d => this.session.foldedCommands(snapshot, d))))
-    return {
-      applicationId: this.applicationId,
-      revision,
-      stateRoot: snapshot.stateRoot,
-      authorityRoot: snapshot.authorityRoot,
-      bindingsRoot: snapshot.bindingsRoot,
-      get topics() { return topics ??= Object.freeze([...new Set([...snapshot.domains.values()].flatMap(d => [...d.states.keys()]))].sort()) },
-      topic: <T>(name: string) => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        return capturedAt(name)?.states.get(name) as T | undefined
-      },
-      query: async <T = unknown>(topic: string, input: unknown = null): Promise<T> => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        if (capturedAt(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return (await this.session.queryAtSnapshot(snapshot, topic, input)) as T
-      },
-      queryMany: async (requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]> => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        if (requests.length > MAX_READ_VIEW_QUERY_MANY) {
-          throw Object.assign(new Error('QUERY_MANY_LIMIT'), { code: 'QUERY_MANY_LIMIT' })
-        }
-        return Promise.all(requests.map(async ({ topic, input = null }): Promise<LogReadViewQueryResult> => {
-          try {
-            if (capturedAt(topic) === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
-            const value = await this.session.queryAtSnapshot(snapshot, topic, input)
-            return { ok: true, value }
-          } catch (err) {
-            const code = typeof (err as { code?: unknown } | null)?.code === 'string'
-              ? (err as { code: string }).code
-              : 'READ_VIEW_QUERY_ERROR'
-            const message = err instanceof Error ? err.message : String(err)
-            return { ok: false, code, message }
-          }
-        }))
-      },
-      sqlJoin: async <T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []): Promise<SqlJoinResult<T>> => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        const { executeReadOnlySqlJoin, SqlJoinCache } = await import('./sql-join.js')
-        if (released || this.#closed) throw new Error('READ_VIEW_RELEASED')
-        return executeReadOnlySqlJoin<T>(
-          this.cas,
-          snapshot,
-          topic => domainAt(topic) ?? this.session.domainOf(topic),
-          d => domainLabel(this.session.peerDomain(d)!) === 'public' ? 'public' : 'private',
-          sources,
-          sql,
-          params,
-          this.#sqlJoinCache ??= new SqlJoinCache(),
-        )
-      },
-      topicLastOpId: (topic: string): string | null => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        const here = capturedAt(topic)
-        if (here === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return here.foldHeads.topics.get(topic) ?? null
-      },
-      topicSource: (topic: string): ReadTopicSource | null => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
-        const domain = domainAt(topic), here = domain === undefined ? undefined : snapshot.domains.get(domain)
-        if (here === undefined) return null
-        return {
-          domain: domain!,
-          root: here.stateRoot,
-          throughMs: here.evidence.ordering.finalThroughMs,
-          program: here.programOf(topic)?.hash ?? null,
-          stateRoot: here.topicRoots.get(topic) ?? null,
-          lastOpId: here.foldHeads.topics.get(topic) ?? null,
-        }
-      },
+    return Object.assign(this.#placeView(snapshot, revision, {
+      cas: this.cas, query: (topic, input) => this.session.queryAtSnapshot(snapshot, topic, input),
+      finalThroughMs: domain => snapshot.domains.get(domain)?.evidence.ordering.finalThroughMs ?? null,
+    }, open), {
       evidenceForDomain: (name = ROOT_TOPIC): DomainReadEvidence | undefined => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
         return snapshot.domains.get(this.session.domainOf(name))?.evidence
       },
       readEvents: ({ topics: wanted, cursor, limit = 100 }: LogReadEventsOptions = {}): Promise<LogEvents> => {
-        if (released) return Promise.reject(new Error('READ_VIEW_RELEASED'))
+        if (open.released) return Promise.reject(new Error('READ_VIEW_RELEASED'))
         const all = eventsOf()
         const max = Math.max(1, Math.min(1000, Math.floor(limit)))
         const from = cursor === undefined ? 0 : Number(cursor)
@@ -2234,17 +2217,94 @@ export class LogApplicationSession {
         const hasMore = at < all.length
         return Promise.resolve({ revision, events: page, hasMore, cursor: hasMore ? String(at) : null })
       },
+    })
+  }
+
+  #placeView(snapshot: StateSnapshot, revision: LogRevision, { cas, query, finalThroughMs }: {
+    readonly cas: ContentAddressedStore
+    readonly query: (topic: string, input: unknown) => Promise<unknown>
+    readonly finalThroughMs: (domain: string) => number | null
+  }, open = { released: false }): LogPlaceView {
+    let topics: readonly string[] | null = null
+    const selfHex = this.id
+    /** What the domain of a topic was, where the topic was there. */
+    const domainAt = (topic: string) => domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true)
+    const capturedAt = (topic: string) => snapshot.domains.get(domainAt(topic) ?? '')
+    return {
+      applicationId: this.applicationId,
+      revision,
+      stateRoot: snapshot.stateRoot,
+      authorityRoot: snapshot.authorityRoot,
+      bindingsRoot: snapshot.bindingsRoot,
+      get topics() { return topics ??= Object.freeze([...new Set([...snapshot.domains.values()].flatMap(d => [...d.states.keys()]))].sort()) },
+      topic: <T>(name: string) => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        return capturedAt(name)?.states.get(name) as T | undefined
+      },
+      query: async <T = unknown>(topic: string, input: unknown = null): Promise<T> => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        if (capturedAt(topic) === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return (await query(topic, input)) as T
+      },
+      queryMany: async (requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]> => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        if (requests.length > MAX_READ_VIEW_QUERY_MANY) {
+          throw Object.assign(new Error('QUERY_MANY_LIMIT'), { code: 'QUERY_MANY_LIMIT' })
+        }
+        return Promise.all(requests.map(async ({ topic, input = null }): Promise<LogReadViewQueryResult> => {
+          try {
+            if (capturedAt(topic) === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
+            const value = await query(topic, input)
+            return { ok: true, value }
+          } catch (err) {
+            const code = typeof (err as { code?: unknown } | null)?.code === 'string'
+              ? (err as { code: string }).code
+              : 'READ_VIEW_QUERY_ERROR'
+            const message = err instanceof Error ? err.message : String(err)
+            return { ok: false, code, message }
+          }
+        }))
+      },
+      sqlJoin: async <T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params: readonly JsonValue[] = []): Promise<SqlJoinResult<T>> => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        const { executeReadOnlySqlJoin, SqlJoinCache } = await import('./sql-join.js')
+        if (open.released || this.#closed) throw new Error('READ_VIEW_RELEASED')
+        return executeReadOnlySqlJoin<T>(
+          cas,
+          snapshot,
+          topic => domainAt(topic) ?? this.session.domainOf(topic),
+          d => domainLabel(this.session.peerDomain(d)!) === 'public' ? 'public' : 'private',
+          sources,
+          sql,
+          params,
+          this.#sqlJoinCache ??= new SqlJoinCache(),
+        )
+      },
+      topicLastOpId: (topic: string): string | null => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        const here = capturedAt(topic)
+        if (here === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return here.foldHeads.topics.get(topic) ?? null
+      },
+      topicSource: (topic: string): ReadTopicSource | null => {
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
+        const domain = domainAt(topic), here = domain === undefined ? undefined : snapshot.domains.get(domain)
+        if (here === undefined) return null
+        return {
+          domain: domain!,
+          root: here.stateRoot,
+          throughMs: finalThroughMs(domain!),
+          program: here.programOf(topic)?.hash ?? null,
+          stateRoot: here.topicRoots.get(topic) ?? null,
+          lastOpId: here.foldHeads.topics.get(topic) ?? null,
+        }
+      },
       can: (capability: string, principalHex = selfHex): boolean => {
-        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (open.released) throw new Error('READ_VIEW_RELEASED')
         if (snapshot.authorityGrants === undefined) return true
         return grantsHeld(snapshot.authorityGrants, principalHex).includes(capability)
       },
-      release: () => {
-        if (!released) {
-          released = true
-          this.session.releaseSnapshot(snapshot.pinId)
-        }
-      },
+      release: () => { open.released = true },
     }
   }
 
@@ -2382,24 +2442,27 @@ export class LogApplicationSession {
   // --- writes ---
 
   /** Submissions in flight by operation id: a second submit of one (a double click, a retry) joins the first. */
-  readonly #submitting = new Map<string, Promise<LogOperation>>()
+  readonly #submitting = new Map<string, Promise<LogOperation | LogAnswer>>()
+  /** When the last simulations ran, by operation id: `submit` with that id makes the write of it. */
+  readonly #simulated = new Map<string, number>()
 
   /**
    * One atomic write of one or more topic updates (all in one domain). With `operationId`, the
    * write happens once on this device however often it is submitted, concurrently or later.
    */
-  submit(submission: LogSubmission): Promise<LogOperation> {
+  submit(submission: LogAsking): Promise<LogOperation | LogAnswer>
+  submit(submission: LogSubmission): Promise<LogOperation>
+  submit(submission: LogSubmission | LogAsking): Promise<LogOperation | LogAnswer> {
     // Dated by this device's clock, not at a time the caller asked for: refused as late (it reached
     // the signers after its window), it is written again
-    const datedByClock = submission.authorTimeMs === undefined, { from } = submission
-    if (from !== undefined && submission.once === undefined) submission = { operationId: from.operationId, ...submission }
+    const datedByClock = submission.authorTimeMs === undefined
     let request: EntryRequest | undefined
     try { request = this.#requestOf(submission) } catch (error) { return Promise.reject(error instanceof Error ? error : new Error(String(error))) }
     if (request === undefined) return this.#submit(submission, datedByClock)
     const operationId = request.id
     const inFlight = this.#submitting.get(operationId)
     if (inFlight !== undefined) return inFlight
-    const run = this.#submit(submission, datedByClock, request, from?.authorTimeMs)
+    const run = this.#submit(submission, datedByClock, request, this.#simulated.get(operationId))
       .catch(error => { throw operationError(error, operationId, 'submit') })
       .finally(() => this.#submitting.delete(operationId))
     this.#submitting.set(operationId, run)
@@ -2421,7 +2484,7 @@ export class LogApplicationSession {
     return now?.outcome === 'rejected' && now.rejectionCode?.startsWith('operation:counted') !== true && this.session.factStatus(domain, factId) === 'final'
   }
 
-  async #submit(submission: LogSubmission, datedByClock: boolean, request?: EntryRequest, ranAtMs?: number): Promise<LogOperation> {
+  async #submit(submission: LogSubmission | LogAsking, datedByClock: boolean, request?: EntryRequest, ranAtMs?: number): Promise<LogOperation | LogAnswer> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     const operationId = request?.id
@@ -2502,30 +2565,44 @@ export class LogApplicationSession {
     if (submission.refs !== undefined && submission.refs.length > 0) {
       resolvedShown = await (await import('./log-refs.js')).resolveRefs(this, submission.refs, resolvedShown)
     }
-    let authored: Awaited<ReturnType<LogSession['authorCommand']>>
+    const begins = 'mayOnlyRead' in submission && submission.mayOnlyRead === true && approver === undefined && ranAtMs === undefined
+    if (begins) request ??= { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) }
+    const author = (running: boolean, sent?: () => void): ReturnType<LogSession['authorCommand']> => this.session.authorCommand({
+      onFactId,
+      topic: first.topic,
+      family,
+      command: commandOf(first),
+      input: first.input,
+      authorTimeMs,
+      ...(datedByClock ? { datedByClock } : {}),
+      ...(running ? { ranAtMs: authorTimeMs, running } : ranAtMs !== undefined ? { ranAtMs } : {}),
+      ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
+      // Programs see it as `tx.operationId`
+      ...(request !== undefined ? { request } : {}),
+      // To the service at once, while its programs run here
+      onSent: () => { sent?.(); this.#publicationDue() },
+      ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
+      ...(submission.approved !== undefined ? { approved: submission.approved } : {}),
+      ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      ...(resolvedShown !== undefined ? { shown: resolvedShown } : {}),
+      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
+      ...(preview !== undefined ? { previews: [preview] } : {}),
+    })
+    let authored: Awaited<ReturnType<typeof author>>
     try {
-      authored = await this.session.authorCommand({
-        onFactId,
-        topic: first.topic,
-        family,
-        command: commandOf(first),
-        input: first.input,
-        authorTimeMs,
-        ...(datedByClock ? { datedByClock } : {}),
-        ...(ranAtMs !== undefined ? { ranAtMs } : {}),
-        ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
-        // Programs see it as `tx.operationId`
-        ...(request !== undefined ? { request } : {}),
-        ...(submission.attest ?? this.#attests ? { attest: true } : {}),
-        // To the service at once, while its programs run here
-        onSent: () => { this.#publicationDue() },
-        ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
-        ...(submission.approved !== undefined ? { approved: submission.approved } : {}),
-        ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
-        ...(resolvedShown !== undefined ? { shown: resolvedShown } : {}),
-        ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
-        ...(preview !== undefined ? { previews: [preview] } : {}),
-      })
+      if (!begins) authored = await author(false)
+      else {
+        const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input }))
+        const came = await this.session.readOrWrite({
+          parts, request: request!, authorTimeMs, family,
+          ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
+          ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+          ...(resolvedShown !== undefined ? { shown: resolvedShown } : {}),
+          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
+        }, sent => author(true, sent))
+        if ('read' in came) return { stored: false, operationId: request!.id, authorTimeMs, outcomes: mapBranchOutcomes(parts, came.read.outcomes) }
+        authored = came.written
+      }
     } catch (error) {
       // Not stored (refused, aborted, or the store failed and the write was undone)
       if (early !== null) this.#operations.delete(early)
@@ -2546,7 +2623,6 @@ export class LogApplicationSession {
       onLateRefusal,
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
       ...(family !== null ? { family: true as const } : {}),
-      ...(submission.attest ?? this.#attests ? { attest: true } : {}),
       ...(submission.approved !== undefined && submission.approved !== false ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
@@ -2557,26 +2633,7 @@ export class LogApplicationSession {
     }, this.#operationIndexes(id, record))
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
-    this.#claimsDue()
     return this.#operation(id, record)
-  }
-
-  #claimsTimer: ReturnType<typeof setTimeout> | null = null
-
-  /** What this device's writes came to goes out in an entry of its own: at once where others wait for it, else with whatever else runs in a moment. */
-  #claimsDue(): void {
-    if (this.#closed || !this.session.owesClaims) return
-    const atOnce = this.session.owesPromised
-    if (this.#claimsTimer !== null) {
-      if (!atOnce) return
-      clearTimeout(this.#claimsTimer)
-    }
-    this.#claimsTimer = setTimeout(() => {
-      this.#claimsTimer = null
-      if (this.#closed) return
-      // Where it fails they are owed on, and the next sync sends them
-      this.session.publishAttestations().then(sent => { if (sent > 0 && !this.#closed) this.#publicationDue() }, () => undefined)
-    }, atOnce ? 0 : CLAIMS_TOGETHER_MS)
   }
 
   /**
@@ -2614,7 +2671,7 @@ export class LogApplicationSession {
   }
 
   /** Follow a write read back from this device's store (`OwnWrites`). */
-  async #followStored(operationId: string, record: StoredOperation, entry: LogEntry, submission: Pick<LogSubmission, 'onLateRefusal' | 'rebaseOn' | 'attest' | 'content' | 'shown'>): Promise<void> {
+  async #followStored(operationId: string, record: StoredOperation, entry: LogEntry, submission: Pick<LogSubmission, 'onLateRefusal' | 'rebaseOn' | 'content' | 'shown'>): Promise<void> {
     const { domain, factId } = record
     const updates = commandsOf(entry).map(({ topic, command, input }) => ({ topic, command, input }))
     const folded = this.#outcomes(record)
@@ -2627,7 +2684,6 @@ export class LogApplicationSession {
       onLateRefusal: submission.onLateRefusal ?? 'report',
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
       ...(entry.family !== null ? { family: true as const } : {}),
-      ...(submission.attest ?? this.#attests ? { attest: true } : {}),
       ...(entry.approved ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
@@ -2655,7 +2711,7 @@ export class LogApplicationSession {
     return this.#own.acknowledge(operationId)
   }
 
-  /** Each refusal of a write of this device as this session records it (once), and each withdrawn (`withdrawn: true`). */
+  /** Each refusal of a write of this device as this session records it (once), and each that is over (`withdrawn: true`). */
   onRefusal(listener: (refusal: LogRefusal) => void): () => void {
     return this.#own.onRefusal(listener)
   }
@@ -2733,7 +2789,6 @@ export class LogApplicationSession {
       ...(rest.length > 0 ? { more: rest } : {}),
       ...(own.family === true ? { family: familyRootOf(this.genesis) } : {}),
       request: { id: own.operationId, ...(own.ends !== undefined ? { ends: own.ends } : {}) },
-      ...(own.attest !== undefined ? { attest: own.attest } : {}),
       onSent: () => { this.#publicationDue() },
       // Planned anew: each topic it relied on, as it stands now
       expects: own.expects.map(topic => ({ topic, entry: this.session.topicLastOp(topic) })),
@@ -2772,12 +2827,12 @@ export class LogApplicationSession {
   /**
    * What a submission would do, without making it: each part's outcome and the touched topics'
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
-   * No fact is stored or sent. `submit` takes it as `from`, and then runs nothing that this ran and that still
-   * holds. With `signal`,
+   * No fact is stored or sent. `submit` with its operation id runs nothing that this ran and that still
+   * holds. It is for a person to look at before they decide: a write that is to be made anyway goes to `submit`. With `signal`,
    * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
    * (`derive.runLane`), otherwise once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'once' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'>): Promise<LogTrial> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'once' | 'authorTimeMs' | 'expects' | 'content' | 'shown' | 'signal'> & NamedStates): Promise<LogTrial> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     if (submission.operationId !== undefined && !OPERATION_ID.test(submission.operationId)) {
@@ -2797,8 +2852,12 @@ export class LogApplicationSession {
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: submission.shown } : {}),
       ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
+      ...(submission.states !== undefined ? { states: submission.states } : {}),
     })
     submission.signal?.throwIfAborted()
+    this.#simulated.delete(operationId)
+    this.#simulated.set(operationId, authorTimeMs)
+    if (this.#simulated.size > SIMULATIONS_KEPT) this.#simulated.delete(this.#simulated.keys().next().value!)
     return {
       operationId, authorTimeMs,
       outcomes: mapBranchOutcomes(parts, outcomes),
@@ -2951,7 +3010,7 @@ export class LogApplicationSession {
           : this.#askedInVain(synced) ? this.#stoppedAt(d) : null
         if (error !== null) { this.#settleWaiters.delete(check); reject(error) }
       }
-      this.#settleWaiters.add(check)
+      this.#settleWaiters.set(check, d)
       options.signal?.addEventListener('abort', check, { once: true })
       if (this.#hostGone) check()
       else this.#kick(0)
@@ -3138,7 +3197,9 @@ export class LogApplicationSession {
    * The write's outcome in this device's fold, as soon as the fold has it (or the service's refusal
    * for good). Never a wait for finality: a fold that does not hold the write yet (a rebuild under
    * way, a fold interrupted before it) answers on the change that brings it. A write refused as
-   * late and written again answers for its current revision.
+   * late and written again answers for its current revision. Rejects with `FOLD_INTERRUPTED` and its
+   * `interruption` where this device stands still before the write at a step that it lets rest
+   * (`FoldInterruption.resting`). The write stays, and `operations.retry` goes on.
    */
   #folded(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
     return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.#outcomes(record), signal)
@@ -3153,7 +3214,7 @@ export class LogApplicationSession {
   #whenOutcome(
     operationId: string,
     first: StoredOperation,
-    waiters: Set<() => void>,
+    waiters: Map<() => void, string>,
     outcome: (record: StoredOperation) => LogMaterialized | null,
     signal?: AbortSignal,
   ): Promise<LogMaterialized> {
@@ -3179,6 +3240,11 @@ export class LogApplicationSession {
     if (this.#closed || this.session.closed) return Promise.reject(new Error('SESSION_CLOSED'))
     // The fold goes on without the service; no write settles without it
     const gone = (): boolean => this.#hostGone && waiters === this.#settleWaiters
+    /** What this device stands still at, before the write. */
+    const rests = (): FoldInterruption | null => {
+      const at = waiters === this.#foldWaiters ? this.session.interruptedFolds.get(this.#current(operationId, first).record.domain) : undefined
+      return at?.resting === true ? at : null
+    }
     return new Promise((resolve, reject) => {
       const remove = () => {
         waiters.delete(check)
@@ -3190,14 +3256,18 @@ export class LogApplicationSession {
         if (got !== null) {
           remove()
           resolve(got)
-        } else if (this.#closed || this.session.closed || gone() || signal?.aborted === true) {
+          return
+        }
+        const ended = this.#closed || this.session.closed, stopped = ended ? null : rests()
+        if (ended || gone() || stopped !== null || signal?.aborted === true) {
           remove()
-          reject(this.#closed || this.session.closed ? new Error('SESSION_CLOSED') : gone() ? this.#goneError() : new Error('ABORTED'))
+          reject(ended ? new Error('SESSION_CLOSED') : gone() ? this.#goneError()
+            : stopped !== null ? Object.assign(new Error(stopped.message), { code: 'FOLD_INTERRUPTED', interruption: stopped }) : new Error('ABORTED'))
         }
       }
-      waiters.add(check)
+      waiters.set(check, first.domain)
       signal?.addEventListener('abort', check, { once: true })
-      if (gone()) check()
+      if (gone() || rests() !== null) check()
       else if (waiters === this.#settleWaiters) this.#kick(0)
     })
   }
@@ -4070,7 +4140,7 @@ export class LogApplicationSession {
         const ack = await this.ackOutbox()
         acked += ack.acked
       }
-      const plan = hasPendingOutbox(this, { ack: wantAck })
+      const plan = hasPendingOutbox(this)
       const remainingOpen = wantAck
         ? this.session.domains.some(d => (this.session.settledEngine(d.domain)?.outboxRows().size ?? 0) > 0)
         : false
@@ -4702,7 +4772,7 @@ export class LogApplicationSession {
       .then(answer => {
         // The service answered: its checkpoints were tried, the held domains read on from it
         this.#serviceAnswered = true
-        if (this.#serviceWaitTimer !== null) { clearTimeout(this.#serviceWaitTimer); this.#serviceWaitTimer = null }
+        this.#due.drop('service')
         return answer
       }, (error: unknown) => {
         // The service did not answer: linked peers may offer the checkpoints
@@ -4720,7 +4790,6 @@ export class LogApplicationSession {
   #serviceAnswered = false
   /** The service did not answer within `checkpoints.serviceWaitMs` of open. */
   #serviceWaitOver = false
-  #serviceWaitTimer: ReturnType<typeof setTimeout> | null = null
   #peerRun: Promise<void> | null = null
   #peerAgain = false
   /** Checkpoints peers offered, by domain, kept for a retry once the authority reaches their cuts (their nodes are in the CAS). */
@@ -4736,14 +4805,11 @@ export class LogApplicationSession {
    */
   #watchPeerCheckpoints(): void {
     if (this.#checkpointTrust === 'none' || !this.session.peerDomains().some(spec => this.session.heldForCheckpoint(spec.domain))) return
-    const timer = setTimeout(() => {
-      this.#serviceWaitTimer = null
+    this.#due.in('service', this.#checkpointServiceWaitMs, () => {
       if (this.#serviceAnswered) return
       this.#serviceWaitOver = true
       this.#startFromPeers()
-    }, this.#checkpointServiceWaitMs)
-    ;(timer as { unref?: () => void }).unref?.()
-    this.#serviceWaitTimer = timer
+    })
     const offs = [
       this.session.onPeerSource(() => this.#startFromPeers()),
       // A key a link brought makes a held private domain readable
@@ -4751,10 +4817,7 @@ export class LogApplicationSession {
       this.session.onPeerFacts(event => { if (event.domain === AUTHORITY_DOMAIN && this.#peerWaitsForAuthority) this.#startFromPeers() }),
       this.session.onEvidence(domains => { if (domains.includes(AUTHORITY_DOMAIN) && this.#peerWaitsForAuthority) this.#startFromPeers() }),
     ]
-    this.signal.addEventListener('abort', () => {
-      for (const off of offs) off()
-      if (this.#serviceWaitTimer !== null) clearTimeout(this.#serviceWaitTimer)
-    }, { once: true })
+    this.signal.addEventListener('abort', () => { for (const off of offs) off() }, { once: true })
   }
 
   /** Held domains this device reads now that hold nothing yet. */
@@ -4877,12 +4940,7 @@ export class LogApplicationSession {
     for (const d of res.installed) {
       this.checkpointNotes.delete(d)
       const base = this.session.checkpointBaseOf(d)
-      if (base !== undefined) {
-        this.#checkpointedAt.set(d, base.entryCount)
-        this.#checkpointCovers.set(d, base.entryCount)
-        this.#checkpointThrough.set(d, base.throughMs)
-        this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
-      }
+      if (base !== undefined) this.#noteCheckpoint(d, { throughMs: base.throughMs, covers: base.entryCount, settled: base.entryCount, withdrawn: base.withdrawn, atMs: this.#clock() })
     }
     return res
   }
@@ -5296,6 +5354,7 @@ export class LogApplicationSession {
 
   /** Somebody asks for the log now, whatever the last answers were. */
   async #askAnew(): Promise<void> {
+    this.session.mayLack()
     this.#sharedKeys = null
     await this.session.flushDeferredFolds()
     this.#hostGone = false
@@ -5485,25 +5544,15 @@ export class LogApplicationSession {
   /** The first answer of the service is still to come and will bring what the log says; a service that gives none is waited for no longer. */
   get #awaitsBoot(): boolean { return this.#needsBoot && this.#silentSinceMs === null }
 
-  #keyLook: ReturnType<typeof setTimeout> | null = null
-  #keyLookAt = Number.POSITIVE_INFINITY
-
   /** After `delayMs` (or sooner, if a look is due sooner): do what this device has to do about keys by then. */
   #lookAgain(delayMs: number): void {
-    const at = Date.now() + delayMs
-    if (this.#closed || at >= this.#keyLookAt) return
-    if (this.#keyLook !== null) clearTimeout(this.#keyLook)
-    this.#keyLookAt = at
-    this.#keyLook = setTimeout(() => {
-      this.#keyLook = null
-      this.#keyLookAt = Number.POSITIVE_INFINITY
+    this.#due.in('keys', delayMs, () => {
       void this.#keysDue().then(due => {
         if (due === null) return
         if (due > Date.now()) this.#lookAgain(due - Date.now())
         else if (this.#pushed || this.#intervalMs > 0) this.#moved()
       }).catch(() => {})
-    }, delayMs)
-    ;(this.#keyLook as { unref?: () => void }).unref?.()
+    })
   }
 
   /** Look again when the next turn of this device comes for what it left to others when it looked, at `lookedMs`. That can be over by now. */
@@ -5607,7 +5656,7 @@ export class LogApplicationSession {
 
   get status(): LogApplicationStatus {
     const missingKeys = this.#missingKeys()
-    const outboxPlan = this.#closed ? null : hasPendingOutbox(this, this.#outboxCourier ?? undefined)
+    const outboxPlan = this.#closed ? null : hasPendingOutbox(this)
     return {
       phase: this.#closed ? 'closed' : 'ready',
       database: 'ready',
@@ -5674,6 +5723,7 @@ export class LogApplicationSession {
   #emitStatus(): void {
     const status = this.status
     for (const l of this.#statusListeners) l(status)
+    for (const w of [...this.#foldWaiters.keys()]) w()
     // Who may signal and who is a reader follow the authority this sync may have advanced
     const authority = (this.session.authority?.size ?? 0) + this.session.signedInGuestsVersion
     if (authority !== this.#authoritySeen) {
@@ -5712,7 +5762,7 @@ export class LogApplicationSession {
     if (this.#paused || this.#closed) return
     this.#paused = true
     this.session.setOnline(false)
-    if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null }
+    this.#due.drop('sync')
     this.#signalEngine?.setPaused(true)
     // Ends the open signal stream (or its retry wait); the loop does not start again while paused
     this.#signalWatchStop?.abort()
@@ -5846,10 +5896,7 @@ export class LogApplicationSession {
       this.#syncAgain = true
       return this.#syncing
     }
-    if (this.#timer !== null) {
-      clearTimeout(this.#timer)
-      this.#timer = null
-    }
+    this.#due.drop('sync')
     const boot = this.#needsBoot || this.#checkpointDue()
     this.#bootCycleRunning = boot && this.#needsBoot
     let end!: () => void
@@ -5873,6 +5920,7 @@ export class LogApplicationSession {
         // must not hold up who waits. Share one timer
         // across callers and stop when the last one settles.
         const delay = Math.min(5_000, this.#quietMs()! + 50)
+        this.session.mayLack(this.#settleWaiters.values())
         this.#kick(this.#intervalMs > 0 && !this.#pushed ? Math.min(delay, this.#intervalMs) : delay)
       } else if (this.#intervalMs > 0 && !this.#pushed) {
         this.#kick(this.#fallbackDelay())
@@ -5892,8 +5940,6 @@ export class LogApplicationSession {
     return this.#syncing
   }
 
-  #voteTimer: ReturnType<typeof setTimeout> | null = null
-  #voteTimerAt = Number.POSITIVE_INFINITY
   /** Consecutive wakes that found the vote already overdue (backs the timer off). */
   #voteOverdue = 0
 
@@ -5912,9 +5958,7 @@ export class LogApplicationSession {
   #scheduleVoteDue(): void {
     const due = this.session.signsFinality ? this.session.nextVoteDueAt() : null
     if (due === null) {
-      if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
-      this.#voteTimer = null
-      this.#voteTimerAt = Number.POSITIVE_INFINITY
+      this.#due.drop('votes')
       this.#voteOverdue = 0
       return
     }
@@ -5922,16 +5966,7 @@ export class LogApplicationSession {
     const delay = wait > 0
       ? (this.#voteOverdue = 0, wait + 50)
       : backoffMs(Math.min(this.#voteOverdue++, 6), { baseMs: 1_000, maxMs: 60_000, jitter: 0 })
-    const at = Date.now() + delay
-    if (this.#voteTimer !== null && this.#voteTimerAt <= at) return
-    if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
-    this.#voteTimerAt = at
-    this.#voteTimer = setTimeout(() => {
-      this.#voteTimer = null
-      this.#voteTimerAt = Number.POSITIVE_INFINITY
-      void this.#giveVotes()
-    }, Math.min(2_147_483_647, delay))
-    ;(this.#voteTimer as { unref?: () => void }).unref?.()
+    this.#due.in('votes', delay, () => { void this.#giveVotes() })
   }
 
   /** Give the votes that are due now. A device that the service tells of every change has nothing to ask it before: the votes go out by themselves. Any other syncs, which gives them too. */
@@ -5972,15 +6007,11 @@ export class LogApplicationSession {
     const owed = this.session.owedCertificate(domain)
     if (this.#closed || owed === null || this.#given.get(domain) === owed.head) return
     this.#given.set(domain, owed.head)
-    const timer = setTimeout(() => {
+    this.#due.in(`batch ${owed.head}`, Math.min(owed.member, 10) * 100, () => {
       // The sync under way may give it
       void (this.#syncing ?? Promise.resolve()).then(() => { if (!this.#closed && this.session.owedCertificate(domain) !== null) this.#kick(0) }, () => undefined)
-    }, Math.min(owed.member, 10) * 100)
-    ;(timer as { unref?: () => void }).unref?.()
+    })
   }
-
-  #checkpointTimer: ReturnType<typeof setTimeout> | null = null
-  #checkpointTimerAt = Number.POSITIVE_INFINITY
 
   /**
    * A checkpoint this owner or admin device owes but `minIntervalMs` held back, or that waits for the domain to
@@ -5993,22 +6024,12 @@ export class LogApplicationSession {
     if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.session.online && this.#signsStates() && this.approvalScope !== 'every') {
       const nowMs = (this.#openOptions.now ?? Date.now)()
       for (const domain of [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]) {
-        const lastTime = this.#checkpointTime.get(domain), spaced = lastTime === undefined ? 0 : lastTime + this.#checkpointMinIntervalMs - nowMs
-        const wait = this.#checkpointOwed(domain) !== null ? spaced : Math.max(spaced, this.#quietIn(domain) ?? Number.POSITIVE_INFINITY)
+        const owed = this.#checkpointOwed(domain), spaced = this.#lastCheckpoint(domain).atMs + this.#checkpointSpacing(owed) - nowMs
+        const wait = owed !== null ? spaced : Math.max(spaced, this.#quietIn(domain) ?? Number.POSITIVE_INFINITY)
         if (wait > 0) delay = Math.min(delay, wait + 50)
       }
     }
-    if (!Number.isFinite(delay)) return
-    const at = Date.now() + delay
-    if (this.#checkpointTimer !== null && this.#checkpointTimerAt <= at) return
-    if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
-    this.#checkpointTimerAt = at
-    this.#checkpointTimer = setTimeout(() => {
-      this.#checkpointTimer = null
-      this.#checkpointTimerAt = Number.POSITIVE_INFINITY
-      this.#kick(0)
-    }, Math.min(2_147_483_647, delay))
-    ;(this.#checkpointTimer as { unref?: () => void }).unref?.()
+    if (Number.isFinite(delay)) this.#due.in('checkpoint', delay, () => { this.#kick(0) })
   }
 
   /** How soon the log's voters answer whoever waits for an entry (null: nothing here is ever final). */
@@ -6076,6 +6097,11 @@ export class LogApplicationSession {
   }
 
   readonly #clock: () => number
+
+  /** When this device last asked the service for all domains. */
+  #lookedAt = Number.NEGATIVE_INFINITY
+  /** When its stream last brought something. */
+  #heardAt = Number.NEGATIVE_INFINITY
 
   /** The service said the log is gone (`LogApplicationStatus.hostGone`): nothing is asked until someone asks. */
   #hostGone = false
@@ -6187,6 +6213,7 @@ export class LogApplicationSession {
   /** The page or its user asks for the service: also one that said the log is gone is asked again. */
   #asked(): void {
     this.#hostGone = false
+    this.session.mayLack()
     this.#moved()
   }
 
@@ -6195,9 +6222,9 @@ export class LogApplicationSession {
     this.#syncError = err instanceof Error ? err.message : String(err)
     if (!/^LOG_GONE\b/u.test(this.#syncError)) return
     this.#hostGone = true
-    if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null }
+    this.#due.drop('sync')
     this.#signalWatchStop?.abort()
-    for (const w of [...this.#settleWaiters]) w()
+    for (const w of [...this.#settleWaiters.keys()]) w()
   }
 
   /** What a wait for the service ends with once the log is gone: the service's own words. */
@@ -6213,13 +6240,12 @@ export class LogApplicationSession {
   }
 
   readonly #visibilityChanged = (): void => {
-    if (this.#visibilityDocument?.visibilityState === 'visible') { this.#moved(); this.#signalRetryNow?.() }
+    if (this.#visibilityDocument?.visibilityState === 'visible') { this.session.mayLack(); this.#moved(); this.#signalRetryNow?.() }
     else {
       // A hidden page may be ended at any moment
       void this.session.showVotes().catch(() => undefined)
-      if (!this.#pushed && !this.#waiting() && this.#timer !== null) {
-        clearTimeout(this.#timer)
-        this.#timer = null
+      if (!this.#pushed && !this.#waiting() && this.#due.has('sync')) {
+        this.#due.drop('sync')
         this.#kick(this.#fallbackDelay())
       }
     }
@@ -6238,7 +6264,11 @@ export class LogApplicationSession {
    * cycle for catch-up, key changes and settlement. Only new writes wake a
    * second batch, so a failed submission cannot spin on its own. */
   #publicationDue(): void {
-    this.#asked()
+    this.#hostGone = false
+    this.#moved()
+    const from = Date.now(), stream = this.#signalWatchStop
+    // Another stream finds out what this one kept back. A voter mustn't close a time over it
+    if (this.#pushed) this.#due.in('own notice', OWN_NOTICE_MS, () => { if (this.#heardAt < from && this.session.pendingCount === 0) stream?.abort() })
     if (this.#syncing === null || this.#closed || this.#paused || !this.#wantOnline || this.#needsBoot || this.#retryAt > Date.now()) return
     if (this.#foregroundPush !== null) {
       this.#pushAgain = true
@@ -6267,12 +6297,9 @@ export class LogApplicationSession {
       if (delayMs === 0) this.#syncAgain = true
       return
     }
-    if (this.#timer !== null) {
-      if (delayMs > 0) return
-      clearTimeout(this.#timer)
-    }
-    this.#timer = setTimeout(() => {
-      this.#timer = null
+    if (delayMs > 0 && this.#due.has('sync')) return
+    this.#due.drop('sync')
+    this.#due.in('sync', Math.max(delayMs, this.#retryAt - Date.now()), () => {
       // Only a routine poll may yield. Pushes, reconnects, unsent writes,
       // explicit sync and settlement deadlines must keep making progress.
       if (delayMs > 0 && this.session.foregroundBusy && !this.#waiting() && !this.#settleWaiters.size) {
@@ -6280,27 +6307,27 @@ export class LogApplicationSession {
         if (Date.now() - since < 250) { this.#kick(25, since); return }
       }
       void this.#cycle()
-    }, Math.min(2_147_483_647, Math.max(delayMs, this.#retryAt - Date.now())))
+    }, { awaited: true })
   }
 
-  #checkTimer: ReturnType<typeof setTimeout> | null = null
+  #checking = false
   /** Whether it was looked once whether the device has room for the history (`LogSession.makeRoom`). */
   #roomMade = false
 
   /** Check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
   #checkSoon(): void {
     const { checkAfterMs = CHECK_AFTER_MS } = this.#openOptions.checkpoints ?? {}
-    if (this.#checkTimer !== null || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0)) return
+    if (this.#checking || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0)) return
     const check = async (): Promise<void> => {
       if (this.#closed) return
       this.#roomMade = true
       await this.session.makeRoom()
       if (this.session.online) await this.session.checkBases()
     }
-    this.#checkTimer = setTimeout(() => {
-      void check().catch(() => undefined).finally(() => { this.#checkTimer = null; if (!this.#closed) this.#emitStatus() })
-    }, checkAfterMs)
-    ;(this.#checkTimer as { unref?: () => void }).unref?.()
+    this.#checking = true
+    this.#due.in('check', checkAfterMs, () => {
+      void check().catch(() => undefined).finally(() => { this.#checking = false; if (!this.#closed) this.#emitStatus() })
+    })
   }
 
   async #runSync(boot: boolean): Promise<void> {
@@ -6340,14 +6367,16 @@ export class LogApplicationSession {
       }
       const waited = this.#waitingFor()
       await this.#hearFirst()
-      let res = await this.session.syncWithHost(afterBoot)
+      // The stream tells of every change. But a connection can be dead without anybody noticing: now and then all is looked at
+      if (asked || !this.#pushed || Date.now() - this.#lookedAt >= CHANGE_SYNC_LINKED_MS) { this.session.mayLack(); this.#lookedAt = Date.now() }
+      let res = await this.session.syncWithHost(afterBoot, { told: true })
       if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there. So with those that lack content
       const behind = [...new Set([...this.session.prunedBehind(), ...this.session.domains.flatMap(({ domain }) => this.session.lacksContent(domain) ? [domain] : [])])]
       if (behind.length > 0 && this.#checkpointTrust !== 'none') {
         const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set(behind)) })
-        res = await this.session.syncWithHost(response)
+        res = await this.session.syncWithHost(response, { told: true })
       }
       this.session.settlingOnly(new Set(behind))
       this.#reading?.end()
@@ -6414,7 +6443,7 @@ export class LogApplicationSession {
       // What this pass brought and left for a later turn (what failed keeps the timer, `#waiting`)
       if (inTurnOnly) this.#lookLater(lookedMs)
       if (answered) this.#heardAll()
-      for (const w of [...this.#settleWaiters]) w()
+      for (const w of [...this.#settleWaiters.keys()]) w()
       this.#hearSoon()
       this.#emitStatus()
     }
@@ -6531,7 +6560,7 @@ export class LogApplicationSession {
       } else {
         this.#scheduleVoteDue()
         this.#scheduleCheckpointDue()
-        if (this.#intervalMs > 0 && !this.#pushed && this.#syncing === null && this.#timer === null) {
+        if (this.#intervalMs > 0 && !this.#pushed && this.#syncing === null && !this.#due.has('sync')) {
           this.#kick(this.#fallbackDelay())
         }
       }
@@ -6657,12 +6686,8 @@ export class LogApplicationSession {
       else this.pictureGaps.delete(d)
       const picture = bundle.picture === null ? undefined : await this.#putCheckpointPart(d, encodePicture(bundle.picture), PICTURE_MEDIA_TYPE)
       const published = await this.session.publishCheckpoint(bundle, { ...await this.#keepBundle(d, encodeCheckpointBundle(bundle)), ...(isAuthority ? {} : checkpointPartsOf(bundle)) }, picture)
-      this.#checkpointedAt.set(d, bundle.count)
-      this.#checkpointCovers.set(d, bundle.count)
-      this.#checkpointedWithdrawn.set(d, bundle.base.withdrawn)
-      this.#checkpointThrough.set(d, bundle.base.throughMs)
-      if (bundle.base.height !== undefined) this.#checkpointedHeight.set(d, bundle.base.height)
-      this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
+      const { throughMs, withdrawn, height } = bundle.base
+      this.#noteCheckpoint(d, { throughMs, covers: bundle.count, settled: bundle.count, withdrawn, ...(height === undefined ? {} : { height }), atMs: this.#clock() })
       // Null: it waits for the votes of other signers
       if (published !== null) out.push(published)
     }
@@ -6682,44 +6707,40 @@ export class LogApplicationSession {
     return (await this.#contentStore()).put(part, { mediaType, ...(group === 'public' ? { visibility: 'public' } : { visibility: 'private', group, deduplicate: true }) })
   }
 
-  /** How many withdrawn facts each domain's last published checkpoint left out. */
-  readonly #checkpointedWithdrawn = new Map<string, number>()
-  /** The height each ordered domain's last published checkpoint stands at. */
-  readonly #checkpointedHeight = new Map<string, number>()
-
   /** The newest checkpoint of `domain` a reader can start from, by its cut, as far as this device knows (-Infinity: none). */
   #checkpointCut(domain: string): number {
     const offered = this.session.lastBootResponse?.bestCheckpoints[domain]
-    return Math.max(this.#checkpointThrough.get(domain) ?? this.session.checkpointBaseOf(domain)?.throughMs ?? Number.NEGATIVE_INFINITY,
-      offered?.bundle !== undefined ? offered.throughMs : Number.NEGATIVE_INFINITY)
+    return Math.max(this.#lastCheckpoint(domain).throughMs, offered?.bundle !== undefined ? offered.throughMs : Number.NEGATIVE_INFINITY)
   }
 
   /**
    * Why a checkpoint of `domain` is owed, or null: `facts` when `publishEvery` settled past the last
-   * one, `votes` when only enough votes did.
+   * one, `runs` when those of fewer computed enough, `votes` when only enough votes did.
    */
   #checkpointOwed(domain: string): CheckpointOwed | null {
     const tip = this.session.finality(domain)
     if (tip.finalThroughMs === null || tip.sequence?.height === 0) return null
     if (this.session.owesStart(domain)) return { by: 'facts', atOnce: false }
+    const last = this.#lastCheckpoint(domain)
     // After a withdrawal at once: readers that started from a checkpoint wait for one without it
-    if (this.#withdrawn(domain) > (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0)) {
+    if (this.#withdrawn(domain) > last.withdrawn) {
       return this.session.checkpointStale(domain) ? null : { by: 'facts', atOnce: true }
     }
     // And after content was hidden: a new reader goes on from one past it
-    if (this.session.hiddenPast(domain, this.#checkpointedHeight.get(domain) ?? 0, this.#checkpointCut(domain))) return { by: 'facts', atOnce: true }
+    if (this.session.hiddenPast(domain, last.height, this.#checkpointCut(domain))) return { by: 'facts', atOnce: true }
     const tail = this.#settledPast(domain)
+    if (tail < this.#checkpointEvery && this.session.tailFuel(domain, tail) >= CHECKPOINT_TAIL_FUEL) return { by: 'runs', atOnce: false }
     if (tail >= this.#checkpointEvery) return { by: 'facts', atOnce: tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery }
     if (this.#quietIn(domain) === 0) return { by: 'facts', atOnce: this.#newReader }
     const limit = domain === AUTHORITY_DOMAIN ? AUTHORITY_CHECKPOINT_VOTES : CHECKPOINT_VOTES
     const cut = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs
-    const from = Math.max(this.#checkpointCut(domain), this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY)
+    const from = Math.max(this.#checkpointCut(domain), last.triedMs)
     return this.session.votesBehindCut(domain, from, cut, limit) >= limit ? { by: 'votes', atOnce: false } : null
   }
 
   /** How many entries of `domain` settled past its last checkpoint, as far as this device knows. */
   #settledPast(domain: string): number {
-    return this.session.finality(domain).finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
+    return this.session.finality(domain).finalCount - this.#lastCheckpoint(domain).settled
   }
 
   /** How long until what settled past `domain`'s last checkpoint is published, for nothing more settles in the log (`quietMs`); null when nothing did. */
@@ -6764,8 +6785,7 @@ export class LogApplicationSession {
     if (latest?.bundle === undefined || latest.throughMs <= this.#checkpointCut(domain)) return false
     const first = domain === AUTHORITY_DOMAIN ? null : this.session.firstFactAfter(domain, latest.throughMs)
     if (domain === AUTHORITY_DOMAIN ? latest.throughMs < from : first !== null && first <= from) return false
-    this.#checkpointThrough.set(domain, latest.throughMs)
-    this.#checkpointedAt.set(domain, this.session.finality(domain).finalCount)
+    this.#noteCheckpoint(domain, { throughMs: latest.throughMs, settled: this.session.finality(domain).finalCount })
     return true
   }
 
@@ -6794,7 +6814,6 @@ export class LogApplicationSession {
     return { throughMs, domain: held }
   }
 
-  #rightsTimer: ReturnType<typeof setTimeout> | null = null
   /** Whatever goes by this log's rights hears of a change as soon as it is final: enough of its signers sign that state (`LogSession.signRights`), and the others only if those don't. */
   async #signRights(): Promise<void> {
     // What it took from somebody it says early. The word of one who signs counts so by itself, where it takes more
@@ -6804,13 +6823,10 @@ export class LogApplicationSession {
     }
     const { need } = this.session.authority!.latest().registers.signerLists.get('roots')!, turn = Math.max(0, this.#stateSigners().indexOf(this.id) + 1 - need)
     const left = await this.session.signRights(Math.min(turn, MAX_RIGHTS_TURNS) * RIGHTS_TURN_MS).catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-signed'); return null })
-    if (left === null || this.#rightsTimer !== null) return
-    this.#rightsTimer = setTimeout(() => { this.#rightsTimer = null; void this.#cycle() }, left + 1)
-    ;(this.#rightsTimer as { unref?: () => void }).unref?.()
+    if (left !== null) this.#due.in('rights', left + 1, () => { void this.#cycle() })
   }
 
   readonly #beside = new Map<LogApplicationSession, { readonly stop: () => void; heard: readonly unknown[] }>()
-  #hearTimer: { readonly id: ReturnType<typeof setTimeout>; readonly due: number } | null = null
 
   /**
    * Go by `there` from now on while both are open here: this log goes by its authority (`source`), and hears from this device who
@@ -6827,15 +6843,9 @@ export class LogApplicationSession {
   }
 
   #hearSoon(afterMs = 0): void {
-    const due = performance.now() + afterMs + Math.random() * HEAR_SPREAD_MS
-    if (this.#beside.size === 0 || this.#closed || (this.#hearTimer !== null && this.#hearTimer.due <= due)) return
-    if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
-    const id = setTimeout(() => {
-      this.#hearTimer = null
+    if (this.#beside.size > 0) this.#due.in('hear', afterMs + Math.random() * HEAR_SPREAD_MS, () => {
       void this.#hearNow().catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-heard') })
-    }, due - performance.now())
-    ;(id as { unref?: () => void }).unref?.()
-    this.#hearTimer = { id, due }
+    })
   }
 
   /**
@@ -6869,44 +6879,32 @@ export class LogApplicationSession {
     // Last: who lost a right is never kept waiting by a release that can't be fetched
     for (const there of this.#beside.keys()) {
       await this.#hearReleases(there)
-      if (!this.#closed && !there.#closed && this.#outboxCourier !== null) {
+      if (!this.#closed && !there.#closed && this.#outboxCourier) {
         const { ackCrossLogOutbox, deliverCrossLogOutbox } = await import('./outbox-courier.js')
         const res = await deliverCrossLogOutbox(there, this).catch(() => ({ delivered: 0, batches: 0 }))
         if (res.delivered > 0) this.#hearSoon()
-        if (this.#outboxCourier.ack !== false) {
-          await ackCrossLogOutbox(there, this).catch(() => ({ acked: 0 }))
-        }
+        await ackCrossLogOutbox(there, this).catch(() => ({ acked: 0 }))
       }
     }
   }
 
   /** Schedule stampede-free intra-log outbox delivery & lazy GC ack (0 work when `out` is empty). */
   #scheduleOutbox(): void {
-    if (this.#closed || this.#outboxCourier === null || this.#outboxRunning) return
-    const plan = hasPendingOutbox(this, this.#outboxCourier)
+    if (this.#closed || !this.#outboxCourier || this.#outboxRunning) return
+    const plan = hasPendingOutbox(this)
     if (!plan.ownDue && plan.otherDelayMs === null && !plan.ackDue) return
-    const delayMs = plan.ownDue ? 0 : (plan.otherDelayMs ?? 150)
-    const due = performance.now() + delayMs
-    if (this.#outboxTimer !== null && this.#outboxDueAt <= due) return
-    if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)
-    this.#outboxDueAt = due
-    this.#outboxTimer = setTimeout(() => {
-      this.#outboxTimer = null
-      this.#outboxDueAt = Number.POSITIVE_INFINITY
-      void this.#runOutboxPass()
-    }, delayMs)
-    ;(this.#outboxTimer as { unref?: () => void }).unref?.()
+    this.#due.in('outbox', plan.ownDue ? 0 : (plan.otherDelayMs ?? 150), () => { void this.#runOutboxPass() })
   }
 
   async #runOutboxPass(): Promise<void> {
-    if (this.#closed || this.#outboxCourier === null || this.#outboxRunning) return
+    if (this.#closed || !this.#outboxCourier || this.#outboxRunning) return
     this.#outboxRunning = true
     const prevErr = this.#lastOutboxError
     try {
-      const plan = hasPendingOutbox(this, this.#outboxCourier)
+      const plan = hasPendingOutbox(this)
       if (plan.ownDue) await this.deliverOutbox({ onlyOwn: true })
       else if (plan.otherDelayMs !== null) await this.deliverOutbox()
-      if (plan.ackDue && this.#outboxCourier.ack !== false) await this.ackOutbox()
+      if (plan.ackDue) await this.ackOutbox()
       this.#lastOutboxError = null
     } catch (err) {
       this.#lastOutboxError = err instanceof Error ? err.message : String(err)
@@ -6957,7 +6955,7 @@ export class LogApplicationSession {
     // Enough authority facts to be worth a checkpoint of each domain that holds it back
     for (const _ of owed?.by === 'facts' ? this.session.domains : []) {
       const { domain } = this.#authorityCut()
-      if (domain === null || (this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY) >= (this.session.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY)) break
+      if (domain === null || this.#lastCheckpoint(domain).triedMs >= (this.session.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY)) break
       await this.#tryCheckpoint(domain)
     }
     if (this.#authorityCut().throughMs > this.#checkpointCut(AUTHORITY_DOMAIN)) await this.#tryCheckpoint(AUTHORITY_DOMAIN)
@@ -6965,17 +6963,20 @@ export class LogApplicationSession {
   }
 
   #checkpointDueNow(domain: string): CheckpointOwed | null {
-    const owed = this.#checkpointOwed(domain), lastTime = this.#checkpointTime.get(domain)
-    return owed !== null && !owed.atOnce && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
-      (this.#openOptions.now ?? Date.now)() - lastTime < this.#checkpointMinIntervalMs ? null : owed
+    const owed = this.#checkpointOwed(domain)
+    return owed !== null && !owed.atOnce && this.#clock() - this.#lastCheckpoint(domain).atMs < this.#checkpointSpacing(owed) ? null : owed
+  }
+
+  #checkpointSpacing(owed: CheckpointOwed | null): number {
+    return owed?.by === 'runs' ? Math.max(this.#checkpointMinIntervalMs, CHECKPOINT_RUNS_MS) : this.#checkpointMinIntervalMs
   }
 
   async #tryCheckpoint(domain: string): Promise<void> {
     const tip = this.session.finality(domain)
     if (tip.finalThroughMs === null) return
-    this.#checkpointTried.set(domain, domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs)
+    this.#noteCheckpoint(domain, { triedMs: domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs })
     try {
-      if (this.#withdrawn(domain) <= (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0) && await this.#publishedElsewhere(domain)) return
+      if (this.#withdrawn(domain) <= this.#lastCheckpoint(domain).withdrawn && await this.#publishedElsewhere(domain)) return
       // Nothing to publish yet: asked again after as long a quiet
       if ((await this.publishCheckpoint(domain)).length === 0) this.#settledSince = { ...this.#settledSince, atMs: this.#clock() }
       this.checkpointNotes.delete(domain)
@@ -6983,7 +6984,7 @@ export class LogApplicationSession {
       // A checkpoint is an optimization for readers: a failed one never fails the sync
       this.#noteRetryAfter(err)
       this.checkpointNotes.set(domain, err instanceof Error ? err.message : String(err))
-      this.#checkpointedAt.set(domain, tip.finalCount)
+      this.#noteCheckpoint(domain, { settled: tip.finalCount })
     }
   }
 
@@ -7018,6 +7019,7 @@ export class LogApplicationSession {
       open: (topic, body) => app.#openSignal(topic, body),
       relay: (frame, to) => app.#relayFrame(frame, to),
       wakeRelay: () => app.#startSignalLoop(),
+      claimsAsked: () => { app.session.claimsAsked() },
       affinityTopics: () => app.session.interests.joined(),
     }, {
       ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
@@ -7143,14 +7145,14 @@ export class LogApplicationSession {
     this.#pushed = pushed
     if (!this.#closed) this.#emitStatus()
     // Connected: catch up on what settled before the stream opened. Dropped: resume the timer.
-    if (pushed) this.#kick(0)
-    else if (this.#intervalMs > 0 && this.#syncing === null && this.#timer === null) this.#kick(this.#fallbackDelay())
+    if (pushed) { this.session.mayLack(); this.#kick(0) }
+    else if (this.#intervalMs > 0 && this.#syncing === null && !this.#due.has('sync')) this.#kick(this.#fallbackDelay())
   }
 
-  /** When the earliest change notice not yet acted on arrived (a member with links), and its check. */
-  #changeHeardAt: number | null = null
   /** What the notices heard since then name (`null`: one could not name them all). */
   #changeNamed: [string | null, string][] | null = []
+  /** The domains they are about (`null`: one didn't say). */
+  #changeAbout: Set<string> | null = new Set()
   /** A notice since the grace began said the service stored votes, and how many this session held then. */
   #changeVotes: number | null = null
   /** When the last (or next planned) change sync of a member with links is due (opening syncs). */
@@ -7165,7 +7167,7 @@ export class LogApplicationSession {
       // It may say nothing else
       if (noticeTags(notice)?.length === 0 && notice.votes !== true && notice.lockboxes === undefined) return
     }
-    const named = noticeTags(notice)
+    const named = noticeTags(notice), about = noticeDomains(notice)
     if (isRecordLike(notice) && Array.isArray(notice.asked)) for (const one of notice.asked as unknown[]) {
       if (Array.isArray(one) && typeof one[0] === 'string' && Number.isSafeInteger(one[1])) this.session.heardAsk(one[0], one[1] as number, null)
     }
@@ -7173,30 +7175,31 @@ export class LogApplicationSession {
       if (this.#stored.size > KEYS_STORED_MAX) this.#stored.clear()
       for (const tag of notice.lockboxes) this.#stored.add(tag)
     }
-    if ((this.#mesh?.list().length ?? 0) === 0) { this.#heardUnlinked(notice, named); return }
+    if ((this.#mesh?.list().length ?? 0) === 0) { this.#heardUnlinked(notice, named, about); return }
     // Lockboxes are on the service alone: a member that lacks a key fetches them now
-    if (this.#bringsKeys(notice)) { this.#moved(); return }
+    if (this.#bringsKeys(notice)) { this.session.mayLack(about ?? undefined); this.#moved(); return }
+    if (about === null) this.#changeAbout = null
+    else for (const domain of about) this.#changeAbout?.add(domain)
     if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
     else this.#changeNamed.push(...named)
     if (isRecordLike(notice) && notice.votes === true && this.#changeVotes === null) this.#changeVotes = this.session.votesTaken
-    if (this.#changeHeardAt !== null) return
-    this.#changeHeardAt = Date.now()
-    const check = setTimeout(() => {
-      this.#changeHeardAt = null
-      const entries = this.#changeNamed
+    if (this.#due.has('change')) return
+    this.#due.in('change', this.session.signsFinality ? CHANGE_VOTER_GRACE_MS : CHANGE_LINK_GRACE_MS, () => {
+      const entries = this.#changeNamed, domains = this.#changeAbout ?? undefined
       this.#changeNamed = []
+      this.#changeAbout = new Set()
       const votesBefore = this.#changeVotes
       this.#changeVotes = null
       if (this.#closed) return
       // The service stored votes and no link brought one since: links carry only votes a
       // member pulled, so with every linked member waiting none would come (finality would stall)
-      if (votesBefore !== null && this.session.votesTaken === votesBefore) { this.#moved(); return }
+      const lacks = entries === null ? null : entries.filter(([, tag]) => !this.session.holdsTag(tag)), votes = votesBefore !== null && this.session.votesTaken === votesBefore
+      if (votes || lacks?.length !== 0) this.session.mayLack(domains)
       // Anything named that no link brought (or a notice that could not say) is fetched now
       // (a domain this member cannot read is not fetched by a sync either)
-      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))) { this.#moved(); return }
+      if (votes || (lacks?.some(([domain]) => domain === null || this.#takes(domain)) ?? true)) { this.#moved(); return }
       this.#movedLater()
-    }, this.session.signsFinality ? CHANGE_VOTER_GRACE_MS : CHANGE_LINK_GRACE_MS)
-    ;(check as { unref?: () => void }).unref?.()
+    })
   }
 
   /** Whether the service stored a lockbox this device may wait for, for a group's key or its person's secrets (or more than its notice names). */
@@ -7208,10 +7211,10 @@ export class LogApplicationSession {
     return this.session.seatSecrets.waits || this.#missingKeys().some(k => !noticeTagList(lockboxes) || lockboxes.includes(lockboxTag(this.logId, { ...k, recipientHex: this.id })))
   }
 
-  /** Whether this device owes the log something nobody waits for: a checkpoint, or claims for steps it executed. */
+  /** Whether this device owes the log a checkpoint, which nobody waits for. */
   #owesLater(): boolean {
-    return this.session.owesClaims || (this.#checkpointEvery > 0 && this.#signsStates() && this.approvalScope !== 'every' &&
-      [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)].some(d => this.#checkpointDueNow(d) !== null))
+    return this.#checkpointEvery > 0 && this.#signsStates() && this.approvalScope !== 'every' &&
+      [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)].some(d => this.#checkpointDueNow(d) !== null)
   }
 
   /** Sync for what can wait, at most every `CHANGE_SYNC_LINKED_MS`. */
@@ -7229,10 +7232,14 @@ export class LogApplicationSession {
    * while this member lacks a key still syncs at once; one that names an entry this member does
    * not hold once its own submissions under way have ended syncs then.
    */
-  #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null): void {
+  #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null, about: readonly string[] | null): void {
     const flagged = isRecordLike(notice) && (notice.votes === true || this.#bringsKeys(notice))
-    if (flagged || named === null) { this.#moved(); return }
-    const lacking = () => named.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))
+    if (flagged || named === null) { this.session.mayLack(about ?? undefined); this.#moved(); return }
+    const lacking = (): boolean => {
+      const lacks = named.filter(([, tag]) => !this.session.holdsTag(tag))
+      if (lacks.length > 0) this.session.mayLack(about ?? undefined)
+      return lacks.some(([domain]) => domain === null || this.#takes(domain))
+    }
     void Promise.all([this.#syncing, this.session.ownWritesSettled()]).catch(() => undefined).then(() => {
       if (this.#closed) return
       if (lacking()) { this.#moved(); return }
@@ -7291,7 +7298,7 @@ export class LogApplicationSession {
     let delivering: Promise<void> = Promise.resolve()
     const deliver = (signals: readonly RelayedSignal[]) => {
       delivering = delivering.then(async () => {
-        for (const relayed of signals) {
+        for (const relayed of signals) try {
           // The service's notice that the log settled new facts (no participant can send a `$` topic)
           if (relayed.topic === LOG_CHANGED_SIGNAL) {
             const batch = relayed.publicBatch
@@ -7319,6 +7326,11 @@ export class LogApplicationSession {
           }
           // A signed frame: verified whoever relayed it (`relayed.from` is not trusted)
           await this.#signalEngine?.receiveRelayed(relayed.payload)
+        } catch (error) {
+          throwHostFault(error)
+          // One that can't be taken doesn't end the hearing of those after it
+          this.session.mayLack()
+          if (!this.#closed) this.#moved()
         }
       })
     }
@@ -7345,6 +7357,7 @@ export class LogApplicationSession {
           }
           ring = batch.ring
           after = batch.cursor
+          this.#heardAt = Date.now()
           // The first batch answers the stream's signed request: it is open. Back after a drop,
           // this device announces itself again (the others may have let its presence lapse)
           if (!this.#pushed && reached) this.#signalEngine?.presence.announce()
@@ -7456,24 +7469,6 @@ export class LogApplicationSession {
   }
 
   /**
-   * Built-in durable effect delivery supervisor (`createEffectDeliverySupervisor`) backed by this
-   * session's local `BytesStore`.
-   */
-  async createEffectSupervisor(options: {
-    readonly sink: EffectSink
-    readonly dispatchTimeoutMs?: number
-    readonly now?: () => number
-  }): Promise<ReturnType<typeof createEffectDeliverySupervisor>> {
-    return (await import('./effect-delivery.js')).createEffectDeliverySupervisor({
-      store: this.#store,
-      owner: { logId: this.logId, owner: 'application' },
-      sink: options.sink,
-      ...(options.dispatchTimeoutMs !== undefined ? { dispatchTimeoutMs: options.dispatchTimeoutMs } : {}),
-      ...(options.now !== undefined ? { now: options.now } : {}),
-    })
-  }
-
-  /**
    * Open a live branch over this log's real fold engine — local (in-memory, zero host RTT) or
    * shared (a child log participants join via `joinBranch`). Runs the log's real bindings,
    * derivations (`chronolog:derive`), `applyFrom`, and claim policy; nothing touches the parent
@@ -7485,6 +7480,10 @@ export class LogApplicationSession {
       store: this.#store, opened: this.#localBranches, closed: () => this.#closed,
       shared: async (domain, at) => (await sharedBranches()).openSharedBranch(this.#sharedBranchParent(), domain, at),
       checkExpectations: (domain, expects) => this.#checkExpectations(domain, expects),
+      // Nothing on a branch is final
+      view: ({ snapshot, cas, query }, last) => this.#placeView(snapshot, {
+        digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:branch:${last}`, stateRoot: snapshot.stateRoot, evidence: readEvidenceDigest([]),
+      }, { cas, query, finalThroughMs: () => null }),
     })
   }
 
@@ -7524,26 +7523,21 @@ export class LogApplicationSession {
     this.#signalWatchStop?.abort()
     this.#detachAsk?.()
     this.#detachSequence?.()
-    if (this.#timer !== null) clearTimeout(this.#timer)
-    if (this.#keyLook !== null) clearTimeout(this.#keyLook)
-    if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
-    if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
-    if (this.#checkTimer !== null) clearTimeout(this.#checkTimer)
-    if (this.#claimsTimer !== null) clearTimeout(this.#claimsTimer)
-    if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
-    if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
-    if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)
+    this.#due.end()
     this.#sqlJoinCache?.close()
     for (const { stop } of [...this.#beside.values()]) stop()
     // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
     const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)
+    // What it ran is claimed now, not once the time for that has come
+    const claims = await this.session.publishAttestations().catch(() => 0)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
+    if (claims > 0 && this.session.online && !this.#needsBoot && this.#retryAt <= Date.now()) await this.session.publishPending().catch(() => undefined)
     clearTimeout(patience)
     await this.#checkpointRun
     this.#unsubscribe()
     await this.#own.settled()
-    for (const w of [...this.#settleWaiters]) w()
-    for (const w of [...this.#foldWaiters]) w()
+    for (const w of [...this.#settleWaiters.keys()]) w()
+    for (const w of [...this.#foldWaiters.keys()]) w()
     // The log session ends with the page: its writes made durable, its foreign subscriptions ended
     // at their services, and every later call on it refused (`LogSession.close`)
     await this.session.close()

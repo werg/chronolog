@@ -154,7 +154,7 @@ async function run(bytes: Uint8Array, workers?: ProcessWorkers, maxFuel = 100_00
   resetPerfCounters()
   const program = casRef(await cas.put(bytes, [], 'public')), lib = (await putTreeDag(cas, { 'x.so': library }, 'public')).ref
   const result = await executeWasiProcV3({
-    cas, partition: 'public', context: {}, inputs: { args: ['p'], cwd: '/tmp' }, ...(workers === undefined ? {} : { workers }),
+    cas, partition: 'public', context: {}, inputs: { args: ['p'] }, ...(workers === undefined ? {} : { workers }),
     descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: { lib }, processes: WASI_PROC_V3_PROCESSES_V1, maxMemoryBytes: 1 << 20, maxFuel },
   })
   const counts = perfCounters()

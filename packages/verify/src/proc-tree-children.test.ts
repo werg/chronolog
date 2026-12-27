@@ -174,6 +174,7 @@ async function fixture(context: TestContext) {
   const get = (pid: string) => app.query<Record<string, JsonValue>>('procs', { query: 'get', arguments: { pid } })
   async function send(command: string, args: Record<string, JsonValue>) {
     const op = await app.submit({ updates: [{ topic: 'procs', input: { command, arguments: args } }] })
+    await app.session.publishAttestations()
     await app.sync()
     return op.materialized()
   }

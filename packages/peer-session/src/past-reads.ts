@@ -1,7 +1,7 @@
 /**
  * Reads of the past (`LogSession.snapshotAt`, `branchBaseAt`): a domain folded up to a moment, never running a guest step. Loaded with the first one.
  */
-import { bytesToHex, perfCount, templateOf } from '@chronolog/canonical'
+import { perfCount } from '@chronolog/canonical'
 import { type CommandOutcomeRecord, type DomainFoldEngine, type FoldedEntry, type FoldedFact, FoldInterruptedError, type LogEntry, partOutcome } from '@chronolog/kernel'
 import type { DerivationAnswer, DerivationClaimIndex } from '@chronolog/materializer/derivation-table'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -18,7 +18,7 @@ import type { LogBase, LogCheckpointBase } from './log-session-checkpoint-format
 import type { DerivationModule } from './log-session-derivations.js'
 import { type FoldItem, itemOf, LIVE_KEEP_EVERY, type LogRow, positionOf } from './log-session-fold-snapshot.js'
 import type { LaneRecord } from './lane-records.js'
-import type { DomainStates } from './log-session-states.js'
+import { domainCut, type DomainStates } from './log-session-states.js'
 import type { DomainReadEvidence, DomainRecord, FoldedCut, ForkBase, LogMomentPending, LogMomentSnapshot, LogMomentTarget, LogSessionOptions, LogSessionSnapshot, SettledCommandRecord } from './log-session-types.js'
 import type { FoldBasis, FoldRowsOptions, LogSession } from './log-session.js'
 
@@ -367,14 +367,11 @@ export class PastReads {
       const tail = at.pending !== null ? { t: this.#at.entries.known.get(domain)!.get(at.pending.factId)!.head.at!, id: at.pending.factId } : rows[rows.length - 1]
       if (tail !== undefined && (last === null || compareAuthored(tail, last) > 0)) last = tail
       const engine = at.engine
-      const topicPrograms = engine.topicPrograms(), modules = this.#at.programs
-      const programOf = (topic: string) => {
-        const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic, domain) ?? '')
-        // The past program for the topic's binding (created by the fold, or now for a binding it reused)
-        const binding = hash === undefined ? undefined : (past?.get(hash, domain) ?? modules?.get(hash, domain))?.binding
+      // The past program for a topic's binding (created by the fold, or now for a binding it reused)
+      const program = (hash: string) => {
+        const binding = (past?.get(hash, domain) ?? this.#at.programs?.get(hash, domain))?.binding
         return binding === undefined ? undefined : past?.forBinding(binding)
       }
-      const foldRows = engine.rows()
       // The moment's entries as decided now: those refused dated at or before it
       let refused = 0
       for (const [id, d] of this.#at.decisions.get(domain)?.decisions ?? []) {
@@ -382,13 +379,11 @@ export class PastReads {
         if (entry !== undefined && compareAuthored({ t: entry.head.at!, id }, cut) <= 0) refused++
       }
       const evidence = this.#at.evidenceOf(domain, at.folded, refused)
-      domains.set(domain, { label: engine.label, stateRoot: bytesToHex(this.#at.states.root(domain, foldRows, cut.t)), states: engine.topicStates(true), topicPrograms, programOf, topicRoots: this.#at.states.topicRoots(domain, foldRows, cut.t), foldHeads: engine.foldHeads(), results: engine.topicResults(), folded: at.folded, evidence })
+      domains.set(domain, { ...domainCut(this.#at.states, engine, program, cut.t), folded: at.folded, evidence })
     }
     const parts = this.#at.commitmentParts(engines, cut.t)
     const rawGrants = view?.grants(cut.t)
     const snapshot: LogSessionSnapshot = {
-      // Never pinned: it holds no local view roots
-      pinId: -1,
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,

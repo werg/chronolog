@@ -122,8 +122,10 @@ it('reuses an unobserved operation change but binds each answer to its own claim
   expect(await step('submit', 20, 'a', {}, true)).toEqual(b)
   expect(runs()).toBe(2)
   await step('edit', 30, 'b')
+  expect(runs()).toBe(3)
+  // It read nothing of the context, so another one is no other run
   await step('context', 40, 'b', { changed: true })
-  expect(runs()).toBe(4)
+  expect(runs()).toBe(3)
 })
 
 it.each(['clock', 'random'] as const)('executes again when a quantum observes a changed %s input', async source => {

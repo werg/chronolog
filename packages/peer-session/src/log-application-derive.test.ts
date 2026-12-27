@@ -39,7 +39,7 @@ export default {
 };
 `
 
-async function setup(context: TestContext, publish: false | 'own' | 'all' = false) {
+async function setup(context: TestContext, publish: false | 'own' | 'all' = 'own') {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner' })
@@ -69,7 +69,7 @@ async function coldWriter(context: TestContext, fixture: Awaited<ReturnType<type
   const identity = createLogIdentity()
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
-    syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' }, attest: false },
+    syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' }, attest: 'own' },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -89,16 +89,16 @@ describe('application submissions whose runs are claimed', () => {
     const { app, host } = await setup(context, 'own')
     const gate = deferred<void>(), pulling = deferred<void>()
     const ack = deferred<void>()
-    const pull = host.pullAfter.bind(host)
+    const news = host.newsSince.bind(host)
     const send = host.submitEntries.bind(host)
     const uploads = vi.spyOn(host, 'submitEntries').mockImplementation(async (...args) => {
       await ack.promise
       return send(...args)
     })
-    vi.spyOn(host, 'pullAfter').mockImplementationOnce(async (...args) => {
+    vi.spyOn(host, 'newsSince').mockImplementationOnce(async (...args) => {
       pulling.resolve()
       await gate.promise
-      return pull(...args)
+      return news(...args)
     })
     const sync = app.sync()
     await pulling.promise
@@ -120,8 +120,8 @@ describe('application submissions whose runs are claimed', () => {
       gate.resolve()
       await sync
     }
-    // The second write, and what both came to
-    expect(uploads).toHaveBeenCalledTimes(3)
+    // The second write
+    expect(uploads).toHaveBeenCalledTimes(2)
     expect(await app.query('process', null)).toMatchObject({ count: 2, text: 'echo\0next' })
   })
 
@@ -135,12 +135,11 @@ describe('application submissions whose runs are claimed', () => {
     expect(await app.query('process', null)).toMatchObject({ text: 'echo\0foreign' })
     expect(await app.session.publishAttestations()).toBe(0)
     const own = await app.submit({ operationId: 'own', updates: updates('local') })
-    const plain = await app.submit({ operationId: 'plain', updates: updates('plain'), attest: false })
+    await app.session.publishAttestations()
     await app.sync()
     const claims = (id: string) => claimsAbout(app.session, '/', id)
     expect(claims(other.id)).toEqual([])
     expect(claims(own.id)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
-    expect(claims(plain.id)).toEqual([])
     expect(await app.session.publishAttestations()).toBe(0)
   })
 
@@ -149,7 +148,7 @@ describe('application submissions whose runs are claimed', () => {
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
     context.onTestFinished(() => { run.mockRestore() })
     const submission = { operationId: 'simulate-and-submit', authorTimeMs: Date.now(), updates: updates('once') }
-    const simulation = await app.simulate(submission)
+    const simulation = await app.simulate({ ...submission, states: ['process'] })
     expect(simulation.outcomes.map(outcome => outcome.outcome)).toEqual(['accepted', 'accepted'])
     expect(simulation.states['process']).toMatchObject({ text: 'echo\0once', operationId: submission.operationId })
     expect(await app.operations.get(submission.operationId)).toBeNull()
@@ -179,18 +178,18 @@ describe('application submissions whose runs are claimed', () => {
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
     context.onTestFinished(() => { run.mockRestore() })
     const one = { updates: updates('one') }, two = { updates: updates('two') }
-    const first = await app.simulate(one), second = await app.simulate(two)
+    const first = await app.simulate(one), second = await app.simulate({ ...two, states: ['process'] })
     expect(first.operationId).toMatch(/^sim\./u)
     expect(run).toHaveBeenCalledTimes(2)
-    const op = await app.submit({ ...two, from: second })
+    const op = await app.submit({ ...two, operationId: second.operationId })
     expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(run).toHaveBeenCalledTimes(2)
     expect(await app.query('process', null)).toEqual(second.states['process'])
     // Twice is once
-    expect((await app.submit({ ...two, from: second })).id).toBe(op.id)
+    expect((await app.submit({ ...two, operationId: second.operationId })).id).toBe(op.id)
 
     // The other's program runs by nothing that has changed
-    expect(await (await app.submit({ ...one, from: first })).finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await (await app.submit({ ...one, operationId: first.operationId })).finalized()).toMatchObject({ outcome: 'accepted' })
     expect(run).toHaveBeenCalledTimes(2)
     expect(await app.query('process', null)).toMatchObject({ count: 2, text: 'echo\0one', operationId: first.operationId })
     // Without it, it is another write
@@ -216,10 +215,10 @@ describe('application submissions whose runs are claimed', () => {
       return getContent(logId, hashes, options)
     })
     context.onTestFinished(() => hook.mockRestore())
-    const operation = await app.submit({ operationId: 'isolated', updates: updates('author'), attest: true })
+    const operation = await app.submit({ operationId: 'isolated', updates: updates('author') })
     expect(await simulated).toMatchObject({ text: 'echo\0simulation' })
     expect(programFetches).toBe(1)
-    await app.sync()
+    await app.session.publishAttestations()
     expect(claimsAbout(app.session, '/', operation.id)).toHaveLength(1)
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0author' })
   })
@@ -235,7 +234,7 @@ describe('application submissions whose runs are claimed', () => {
         absent: [...answer.absent, ...hashes.filter(hash => hash === programHash)] }
     })
     context.onTestFinished(() => missing.mockRestore())
-    const submission = { operationId: 'waiting-author', updates: updates('after recovery'), attest: true }
+    const submission = { operationId: 'waiting-author', updates: updates('after recovery') }
     const operation = await app.submit(submission)
     expect((await operation.inspect()).materialized).toBeNull()
     expect(app.session.interruptedFolds.get('/')).toMatchObject({ reason: 'missing-content' })
@@ -252,33 +251,36 @@ describe('application submissions whose runs are claimed', () => {
     expect((await operation.finalized()).outcome).toBe('accepted')
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0after recovery' })
     expect((await app.history({ topics: ['process'], limit: 32 })).commands).toHaveLength(1)
+    // The wait changed nothing about what this device owes to those who were away
+    await app.session.publishAttestations()
+    expect(claimsAbout(app.session, '/', operation.id)).toHaveLength(1)
   })
 
   it.for([true, false])('is with its peers and the service while its program still runs here (attest: %s)', async (attest, context) => {
-    const { app, host } = await setup(context), started = deferred<void>(), gate = deferred<void>(), given: string[] = []
+    const { app, host } = await setup(context, attest ? 'own' : false), started = deferred<void>(), gate = deferred<void>(), given: string[] = []
     const execute = wasi.executeWasiProcV3
     const run = vi.spyOn(wasi, 'executeWasiProcV3').mockImplementation(async (...args) => { started.resolve(); await gate.promise; return execute(...args) })
     const sent = vi.spyOn(host, 'submitEntries')
     context.onTestFinished(() => { gate.resolve(); run.mockRestore(); sent.mockRestore() })
     context.onTestFinished(app.session.onPeerFacts(event => { if (event.source === 'author' && event.domain === '/') given.push(...event.copies) }))
     // A sync is going on, as in a page that is open
-    const pull = host.pullAfter.bind(host), pulling = deferred<void>(), pulled = deferred<void>()
-    vi.spyOn(host, 'pullAfter').mockImplementationOnce(async (...args) => { pulling.resolve(); await pulled.promise; return pull(...args) })
+    const news = host.newsSince.bind(host), pulling = deferred<void>(), pulled = deferred<void>()
+    vi.spyOn(host, 'newsSince').mockImplementationOnce(async (...args) => { pulling.resolve(); await pulled.promise; return news(...args) })
     const syncing = app.sync()
     await pulling.promise
-    const submitting = app.submit({ operationId: 'at-once', updates: updates('at once'), attest })
+    const submitting = app.submit({ operationId: 'at-once', updates: updates('at once') })
     await started.promise
     await vi.waitFor(() => { expect(sent).toHaveBeenCalledTimes(1) })
     expect(given).toHaveLength(1)
-    const stored = await pull(app.logId, '/', '')
-    expect(stored.entries.map(e => said(e.entry!)).filter(e => e.commands.some(c => c.topic === 'process'))).toMatchObject([{ request: { id: 'at-once' }, notes: attest ? [{ relation: 'runs' }] : [] }])
+    const stored = await host.pullAfter(app.logId, '/', '')
+    expect(stored.entries.map(e => said(e.entry!)).filter(e => e.commands.some(c => c.topic === 'process'))).toMatchObject([{ request: { id: 'at-once' }, notes: [] }])
     gate.resolve()
     const op = await submitting
     // Who wrote it reads it as soon as `submit` answers
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0at once' })
     pulled.resolve()
     await syncing
-    await app.sync()
+    await app.session.publishAttestations()
     expect(claimsAbout(app.session, '/', op.id)).toHaveLength(attest ? 1 : 0)
     expect(run).toHaveBeenCalledTimes(1)
   })
@@ -286,10 +288,10 @@ describe('application submissions whose runs are claimed', () => {
   it('attests once, finalizes both parts, and retains the original write across concurrent retries and reopen', async context => {
     const { app, store, genesis, owner, host } = await setup(context)
     app.setOnline(false)
-    const submission = { operationId: 'attested-command', updates: updates('original'), attest: true }
+    const submission = { operationId: 'attested-command', updates: updates('original') }
     const [first, concurrent] = await Promise.all([
       app.submit(submission),
-      app.submit({ ...submission, updates: updates('ignored concurrent retry'), attest: false }),
+      app.submit({ ...submission, updates: updates('ignored concurrent retry') }),
     ])
     expect(concurrent.id).toBe(first.id)
     expect(await first.inspect()).toMatchObject({ finalized: false, materialized: { outcome: 'accepted' } })
@@ -297,6 +299,7 @@ describe('application submissions whose runs are claimed', () => {
     expect(await app.query('publication', null)).toBe(1)
 
     app.setOnline(true)
+    await app.session.publishAttestations()
     await app.sync()
     expect(await first.finalized()).toMatchObject({ opId: first.id, outcome: 'accepted', rejectionCode: null })
     expect(await concurrent.finalized()).toMatchObject({ opId: first.id, outcome: 'accepted', rejectionCode: null })
@@ -321,7 +324,7 @@ describe('application submissions whose runs are claimed', () => {
     const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
     context.onTestFinished(() => reopened.close())
     await reopened.sync()
-    const retry = await reopened.submit({ ...submission, updates: updates('ignored durable retry'), attest: false })
+    const retry = await reopened.submit({ ...submission, updates: updates('ignored durable retry') })
     expect(retry.id).toBe(first.id)
     expect(await retry.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
     expect(await reopened.query('process', null)).toEqual(expected)
@@ -331,12 +334,12 @@ describe('application submissions whose runs are claimed', () => {
 
   it('finalizes an attested atomic write with the actual refusing part code and preserves both predecessor states', async context => {
     const { app } = await setup(context)
-    const accepted = await app.submit({ operationId: 'before', updates: updates('before'), attest: true })
+    const accepted = await app.submit({ operationId: 'before', updates: updates('before') })
     await app.sync()
     expect((await accepted.finalized()).outcome).toBe('accepted')
     const before = await app.query('process', null)
 
-    const refused = await app.submit({ operationId: 'refused', updates: updates('must not become state', true), attest: true })
+    const refused = await app.submit({ operationId: 'refused', updates: updates('must not become state', true) })
     await app.sync()
     expect(await refused.finalized()).toMatchObject({
       opId: refused.id, outcome: 'rejected', rejectionCode: 'test:publication_refused',
@@ -347,7 +350,7 @@ describe('application submissions whose runs are claimed', () => {
     ])
     expect(await app.query('process', null)).toEqual(before)
     expect(await app.query('publication', null)).toBe(1)
-    const retry = await app.submit({ operationId: 'refused', updates: updates('cannot replace the refusal'), attest: false })
+    const retry = await app.submit({ operationId: 'refused', updates: updates('cannot replace the refusal') })
     expect(retry.id).toBe(refused.id)
     expect(await retry.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'test:publication_refused' })
     expect(await app.query('process', null)).toEqual(before)
@@ -355,7 +358,8 @@ describe('application submissions whose runs are claimed', () => {
 
   it('a cold trust replica fetches eligible claim nodes instead of re-executing the derivation', async context => {
     const { app, genesis, host, owner, descriptor, programHash } = await setup(context)
-    const first = await app.submit({ operationId: 'attested-trust', updates: updates('hello trust'), attest: true })
+    const first = await app.submit({ operationId: 'attested-trust', updates: updates('hello trust') })
+    await app.session.publishAttestations()
     await app.sync()
     expect((await first.finalized()).outcome).toBe('accepted')
     const expected = await app.query('process', null)
@@ -380,8 +384,9 @@ describe('application submissions whose runs are claimed', () => {
 
   it('several writes go out one after another, and what each came to is claimed after them', async context => {
     const { app, genesis, host, owner, descriptor, programHash } = await setup(context)
-    const first = await app.submit({ operationId: 'one', updates: updates('first'), attest: true })
-    const second = await app.submit({ operationId: 'two', updates: updates('second'), attest: true })
+    const first = await app.submit({ operationId: 'one', updates: updates('first') })
+    const second = await app.submit({ operationId: 'two', updates: updates('second') })
+    await app.session.publishAttestations()
     expect(await app.query('process', null)).toMatchObject({ count: 2, text: 'echo\0second' })
     await app.sync()
     expect((await first.finalized()).outcome).toBe('accepted')
@@ -430,7 +435,7 @@ describe('who decides derivations: the decide capability', () => {
     await anonApp.sync()
 
     // Anonymous guest can still submit the command, but its session will NOT attach an unauthorized claim.
-    const anonOp = await anonApp.submit({ operationId: 'anon-cmd', updates: updates('from anon'), attest: true })
+    const anonOp = await anonApp.submit({ operationId: 'anon-cmd', updates: updates('from anon') })
     await anonApp.sync()
     expect((await anonOp.finalized()).outcome).toBe('accepted')
 
@@ -488,7 +493,7 @@ describe('who decides derivations: the decide capability', () => {
     })
     context.onTestFinished(() => visitorApp.close())
     await visitorApp.sync()
-    const op = await visitorApp.submit({ operationId: 'visitor-cmd', updates: updates('from visitor'), attest: true })
+    const op = await visitorApp.submit({ operationId: 'visitor-cmd', updates: updates('from visitor') })
     await visitorApp.sync()
     expect((await op.finalized()).outcome).toBe('accepted')
     await visitorApp.joining
@@ -544,7 +549,6 @@ describe('who decides derivations: the decide capability', () => {
       op = await familyApp.submit({
         operationId: 'family-attested-cmd',
         updates: updates('from family target'),
-        attest: true,
       })
     } catch (err) {
       submitError = err

@@ -139,20 +139,28 @@ it('a sweep during a tree walk cannot leave a deleted root marked complete', asy
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { creator: owner })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  // Stored by an earlier page: what this one stored itself it knows to be whole, and walks nothing
+  const store = new MemoryBytesStore(), before = new ContentAddressedStore({ store })
+  const leaf = await before.put(utf8('leaf'), [], 'public'), root = await before.put(utf8('root'), [leaf], 'public')
+  const cas = new ContentAddressedStore({ store })
   const session = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   try {
     await session.bootFromHost()
-    const leaf = await cas.put(utf8('leaf'), [], 'public')
-    const root = await cas.put(utf8('root'), [leaf], 'public')
     const read = cas.getMany.bind(cas)
-    vi.spyOn(cas, 'getMany').mockImplementationOnce(async (...args) => {
+    const walked = vi.spyOn(cas, 'getMany').mockImplementationOnce(async (...args) => {
       const nodes = await read(...args)
       expect(await cas.deleteNodes([root], 'public')).toBe(1)
       return nodes
     })
     await session.fetchContent([root])
+    expect(walked).toHaveBeenCalled()
     expect(await cas.get(root, 'public')).toBeNull()
     await expect(session.fetchContent([root])).rejects.toThrow('CONTENT_MISSING')
+    // Nor does what was known to be whole stay so once a part of it is deleted
+    const own = await cas.put(utf8('own'), [leaf], 'public')
+    expect(cas.isWhole(own)).toBe(true)
+    expect(await cas.deleteNodes([leaf], 'public')).toBe(1)
+    expect(cas.isWhole(own)).toBe(false)
+    await expect(session.fetchContent([own])).rejects.toThrow('CONTENT_MISSING')
   } finally { await session.close() }
 })

@@ -20,6 +20,11 @@ export function claimedContent(entry: LogEntry, label: string): readonly string[
   return label === 'public' ? contentResourceHashes(claimsIn(entry).map(({ outputRoot, context }) => [outputRoot, context])) : claimsIn(entry).flatMap(({ context }) => sealedClaim((context as { readonly sealed?: unknown } | null)?.sealed) ?? [])
 }
 
+/** Before an entry made here is kept and given to anybody: all content that it names, its claims too, is stored here. Throws `CONTENT_NOT_STORED` where that fails. */
+export async function assertNamedStored(cas: Pick<ContentAddressedStore, 'storing' | 'assertStored'>, entry: LogEntry): Promise<void> {
+  if (cas.storing) await cas.assertStored([...declaredContent(entry, 'public'), ...claimedContent(entry, 'public')])
+}
+
 // All of these take entries of public domains only.
 
 export function resultRoots(entries: readonly LogEntry[], limit = RESULT_COUNT): string[] {

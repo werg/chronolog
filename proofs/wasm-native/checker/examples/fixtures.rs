@@ -110,7 +110,7 @@ fn main() {
         let variables: Vec<_> = env.iter().filter_map(|v| v.split_once('=')).collect();
         let time = asked.time_ms as u64;
         let environment =
-            statement::environment(time, &asked.intent_id, &asked.cwd, &variables).expect("it");
+            statement::environment(time, &asked.intent_id, &variables).expect("it");
         let of = |salt, place| Question {
             salt,
             place,
@@ -196,8 +196,8 @@ fn with_system(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     println!("private-balance system: {} steps, {} bytes, {:?}", run.steps, bytes.len(), start.elapsed());
 }
 
-/// What each slice of the job may use. There are three.
-const QUANTUM: u64 = 6_000;
+/// What each slice of the job may use, so that there are three.
+const QUANTUM: u64 = 10_000;
 /// A whole job, slice by slice: `slices.json` has what somebody tells of each (`ToldSlice` in packages/materializer/src/job-slices.ts), and `proof-<n>.bin` its proof.
 fn job(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     let program = slices::program(module).expect("a program that can stop");

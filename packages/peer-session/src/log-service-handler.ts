@@ -5,6 +5,7 @@ import {
   CAS_BLOB_ENCODING_HEADER,
   CAS_PACK_MAGIC,
   CAS_PACK_MEDIA_TYPE,
+  compressedCasBodyPlainLength,
   decodeCasNode,
   encodeCasPackEnd,
   encodeCasPackFrame,
@@ -257,8 +258,9 @@ async function blobByGet(
     if (mediaType === 'pack') {
       const maxPackBytes = handlerOptions?.maxStreamPackBytes ?? DEFAULT_MAX_STREAM_PACK_BYTES
       const maxPackNodes = handlerOptions?.maxStreamPackNodes ?? DEFAULT_MAX_STREAM_PACK_NODES
-      const prefetched = new Map<string, { readonly encoded: Uint8Array; readonly links: readonly string[] }>([
-        [hash, { encoded: root.encoded, links: root.links }],
+      // Each node goes as the log has it stored: this host neither packs it again nor unpacks it
+      const prefetched = new Map<string, { readonly body: Uint8Array; readonly plainBytes: number; readonly links: readonly string[] }>([
+        [hash, { body: root.encoded, plainBytes: root.encoded.byteLength, links: root.links }],
       ])
       const queue: string[] = [hash]
       const enqueued = new Set<string>([hash])
@@ -274,13 +276,12 @@ async function blobByGet(
               const batch = queue.splice(0, PACK_BFS_BATCH)
               let missing = batch.filter(h => !prefetched.has(h))
               while (missing.length > 0) {
-                const res = await host.call('getContent', [logId, missing, { closure: true, maxBytes: 2 * 1024 * 1024 }]) as Awaited<ReturnType<LogServiceApi['getContent']>>
+                const res = await host.call('getContent', [logId, missing, { encodings: ['deflate-raw'], closure: true, links: true }]) as Awaited<ReturnType<LogServiceApi['getContent']>>
                 let added = 0
                 for (const entry of res.nodes ?? []) {
                   if (prefetched.has(entry.hash) || emitted.has(entry.hash)) continue
-                  const plain = plainCasTransferBody(entry.hash, entry.encoded, MAX_STREAM_BLOB_BYTES)
-                  const decoded = decodeCasNode(plain)
-                  prefetched.set(entry.hash, { encoded: plain, links: decoded.links })
+                  const links = entry.links ?? decodeCasNode(plainCasTransferBody(entry.hash, entry.encoded, MAX_STREAM_BLOB_BYTES)).links
+                  prefetched.set(entry.hash, { body: entry.encoded, plainBytes: compressedCasBodyPlainLength(entry.encoded) ?? entry.encoded.byteLength, links })
                   added++
                 }
                 if (added === 0) break
@@ -290,14 +291,14 @@ async function blobByGet(
                 const entry = prefetched.get(h)
                 prefetched.delete(h)
                 if (entry === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${h}`)
-                if (emittedNodes > 0 && (emittedNodes + 1 > maxPackNodes || emittedBytes + entry.encoded.byteLength > maxPackBytes)) {
+                if (emittedNodes > 0 && (emittedNodes + 1 > maxPackNodes || emittedBytes + entry.plainBytes > maxPackBytes)) {
                   partial = true
                   break
                 }
-                controller.enqueue(encodeCasPackFrame(entry.encoded))
+                controller.enqueue(encodeCasPackFrame(entry.body))
                 emitted.add(h)
                 emittedNodes++
-                emittedBytes += entry.encoded.byteLength
+                emittedBytes += entry.plainBytes
                 for (const link of entry.links) {
                   if (!enqueued.has(link)) {
                     enqueued.add(link)

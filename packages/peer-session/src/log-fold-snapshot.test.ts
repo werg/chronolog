@@ -75,6 +75,128 @@ function foldOf(app: LogApplicationSession) {
 }
 
 describe('a device keeps its own fold across reopen', () => {
+  it('a result is shown before it is stored, and the fold that names it is kept only after', async context => {
+    const { genesis, writer, host, now } = await page()
+    let stop: Error | null = null, blocked: Promise<void> = Promise.resolve()
+    class Content extends MemoryBytesStore {
+      override async conditionalBatch(...args: Parameters<MemoryBytesStore['conditionalBatch']>): Promise<boolean> {
+        await blocked
+        if (stop !== null) throw stop
+        return super.conditionalBatch(...args)
+      }
+    }
+    const store = new MemoryBytesStore(), content = new Content(), cas = new ContentAddressedStore({ store: content })
+    const open = (rows: MemoryBytesStore, from: ContentAddressedStore) => LogApplicationSession.open({ genesis, identity: writer, host, store: rows, cas: from, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+    const app = await open(store, cas)
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    for (let i = 0; i < FACTS; i++) await (await app.write('counter', 'inc', { i })).materialized()
+    await expect.poll(() => app.session.unsavedFolds.size + (cas.storing ? 1 : 0)).toBe(0)
+    const kept = () => counter('saved')
+    await expect.poll(kept, { timeout: 5_000 }).toBeGreaterThan(0)
+    const before = kept()
+    // What a run left is being stored
+    let write!: () => void
+    blocked = new Promise(resolve => { write = resolve })
+    const left = await cas.put(new Uint8Array(5000).fill(1), [], 'public', { soon: true })
+    expect((await (await app.write('counter', 'inc', { i: 'shown' })).materialized()).outcome).toBe('accepted')
+    expect(await app.query('counter', null)).toEqual({ n: FACTS + 1, last: { i: 'shown' } })
+    await new Promise(resolve => setTimeout(resolve, 1_500))
+    expect(kept()).toBe(before)
+    // A page that ends now: the next one folds what isn't kept, to the same state
+    const rows = new MemoryBytesStore()
+    for (const key of await store.keys()) await rows.put(key, (await store.get(key))!)
+    const again = await open(rows, new ContentAddressedStore({ store: new MemoryBytesStore() }))
+    context.onTestFinished(() => again.close())
+    await again.sync()
+    expect(await again.query('counter', null)).toEqual({ n: FACTS + 1, last: { i: 'shown' } })
+    write()
+    // At once then: it waited long enough
+    await cas.stored()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(kept()).toBeGreaterThan(before)
+    expect(await new ContentAddressedStore({ store: content }).get(left, 'public')).not.toBeNull()
+    // It can't be stored at all: said, and the page still closes
+    const faults = vi.fn()
+    vi.stubGlobal('reportError', faults)
+    context.onTestFinished(() => { vi.unstubAllGlobals() })
+    stop = new Error('QUOTA')
+    await cas.put(new Uint8Array(5000).fill(2), [], 'public', { soon: true })
+    await app.write('counter', 'inc', { i: 'more' })
+    await expect.poll(() => [...app.session.unsavedFolds.values()], { timeout: 5_000 }).toEqual(['CONTENT_NOT_STORED'])
+    expect(faults).toHaveBeenCalledOnce()
+  }, 60_000)
+
+  it('a fold that took long is kept at once, so that a page that ends soon after has not folded for nothing', async context => {
+    const { open, writer } = await page()
+    const store = new MemoryBytesStore(), first = await open(store)
+    await first.sync()
+    for (let i = 0; i < FACTS; i++) await (await first.write('counter', 'inc', { i })).materialized()
+    await first.close()
+    const bare = await withoutKeptFolds(store), invoke = Object.getOwnPropertyDescriptor(QuickJsSandbox.prototype, 'invoke')!.value as (this: QuickJsSandbox, ...args: Parameters<QuickJsSandbox['invoke']>) => ReturnType<QuickJsSandbox['invoke']>
+    let slow = true
+    vi.spyOn(QuickJsSandbox.prototype, 'invoke').mockImplementation(async function (this: QuickJsSandbox, ...args) {
+      if (args[0].method === 'reduce' && slow) { slow = false; await new Promise(resolve => setTimeout(resolve, 1_100)) }
+      return invoke.apply(this, args)
+    })
+    context.onTestFinished(() => { vi.restoreAllMocks() })
+    const saved = counter('saved'), app = await open(bare, writer)
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    await app.query('counter', null)
+    expect(slow).toBe(false)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(counter('saved')).toBeGreaterThan(saved)
+  }, 60_000)
+
+  it('what a write names is stored before anybody else hears of the write, and a page that closes stores what it showed', async context => {
+    const { genesis, writer, host, now } = await page()
+    let held: Promise<void> = Promise.resolve()
+    class Content extends MemoryBytesStore {
+      override async conditionalBatch(...args: Parameters<MemoryBytesStore['conditionalBatch']>): Promise<boolean> {
+        await held
+        return super.conditionalBatch(...args)
+      }
+    }
+    const content = new Content(), cas = new ContentAddressedStore({ store: content }), store = new MemoryBytesStore()
+    const app = await LogApplicationSession.open({ genesis, identity: writer, host, store, cas, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } }), { session } = app
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    await cas.assertStored()
+    const count = async () => ((await session.query('counter', null)) as { n: number }).n
+    const shown = (n: number) => expect.poll(count, { timeout: 5_000 }).toBe(n)
+    const hold = () => { let end!: () => void; held = new Promise(resolve => { end = resolve }); return end }
+    const names = async (i: number) => session.authorCommand({ topic: 'counter', command: 'inc', input: { ref: `cas:sha256-${await cas.put(new Uint8Array(5000).fill(i), [], 'public', { soon: true })}` } })
+    // Held up: it shows here, and is in no outbox. One that names nothing goes meanwhile
+    let write = hold()
+    const heldUp = names(1)
+    await shown(1)
+    expect(session.pendingCount).toBe(0)
+    await session.authorCommand({ topic: 'counter', command: 'inc', input: {} })
+    expect([await count(), session.pendingCount]).toEqual([2, 1])
+    write()
+    await heldUp
+    expect(session.pendingCount).toBe(2)
+    // Not stored at all: whoever wrote it is told, nobody else ever hears of it, and it is nowhere here
+    const faults = vi.fn()
+    vi.stubGlobal('reportError', faults)
+    context.onTestFinished(() => { vi.unstubAllGlobals() })
+    held = Promise.reject(new Error('QUOTA'))
+    held.catch(() => {})
+    await expect(names(2)).rejects.toThrow('CONTENT_NOT_STORED')
+    expect([await count(), session.pendingCount, faults.mock.calls.length]).toEqual([2, 2, 1])
+    // The page closes right after something was shown
+    write = hold()
+    const last = await cas.put(new Uint8Array(5000).fill(3), [], 'public', { soon: true })
+    let closed = false
+    const closing = app.close().then(() => { closed = true })
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(closed).toBe(false)
+    write()
+    await closing
+    expect(await new ContentAddressedStore({ store: content }).get(last, 'public')).not.toBeNull()
+  }, 60_000)
+
   it('reopens a live domain by digest, shares the first demand read and preserves a pinned cut across a write', async () => {
     const { open } = await page(true)
     const store = new MemoryBytesStore()

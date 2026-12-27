@@ -10,7 +10,7 @@ fn a_byte_order_mark_stays_in_the_output() {
           (func (export "_start") (drop (call $w (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 32)))))"#,
     )
     .unwrap();
-    let inv = Invocation { args: vec!["bom".into()], cwd: "/mnt".into(), intent_id: "0".repeat(64), max_fuel: 1_000_000, max_memory_bytes: 1 << 20, ..Default::default() };
+    let inv = Invocation { args: vec!["bom".into()], intent_id: "0".repeat(64), max_fuel: 1_000_000, max_memory_bytes: 1 << 20, ..Default::default() };
     let run = chronolog_wasi_proof_core::reference::run(inv, &wasm).unwrap();
     assert!(run.output().contains("\"stdout\":\"\u{feff}a\""), "{:?}", run.output());
 }

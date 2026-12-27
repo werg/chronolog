@@ -34,7 +34,7 @@ function wasm(text: string): Uint8Array {
 }
 
 const IMPORTS = `
-  (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+  (import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
   (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
@@ -53,7 +53,7 @@ function capture(command: string, mode: 'print' | 'count'): Uint8Array {
     (data (i32.const 90) "got:")
     (data (i32.const 100) "${path}")
     (func (export "_start") (local $rc i32) (local $n i32) (local $len i32) (local $status i32)
-      (drop (call $pipe (i32.const 0)))
+      (drop (call $pipe (i32.const 0) (i32.const 0)))
       ;; In the child: dup2(w, 1), close(r), close(w)
       (i32.store (i32.const 32) (i32.const 1)) (i32.store (i32.const 36) (i32.load (i32.const 4))) (i32.store (i32.const 40) (i32.const 1))
       (i32.store (i32.const 44) (i32.const 2)) (i32.store (i32.const 48) (i32.load (i32.const 0))) (i32.store (i32.const 52) (i32.const 0))
@@ -91,7 +91,7 @@ function relay(wait: boolean): Uint8Array {
     (data (i32.const 100) "/pkg/slow")
     (data (i32.const 120) "/pkg/rd")
     (func (export "_start") (local $rc i32)
-      (drop (call $pipe (i32.const 0)))
+      (drop (call $pipe (i32.const 0) (i32.const 0)))
       (i32.store (i32.const 32) (i32.const 1)) (i32.store (i32.const 36) (i32.load (i32.const 4))) (i32.store (i32.const 40) (i32.const 1))
       (i32.store (i32.const 44) (i32.const 2)) (i32.store (i32.const 48) (i32.load (i32.const 0))) (i32.store (i32.const 52) (i32.const 0))
       (i32.store (i32.const 56) (i32.const 2)) (i32.store (i32.const 60) (i32.load (i32.const 4))) (i32.store (i32.const 64) (i32.const 0))
@@ -118,7 +118,7 @@ function pass(keep: boolean): Uint8Array {
     (data (i32.const 90) "got:")
     (data (i32.const 100) "/pkg/fd5")
     (func (export "_start") (local $rc i32) (local $n i32) (local $len i32)
-      (drop (call $pipe (i32.const 0)))
+      (drop (call $pipe (i32.const 0) (i32.const 0)))
       (if (i32.ne (i32.load (i32.const 4)) (i32.const 5)) (then (call $exit (i32.const 250))))
       ;; In the child: close(r)${keep ? '' : ', close(w)'}
       (i32.store (i32.const 32) (i32.const 2)) (i32.store (i32.const 36) (i32.load (i32.const 0))) (i32.store (i32.const 40) (i32.const 0))
@@ -169,7 +169,7 @@ const FEED = wasm(`(module ${IMPORTS}
   (data (i32.const 90) "a\\n")
   (data (i32.const 100) "/pkg/runrd")
   (func (export "_start") (local $rc i32) (local $i i32)
-    (drop (call $pipe (i32.const 0)))
+    (drop (call $pipe (i32.const 0) (i32.const 0)))
     (i32.store (i32.const 32) (i32.const 1)) (i32.store (i32.const 36) (i32.load (i32.const 0))) (i32.store (i32.const 40) (i32.const 0))
     (i32.store (i32.const 44) (i32.const 2)) (i32.store (i32.const 48) (i32.load (i32.const 0))) (i32.store (i32.const 52) (i32.const 0))
     (i32.store (i32.const 56) (i32.const 2)) (i32.store (i32.const 60) (i32.load (i32.const 4))) (i32.store (i32.const 64) (i32.const 0))
@@ -294,6 +294,7 @@ async function fixture(context: TestContext) {
   const get = (pid: string) => app.query<Record<string, JsonValue>>('procs', { query: 'get', arguments: { pid } })
   async function send(command: string, args: Record<string, JsonValue>) {
     const op = await app.submit({ updates: [{ topic: 'procs', input: { command, arguments: args } }] })
+    await app.session.publishAttestations()
     await app.sync()
     return op.materialized()
   }

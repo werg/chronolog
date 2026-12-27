@@ -11,7 +11,7 @@ import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
 import { WASM_NATIVE_CHECKER_CAS_REF } from './wasm-native-checker-artifact.js'
 import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_COMPILER_VK, WASI_SP1_QUANTUM_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
-import { fitsWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
+import { fitsWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, wasiRunCommand, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { FuelExhaustedError, FuelMeter } from './wasm-sandbox.js'
 import {
@@ -194,7 +194,8 @@ export async function putWasiProcessProof(cas: ContentAddressedStore, input: Was
 }): Promise<WasiProcessProof> {
   const { receipt, run, open, ...engine } = input
   if (open === undefined && run.invocation.salt.some(byte => byte !== 0)) throw new Error('WASI_PROCESS_OPEN_FIELDS_MISSING')
-  return putShownWasiProcessProof(cas, { ...engine, receipt, shown: showWasiProcessRun(run, open), journal: run.journal })
+  // A run's journal names the RISC Zero guest by which it could take other proofs. A Wasm-native proof takes none, and says the run's name alone
+  return putShownWasiProcessProof(cas, { ...engine, receipt, shown: showWasiProcessRun(run, open), journal: engine.profile === 'wasm-native/v1' ? run.stated.run : run.journal })
 }
 /** The same for a run that somebody has shown (`showWasiProcessRun`), with the journal of its proof. */
 export async function putShownWasiProcessProof(cas: ContentAddressedStore, input: WasiProcessEngine & {
@@ -203,7 +204,7 @@ export async function putShownWasiProcessProof(cas: ContentAddressedStore, input
   readonly journal: Uint8Array
 }): Promise<WasiProcessProof> {
   const { receipt, shown, journal, ...engine } = input, run = takeRun(shown), by = journal.length === 64 ? journal.subarray(32) : undefined
-  if (run === null || !equal(journal, runJournal(run.run, by))) throw new Error('WASI_PROCESS_RUN_INVALID')
+  if (run === null || !equal(journal, runJournal(run.run, by)) || (engine.profile === 'wasm-native/v1' && by !== undefined)) throw new Error('WASI_PROCESS_RUN_INVALID')
   // Everybody has the keys of a public run. Another key belongs to one that has something to hide
   if (engine.profile === 'sp1-rv64-wasi/v1' && Object.entries(run.open).some(([field, { key }]) => !equal(key, runKey(PUBLIC_RUN, field as RunField)))) throw new Error('WASI_PROCESS_PROOF_DOES_NOT_HIDE')
   if (engine.engine === 'program') isOf(engine.image, run)
@@ -1219,7 +1220,7 @@ async function question(
   cas: ContentAddressedStore, partition: CasPartition | 'any', descriptor: WasiProcV3Descriptor, inputs: JsonValue,
 ): Promise<(run: HandedRun, open: OpenFields) => readonly WasiProcessExecutable[] | undefined> {
   if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
-  const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
+  const command = await wasiRunCommand(cas, descriptor, inputs, partition), asked = isRecord(inputs) ? { ...inputs, args: [...command.args] } : inputs
   const mounted = { ...descriptor, packages: await wasiProcV3Packages(cas, descriptor, partition) }
   const stdin = await wasiProcV3Stdin(cas, isRecord(inputs) ? inputs : {}, partition)
   // The environment and the limits of a program are its package's own, whatever a proof ran it with
@@ -1232,10 +1233,10 @@ async function question(
     const module = casRef(bytesToHex(open.program))
     let root: WasiProcessExecutable, started: WasiProcessExecutable[]
     try {
-      root = own(descriptor.program, args0, module)
+      root = own(command.ref, command.bin ?? '', module)
       started = startable(open).map(e => own(e.package, e.bin, e.module))
     } catch { return undefined }
-    const invocation = normalizeWasiProcessInvocation(mounted, inputs, stdin, { toolEnv: root.env, executables: started, ...(root.limits === undefined ? {} : { programLimits: root.limits }) })
+    const invocation = normalizeWasiProcessInvocation(mounted, asked, stdin, { toolEnv: root.env, executables: started, ...(root.limits === undefined ? {} : { programLimits: root.limits }) })
     return has(run, wasiProcessQuestion(module, invocation, new Uint8Array())) ? [root, ...started] : undefined
   }
 }

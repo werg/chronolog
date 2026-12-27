@@ -18,7 +18,8 @@ import { errorMessage } from './log-session-wire-limits.js'
 export interface LogSessionAuthorityAccess {
   passKeys(keys: readonly WholeKey[]): void
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
-  pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
+  pullDomain(domain: string, initialPage?: PullAfterResponse, told?: boolean): Promise<number>
+  askNews(): Promise<void>
   takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void>
   /** Hand the service the votes on `domain` held here that aren't among those `given` (`EntryLogs.again`). */
   repairServiceVotes(domain: string, given: ReadonlySet<string>): void
@@ -71,11 +72,11 @@ export interface LogSessionAuthorityAccess {
 }
 
 /** Pull the authority's new facts: how many were new, and whether the log withdrew more facts with them (`foldWithoutWithdrawn`). */
-export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initialPage?: PullAfterResponse): Promise<{ readonly added: number; readonly withdrew: boolean }> {
+export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initialPage?: PullAfterResponse, told = false): Promise<{ readonly added: number; readonly withdrew: boolean }> {
   if (!session.host) return { added: 0, withdrew: false }
   const view = session.ensureAuthorityView()
     const withdrawnBefore = view.latest().registers.withdrawn.size
-    const added = await session.pullDomain(AUTHORITY_DOMAIN, initialPage)
+    const added = await session.pullDomain(AUTHORITY_DOMAIN, initialPage, told)
   return { added, withdrew: view.latest().registers.withdrawn.size > withdrawnBefore }
 }
 
@@ -240,7 +241,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
         if (deferred.filter(domain => session.bindingsAfterCheckpoint.delete(domain)).length > 0) await session.applyNewBindings()
       }).catch(() => undefined)
     }
-    await Promise.all(Object.keys(response.deltaEntries).filter(domain=>session.domainSpecs.has(domain)).map(async domain => {
+    const pages = await Promise.all(Object.keys(response.deltaEntries).filter(domain => session.domainSpecs.has(domain)).map(async domain => {
       const cursor = response.cursors?.[domain]
       // The delta starts at this device's cursor, or past the checkpoint the answer offered: only
       // usable if this device installed that checkpoint (otherwise it goes on from its cursor, or from the start)
@@ -248,8 +249,11 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       const page = firstPage(domain)
       const cutShort = response.firstPages[domain] !== undefined && bootFirstPage(response, domain) === undefined
       if (!page && !cutShort && cursor !== undefined) await session.takeBootDelta(domain, response, from)
-      await session.pullDomain(domain, page)
+      return [domain, page] as const
     }))
+    // Whoever comes back has the entries now. Votes came with none of them, and most domains have no new ones
+    if (pages.some(([domain, page]) => page === undefined && cursors[domain] !== undefined)) await session.askNews()
+    await Promise.all(pages.map(([domain, page]) => session.pullDomain(domain, page, true)))
     await statements
     return { response, unwrappedLockboxCount }
 }

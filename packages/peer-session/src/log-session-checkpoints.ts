@@ -152,7 +152,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
   await session.rebuildDomainEngine(domain)
-  return session.withDomainLock(domain, async () => {
+  const made = await session.withDomainLock(domain, async (): Promise<LogCheckpointBundle | null> => {
     if (!await session.verifyForRelease(domain, 'checkpoint')) return null
     const base = session.settledEngines.get(domain)
       const spec = session.domainSpecs.get(domain)!
@@ -197,6 +197,9 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const { log: _, ...made } = baseOf(session.logId, domain, { stateRoot: state.root, cut }, { log, state, before: session.votesBefore(domain, throughMs) })
       return { base: made, count: log.count, first: [...first.values()], picture: asked.picture, gaps: asked.gaps, programs }
   })
+  // Whoever starts from it asks this device for the results that its state names
+  if (made !== null) await session.modulePrograms?.options.cas.assertStored()
+  return made
 }
 
 /** A published checkpoint with its hints as they were fetched. `steps`: the log's steps up to those who signed it, as the authority's comes with. */

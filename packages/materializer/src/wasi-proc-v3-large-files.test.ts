@@ -12,7 +12,7 @@ import { wasiProcessFields, wasiProcessOutput } from './wasi-process-statement.j
 import { runWasiProcessForProof } from './wasi-process-proof.js'
 import { seedDrive, type Scenario } from './wasi-process-proof-fixture.js'
 
-const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+const tool = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
 
 /** Deterministic printable text of exactly `n` bytes. */
 function text(n: number, seed = 1): string {

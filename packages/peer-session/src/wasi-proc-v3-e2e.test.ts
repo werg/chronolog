@@ -210,7 +210,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const scratchResult = await scratch.submit(submission)
     expect(scratchResult.accepted).toBe(true)
     expect(await scratch.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
-    const scratchRoot = (scratch.topicState('vfs') as { treeRoot: string }).treeRoot.slice('cas:sha256-'.length)
+    const scratchRoot = (scratch.topic('vfs') as { treeRoot: string }).treeRoot.slice('cas:sha256-'.length)
     expect(await reader.cas.get(scratchRoot)).toBeNull()
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
     expect(await readerStore.entries()).toEqual(before)
@@ -246,8 +246,9 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     expect(await writer.query('vfs', { query: 'stat', arguments: { path: '/out.txt' } })).toBeNull()
 
     // Publish from local branch to the shared log with attestation!
-    const published = await branch.publish({ attest: true })
+    const published = await branch.publish()
     expect(published).toHaveLength(1)
+    await writer.session.publishAttestations()
     await writer.sync()
     expect((await published[0]!.finalized()).outcome).toBe('accepted')
     expect(await writer.query('tool', null)).toMatchObject({ runs: 1, last: 'live-prolly-input', exitCode: 0 })
@@ -296,6 +297,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       const module = casRef(await app.cas.put(utf8(TOOL_REDUCER), [], 'public'))
       expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
       expect((await app.session.bindTopic({ topic: 'tool', module, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+      await app.session.publishAttestations()
       await app.sync()
       expect((await (await app.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: 'live-prolly-input' } })).finalized()).outcome).toBe('accepted')
       expect((await (await app.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
@@ -315,7 +317,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     context.onTestFinished(() => writer.close())
     await writer.sync()
     // The proof fixture's tool (`cat` of each path) over a package of 40 files.
-    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
     const files: Record<string, string> = {}
     for (let i = 0; i < 40; i++) files[`lib/m${String(i).padStart(2, '0')}.py`] = `module ${i}\n`
     const data = await putTreeDag(writer.cas, files, 'public')
@@ -434,6 +436,8 @@ export default {
     expect(await writer.query('plain', null)).toEqual([{ last: 'first-bytes', keys: expect.not.arrayContaining(['reads']), reads: null }])
 
     // A trusting replica takes alice's claims without running the program, and reports the same read sets
+    await writer.session.publishAttestations()
+    await writer.sync()
     await truster.sync()
     expect(await truster.query('tool', null)).toEqual(runs)
     expect(await truster.cas.get(programHash, 'public')).toBeNull()
@@ -508,7 +512,7 @@ export default {
     expect((await seedOp.materialized()).outcome).toBe('accepted')
 
     // 1. Ephemeral simulate in private domain commits nothing
-    const sim = await writer.simulate({ updates: [{ topic: 'tool', command: 'run', input: {} }] })
+    const sim = await writer.simulate({ updates: [{ topic: 'tool', command: 'run', input: {} }], states: ['tool'] })
     expect(sim.outcomes[0]!.outcome).toBe('accepted')
     expect((sim.states.tool as { runs: { stdout: string }[] }).runs[0]!.stdout).toBe(secretInput)
     expect(await writer.query('tool', null)).toBeNull()
@@ -522,7 +526,7 @@ export default {
         ],
       })
       expect(bRun.accepted).toBe(true)
-      const bState = await branch.query('tool', null) as { runs: { stdout: string }[] }
+      const bState = await branch.query<{ runs: { stdout: string }[] }>('tool', null)
       expect(bState.runs).toHaveLength(1)
       expect(bState.runs[0]!.stdout).toBe(secretInput)
       expect(await branch.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })

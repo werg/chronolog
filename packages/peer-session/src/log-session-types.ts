@@ -377,6 +377,8 @@ export interface ContentUnavailable {
   readonly code: 'CONTENT_UNAVAILABLE'
   readonly missing: readonly string[]
   readonly reason: string
+  /** The device that handed it in found one of them nowhere either. No service says that. */
+  readonly nowhere?: true
 }
 
 /** An entry handed to a service. `lockboxes`: of the epochs that an entry of the authority starts or lists. They are kept with it, and it is taken only with all of them. */
@@ -516,6 +518,8 @@ export interface TransferredCasNode {
   readonly hash: string
   readonly encoded: Uint8Array
   readonly partition: 'public' | 'private'
+  /** What it links, in an answer to who asked for that (`getContent`'s `links`). */
+  readonly links?: readonly string[]
 }
 
 export interface PutContentBody {
@@ -666,33 +670,42 @@ export type RebindTopicResult =
   /** `assertions`: where the log decides together, what to propose for the same change. The program is at the service already. */
   | Extract<AuthorityFactResult, { readonly ok: false }> & { readonly assertions?: readonly AuthorityAssertion[] }
 
-export interface LogSessionSnapshot {
-  readonly pinId: number
+/** The state of one domain at a moment, of the log or of a branch: all that a read of it goes by. */
+export interface DomainCut {
+  readonly label: string
+  readonly stateRoot: string
+  readonly states: ReadonlyMap<string, unknown>
+  /** The program hash each bound topic runs. */
+  readonly topicPrograms: ReadonlyMap<string, string>
+  /** The program a topic runs, if this device can run it. */
+  programOf(topic: string): LogProgram | undefined
+  /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
+  readonly topicRoots: ReadonlyMap<string, string>
+  /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `LogEntry.expects` names it. */
+  readonly foldHeads: DomainFoldHeads
+  /** The results each topic keeps at the capture. */
+  readonly results: (topic: string) => readonly WriteResult[]
+}
+
+/** What a read view shows. */
+export interface StateSnapshot {
   readonly stateRoot: string
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
-  readonly domains: ReadonlyMap<string, {
-    readonly label: string
-    readonly stateRoot: string
-    readonly states: ReadonlyMap<string, unknown>
-    /** The program hash each bound topic runs. */
-    readonly topicPrograms: ReadonlyMap<string, string>
-    /** The program a topic runs, if this device can run it. */
-    programOf(topic: string): LogProgram | undefined
-    /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
-    readonly topicRoots: ReadonlyMap<string, string>
-    /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `LogEntry.expects` names it. */
-    readonly foldHeads: DomainFoldHeads
-    /** The results each topic keeps at the capture. */
-    readonly results: (topic: string) => readonly WriteResult[]
+  readonly domains: ReadonlyMap<string, DomainCut>
+  readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
+  /** The program capabilities the log declares, as of the capture. */
+  readonly declaredCapabilities: readonly string[] | undefined
+}
+
+/** A snapshot of the log itself, which also knows what it folded and how final that is. */
+export interface LogSessionSnapshot extends StateSnapshot {
+  readonly domains: ReadonlyMap<string, DomainCut & {
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
     readonly folded: FoldedCut
     /** What this state rests on (`LogReadView.evidenceForDomain`), as of the capture. */
     readonly evidence: DomainReadEvidence
   }>
-  readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
-  /** The program capabilities the log declares, as of the capture. */
-  readonly declaredCapabilities: readonly string[] | undefined
 }
 
 /**
@@ -831,6 +844,15 @@ export interface CandidateSimulationOptions {
   readonly signal?: AbortSignal
 }
 
+/** What a write would do (`LogSession.simulateCommand`). */
+export interface CommandSimulation {
+  readonly outcomes: readonly CommandOutcomeRecord[]
+  /** Those of the topics that the caller named (`states`). */
+  readonly topicStates: Readonly<Record<string, unknown>>
+  /** Each command was accepted, kept the state it found (`keep: true`) and sent nothing to another topic: it answers, and changes nothing. */
+  readonly onlyRead: boolean
+}
+
 /** An isolated candidate of one domain (`LogSession.openCandidate`): its base state, and what writes do to it. */
 export interface DomainCandidate extends CandidateState {
   readonly domain: string
@@ -838,7 +860,7 @@ export interface DomainCandidate extends CandidateState {
   simulate(
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
     options?: CandidateSimulationOptions,
-  ): Promise<CandidateState & { readonly factId: string; readonly outcomes: readonly CommandOutcomeRecord[] }>
+  ): Promise<CandidateState & { readonly factId: string; readonly outcomes: readonly CommandOutcomeRecord[]; readonly onlyRead: boolean }>
 }
 
 /** A command a state folded (`LogSession.foldedCommands`): final or provisional. */
@@ -960,9 +982,9 @@ export interface LogSessionOptions {
     readonly derive?: {
       readonly policy: DerivePolicy
       /**
-       * Claim what this device runs, for others to take. The claims go in an entry of their own, some time after the write:
-       * - `'own'`: what it ran for its own writes. A write can say otherwise (`submit`'s `attest`).
-       * - `'all'`: also what it ran while it folded the writes of others.
+       * Claim what this device runs, for others to take. The claims go in an entry of their own (docs/DERIVATIONS.md, "Where derivations appear"):
+       * - `'own'`: what it ran for its own writes, once somebody waits for it or it is quiet.
+       * - `'all'`: also what it ran while it folded the writes of others, each shortly after it ran: for a device that computes for others.
        */
       readonly attest?: false | 'own' | 'all'
       /** Which jet images this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
@@ -1250,6 +1272,13 @@ export interface DomainFinality {
   readonly forks: readonly VoteFork[]
   /** For a domain that is or was on the `settled-sequence` lane. `policy` is then null while a sequence policy is in force. */
   readonly sequence?: DomainSequence
+}
+
+/** What a device has of a domain from a service (`LogService.newsSince`): its cursors there, and the head of the last certificate it saw there. */
+export interface DomainReached {
+  readonly entries: string
+  readonly votes: string
+  readonly head?: string
 }
 
 /** A page of a domain's certificates a service holds (`LogService.certificatesAfter`). */

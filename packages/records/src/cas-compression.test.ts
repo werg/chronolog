@@ -85,6 +85,40 @@ describe('CAS at-rest compression', () => {
     expect(preloaded.getSync(hashes[0]!)!.bytes).toEqual(pages[0])
   })
 
+  it('a store that packs its values gets the pages of a memory as they are, in few transactions, and whoever asks gets them compressed', async () => {
+    class Packs extends MemoryBytesStore {
+      readonly packsValues = true
+      readonly conditionalBatchLimit: number = 2048
+      batches = 0
+      override async conditionalBatch(...[condition, changes, options]: Parameters<MemoryBytesStore['conditionalBatch']>): Promise<boolean> {
+        if (changes.length > this.conditionalBatchLimit) throw new Error('BYTES_STORE_BATCH_LIMIT')
+        this.batches += 1
+        for (let at = 0; at < changes.length; at += 100) if (!await super.conditionalBatch(at === 0 ? condition : null, changes.slice(at, at + 100), options)) return false
+        return true
+      }
+    }
+    const store = new Packs(), cas = new ContentAddressedStore({ store })
+    const pages = Array.from({ length: 5000 }, (_, i) => { const page = ramPage(i); page.set([i & 0xff, i >> 8], 100); return page })
+    resetPerfCounters()
+    const batch = cas.beginBatch(), hashes = pages.map(page => cas.putSync(page, [], 'public'))
+    const large = cas.putSync(new Uint8Array(20_000).fill(7), [], 'public')
+    await cas.flushBatch(batch)
+    // 8 MiB or 2046 nodes each, and three for the hold on them
+    expect(store.batches).toBeLessThanOrEqual(3 + 3)
+    expect(perfCounters()['cas.deflate']).toBe(1)
+    expect(casBodyEncoding((await store.get(`${PUBLIC_CAS_STORE_PREFIX}${hashes[0]!}`))!)).toBe('identity')
+    expect(casBodyEncoding((await store.get(`${PUBLIC_CAS_STORE_PREFIX}${large}`))!)).toBe('deflate-raw')
+    const cold = new ContentAddressedStore({ store })
+    for (const unread of [false, true]) {
+      const [got] = await cold.getTransferBodies([hashes[3]!], 'deflate-raw', { unread })
+      const { body, plainByteLength } = (got as { value: { body: Uint8Array; plainByteLength: number } }).value
+      expect([isCompressedCasBody(body), plainByteLength]).toEqual([true, encodeCasNode(pages[3]!).byteLength])
+      expect(casNodeHashMatches(hashes[3]!, decodeCasBody(body, 1 << 20))).toBe(true)
+    }
+    expect((await cold.getTransferBody(hashes[3]!, 'none'))!.body).toEqual(encodeCasNode(pages[3]!))
+    expect((await cold.getMany(hashes.slice(0, 200), 'public')).map(node => node!.bytes)).toEqual(pages.slice(0, 200))
+  })
+
   it('reports a corrupt compressed body as CAS corruption', async () => {
     const store = new MemoryBytesStore()
     const writer = new ContentAddressedStore({ store })

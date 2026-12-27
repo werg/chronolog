@@ -8,6 +8,7 @@ import {
   MERKLE_PAGE_SIZE,
   MerklePageFile,
   prefetchMerklePages,
+  readMerklePageFile,
   reconstructMerklePageTree,
   tryDecodeMerklePageManifest,
 } from './merkle-pages.js'
@@ -300,4 +301,35 @@ it('compares a page that the store no longer holds in memory by its hash, withou
   for (let i = 0; i < COUNT; i++) expect([file.matchesPage(i, page(i)), file.matchesPage(i, page(i + 1))]).toEqual([true, false])
   expect(read.size).toBe(6)
   expect(() => file.readRange(MERKLE_PAGE_SIZE, 1)).toThrow()
+})
+
+it('waits five times for the 612 nodes of a file, however it is read whole', async () => {
+  const store = new MemoryBytesStore(), writer = new ContentAddressedStore({ store }), batch = writer.beginBatch()
+  const file = new MerklePageFile({ dbRoot: null, cas: writer, partition: 'public', onMissingCas: throwMissing })
+  const bytes = new Uint8Array(600 * MERKLE_PAGE_SIZE)
+  for (let i = 0; i < 600; i++) new DataView(bytes.buffer).setUint32(i * MERKLE_PAGE_SIZE, i + 1)
+  file.writeFrom(0, bytes)
+  const root = file.commit()
+  await writer.flushBatch(batch)
+  let under = 0, waits = 0, asked = 0
+  const slow = Object.assign(Object.create(store) as MemoryBytesStore, { getMany: async (keys: readonly string[]) => {
+    if (under++ === 0) waits += 1
+    asked += keys.length
+    await new Promise(resolve => setTimeout(resolve, 5))
+    under -= 1
+    return Promise.all(keys.map(key => store.get(key)))
+  } })
+  const ways: Record<string, (cas: ContentAddressedStore) => Promise<unknown>> = {
+    readMerklePageFile: async cas => (await readMerklePageFile(cas, root, ['public']))?.bytes,
+    hydrateTree: async cas => { const release = cas.retainReads(); try { return await cas.hydrateTree(root, 'public') } finally { release() } },
+    reachable: async cas => (await cas.reachable([root])).size,
+  }
+  const seen: Record<string, unknown> = {}
+  for (const [name, read] of Object.entries(ways)) {
+    waits = asked = 0
+    const got = await read(new ContentAddressedStore({ store: slow }))
+    seen[name] = [got instanceof Uint8Array ? Buffer.compare(got, bytes) : got, asked, waits]
+  }
+  // The manifest, its root, ten nodes, then 512 pages and 88. A manifest is asked for alone, by whichever way
+  expect(seen).toEqual({ readMerklePageFile: [0, 612, 5], hydrateTree: [true, 612, 5], reachable: [612, 612, 5] })
 })

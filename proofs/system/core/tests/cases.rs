@@ -11,7 +11,7 @@ fn compare(case: &serde_json::Value, dir: &std::path::Path, failures: &mut Vec<S
     } else {
         let s = &case["scenario"];
         serde_json::json!({
-            "format": "chronolog-wasi-proof-input/v4", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
+            "format": "chronolog-wasi-proof-input/v4", "module": s["module"], "args": s["args"], "env": {},
             "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
             "saltHex": "0".repeat(64), "placeHex": "", "byHex": "0".repeat(64),
         })
@@ -90,7 +90,6 @@ fn rules_corpus_matches_all_ts_engines() {
         let wasm = chronolog_wasi_proof_core::host::base64_decode(case["wasmBase64"].as_str().unwrap()).unwrap();
         let mut inv = chronolog_wasi_proof_core::statement::Invocation::default();
         inv.args = vec!["corpus".into()];
-        inv.cwd = "/mnt".into();
         inv.intent_id = "0".repeat(64);
         inv.max_fuel = case["maxFuel"].as_u64().unwrap();
         inv.max_memory_bytes = case["maxMemoryBytes"].as_u64().unwrap();

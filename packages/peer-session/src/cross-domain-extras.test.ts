@@ -93,7 +93,6 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       host,
       store: storeA,
       syncIntervalMs: 120,
-      outboxCourier: { minJitterMs: 20, maxJitterMs: 40, ack: true },
     })
     const appB = await LogApplicationSession.open({
       genesis: genesisB,
@@ -101,7 +100,6 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 120,
-      outboxCourier: { minJitterMs: 20, maxJitterMs: 40, ack: true },
     })
     open.push(appA, appB)
     await Promise.all([appA.sync(), appB.sync()])

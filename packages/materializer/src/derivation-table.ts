@@ -15,14 +15,14 @@ import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type Deriv
 export { runDerivationJob }
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
-import { prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
+import { prefetchStartFiles, prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { BuildsAhead, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
 import type { WasiRunLane } from './wasi-run-lane.js'
 export {
   BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim,
 } from './program-builds.js'
-export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
-export { readWasiProcV3Descriptor, wasiProcV3Needs, wasiProcV3Packages } from './wasi-proc-v3.js'
+export { prefetchStartFiles, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
+export { readWasiProcV3Descriptor, wasiProcV3Needs, wasiProcV3Packages, wasiRunCommand, type WasiRunCommand } from './wasi-proc-v3.js'
 export type { MissingContent } from './derivation-job.js'
 export { clearWarmContinuationInstances, continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -83,7 +83,8 @@ function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
     return stdin
   }) : undefined
   const hash = deriveInputsRef({ ...rest, quantum: deliveries === undefined ? q : { ...q, deliveries } })
-  return { key: request.fn + ':' + keys.contextHash + ':' + hash, timeMs, intentId }
+  // The same context first; in another one the answer holds if what it read is the same there
+  return { keys: [request.fn + ':' + keys.contextHash + ':' + hash, request.fn + ':' + hash], timeMs, intentId }
 }
 
 /**
@@ -332,8 +333,8 @@ export interface DerivationTableOptions {
   readonly onPending?: (drvHash: string, forMs: number) => void
   /** A guest run starts here: once per attempt, so a run restarted for missing content counts again. */
   readonly onRun?: (profile: DerivationDescriptor['profile']) => void
-  /** What a guest run this table started used, as its meter counted it (a machine or WASI process). */
-  readonly onUsage?: (usage: UsageVector) => void
+  /** What a guest run this table started used, as its meter counted it (a machine or WASI process), and how long it took from when it was asked for. */
+  readonly onUsage?: (usage: UsageVector, ms: number) => void
   /**
    * Whether a failed run's sandbox code is the run's own deterministic outcome (it then becomes
    * the output, `{ rejected: code }`). Any other failure is a fault of this device and interrupts
@@ -698,29 +699,34 @@ export class DerivationTable implements DeriveHost {
 
   // A bounded index into this table's own answers, never another replica's claims.
   readonly #quanta = new Map<string, { answer: DerivationAnswer; observed: NonNullable<DerivationJobResult['observed']> }>()
-  /** Deduplicate concurrent in-flight resolutions of the exact same `(execKey, view)` pair. */
-  readonly #inFlight = new Map<string, Promise<void>>()
+  /** What goes on here, by `execKey`: whoever asks for the same joins it. `stops`: it may be stopped, by whoever began it. */
+  readonly #inFlight = new Map<string, { readonly done: Promise<void>; readonly stops: AbortSignal | undefined }>()
 
   async #resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
-    const keys = this.#keys(request, d)
-    if (!doesQueryLog(d) && this.#options.abortFor?.(factId) === undefined && await this.#defers(d, keys.execKey, factId) === 0) {
-      const existing = this.#inFlight.get(keys.execKey)
-      if (existing !== undefined) {
-        try { await existing } catch (err) {
-          // It stopped for the facts before its own (`beforeWork`), which says nothing of this one's
-          if (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished') throw err
-          await this.#resolve(request, view, factId, run)
-        }
-        return
-      }
-      const p = this.#resolveUncached(d, keys, request, view, factId, run)
-      this.#inFlight.set(keys.execKey, p)
-      try { await p } finally { if (this.#inFlight.get(keys.execKey) === p) this.#inFlight.delete(keys.execKey) }
+    const keys = this.#keys(request, d), resolve = (): Promise<void> => this.#resolveUncached(d, keys, request, view, factId, run)
+    // One that asks the log is resolved for its own view, and joins only a run (`#resolveUncached`): another view's check says nothing of it
+    if (doesQueryLog(d) || await this.#defers(d, keys.execKey, factId) !== 0) return resolve()
+    await this.#together(keys.execKey, factId, resolve, () => this.#resolve(request, view, factId, run))
+  }
+
+  /** Join what goes on for `execKey` and then look `again`, or do `begin`, which others may join. */
+  async #together(execKey: string, factId: string | undefined, begin: () => Promise<void>, again: () => Promise<void>): Promise<void> {
+    const stops = this.#options.abortFor?.(factId), existing = this.#inFlight.get(execKey)
+    if (existing === undefined) {
+      const one = { done: begin(), stops }
+      this.#inFlight.set(execKey, one)
+      try { await one.done } finally { if (this.#inFlight.get(execKey) === one) this.#inFlight.delete(execKey) }
       return
     }
-    await this.#resolveUncached(d, keys, request, view, factId, run)
+    // One that may be stopped can't stop another's
+    if (stops !== undefined) return begin()
+    try { await existing.done } catch (err) {
+      // It stopped for the facts before its own (`beforeWork`), or whoever began it stopped it: neither says anything of this one
+      if (existing.stops?.aborted !== true && (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished')) throw err
+    }
+    return again()
   }
 
   async #resolveUncached(d: DerivationDescriptor, keys: DeriveKeys, request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
@@ -790,6 +796,7 @@ export class DerivationTable implements DeriveHost {
       // Its author claimed it at its turn: turned down here, it is for a state still to come
       if (taken === null && this.#eligibleClaimOutputs(keys.drvHash, d.profile, policy).size > 0) run?.beforeWork?.(true)
       if (policy.mode === 'claims-only') {
+        this.#options.onPending?.(keys.drvHash, Infinity)
         throw new FoldInterruptedError({
           reason: 'host-fault',
           detail: `${taken === 'disputed' ? 'DERIVATION_DISPUTED' : 'DERIVATION_AWAITING_ATTESTATION'}:${keys.drvHash}`,
@@ -810,23 +817,29 @@ export class DerivationTable implements DeriveHost {
     const candidate = d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs) &&
       (this.#options.sandbox as { auditMode?: boolean }).auditMode !== true ? quantumCandidate(request, keys) : null
     if (candidate !== null) {
-      const match = this.#quanta.get(candidate.key)
-      if (match !== undefined && this.#answers.get(match.answer.keys.execKey) === match.answer) {
+      for (const key of candidate.keys) {
+        const match = this.#quanta.get(key)
+        if (match === undefined || this.#answers.get(match.answer.keys.execKey) !== match.answer) continue
         const { answer, observed } = match
         const original = answer.request.inputs as Record<string, JsonValue>
         if ((observed.time === false || original.timeMs === candidate.timeMs) &&
-            (observed.intent === false || original.intentId === candidate.intentId)) {
+            (observed.intent === false || original.intentId === candidate.intentId) &&
+            (answer.keys.contextHash === keys.contextHash || await this.#valid(d, request, answer.reads, view, run))) {
           signal?.throwIfAborted()
           this.#learn({ ...answer, request, keys, ...(doesQueryLog(d) ? { view } : {}) })
           return
         }
       }
     }
-      signal?.throwIfAborted()
-    const answer = await this.#executed(d, request, keys, view, signal, run)
-    this.#learn(answer)
-    const observed = this.#observed.get(answer)
-    if (candidate !== null && observed !== undefined) remember(this.#quanta, candidate.key, { answer, observed })
+    signal?.throwIfAborted()
+    const execute = async (): Promise<void> => {
+      const answer = await this.#executed(d, request, keys, view, signal, run)
+      this.#learn(answer)
+      const observed = this.#observed.get(answer)
+      if (candidate !== null && observed !== undefined) for (const key of candidate.keys) remember(this.#quanta, key, { answer, observed })
+    }
+    if (!doesQueryLog(d)) return execute()
+    await this.#together(keys.execKey, factId, execute, () => this.#resolveUncached(d, keys, request, view, factId, run))
   }
 
   /** Whether this replica folded a step it left unexecuted and nobody has claimed (`defer`). */
@@ -1063,7 +1076,7 @@ export class DerivationTable implements DeriveHost {
     if (run.workingSets !== undefined && run.workingSets.length > 0) {
       for (const set of run.workingSets) for (const root of [set.from, ...set.to]) if (root !== null) remember(this.#pagesHeld, root, true)
       const bytes = encodeMachineHotPages(run.workingSets)
-      if (bytes !== null) hotPagesRef = casRef(await this.#options.cas.put(bytes, [], partition))
+      if (bytes !== null) hotPagesRef = casRef(await this.#options.cas.put(bytes, [], partition, { soon: true }))
     }
     const answer: DerivationAnswer = { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [],
       reads: run.reads, ...(doesQueryLog(d) ? { view } : {}), ...(hotPagesRef !== undefined ? { hotPagesRef } : {}), ...(run.usage !== undefined ? { usage: run.usage } : {}) }
@@ -1075,9 +1088,10 @@ export class DerivationTable implements DeriveHost {
   /**
    * What `execute` answers, its output and reads stored. A worker leaves out of its answer the nodes
    * it holds to be in this store, and a remembered run names nodes it stored before. Another tab may
-   * have deleted them, and nobody else has them. Storing the output goes by the store's catalogue, so
-   * by then this store has seen every deletion and has another identity: the run is asked for again,
-   * under that one, and brings all of its content.
+   * have deleted them, and nobody else has them. The store's catalogue names every deletion: after one
+   * this store has another identity, so the run is asked for again, under that one, and brings all of
+   * its content. Whoever is shown the answer doesn't wait until it is stored; whatever keeps it does
+   * (`ContentAddressedStore.stored`).
    */
   async #stored<R extends { readonly output: JsonValue; readonly reads: JsonValue }>(partition: CasPartition, execute: () => Promise<R>) {
     const cas = this.#options.cas
@@ -1088,9 +1102,9 @@ export class DerivationTable implements DeriveHost {
       // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
       const outputBytes = utf8(canonicalJson(run.output))
       const readsBytes = utf8(canonicalJson(run.reads, READ_SET_LIMITS))
-      const outputRoot = casRef(await cas.put(outputBytes, contentResourceHashes([run.output]), partition))
-      const readsRoot = casRef(await cas.put(readsBytes, contentResourceHashes([run.reads]), partition))
-      if (cas.readCacheIdentity === store) return { run, outputRoot, readsRoot }
+      const outputRoot = casRef(await cas.put(outputBytes, contentResourceHashes([run.output]), partition, { soon: true }))
+      const readsRoot = casRef(await cas.put(readsBytes, contentResourceHashes([run.reads]), partition, { soon: true }))
+      if (await cas.observeSweeps() === store) return { run, outputRoot, readsRoot }
       perfCount('derivation.content-deleted')
     }
     // This device's fault, not the run's outcome: the fold waits and tries again
@@ -1124,9 +1138,8 @@ export class DerivationTable implements DeriveHost {
     const partition = this.partition
     const readPart = this.#readPartition
     const unheld = async (hashes: Iterable<string>): Promise<string[]> => {
-      const out: string[] = []
-      for (const h of new Set(hashes)) if ((await cas.get(h, readPart)) === null) out.push(h)
-      return out
+      const named = [...new Set(hashes)], held = await cas.getMany(named, readPart, { view: true })
+      return named.filter((_, i) => held[i] === null)
     }
     const program = async (): Promise<void> => {
       const progHash = parseCasRef(d.program)
@@ -1173,8 +1186,10 @@ export class DerivationTable implements DeriveHost {
       const record = (v: JsonValue | undefined): Readonly<Record<string, JsonValue>> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Readonly<Record<string, JsonValue>> : {}
       const given = record(record(request.inputs).packages)
       const refs = [...Object.values(await wasiProcV3Packages(cas, d, readPart)), ...Object.values(given)]
-      const want = await unheld(refs.filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref)).map(parseCasRef))
+      const mounted = refs.filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref)), want = await unheld(mounted.map(parseCasRef))
       if (want.length > 0) await fetch(want, { links: false })
+      // A process that goes on has read what a start reads
+      if (typeof record(record(request.inputs).quantum).checkpointRoot !== 'string') await prefetchStartFiles(cas, d.program, mounted, fetch, readPart)
     }
     // Private drive/file/checkpoint hashes live in sealed private CAS only — never ask the public host for them.
     if (partition !== 'public') {
@@ -1207,8 +1222,10 @@ export class DerivationTable implements DeriveHost {
       const inputRec = request.inputs !== null && typeof request.inputs === 'object' && !Array.isArray(request.inputs)
         ? request.inputs as Readonly<Record<string, JsonValue>> : {}
       const dirs: string[] = ['/']
-      if (typeof inputRec.cwd === 'string') {
-        const mapped = inputRec.cwd === '/mnt' ? '/' : inputRec.cwd.startsWith('/mnt/') ? inputRec.cwd.slice('/mnt'.length) : inputRec.cwd
+      // A shell goes there before anything else
+      const pwd = (inputRec.env as Readonly<Record<string, JsonValue>> | null | undefined)?.PWD
+      if (typeof pwd === 'string') {
+        const mapped = pwd === '/mnt' ? '/' : pwd.startsWith('/mnt/') ? pwd.slice('/mnt'.length) : pwd
         if (mapped.startsWith('/')) dirs.push(mapped)
       }
       await prefetchVfsDrive(cas, treeRoot, dirs, fetch, partition)
@@ -1630,8 +1647,7 @@ export class DerivationTable implements DeriveHost {
       const h = CAS_REF.exec(r)?.[1]
       return h !== undefined && !this.#hintsRead.has(h) ? [h] : []
     }).slice(0, HOT_PAGES_NODES_PER_RUN)
-    const absent: string[] = []
-    for (const h of unread) if (await this.#options.cas.get(h, partition) === null) absent.push(h)
+    const here = await this.#options.cas.getMany(unread, partition, { view: true }), absent = unread.filter((_, i) => here[i] === null)
     if (absent.length > 0) await fetch(absent).catch(() => {})
     for (const h of unread) {
       remember(this.#hintsRead, h, true)
@@ -1848,6 +1864,7 @@ export class DerivationTable implements DeriveHost {
    */
   async #execute(d: DerivationDescriptor, request: DeriveRequest, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[]; libraries?: readonly string[]; usage?: UsageVector }> {
     this.#options.onRun?.(d.profile)
+    const began = performance.now()
     if (d.profile === WASI_PROC_V3_PROFILE) {
       const sb = this.#options.sandbox as { readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
@@ -1876,7 +1893,7 @@ export class DerivationTable implements DeriveHost {
         : res.reads!
       const usage = (res.output as { usage?: UsageVector } | null)?.usage
       const used = usage !== undefined && typeof usage === 'object' ? { usage } : {}
-      if (used.usage !== undefined) this.#options.onUsage?.(used.usage)
+      if (used.usage !== undefined) this.#options.onUsage?.(used.usage, performance.now() - began)
       // A resident process's step whose output is past the limits is refused, as a one-shot run is
       if (!fitsWasiProcV3Output(res.output)) return { ...used, output: { rejected: 'wasi:output_too_large' }, reads: storedWasiProcV3Reads(reads as JsonValue, request.context) }
       // A resident process that resumed with no advice: the rest of its image may come while idle
@@ -1892,7 +1909,7 @@ export class DerivationTable implements DeriveHost {
     await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))
     let workingSets: readonly MachineWorkingSet[] = []
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view, run, sets => { workingSets = sets })
-    if (res.usage !== undefined) this.#options.onUsage?.(res.usage)
+    if (res.usage !== undefined) this.#options.onUsage?.(res.usage, performance.now() - began)
     if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {
       // Not the run's outcome but this device's: the fold waits and tries again
       throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVATION_RUN_FAILED:${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}` })

@@ -1,5 +1,5 @@
 import type { PublicName } from './public-name.js'
-import { RUNS_RELATION } from './announced-runs.js'
+import { DueWork } from './due-work.js'
 import { assertGenesisRecords, domainLabel, domainsOf, type LogDomains } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } from './log-entries.js'
 import { DEFAULT_SETTLEMENT, settlementOf, type ResolvedSettlement } from './log-anchors.js'
@@ -70,7 +70,7 @@ import { contentFrom, contentInStore, type ContentHost } from './content-host.js
 import { isLogHost, type LogHost } from './log-hosts.js'
 import { NegentropyIndex } from './negentropy-index.js'
 import { NAMED_PARTS } from './log-session-checkpoint-format.js'
-import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, CopyCompared, CopiesCompared, CopyMessages, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, ContentUnavailable, AuthorityRefusal, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry } from './log-session-types.js'
+import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, OfferedCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, SubmitEntryResult, CopyCompared, CopiesCompared, CopyMessages, CopyStep, CopyPage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, CertificatePage, DomainReached, ContentUnavailable, AuthorityRefusal, SelfAdmitted, SubmitEntriesParams, SubmitRefusal, SubmittedEntry } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -413,8 +413,6 @@ export interface LogServiceOptions {
    * (`PRINCIPAL_SUSPENDED`), before an administrator removes them on the log itself.
    */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
-  /** Group submits into storage batches under load (0: no delay). */
-  readonly batchWindowMs?: number
   /**
    * The heavy builtins a log's page uses, as the hosting service knows it (a SQL page, a VM page):
    * sent in the boot answer (`BootResponse.prefetch`) so clients start loading them with the boot.
@@ -490,7 +488,7 @@ export function contentOfLog({ logId, store }: { readonly logId: string; readonl
 }
 
 const TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
-const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'voteStore', 'content', 'authorityCache'])
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'origins', 'suspendedAccount', 'prefetch', 'autoVote', 'voteStore', 'content', 'authorityCache'])
 
 /**
  * The service stores and relays signed facts and serves content, checkpoints and views. It
@@ -532,7 +530,7 @@ const isStub = (spec: DomainRecord, { domain, label, id, copy, at }: StoredLogEn
 const KEY_NEEDED = Object.freeze({ ok: false, code: 'KEY_NEEDED', reason: 'it does not hold without the keys of those who signed it: give them with it' } as const)
 const SIGNATURE_WRONG = 'The entry\'s signatures do not hold for the keys given with it'
 /** What an entry of somebody who has not joined may say beside its commands. */
-const GUEST_NOTES: ReadonlySet<string> = new Set(['credential', 'guest_name', 'preview', 'claim', RUNS_RELATION])
+const GUEST_NOTES: ReadonlySet<string> = new Set(['credential', 'guest_name', 'preview', 'claim'])
 const suspended = (id: PrincipalId) => ({ ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${id.slice(0, 12)} is suspended on this service` } as const)
 const STRANGER = Object.freeze({ ok: false, code: 'UNAUTHORIZED', reason: 'not on this log' } as const)
 /** Undoes a joint write (`submitTogether`): the entry refused, and why. */
@@ -595,18 +593,15 @@ export class LogService {
 
   /** Wall clock that signed requests are checked against (not a log's logical clock). */
   readonly #now: () => number
-  readonly #batchWindowMs: number
   /** Submits waiting to share a storage batch, by log and domain (`submitEntries`). */
   readonly #submitQueues = new Map<string, { waiters: SubmitWaiter[]; scheduled: boolean }>()
-  /** When each log and domain last committed a batch (wall clock). */
-  readonly #lastBatchAt = new Map<string, number>()
   readonly #suspendedAccount: ((logId: string, accountId: string) => boolean) | null
   readonly #prefetch: ((logId: string) => readonly string[] | undefined) | null
   readonly #autoVote: boolean
   /** What this service signed (`voteStore`); beside the logs it is written in the call's own step. */
   readonly #voteStore: BytesStore
-  /** The next voting pass scheduled per log (`#scheduleVote`). */
-  readonly #voteTimers = new Map<string, { readonly at: number; readonly timer: ReturnType<typeof setTimeout> }>()
+  /** By log, its next voting pass (`#wakeVote`). */
+  readonly #voteDue = new DueWork()
 
   constructor(options?: LogServiceOptions) {
     assertKnownOptions(options, LOG_SERVICE_OPTIONS, 'LogService')
@@ -623,7 +618,6 @@ export class LogService {
       },
     }
     this.#prefetch = options?.prefetch ?? null
-    this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
     const origins = options?.origins ?? []
     this.#isOrigin = typeof origins === 'function' ? origins : origin => origins.includes(origin)
@@ -1001,7 +995,7 @@ export class LogService {
 
   #announce(logId: string): Announced {
     let a = this.#announced.get(logId)
-    if (a === undefined) this.#announced.set(logId, a = { entries: [], sealed: new Map(), sealedCount: 0, lockboxes: [], votes: false, asked: [] })
+    if (a === undefined) this.#announced.set(logId, a = { domains: new Set(), entries: [], sealed: new Map(), sealedCount: 0, lockboxes: [], votes: false, asked: [] })
     return a
   }
 
@@ -1035,6 +1029,7 @@ export class LogService {
         ...(announced === undefined || (announced.sealed !== null && announced.sealed.size === 0) ? {} : { sealed: announced.sealed === null ? null : [...announced.sealed] }),
         ...(announced === undefined || announced.lockboxes?.length === 0 ? {} : { lockboxes: announced.lockboxes }),
         ...(announced?.votes === true ? { votes: true } : {}),
+        ...(announced?.domains === null ? {} : { domains: [...announced?.domains ?? []] }),
         ...(announced?.voters === true ? { voters: true } : {}),
         ...(announced === undefined || announced.asked.length === 0 ? {} : { asked: announced.asked }),
       }
@@ -1636,6 +1631,7 @@ export class LogService {
     }
     this.#appended.add(logId)
     const announced = this.#announce(logId)
+    announced.domains?.add(votedOn(domain) ?? domain)
     const tag = noticeTag(logId, domain, copy)
     const began = this.#logs.get(logId)?.authority.began
     const spec = began === undefined ? undefined : domainRecordOf(began, entry.domain)
@@ -2422,17 +2418,12 @@ export class LogService {
   #scheduleSubmits(key: string, logId: string, domain: string): void {
     const q = this.#submitQueues.get(key)!
     q.scheduled = true
-    const wait = this.#batchWindowMs === 0 ? 0 : Math.max(0, (this.#lastBatchAt.get(key) ?? -Infinity) + this.#batchWindowMs - this.#now())
-    const flush = () => {
-      // A waiter hears of its entries once they are stored, or that they are not
-      const taken: SubmitWaiter[] = []
-      this.#run(() => this.#flushSubmits(key, logId, domain, taken)).then(results => {
-        let at = 0
-        for (const w of taken) w.resolve(results.slice(at, at += w.items.length))
-      }, err => { for (const w of taken) w.reject(err) })
-    }
-    if (wait > 0) setTimeout(flush, wait)
-    else flush()
+    // A waiter hears of its entries once they are stored, or that they are not
+    const taken: SubmitWaiter[] = []
+    this.#run(() => this.#flushSubmits(key, logId, domain, taken)).then(results => {
+      let at = 0
+      for (const w of taken) w.resolve(results.slice(at, at += w.items.length))
+    }, err => { for (const w of taken) w.reject(err) })
   }
 
   /** Commit the waiting submits of one domain, up to a batch at a time; `taken` gets the waiters of this one. */
@@ -2449,12 +2440,9 @@ export class LogService {
     else {
       // The rest go in the next batch, at once
       q.scheduled = false
-      this.#lastBatchAt.delete(key)
       this.#scheduleSubmits(key, logId, domain)
     }
-    const results = await this.#submitEntries(logId, domain, taken.flatMap(w => w.items), taken.flatMap(w => w.items.map(() => w.caller)))
-    if (this.#batchWindowMs > 0) this.#lastBatchAt.set(key, this.#now())
-    return results
+    return this.#submitEntries(logId, domain, taken.flatMap(w => w.items), taken.flatMap(w => w.items.map(() => w.caller)))
   }
 
   /** Check each item independently; a retry answers with the entry already stored. */
@@ -3195,6 +3183,33 @@ export class LogService {
     })
   }
 
+  /**
+   * Of the domains in `reached`, those where a pull would bring something, or where it can't be said: one request, where asking each domain
+   * takes one for each.
+   */
+  newsSince(logId: string, reached: Readonly<Record<string, DomainReached>>, options?: LogReader): Promise<readonly string[]> {
+    return this.#run(async () => {
+      const log = await this.#getLog(logId), domains = Object.entries(reached)
+      if (domains.length > PULL_PAGE_ENTRIES) throw new Error(`NEWS_DOMAINS_INVALID: at most ${PULL_PAGE_ENTRIES} domains`)
+      if (domains.some(([, at]: [string, Partial<DomainReached> | null]) => typeof at?.entries !== 'string' || typeof at.votes !== 'string')) throw new Error('PULL_CURSOR_INVALID')
+      // Whoever pulls learns that too
+      if (log.restored) return domains.map(([domain]) => domain)
+      const checked = options?.reader === undefined ? null : await this.#checkRequest(log, options.reader, 'read', 'read'), reads = checked?.ok === true
+      // Whose clock is wrong hears the time, as from a pull
+      if (checked?.ok === false && checked.reason.startsWith('REQUEST_STALE:')) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
+      const news = await Promise.all(domains.map(async ([domain, { entries, votes, head }]) => {
+        if (domainRecordOf(log.authority.began, domain) === undefined || (!reads && !isOpen(log.authority.began, domain))) return true
+        if ((await this.#entryPage(log, domain, entries, 1)).entries.length > 0 || (await this.#votePage(log, domain, votes, 1, false)).entries.length > 0) return true
+        if (this.#laneSegmentsOf(log, domain) !== null) {
+          if ((await this.#get<CertificateTip>(EntryKeys.certificateTip(logId, domain)))?.head !== head) return true
+          if ((await this.#scan(EntryKeys.contested(logId, domain))).length > 0) return true
+        } else if (!this.#hasPrograms(log, domain)) return false
+        return (await this.#wanted(logId, domain)).wants.length > 0
+      }))
+      return domains.flatMap(([domain], i) => news[i] ? [domain] : [])
+    })
+  }
+
   // --- Certificates of the `settled-sequence` lane (docs/SOVEREIGN_DOMAINS.md §3): stored and relayed ---
 
   /**
@@ -3270,7 +3285,9 @@ export class LogService {
     if (later) this.#put(tipKey, { height, head: digest, step } satisfies CertificateTip)
     if (rules !== undefined) await this.#addAuthority(log, [], c)
     this.#appended.add(logId)
-    this.#announce(logId).votes = true
+    const announced = this.#announce(logId)
+    announced.votes = true
+    announced.domains?.add(domain)
     await this.#forgetHidden(log, domain, c.batch.height)
     return null
   }
@@ -3507,16 +3524,7 @@ export class LogService {
   }
 
   #wakeVote(logId: string, delayMs: number): void {
-    const at = this.#now() + Math.max(0, delayMs)
-    const pending = this.#voteTimers.get(logId)
-    if (pending !== undefined && pending.at <= at) return
-    if (pending !== undefined) clearTimeout(pending.timer)
-    const timer = setTimeout(() => {
-      this.#voteTimers.delete(logId)
-      void this.vote(logId).catch(() => undefined)
-    }, Math.min(Math.max(0, delayMs), 0x7fffffff)) // the longest a timer takes; the run then sets the next
-    ;(timer as { unref?: () => void }).unref?.()
-    this.#voteTimers.set(logId, { at, timer })
+    this.#voteDue.in(logId, delayMs, () => { void this.vote(logId).catch(() => undefined) })
   }
 
   /**
@@ -3880,6 +3888,7 @@ export class LogService {
         const opened = this.#announce(logId)
         opened.entries = null
         opened.sealed = null
+        opened.domains = null
         // While it was filled it wasn't found, for those it goes by either
         this.#follow(logId, null, log.authority)
         this.#oweNews(logId)
@@ -4536,12 +4545,13 @@ export class LogService {
    * plain bytes either way. With `closure: true` the answer goes on, while its byte budget lasts,
    * with what the answered nodes link, breadth first (a node after the one linking it), so a
    * reader fetching a whole tree gets it in about one answer per budget; a linked node the log
-   * does not hold is left out, never reported absent.
+   * does not hold is left out, never reported absent. With `links: true` each node says what it links,
+   * for a caller that passes its body on without opening it.
    */
   getContent(
     logId: string | null,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     return this.#contentOf(logId, hashes, options)
   }
@@ -4549,7 +4559,7 @@ export class LogService {
   #contentOf(
     logId: string | null,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     options?.signal?.throwIfAborted()
     return (async () => {
@@ -4569,7 +4579,7 @@ export class LogService {
       const withLinks = (value: { readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[] } | null): Got =>
         value === null ? null : { body: value.body, plainByteLength: value.plainByteLength, links: value.links ?? [] }
       const outcome = (o: TransferOutcome): Got => { if (!o.ok) throw o.error; return withLinks(o.value) }
-      const wantsLinks = options?.closure === true
+      const wantsLinks = options?.closure === true || options?.links === true
       const transferOptions = wantsLinks ? { links: true } : {}
       // The external image store has no revision signal. Share pending reads there,
       // but never use a log's private grant as evidence that the image contains a hash.
@@ -4690,7 +4700,7 @@ export class LogService {
         if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
           plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
         // The transport may mutate or transfer the returned buffer.
-        nodes.push({ hash, encoded: new Uint8Array(got.body), partition: 'public' })
+        nodes.push({ hash, encoded: new Uint8Array(got.body), partition: 'public', ...(options?.links === true ? { links: got.links } : {}) })
         sent.add(hash)
         bytes += got.body.byteLength
         plainBytes += got.plainByteLength
@@ -5035,6 +5045,8 @@ interface Announced {
   /** `bytes`: of the entries and of `keyed`, the authors whose keys are beside the first of theirs. */
   publicBatch?: { domain: string; entries: GivenEntry[]; said: LogEntry[]; bytes: number } | null
   inlineNodes?: Map<string, Uint8Array>
+  /** Null: not told which. */
+  domains: Set<string> | null
   entries: string[] | null
   sealed: Map<string, string[]> | null
   sealedCount: number

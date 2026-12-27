@@ -287,7 +287,9 @@ impl LiveInstance {
         if path.starts_with('/') {
             all.push(path.to_string());
         } else if path.contains('/') {
-            all.push(format!("{}/{path}", host.proc.cwd()));
+            // Nothing is found from a directory that was removed
+            let Some(cwd) = host.proc.cwd(host.sh) else { return Ok(None) };
+            all.push(format!("{}/{path}", if cwd == "/" { "" } else { cwd }));
         } else {
             all.extend(from.filter(|d| d.starts_with('/')).map(|d| format!("{d}/{path}")));
             let paths = host.proc.env_var("LD_LIBRARY_PATH").unwrap_or_default();
@@ -659,10 +661,10 @@ fn parameters(mut code: u64) -> u8 {
     let mut n = 0;
     if code >> 63 == 1 {
         while code & 0xff != 0 {
-            n += (code >> 3 & 31) as u32 + 1;
+            n += (code >> 3 & 31) as u8 + 1;
             code >>= 8;
         }
-        return n.min(NO_COUNT as u32) as u8;
+        return n;
     }
     while code & 7 != 0 {
         code >>= 3;

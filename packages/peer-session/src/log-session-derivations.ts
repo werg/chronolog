@@ -56,7 +56,7 @@ export interface LogSessionDerivationsAccess {
   readonly abortable: Map<string, AbortSignal>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
   makeAuthorityOracle(): AuthorityOracle
-  readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string; readonly promised?: boolean }>
+  readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string }>
   /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
   readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>
   readonly domainSpecs: Map<string, DomainRecord>
@@ -67,9 +67,7 @@ export interface LogSessionDerivationsAccess {
   readonly claimAnySize: boolean
   /** Per domain, how many bytes the runs were worth that nobody claimed since the last claim (`claimsFor`). */
   readonly worthLeft: Map<string, number>
-  /** The programs whose last run here wrote more than a claim of it was worth: nobody is told to wait for the next. */
-  readonly leftUnclaimed: Set<string>
-  commitAuthored(domain: string, draft: OwnDraft, options: { readonly attest: boolean }): Promise<{
+  commitAuthored(domain: string, draft: OwnDraft): Promise<{
     readonly entry: LogEntry
     readonly factId: string
     readonly provisionalOutcome: CommandOutcomeRecord | undefined

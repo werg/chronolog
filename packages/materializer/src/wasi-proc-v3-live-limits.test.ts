@@ -25,7 +25,7 @@ function wasm(wat: string): Uint8Array {
 /** `$dofork` answers the PID, 0 in the child, or minus the errno. `$num` prints a number and a space. */
 const program = (body: string, pages = 2): string => `(module
   (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
-  (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+  (import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
   (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
@@ -153,7 +153,7 @@ describe('what the processes of a run may hold', () => {
   it('ends the youngest process when those there are grow past 4 GiB together', async () => {
     // 70 children wait for one pipe, grow to 64 MiB each and wait for another; `$i` counts those that SIGKILL ended
     const output = await run(program(`(func (export "_start") (local $i i32) (local $n i32) (local $pid i32)
-      (drop (call $pipe (i32.const 16)))
+      (drop (call $pipe (i32.const 16) (i32.const 0)))
       (loop $again
         (local.set $pid (call $dofork))
         (if (i32.eqz (local.get $pid)) (then
@@ -175,7 +175,7 @@ describe('what the processes of a run may hold', () => {
   // One process starts children that wait for its pipe until a start is refused, prints the errno
   // and their number, then closes the pipe and reaps them.
   const crowd = (pages: number): string => program(`(func (export "_start") (local $i i32) (local $pid i32)
-    (drop (call $pipe (i32.const 16)))
+    (drop (call $pipe (i32.const 16) (i32.const 0)))
     (loop $again
       (local.set $pid (call $dofork))
       (if (i32.eqz (local.get $pid)) (then
@@ -200,7 +200,7 @@ describe('what the processes of a run may hold', () => {
   it('has a pipe take 64 KiB, and then none from one that does not wait', async () => {
     const output = await run(program(`(import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $flags (param i32 i32) (result i32)))
       (func (export "_start") (local $n i32) (local $errno i32)
-        (drop (call $pipe (i32.const 16)))
+        (drop (call $pipe (i32.const 16) (i32.const 0)))
         (drop (call $flags (i32.load (i32.const 20)) (i32.const 4)))
         (loop $more
           (i32.store (i32.const 0) (i32.const 65536)) (i32.store (i32.const 4) (i32.const 40000))
@@ -261,7 +261,7 @@ describe('what the processes of a run may hold', () => {
     const output = await run(program(`(func (export "_start") (local $fd i32) (local $pid i32)
       (local.set $fd (call $open (i32.const 0) (i32.const 1)))
       (drop (call $poke (local.get $fd) (i64.const 9000) (i32.const 7)))
-      (drop (call $pipe (i32.const 16)))
+      (drop (call $pipe (i32.const 16) (i32.const 0)))
       (local.set $pid (call $dofork))
       (if (i32.eqz (local.get $pid)) (then
         (drop (call $close (i32.load (i32.const 20))))
@@ -298,7 +298,7 @@ describe('what the processes of a run may hold', () => {
   // The child reads the pipe a byte at a time while its parent asks after each whether it has ended
   it('starts a child that waits many times once', async () => {
     const output = await run(program(`(func (export "_start") (local $i i32) (local $pid i32)
-      (drop (call $pipe (i32.const 16)))
+      (drop (call $pipe (i32.const 16) (i32.const 0)))
       (local.set $pid (call $dofork))
       (if (i32.eqz (local.get $pid)) (then
         (drop (call $close (i32.load (i32.const 20))))

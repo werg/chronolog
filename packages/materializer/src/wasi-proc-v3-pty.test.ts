@@ -11,7 +11,8 @@ afterEach(() => { clearWarmContinuationInstances() })
 const login = (does: string) => fork(`(call $login (local.get $m)) ${does}`)
 const PTMX = `(local.set $m (call $open '/dev/ptmx' (i32.const 0)))`
 const m = '(local.get $m)', pty = '(local.get $s)', pid = '(local.get $pid)', char = (c: string) => c.charCodeAt(0)
-const SIGTTOU_TAKEN = drop($('catch', 1 << 21, 0))
+/** As a shell does. */
+const SIGTTOU_IGNORED = drop($('catch', 0, 0, 1 << 21, 0))
 /** Makes a process a group of its own, from both sides. */
 const own = (child: string) => drop($('setpgid', child, child))
 /** Goes on once its process group is in the foreground of descriptor 0. */
@@ -72,8 +73,8 @@ describe('a pseudo-terminal', () => {
 
   it('has its size from either side, of which its foreground hears once', async () => {
     const size = (fd: number | string) => `${drop($('tty_get', fd, 1100))} ${num('(i32.load16_u (i32.const 1148))')} ${num('(i32.load16_u (i32.const 1150))')}`
-    expect(await prints(`${PTMX} ${num($('tty_size_set', m, 80, 24))} ${drop($('pipe', 60))}
-      ${login(`${drop($('catch', 1 << 27, 0))} ${size(0)} (call $say 'R') ${$('show', 0)} ${drop($('next', 44))} ${num('(i32.load (i32.const 44))')} ${size(0)}
+    expect(await prints(`${PTMX} ${num($('tty_size_set', m, 80, 24))} ${drop($('pipe', 60, 0))}
+      ${login(`${drop($('catch', 1 << 27, 0, 0, 0))} ${size(0)} (call $say 'R') ${$('show', 0)} ${drop($('next', 44))} ${num('(i32.load (i32.const 44))')} ${size(0)}
         ${num($('tty_size_set', 0, 100, 30))} ${drop($('next', 44))} ${num('(i32.load (i32.const 44))')} ${num($('tty_size_set', 0, 1, 2))}`)}
       ${$('until', m, char('R'))} ${num($('tty_size_set', m, 100, 30))} ${$('all', m)} ${size(m)}
       ${num($('tty_size_set', m, 65536, 1))} ${num($('tty_size_set', '(i32.load (i32.const 60))', 1, 1))}`))
@@ -84,25 +85,25 @@ describe('a pseudo-terminal', () => {
 describe('the terminal of a session', () => {
   it('is taken by who leads a session without one, and by nobody else', async () => {
     const control = (fd: string, take: number) => num($('tty_control', fd, take))
-    expect(await prints(`${PTMX} (local.set $s (call $open '/dev/pts/0' (i32.const 0))) ${drop($('catch', 1, 0))}
+    expect(await prints(`${PTMX} (local.set $s (call $open '/dev/pts/0' (i32.const 0))) ${drop($('catch', 1, 0, 0, 0))}
       ${control(pty, 2)} ${control(pty, 0)} ${num($('tty_group', pty, 44))}
       ${fork(control(pty, 1))} ${$('wait', pid, 0)}
       ${control(pty, 1)} ${control(pty, 1)} ${num($('tty_group', m, 44))} ${num('(i32.load (i32.const 44))')}
       (local.set $n (call $open '/dev/ptmx' (i32.const 0))) (local.set $n (call $open '/dev/pts/1' (i32.const 0))) ${control('(local.get $n)', 1)}
       ${fork(`${control(pty, 0)} ${drop($('setsid', 40))} ${control(pty, 1)} ${num($('tty_group', pty, 44))} ${control('(local.get $n)', 1)} (call $exit (i32.const 0))`)} ${$('wait', pid, 0)}
       ${control(pty, 0)} ${drop($('next', 44))} ${num('(i32.load (i32.const 44))')} ${num("(i32.lt_s (call $open '/dev/tty' (i32.const 0)) (i32.const 0))")}
-      ${drop($('pipe', 60))} ${control('(i32.load (i32.const 60))', 1)}`))
+      ${drop($('pipe', 60, 0))} ${control('(i32.load (i32.const 60))', 1)}`))
       .toBe('28 59 59 63 0 0 0 0 1 63 63 63 59 0 0 0 1 1 59 ')
   })
 
   it('hangs up when its master is closed: who takes no notice ends, also one that is stopped', async () => {
     const wait = `${drop($('close', '(i32.load (i32.const 64))'))} ${$('until', m, char('R'))} ${drop($('close', m))} ${$('show', '(i32.load (i32.const 60))')} ${$('wait', pid, 0)}`
     // The session's leader ends by SIGHUP, and so does its stopped child, the last with the pipe's end
-    expect(await prints(`${PTMX} ${drop($('pipe', 60))}
+    expect(await prints(`${PTMX} ${drop($('pipe', 60, 0))}
       ${login(`${fork(`${own('(i32.const 0)')} ${$('show', 0)}`)} ${own(pid)} ${$('wait', pid, 2)} (call $say 'R') ${$('show', 0)}`)} ${wait}`))
       .toBe('5503 REOF 1 ')
-    expect(await prints(`${PTMX} ${drop($('pipe', 60))}
-      ${fork(`${drop($('dup2', 1, 9))} ${$('login', m)} ${drop($('catch', 1, 0))} (call $say 'R') (local.set $s (call $get (i32.const 0))) ${drop($('dup2', 9, 1))}
+    expect(await prints(`${PTMX} ${drop($('pipe', 60, 0))}
+      ${fork(`${drop($('dup2', 1, 9, 0))} ${$('login', m)} ${drop($('catch', 1, 0, 0, 0))} (call $say 'R') (local.set $s (call $get (i32.const 0))) ${drop($('dup2', 9, 1, 0))}
         ${$('tell', pty)} ${drop($('next', 44))} ${num('(i32.load (i32.const 44))')} ${$('show', 0)} ${num("(call $put (i32.const 0) 'x')")} ${num($('tty_get', 0, 1100))} (call $tell (call $open '/dev/pts/0' (i32.const 0)))`)} ${wait}`))
       .toBe('REOF 1 EOF 29 29 E44 EOF 0 ')
   })
@@ -112,7 +113,7 @@ describe('job control', () => {
   it('stops a command at Ctrl-Z, which goes on in the background until it reads, and then in the foreground', async () => {
     // PID 1 is the emulator, 2 the shell and 3 the command
     expect(await prints(`${PTMX}
-      ${login(`${SIGTTOU_TAKEN}
+      ${login(`${SIGTTOU_IGNORED}
         ${fork(`${own('(i32.const 0)')} ${foreground(3)} (call $say 'R') ${$('show', 0)} (call $exit (i32.const 7))`)}
         ${own(pid)} ${drop($('tty_set_group', 0, pid))} ${$('wait', pid, 2)}
         ${drop($('tty_set_group', 0, 2))} ${drop($('kill', -3, 18))} ${$('wait', pid, 8)} ${$('wait', -1, 2)} (call $say 'S')
@@ -121,7 +122,7 @@ describe('job control', () => {
       .toBe('R^Z5247 65535 5503 Sx\r\nx\r\n1792 E29 0 ')
   })
 
-  it('stops who writes or sets the terminal in the background, unless it takes the signal, and refuses who nobody could continue', async () => {
+  it('stops who writes or sets the terminal in the background, unless it ignores the signal, and refuses who nobody could continue', async () => {
     const background = (does: string) => `${fork(`${own('(i32.const 0)')} ${does}`)} ${own(pid)}`
     expect(await prints(`${PTMX} ${login(`
       ${mode(0, 0, lflag(0, TOSTOP))}
@@ -129,11 +130,12 @@ describe('job control', () => {
       ${mode(0, 0, lflag(TOSTOP, 0))}
       ${background("(call $say 'free ')")} ${$('wait', pid, 0)}
       ${background(`${drop($('tty_get', 0, 1100))} (call $quit ${$('tty_set', 0, 0, 1100)})`)} ${$('wait', pid, 2)} ${drop($('kill', pid, 18))} ${$('wait', pid, 0)}
-      ${background(`${SIGTTOU_TAKEN} ${drop($('tty_get', 0, 1100))} (call $quit ${$('tty_set', 0, 0, 1100)})`)} ${$('wait', pid, 2)}
-      ${background(`${drop($('catch', 1 << 20, 0))} (call $exit (i32.sub (i32.const 0) ${$('get', 0)}))`)} ${$('wait', pid, 2)}
-      ${drop($('pipe', 60))}
+      ${background(`${SIGTTOU_IGNORED} ${drop($('tty_get', 0, 1100))} (call $quit ${$('tty_set', 0, 0, 1100)})`)} ${$('wait', pid, 2)}
+      ${background(`${drop($('catch', 1 << 21, 0, 0, 0))} ${drop($('tty_get', 0, 1100))} (call $quit ${$('tty_set', 0, 0, 1100)})`)} ${$('wait', pid, 2)}
+      ${background(`${drop($('catch', 0, 0, 1 << 20, 0))} (call $exit (i32.sub (i32.const 0) ${$('get', 0)}))`)} ${$('wait', pid, 2)}
+      ${drop($('pipe', 60, 0))}
       ${background(`${fork(`(loop $w ${drop($('yield'))} (br_if $w (i32.ne ${$('kill', 8, 0)} (i32.const 71)))) ${$('show', 0)}`)}`)} ${$('wait', pid, 0)} ${drop($('close', '(i32.load (i32.const 64))'))} ${$('show', '(i32.load (i32.const 60))')}`)}
-      ${$('all', m)}`)).toBe('0 5759 9 0 free 0 5759 6912 0 7424 0 E29 EOF E29 ')
+      ${$('all', m)}`)).toBe('0 5759 9 0 free 0 5759 6912 0 6912 7424 0 E29 EOF E29 ')
   })
 })
 
@@ -162,7 +164,7 @@ describe('a stopped process', () => {
   })
 
   it('has no parent once that has ended, in the same step as in a later one', async () => {
-    const step = await job(program(`${drop($('pipe', 60))} ${fork(`${fork(`(loop $w ${drop($('yield'))} (br_if $w (i32.ne ${$('kill', 2, 0)} (i32.const 71)))) ${drop($('ids', 48))} ${num('(i32.load (i32.const 52))')}`)}`)}
+    const step = await job(program(`${drop($('pipe', 60, 0))} ${fork(`${fork(`(loop $w ${drop($('yield'))} (br_if $w (i32.ne ${$('kill', 2, 0)} (i32.const 71)))) ${drop($('ids', 48))} ${num('(i32.load (i32.const 52))')}`)}`)}
       ${$('wait', pid, 0)} ${drop($('close', '(i32.load (i32.const 64))'))} ${$('show', '(i32.load (i32.const 60))')}`))
     const [whole] = await steps(step, 100_000_000), cut = await steps(step, 100)
     expect(whole).toMatchObject({ status: 'exited', stdout: '0 0 EOF ' })
@@ -179,7 +181,7 @@ describe('a stopped process', () => {
 })
 
 describe('the terminal that a long-running job is at', () => {
-  const SHELL = program(`${SIGTTOU_TAKEN}
+  const SHELL = program(`${SIGTTOU_IGNORED}
     ${fork(`${own('(i32.const 0)')} ${foreground(2)} ${$('show', 0)} (call $exit (i32.const 7))`)}
     ${own(pid)} ${drop($('tty_set_group', 0, pid))} ${$('wait', pid, 2)} ${drop($('tty_set_group', 0, 1))} ${$('show', 0)}
     ${drop($('tty_set_group', 0, pid))} ${drop($('kill', -2, 18))} ${$('wait', pid, 0)} ${num($('tty_size_set', 0, 1, 1))} ${num($('tty_info', 0, 48))} ${num('(i32.load (i32.const 48))')}`)

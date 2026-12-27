@@ -38,7 +38,6 @@ fn module(items: &str, body: &str) -> Vec<u8> {
 fn asked() -> Invocation {
     Invocation {
         args: ["prog", "one"].map(String::from).to_vec(),
-        cwd: "/".into(),
         time_ms: 1_765_584_000_000,
         intent_id: "42".repeat(32),
         max_fuel: 1 << 20,
@@ -256,7 +255,7 @@ fn files_are_those_under_the_root() {
 fn sizes_past_4_gib_are_the_runtimes() {
     let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
-    for name in ["shared-from-4-gib", "far-sums", "folder-of-a-child"] {
+    for name in ["shared-from-4-gib", "far-sums", "carries-pwd"] {
         named_by_the_runtime(&cases, name);
     }
 }

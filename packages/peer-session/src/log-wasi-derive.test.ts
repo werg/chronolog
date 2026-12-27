@@ -44,7 +44,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity()
       const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner' })
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox, derive: { policy: { mode: 'execute' }, attest: 'own' } } })
       await writer.bootFromHost()
       expect((await writer.bindTopic({ topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       await writer.syncWithHost()
@@ -82,7 +82,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         })
         return { receive, stop: () => { unsubscribe(); controller.abort() } }
       })
-      const written = await writer.authorCommand({ topic: 'process', command: 'run', input: { stdin: 'hello from inside the reducer' }, attest: true })
+      const written = await writer.authorCommand({ topic: 'process', command: 'run', input: { stdin: 'hello from inside the reducer' } })
       expect(await writer.publishAttestations()).toBe(2)
       try {
         expect(written.provisionalOutcome?.status).toBe('accepted')

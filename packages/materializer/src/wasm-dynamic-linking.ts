@@ -575,7 +575,8 @@ export interface DynamicLinkHost {
    * for it first. Nobody changes the array: what was parsed of it holds when it is given again.
    */
   readonly readFile: (path: string) => Uint8Array | null
-  readonly cwd: () => string
+  /** Where a path begins that does not begin with `/`; null where that directory was removed. */
+  readonly cwd: () => string | null
   /** The directories of `LD_LIBRARY_PATH`, in order. */
   readonly libraryPath: () => readonly string[]
   /** Charge a host call that handles `bytes` bytes. */
@@ -727,8 +728,9 @@ export class DynamicLinker {
   }
 
   #find(path: string, from: string | null): { readonly path: string; readonly bytes: Uint8Array } | null {
+    const cwd = path.startsWith('/') ? '' : this.#host.cwd()
     const candidates = path.includes('/')
-      ? [path.startsWith('/') ? path : `${this.#host.cwd()}/${path}`]
+      ? cwd === null ? [] : [path.startsWith('/') ? path : `${cwd}/${path}`]
       : [...(from === null ? [] : [from]), ...this.#host.libraryPath()].filter(dir => dir.startsWith('/')).map(dir => `${dir}/${path}`)
     for (const candidate of candidates) {
       const normal = normalPath(candidate)

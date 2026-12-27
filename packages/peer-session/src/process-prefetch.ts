@@ -1,5 +1,5 @@
 /** Fetching ahead what a process of `wasi-proc-v3` needs for its first step (docs/LAZY_MEMORY.md#idle-prefetch). Loaded with the first process. */
-import { continuationProgramRest, prefetchVfsDrive, readWasiProcV3Descriptor, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream, wasmCheckpointParts, wasiProcV3Packages } from '@chronolog/materializer/derivation-table'
+import { continuationProgramRest, prefetchStartFiles, prefetchVfsDrive, readWasiProcV3Descriptor, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream, wasmCheckpointParts, wasiProcV3Packages } from '@chronolog/materializer/derivation-table'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { IdleFetch } from './idle-prefetch.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -42,8 +42,7 @@ export class ProcessPrefetch {
           try {
             const rest = continuationProgramRest(progNode.bytes)
             if (rest !== undefined) {
-              const wanted: string[] = []
-              for (const hash of rest) if (await cas.get(hash, 'public') === null) wanted.push(hash)
+              const held = await cas.getMany(rest, 'public', { view: true }), wanted = rest.filter((_, i) => held[i] === null)
               const restFetch = wanted.length > 0 ? fetch(wanted) : Promise.resolve()
               const [warm] = await Promise.all([
                 warmWasiContinuationProgramFromStream(
@@ -90,6 +89,7 @@ export class ProcessPrefetch {
           if (ph !== undefined && await cas.get(ph, 'public') === null) pkgRoots.push(ph)
         }
         if (pkgRoots.length > 0) await fetch(pkgRoots, { links: false })
+        if (ckptHash === null) await prefetchStartFiles(cas, desc.program, Object.values(pkgs).filter(ref => CAS_REF_HEX.test(ref)), fetch, 'public')
       })())
     }
     if (ckptHash !== null) {

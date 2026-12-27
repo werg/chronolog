@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { LogApplicationSession } from './log-application.js'
@@ -233,6 +233,92 @@ describe('the core of a live run', () => {
     const rest = (await a.run.sealing(true))!
     expect(rest.digest).toBe(digestOf(inOrder(joined, rest.runs)))
   })
+
+  it('all that is sealed holds what was given last, before its tick is due, and what happened there is told with the next step', async () => {
+    const a = await side(A, [A, null], { delay: 2 }), events: unknown[] = []
+    for (let t = 1; t <= 10; t++) events.push(...(await a.run.step({ now: t, ticks: 1, input: 0, alone: true })).out!.events)
+    // The last thing done, then the tab closes: it counts for ticks that have not come
+    events.push(...(await a.run.step({ now: 11, ticks: 1, input: 7, alone: true })).out!.events)
+    const sealed = (await a.run.sealing(true))!
+    expect(sealed.runs).toEqual([[12, [0, 0]], [1, [7, 0]]])
+    expect(sealed.digest).toBe(digestOf(inOrder(start([A, null]), sealed.runs)))
+    const { out } = await a.run.step({ now: 12, ticks: 0, input: 0, alone: true })
+    expect(out!.picture).toEqual(inOrder(start([A, null]), sealed.runs))
+    expect([...events, ...out!.events]).toEqual(Array.from({ length: 13 }, (_, t) => `tick ${t}`))
+  })
+})
+
+describe('a page that is loaded again', () => {
+  const again = async (id: string, seats: (string | null)[], state: Game, kept: LiveReport['kept']): Promise<Side> => {
+    const machine = new Machine(), run = await LiveRun.open(machine, { self: id, neutral: 0, segment: 60 }, state, structuredClone(kept))
+    return { id, run, machine, report: { ...run.view(), sealable: false, lacks: false } }
+  }
+
+  it('goes on from what was played since the log, and the log gets all of it', async () => {
+    const a = await side(A, [A, null])
+    let kept: LiveReport['kept'], given = 0
+    for (let t = 1; t <= 100; t++) {
+      const report = await a.run.step({ now: t, ticks: 1, input: t <= 50 ? t % 3 : 0, alone: true, keep: true })
+      if (report.kept !== undefined) { ({ kept } = report); given += 1 }
+    }
+    // Nobody did anything in the last half: nothing new to keep
+    expect(given).toBeLessThanOrEqual(54)
+    const before = await a.run.sealing(true), b = await again(A, [A, null], start([A, null]), kept)
+    // (The input of step 50 is the last one that isn't 0, and it counts for tick 51 too)
+    expect([b.run.view().tick, b.run.view().closed]).toEqual([52, 52])
+    expect(b.machine.game).toEqual(inOrder(start([A, null]), kept!.rows))
+    // What happened there isn't told again
+    const { out, keeps } = await b.run.step({ now: 0, ticks: 1, input: 0, alone: true })
+    expect([keeps, out!.events]).toEqual([true, ['tick 52']])
+    for (let t = 1; t <= 47; t++) await b.run.step({ now: t, ticks: 1, input: 0, alone: true })
+    expect(await b.run.sealing(true)).toMatchObject({ from: 0, runs: before!.runs, digest: before!.digest })
+  })
+
+  it('goes on also where its last command came into the log meanwhile, and not from another state', async () => {
+    const a = await side(A, [A, null])
+    for (let t = 1; t <= 100; t++) await a.run.step({ now: t, ticks: 1, input: t % 5, alone: true })
+    const { kept, runs, digest } = (await a.run.sealing(false))!, whole = await a.run.sealing(true)
+    const logged = inOrder(start([A, null]), runs)
+    expect([logged.tick, digestOf(logged)]).toEqual([60, digest])
+    const b = await again(A, [A, null], logged, kept)
+    expect([b.run.view().sealed, digestOf(b.machine.game)]).toEqual([60, digestOf(inOrder(start([A, null]), kept.rows))])
+    expect(b.run.view().tick).toBe(whole!.kept.rows.reduce((n, [count]) => n + count, 0))
+    // Somebody else's command came first
+    const c = await again(A, [A, null], { ...logged, sum: 5 }, kept)
+    expect([c.run.view().tick, c.machine.game.sum]).toEqual([60, 5])
+    // What it can't run is no reason not to open
+    const d = await again(A, [A, null], logged, { ...kept, rows: [[1, [0]]] })
+    expect(d.run.view().tick).toBe(60)
+    expect((await d.run.step({ now: 0, ticks: 1, input: 0, alone: true })).tick).toBe(61)
+  })
+
+  it('takes the record of whoever went on meanwhile, and keeps it again itself only when nobody does', async () => {
+    const a = await side(A, [A, B]), b = await side(B, [A, B])
+    let kept: LiveReport['kept']
+    for (let t = 1; t <= 40; t++) {
+      a.report = await a.run.step({ now: t * 30, ticks: 1, input: 1, heard: t > 1 ? [[B, frameOf(b), WRITES]] : [], tell: true, keep: true })
+      if (t <= 30 && a.report.kept !== undefined) ({ kept } = a.report)
+      b.report = await b.run.step({ now: t * 30, ticks: 1, input: 2, heard: [[A, structuredClone(frameOf(a)), WRITES]], tell: true })
+    }
+    // a's page is gone for a while: b keeps the record from where it has it
+    for (let t = 41; t <= 200; t++) b.report = await b.run.step({ now: t * 30, ticks: 1, input: 3, tell: true })
+    expect(b.report.keeps).toBe(true)
+    const c = await again(A, [A, B], start([A, B]), kept)
+    expect(c.run.view()).toMatchObject({ keeps: false, closed: 31 })
+    c.report = await c.run.step({ now: 0, ticks: 0, input: 0, tell: true })
+    for (let t = 201; t <= 240; t++) {
+      b.report = await b.run.step({ now: t * 30, ticks: 1, input: 3, heard: [[A, structuredClone(frameOf(c)), WRITES]], tell: true })
+      const frames = [b.report.frames!.all, ...b.report.frames!.to.map(([, frame]) => frame)]
+      c.report = await c.run.step({ now: (t - 200) * 30, ticks: b.report.tick - c.run.view().tick, input: 0, heard: frames.map(frame => [B, structuredClone(frame), WRITES]), tell: true })
+    }
+    expect([b.report.keeps, c.report.keeps, c.report.counts.dropped.forged]).toEqual([true, false, 0])
+    const mine = (await b.run.sealing(true))!, its = (await c.run.sealing(true))!, flat = (runs: LiveRows): string[] => runs.flatMap(([count, row]) => Array.from({ length: count }, () => JSON.stringify(row)))
+    expect(flat(its.runs).length).toBeGreaterThan(200)
+    expect(flat(mine.runs).slice(0, flat(its.runs).length)).toEqual(flat(its.runs))
+    // With nobody else there it keeps the record at once
+    const d = await again(A, [A, B], start([A, B]), kept)
+    expect((await d.run.step({ now: 0, ticks: 1, input: 0, alone: true })).keeps).toBe(true)
+  })
 })
 
 describe('the clock of a live run', () => {
@@ -350,6 +436,85 @@ describe('a live run on a log', () => {
     expect([late.tick, late.sealed, late.counts.ran]).toEqual([stateOf(a).tick, stateOf(a).tick, 0])
   }, 55_000)
 
+  it('whoever watches is shown what the log says though nobody plays any more', async () => {
+    const { apps } = await gamePage(2), [a, b] = apps as [LogApplicationSession, LogApplicationSession]
+    await accepted(a, { sit: 0 })
+    await b.sync()
+    const { port1, port2 } = new MessageChannel()
+    serveLiveTopic(port2)
+    const options = { topic: 'feed', neutral: 0, hz: 100, segment: 1000 }, la = await openLiveTopic<Game>(a, options)
+    lives.push(la)
+    await expect.poll(async () => { await la.step(2); return la.tick }, { interval: 5 }).toBeGreaterThan(5)
+    // From here on the player does no step, so no frame of it can come
+    for (const more of [{}, { worker: port1 }]) {
+      const lb = await openLiveTopic<Game>(b, { ...options, ...more })
+      lives.push(lb)
+      expect((await lb.step(0))!.picture).toEqual(stateOf(b))
+      await la.step(2)
+      await la.seal()
+      const end = stateOf(a).tick
+      expect(end).toBeGreaterThan(lb.sealed)
+      await expect.poll(async () => { await b.sync(); return lb.sealed }, { timeout: 15_000 }).toBe(end)
+      const { steps } = lb.counts
+      expect((await lb.step(0))?.picture).toEqual(stateOf(a))
+      expect([await lb.step(0), lb.counts.steps]).toEqual([null, steps + 1])
+      lb.close()
+    }
+    port1.close(); port2.close()
+  }, 55_000)
+
+  it('what the log takes while a run opens is in it', async () => {
+    const { apps } = await gamePage(2), [a, b] = apps as [LogApplicationSession, LogApplicationSession]
+    const { port1, port2 } = new MessageChannel()
+    serveLiveTopic(port2)
+    // The worker has the state as it was, and answers only after somebody sat down
+    let sat: Promise<unknown> = Promise.resolve()
+    const worker = {
+      postMessage(message: unknown) {
+        if ((message as { live?: string }).live === 'open') sat = accepted(a, { sit: 0 }).then(() => b.sync())
+        void sat.then(() => { port1.postMessage(message) })
+      },
+      addEventListener: port1.addEventListener.bind(port1), removeEventListener: port1.removeEventListener.bind(port1), start: () => { port1.start() },
+    }
+    const live = await openLiveTopic<Game>(b, { topic: 'feed', neutral: 0, worker })
+    lives.push(live)
+    expect(stateOf(b).seats[0]).toBe(a.id)
+    await expect.poll(async () => { await live.step(0); return live.seats[0] }, { interval: 5 }).toBe(a.id)
+    port1.close(); port2.close()
+  }, 55_000)
+
+  it('what a player does goes out with the step that takes it, though a frame went just before: the tab may be gone after it', async () => {
+    const { apps } = await gamePage(2), [a, b] = apps as [LogApplicationSession, LogApplicationSession]
+    await accepted(a, { sit: 0 })
+    await b.sync()
+    const options = { topic: 'feed', neutral: 0, hz: 100, segment: 10_000, predict: 'neutral' as const }
+    const la = await openLiveTopic<Game>(a, options), lb = await openLiveTopic<Game>(b, options)
+    lives.push(la, lb)
+    const took = async (input: number): Promise<number> => {
+      const { ran } = la.counts
+      for (;;) { await la.step(input); if (la.counts.ran > ran) return la.counts.frames; await new Promise(done => setTimeout(done, 1)) }
+    }
+    await expect.poll(async () => { await took(0); await lb.step(0); return la.counts.frames }, { interval: 5 }).toBeGreaterThan(5)
+    /** A frame for what was so far has just gone. */
+    const told = async (): Promise<number> => {
+      await new Promise(done => setTimeout(done, 200))
+      const { frames } = la.counts
+      expect(await took(0) - frames).toBe(1)
+      return la.counts.frames
+    }
+    for (let i = 0; i < 5; i++) {
+      const frames = await told()
+      expect(await took(5) - frames).toBe(1)
+    }
+    // Killed as the tick took it, with nothing in the log: who watched has it
+    await told()
+    await took(9)
+    const { tick } = la
+    la.close()
+    await expect.poll(async () => { await lb.step(0); return lb.tick }, { interval: 5 }).toBeGreaterThanOrEqual(tick)
+    expect(stateOf(b).tick).toBe(0)
+  }, 55_000)
+
   it('a sealed segment with another input is refused, and alone nothing is sent', async () => {
     const { apps } = await gamePage(1), [a] = apps as [LogApplicationSession]
     await accepted(a, { sit: 0 })
@@ -373,6 +538,29 @@ describe('a live run on a log', () => {
     await live.seal()
     expect(stateOf(a).tick).toBeGreaterThan(6)
     port1.close(); port2.close()
+  }, 55_000)
+
+  it('nothing that was played is lost when the page ends before the log has it', async () => {
+    const { page, apps } = await gamePage(1), [a] = apps as [LogApplicationSession]
+    await accepted(a, { sit: 0 })
+    const options = { topic: 'feed', neutral: 0, hz: 100, segment: 100_000 }
+    const live = await openLiveTopic<Game>(a, options)
+    let shown: Game | undefined
+    for (let i = 0; i < 80; i++) { shown = (await live.step(i % 3))?.picture ?? shown; await new Promise(done => setTimeout(done, 5)) }
+    // (What is done in the last quarter of a second may not be there)
+    for (const end = Date.now() + 2000; Date.now() < end && (await a.session.keptLive('feed'))!.rows.reduce((n, [count]) => n + count, 0) < shown!.tick;) { await live.step(0); await new Promise(done => setTimeout(done, 20)) }
+    const { tick } = shown!
+    expect([tick > 20, live.counts.commands, stateOf(a).tick]).toEqual([true, 0, 0])
+    // No seal, no goodbye
+    live.close()
+    await a.close()
+    const next = await page.open(0, false), on = await openLiveTopic<Game>(next, options)
+    lives.push(on)
+    expect(stateOf(next).tick).toBe(0)
+    expect(on.tick).toBeGreaterThanOrEqual(tick)
+    await on.step(0)
+    await on.seal()
+    expect(stateOf(next).tick).toBeGreaterThanOrEqual(tick)
   }, 55_000)
 
   it('drives a reducer that declares its commands, here and in a worker', async () => {
@@ -400,9 +588,29 @@ describe('a live run on a log', () => {
     const big = new TextEncoder().encode('big and only read'), hash = await a.cas.put(big, [], 'public'), { port1, port2 } = new MessageChannel()
     let got: Uint8Array | undefined
     serveLiveTopic(port2, { game: async (args, cas) => { got = (await cas.get(args as string, 'public'))?.bytes; await cas.put(new TextEncoder().encode('its own'), [], 'public'); return new Machine() } })
+    let asks = 0
+    port1.addEventListener('message', ({ data }) => { if ((data as { contentAsk?: number }).contentAsk !== undefined) asks += 1 })
     await expect(openLiveTopic(a, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'other' } })).rejects.toThrow('LIVE_PROGRAM_UNKNOWN:other')
     lives.push(await openLiveTopic(a, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'game', args: hash } }))
-    expect(got).toEqual(big)
+    expect([got, asks]).toEqual([big, 1])
+    port1.close(); port2.close()
+  }, 55_000)
+
+  it('a program in a worker gets what this device lacks from the host, all it asks for at once in one question', async () => {
+    const { apps } = await gamePage(2), [a, b] = apps as [LogApplicationSession, LogApplicationSession]
+    await accepted(a, { sit: 0 })
+    await b.sync()
+    const files = Array.from({ length: 40 }, (_, i) => utf8(`file ${i}`)), hashes = await Promise.all(files.map(file => a.cas.put(file, [], 'public')))
+    await a.session.publishContent([await a.cas.put(utf8('all of them'), hashes, 'public')])
+    const here = await b.cas.put(utf8('here already'), [], 'public'), nowhere = 'ab'.repeat(32)
+    const { port1, port2 } = new MessageChannel(), questions = vi.spyOn(b.session, 'fetchForTopic')
+    let got: (string | null)[] = []
+    serveLiveTopic(port2, { game: async (_, cas) => { got = (await cas.getMany([here, ...hashes], 'public')).map(node => node && new TextDecoder().decode(node.bytes)); got.push(await cas.get(nowhere, 'public') === null ? null : 'found'); return new Machine() } })
+    lives.push(await openLiveTopic(b, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'game' } }))
+    expect(got).toEqual(['here already', ...files.map(file => new TextDecoder().decode(file)), null])
+    expect(questions.mock.calls.map(([, nodes]) => nodes.length)).toEqual([40, 1])
+    expect((await b.cas.getMany(hashes, 'public')).every(node => node !== null)).toBe(true)
+    questions.mockRestore()
     port1.close(); port2.close()
   }, 55_000)
 })

@@ -94,7 +94,6 @@ fn a_thread_begins_with_the_globals_of_the_one_that_started_it() {
     .unwrap();
     let asked = || Invocation {
         args: vec!["prog".into()],
-        cwd: "/".into(),
         time_ms: 1_765_584_000_000,
         intent_id: "42".repeat(32),
         max_fuel: 1 << 20,

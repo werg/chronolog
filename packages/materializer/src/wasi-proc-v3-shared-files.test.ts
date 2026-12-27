@@ -21,7 +21,7 @@ const program = (file: string, body: string) => `(module
   (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_prestat_get" (func $prestat (param i32 i32) (result i32)))
-  (import "wasi_ext" "dup2" (func $dup2 (param i32 i32) (result i32)))
+  (import "wasi_ext" "dup2" (func $dup2 (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
   (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
   (memory (export "memory") 1)
@@ -150,7 +150,7 @@ it('a program that closes descriptor 3 or puts a file there finds its files, acr
     (call $pause)
     (call $ok (call $prestat (i32.const 3) (i32.const 200)))
     (call $show (call $open (i32.const 0) (i64.const 2) (i32.const 0)))
-    (call $ok (call $dup2 (i32.const 1) (i32.const 3)))
+    (call $ok (call $dup2 (i32.const 1) (i32.const 3) (i32.const 0)))
     (call $pause)
     (call $show (call $open (i32.const 0) (i64.const 2) (i32.const 0)))
     (call $ok (call $write (i32.const 3) (i32.const 96) (i32.const 4)))
@@ -170,7 +170,7 @@ it('a program that closes descriptor 3 or puts a file there finds its files, acr
 it('a log on descriptor 3 leaves other files readable', async () => {
   const { drive, run } = await job(wat(program('mnt/a', `
     (local.set $a (call $open (i32.const 0) (i64.const 0x40) (i32.const 1)))
-    (call $ok (call $dup2 (local.get $a) (i32.const 3)))
+    (call $ok (call $dup2 (local.get $a) (i32.const 3) (i32.const 0)))
     (call $ok (call $fdstat (i32.const 3) (i32.const 200)))
     ;; Itself it is only written
     (call $is (i32.and (i32.load (i32.const 208)) (i32.const 0x42)) (i32.const 0x40))

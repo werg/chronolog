@@ -148,7 +148,6 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const anonOp = await anonApp.submit({
       operationId: 'verify-anon-1',
       updates: [{ topic: 'process', command: 'run', input: { stdin: 'from-anon' } }],
-      attest: true,
     })
     await anonApp.sync()
     expect((await anonOp.finalized()).outcome).toBe('accepted')
@@ -192,7 +191,6 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const wOp = await writerApp.submit({
       operationId: 'verify-writer-2',
       updates: [{ topic: 'process', command: 'run', input: { stdin: 'from-writer' } }],
-      attest: true,
     })
     await writerApp.sync()
     expect((await wOp.finalized()).outcome).toBe('accepted')
@@ -241,7 +239,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await quiet.sync()
     expect(await quiet.publishCheckpoint('/')).toHaveLength(1)
     await quiet.ban(`acct:${accountId}`)
-    expect(await (await quiet.submit({ updates, attest: false })).finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await (await quiet.submit({ updates })).finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await quiet.query('process', null)).toMatchObject({ count: 2 })
     await quiet.sync()
     const cold = await openClaimsReader(context, fixture)
@@ -283,7 +281,6 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const botOp = await botApp.submit({
       operationId: 'verify-bot-1',
       updates: [{ topic: 'process', command: 'run', input: { stdin: 'from-bot' } }],
-      attest: true,
     })
     await botApp.sync()
     expect((await botOp.finalized()).outcome).toBe('accepted')
@@ -337,7 +334,6 @@ describe('who decides derivations (the decide capability), end to end', () => {
     const anonOp = await anonApp.submit({
       operationId: 'verify-public-demo-2',
       updates: [{ topic: 'process', command: 'run', input: { stdin: 'public-demo' } }],
-      attest: true,
     })
     await anonApp.sync()
     expect((await anonOp.finalized()).outcome).toBe('accepted')

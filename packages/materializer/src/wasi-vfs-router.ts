@@ -208,9 +208,13 @@ export const isRoot = (files: ReadonlyMap<number, Opened>, fd: number): boolean 
   const kind = files.get(fd)?.kind
   return kind === 'preopen' || (fd === ROOT_FD && kind !== 'dir')
 }
-/** The directory that a path begins from in a call with `fd`. */
-export const baseDirectory = (files: ReadonlyMap<number, Opened>, fd: number): { readonly path: string } | undefined =>
-  isRoot(files, fd) ? ROOT : files.get(fd)?.kind === 'dir' ? files.get(fd) : undefined
+/** A directory that a process holds without a descriptor: a rename moves it, and once it was removed (`detached`) nothing is found from it. */
+export interface Directory { path: string; /** The name by which the process came there, where its view has it elsewhere. */ name?: string; detached?: true }
+/** In place of a descriptor: the directory of the process, as on Linux. */
+export const AT_FDCWD = -100
+/** The directory that a path begins from in a call with `fd`: `cwd` is that of the process. */
+export const baseDirectory = (files: ReadonlyMap<number, Opened & { readonly detached?: boolean }>, fd: number, cwd?: Directory): { readonly path: string; readonly name?: string; readonly detached?: boolean } | undefined =>
+  fd === AT_FDCWD ? cwd : isRoot(files, fd) ? ROOT : files.get(fd)?.kind === 'dir' ? files.get(fd) : undefined
 
 const ALL_RIGHTS = 0x1fff_ffffn, RIGHT_FD_READ = 0x2n, RIGHT_FD_WRITE = 0x40n
 /** Whether `path_open` with these rights opens to read (`opensToWrite`): then it counts as read. */

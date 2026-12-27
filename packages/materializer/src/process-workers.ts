@@ -13,8 +13,8 @@ import { copyImage, imageOf, writtenPages, type ProcessImage } from './process-i
 import type { ReducerWorkerEndpoint } from './reducer-host.js'
 import type { ReducerWorkerPort } from './reducer-worker.js'
 import { outOfFrames, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-instrumentation.js'
-import { openForkBuild } from './wasm-fork-build.js'
-import { librariesAway, librariesOf, type OpenLibrary } from './process-libraries.js'
+import { stoppableProgram } from './wasm-fork-build.js'
+import { librariesAway, librariesOf, type OpenLibrary, type SentProgram } from './process-libraries.js'
 import { placesOf, placesWithin } from './wasm-call-places.js'
 import { DYNAMIC_LINK_FUNCTIONS } from './wasm-dynamic-linking.js'
 import { canPause, pausable } from './wasm-paused-reads.js'
@@ -40,7 +40,7 @@ type FromWorker = AwayMessage | { readonly t: 'emitted'; readonly part: PausingP
 
 type ToWorker =
   /** `programs`: its own and then its libraries, each `opened` unless the worker has it. */
-  | { readonly t: 'start'; readonly programs: readonly { readonly key: string; readonly opened: { readonly build: Uint8Array; readonly module: WebAssembly.Module } | null }[]; readonly frames: Uint8Array; readonly image: ProcessImage; readonly fuel: bigint }
+  | { readonly t: 'start'; readonly programs: readonly { readonly key: string; readonly opened: SentProgram | null }[]; readonly frames: Uint8Array; readonly image: ProcessImage; readonly fuel: bigint }
   | { readonly t: 'answer'; readonly result: Arg | undefined; readonly memory: readonly Placed[]; readonly charged: AwayCharge }
   | { readonly t: 'home' }
   | { readonly t: 'end' }
@@ -89,12 +89,9 @@ export class AwayLostError extends Error {
   }
 }
 
-export interface AwayStart {
+export interface AwayStart extends SentProgram {
   /** Names the build: a worker that has opened it is not sent it again. */
   readonly key: string
-  readonly build: Uint8Array
-  /** The build, compiled: an engine gives a worker the code it has. */
-  readonly module: WebAssembly.Module
   /** The libraries it has loaded, in that order. */
   readonly libraries: readonly OpenLibrary[]
   readonly frames: Uint8Array
@@ -203,7 +200,7 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
       return false
     },
     heard: () => starting === 0 ? null : nextTurn(),
-    take({ key, build, module, libraries, frames, image, fuel }) {
+    take({ libraries, frames, image, fuel, ...program }) {
       const worker = idle.pop()
       if (worker === undefined) return null
       clearTimeout(worker.idle)
@@ -223,10 +220,10 @@ export function createProcessWorkers(spawn: () => ReducerWorkerEndpoint, options
         said.push(message)
         told()
       }
-      const sent = [{ key, build, module }, ...libraries].map(b => {
-        const known = worker.builds.has(b.key)
-        worker.builds.add(b.key)
-        return { key: b.key, opened: known ? null : { build: b.build, module: b.module } }
+      const sent = [program, ...libraries].map(({ key, source, exactTraps = false, module }) => {
+        const known = worker.builds.has(key)
+        worker.builds.add(key)
+        return { key, opened: known ? null : { source, exactTraps, module } }
       })
       post({ t: 'start', programs: sent, frames, image, fuel }, [image.memory.buffer as ArrayBuffer])
       perfCount('wasi-proc-v3.process-away')
@@ -316,9 +313,8 @@ export function serveProcessWorker(port: ReducerWorkerPort): void {
     const [entry, ...libraries] = sent.map(({ key, opened }) => {
       let found = programs.get(key)
       if (found === undefined) {
-        const form = opened === null ? null : openForkBuild(opened.build)
-        if (form === null) throw new Error('WASI_PROCESS_WORKER_BUILD')
-        programs.set(key, found = { key, ...opened!, program: form.program })
+        if (opened === null) throw new Error('WASI_PROCESS_WORKER_BUILD')
+        programs.set(key, found = { key, ...opened, program: stoppableProgram(opened.source, opened.exactTraps) })
       }
       return found
     }) as [OpenLibrary & { imagePages?: readonly number[] }, ...OpenLibrary[]]

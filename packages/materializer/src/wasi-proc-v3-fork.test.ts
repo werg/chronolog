@@ -27,7 +27,7 @@ function wasm(wat: string): Uint8Array {
 
 const PRELUDE = `
   (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
-  (import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+  (import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
   (import "wasi_ext" "waitpid" (func $waitpid (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
@@ -73,7 +73,7 @@ const FORKS = `(module ${PRELUDE}
     (drop (call $waitpid (local.get $pid) (i32.const 36) (i32.const 0)))
     (call $num (i32.shr_u (i32.load (i32.const 36)) (i32.const 8))))
   (func (export "_start")
-    (drop (call $pipe (i32.const 16)))
+    (drop (call $pipe (i32.const 16) (i32.const 0)))
     (i32.store (i32.const 40) (i32.const 12))
     (global.set $g (i32.const 21))
     (call $inner (i32.const 31))
@@ -205,7 +205,7 @@ describe('a program that opens libraries', () => {
   it('goes on with its libraries after its instance was given up', async () => {
     // Forty copies, all at a pipe that is closed once the last is there
     const program = opens(`
-      (drop (call $pipe (i32.const 16)))
+      (drop (call $pipe (i32.const 16) (i32.const 0)))
       (loop $more
         (if (i32.eqz (call $dofork)) (then
           (drop (call $close (i32.load (i32.const 20))))
@@ -327,7 +327,7 @@ const waits = (after: string): string => `(module ${PRELUDE}
   (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
   (data (i32.const 96) "data ")
   (func (export "_start") (local $pid i32)
-    (drop (call $pipe (i32.const 16)))
+    (drop (call $pipe (i32.const 16) (i32.const 0)))
     (local.set $pid (call $dofork))
     (if (i32.eqz (local.get $pid)) (then
       (drop (call $close (i32.load (i32.const 20))))
@@ -646,7 +646,7 @@ describe('a program that cannot be loaded', () => {
     const spends = (child: string, parent: string): Uint8Array => wasm(`(module ${PRELUDE}
       (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
       (func (export "_start") (local $pid i32)
-        (drop (call $pipe (i32.const 16)))
+        (drop (call $pipe (i32.const 16) (i32.const 0)))
         (local.set $pid (call $dofork))
         (if (i32.eqz (local.get $pid)) (then ${child} (call $put (i32.const 1) (i32.const 64) (i32.const 6)) (loop $on (br $on))))
         ${parent}))`)

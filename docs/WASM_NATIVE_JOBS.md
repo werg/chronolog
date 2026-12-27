@@ -97,7 +97,7 @@ A slice is a run, with a name of 16 fields like any other ([RUN_STATEMENT.md](RU
 
 | Field | Of a slice |
 | --- | --- |
-| `rules` | `wasi-proc-v3.1 quantum chronolog-wasm-rules/v3`: those of a run, with `quantum` between |
+| `rules` | `wasi-proc-v3.2 quantum chronolog-wasm-rules/v3`: those of a run, with `quantum` between |
 | `program`, `args`, `limits`, `place` | the same in all slices of a job |
 | `environment` | time and id of this step; folder and variables as in all others |
 | `input` | the state that it went on from (32 bytes, zero for the first slice), `quantumFuel` (8), and what arrived |

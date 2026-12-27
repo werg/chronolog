@@ -75,6 +75,7 @@ async function fixture(context: TestContext) {
   await app.sync()
   const write = async (topic: string, command: string, args: Record<string, JsonValue>, ...more: { topic: string; input: JsonValue }[]) => {
     const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }, ...more] })
+    await app.session.publishAttestations()
     await app.sync()
     return op.materialized()
   }

@@ -95,6 +95,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   /** Submit a command and return its outcome as folded here: the next command acts on that provisional state. */
   async function send(command: string, args: Record<string, JsonValue> = {}, authorTimeMs?: number) {
     const op = await submitOnly(command, args, authorTimeMs)
+    await app.session.publishAttestations()
     await app.sync()
     return provisionally(op.materialized())
   }

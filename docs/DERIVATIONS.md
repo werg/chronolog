@@ -83,7 +83,7 @@ retain their meaning. The `decide` capability controls which claims count;
 explicit guest accounts need a verified sign-in, and bans take precedence. A cached claim needs a
 still-eligible quorum when a later invocation uses it, without a policy-only rewind of settled results.
 
-`const trial = await app.simulate(asked)` and then `app.submit({ ...asked, from: trial })` runs nothing a second
+`const trial = await app.simulate(asked)` and then `app.submit({ ...asked, operationId: trial.operationId })` runs nothing a second
 time, as long as what it read hasn't changed. Any number of simulations may wait at once. One doesn't publish a fact
 or reserve the ID. The write takes over its id and its clock ([a run that takes long](WASI_PROCESSES.md#a-run-that-takes-long)). The command's id (`tx.opId`) is the same in both; `tx.factId` is not a stable derivation input. A different
 invocation or changed reads still require normal execution/validation.
@@ -247,13 +247,15 @@ Mirrors serve content by its hash and no claims: a claim counts by who may write
 - **Checkpoints:** an owner or admin device signs a checkpoint of a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
 - **Claims in entries:** `@chronolog/derivations` carries claims and challenges as notes in a page log's entries (`claimNote`, `challengeNote`). They stand in an entry of their own and name the write whose run they are about.
   - **A write goes out before its programs run**: to its peers and to the service, as soon as it is signed and stored. The others can run it meanwhile, and nobody else's write makes it run again.
-    What it came to follows, a run of many commands in one entry.
-  - **Who waits for a claim.** A write that will be claimed says so (`runs`), with the computing that its author expects: what the same program last took there. A device that trusts the author
-    leaves the step unexecuted for a while where that saves it something: all wait where a second of computing or more is expected (150 million instructions), for as long as a slow device would take
-    and at most two minutes, and one that would have to fetch the program first waits about four seconds. When nothing came by then it runs the step itself, as it does at once for everything else,
-    and for a topic that its user acts on. A long run that was announced is claimed whatever its content weighs.
-    Where the last result there was not worth sending, the next write announces nothing (unless it takes long), and nobody waits for it.
-  - **What is claimed.** `modules.derive.attest` says of which runs a device claims the results: of its own writes (`'own'`), or of all it runs (`'all'`); `submit({ attest })` decides for one write.
+    Whoever is there and can compute runs it at once, waits for nobody, and needs no claim.
+  - **Who waits for a claim.** A device that trusts the author, sees them online (presence) and is spared something: it would have to fetch the program first, or it measured itself as slow
+    and expects a second or more, by what the program last took. It leaves the step unexecuted for about as long as the run would take it, at least two seconds and at most two minutes, and says so
+    to all who are there by a live signal (`chronolog:claims`, never in the log). When nothing came by then it runs the step itself, as it does at once for everything else, and for a topic that its user acts on.
+  - **When claims go out.** Where somebody waits, at once, and then at most every 1.5 seconds what came together. For all who come later: in one entry, once nothing ran for 15 seconds, and at the latest five minutes after the first.
+    All of this is advice: whoever says something wrong costs the others an entry or a wait that has an end, and what a claim counts for doesn't depend on it.
+  - **What a run reads, whoever folds the topic can get.** The service takes no entry before it holds the content that the entry declares, a run reads private content of its own domain's readers only, and whoever joins later is sent the keys of
+    every epoch. So no run needs a claim for what it read. What a run *made* goes out with no entry: a write that names it, from a device that hasn't heard of the run yet, stays in the outbox until that device has caught up and made it too. If it is nowhere even then, the write is refused.
+  - **What is claimed.** `modules.derive.attest` says of which runs a device claims the results: of its own writes (`'own'`), or of all it runs, each shortly after it ran (`'all'`).
     It does so wherever bringing the result costs the others less than running it: what is new in it may
     hold 64 KB, and 64 bytes more for each unit of fuel the runs computed for (10,000 instructions of WebAssembly). What they read and wrote doesn't count as work. Sending it brings along what runs before it left and nobody claimed, so what those were worth counts too. One rule for public and private domains; `claimAnySize: true` claims all of it, for a log with devices that run nothing
     themselves (claims-only). Where nothing is claimed the others run it.

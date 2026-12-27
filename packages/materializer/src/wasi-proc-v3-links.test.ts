@@ -218,7 +218,7 @@ it('keeps the links of a job on the drive from step to step, for every device', 
     finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'npm',
   })
   const open = async (who: typeof identity) => {
-    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: 'own' } })
     context.onTestFinished(() => app.close())
     await app.sync()
     return app
@@ -239,7 +239,7 @@ it('keeps the links of a job on the drive from step to step, for every device', 
   expect((await app.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await app.sync()
   const submit = async (command: string, args: JsonValue, topic = 'procs') => {
-    const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }], attest: true })
+    const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }] })
     await app.sync()
     expect((await op.finalized()).outcome).toBe('accepted')
   }
@@ -293,7 +293,7 @@ it('shows a job the commands in /bin and /usr/bin and the packages in /usr, as i
     `(call $num (call $path_mkdir (i32.const 3) '/usr/new')) (call $num (call $path_unlink (i32.const 3) '/bin/tool'))`,
     `(call $num (call $path_open (i32.const 3) (i32.const 0) '/usr/bin/new' (i32.const 1) (i64.const 0x40) (i64.const 0x40) (i32.const 0) (i32.const 16)))`,
   ].join('\n')
-  expect(await prints(body, 100, packages)).toBe(`0 4 1032 0 4 1032 0 3 0 0 3 0 0 3 0 0 4 8 44 44 44 tool tool bin include lib share tool.h ${'1'.repeat(1024)}the restEOF 69 69 69 `)
+  expect(await prints(body, 100, packages)).toBe(`0 4 1032 0 4 1032 0 3 0 0 3 0 0 3 0 0 4 8 44 44 54 tool tool bin include lib share tool.h ${'1'.repeat(1024)}the restEOF 69 69 69 `)
   // Without packages the directories are there and empty
   expect(await prints(`${$('list', "'/bin'")} ${$('list', "'/usr'")} ${$('stat', "'/usr/bin/tool'")}`)).toBe('bin include lib share 44 ')
 })
@@ -367,15 +367,18 @@ it('syncs what is open, and answers EBADF for what is not', async () => {
   }
 })
 
-it('answers for /proc where the process table is a topic nothing was written to', async () => {
+it('answers for /proc where the OS and its process table are topics nothing was written to', async () => {
   const d = await device()
-  const look = async (path: string, procs: unknown) => {
+  const look = async (path: string, topics: Record<string, unknown>) => {
     const wasm = program([['open', path]])
     const fn = await d.describeProgram(wasm, wasm, true)
-    return ((await d.table(fn)({}, { topics: { procs }, imports: {} } as never)).known.output as { stdout: string }).stdout
+    return ((await d.table(fn)({}, { topics, imports: {} } as never, { CHRONOLOG_OS_TOPIC: 'os' })).known.output as { stdout: string }).stdout
   }
-  expect(await look('proc/self/exe', undefined)).toBe('44 ')
-  expect(await look('proc/7/cmdline', { procs: { '7': { command: 'x' } } })).toBe('00 ')
+  const listed = [{ number: 7, topic: 'procs', pid: 'x' }]
+  expect(await look('proc/self/exe', { os: undefined, procs: undefined })).toBe('44 ')
+  expect(await look('proc/7/cmdline', { os: undefined, procs: undefined })).toBe('44 ')
+  expect(await look('proc/7/cmdline', { os: listed, procs: undefined })).toBe('44 ')
+  expect(await look('proc/7/cmdline', { os: listed, procs: { argv: ['x'] } })).toBe('00 ')
 })
 
 it('makes no second name of a file, and says so as a file system without hard links does', async () => {

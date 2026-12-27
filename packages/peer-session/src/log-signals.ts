@@ -37,6 +37,7 @@
  * frames reach its sibling sessions alone. Resuming announces its presence again.
  */
 import type { KeyOf } from './log-keys.js'
+import { DueWork } from './due-work.js'
 import { bytesToHex, hexToBytes, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
@@ -53,6 +54,8 @@ export const LOG_RTC_SIGNAL_TOPIC = 'rtc'
 export const LOG_PRESENCE_TOPIC = 'chronolog:presence'
 /** The topic under which the relay hands out votes by tag (tag-mail.ts). */
 export const LOG_VOTES_TOPIC = 'chronolog:votes'
+/** Its sender waits for claims of what the others ran (`claims-needed.ts`). It says nothing else, and nobody has to do anything about it. */
+export const LOG_CLAIMS_TOPIC = 'chronolog:claims'
 /** Topics under this prefix are the fabric's own: applications cannot send on them. */
 export const LOG_RESERVED_TOPIC_PREFIX = 'chronolog:'
 /** Joining this topic receives every topic. */
@@ -188,6 +191,8 @@ export interface LogSignalsHost {
   relay(frame: Uint8Array, to: PrincipalId | null): Promise<void>
   /** The relay loop must run (someone listens). */
   wakeRelay(): void
+  /** Somebody waits for claims (`LOG_CLAIMS_TOPIC`). */
+  claimsAsked(): void
   /** Optional actively focused data topics (`session.interests.joined()`), merged into presence for peer group discovery. */
   affinityTopics?(): readonly string[]
 }
@@ -657,7 +662,7 @@ export class LogSignals {
   /** Online sessions (per presence) in a topic's group, other than this device's (`signalMember`s). */
   #recipients(topic: string): Set<string> {
     const out = new Set<string>()
-    const all = topic === LOG_PRESENCE_TOPIC
+    const all = topic === LOG_PRESENCE_TOPIC || topic === LOG_CLAIMS_TOPIC
     for (const entry of this.presence.members()) {
       if (entry.device === this.#self || !entry.online) continue
       if (all || entry.topics.includes(topic) || entry.topics.includes(LOG_ALL_TOPICS)) out.add(signalMember(entry.device, entry.session))
@@ -899,6 +904,7 @@ export class LogSignals {
       if (text === null) { this.#diag.dropped.undecryptable += 1; return false }
       return this.presence.ingest(frame, text, source === 'relay')
     }
+    if (frame.topic === LOG_CLAIMS_TOPIC) { this.#host.claimsAsked(); return true }
     if (frame.topic !== LOG_RTC_SIGNAL_TOPIC && frame.to === null && !this.isJoined(frame.topic)) { this.#diag.dropped.notJoined += 1; return false }
     // A rendezvous message is always addressed: the frame's recipient is the message's
     if (frame.topic === LOG_RTC_SIGNAL_TOPIC && frame.to === null) { this.#diag.dropped.invalid += 1; return false }
@@ -1049,26 +1055,19 @@ export class LogPresence {
   readonly #listeners = new Set<(entries: readonly LogPresenceEntry[]) => void>()
   #state: unknown = null
   #active = false
-  #refresh: ReturnType<typeof setTimeout> | null = null
-  #expiry: ReturnType<typeof setTimeout> | null = null
+  readonly #due = new DueWork()
   #publishing: Promise<void> | null = null
   #again = false
   #last: LogSignalFrame | null = null
   /** Whether this session's first presence went out (through the relay to every reader). */
   #announced = false
-  /** A pending republish for links that opened or closed (`PRESENCE_LINKS_COALESCE_MS`). */
-  #linksTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(signals: LogSignals, host: LogSignalsHost, ttlMs: number) {
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1_000 || ttlMs > LOG_SIGNAL_MAX_TTL_MS) throw new Error('PRESENCE_TTL_INVALID')
     this.#signals = signals
     this.#host = host
     this.#ttlMs = ttlMs
-    host.lifetime.addEventListener('abort', () => {
-      if (this.#refresh !== null) clearTimeout(this.#refresh)
-      if (this.#expiry !== null) clearTimeout(this.#expiry)
-      if (this.#linksTimer !== null) clearTimeout(this.#linksTimer)
-    }, { once: true })
+    host.lifetime.addEventListener('abort', () => { this.#due.end() }, { once: true })
   }
 
   get active(): boolean { return this.#active }
@@ -1113,9 +1112,7 @@ export class LogPresence {
    * links within seconds, and each presence frame goes to every member).
    */
   linksChanged(): void {
-    if (!this.#active || this.#linksTimer !== null || this.#host.lifetime.aborted) return
-    this.#linksTimer = setTimeout(() => { this.#linksTimer = null; this.changed() }, PRESENCE_LINKS_COALESCE_MS)
-    ;(this.#linksTimer as { unref?: () => void }).unref?.()
+    if (this.#active) this.#due.in('links', PRESENCE_LINKS_COALESCE_MS, () => { this.changed() })
   }
 
   #publish(): Promise<void> {
@@ -1129,7 +1126,7 @@ export class LogPresence {
         // show the device online again until it expired
         if (!this.#active || this.#host.lifetime.aborted) return
         // This frame carries the links as they are now
-        if (this.#linksTimer !== null) { clearTimeout(this.#linksTimer); this.#linksTimer = null }
+        this.#due.drop('links')
         const payload = this.#payload(true)
         const content = encodeLogWire(payload)
         const own = this.#own
@@ -1183,18 +1180,16 @@ export class LogPresence {
   }
 
   #schedule(): void {
-    if (this.#refresh !== null) clearTimeout(this.#refresh)
-    if (!this.#active || this.#host.lifetime.aborted) return
-    this.#refresh = setTimeout(() => { this.#refresh = null; this.changed() }, this.#stepMs())
-    ;(this.#refresh as { unref?: () => void }).unref?.()
+    this.#due.drop('refresh')
+    if (this.#active) this.#due.in('refresh', this.#stepMs(), () => { this.changed() })
   }
 
   /** Tell the others this device left (short-lived offline state); the session is closing. */
   async leave(): Promise<void> {
     if (!this.#active) return
     this.#active = false
-    if (this.#refresh !== null) clearTimeout(this.#refresh)
-    if (this.#linksTimer !== null) { clearTimeout(this.#linksTimer); this.#linksTimer = null }
+    this.#due.drop('refresh')
+    this.#due.drop('links')
     try { await this.#signals.sendReserved(LOG_PRESENCE_TOPIC, this.#payload(false), Math.min(5_000, this.#ttlMs)) } catch { /* Best effort */ }
   }
 
@@ -1279,21 +1274,18 @@ export class LogPresence {
   }
 
   #scheduleExpiry(): void {
-    if (this.#expiry !== null) clearTimeout(this.#expiry)
-    this.#expiry = null
+    this.#due.drop('expiry')
     let next = Infinity
     for (const { entry } of this.#held.values()) next = Math.min(next, entry.expiresAtMs)
-    if (next === Infinity || this.#host.lifetime.aborted) return
-    this.#expiry = setTimeout(() => {
-      this.#expiry = null
+    if (next === Infinity) return
+    this.#due.in('expiry', Math.max(0, next - this.#host.now()) + 1, () => {
       const now = this.#host.now()
       let removed = false
       for (const [member, { entry }] of this.#held) if (entry.expiresAtMs <= now) { this.#held.delete(member); removed = true }
       for (const [key, chain] of this.#chains) if (chain.anchor.expiresAtMs <= now || !this.#held.has(chain.member)) this.#chains.delete(key)
       this.#scheduleExpiry()
       if (removed) this.#emit()
-    }, Math.max(0, next - this.#host.now()) + 1)
-    ;(this.#expiry as { unref?: () => void }).unref?.()
+    })
   }
 
   #emit(): void {

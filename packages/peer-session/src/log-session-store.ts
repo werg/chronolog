@@ -3,6 +3,7 @@ import { type CheckpointBaseRecord, type EarlierVotes, type LogCheckpointBase, r
 import { KeptParts } from './kept-parts.js'
 import { ownBaseOn, partsNamed, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import type { KeptEntry } from './entry-log.js'
+import type { LiveKept } from './live-topic-run.js'
 import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
 import type { DomainLogGenesis, GivenEntry, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { WholeKey } from './log-keys.js'
@@ -329,6 +330,13 @@ export class LogSessionStore {
   }
 
   putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${nameInKey(domain)}`, snapshot) }
+  /** What this device played live on `topic` that the log doesn't have yet (live-topic.ts). */
+  putLive(topic: string, kept: LiveKept): void { this.#put(`lr/${nameInKey(topic)}`, JSON.stringify(kept)) }
+  async live(topic: string): Promise<LiveKept | undefined> {
+    await this.#chain
+    const bytes = await this.#store.get(`${this.#prefix}lr/${nameInKey(topic)}`)
+    return bytes === null ? undefined : JSON.parse(decodeKernelCbor(bytes) as string) as LiveKept
+  }
   dropFoldSnapshot(domain: string): void { this.#del(`fs/${nameInKey(domain)}`) }
   /** The parts that the records standing there name: another session over this store may have written them. */
   async namedParts(domain: string): Promise<readonly string[]> {
@@ -685,6 +693,8 @@ export class LogSessionStore {
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
       const parts = rest.split('/')
+      // Read by whoever opens the run again
+      if (parts[0] === 'lr') continue
       if (parts[0] === 'mp') { if (parts[1]! < partsUntil) oldParts.push(e.key); continue }
       const value = decodeKernelCbor(e.value)
       switch (parts[0]) {

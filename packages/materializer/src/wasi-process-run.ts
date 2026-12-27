@@ -96,7 +96,6 @@ export interface WasiProcessProofInput {
   readonly module: string
   readonly args: readonly string[]
   readonly env: Readonly<Record<string, string>>
-  readonly cwd: string
   readonly stdinBase64: string
   readonly timeMs: number
   readonly intentId: string
@@ -252,7 +251,7 @@ export async function runWasiProcessForProof(
     ref: string; bin: string; wasmHash: string; bytes: Uint8Array; toolEnv: Readonly<Record<string, string>>; limits?: ChronologProgramLimits
   }>()
   const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
-  const rootKey = `${descriptor.program}\0${args0}`
+  let rootKey = `${descriptor.program}\0${args0}`, asked = inputs
   /** What the run started or wanted to start after its own program. */
   const started = new Set<string>()
   let observed: WasiProcV3Reads = EMPTY_READS
@@ -302,6 +301,11 @@ export async function runWasiProcessForProof(
         reads: reads => { observed = reads },
         filesFrom: files => noting(files, opened),
         contentFrom: content => noting(content, got, made),
+        command: ({ ref, bin, args }) => {
+          programs.delete(rootKey)
+          rootKey = `${ref}\0${bin ?? ''}`
+          asked = { ...inputs as Record<string, JsonValue>, args: [...args] }
+        },
         noProgram: ref => {
           started.add(ref)
           const hash = parseCasRef(ref), node = cas.getSyncView(hash, partition)
@@ -363,7 +367,7 @@ export async function runWasiProcessForProof(
   // A statement says what the programs of the run's packages are. One that the run knows by its reference alone would be started without a word
   const refs = new Set(Object.values(isRecord(inputs) && isRecord(inputs.packages) ? { ...mounted.packages, ...inputs.packages } : mounted.packages ?? {}))
   if ([...started].some(ref => !refs.has(ref))) throw new Error('WASI_PROCESS_NOT_PROVABLE:program_by_reference')
-  const invocation = normalizeWasiProcessInvocation(mounted, inputs, await wasiProcV3Stdin(cas, isRecord(inputs) ? inputs : {}, partition), {
+  const invocation = normalizeWasiProcessInvocation(mounted, asked, await wasiProcV3Stdin(cas, isRecord(inputs) ? inputs : {}, partition), {
     executables, ...(root === undefined ? {} : { toolEnv: root.toolEnv }), ...(options.salt === undefined ? {} : { salt: options.salt }),
     ...(root?.limits === undefined ? {} : { programLimits: root.limits }),
   })
@@ -414,11 +418,11 @@ export async function runWasiProcessForProof(
   }
   const lookup = wasiProcUsers(context)
   const users = Object.keys(observed.users ?? {}).sort(jsCompare).map(key => ({ key, value: lookup(key) ?? null }))
-  const asked = new Set(observed.log.map(l => topicQueryKey(l.topic, l.query))), observedAnswers = [...answers].filter(([key]) => asked.has(key))
+  const questions = new Set(observed.log.map(l => topicQueryKey(l.topic, l.query))), observedAnswers = [...answers].filter(([key]) => questions.has(key))
   const input: WasiProcessProofInput = {
     format: WASI_PROCESS_INPUT_FORMAT,
     module: name(moduleRef, rootModule?.bytes ?? new Uint8Array(0)),
-    args: invocation.args, env: invocation.env, cwd: invocation.cwd, stdinBase64: bytesToBase64(invocation.stdin),
+    args: invocation.args, env: invocation.env, stdinBase64: bytesToBase64(invocation.stdin),
     timeMs: invocation.timeMs, intentId: invocation.intentId, maxFuel: invocation.maxFuel, maxMemoryBytes: invocation.maxMemoryBytes,
     saltHex: bytesToHex(invocation.salt), placeHex: bytesToHex(place), byHex: bytesToHex(by), packageInodes: invocation.packageInodes, queriesLog: invocation.queriesLog,
     packages: invocation.packages,

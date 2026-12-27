@@ -108,7 +108,7 @@ async function fixture(context: TestContext, onStart?: () => void) {
   const updates = (key: string, which: number) => [{ topic: 'tool', command: 'run', input: { key, which } }]
   const preview = (key: string, which: number, signal: AbortSignal) => app.simulate({ updates: updates(key, which), signal })
   const run = (key: string, which: number, from?: Awaited<ReturnType<typeof preview>>) =>
-    app.submit({ updates: updates(key, which), attest: true, ...(from === undefined ? {} : { from }) })
+    app.submit({ updates: updates(key, which), ...(from === undefined ? {} : { operationId: from.operationId }) })
   const reopen = async () => {
     const replica = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       derive: { policy: { mode: 'execute' }, attest: false } })

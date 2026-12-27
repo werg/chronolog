@@ -28,7 +28,7 @@ function submitErrorCode(err: unknown): string {
 export interface LogSessionSyncAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
   submitEntries(domain: string, items: readonly GivenEntry[], content?: PutContentRequest): Promise<readonly SubmitEntryResult[]>
-  pullDomain(domain: string): Promise<number>
+  pullDomain(domain: string, told?: boolean): Promise<number>
   publishVotes(): Promise<readonly unknown[]>
   /** Read the service's certificates not read yet since the session opened. */
   pullCertificates(): Promise<void>
@@ -47,6 +47,8 @@ export interface LogSessionSyncAccess {
   keepRefusal(domain: string, factId: string, entry: LogEntry, refusal: { readonly code: string; readonly reason?: string }): void
   /** Writes of the outbox kept back for now (`LogSession.#heldBackWrites`): they stay in it. */
   heldBackWrites(domain: string): ReadonlySet<string>
+  /** Whether a write that names content which is nowhere waits until this device has caught up, since a run may make it. */
+  mayStillMake(factId: string): boolean
   /** Note durably that these go to the service now; answers those that must not (written again meanwhile). */
   handOut(domain: string, factIds: readonly string[]): Promise<ReadonlySet<string>>
   /** Whether an item had waited so long at `at`, on this device's clock (`now`), that its signers may have closed its date. */
@@ -76,7 +78,7 @@ export interface LogSessionSyncAccess {
   withVoters(domain: string, id: string): boolean
   clearHostHolds(): void
   obtainGroupKey(group: string, epoch: string): Promise<Uint8Array | null>
-  refreshAuthority(): Promise<boolean>
+  refreshAuthority(told?: boolean): Promise<boolean>
   readonly outside: LogStanding | null
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
@@ -190,6 +192,8 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             const item = chunk[i]!
             if (res.ok) {
               await settle(domain, item, res)
+            } else if (res.code === 'CONTENT_UNAVAILABLE' && res.nowhere === true && session.mayStillMake(item.factId)) {
+              // It stays in the outbox
             } else if (res.code === 'EPOCH_ROTATION_REQUIRED' && domainLabel(spec) !== 'public') {
               const list = rewrap.get(res.currentEpoch) ?? []
               list.push(item)
@@ -257,7 +261,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
 const given = (session: LogSessionSyncAccess, items: readonly PendingOutboxItem[]): GivenEntry[] =>
   items.map(({ row }) => ({ entry: row.entry!, keys: signerKeys([row.entry!], session.keyOf) }))
 
-export async function syncWithHostOnce(session: LogSessionSyncAccess, published: SessionSyncResult, afterBoot?: BootResponse): Promise<SessionSyncResult> {
+export async function syncWithHostOnce(session: LogSessionSyncAccess, published: SessionSyncResult, afterBoot: BootResponse | undefined, told: boolean): Promise<SessionSyncResult> {
     if (!session.host || !session.online) return published
     const { pushedCount, rewrappedCount } = published
     const rejected = [...published.rejected]
@@ -266,14 +270,14 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, published:
       await session.store?.flush()
       return {pulledCount:0, pushedCount, rewrappedCount, rejected}
     }
-    if (!await session.refreshAuthority()) return { pulledCount: 0, pushedCount, rewrappedCount, rejected }
+    if (!await session.refreshAuthority(told)) return { pulledCount: 0, pushedCount, rewrappedCount, rejected }
     let pulledCount = 0
     // A key-group domain is a read of the log's readers: a device the authority names no reader
     // (a visitor, a device still joining) would only be refused it, on every sync.
     const reader = session.authorityView === null || session.authorityAllowsMe('read')
     const readable = [...session.domainSpecs].filter(([, spec]) => reader || domainLabel(spec) === 'public').map(([domain]) => domain)
     await Promise.all(readable.map(async domain => {
-      try { const added = await session.pullDomain(domain); pulledCount += added } catch (err) {
+      try { const added = await session.pullDomain(domain, told); pulledCount += added } catch (err) {
         if (!isReadRefused(err)) throw err
         rejected.push({ factId: `domain:${domain}`, code: 'PULL_UNAUTHORIZED', reason: errorMessage(err) })
       }

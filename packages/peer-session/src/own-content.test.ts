@@ -13,7 +13,7 @@ const EXECUTE = { policy: { mode: 'execute' } } as const, SECRET = 'only for the
 /** What `spawn` says of a program that printed it. */
 const PRINTED = `"stdoutBase64":"${Buffer.from(SECRET).toString('base64')}"`
 /** Commands to try programs with, and `spawn`, which runs the package `tool`. */
-const TOOL = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+const TOOL = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
 
 /** Installs the package `install` as `tool`, or runs a command. */
 const BOX = `
@@ -68,7 +68,7 @@ const openHere = async (app: LogApplicationSession, hashes: readonly string[]) =
 
 it('a package that a write names by its own hash runs for the members, and nobody else hears of it', async () => {
   const p = await boxPage(), { app } = p, made = await secret(app.cas, 'private')
-  const trial = await app.simulate({ updates: [{ topic: 'box', command: 'do', input: { install: made.ref } }], content: [made.hash] })
+  const trial = await app.simulate({ updates: [{ topic: 'box', command: 'do', input: { install: made.ref } }], content: [made.hash], states: ['box'] })
   expect(trial).toMatchObject({ outcomes: [{ outcome: 'accepted' }], states: { box: { tool: made.ref } } })
   expect(await say(p, app, { install: made.ref }, [made.hash])).toMatchObject({ outcome: 'accepted' })
   await p.settle(app)
