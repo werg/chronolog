@@ -1207,6 +1207,15 @@ export class DomainFoldEngine {
     for (const topic of [...this.#at.unmerged]) { const tree = treeAt(this.#at, topic); if (tree.merged) setTree(this.#at, topic, tree) }
   }
 
+  /** The program `hash`. That of an introduced topic stands in the state, so an engine that took the state over from another one gets it with the first command that needs it. */
+  async #programOf(hash: string, own: OwnTopic | undefined): Promise<DomainProgram | undefined> {
+    const held = this.#programs.get(hash)
+    if (held !== undefined || own?.programHash !== hash || this.#introducer === undefined) return held
+    const program = await this.#introducer.program(own, this.domain)
+    this.#programs.set(hash, program)
+    return program
+  }
+
   async #merged(topic: string, tree: TopicTree): Promise<TreeState | null> {
     if (tree.merged) return tree.state
     const hash = this.programAt(topic), program = hash === undefined ? undefined : this.#batches.get(hash)
@@ -2319,7 +2328,7 @@ export class DomainFoldEngine {
           const decided = this.#introducer.decide({ topic, domain: this.domain, input, author, account, position: row.authorityPosition, authority: row.authority, there: there(topic), has: name => { note(name); return there(name) }, was, above })
           if ('refused' in decided) return `${decided.refused}:${topic}`
           const { own, state } = decided
-          if (!this.#programs.has(own.programHash)) this.#programs.set(own.programHash, await this.#introducer.program(own, this.domain))
+          await this.#programOf(own.programHash, own)
           stagedOwn.set(topic, own)
           stagedBindings.set(topic, own.programHash)
           if (there(topic)) kept.add(topic)
@@ -2487,7 +2496,7 @@ export class DomainFoldEngine {
             // command is refused and the fold goes on
             const since = stagedBindings.has(topic) ? undefined : this.#boundSince.get(topic)
             if (since !== undefined && placeOf(row) < since) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${topic}`)
-            const prog = progHash ? this.#programs.get(progHash) : undefined
+            const prog = progHash ? await this.#programOf(progHash, getOwn(topic)) : undefined
             // The log bound the topic to this program: a device that does not have it cannot decide
             if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${progHash ?? 'unbound'}` })
             if (prog.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${topic}`)
@@ -2641,7 +2650,7 @@ export class DomainFoldEngine {
               const targetHash = getStagedBinding(target)
               // The log binds it later or not at all: a part may name any topic, so that is a refusal
               if (targetSince !== undefined ? placeOf(row) < targetSince : targetHash === undefined) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
-              const targetProg = targetHash ? this.#programs.get(targetHash) : undefined
+              const targetProg = targetHash ? await this.#programOf(targetHash, getOwn(target)) : undefined
               if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
               if (targetProg.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${target}`)
               // A topic says whose writes it takes: the author's rights alone would let any program they run write anywhere
