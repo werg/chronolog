@@ -1,12 +1,13 @@
 # Wasm-native proofs: the argument, its error, what is open
 
-A review of `proofs/wasm-native` as of main `752b9eb09`. How it works is in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
+A review of `proofs/wasm-native` as of main `ab86c0fb2` (format 2). How it works is in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
 
 **Claim.** If `stated::verify` (or `verify_hidden` with `verify_translation`) accepts, then the program has a run, by the reference's rules, whose name is the one shown, and such a run can be
 extracted from the prover. A proof with a secret shows only the statement, its size class and its number of shards.
 
 **Assumptions.**
-1. SHA-256 is a random oracle.
+1. BLAKE3's compression is a random function. The hash trees are upstream's BLAKE3. The transcript (`drawn.rs`) chains single compressions, with flag bits 16 to 18, which BLAKE3 never
+   sets, for what is said, what is drawn and further draws. The length of the last block is in the compression, so no two transcripts give the same chain.
 2. Proximity gaps hold in the unique-decoding regime. These are proved: BCIKS20 for lines, Diamond–Gruen 2025 (eprint 2024/1351) for interleaved and tensor combinations, and DP24 (eprint 2024/504)
    for FRI-Binius. No list-decoding conjecture is used.
 3. Upstream Binius64 `bd4114b` is sound, and its hiding parts hide: the m4 reduction, ring switching, `prodcheck`, BaseFold with its pad, and Iron Spartan's wrapper.
@@ -30,9 +31,9 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 - each public claim: we checked every one, and each follows from the challenges and the sizes. With several shards, each ratio is blinded by 256 random bits (`blind`);
 - the opened lane symbols: these are uniform by the pad of `q` rows, and the combined codeword `C = M + Σ w·L` is uniform by the full mask `M`.
 
-**One step doesn't go through as it stands.** A Merkle opening carries the sibling leaf's hash. FRI opens `C` on that sibling's coset, so whoever can predict all rows can solve the pad, recompute
-the sibling leaf, and confirm the guess. Name proofs are safe, because their rows always hold a 256-bit salt (the run's, or a hidden program's). `System` with `hiding` alone is not.
-**Fix, being landed:** a random salt in each leaf, hashed and never combined (`wide.rs` `a_leaf_beside_an_opened_one_tells_nothing`), for about 4 KB per proof.
+**The step that needed a salt.** A Merkle opening carries the sibling leaf's hash. FRI opens `C` on that sibling's coset, so whoever can predict all rows can solve the pad, recompute
+the sibling leaf, and confirm the guess. Name proofs were safe even before, because their rows always hold a 256-bit secret (the run's salt, or a hidden program's). `System` with `hiding` alone was not.
+**Fixed in `ab86c0fb2`:** a random salt of 128 bits in each leaf, hashed and never combined (`wide.rs` `a_leaf_beside_an_opened_one_tells_nothing`), for about 4 KB per proof.
 
 ## Error in bits
 
@@ -41,7 +42,7 @@ These are upper bounds as powers of two, from the code's own sizes:
 - code: `8n/|F|`, lanes and folds, for code length `n`;
 - bus: `2N/|F|`, for `N` tuples over all shards. One half is the identity test. The other half is a fingerprint of 0, which would leave `ratio` free.
 
-Everything else is below 2^-115. The rate is 1/2 and `q` = 232. A forger gets the worst step per hash tried.
+Everything else is below 2^-115. A forger gets the worst step per hash tried. The rate is 1/2. Before `ab86c0fb2`, `q` was 232 and every size below was accepted:
 
 | Size | queries | code | bus | worst step | one proof |
 | --- | --- | --- | --- | --- | --- |
@@ -60,7 +61,7 @@ Everything else is below 2^-115. The rate is 1/2 and `q` = 232. A forger gets th
    down to 2^-73.5) and then try cheap hashes.
 3. **For longer translations:** two independent sets of β, γ for the bus. That squares its term, for about twice the bus's share of proving.
 
-Items 1 and 2 are being landed with `tests/limits.rs`. A fold of folds adds no worse step. WASM_NATIVE_FOLDING.md agrees, now with the zero-fingerprint half of the bus term.
+Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2^-100.03), and one proof sums to 2^-99 to 2^-98.2. `tests/limits.rs` checks every class with up to 65,536 shards, and the refusals. A fold of folds adds no worse step. WASM_NATIVE_FOLDING.md agrees, now with the zero-fingerprint half of the bus term.
 
 ## Open
 
@@ -69,4 +70,5 @@ Items 1 and 2 are being landed with `tests/limits.rs`. A fold of folds adds no w
 - Upstream's wrapper and m4 have no published proof that we know of.
 - The `8n/|F|` constant is our reading of the papers. It needs checking against their exact statements.
 - `grown cells` ends its chain on the end cell with no "used" bit. It is safe only because a grown cell needs a `grow` of its page, which the lowering never does beyond the maximum.
-- Pinned columns (new in `752b9eb09`) aren't used by name proofs yet. Their root is bound in `about`.
+- Pinned columns aren't used by name proofs, only by folds, whose check is fixed by the verifier. Their root is bound in `about`.
+- BLAKE3 has 7 rounds, against SHA-256's 64. Using its compression with our own flags is beyond what BLAKE3's designers claim.
