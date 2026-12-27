@@ -8,7 +8,7 @@ import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 
-const cases = JSON.parse(readFileSync(new URL('../../../proofs/wasi/fixtures/cases.json', import.meta.url), 'utf8')) as Case[]
+const cases = JSON.parse(readFileSync(new URL('../../../proofs/system/cases.json', import.meta.url), 'utf8')) as Case[]
 const count: Scenario = cases.find(c => c.name === 'filter-count')!.scenario, place = new Uint8Array(32).fill(0x22)
 const hidden = (salt = '11', change: Partial<Scenario> = {}): Promise<WasiProcessRun> => runScenario({ ...count, ...change, saltHex: salt.repeat(32), placeHex: bytesToHex(place) }, hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID))
 const differing = (a: WasiProcessRun, b: WasiProcessRun) => RUN_FIELDS.filter((_, i) => bytesToHex(a.stated.leaves[i]!) !== bytesToHex(b.stated.leaves[i]!))

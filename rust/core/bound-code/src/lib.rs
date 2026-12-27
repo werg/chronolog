@@ -6,7 +6,7 @@
 extern crate alloc;
 
 // Content addresses, as the proof guest computes them
-#[path = "../../../../proofs/wasi/core/src/cas.rs"]
+#[path = "../../../../proofs/system/core/src/cas.rs"]
 #[allow(dead_code)]
 mod cas;
 mod module;

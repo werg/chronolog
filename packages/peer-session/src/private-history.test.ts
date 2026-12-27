@@ -5,7 +5,7 @@ import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from '../../materializer/src/wasi-process-proof-artifact.js'
-import { type Case, FIXTURES, runScenario } from '../../materializer/src/wasi-process-proof-fixture.js'
+import { type Case, CASES, runScenario } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { foldedCase } from './folded-fixture.js'
 import {
   checkPrivateHistory, type FoldedRules, PRIVATE_HISTORY_READS, privateHistoryArgs, privateHistoryInput, privateHistoryWords, type PrivateRules, type PrivateStep, readPrivateHistory,
@@ -114,7 +114,7 @@ describe('the history of a private topic', () => {
   }, 60_000)
 
   it('is proved for real by the workflow in this run (process-receipts.yml)', async () => {
-    const step = await runScenario((JSON.parse(readFileSync(join(FIXTURES, 'cases.json'), 'utf8')) as Case[]).find(c => c.name === 'private-balance')!.scenario, hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID))
+    const step = await runScenario((JSON.parse(readFileSync(CASES, 'utf8')) as Case[]).find(c => c.name === 'private-balance')!.scenario, hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID))
     const dir = ownedTempDir('folded-case-'), image = h(7), put = (receipt: Uint8Array) => {
       for (const [name, data] of [['journal.bin', step.journal], ['proof.json', JSON.stringify({ image })], ['receipt.bin', receipt]] as const) writeFileSync(join(dir, name), data)
     }

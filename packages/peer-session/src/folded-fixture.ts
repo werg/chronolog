@@ -8,7 +8,7 @@ import { bytesToHex, decodeUtf8, hexToBytes, privateStatePlace, sha256Sync, utf8
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../materializer/src/wasi-proc-v3.js'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from '../../materializer/src/wasi-process-proof-artifact.js'
-import { type Case, FIXTURES, runScenario } from '../../materializer/src/wasi-process-proof-fixture.js'
+import { type Case, CASES, runScenario } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { runWasiProcessForProof, type WasiProcessRun } from '../../materializer/src/wasi-process-proof.js'
 import { type FoldedRules, PRIVATE_HISTORY_READS, privateHistoryArgs, privateHistoryInput } from './private-history.js'
 import { readableRun } from './run-axioms.js'
@@ -17,7 +17,7 @@ import { PRIVATE_BALANCE_REF } from './sealed-programs.generated.js'
 export const FOLDED_SALT = new Uint8Array(32).fill(0x33)
 /** `dir`: with the step's `receipt.bin`, `journal.bin` and `proof.json`. Throws if the receipt isn't that of the case. */
 export async function foldedCase(dir: string): Promise<{ readonly run: WasiProcessRun; readonly rules: FoldedRules; readonly place: Uint8Array; readonly now: string }> {
-  const { scenario } = (JSON.parse(readFileSync(join(FIXTURES, 'cases.json'), 'utf8')) as Case[]).find(c => c.name === 'private-balance')!
+  const { scenario } = (JSON.parse(readFileSync(CASES, 'utf8')) as Case[]).find(c => c.name === 'private-balance')!
   const step = await runScenario(scenario, hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID)), said = JSON.parse(decodeUtf8(step.fields.stdout)) as { readonly was: string; readonly is: string }
   const { image } = JSON.parse(readFileSync(join(dir, 'proof.json'), 'utf8')) as { readonly image: string }, log = '12'.repeat(32), topic = 'purse'
   if (bytesToHex(readFileSync(join(dir, 'journal.bin'))) !== bytesToHex(step.journal)) throw new Error('the receipt is of another run than the case')

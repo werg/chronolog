@@ -10,7 +10,7 @@ import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/
 import { type OpenFields, verifyWasiProcessProof, type WasiProcessProof } from '../../materializer/src/wasi-process-proof.js'
 import { type KeptLaw, readKeptCode } from './kept-code.js'
 import { number, type RunToRead, runToRead } from './run-axioms.js'
-import { saidBy } from './said-by.js'
+import { byTheRules, saidBy } from './said-by.js'
 import { PRIVATE_HISTORY_REF } from './sealed-programs.generated.js'
 
 /** What `wasiProcessProofBundle` makes. */
@@ -88,6 +88,7 @@ export async function checkPrivateHistory<P>(of: {
       continue
     }
     const { opened } = await checked(step.proof, rules.image)
+    if (!byTheRules(opened)) no('RUN_RULES', at)
     if (opened.program === undefined || `cas:sha256-${bytesToHex(opened.program)}` !== rules.program) no('PROGRAM', at)
     if (!same(opened.args, runArgs(privateStateArgs(principalOf(step.author), canonicalJson(step.says ?? null), rules.axioms === undefined ? undefined : canonicalJson(rules.axioms))))) no('WORDS', at)
     if (!same(opened.outcome, runOutcome('exit')) || opened.stdout === undefined) no('REFUSED', at)
@@ -136,7 +137,7 @@ export const privateHistoryWords = (steps: readonly { readonly author: string; r
  * Throws if it is about other rules.
  */
 export function readPrivateHistory(open: OpenFields, rules: FoldedRules): { readonly now: string; readonly steps: number; readonly words: string } {
-  const { format, by, now, steps, words } = saidBy(open, { program: [PRIVATE_HISTORY_REF], args: privateHistoryArgs(rules) }, why => no(why === 'ASKED' ? 'RULES' : why)) as
+  const { format, by, now, steps, words } = saidBy(open, { program: [PRIVATE_HISTORY_REF], args: privateHistoryArgs(rules) }, why => no(why === 'ASKED' ? 'RULES' : why === 'RULES' ? 'RUN_RULES' : why)) as
     { readonly format: string; readonly by: string | null; readonly now: string; readonly steps: number; readonly words: string }
   // The parts before were proved by programs that it names, and it can't tell which one is right
   if (format !== 'chronolog-private-history/v1' || (by !== null && by !== PRIVATE_HISTORY_REF)) no('PROGRAM')

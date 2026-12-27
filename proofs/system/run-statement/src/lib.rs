@@ -8,8 +8,8 @@ use alloc::vec::Vec;
 
 pub type Digest = [u8; 32];
 pub const FORM: [u8; 16] = *b"chronolog/run/v1";
-/// The `rules` of a process.
-pub const PROCESS_RULES: &str = "wasi-proc-v3 chronolog-wasm-rules/v3";
+/// The `rules` of a process. Whoever changes what a run does gives them another name, and proofs under the old one count no more.
+pub const PROCESS_RULES: &str = "wasi-proc-v3.1 chronolog-wasm-rules/v3";
 
 /// The first eight are the question, the others the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
