@@ -8,8 +8,10 @@ import { computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putPackage
 import { expect, it } from 'vitest'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { MissingDependencyError } from './sandbox-errors.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
+import { FaultReadAhead } from './wasi-proc-v3-vfs.js'
 
 /**
  * Opens `<before><n><after>` for each `n` of `count` in turn (three digits), adds the first byte of
@@ -90,4 +92,21 @@ it('a step that reads a file of each library on its path stops a few times, not 
   const { exitCode, stops } = await (await stepOf(cas, reader('/pkg/p', '/lib/f', 60, true), packages))(store)
   expect(exitCode).toBe(sumTo(60))
   expect(stops).toBeLessThan(15)
+})
+
+it('looks at each package once, however often the run stops', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const trees = await Promise.all(numbered(100, async (_, i) => [`t${i}`, (await putTreeDag(cas, { a: content(2 * i), b: content(2 * i + 1) }, 'public')).ref] as const))
+  const ahead: (readonly string[])[] = []
+  let looks = 0
+  const counted: ContentAddressedStore = Object.assign(Object.create(cas) as ContentAddressedStore, {
+    getSyncView: (...asked: Parameters<typeof cas.getSyncView>) => { looks++; return cas.getSyncView(...asked) },
+    readAhead: (roots: readonly string[]) => { ahead.push(roots); return Promise.resolve(0) },
+  })
+  const faults = new FaultReadAhead(counted, 'public', null, Object.fromEntries(trees))
+  for (let i = 0; i < 100; i++) await faults.after(new MissingDependencyError(computeBlobDagHash(content(2 * i)), 'cas'))
+  // The first four stops read nothing ahead, and each other the file beside its own
+  expect(ahead).toHaveLength(96)
+  expect(ahead.at(-1)).toContain(computeBlobDagHash(content(199)))
+  expect(looks).toBeLessThan(400)
 })
