@@ -82,14 +82,14 @@ describe('claims and challenges as notes', () => {
       () => goodOut,
     )
     expect(replayRes.accepted).toBe(true)
-    expect(replayRes.basis).toBe('replay')
+    expect(replayRes.basis).toBe('executed')
     expect(replayRes.outputRoot).toBe(goodOut)
     expect(replayRes.staleClaims).toHaveLength(1)
     expect(replayRes.staleClaims[0]?.signerHex).toBe(s1.id)
     expect(replayRes.sanctions).toHaveLength(1)
     expect(replayRes.sanctions[0]?.revokedSignerHex).toBe(s4.id)
 
-    // 2. M-of-N quorum with explicit quorum-trust basis
+    // 2. M-of-N quorum with the basis 'claimed'
     const trusted = new Set([s1.id, s2.id, s3.id, s4.id])
     const quorumRes = evaluateClaims(
       drvCurrent,
@@ -97,7 +97,7 @@ describe('claims and challenges as notes', () => {
       { mode: 'm-of-n', threshold: 2, trustedSigners: trusted },
     )
     expect(quorumRes.accepted).toBe(true)
-    expect(quorumRes.basis).toBe('quorum-trust')
+    expect(quorumRes.basis).toBe('claimed')
     expect(quorumRes.ambiguous).toBe(false)
     expect(quorumRes.outputRoot).toBe(goodOut)
 

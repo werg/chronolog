@@ -37,15 +37,15 @@ The fields hold bytes that a program can hash as they lie there. The form before
 
 ## What stands behind it
 
-A statement says nothing about why to believe it. That comes beside it, and always by name:
+A statement says nothing about why to believe it. That comes beside it, and always by name. These are the names that the runtime's answers have already (`DerivationBasis`), and there are no others:
 
 | | |
 | --- | --- |
-| `again` | this device ran it itself |
-| `word` | members said so, by ordinary commands. Whose word counts, and how many, is for the reader's policy |
-| `proof` | a proof system, its version or image, and the proof. Whether it hides anything belongs to the name |
+| `executed` | this device ran it itself |
+| `claimed` | members said so, by ordinary commands. Whose word counts, and how many, is for the reader's policy |
+| `proven` | a proof system, its version or image, and the proof. Whether it hides anything belongs to the name |
 
-Nothing takes the place of another by itself. Who asks for a `proof` gets a proof or a refusal. A run that took other runs as shown says so in `given`, so a word can't hide inside of a proof.
+Nothing takes the place of another by itself. Who asks for `proven` gets a proof or a refusal. A run that took other runs as shown says so in `given`, so a claim can't hide inside of a proof.
 
 ## The order
 
