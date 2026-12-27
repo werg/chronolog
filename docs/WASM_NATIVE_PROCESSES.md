@@ -119,7 +119,9 @@ A text is its length in bytes and then whole cells. A module that the rules reje
 
 **Hidden.** A hidden program today is a file with one commitment, and a translation shows once that it comes from a module. Here the file has all programs of the run, and the translation compiles the whole set. A set is translated once and serves all runs that may start these programs. The commitment says nothing of how many there are.
 
-**How much a proof can hold.** The numbers of lines have room for about 15 million. The CPython of the sandbox (3.13, without the newer exceptions) is 1,025,000 lines, and the system 305,000. A proof puts all lines into a table, whether they ran or not, so for short runs of large programs the table costs more than the run. It could be shared by all runs of a program, by committing to it once. That is a matter of its own. Programs with WebAssembly's exceptions are refused by the rules of the reference itself.
+**How much a proof can hold.** The numbers of lines have room for about 15 million. The CPython of the sandbox (3.13, without the newer exceptions) is 1,025,000 lines, and the system 305,000. A proof puts all lines into a table, whether they ran or not, so for short runs of large programs the table costs more than the run. It could be shared by all runs of a program, by committing to it once. That is a matter of its own.
+
+The runtime lowers a program with WebAssembly's exceptions before it asks for a proof. A library with them is a file of the run, so its proof lowers it itself (`proofs/system/core/src/exceptions.rs`), to the same bytes as the runtime.
 
 ## What hiding leaves open
 
@@ -164,6 +166,7 @@ Everything that the reference refuses, and besides:
 - Libraries that write to a table with an instruction or have passive data, or that want a global which isn't a 32-bit number. A function's type has the same number in every module (`lower/src/tables.rs`): up to 19 parameters and results are spelled out in it, and longer types are counted by rows of the same kind. A library is refused if its table has a type with too many such rows, more than seven. The same goes for programs that write to their own table and then load a library.
 - One library under two paths in one process.
 - A library in place 32 of the run or later that a program loads. Its lines have five bits for the number of their module, and further on two libraries of a process would share their globals. A module's root says nothing of its place, and whoever proves gives the order, so the linker itself refuses it (`Linkable::file`; the test is `libraries_in_far_places_dont_share_their_globals`). `stated::in_order` has all libraries first, so a run can know 30 of them, or 15 if it has programs with exceptions and without. The reference lets a process load 1024.
+- A library that another one's constructor loads, unless it was loaded before, and one that a program loads from a depth of more than about 65,000 calls. What the linker calls begins 505 frames before the last (`LiveInstance::guest`), so that it ends where the runtime has no more room for it, and there somebody else has those frames.
 - A process with 2 GiB of memory or more, a run that uses 2^31 fuel or more, calls of the system from the deepest frame, and a program that has more lines than there are numbers for (about 15 million).
 
 These shared cases have a name by the reference's interpreter, and its compiled form, which this follows, refuses them:

@@ -25,6 +25,7 @@ pub mod cbor;
 pub mod content;
 mod device;
 pub mod dylink;
+pub mod exceptions;
 pub mod host;
 pub mod json;
 pub mod log;
@@ -139,6 +140,8 @@ pub fn classify(sh: &mut Shared, inst: &mut dyn Instance, end: End) -> Result<i3
         }
         End::Rejected => Err(Stop::ModuleRejected),
         End::Stopped(Stop::Exit(code)) => Ok(code),
+        // The host ended it, for code that it called itself. What that used counts as before any other trap
+        End::Stopped(Stop::Trapped) => classify(sh, inst, End::Trap { depth: 0, grow_refused: false }),
         End::Stopped(other) => Err(other),
         End::Trap { depth, grow_refused } => {
             if grow_refused {

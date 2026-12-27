@@ -201,6 +201,13 @@ struct Data {
     dylink: Option<crate::dylink::runtime::DynamicLinkRuntime>,
 }
 
+impl Data {
+    /// Whether the host has called what runs: a library's constructor, say.
+    fn is_called(&self) -> bool {
+        self.dylink.as_ref().is_some_and(|dl| dl.is_calling())
+    }
+}
+
 fn dl_call_dlopen(caller: Caller<'_, Data>, params: &[Val], results: &mut [Val]) -> Result<(), Error> {
     crate::dylink::runtime::call_dl(caller, "dlopen", params, results)
 }
@@ -360,7 +367,11 @@ impl<C: AsContextMut<Data = Data>> Instance for Within<'_, C> {
         if data.entry.is_some() && data.whole {
             return Err(Stop::Unsupported("wasi_ext.thread_start of a program that cannot stop".to_string()));
         }
-        Ok(data.entry.is_some())
+        Ok(data.entry.is_some() && !data.is_called())
+    }
+    fn stays(&mut self) -> bool {
+        let store = self.0.as_context();
+        store.data().whole || store.data().is_called()
     }
     fn start_thread(&mut self, tid: u32, arg: u32) {
         begin(self.0, tid, arg);

@@ -55,6 +55,16 @@ function assembled(text: string): Uint8Array {
   } finally { module.dispose() }
 }
 
+/** Each text of a folder beside it as a program, or as a library if its name says so. That begins with what it needs (`dylink.0`): 16 bytes of memory, aligned to 4 */
+async function assembleAll(folder: string): Promise<void> {
+  const about = [...new TextEncoder().encode('\x08dylink.0'), 1, 4, 16, 2, 0, 0]
+  for (const name of await readdir(folder)) if (name.endsWith('.wat')) {
+    const bytes = assembled(await readFile(resolve(folder, name), 'utf8'))
+    await writeFile(resolve(folder, name.replace(/wat$/u, 'wasm')), !name.startsWith('library-') ? bytes
+      : new Uint8Array([...bytes.subarray(0, 8), 0, about.length, ...about, ...bytes.subarray(8)]))
+  }
+}
+
 /** The calls of `wasi_ext` that got arguments which were not there before, and how many they had. */
 const BEFORE: Readonly<Record<string, number>> = { pipe: 1, dup2: 2, sock_accept: 2, sig_catch: 2 }
 /** A program of the older guests' fixtures that makes the calls as they are now, with 0 for what is new. Null: it makes none that changed. */
@@ -83,16 +93,7 @@ if (process.argv[2] === 'fixtures') {
     await writeFile(resolve(FIXTURES, `${name}.wasm`), lowerWasmThreads(threads.emitBinary()))
   }
   const posix = resolve(FIXTURES, 'posix-v1')
-  for (const name of await readdir(posix)) if (name.endsWith('.wat')) {
-    const program = binaryen.parseText(await readFile(resolve(posix, name), 'utf8'))
-    program.setFeatures(binaryen.Features.All)
-    if (program.validate() !== 1) throw new Error(name)
-    const bytes = program.emitBinary()
-    // A library begins with what it needs (`dylink.0`): 16 bytes of memory, aligned to 4
-    const about = [...new TextEncoder().encode('\x08dylink.0'), 1, 4, 16, 2, 0, 0]
-    await writeFile(resolve(posix, name.replace(/wat$/u, 'wasm')), !name.startsWith('library-') ? bytes
-      : new Uint8Array([...bytes.subarray(0, 8), 0, about.length, ...about, ...bytes.subarray(8)]))
-  }
+  await assembleAll(posix)
   // What this kernel alone runs. The programs beside the cases of the older guests stay as those take them
   const own = resolve(CASES, '../fixtures')
   await mkdir(resolve(own, 'posix-v1'), { recursive: true })
@@ -103,7 +104,7 @@ if (process.argv[2] === 'fixtures') {
     await mkdir(dirname(resolve(own, name)), { recursive: true })
     await writeFile(resolve(own, name), program)
   }
-  for (const name of await readdir(own)) if (name.endsWith('.wat')) await writeFile(resolve(own, name.replace(/wat$/u, 'wasm')), assembled(await readFile(resolve(own, name), 'utf8')))
+  for (const folder of [own, resolve(own, 'libraries')]) await assembleAll(folder)
   const cases = JSON.parse(await readFile(path, 'utf8')) as Case[]
   const next = await generateCases(cases)
   await writeFile(path, `${JSON.stringify(next, null, 1)}\n`)

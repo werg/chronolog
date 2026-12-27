@@ -149,7 +149,7 @@ pub(super) fn imported(f: u32) -> Far {
 pub(super) fn wanted(lib: &CompiledLibrary, codes: &[u64], places: &[Far]) -> Vec<(Wanted, Far)> {
     let m = &lib.module;
     let mut functions = m.imports.iter().zip(0..);
-    // The one for exceptions is no import of the file: `lower_side_exceptions` puts it there
+    // The one for exceptions is no import of the file: `lower_exceptions` puts it there
     let mut globals = (m.imported_globals.iter().zip(&m.globals).zip(places)).filter(|(((module, name), of), _)| !is_base(module, name) && placed(name, of.ty) != Some(1));
     let mut all = vec![];
     for want in &lib.side.imports {

@@ -1,0 +1,18 @@
+;; Knows no tag. What another module throws passes through it, and it counts up on the way
+(module
+  (import "env" "memory" (memory 0))
+  (import "env" "__memory_base" (global $at i32))
+  (import "env" "limit" (func $limit (param i32) (result i32)))
+  (data (global.get $at) "\07\00\00\00")
+  (func $count (i32.store (global.get $at) (i32.add (i32.load (global.get $at)) (i32.const 1))))
+  (func $older (param $n i32) (result i32)
+    (try (result i32)
+      (do (call $limit (local.get $n)))
+      (catch_all (call $count) (rethrow 0))))
+  (func (export "cleans") (param $n i32) (result i32)
+    (local $passing exnref)
+    (local.set $passing (block $here (result exnref)
+      (return (try_table (result i32) (catch_all_ref $here) (call $older (local.get $n))))))
+    (call $count)
+    (throw_ref (local.get $passing)))
+  (func (export "cleaned") (param i32) (result i32) (i32.load (global.get $at))))
