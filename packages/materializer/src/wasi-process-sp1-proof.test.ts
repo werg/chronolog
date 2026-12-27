@@ -607,7 +607,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     expect(fuel1.used).toBe(fuel2.used)
     expect(stmt).toEqual(parseWasiProcessChainJournal(fx.journalText))
     expect(stmt.stepsCount).toBe(3)
-    expect(stmt.totalFuelUsed).toBe(5026)
+    expect(stmt.totalFuelUsed).toBe(4821)
     expect(stmt.stepVks).toEqual([WASI_SP1_QUANTUM_VK, WASI_SP1_QUANTUM_VK, WASI_SP1_QUANTUM_VK])
 
     // Refuses wrong endRamRoot, untrusted step VK, or tampered chain receipt
@@ -810,7 +810,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const fx = readSp1Fixture('chain-aot-3')
     expect(fx.vkHex).toBe(WASI_SP1_AGGREGATOR_VK)
-    const aotStepVk = '5f36d33a16b40131d9712f59c6301572eff81d1fbe7de3026d87344226645055'
+    const aotStepVk = '12ae7078ba0cd75f66fe8309f2ade3675b1e8a66d551ab595e7da655de7a6f50'
     const cert = await putWasiProcessChainProof(cas, {
       receipt: fx.receipt, chainJournal: fx.journalText, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
     })
@@ -824,7 +824,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
       },
     })
     expect(stmt.stepsCount).toBe(3)
-    expect(stmt.totalFuelUsed).toBe(5026)
+    expect(stmt.totalFuelUsed).toBe(4821)
     expect(stmt.stepVks).toEqual([aotStepVk, aotStepVk, aotStepVk])
   }, 120_000)
 })

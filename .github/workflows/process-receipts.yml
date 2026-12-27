@@ -170,7 +170,8 @@ jobs:
   # A proof that has another one in it: `private-history` checks the receipt of `private-balance-jet` in its own run
   fold:
     needs: [guests, prove]
-    if: ${{ !cancelled() && needs.guests.result == 'success' && (needs.prove.result == 'success' || needs.prove.result == 'skipped') }}
+    # One proof that failed is no reason to lose the others
+    if: ${{ !cancelled() && needs.guests.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -186,7 +187,7 @@ jobs:
           name: guests
           path: out
       - uses: actions/download-artifact@v7
-        if: ${{ needs.prove.result == 'success' }}
+        if: ${{ needs.prove.result != 'skipped' }}
         with:
           pattern: receipt-*
           merge-multiple: true
@@ -211,7 +212,8 @@ jobs:
 
   collect:
     needs: [guests, prove, fold]
-    if: ${{ !cancelled() && needs.guests.result == 'success' && (needs.prove.result == 'success' || needs.prove.result == 'skipped') }}
+    # One proof that failed is no reason to lose the others
+    if: ${{ !cancelled() && needs.guests.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v7
@@ -223,7 +225,7 @@ jobs:
           mkdir -p tree/proofs/wasi/fixtures/proofs
           if [ -d out/reused ]; then cp -a out/reused/. tree/proofs/wasi/fixtures/proofs/; fi
       - uses: actions/download-artifact@v7
-        if: ${{ needs.prove.result == 'success' }}
+        if: ${{ needs.prove.result != 'skipped' }}
         with:
           pattern: receipt-*
           merge-multiple: true
