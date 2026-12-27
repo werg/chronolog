@@ -94,6 +94,7 @@ import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeC
 import { FoldedTail } from './folded-tail.js'
 import { ASKED_ANEW_MS, isProposable, decidesMore, setsMore, AuthorityRegisters, domainFactKey, domainUsesAt, factsNamedIn, isJoined, AUTHORITY_DOMAIN, applyAuthorityEntry, epochReaderExpired, groupAdmits, mayRestore, prepareAuthorityHooks, guestLimitsOf, opensWrites, registryAt, createAuthorityEntry, type AuthoredEntry, deviceSubjectOf, isReadRefused, signHostRequest, isBindConfig, credentialOf, credentialNote, guestNameNote, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment, guestContentStanding, pageOpensTo, assertionOf, epochsByNumber, sealsAt, type WithdrawnRequest, type WithdrawnSealings, turnsPage } from './datalog-authority.js'
 import type { LogSessionTrialsAccess, SessionTrials } from './log-session-trials.js'
+import { SparedEntries } from './spared-entries.js'
 import type { FollowedLine } from './release-lines.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { openEnds } from './authority-ends.js'
@@ -13178,6 +13179,7 @@ export class LogSession {
         if (!isNew || entry === null || !this.#domainSpecs.has(domain)) return
         this.#noteOwnRequest(domain, entry)
         this.#ingestClaims(domain, entry)
+        if (this.#anybodyWrites(domain)) this.#spared.note(domain, this.#personOf(entry), entry.head.at!, entry.id)
       },
       again: (domain, entry, source) => {
         if (votedOn(domain) !== null) return
@@ -13211,6 +13213,27 @@ export class LogSession {
 
   /** What becomes of an entry that is signed and readable, by what this device knows of the log. */
   async #judge(domain: string, entry: LogEntry, epoch: string | null, source: EntrySource): Promise<Verdict> {
+    const verdict = await this.#judgeRight(domain, entry, epoch, source)
+    if (verdict !== 'take' || source === 'author' || !this.#overSpared(domain, entry, source)) return verdict
+    return this.#pastCut(domain, entry.head.at!) ? 'leave' : 'try'
+  }
+
+  /** The entries of members for batch programs, of which so many may come to nothing (docs/BATCH_PROGRAMS.md#what-members-send). */
+  readonly #spared = new SparedEntries()
+  /** Whose entry it is: all devices of a person count together. */
+  #personOf(entry: LogEntry): string { return this.#authorityView?.latest().registers.accountOf(entry.by) ?? entry.by }
+  /** Whether so much of what this member sent that day came to nothing here that the next one is tried first. One that the log names is taken, whatever came of others. */
+  #overSpared(domain: string, entry: LogEntry, source: EntrySource): boolean {
+    if (votedOn(domain) !== null || !this.#anybodyWrites(domain)) return false
+    const ahead = this.#engines.get(domain)?.ahead
+    const cameOf = (id: string) => { const outcome = ahead?.getOutcome(id, 0); return outcome && outcome.status === 'accepted' }
+    // The service holds back by itself what nobody named (`SPARED`), and gives each only once. A link can bring any number at once, and is asked again
+    return this.#spared.spent(domain, this.#personOf(entry), entry.head.at!, cameOf, source === 'service') &&
+      this.#authorityView!.latest().registers.programsDecide(domain, commandTopics(entry)) && ![entry.id, entry.copy].some(name => this.#namedBy(domain, name) === 'log')
+  }
+
+  /** The same by its author's right to write there alone. */
+  async #judgeRight(domain: string, entry: LogEntry, epoch: string | null, source: EntrySource): Promise<Verdict> {
     if (votedOn(domain) !== null) return 'take'
     if (familyAdmission(entry, await this.#logGenesis()) !== null) return 'refuse'
     if (domain === AUTHORITY_DOMAIN || source === 'author') return 'take'

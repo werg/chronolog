@@ -14,6 +14,7 @@ import { admitAs } from './datalog-authority.js'
 import { give, held } from './entries.fixture.js'
 import { votedOn } from './entry-log.js'
 import { TRIED } from './entry-trials.js'
+import { SPARED, SparedEntries } from './spared-entries.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { joinCommittee } from './sequence-member.js'
 import { LogApplicationSession } from './log-application.js'
@@ -258,3 +259,37 @@ it('four who order together: two payments with the same money come in at two of 
   expect(new Set(sums.map(String)).size).toBe(1)
   expect([[0, 2_000, 1_000], [0, 1_000, 2_000]]).toContainEqual(sums[0])
 }, 180_000)
+
+it('the junk of a member is kept up to a bound, by the service and by a voter alike, and what comes to something gets in past it', async () => {
+  const member = createLogIdentity(), { host, owner, session, stored } = await setUp({ members: [member] }), ids: string[] = []
+  const judge = await session(owner), own = await session(member), linked = await session(member, null), submitted = vi.spyOn(host, 'submitEntries')
+  const answers = async () => (await Promise.all(submitted.mock.results.map(r => r.value as Promise<readonly { readonly ok: boolean }[]>))).flat()
+  for (let i = 0; i < SPARED.entries + 20; i++) ids.push((await send(own, pay('nobody', 'p5', 2_000 + i))).factId)
+  // The service runs nothing. Of what nobody named it keeps so many, and asks those who vote about the others
+  await own.syncWithHost()
+  expect((await stored()).length).toBe(SPARED.entries)
+  expect((await answers()).filter(a => !a.ok)[0]).toMatchObject({ code: 'VOTERS_JUDGE' })
+  await judge.syncWithHost()
+  await vi.waitFor(async () => { expect(await balance(judge, 'p5')).toBe(1_000) }, { timeout: 30_000 })
+  const known = () => ids.filter(id => judge.knownFact(DOMAIN, id) !== undefined).length
+  expect(known()).toBe(SPARED.entries)
+  // By a link nothing more of it comes in either, and a payment that is covered does
+  await reconcilePeerSessions(own, linked)
+  for (let i = 0; i < 5; i++) ids.push((await send(linked, pay('nobody', 'p6', 2_000 + i))).factId)
+  const good = await send(linked, pay('p1', 'p2', 30))
+  await reconcilePeerSessions(linked, judge)
+  expect([known(), judge.knownFact(DOMAIN, good.factId) !== undefined, await balance(judge, 'p2')]).toEqual([SPARED.entries, true, 1_030])
+}, 180_000)
+
+it('what a member may send in vain is counted by the dates of the entries, and what came of something does not count', () => {
+  const spared = new SparedEntries(), day = SPARED.spanMs
+  for (let i = 0; i < SPARED.entries; i++) spared.note('d', 'ann', day + i, `a${i}`)
+  expect([spared.spent('d', 'ann', day), spared.spent('d', 'ann', 2 * day), spared.spent('d', 'ben', day), spared.spent('e', 'ann', day)]).toEqual([true, false, false, false])
+  // Not known yet: only for whoever can ask again
+  expect([spared.spent('d', 'ann', day, () => undefined), spared.spent('d', 'ann', day, () => undefined, true)]).toEqual([true, false])
+  expect(spared.spent('d', 'ann', day, id => id === 'a0')).toBe(false)
+  spared.note('d', 'ann', day, 'more')
+  expect(spared.spent('d', 'ann', day)).toBe(true)
+  spared.came('d', ['more', 'unknown'])
+  expect(spared.spent('d', 'ann', day)).toBe(false)
+})

@@ -67,7 +67,7 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 - **The program says who may write.** Neither the log's `write` nor the domain's guest limits judge an entry whose commands are all for batch programs, so nobody
   can freeze through the page what somebody has in a ledger ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.9). Anybody's entry reaches it, from a key that
   the log has never seen too, and a program that doesn't look at the author lets everybody do everything. In a private domain nobody gets that far
-  without `write` there. How a device keeps junk out: [Keys without a right](#keys-without-a-right).
+  without `write` there. How a device keeps junk out: [Keys without a right](#keys-without-a-right) and [What members send](#what-members-send).
 - **What runs it is loaded when a log has such a binding**, and never before. A log without one loads nothing of it.
 - **A module that is no program, a config or a beginning that it doesn't take** don't stop the log: every device refuses its facts alike.
 - **`factFuel` of the domain has to be at least what a fact can count** (`fuel` of `boundOf`). Otherwise it is refused with `FACT_FUEL_EXCEEDED`.
@@ -99,6 +99,17 @@ device that runs the program, never the service.** The service holds and passes 
   after batches that came without it, twice as many each time. Never by the clock.
 - **A service that lies stops nothing.** It may say that nobody is there, or say that it handed the entry on and drop it. Over any link to a voter the entry still
   comes in, and no refusal is ever taken from the service's word: why a payment isn't covered, the payer's own device says.
+
+## What members send
+
+Whoever may write in the domain has their entries kept at once and without a trial, by the service too. So a payment gets through while nobody is there who can
+judge it. **That holds as long as no more than 256 of their entries of one day came to nothing** (`SPARED`; all devices of a person together, by the dates
+that the entries have). Past that theirs go the way of a key without a right: tried first, and kept if something comes of them. So a member can't fill a log with entries that a
+program refuses for nothing, and nobody is shut out: what is covered always gets in.
+
+- **The service, which runs no program, counts those that no batch and no vote named yet.** It hands the next ones on to the voters and answers `VOTERS_JUDGE`. Of a
+  private domain it can't tell which entries are for a program, so there only the log's `ingressRateLimit` holds a member back at the service, and the devices keep theirs out.
+- **What a certificate or a counting vote names is taken always,** here too.
 
 ## Topics
 
