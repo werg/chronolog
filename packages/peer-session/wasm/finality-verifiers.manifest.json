@@ -21,7 +21,7 @@
     "rust/core/tree/src/store.rs",
     "rust/core/tree/src/witness.rs"
   ],
-  "sourceSha256": "71b2b7ff55aa9a3a0eb729b47e85433be486c2fc6ec6d20a13bc4b416c24e3d1",
+  "sourceSha256": "08680c7102b954a1587ccde6f930ba5bd7785c5f44cb60e858df799ba306178e",
   "programs": {
     "chronolog/finality/anchor-quorum": {
       "file": "packages/peer-session/wasm/finality-anchor-quorum.wasm",
