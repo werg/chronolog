@@ -30,6 +30,7 @@ import {
   CasMissingNodeError,
   casRef,
   computeBlobDagHash,
+  computeCasHash,
   contentResourceHashes,
   MerklePageFile,
   prefetchMerklePages,
@@ -38,7 +39,6 @@ import {
   putBlobDag,
   readBlobDag,
   reconstructMerklePageTree,
-  sha1Hex,
   type BlobDagReader,
   type CasPartition,
   type ContentAddressedStore,
@@ -49,7 +49,7 @@ import {
   isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot, type DriveTreeFile, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { BLOB_FILE_MAX_BYTES, PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredContent } from './paged-file.js'
-import { answering, eachCall, type GuestCallError, GuestMemory, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
+import { answering, eachCall, type GuestCallError, GuestMemory, guestObject, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import type { FetchMissing } from './derivation-job.js'
@@ -57,9 +57,11 @@ import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
+import { AdmittedContent } from './admitted-content.js'
+import { chronologCalls } from './wasi-chronolog-calls.js'
 import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
 import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
-import { baseDirectory, isRoot, opensToRead, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, isRoot, opensToRead, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
@@ -287,6 +289,8 @@ interface StoredWasiHostState {
   /** Of a job of one process: its `StoredJobProcess.caught` and `pending`. */
   readonly caught?: string
   readonly pending?: readonly number[]
+  /** The stored content its programs may read, once they asked for some (`AdmittedContent`). */
+  readonly admitted?: readonly string[]
   /** The file locks held (`fd_lock`): the number of the holder in `openFds`, and whether the lock is exclusive. */
   readonly locks?: readonly (readonly [fd: number, exclusive: boolean])[]
   /** The PID the next child gets, once there was one. */
@@ -301,7 +305,7 @@ interface StoredWasiHostState {
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
   const asked = exchangeContents(state.exchanges), watched = watchContents(state.watches), refs = [...asked.refs, ...watched.refs], bodies = [...asked.bodies, ...watched.bodies]
   if (!refs.every(ref => CAS_REF_RE.test(ref) && links.has(parseCasRef(ref))) || !bodies.every(body => isStoredContent(body, links))) return false
-  return Object.values(state.modes ?? {}).every(isFileMode) && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
+  return (state.admitted ?? []).every(hash => links.has(hash)) && Object.values(state.modes ?? {}).every(isFileMode) && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
     [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
     (state.openFds ?? []).every((fd, at, all) => fd.content !== undefined ? isStoredContent(fd.content, links)
       : fd.contentOf !== undefined ? all.slice(0, at).some(earlier => earlier.fd === fd.contentOf && earlier.path === fd.path)
@@ -2132,6 +2136,8 @@ function buildQuantumWasiHost(init: {
   readonly answers: readonly ExchangeAnswer[]
   readonly context: JsonValue
   readonly vfs: QuantumVfs
+  /** Where content that a program makes is put. */
+  readonly partition: CasPartition
   readonly vfsAllow: readonly string[] | undefined
   /** The drive paths this step changes at most, but for what its last call changes. */
   readonly pathLimit: number
@@ -2164,7 +2170,6 @@ function buildQuantumWasiHost(init: {
   let me: HostProcess
   const dv = (): DataView => me.guest.view()
   const u8 = (): Uint8Array => me.guest.bytes()
-  const readMem = (ptr: number, len: number): Uint8Array => me.guest.range(ptr, len)
   const readStr = (ptr: number, len: number): string => me.guest.text(ptr, len)
 
   let stdinBuf = init.state.streams.stdin
@@ -2479,6 +2484,9 @@ function buildQuantumWasiHost(init: {
   // again once it has, so a call completes within its step and its answer is in the step's reads.
   const logSeen = new Set<string>()
   const admittedCas = new Set<string>()
+  /** What a program's own calls named or made, in any step. */
+  const admitted = new AdmittedContent(init.state.admitted ?? [], hash => cas.getSyncView(hash, partition === 'public' ? 'public' : 'any') ?? pageStore.onMissingCas(hash))
+  const isAdmitted = (hash: string): boolean => admittedCas.has(hash) || admitted.has(hash)
   const queries = new RepeatedQueries({ limit: init.fuel.maxFuel, get used() { return Number(stepFuel()) } })
   const content = init.queries.content === undefined ? undefined : new RunContent(init.queries.content.ahead, queries, init.queries.content.ask)
   const askTopic = (topic: string, query: JsonValue): TopicAnswer => {
@@ -2513,7 +2521,7 @@ function buildQuantumWasiHost(init: {
     askTopic,
     canWrite: topic => init.topicWrites.includes(topic),
     stageWrites,
-    isAdmittedCas: hash => admittedCas.has(hash),
+    isAdmittedCas: isAdmitted,
     ...(init.chronologFsHints?.sourceTopic !== undefined ? { sourceTopic: init.chronologFsHints.sourceTopic } : {}),
     ...(init.chronologFsHints?.dbTopic !== undefined ? { dbTopic: init.chronologFsHints.dbTopic } : {}),
     ...(init.chronologFsHints?.wwwRoot !== undefined ? { wwwRoot: init.chronologFsHints.wwwRoot } : {}),
@@ -3996,23 +4004,6 @@ function buildQuantumWasiHost(init: {
 
   // Finding out costs a host call and what was read of it
   const refused = (error: GuestCallError): number => { chargeCall(error.read); return error.errno }
-  const stageWrite = (kind: 'db' | 'source', topic: string, request: () => unknown): number => {
-    const pattern = kind === 'db' ? SQL_TOPIC_RE : SOURCE_TOPIC_RE
-    if (!pattern.test(topic)) return -2
-    if (!init.topicWrites.includes(topic)) return -3
-    try {
-      const args = request() as Record<string, JsonValue>
-      if (!args || Array.isArray(args) || typeof args !== 'object') return -1
-      canonicalJson(args)
-      const command = kind === 'db' ? 'exec' : args.action === 'deleteRef' ? 'deleteRef' : 'push'
-      if (kind === 'source') delete args.action
-      return stageWrites(topic, [{ command, arguments: args }], false) === 0 ? 0 : -4
-    } catch { return -1 }
-  }
-  const stage = (kind: 'db' | 'source') => (tp: number, tl: number, rp: number, rl: number) => {
-    if ((tl >>> 0) > 128 || (rl >>> 0) > 8192 || (tp >>> 0) + tl > u8().length || (rp >>> 0) + rl > u8().length) return -1
-    return stageWrite(kind, readStr(tp, tl) || kind, () => parseJson(readStr(rp, rl)))
-  }
   // The owner's receipt for an HTTP wait, taken from the inbox once.
   const httpReceipt = (id: string): string | null => inbox.find(d => d.kind === 'http' && d.requestId === id)?.data ?? null
   const takeHttpReceipt = (id: string): string | null => {
@@ -4130,28 +4121,36 @@ function buildQuantumWasiHost(init: {
       me.keepResult = true
       return length
     },
-    sql_exec: stage('db'),
-    source_push: stage('source'),
+    ...chronologCalls({
+      get guest() { return me.guest },
+      cas, partition: init.partition, onMissing: pageStore.onMissingCas, admitted: { has: isAdmitted, add: hash => { admitted.add(hash) }, make: hash => { admitted.make(hash) } },
+      charge: chargeCall, pay,
+      writeOut(bytes, outPtr, outCap) {
+        const size = writeOut(bytes, outPtr, outCap)
+        // The rest is there for `read_last_out`, in a later step too
+        me.keepResult = size > outCap >>> 0
+        return size
+      },
+      ask(topic, query) {
+        const answer = askTopic(topic, query)
+        if (answer.value !== undefined) for (const hash of contentResourceHashes([answer.value])) admitted.add(hash)
+        return answer
+      },
+      mayWrite: topic => init.topicWrites.includes(topic),
+      stage: (topic, command, args) => stageWrites(topic, [{ command, arguments: args }], false) === 0,
+    }),
+    /** Runs a program to its end within the call, which no step can be stopped in: `posix_spawn` starts one. */
+    spawn: (reqPtr: number, reqLen: number, outPtr: number, outCap: number) => {
+      guestObject(readStr(reqPtr, reqLen))
+      chargeCall(reqLen >>> 0)
+      return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:spawn_unavailable' })), outPtr, outCap)
+    },
     last_out_len: () => me.lastOut.byteLength,
     read_last_out: (outPtr: number, outCap: number) => {
       const n = Math.min(me.lastOut.byteLength, outCap >>> 0)
       chargeCall(n)
       if (n > 0) u8().set(me.lastOut.subarray(0, n), outPtr >>> 0)
       return n
-    },
-    sha256: (ptr: number, len: number, outHexPtr: number) => {
-      const data = readMem(ptr, len)
-      chargeCall(data.byteLength)
-      const hex = utf8(bytesToHex(sha256Sync(data)))
-      u8().set(hex, outHexPtr >>> 0)
-      return 64
-    },
-    sha1: (ptr: number, len: number, outHexPtr: number) => {
-      const data = readMem(ptr, len)
-      chargeCall(data.byteLength)
-      const hex = utf8(sha1Hex(data))
-      u8().set(hex, outHexPtr >>> 0)
-      return 40
     },
     poll_event: (outPtr: number, outCap: number) => {
       if (inbox.length === 0) return 0
@@ -4499,6 +4498,11 @@ function buildQuantumWasiHost(init: {
         return fd === undefined ? [] : [[fd, exclusive] as const]
       }).sort(([a], [b]) => a - b)
       const [one] = parts, aliases = several ? [] : one!.fds.filter(([fd, id]) => fd !== id), { pollSince: since, result } = one!
+      const heard = admitted.keep(node => {
+        stateBlobs.push([node])
+        return computeCasHash(node.bytes, node.links)
+      })
+      for (const hash of heard) stateLinks.add(hash)
       const state: Omit<HostState, 'streams'> = {
         ...(several || result === undefined ? {} : { httpResultBase64: result }),
         args: init.state.args,
@@ -4518,6 +4522,7 @@ function buildQuantumWasiHost(init: {
         ...(net.exchanges.used ? { exchanges: net.exchanges.snapshot(saveContent, blob => { stateBlobs.push(blob) }, hash => { stateLinks.add(hash) }) } : {}),
         ...(net.watches.used ? { watches: keptWatches() } : {}),
         ...(locks.length > 0 ? { locks } : {}),
+        ...(heard.length > 0 ? { admitted: heard } : {}),
         ...(!several && nextPid > 2 ? { nextPid } : {}),
         ...(!several && since !== undefined ? { pollSince: since } : {}),
         ...(!several && one!.caught !== undefined ? { caught: one!.caught } : {}),
@@ -5774,6 +5779,7 @@ async function runStep(
       commands: options.isCommand,
       programFile: options.programFile,
       vfs,
+      partition,
       context: options.context ?? null,
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
       topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],

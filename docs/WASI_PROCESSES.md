@@ -559,6 +559,18 @@ and files with modes and times.
   long-running job is such a run.
   The mode of what the run did not write is staged alone (`chmod`), so a write to the file by another run stays.
 
+## Host calls of a resident process
+
+A resident process has every call of `chronolog_proc` that a one-shot run has, with the same answers at the same price
+([`wasi-chronolog-calls.ts`](../packages/materializer/src/wasi-chronolog-calls.ts) is both hosts' code), so one program, such as a shell, runs either way. Two things
+differ:
+
+- `cas_get` and `cas_put` take content that an answer to one of its queries named, what that content links, and what the process made itself. That holds in any
+  later step: a checkpoint lists it, and links what the process made.
+- `spawn`, which runs a program to its end within the call, answers `{"ok":false,"code":"proc:spawn_unavailable"}`: no step could be stopped in it. `posix_spawn` starts one.
+
+A topic write that has no room left in the step answers -4 ([drive files](#drive-files-in-wasi-proc-v3)).
+
 ## Host calls through /dev/chronolog
 
 A one-shot run and a proc-tree process can make the `chronolog_proc` calls `sql_query`, `sql_exec`, `log_query` and (proc-tree only) `await_http` with plain reads and writes, so any program that can open a file can use them (a shell: `exec 3<>/dev/chronolog`). The device gives a program no call it could not make through the import, at no lower price.
