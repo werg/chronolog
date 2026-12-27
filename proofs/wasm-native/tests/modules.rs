@@ -1,14 +1,22 @@
 //! Random modules do by our lines what they do by the reference: the same output, end and fuel, all of which the name of a run says. Nothing is proved here.
 //!
-//! `MODULES=<n>` takes that many and `SEED` begins elsewhere. `MODULES_TO=<folder>` writes each one down with what it said, for `tools/compare-random-modules.ts`: another engine shares nothing with ours, while the
+//! `MODULES=<n>` (`PROGRAMS=<n>` of those beside the system) takes that many and `SEED` begins elsewhere. `MODULES_TO=<folder>` writes each one down with what it said, for `tools/compare-random-modules.ts`: another engine shares nothing with ours, while the
 //! reference and our lines have a front end in common.
 
-use std::{fmt::Write, panic, sync::Mutex};
+use std::{collections::BTreeMap, fmt::Write, panic, sync::Mutex};
 
 use chronolog_run_statement as statement;
-use chronolog_wasi_proof_core::statement::{Invocation, Outcome};
+use chronolog_wasi_proof_core::{
+    cas::{blob_dag_hash, cas_ref},
+    host::Executable,
+    statement::{Invocation, Outcome},
+};
 use chronolog_wasm_compiler::exec;
-use chronolog_wasm_native::stated::{self, Question};
+use chronolog_wasm_native::{
+    bus::leftovers,
+    machine::{Program, Run, Runs, chips},
+    stated::{self, Question},
+};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 
@@ -169,6 +177,15 @@ struct Module<'a> {
     labels: Vec<Option<T>>,
     /// How many more expressions there may be in this function. After that they are short.
     left: usize,
+    /// None: it has one table and calls nothing but `fd_write`.
+    beside: Option<Beside>,
+}
+/// What a program has that runs beside the system.
+struct Beside {
+    /// It forks, starts another program and waits. A program with several tables or with references can't stop in a call, so it has one or the other.
+    stops: bool,
+    /// The function in each entry of each table at the beginning. None of them is written to: such a program has no proof beside the system.
+    tables: Vec<Vec<Option<usize>>>,
 }
 impl Module<'_> {
     fn below(&mut self, n: usize) -> usize {
@@ -245,6 +262,9 @@ impl Module<'_> {
         let which = all[self.below(all.len())];
         let takes = self.funs[which].takes.clone();
         let args: String = takes.iter().map(|t| self.expr(*t, depth)).collect();
+        if self.beside.is_some() && !self.chance(3) {
+            return Some(self.call_by_table(which, &args));
+        }
         Some(if self.chance(2) {
             format!("(call $f{which} {args})")
         } else {
@@ -252,6 +272,56 @@ impl Module<'_> {
             let at = if self.chance(80) { which + 1 } else { which };
             format!("(call_indirect (type $f{which}) {args} (i32.const {at}))")
         })
+    }
+    fn call_by_table(&mut self, which: usize, args: &str) -> String {
+        let tables = &self.beside.as_ref().unwrap().tables;
+        let of = |t: usize| tables[t].iter().position(|f| *f == Some(which));
+        let places: Vec<(usize, usize)> = (0..tables.len()).filter_map(|t| Some((t, of(t)?))).collect();
+        let (from, at) = places[self.below(places.len())];
+        let at = if self.chance(60) { at + 1 } else { at };
+        format!("(call_indirect {from} (type $f{which}) {args} (i32.const {at}))")
+    }
+    /// A call of the system, or something else that only a program beside it has, and an i32.
+    fn asks(&mut self, depth: usize) -> String {
+        let stops = self.beside.as_ref().unwrap().stops;
+        let [a, b, c] = [0; 3].map(|_| self.expr(I32, depth));
+        let small = |e: &str, most: u32| format!("(i32.and {e} (i32.const {most}))");
+        // Nearly always where the program reads and writes itself
+        let to = |e: &str, wild: bool| if wild { e.to_string() } else { small(e, 127) };
+        let wild = self.chance(40);
+        let (p, q) = (to(&a, wild), to(&b, false));
+        match self.below(if stops { 22 } else { 20 }) {
+            0 => format!("(call $sizes {p} {q})"),
+            1 => format!("(call $args {p} {q})"),
+            2 => format!("(call $environ_sizes {p} {q})"),
+            3 => format!("(call $environ {p} {q})"),
+            4 => format!("(call $clock {} (i64.const 1) {q})", small(&a, 3)),
+            5 => format!("(call $random {p} {})", small(&b, 63)),
+            6 => format!("(call $fdstat {} {q})", small(&a, 7)),
+            7 => format!("(call $close (i32.or {} (i32.const 4)))", small(&a, 3)),
+            8 => format!("(call $say (i32.const {}) {p} {})", 1 + self.below(2), small(&b, 31)),
+            9 | 10 => format!("(call $hear (i32.const 0) {p} {})", small(&b, 7)),
+            11 | 12 => format!("(i32.load {} (i32.sub (i32.mul (memory.size) (i32.const 65536)) (i32.or {} (i32.const 4))))", ["", "offset=1"][self.below(2)], small(&a, 63)),
+            13 => format!("(i32.store (i32.sub (i32.mul (memory.size) (i32.const 65536)) (i32.or {} (i32.const 4))) {b}) (i32.const 0)", small(&a, 63)),
+            14 => "(memory.grow (i32.const 1))".into(),
+            _ if stops => match self.below(7) {
+                0 | 1 => format!("(call $twice {q})"),
+                2 | 3 => format!("(call $start {q})"),
+                4 => "(call $yield)".into(),
+                5 => format!("(call $wait (i32.const -1) {q} (i32.const {}))", self.below(2)),
+                _ => format!("(call $through {p} {q} (i32.or {} (i32.const 1)))", small(&c, 31)),
+            },
+            15 | 16 => {
+                // Past the end now and then
+                let t = self.below(self.beside.as_ref().unwrap().tables.len());
+                let most = self.beside.as_ref().unwrap().tables[t].len();
+                let at = if self.chance(60) { most } else { self.below(most) };
+                format!("(ref.is_null (table.get {t} (i32.const {at})))")
+            }
+            17 | 18 => format!("(memory.init $later {q} {} {}) (i32.const 2)", small(&a, 15), small(&c, 15)),
+            _ if self.chance(3) => "(data.drop $later) (i32.const 3)".into(),
+            _ => "(ref.is_null (global.get $which))".into(),
+        }
     }
     /// A number that isn't a NaN with bits that an engine may choose.
     fn plain(t: T, e: &str) -> String {
@@ -269,6 +339,9 @@ impl Module<'_> {
             };
         }
         let depth = depth - 1;
+        if t == I32 && self.beside.is_some() && self.chance(6) {
+            return format!("(block (result i32) {})", self.asks(depth));
+        }
         match self.below(20) {
             0..4 => {
                 if let Some(s) = self.slot(t) {
@@ -388,6 +461,9 @@ impl Module<'_> {
     fn statement(&mut self, depth: usize) -> String {
         let depth = depth.saturating_sub(1);
         let t = self.some();
+        if self.beside.is_some() && self.chance(6) {
+            return format!("(call $see_i32 (block (result i32) {}))\n", self.asks(depth));
+        }
         match self.below(20) {
             0..6 => {
                 let (v, s) = (self.expr(t, depth), self.slot(t));
@@ -493,12 +569,21 @@ impl Module<'_> {
             let gives = (!self.chance(4)).then(|| self.some());
             self.funs.push(Fun { takes, gives });
         }
+        let mut elems: String = (0..n).map(|i| format!("$f{i} ")).collect();
+        elems = format!("(table funcref (elem {elems}))");
+        if let Some(stops) = self.beside.as_ref().map(|b| b.stops) {
+            (elems, self.beside.as_mut().unwrap().tables) = self.tables_of(stops, n);
+        }
         let mut funs = String::new();
         for i in 0..n {
             self.now = i;
             self.left = 60;
             let takes = self.funs[i].takes.clone();
-            let locals: Vec<T> = (0..1 + self.below(4)).map(|_| self.some()).collect();
+            let mut locals: Vec<T> = (0..1 + self.below(4)).map(|_| self.some()).collect();
+            if self.beside.is_some() && self.chance(5) {
+                // A frame of another size
+                locals.extend([I64; 40]);
+            }
             let list = |of: &[T]| of.iter().map(|t| format!("{} ", t.name())).collect::<String>();
             self.slots = [&takes[..], &locals].concat();
             let gives = self.funs[i].gives;
@@ -535,7 +620,6 @@ impl Module<'_> {
             }
         }
         let data: String = (0..256).map(|_| format!("\\{:02x}", self.r.next_u32() as u8)).collect();
-        let elems: String = (0..n).map(|i| format!("$f{i} ")).collect();
         let vectors = if self.types.contains(&V128) {
             r#"(global $g_v128 (mut v128) (v128.const i64x2 3 -4))
 (func $see_v128 (param v128) (call $see_i64 (i64x2.extract_lane 0 (local.get 0))) (call $see_i64 (i64x2.extract_lane 1 (local.get 0))))
@@ -545,10 +629,19 @@ impl Module<'_> {
         } else {
             ""
         };
+        let (imports, more, ends) = match &self.beside {
+            None => (String::new(), "", ""),
+            Some(b) if b.stops => ([CALLS, PROCESS_CALLS].concat(), [SAYS, PROCESSES].concat().leak() as &str, WAITS),
+            Some(_) => (CALLS.into(), [SAYS, "(data $later \"what comes later, or never\") (global $which (mut funcref) (ref.func $f0))\n"].concat().leak() as &str, ""),
+        };
+        let memory = match &self.beside {
+            None => "1 3",
+            Some(_) => ["1 3", "1", "2 40", "1 1"][self.below(4)],
+        };
         format!(
             r#"(module (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
-(memory (export "memory") 1 3) (data (i32.const 0) "{data}")
-(table funcref (elem {elems}))
+{imports}(memory (export "memory") {memory}) (data (i32.const 0) "{data}")
+{elems}
 (global $seen (mut i64) (i64.const 0))
 (global $g_i32 (mut i32) (i32.const 5)) (global $g_i64 (mut i64) (i64.const -6))
 (global $g_f32 (mut f32) (f32.const 0.25)) (global $g_f64 (mut f64) (f64.const -7.5))
@@ -558,8 +651,8 @@ impl Module<'_> {
 (func $plain_f64 (param f64) (result f64) (select (local.get 0) (f64.const nan) (f64.eq (local.get 0) (local.get 0))))
 (func $see_f32 (param f32) (call $see_i32 (i32.reinterpret_f32 (call $plain_f32 (local.get 0)))))
 (func $see_f64 (param f64) (call $see_i64 (i64.reinterpret_f64 (call $plain_f64 (local.get 0)))))
-{funs}(func (export "_start") (local $i i32)
-{calls}(call $see_i32 (memory.size)) (call $see_i32 (global.get $g_i32)) (call $see_i64 (global.get $g_i64)) (call $see_f32 (global.get $g_f32)) (call $see_f64 (global.get $g_f64))
+{more}{funs}(func (export "_start") (local $i i32)
+{calls}{ends}(call $see_i32 (memory.size)) (call $see_i32 (global.get $g_i32)) (call $see_i64 (global.get $g_i64)) (call $see_f32 (global.get $g_f32)) (call $see_f64 (global.get $g_f64))
 (loop (call $see_i64 (i64.load (local.get $i))) (br_if 0 (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 8))) (i32.const 256))))
 (local.set $i (i32.const 0))
 (loop (i32.store8 offset=512 (local.get $i) (i32.add (i32.const 97) (i32.wrap_i64 (i64.and (global.get $seen) (i64.const 15)))))
@@ -572,7 +665,92 @@ impl Module<'_> {
     }
 }
 
+/// What a program beside the system calls in either case.
+const CALLS: &str = r#"(import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "environ_sizes_get" (func $environ_sizes (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "environ_get" (func $environ (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+(import "wasi_snapshot_preview1" "random_get" (func $random (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
+(import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+"#;
+const PROCESS_CALLS: &str = r#"(import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
+(import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+(import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+(import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+(import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+"#;
+const SAYS: &str = r#"(func $say (param i32 i32 i32) (result i32)
+  (i32.store (i32.const 1024) (local.get 1)) (i32.store (i32.const 1028) (local.get 2))
+  (call $write (local.get 0) (i32.const 1024) (i32.const 1) (i32.const 1032)))
+(func $hear (param i32 i32 i32) (result i32)
+  (i32.store (i32.const 1024) (local.get 1)) (i32.store (i32.const 1028) (local.get 2))
+  (call $read (local.get 0) (i32.const 1024) (i32.const 1) (i32.const 1032)))
+"#;
+/// A few processes at most: whoever is born has the count of who bore it.
+const PROCESSES: &str = r#"(global $born (mut i32) (i32.const 0)) (data (i32.const 1040) "/pkg/other") (data (i32.const 1056) "other\00an argument")
+(func $twice (param i32) (result i32)
+  (if (i32.ge_u (global.get $born) (i32.const 2)) (then (return (i32.const -1))))
+  (global.set $born (i32.add (global.get $born) (i32.const 1)))
+  (call $fork (i32.const 0) (local.get 0)))
+(func $start (param i32) (result i32)
+  (if (i32.ge_u (global.get $born) (i32.const 2)) (then (return (i32.const -1))))
+  (global.set $born (i32.add (global.get $born) (i32.const 1)))
+  (call $spawn (i32.const 1040) (i32.const 10) (i32.const 1056) (i32.const 17) (i32.const 0) (i32.const 0) (local.get 0)))
+(func $through (param i32 i32 i32) (result i32) (local i32)
+  (if (call $pipe (i32.const 1100)) (then (return (i32.const -1))))
+  (local.set 3 (call $say (i32.load (i32.const 1104)) (local.get 0) (local.get 2)))
+  (local.set 3 (i32.add (i32.shl (local.get 3) (i32.const 8)) (call $hear (i32.load (i32.const 1100)) (local.get 1) (local.get 2))))
+  (drop (call $close (i32.load (i32.const 1100)))) (drop (call $close (i32.load (i32.const 1104))))
+  (local.get 3))
+"#;
+/// For all that it has started, and what became of them.
+const WAITS: &str = r#"(loop (if (i32.eqz (local.tee $i (call $wait (i32.const -1) (i32.const 1108) (i32.const 0)))) (then
+  (call $see_i64 (i64.load (i32.const 1108))) (br 1))))
+"#;
+
+impl Module<'_> {
+    /// Tables with every function in one of them, in a few parts that may lie over each other, and what stands where in the end.
+    fn tables_of(&mut self, stops: bool, n: usize) -> (String, Vec<Vec<Option<usize>>>) {
+        let tables = if stops { 1 } else { 1 + self.below(3) };
+        let (mut parts, mut all) = (String::new(), vec![]);
+        for t in 0..tables {
+            let first = self.below(5);
+            let len = first + n + 2 + self.below(6);
+            let mut is = vec![None; len];
+            for part in 0..self.below(3) + 1 {
+                // The first one has them all
+                let whole = part == 0;
+                let items: Vec<Option<usize>> = match whole {
+                    true => (0..n).map(Some).collect(),
+                    false => (0..1 + self.below(3)).map(|_| (!self.chance(3)).then(|| self.below(n))).collect(),
+                };
+                let at = if whole { first } else { self.below(len - items.len()) };
+                let list: String = items.iter().map(|f| f.map_or("(ref.null func) ".into(), |f| format!("(ref.func $f{f}) "))).collect();
+                write!(parts, "(elem (table {t}) (i32.const {at}) funcref {list})\n").unwrap();
+                is[at..at + items.len()].copy_from_slice(&items);
+            }
+            all.push(is);
+        }
+        // Every function has a place that nothing lies over
+        for f in 0..n {
+            if all.iter().all(|t| !t.contains(&Some(f))) {
+                let (t, at) = (0, all[0].len());
+                all[0].push(Some(f));
+                write!(parts, "(elem (table {t}) (i32.const {at}) funcref (ref.func $f{f}))\n").unwrap();
+            }
+        }
+        let text: String = all.iter().map(|t| format!("(table {} funcref)\n", t.len())).collect();
+        (text + &parts, all)
+    }
+}
+
 fn module(seed: u64, ops: &[Vec<Op>; 5]) -> String {
+    written(seed, ops, None)
+}
+fn written(seed: u64, ops: &[Vec<Op>; 5], beside: Option<Beside>) -> String {
     let of = Module {
         r: StdRng::seed_from_u64(seed),
         ops,
@@ -588,33 +766,31 @@ fn module(seed: u64, ops: &[Vec<Op>; 5]) -> String {
         loops: 0,
         labels: vec![],
         left: 0,
+        beside,
     };
     of.whole()
 }
 
-#[test]
-fn random_modules_do_what_the_reference_does() {
-    let of = |name: &str, or: u64| std::env::var(name).map_or(or, |v| v.parse().unwrap());
-    let (from, n) = (of("SEED", 0), of("MODULES", 20_000));
-    let folder = std::env::var("MODULES_TO").ok();
-    let mut ops_of: [Vec<Op>; 5] = Default::default();
-    ops().into_iter().for_each(|op| ops_of[op.gives as usize].push(op));
+fn ops_by_what_they_give() -> [Vec<Op>; 5] {
+    let mut all: [Vec<Op>; 5] = Default::default();
+    ops().into_iter().for_each(|op| all[op.gives as usize].push(op));
+    all
+}
+fn number(name: &str, or: u64) -> u64 {
+    std::env::var(name).map_or(or, |v| v.parse().unwrap())
+}
+fn parsed(text: &str) -> Vec<u8> {
+    wat::parse_str(text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+}
+/// Runs each seed's, and says which is the shortest that differs. Gives how many ended well.
+fn all_agree(from: u64, n: u64, run: impl Fn(u64) -> (String, Result<bool, String>) + Sync) -> u64 {
     let bad = Mutex::new(vec![]);
     let ended = |seed: u64| {
-        let text = module(seed, &ops_of);
-        let bytes = wat::parse_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-        let done = panic::catch_unwind(|| agree(&bytes)).unwrap_or(Err("a panic".into()));
-        if let (Some(to), Ok(said)) = (&folder, &done) {
-            std::fs::write(format!("{to}/{seed}.wasm"), &bytes).unwrap();
-            std::fs::write(format!("{to}/{seed}.txt"), said.as_deref().unwrap_or("trap")).unwrap();
-        }
-        match done {
-            Ok(said) => said.is_some() as u64,
-            Err(why) => {
-                bad.lock().unwrap().push((text.len(), seed, why, text));
-                0
-            }
-        }
+        let (text, done) = run(seed);
+        done.unwrap_or_else(|why| {
+            bad.lock().unwrap().push((text.len(), seed, why, text));
+            false
+        }) as u64
     };
     let whole: u64 = (from..from + n).into_par_iter().map(ended).sum();
     let mut bad = bad.into_inner().unwrap();
@@ -623,7 +799,112 @@ fn random_modules_do_what_the_reference_does() {
         let seeds: Vec<_> = bad.iter().take(20).map(|b| (b.1, &b.2)).collect();
         panic!("{} of {n} differ: {seeds:?}\nthe shortest is {seed}, {why}:\n{text}", bad.len());
     }
+    eprintln!("{whole} of {n} end well");
+    whole
+}
+fn caught<T>(of: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    panic::catch_unwind(panic::AssertUnwindSafe(of)).unwrap_or(Err("a panic".into()))
+}
+
+#[test]
+fn random_modules_do_what_the_reference_does() {
+    let (from, n) = (number("SEED", 0), number("MODULES", 20_000));
+    let folder = std::env::var("MODULES_TO").ok();
+    let ops = ops_by_what_they_give();
+    let whole = all_agree(from, n, |seed| {
+        let text = module(seed, &ops);
+        let bytes = parsed(&text);
+        let done = caught(|| agree(&bytes));
+        if let (Some(to), Ok(said)) = (&folder, &done) {
+            std::fs::write(format!("{to}/{seed}.wasm"), &bytes).unwrap();
+            std::fs::write(format!("{to}/{seed}.txt"), said.as_deref().unwrap_or("trap")).unwrap();
+        }
+        (text, done.map(|said| said.is_some()))
+    });
     // Most run to their end, or little of them would be looked at
-    assert!(whole > n * 3 / 5, "only {whole} of {n} end well");
-    eprintln!("{whole} of {n} end well, the rest trap");
+    assert!(whole > n * 3 / 5);
+}
+
+/// Whether the run of the first program, which may start the second, is the reference's. The system answers their calls.
+fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Outcome, String> {
+    let other = cas_ref(&blob_dag_hash(&modules[1]));
+    let of = || Invocation {
+        args: ["prog", "one"].map(String::from).to_vec(),
+        cwd: "/".into(),
+        stdin: b"what is written there for it to read".to_vec(),
+        time_ms: 1_765_584_000_000,
+        intent_id: "42".repeat(32),
+        max_fuel: 1 << 24,
+        max_memory_bytes: 1 << 20,
+        packages: vec![("other".into(), other.clone())],
+        executables: vec![Executable {
+            package: other.clone(),
+            bin: "other".into(),
+            module: modules[1].clone(),
+            env: vec![],
+            limits: Default::default(),
+        }],
+        ..Default::default()
+    };
+    let theirs = exec::run(of(), &modules[0]);
+    let program = Program {
+        // Every number is there to be looked at
+        pinned: !look_closely,
+        ..stated::process(&modules[0], &[&modules[1]]).map_err(|e| e.to_string())?
+    };
+    let look = stated::look_at_process(&program, &modules[0], of(), 1 << 26);
+    if let (true, Ok((steps, name))) = (look_closely, &look) {
+        // The rows of a long run fill the memory, and so do those of several at once
+        static ONE: Mutex<()> = Mutex::new(());
+        if *steps < 1 << 19 {
+            let _one = ONE.lock();
+            let (run, again) = stated::run_process(&program, &modules[0], of(), 1 << 26).map_err(|e| e.to_string())?;
+            if again != *name || !fits(&program, &run) {
+                return Err(format!("rows that do not fit, in {steps} steps"));
+            }
+        }
+    }
+    let ours = look.map(|(_, name)| name);
+    match (theirs, ours) {
+        (Ok(theirs), Ok(ours)) if ours == theirs.stated.names.run => Ok(theirs.result.outcome),
+        (Ok(theirs), Ok(_)) => Err(format!("another run than {:?} with {} bytes", theirs.result.outcome, theirs.result.stdout.bytes.len())),
+        (Ok(theirs), Err(e)) => Err(format!("{e} instead of {:?}", theirs.result.outcome)),
+        (Err(e), Ok(_)) => Err(format!("a run, where the reference has none: {e}")),
+        (Err(_), Err(_)) => Ok(Outcome::Trapped),
+    }
+}
+/// Every row by itself, and all that they say to each other.
+fn fits(program: &Program, run: &Run) -> bool {
+    let shards = run.split(1, &mut StdRng::seed_from_u64(1));
+    let used = chips().into_iter().zip(&shards.sizes);
+    let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
+    let columns = shards.columns(0);
+    let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
+    let right = used.iter().all(|(c, t)| c.check(t).is_ok());
+    right && leftovers(&used, &program.boundary(&run.shown)).is_empty()
+}
+
+/// The same for programs beside the system: calls of it, processes, another program, several tables, and a memory that grows.
+#[test]
+fn random_programs_do_what_the_reference_does() {
+    let (from, n) = (number("SEED", 0), number("PROGRAMS", 1_000));
+    let ops = ops_by_what_they_give();
+    let ends: Mutex<BTreeMap<String, u64>> = Default::default();
+    let whole = all_agree(from, n, |seed| {
+        // The other one never starts any
+        let texts = [seed % 3 > 0, false].map(|stops| Beside { stops, tables: vec![] });
+        let mut at = 2 * seed;
+        let texts = texts.map(|beside| {
+            at += 1;
+            written(at, &ops, Some(beside))
+        });
+        let done = caught(|| agree_beside(&[parsed(&texts[0]), parsed(&texts[1])], seed % 50 == 0));
+        if let Ok(end) = &done {
+            let kind = ["tables", "processes", "processes"][seed as usize % 3];
+            *ends.lock().unwrap().entry(format!("{kind}: {end:?}")).or_default() += 1;
+        }
+        (texts.join("\n"), done.map(|end| end == Outcome::Exit(0)))
+    });
+    eprintln!("{:?}", ends.into_inner().unwrap());
+    assert!(whole > n / 2);
 }
