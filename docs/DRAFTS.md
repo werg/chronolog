@@ -4,8 +4,8 @@ A **draft** is a write that is still open: what somebody types, drags or draws, 
 
 ```ts
 const draft = app.draft({ updates: [{ topic: 'notes', command: 'edit', input: { text: 'h' } }] })
-draft.amend([{ topic: 'notes', command: 'edit', input: { text: 'hello' } }])   // instead of what it said before
-const op = await draft.end()                                                   // one entry, as from `app.submit`
+draft.amend({ updates: [{ topic: 'notes', command: 'edit', input: { text: 'hello' } }] })   // instead of what it said before
+const op = await draft.end()   // one entry, as from `app.submit`
 
 app.drafts.onChange(async () => {
   const view = await app.drafts.view()
@@ -17,7 +17,7 @@ A program needs nothing for this. It runs for a draft as it runs for the entry.
 
 | | |
 | --- | --- |
-| `draft.amend(updates)` | Says this instead. `false`: it has ended, so open another. |
+| `draft.amend({ updates })` | Says this instead. `false`: it has ended, so open another. `expects` and `content` are as for `submit`. |
 | `draft.end()` | Signs it now, where something is finished: Enter, a click elsewhere. Gives the operation. |
 | `draft.drop()` | Takes it back. Nothing is written. |
 | `draft.ended` | The operation that it became, whoever ended it, or `null` if it was dropped. |

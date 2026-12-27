@@ -23,8 +23,8 @@ describe('drafts', () => {
     const { apps: [a, b] } = await two()
     const draft = a.draft(add('h'))
     await expect.poll(() => says(b), { timeout: 5_000, interval: 5 }).toEqual([[a.id, 'h']])
-    expect(draft.amend(add('he').updates)).toBe(true)
-    expect(draft.amend(add('hello').updates)).toBe(true)
+    expect(draft.amend(add('he'))).toBe(true)
+    expect(draft.amend(add('hello'))).toBe(true)
     await expect.poll(() => says(b), { timeout: 5_000, interval: 5 }).toEqual([[a.id, 'hello']])
     const view = await b.drafts.view()
     expect(view.drafts).toMatchObject([{ operationId: draft.operationId, author: a.id, mine: false, outcome: 'accepted' }])
@@ -34,7 +34,7 @@ describe('drafts', () => {
     expect(await a.query('feed', null)).toEqual([])
     const op = await draft.end()
     expect(op.operationId).toBe(draft.operationId)
-    expect(draft.amend(add('late').updates)).toBe(false)
+    expect(draft.amend(add('late'))).toBe(false)
     expect((await op.materialized()).outcome).toBe('accepted')
     await a.sync()
     await b.sync()
@@ -50,7 +50,7 @@ describe('drafts', () => {
     expect(Date.now() - began).toBeGreaterThanOrEqual(1_400)
     const from = Date.now(), busy = a.draft(add(0))
     let n = 0
-    while (busy.amend(add(++n).updates)) await new Promise(resolve => setTimeout(resolve, 100))
+    while (busy.amend(add(++n))) await new Promise(resolve => setTimeout(resolve, 100))
     const took = Date.now() - from
     expect(took).toBeGreaterThanOrEqual(4_800)
     await (await busy.ended)!.materialized()
@@ -83,10 +83,26 @@ describe('drafts', () => {
     expect(view.drafts.map(d => [d.author, d.outcome])).toEqual([[a.id, 'accepted'], [b.id, 'accepted'], [reader.id, 'rejected']])
     expect(view.drafts[2]!.code).toEqual(expect.any(String))
     // One that is no entry at all doesn't take the others along
-    const entry = (request: string, notes: unknown) => ({ domain: '/', request, atMs: Date.now(), commands: [{ topic: 'feed', command: 'add', input: request }], notes: notes as never, content: [], family: false })
+    const entry = (request: string, notes: unknown) => ({ domain: '/', request, atMs: Date.now(), commands: [{ topic: 'feed', command: 'add', input: request }], notes: notes as never, expects: [], content: [], family: false })
     const made = await a.session.withDrafts('/', [{ by: b.id, says: entry('bad', ['nonsense']) }, { by: b.id, says: entry('good', []) }])
     expect(made.refused).toEqual([expect.any(String), null])
     expect(await made.query('feed', null)).toEqual(['good'])
+  }, 60_000)
+
+  it('one that expects what is there holds until somebody else writes, and is refused then', async () => {
+    const { apps: [a, b] } = await two(), first = await a.submit(add('first'))
+    await first.materialized()
+    await a.sync()
+    await b.sync()
+    const draft = a.draft({ ...add('on the first'), expects: [{ topic: 'feed', entry: first.id }] })
+    await expect.poll(() => says(b), { timeout: 1_200, interval: 5 }).toHaveLength(1)
+    expect((await b.drafts.view()).drafts).toMatchObject([{ outcome: 'accepted' }])
+    await (await b.submit(add('between'))).materialized()
+    expect((await b.drafts.view()).drafts).toMatchObject([{ outcome: 'rejected', code: 'ASSUMPTION_FAILED:feed' }])
+    await b.sync()
+    await a.sync()
+    expect((await (await draft.end()).materialized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'ASSUMPTION_FAILED:feed' })
+    expect(await a.query('feed', null)).toEqual(['first', 'between'])
   }, 60_000)
 
   it('one of a private topic reaches those who read it, and nobody else', async () => {
@@ -105,7 +121,7 @@ describe('drafts', () => {
     a.presence.start()
     const b = await page.open(1)
     b.presence.start()
-    const more = setInterval(() => { draft.amend(add('early').updates) }, 300)
+    const more = setInterval(() => { draft.amend(add('early')) }, 300)
     await expect.poll(() => says(b), { timeout: 4_000 }).toEqual([[a.id, 'early']])
     clearInterval(more)
   }, 60_000)
@@ -141,12 +157,12 @@ describe('drafts', () => {
     const heard: Uint8Array[] = [], ends = new AbortController()
     const host = (id: string): LogDraftsHost<null> => ({
       id: id as PrincipalId, store: new MemoryBytesStore(), prefix: 'd/', lifetime: ends.signal, now: () => 1_000,
-      says: (updates, request) => ({ domain: 'notes', request, atMs: 1_000, commands: updates.map(u => ({ command: 'add', ...u })), notes: [], content: [], family: false }),
+      says: ({ updates }, request) => ({ domain: 'notes', request, atMs: 1_000, commands: updates.map(u => ({ command: 'add', ...u })), notes: [], expects: [], content: [], family: false }),
       watched: () => true, show: (_domain, message) => { heard.push(message); return Promise.resolve() }, write: () => Promise.resolve(null),
       withDrafts: () => Promise.reject(new Error('unused')), domainOf: topic => topic, groupOf: () => 'writers', query: () => Promise.resolve(null), stateOf: () => null,
     })
     const from = new LogDrafts(host('a')), to = new LogDrafts(host('b')), a = 'a' as PrincipalId, seen = () => to.list().map(d => d.updates[0]!.input)
-    const draft = from.open(add('x', 'notes').updates, 'r')
+    const draft = from.open(add('x', 'notes'), 'r')
     to.receive(a, heard[0], null)
     to.receive(a, heard[0], 'others')
     to.receive(a, new Uint8Array([1, 2, 3]), 'writers')
@@ -154,7 +170,7 @@ describe('drafts', () => {
     expect(seen()).toEqual([])
     to.receive(a, heard[0], 'writers')
     expect(seen()).toEqual(['x'])
-    draft.amend(add('xy', 'notes').updates)
+    draft.amend(add('xy', 'notes'))
     from.showAgain()
     to.receive(a, heard[1], 'writers')
     to.receive(a, heard[0], 'writers')
@@ -169,7 +185,7 @@ describe('drafts', () => {
     to.receive(a, heard[1], 'writers')
     expect(seen()).toEqual([])
     to.written(a, 'r2', 1_000)
-    from.open(add('z', 'notes').updates, 'r2')
+    from.open(add('z', 'notes'), 'r2')
     to.receive(a, heard[3], 'writers')
     expect(seen()).toEqual([])
     ends.abort()

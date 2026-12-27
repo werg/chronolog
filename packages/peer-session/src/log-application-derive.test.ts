@@ -152,7 +152,7 @@ describe('application submissions whose runs are claimed', () => {
     const seen = await app.drafts.view()
     expect(await seen.query('process', null)).toMatchObject({ count: 1, text: 'echo\0typed' })
     expect(run).toHaveBeenCalledTimes(1)
-    const there = await other.session.withDrafts('/', [{ by: app.id, says: { domain: '/', request: draft.operationId, atMs: says.atMs, commands: says.updates, notes: [], content: [], family: false } }])
+    const there = await other.session.withDrafts('/', [{ by: app.id, says: { domain: '/', request: draft.operationId, atMs: says.atMs, commands: says.updates, notes: [], expects: [], content: [], family: false } }])
     expect(await there.query('process', null)).toEqual(await seen.query('process', null))
     expect(run).toHaveBeenCalledTimes(2)
     const written = await draft.end()

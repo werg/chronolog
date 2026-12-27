@@ -7,7 +7,7 @@
  * When it goes out and when it ends is decided here and nowhere else.
  */
 import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, type EntryStatement } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, type EntryExpectation, type EntryStatement } from '@chronolog/kernel'
 import type { BytesStore } from '@chronolog/records'
 
 /** It is signed once nobody has changed it for this long... */
@@ -23,8 +23,12 @@ const DRAFTS_OF_ONE = 32
 const DRAFTS_KEPT = 512
 
 export interface DraftCommand { readonly topic: string; readonly command: string; readonly input: unknown }
-/** As in `LogSubmission.updates`. */
-export interface DraftUpdate { readonly topic: string; readonly command?: string; readonly input: unknown }
+/** What a draft says, as in `LogSubmission`: with `expects` it holds only as long as nobody else changed those topics. */
+export interface LogDraftText {
+  readonly updates: readonly { readonly topic: string; readonly command?: string; readonly input: unknown }[]
+  readonly expects?: readonly EntryExpectation[]
+  readonly content?: readonly string[]
+}
 
 /** What a draft says of the entry that it becomes. */
 export interface DraftSays {
@@ -34,6 +38,7 @@ export interface DraftSays {
   readonly atMs: number
   readonly commands: readonly DraftCommand[]
   readonly notes: readonly EntryStatement[]
+  readonly expects: readonly EntryExpectation[]
   readonly content: readonly string[]
   readonly family: boolean
 }
@@ -53,7 +58,7 @@ export interface LogOpenDraft {
 export interface LogDraft<Operation> {
   readonly operationId: string
   /** Says this instead of what it said before. False: it has ended already, and says what it said. Open another. */
-  amend(updates: readonly DraftUpdate[]): boolean
+  amend(text: LogDraftText): boolean
   /** Signs it now, where something is finished: Enter, a click elsewhere. */
   end(): Promise<Operation>
   /** Takes it back. Nothing was written. */
@@ -85,7 +90,7 @@ export interface LogDraftsHost<Operation> {
   readonly prefix: string
   readonly lifetime: AbortSignal
   now(): number
-  says(updates: readonly DraftUpdate[], operationId: string): DraftSays
+  says(text: LogDraftText, operationId: string): DraftSays
   /** Whether anybody else is there to see it. */
   watched(): boolean
   /** Shows the others a message, sealed as the domain is, or rejects. */
@@ -108,18 +113,18 @@ interface Shown {
 }
 
 const encode = (version: number, says: DraftSays | null, request: string): Uint8Array => encodeKernelCbor([request, version, says === null ? null :
-  [says.domain, says.atMs, says.commands.map(c => [c.topic, c.command, c.input ?? null]), says.notes, says.content, says.family]])
+  [says.domain, says.atMs, says.commands.map(c => [c.topic, c.command, c.input ?? null]), says.notes, says.expects, says.content, says.family]])
 
 /** What a message says, or null if it isn't one. */
 function decode(message: unknown): { readonly request: string; readonly version: number; readonly says: DraftSays | null } | null {
   try {
-    const [request, version, said] = decodeKernelCbor(message as Uint8Array) as [string, number, [string, number, [string, string, unknown][], EntryStatement[], string[], boolean] | null]
+    const [request, version, said] = decodeKernelCbor(message as Uint8Array) as [string, number, [string, number, [string, string, unknown][], EntryStatement[], EntryExpectation[], string[], boolean] | null]
     if (typeof request !== 'string' || request.length === 0 || request.length > 200 || !Number.isSafeInteger(version)) return null
     if (said === null) return { request, version, says: null }
-    const [domain, atMs, commands, notes, content, family] = said
-    if (typeof domain !== 'string' || !Number.isSafeInteger(atMs) || !Array.isArray(commands) || commands.length === 0 || !Array.isArray(notes) || !Array.isArray(content) ||
+    const [domain, atMs, commands, notes, expects, content, family] = said
+    if (typeof domain !== 'string' || !Number.isSafeInteger(atMs) || !Array.isArray(commands) || commands.length === 0 || !Array.isArray(notes) || !Array.isArray(expects) || !Array.isArray(content) ||
       commands.some(c => !Array.isArray(c) || typeof c[0] !== 'string' || typeof c[1] !== 'string') || content.some(c => typeof c !== 'string')) return null
-    return { request, version, says: { domain, request, atMs, commands: commands.map(([topic, command, input]) => ({ topic, command, input })), notes, content, family: family === true } }
+    return { request, version, says: { domain, request, atMs, commands: commands.map(([topic, command, input]) => ({ topic, command, input })), notes, expects, content, family: family === true } }
   } catch { return null }
 }
 
@@ -163,10 +168,10 @@ export class LogDrafts<Operation> {
   /** The log went on: a view that is asked for from here on is another. */
   moved(): void { this.#view = null }
 
-  open(updates: readonly DraftUpdate[], operationId: string = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32)))): LogDraft<Operation> {
+  open(text: LogDraftText, operationId: string = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32)))): LogDraft<Operation> {
     if (this.#closing) throw new Error('SESSION_CLOSED')
     const host = this.#host, key = `${host.prefix}${operationId}`, began = host.now()
-    let says = host.says(updates, operationId), version = 0, over = false
+    let says = host.says(text, operationId), version = 0, over = false
     let quiet: ReturnType<typeof setTimeout> | undefined, pause: ReturnType<typeof setTimeout> | undefined, due = false
     let settle!: (made: Promise<Operation | null>) => void
     const ended = new Promise<Operation | null>(resolve => { settle = resolve })

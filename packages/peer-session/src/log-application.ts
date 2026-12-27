@@ -21,7 +21,7 @@ import { createBuiltinRuntime } from './builtin-providers.js'
 import type { LogBuiltinHints } from './log-builtin-hints.js'
 import type { TagRelay } from './log-session-tags.js'
 import type { TagMailer } from './tag-mail.js'
-import { LogDrafts, type LogDraft } from './log-drafts.js'
+import { LogDrafts, type LogDraft, type LogDraftText } from './log-drafts.js'
 import { LOG_CLAIMS_TOPIC, LOG_DRAFTS_TOPIC, LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
@@ -2790,11 +2790,12 @@ export class LogApplicationSession {
       prefix: `la/${this.logId}/draft/`,
       lifetime: this.signal,
       now: this.#openOptions.now ?? Date.now,
-      says: (updates, request) => {
+      says: ({ updates, expects = [], content = [] }, request) => {
+        if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
         const domain = this.#domainOfWrite(updates)
         return {
           domain, request, atMs: session.nextAuthorTime(domain), commands: updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })),
-          notes: session.guestNotes(domain), content: [], family: this.#writeTarget === 'family' && label(domain) === 'public',
+          notes: session.guestNotes(domain), expects, content, family: this.#writeTarget === 'family' && label(domain) === 'public',
         }
       },
       watched: () => {
@@ -2809,7 +2810,7 @@ export class LogApplicationSession {
       },
       write: says => {
         this.#ranAt(says.request, says.atMs)
-        return this.submit({ updates: says.commands, operationId: says.request, ...(says.content.length > 0 ? { content: says.content } : {}) })
+        return this.submit({ updates: says.commands, operationId: says.request, ...(says.expects.length > 0 ? { expects: says.expects } : {}), ...(says.content.length > 0 ? { content: says.content } : {}) })
       },
       withDrafts: (domain, drafts) => session.withDrafts(domain, drafts),
       domainOf: topic => session.domainOf(topic),
@@ -2825,11 +2826,10 @@ export class LogApplicationSession {
    * A write that is still open (docs/DRAFTS.md): what somebody types, drags or draws, before it is finished. The others see at once what it will come to, and see
    * each change (`amend`). It becomes one entry when it ends: with `end()`, or by itself soon after nobody changes it any more.
    */
-  draft({ updates, operationId }: { readonly updates: readonly LogTopicUpdate[]; readonly operationId?: string }): LogDraft<LogOperation> {
+  draft({ operationId, ...text }: LogDraftText & { readonly operationId?: string }): LogDraft<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
-    if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
     if (operationId !== undefined && !OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
-    return this.#draftsOpen.open(updates, operationId)
+    return this.#draftsOpen.open(text, operationId)
   }
 
   /** Everybody's writes that are still open: `list`, `onChange`, and `view`, the state as it will be once they are written. */

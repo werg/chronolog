@@ -620,7 +620,7 @@ export async function withDrafts(session: LogSessionBranchesAccess, domain: stri
     const next = engine.clone()
     try {
       const { outcomes } = await foldIsolated(session, spec, next, says.commands, {
-        by: { id: by, notes: says.notes }, authorTimeMs: says.atMs, request: { id: says.request }, content: says.content, family: says.family ? family : null,
+        by: { id: by, notes: says.notes }, authorTimeMs: says.atMs, request: { id: says.request }, expects: says.expects, content: says.content, family: says.family ? family : null,
       }, { authority })
       const not = outcomes.find(o => o.status !== 'accepted')
       refused.push(not === undefined ? null : not.reason ?? not.status)
