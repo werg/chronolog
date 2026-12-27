@@ -51,6 +51,8 @@ Still missing before it can stand where the others do:
 - **No fuel left.** A run can be stopped anywhere, and the closing module then takes it only if it had cost more than its limit by that point. Fuel only grows, so the rules had ended it there or before, and where exactly shows in nothing that the name says. As by the reference, a trap with no fuel left is an end of the fuel.
 - **`memory.init`.** The bytes of such a segment lie behind the program's tables, and a global says how many it still has: none after `data.drop`.
 
+- **Large functions** (`lower/src/slots.rs`). A line names a slot with 12 bits. In a function with more values than that, values that live within one block share slots; all others keep one for themselves. A function that fits is lowered as if this weren't there.
+
 ## Checks
 
 `cargo test --release` in `proofs/wasm-native`. Format with `cargo fmt -p chronolog-wasm-native -p chronolog-wasm-lower`: `--all` rewrites `proofs/wasi` and `rust/core` too. A proof takes 1 to 3 GB of memory, so the tests run one after the other:
@@ -58,6 +60,7 @@ Still missing before it can stand where the others do:
 - `tests/reference.rs`: every integer instruction with awkward operands, memory at every offset and size, growth, tables, branches and calls, and two of the sealed programs give the same output, exit code and fuel as the reference interpreter, and have a proof that holds.
 - `tests/ends.rs`: traps of every kind, at the last byte that is there and at the next one, calls at the greatest depth and one deeper, and four programs with every amount of fuel from none to more than enough have the reference's names. Proofs of a trap, of the end of the fuel and of too many calls hold, also of a hidden program, and look like that of an exit. Rows of an end that didn't come don't pass, nor does fuel of instructions that is said to be of calls, or the other way round.
 - `tests/stated.rs`: a run has the name that the other provers give it, also with refused input, with just enough fuel and in too little memory. A proof holds for its name and for no other. A list of arguments that nobody can give has no proof. Hidden programs: the translation gives the commitment that native code gives, and a line, a cell or an end that the file doesn't have breaks the proof.
+- `tests/slots.rs`: random functions with many locals, deep stacks, calls, branches and loops end as by the reference, with shared slots and without; functions too large to do without them have a proof. In builds with debug assertions a second, independent check follows every value from where it is written to where it is read.
 - `src/sizes.rs`: every class commits to just as much as it says, and has room for the rows. In `tests/stated.rs`, proofs of two runs that did different things have the same sizes and lengths.
 - `src/wide.rs`: what was committed opens. Another array, other leaves, another point, other weights or another value don't.
 - `examples/count` proves nothing by itself and says how many rows, words and tuples of each kind a run and its translation have, and how much of them is padding. With `PROVE=1` and `WASM_NATIVE_TIMES=1` it gives the time of each phase and the memory. Counts don't depend on what else the computer does.
