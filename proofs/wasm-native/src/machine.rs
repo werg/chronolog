@@ -2183,7 +2183,6 @@ impl Spaces for Program {
             let [pages, table] = guest.map_or([0; 2], |u| [u.memory_pages as u64, u.table_len]);
             let at = memory_of(guest.map_or(ALONE, |u| u.who));
             span(at, pages * 8192, self.hidden);
-            span(Space::Table.first_cell(), table, self.hidden);
             let sites = Space::Sites.first_cell();
             if guest.is_some_and(|u| u.image.iter().any(|(at, _)| *at >= sites)) {
                 span(sites, chronolog_wasm_lower::slices::sites::ALL, false);

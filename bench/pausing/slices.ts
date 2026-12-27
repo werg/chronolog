@@ -2,12 +2,14 @@
  * Runs jobs in slices on the runtime and writes what it saves after each, for `proofs/wasm-native/tests/slices.rs` to compare with.
  *   npx tsx bench/pausing/slices.ts <random programs> [first seed] > proofs/wasm-native/tests/slices.txt
  * First the job of `tests/slices.wat`, then random programs. A line `= name module input quantum`, then one for each slice: how it ended, its fuel, and in base64 what it wrote, the frames and the globals,
- * then the memory's bytes and the hash of its tree. Of a job of more than 50 slices the first 50.
+ * then the memory's bytes, the hash of its tree, and the state's name as a device makes it (`job-slices.ts`). Of a job of more than 50 slices the first 50.
  */
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { JsonValue } from '@chronolog/protocol'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { jobStateName, readJobState } from '../../packages/materializer/src/job-slices.js'
 import { compileWasmContinuation } from '../../packages/materializer/src/wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from '../../packages/materializer/src/wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../packages/materializer/src/wasi-proc-v3.js'
@@ -27,8 +29,13 @@ async function job(name: string, module: Uint8Array, stdin: string, quantumFuel:
     const head = [out.rejected ?? `${out.status}${out.waitReason === undefined ? '' : `:${out.waitReason}`}`, out.quantumFuelUsed ?? 0, base64(Buffer.from(out.stdout ?? ''))]
     at = out.status === 'suspended' ? out.checkpointRoot : undefined
     if (at === undefined) { lines.push(head.join(' ')); break }
-    const header = JSON.parse(new TextDecoder().decode(await read(at))) as { memoryRoot: string; memoryBytes: number; stackRoot: string; globalsBase64: string }
-    lines.push([...head, base64(await read(header.stackRoot)), header.globalsBase64 || '-', header.memoryBytes, header.memoryRoot.slice('cas:sha256-'.length)].join(' '))
+    const header = JSON.parse(new TextDecoder().decode(await read(at))) as { commitment: string; memoryRoot: string; memoryBytes: number; stackRoot: string; globalsBase64: string }
+    const state = await readJobState(cas, {
+      module: descriptor.program, commitment: header.commitment,
+      of: { args: ['job'], env: {}, cwd: '/mnt', stdin: utf8(stdin), timeMs: 0, intentId: '', maxFuel: MAX_FUEL, maxMemoryBytes: MEMORY, salt: new Uint8Array(32), packageInodes: false, queriesLog: false, packages: {}, executables: [], writes: [] },
+    }, at)
+    if (state === null) throw new Error('a checkpoint that is no state of such a job')
+    lines.push([...head, base64(await read(header.stackRoot)), header.globalsBase64 || '-', header.memoryBytes, header.memoryRoot.slice('cas:sha256-'.length), bytesToHex(jobStateName(state))].join(' '))
   }
   console.log(lines.join('\n'))
 }

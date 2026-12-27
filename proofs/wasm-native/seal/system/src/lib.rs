@@ -426,8 +426,12 @@ fn whole() {
     };
     // What the reference has no result for has no proof
     let Ok(finished) = finished else { no() };
+    close(finished.stated.names.run);
+}
+/// Says the run's name, after which nothing comes.
+fn close(name: Digest) {
     // Births come in the order of their numbers, and this says that there are no more
     let [from, to] = LAST_NUMBERS;
     bear(from as u32, to as u32, None);
-    say(finished.stated.names.run.to_vec());
+    say(name.to_vec());
 }

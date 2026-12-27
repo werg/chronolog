@@ -144,6 +144,7 @@ fn as_the_runtime(job: &str) -> Result<usize, String> {
             )?;
             same("memory", hex(&k.memory_name()), is[6].into())?;
             same("memory's length", k.pages().bytes.to_string(), is[5].into())?;
+            same("the state's name", hex(&k.name()), is[7].into())?;
         }
         n += 1;
         from = kept;
