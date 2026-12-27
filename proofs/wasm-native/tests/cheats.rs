@@ -5,7 +5,7 @@ use chronolog_wasm_native::machine::{
     Class, FRAME, Inst, Program, Run, Runs, Shards, Shown, Space, Unit, chips,
 };
 use chronolog_wasm_native::system::System;
-use rand::{SeedableRng, rng, rngs::StdRng};
+use rand::{Rng, SeedableRng, rng, rngs::StdRng};
 
 /// Inputs of a row of `cells`.
 const CELL: usize = 9;
@@ -286,6 +286,65 @@ fn a_block_is_hashed_and_not_otherwise() {
     // Another state to begin with, though the memory has this one
     run.rows_of("sha256")[10 + 16] ^= 1;
     assert!(!holds(&p, &run, &shown));
+}
+
+/// One step of BLAKE3 with any number, length and flags is that of the crate, and the row of another state doesn't pass.
+#[test]
+fn a_step_of_blake3_is_done_and_not_otherwise() {
+    use chronolog_wasm_native::lower::program::blake;
+    let base = Space::Memory.base() + 128;
+    let only = blake::START | blake::END | blake::ROOT;
+    // The first hashes three bytes and nothing else
+    let steps = [
+        (blake::BEGIN, 0u32, 3u32, only, true),
+        ([0xffff_ffff; 8], u32::MAX, 64, 0xff, false),
+        (std::array::from_fn(|_| rng().next_u32()), 77, 31, 16, false),
+    ];
+    for (state, number, len, flags, hash) in steps {
+        let mut block = [0u8; 64];
+        block[..3].copy_from_slice(b"abc");
+        if !hash {
+            rng().fill_bytes(&mut block);
+        }
+        let words = state.chunks(2).map(|w| w[0] as u64 | (w[1] as u64) << 32);
+        let mut image: Vec<(u64, u64)> = (base / 8..).zip(words).collect();
+        let bytes = block
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|b| u64::from_le_bytes(*b));
+        image.extend((base / 8 + 8..).zip(bytes));
+        image.retain(|(_, v)| *v != 0);
+        let with = number as u64 | (len as u64) << 32 | (flags as u64) << 48;
+        let mut lines = vec![
+            inst(Class::Li, 0, 1, 0, 1, [base, 0, 0]),
+            inst(Class::Li, 0, 4, 0, 2, [base + 64, 0, 0]),
+            inst(Class::Li, 0, 5, 0, 3, [with, 0, 0]),
+            inst(Class::Blake, 1, 0, 4, 4, [5, 0, 0]),
+        ];
+        for i in 0..4 {
+            let at = lines.len() as u32;
+            lines.push(inst(Class::Li, 0, 2, 0, at + 1, [i, 0, 0]));
+            lines.push(inst(Class::Load, 1, 3, 7, at + 2, [8 * i, u64::MAX, 0]));
+            lines.push(inst(Class::Show, 2, 0, 3, at + 3, [0; 3]));
+        }
+        lines.push(inst(Class::Halt, 0, 0, 0, 0, [0; 3]));
+        let mut p = program(lines, 1);
+        p.first.image = image;
+        let mut run = p.run(&[], 100).unwrap();
+        let shown = run.shown.clone();
+        if hash {
+            let state = shown.values.iter().flat_map(|(_, v)| v.to_le_bytes());
+            assert_eq!(state.collect::<Vec<_>>(), blake3::hash(b"abc").as_bytes());
+        }
+        for (chip, table) in used(&run).iter().zip(run.columns()) {
+            chip.0.check(&table).unwrap();
+        }
+        assert!(holds(&p, &run, &shown));
+        // The state before, after what every row has, a constant, three operands and the block
+        run.rows_of("blake3")[7 + 6 + 16] ^= 1;
+        assert!(!holds(&p, &run, &shown));
+    }
 }
 
 /// Every shard is one of its place in one proof, and no part of another.

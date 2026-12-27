@@ -352,6 +352,7 @@ fn chip(class: Class) -> Chip {
             m.on()
         }
         Sha => sha256(),
+        Blake => blake3(),
         Settle => {
             // The program is over, and another begins in the first of all frames, with two things in its first slots: what the program's lines cost, and where they end
             let mut m = Cpu::new(class, "settle", 0);
@@ -434,6 +435,111 @@ fn sha256() -> Chip {
     for (i, (old, new)) in old.iter().zip(new.chunks(2)).enumerate() {
         // Nothing in a row that says nothing
         let new = m.c.and(&on, &(&new[0].shr(32) ^ &new[1]));
+        m.access(&at ^ i as u64, old, &new);
+    }
+    m.on()
+}
+
+/// Which word of the block each place of a round takes, round after round.
+const BLAKE_ORDER: [[usize; 16]; 7] = {
+    let next = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    let mut all = [[0; 16]; 7];
+    let mut i = 0;
+    while i < 112 {
+        all[i / 16][i % 16] = if i < 16 {
+            i
+        } else {
+            all[i / 16 - 1][next[i % 16]]
+        };
+        i += 1;
+    }
+    all
+};
+
+/// One step of BLAKE3. `a` says where the four cells of the state are (at a multiple of 32 bytes), `b` where the eight of the block are (at a multiple of 64), and the constant which slot has the
+/// block's number (32 bits), its length (16) and its flags (16).
+///
+/// The steps of a round come in fours that don't touch each other, so a word has the numbers of two of them, one in each half.
+fn blake3() -> Chip {
+    let mut m = Cpu::new(Class::Blake, "blake3", 1);
+    let (a, b) = (m.a(), m.b());
+    let with = m.read(&(&m.frame ^ &m.k[0]) ^ SLOTS);
+    let [at, block] = [a, b].map(|x| m.c.word(&x.shr(3)));
+    let words: [Lin; 8] = std::array::from_fn(|i| m.read(&block ^ i as u64));
+    let old: [Lin; 4] = std::array::from_fn(|_| m.c.input());
+    let c = &mut m.c;
+    let low = |w: &Lin| w.shl(32).shr(32);
+    let high = |w: &Lin| w.shr(32).shl(32);
+    // Two words of the block, one in each half
+    let two = |i: usize, j: usize| {
+        let (x, y) = (&words[i / 2], &words[j / 2]);
+        let x = if i.is_multiple_of(2) {
+            low(x)
+        } else {
+            x.shr(32)
+        };
+        let y = if j.is_multiple_of(2) {
+            y.shl(32)
+        } else {
+            high(y)
+        };
+        &x ^ &y
+    };
+    // The upper half of one word and the lower half of another
+    let over = |x: &Lin, y: &Lin| &x.shr(32) ^ &y.shl(32);
+    let mix = |c: &mut Chip, [a, b, k, d]: [&Lin; 4], x: Lin, y: Lin| -> [Lin; 4] {
+        let sum = c.add32(a, b);
+        let sum = c.add32(&sum, &x);
+        let a = c.word(&sum);
+        let d = (d ^ &a).rotr32(16);
+        let k = c.add32(k, &d);
+        let b = (b ^ &k).rotr32(12);
+        let sum = c.add32(&a, &b);
+        let sum = c.add32(&sum, &y);
+        let a = c.word(&sum);
+        let d = (&d ^ &a).rotr32(8);
+        let k = c.add32(&k, &d);
+        let b = (&b ^ &k).rotr32(7);
+        [a, c.word(&b), c.word(&k), c.word(&d)]
+    };
+    let begin =
+        |i: usize| Lin::constant(blake::BEGIN[i] as u64 | (blake::BEGIN[i + 1] as u64) << 32);
+    let (mut a, mut b) = (
+        [old[0].clone(), old[1].clone()],
+        [old[2].clone(), old[3].clone()],
+    );
+    let mut k = [begin(0), begin(2)];
+    let mut d = [
+        c.word(&low(&with)),
+        c.word(&(&with.shl(16).shr(48) ^ &with.shr(48).shl(32))),
+    ];
+    for order in BLAKE_ORDER {
+        let mut quarter = |a: &mut [Lin; 2],
+                           b: &mut [Lin; 2],
+                           k: &mut [Lin; 2],
+                           d: &mut [Lin; 2],
+                           from: usize| {
+            for i in 0..2 {
+                let at = |place: usize| order[from + 4 * i + place];
+                let (x, y) = (two(at(0), at(2)), two(at(1), at(3)));
+                [a[i], b[i], k[i], d[i]] = mix(c, [&a[i], &b[i], &k[i], &d[i]], x, y);
+            }
+        };
+        quarter(&mut a, &mut b, &mut k, &mut d, 0);
+        // The diagonals: each row goes around by one more than the row before
+        b = [over(&b[0], &b[1]), over(&b[1], &b[0])];
+        k.swap(0, 1);
+        d = [over(&d[1], &d[0]), over(&d[0], &d[1])];
+        quarter(&mut a, &mut b, &mut k, &mut d, 8);
+        b = [over(&b[1], &b[0]), over(&b[0], &b[1])];
+        k.swap(0, 1);
+        d = [over(&d[0], &d[1]), over(&d[1], &d[0])];
+    }
+    let new = [&a[0] ^ &k[0], &a[1] ^ &k[1], &b[0] ^ &d[0], &b[1] ^ &d[1]];
+    let on = m.on.mask(0);
+    for (i, (old, new)) in old.iter().zip(&new).enumerate() {
+        // Nothing in a row that says nothing
+        let new = m.c.and(&on, new);
         m.access(&at ^ i as u64, old, &new);
     }
     m.on()
@@ -1130,6 +1236,39 @@ impl Runs for Program {
                         )[1]
                     });
                     row!(class, a, b, block.concat(), old, times);
+                }
+                Class::Blake => {
+                    let (a, b, w) = (
+                        m.read(slot(i.a), now),
+                        m.read(slot(i.b), now + 1),
+                        m.read(slot(k0 as u32), now + 2),
+                    );
+                    let (at, from) = (a[0] >> 3, b[0] >> 3);
+                    let block: [[u64; 2]; 8] =
+                        std::array::from_fn(|i| m.read(from ^ i as u64, now + 3 + i as u64));
+                    let old: [u64; 4] = std::array::from_fn(|i| m.cell(at ^ i as u64).value);
+                    let mut state: [u32; 8] =
+                        std::array::from_fn(|i| (old[i / 2] >> (32 * (i % 2))) as u32);
+                    let bytes: Vec<u8> = block.iter().flat_map(|[v, _]| v.to_le_bytes()).collect();
+                    let [len, flags] = [w[0] >> 32 & 0xffff, w[0] >> 48];
+                    if len > 64 || flags > 0xff {
+                        return Err(Stop::Trap("a step that BLAKE3 doesn't have".into()));
+                    }
+                    blake3::platform::Platform::detect().compress_in_place(
+                        &mut state,
+                        &bytes.as_chunks::<64>().0[0],
+                        len as u8,
+                        w[0] & 0xffff_ffff,
+                        flags as u8,
+                    );
+                    let times: [u64; 4] = std::array::from_fn(|i| {
+                        m.write(
+                            at ^ i as u64,
+                            now + 11 + i as u64,
+                            state[2 * i] as u64 | (state[2 * i + 1] as u64) << 32,
+                        )[1]
+                    });
+                    row!(class, [k0], a, b, w, block.concat(), old, times);
                 }
                 Class::Settle => {
                     let guest = &units[1];

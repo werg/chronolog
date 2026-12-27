@@ -100,6 +100,8 @@ enum I {
     Show(V, V),
     Grow(V),
     Sha(V, V),
+    /// One step of BLAKE3.
+    Blake(V, V, V),
     Fuel(u64),
 }
 
@@ -129,7 +131,7 @@ impl I {
                 f(a);
                 f(b);
             }
-            I::Select(_, a, b, c) => [a, b, c].into_iter().for_each(f),
+            I::Select(_, a, b, c) | I::Blake(a, b, c) => [a, b, c].into_iter().for_each(f),
             I::Get(..) | I::Call(_) | I::Fuel(_) => {}
         }
     }
@@ -1955,6 +1957,14 @@ impl Out {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Sha, a, 0, b, [0; 3]);
             }
+            I::Blake(a, b, c) => {
+                let (a, b, c) = (
+                    self.reg(a, spare),
+                    self.reg(b, spare + 1),
+                    self.reg(c, spare + 2),
+                );
+                self.put(Class::Blake, a, 0, b, [c as u64, 0, 0]);
+            }
             I::Show(a, b) => {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Show, a, 0, b, [0; 3]);
@@ -2242,7 +2252,8 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
 
 /// What a module that closes runs can ask for, under names that the compiler knows.
 fn closing_import(name: &str, place: Place) -> Fun {
-    let mut f = Fun::new(4, 4, FRAME, place);
+    let params = if name == "cas_put" { 5 } else { 4 };
+    let mut f = Fun::new(params, params, FRAME, place);
     f.results = 1;
     match name {
         // take(space, from, to, n): reads what the run left, or was given
@@ -2260,6 +2271,37 @@ fn closing_import(name: &str, place: Place) -> Fun {
             let space = f.shift(Sh::Shl, true, R(1), K(56));
             let block = f.alu(Alu::Add, true, R(2), space);
             f.i(I::Sha(state, block));
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        // blake3(state, space, at, number, n | first << 16 | last << 24): n whole blocks of one chunk, at least one, with these flags for the first and the last, and state and blocks as above
+        "cas_put" => {
+            const FLAGS: u64 = 0xff << 48;
+            let state = f.alu(Alu::Add, true, R(0), K(place.memory));
+            let space = f.shift(Sh::Shl, true, R(1), K(56));
+            let (at, with) = (f.reg(), f.reg());
+            f.i(I::Alu(Alu::Add, true, at, R(2), space));
+            let plain = f.alu(Alu::Or, true, R(3), K(64 << 32));
+            let first = f.shift(Sh::Shl, true, R(4), K(32));
+            let first = f.alu(Alu::And, true, first, K(FLAGS));
+            f.i(I::Alu(Alu::Or, true, with, plain, first));
+            let last = f.shift(Sh::Shl, true, R(4), K(24));
+            let last = f.alu(Alu::And, true, last, K(FLAGS));
+            let left = f.reg();
+            f.i(I::Alu(Alu::And, true, left, R(4), K(0xffff)));
+            let (look, next, end) = (f.block(), f.block(), f.block());
+            f.end(End::Jump(look));
+            f.at = look;
+            f.end(End::Br(Cc::Eq, true, R(left), K(1), end, next));
+            f.at = next;
+            f.i(I::Blake(state, R(at), R(with)));
+            f.mov(with, plain);
+            f.i(I::Alu(Alu::Add, true, at, R(at), K(64)));
+            f.i(I::Alu(Alu::Sub, true, left, R(left), K(1)));
+            f.end(End::Jump(look));
+            f.at = end;
+            let with = f.alu(Alu::Or, true, R(with), last);
+            f.i(I::Blake(state, R(at), with));
             f.mov(0, K(0));
             f.end(End::Return);
         }

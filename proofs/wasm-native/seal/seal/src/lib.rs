@@ -5,7 +5,7 @@
 
 use chronolog_run_statement::{End, FIELDS, Field, PROCESS_RULES, head, key, names, outcome};
 use chronolog_wasm_lower::program::{GUEST_LINES, HEADER, LINE, Space};
-use runtime::{Hash, Message, bytes, commitment, must, number, say};
+use runtime::{Message, blake3_of, bytes, commitment, must, number, say};
 
 type Digest = [u8; 32];
 
@@ -104,12 +104,9 @@ pub extern "C" fn _start() {
 fn file(end: u64) -> Digest {
     let [lines, cells] = [0, 8].map(|at| number(Space::Lines, at));
     must(end.checked_sub(GUEST_LINES as u64) == Some(lines));
-    let mut hash = Hash::new();
-    hash.blocks(
-        Space::Lines,
-        0,
-        (HEADER as u64 + LINE as u64 * lines).div_ceil(8) as u32,
-    );
-    hash.blocks(Space::Image, 0, (2 * cells).div_ceil(8) as u32);
-    hash.end()
+    let blocks = |words: u64| (words.div_ceil(8)) as u32;
+    blake3_of(&[
+        (Space::Lines, 0, blocks(HEADER as u64 + LINE as u64 * lines)),
+        (Space::Image, 0, blocks(2 * cells)),
+    ])
 }

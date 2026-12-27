@@ -277,3 +277,59 @@ fn arguments_that_nobody_can_give_are_refused() {
     assert!(changed(|given| given[2].1 += 1 << 32).is_err());
     assert!(run(lower::input(&[&args.join(&0)], &of.input)).is_err());
 }
+
+/// The way that the closing modules hash a file gives its BLAKE3, however long its two parts are.
+#[test]
+fn files_have_their_blake3() {
+    use chronolog_wasm_native::lower::program::{Space, blake};
+    let bytes: Vec<u8> = (0..64 * 1200u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    let platform = blake3::platform::Platform::detect();
+    let ours = |parts: [usize; 2]| {
+        let of = [
+            (Space::Lines, 0, parts[0] as u32),
+            (Space::Image, 0, parts[1] as u32),
+        ];
+        blake::hash(&of, |state, blocks, number, n, first, last| {
+            let mut words: [u32; 8] =
+                std::array::from_fn(|i| (state.0[i / 2] >> (32 * (i % 2))) as u32);
+            for i in 0..n {
+                let block: Vec<u8> = match blocks {
+                    blake::Blocks::Pair(both) => {
+                        assert_eq!(n, 1);
+                        both.0
+                            .iter()
+                            .flat_map(|s| s.0)
+                            .flat_map(u64::to_le_bytes)
+                            .collect()
+                    }
+                    blake::Blocks::At(space, from) => {
+                        let part = if matches!(space, Space::Lines) {
+                            0
+                        } else {
+                            parts[0] * 64
+                        };
+                        bytes[part + from as usize + 64 * i as usize..][..64].to_vec()
+                    }
+                };
+                let flags = if i == 0 { first } else { 0 } | if i + 1 == n { last } else { 0 };
+                let block = &block.as_chunks::<64>().0[0];
+                platform.compress_in_place(&mut words, block, 64, number as u64, flags as u8);
+            }
+            state.0 =
+                std::array::from_fn(|i| words[2 * i] as u64 | (words[2 * i + 1] as u64) << 32);
+        })
+    };
+    assert_eq!(ours([0, 0]), None);
+    let sizes = (1..=130).chain([255, 256, 257, 511, 512, 513, 1008, 1024, 1025, 1200]);
+    for all in sizes {
+        let whole = *blake3::hash(&bytes[..64 * all]).as_bytes();
+        for first in [0, 1, 15, 16, 17, all / 2, all - 1, all] {
+            let first = first.min(all);
+            assert_eq!(
+                ours([first, all - first]),
+                Some(whole),
+                "{first} of {all} blocks"
+            );
+        }
+    }
+}

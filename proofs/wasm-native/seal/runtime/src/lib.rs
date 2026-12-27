@@ -2,7 +2,7 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 
-use chronolog_wasm_lower::program::{Block, COMMITMENT, Space};
+use chronolog_wasm_lower::program::{Block, COMMITMENT, Space, blake};
 
 // The compiler takes in only modules whose calls are among Chronolog's, so these go by the names of others
 #[link(wasm_import_module = "chronolog_proc")]
@@ -12,6 +12,8 @@ unsafe extern "C" {
     #[link_name = "read_last_out"]
     fn finish(at: *const u8, n: u32) -> i32;
     fn sha256(state: *mut State, space: u32, block: u32) -> i32;
+    #[link_name = "cas_put"]
+    fn blake3(state: *mut blake::State, space: u32, from: u32, number: u32, with: u32) -> i32;
 }
 
 pub fn no() -> ! {
@@ -110,56 +112,26 @@ pub fn say(mut what: Vec<u8>) -> ! {
 #[repr(C, align(32))]
 struct State([u32; 8]);
 
-/// SHA-256 of whole blocks, wherever they lie.
-pub struct Hash {
-    state: State,
-    blocks: u64,
-}
-impl Default for Hash {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-impl Hash {
-    pub fn new() -> Self {
-        Self {
-            state: State([
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ]),
-            blocks: 0,
-        }
-    }
-    /// From a multiple of 64 bytes on.
-    pub fn blocks(&mut self, space: Space, from: u32, n: u32) {
-        must(from.is_multiple_of(64) && n < 1 << 26);
-        for i in 0..n {
-            // SAFETY: it reads the block, and writes only the state
-            unsafe { sha256(&mut self.state, space as u32, from + 64 * i) };
-        }
-        self.blocks += n as u64;
-    }
-    pub fn own(&mut self, blocks: &[Block]) {
-        self.blocks(
-            Space::OwnMemory,
-            blocks.as_ptr() as u32,
-            blocks.len() as u32,
-        );
-    }
-    pub fn end(mut self) -> [u8; 32] {
-        let mut last = Block::default();
-        last.0[0] = 0x80;
-        last.0[7] = (self.blocks * 512).swap_bytes();
-        self.own(&[last]);
-        self.bytes()
-    }
-    fn bytes(&self) -> [u8; 32] {
-        let mut out = [0; 32];
-        for (o, w) in out.chunks_mut(4).zip(self.state.0) {
-            o.copy_from_slice(&w.to_be_bytes());
-        }
-        out
-    }
+/// BLAKE3 of whole blocks, wherever they lie: parts of so many blocks, each from a multiple of 64 bytes on.
+pub fn blake3_of(parts: &[(Space, u32, u32)]) -> [u8; 32] {
+    blake::hash(parts, |state, blocks, number, n, first, last| {
+        let (space, from) = match blocks {
+            blake::Blocks::At(space, from) => (space, from),
+            blake::Blocks::Pair(both) => (Space::OwnMemory, &raw const *both as u32),
+        };
+        must(from.is_multiple_of(64));
+        // SAFETY: it reads the blocks, and writes only the state
+        unsafe {
+            blake3(
+                state,
+                space as u32,
+                from,
+                number,
+                n | first << 16 | last << 24,
+            )
+        };
+    })
+    .unwrap_or_else(|| no())
 }
 
 /// A message that is put together where it is hashed.
@@ -199,10 +171,21 @@ impl Message {
         // SAFETY: it writes these bytes and no others
         unsafe { take(space as u32, from, to, n) };
     }
+    /// Its SHA-256.
     pub fn hash(&self) -> [u8; 32] {
-        let mut hash = Hash::new();
-        hash.own(&self.blocks);
-        hash.bytes()
+        let mut state = State([
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ]);
+        for b in &self.blocks {
+            // SAFETY: it reads the block, and writes only the state
+            unsafe { sha256(&mut state, Space::OwnMemory as u32, &raw const *b as u32) };
+        }
+        let mut out = [0; 32];
+        for (o, w) in out.chunks_mut(4).zip(state.0) {
+            o.copy_from_slice(&w.to_be_bytes());
+        }
+        out
     }
 }
 

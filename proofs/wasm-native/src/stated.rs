@@ -121,9 +121,11 @@ pub fn hide(module: &[u8], salt: [u8; 32]) -> Result<(Program, Secret), Error> {
 
 /// What the program is known by.
 pub fn commitment(program: &Program, secret: &Secret) -> Option<Commitment> {
-    let mut file = Sha256::new();
+    let mut file = blake3::Hasher::new();
     for block in program.guest.as_ref()?.file().iter().flatten() {
-        block.0.iter().for_each(|w| file.update(w.to_le_bytes()));
+        block.0.iter().for_each(|w| {
+            file.update(&w.to_le_bytes());
+        });
     }
     let file: [u8; 32] = file.finalize().into();
     let mut all = Sha256::new();

@@ -61,7 +61,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Settle, Halt
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Settle, Halt
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,7 +200,118 @@ impl Words {
     }
 }
 
-/// What a hidden program is known by: the SHA-256 of this, a salt, its module's hash, and the SHA-256 of its file.
+/// Flags of a step of BLAKE3. Its third operand has the block's number below, then its length from bit 32 and these from bit 48 on.
+pub mod blake {
+    use super::Space;
+
+    pub const START: u32 = 1;
+    pub const END: u32 = 2;
+    pub const PARENT: u32 = 4;
+    pub const ROOT: u32 = 8;
+    pub const BEGIN: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    /// Blocks of a chunk, which are hashed one after another.
+    const CHUNK: u32 = 16;
+
+    /// What a step starts from and ends with, two words in each number.
+    #[derive(Clone, Copy)]
+    #[repr(C, align(32))]
+    pub struct State(pub [u64; 4]);
+    const FIRST: State = {
+        const fn two(i: usize) -> u64 {
+            BEGIN[i] as u64 | (BEGIN[i + 1] as u64) << 32
+        }
+        State([two(0), two(2), two(4), two(6)])
+    };
+    /// Two hashes, as the block that joins them.
+    #[repr(C, align(64))]
+    pub struct Pair(pub [State; 2]);
+    /// Where a step's blocks are: from there on, one after another, or it is this one.
+    pub enum Blocks<'a> {
+        At(Space, u32),
+        Pair(&'a Pair),
+    }
+
+    /// The BLAKE3 of whole blocks in parts: a space, where in it, and how many. `steps(state, blocks, number, n, first, last)` does `n` blocks of a chunk, or a pair, with
+    /// these flags for the first and for the last. None if there is no block, or too many.
+    ///
+    /// It is written for the machine, which pays for each instruction around a step.
+    pub fn hash(
+        parts: &[(Space, u32, u32)],
+        mut steps: impl FnMut(&mut State, Blocks, u32, u32, u32, u32),
+    ) -> Option<[u8; 32]> {
+        let mut all = 0u32;
+        for (_, _, n) in parts {
+            all = all.checked_add(*n)?;
+        }
+        if all == 0 || all >= 1 << 26 {
+            return None;
+        }
+        // The hashes of whole subtrees that wait for the one to their right
+        let mut left = [State([0; 4]); 23];
+        let mut waiting = 0;
+        let mut state = FIRST;
+        let mut done = 0;
+        for &(space, mut from, mut n) in parts {
+            while n > 0 {
+                let (number, within) = (done / CHUNK, done % CHUNK);
+                let now = n.min(CHUNK - within);
+                done += now;
+                let first = if within == 0 { START } else { 0 };
+                let ends = done % CHUNK == 0 || done == all;
+                let last = match ends {
+                    true if all <= CHUNK => END | ROOT,
+                    true => END,
+                    false => 0,
+                };
+                steps(
+                    &mut state,
+                    Blocks::At(space, from),
+                    number,
+                    now,
+                    first,
+                    last,
+                );
+                from += 64 * now;
+                n -= now;
+                if ends && done < all {
+                    for _ in 0..(number + 1).trailing_zeros() {
+                        waiting -= 1;
+                        state = join(&mut steps, left[waiting], state, 0);
+                    }
+                    left[waiting] = state;
+                    waiting += 1;
+                    state = FIRST;
+                }
+            }
+        }
+        while waiting > 0 {
+            waiting -= 1;
+            let root = if waiting == 0 { ROOT } else { 0 };
+            state = join(&mut steps, left[waiting], state, root);
+        }
+        let mut out = [0; 32];
+        for (o, w) in out.chunks_mut(8).zip(state.0) {
+            o.copy_from_slice(&w.to_le_bytes());
+        }
+        Some(out)
+    }
+    fn join(
+        steps: &mut impl FnMut(&mut State, Blocks, u32, u32, u32, u32),
+        a: State,
+        b: State,
+        root: u32,
+    ) -> State {
+        let both = Pair([a, b]);
+        let mut state = FIRST;
+        steps(&mut state, Blocks::Pair(&both), 0, 1, PARENT | root, 0);
+        state
+    }
+}
+
+/// What a hidden program is known by: the SHA-256 of this, a salt, its module's hash, and the BLAKE3 of its file.
 pub const COMMITMENT: &[u8; 32] = b"chronolog-wasm-native/program/v1";
 
 /// Whose runs are proved.

@@ -529,6 +529,7 @@ dependencies = [
  "binius-transcript",
  "binius-utils",
  "binius-verifier",
+ "blake3",
  "chronolog-run-statement",
  "chronolog-wasi-proof-core",
  "chronolog-wasm-compiler",

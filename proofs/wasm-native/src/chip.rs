@@ -53,14 +53,19 @@ impl Lin {
         let outer = Shift::new(variant, amount);
         let mut out = Self::constant(outer.apply(Word(self.constant)).0);
         for t in &self.terms {
-            let shifts = if t.shifts[1].is_identity() {
-                match Shift::compose(t.shifts[0], outer) {
+            let [first, second] = t.shifts;
+            let shifts = if second.is_identity() {
+                match Shift::compose(first, outer) {
                     Composition::Single(one) => [one, Shift::IDENTITY],
                     Composition::Zero => continue,
-                    Composition::Pair => [t.shifts[0], outer],
+                    Composition::Pair => [first, outer],
                 }
             } else {
-                panic!("a third shift: commit the word first")
+                match Shift::compose(second, outer) {
+                    Composition::Single(one) => [first, one],
+                    Composition::Zero => continue,
+                    Composition::Pair => panic!("a third shift: commit the word first"),
+                }
             };
             out.toggle(Term {
                 word: t.word,
@@ -196,6 +201,8 @@ enum Fill {
         carry_in: Lin,
         arithmetic: Option<Lin>,
     },
+    /// The same for two sums of 32 bits, one in each half.
+    Carries32(Lin, Lin),
     MulLow(Lin, Lin),
     MulHigh(Lin, Lin),
 }
@@ -288,6 +295,14 @@ impl Chip {
 
     pub fn add(&mut self, a: &Lin, b: &Lin) -> Lin {
         self.add_carries(a, b, &Lin::default()).0
+    }
+
+    /// Two sums of 32 bits, one in each half. What the lower one carries out goes nowhere.
+    pub fn add32(&mut self, a: &Lin, b: &Lin) -> Lin {
+        let c = self.commit(Fill::Carries32(a.clone(), b.clone()));
+        let into = c.shl32(1);
+        self.ands.push([a ^ &into, b ^ &into, &c ^ &into]);
+        &(a ^ b) ^ &into
     }
 
     /// With `arithmetic` all ones: the carries of `a + b + carry_in` and what they add to `a ^ b`. With 0: `a & b`, and 0.
@@ -463,6 +478,15 @@ impl Chip {
                             let sum = a[i].wrapping_add(b[i]).wrapping_add(c[i]);
                             let carries = (a[i] & b[i]) | ((a[i] | b[i]) & !sum);
                             out[i] = (carries & k[i]) | (a[i] & b[i] & !k[i]);
+                        }
+                    }
+                    Fill::Carries32(x, y) => {
+                        eval(x, &mut a[..n]);
+                        eval(y, &mut b[..n]);
+                        const TOP: u64 = 0x8000_0000_8000_0000;
+                        for i in 0..n {
+                            let sum = ((a[i] & !TOP) + (b[i] & !TOP)) ^ ((a[i] ^ b[i]) & TOP);
+                            out[i] = (a[i] & b[i]) | ((a[i] | b[i]) & !sum);
                         }
                     }
                     Fill::MulLow(x, y) | Fill::MulHigh(x, y) => {
