@@ -4554,7 +4554,7 @@ export class LogService {
   getContent(
     logId: string | null,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly signal?: AbortSignal },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly maxBytes?: number; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     return this.#contentOf(logId, hashes, options)
   }
@@ -4562,7 +4562,7 @@ export class LogService {
   #contentOf(
     logId: string | null,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly signal?: AbortSignal },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly maxBytes?: number; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     options?.signal?.throwIfAborted()
     return (async () => {
@@ -4682,10 +4682,13 @@ export class LogService {
       // round trip would cost). A read the answer never reaches (past its budget) is dropped, its
       // failure too.
       const reads = new Map<string, Promise<Got>>()
+      const budgetBytes = options?.maxBytes !== undefined && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+        ? Math.min(LOG_SERVICE_CONTENT_BATCH_BYTES, Math.floor(options.maxBytes))
+        : LOG_SERVICE_CONTENT_BATCH_BYTES
       const readAhead = (upcoming: readonly string[], from: number) => {
         if (reads.has(upcoming[from]!)) return
         const left = nodes.length < LOG_SERVICE_CONTENT_READ_AHEAD ? LOG_SERVICE_CONTENT_READ_AHEAD
-          : Math.ceil(Math.min((LOG_SERVICE_CONTENT_BATCH_BYTES - bytes) / bytes, (LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES - plainBytes) / plainBytes) * nodes.length * 3 / 2)
+          : Math.ceil(Math.min((budgetBytes - bytes) / bytes, (LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES - plainBytes) / plainBytes) * nodes.length * 3 / 2)
         const size = Math.min(LOG_SERVICE_CONTENT_READ_AHEAD_MAX, Math.max(LOG_SERVICE_CONTENT_READ_AHEAD, left))
         const batch: string[] = []
         for (let at = from; at < upcoming.length && batch.length < size; at++) {
@@ -4700,7 +4703,7 @@ export class LogService {
         const got = await reads.get(hash)!
         options?.signal?.throwIfAborted()
         if (got === null) return 'absent'
-        if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
+        if (nodes.length > 0 && (bytes + got.body.byteLength > budgetBytes ||
           plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
         // The transport may mutate or transfer the returned buffer.
         nodes.push({ hash, encoded: new Uint8Array(got.body), partition: 'public', ...(options?.links === true ? { links: got.links } : {}) })

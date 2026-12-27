@@ -141,10 +141,14 @@ export function connectLogService(
     if (method === 'getContent') {
       const logId = wireArgs[0] as string
       const hashes = (wireArgs[1] ?? []) as readonly string[]
-      const rawOpts = wireArgs[2] as { readonly signal?: AbortSignal; readonly encodings?: readonly string[]; readonly closure?: boolean } | undefined
+      const rawOpts = wireArgs[2] as { readonly signal?: AbortSignal; readonly encodings?: readonly string[]; readonly closure?: boolean; readonly maxBytes?: number } | undefined
       const callerSignal = rawOpts?.signal
       const contentOpts = rawOpts !== undefined
-        ? { ...(rawOpts.encodings !== undefined ? { encodings: rawOpts.encodings } : {}), ...(rawOpts.closure !== undefined ? { closure: rawOpts.closure } : {}) }
+        ? {
+            ...(rawOpts.encodings !== undefined ? { encodings: rawOpts.encodings } : {}),
+            ...(rawOpts.closure !== undefined ? { closure: rawOpts.closure } : {}),
+            ...(rawOpts.maxBytes !== undefined ? { maxBytes: rawOpts.maxBytes } : {}),
+          }
         : undefined
       if (Array.isArray(hashes) && hashes.length > CONTENT_GET_MAX_HASHES) {
         const chunks: Promise<{ readonly nodes: readonly unknown[]; readonly absent: readonly string[] }>[] = []

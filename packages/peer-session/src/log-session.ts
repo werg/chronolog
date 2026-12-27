@@ -857,6 +857,8 @@ interface NodeFetchOptions {
   readonly idlePriority?: 'active' | 'explicit' | 'advice' | 'image' | 'programs' | 'content'
   /** Best-effort batch (e.g. read-ahead): store every available node without throwing on unavailable neighbours. */
   readonly bestEffort?: true
+  /** Cap a single closure fetch to this many encoded bytes and stop after one round (cold SQLite root fault). */
+  readonly maxBytes?: number
 }
 
 export class LogSession {
@@ -3952,6 +3954,8 @@ export class LogSession {
     readonly total?: number
     /** Somebody says that this content is public. Without that, in a log with private domains, only what the log itself says so of is asked for by name. */
     readonly isPublic?: boolean
+    /** Cap a single closure fetch to this many encoded bytes and stop after one round. */
+    readonly maxBytes?: number
   }): Promise<number> {
     this.#assertOpen()
     const cas = this.#modulePrograms?.options.cas
@@ -3966,8 +3970,13 @@ export class LogSession {
   }
 
   /** Fetches nodes that are called so in the clear, such as sealed copies. */
-  async #fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean): Promise<void> {
-    if (this.host !== null || this.#hasContentFallback()) await this.#fetchNodesInto(cas, this.host, publicNames(hashes), null, links ? undefined : { links: false })
+  async #fetchOpen(cas: ContentAddressedStore, hashes: readonly string[], links: boolean, maxBytes?: number): Promise<void> {
+    if (this.host !== null || this.#hasContentFallback()) {
+      await this.#fetchNodesInto(cas, this.host, publicNames(hashes), null, {
+        ...(links ? {} : { links: false as const }),
+        ...(maxBytes !== undefined ? { maxBytes } : {}),
+      })
+    }
   }
 
   async #fetchContentInto(cas: ContentAddressedStore, hashes: readonly string[], progress?: {
@@ -3977,12 +3986,13 @@ export class LogSession {
     readonly closure?: false | 'adaptive'
     readonly total?: number
     readonly isPublic?: boolean
+    readonly maxBytes?: number
   }): Promise<number> {
     const alone = progress?.links === false
     let names: readonly PublicName[]
     if (progress?.isPublic === true) names = publicNames(hashes)
     else {
-      hashes = await this.#states.openInto(cas, hashes, !alone)
+      hashes = await this.#states.openInto(cas, hashes, !alone, progress?.maxBytes)
       if (this.host === null && !this.#hasContentFallback()) return 0
       names = await this.#states.askable(hashes)
       if (names.length < hashes.length) {
@@ -4121,7 +4131,7 @@ export class LogSession {
     // What public content names is public too, so all that is found from here on may be asked for
     const want = [...initialRoots]
     const seen = new Set<string>()
-    const trackComplete = progress?.links !== false && progress?.bestEffort !== true
+    const trackComplete = progress?.links !== false && progress?.bestEffort !== true && progress?.maxBytes === undefined
     // What is here whole isn't read again, also where an earlier page of this device found it so
     const loading = trackComplete ? cas.loadWhole() : null
     if (loading !== null) await loading.catch(() => {})
@@ -4130,6 +4140,7 @@ export class LogSession {
       && progress?.links !== false
       && progress?.closure !== false
       && progress?.bestEffort !== true
+      && progress?.maxBytes === undefined
       // A pack starts again from its root after a preemption, and does not stop at a limit
       && progress?.idlePriority !== 'content'
       && initialRoots.size > 0
@@ -4150,7 +4161,7 @@ export class LogSession {
       // Plain bytes, as a builtin's expected size counts them
       progress?.onBytes?.(nodes.reduce((n, node) => n + node.bytes.byteLength, 0))
       fetched += nodes.length
-      if (progress?.links !== false) for (const n of nodes) {
+      if (progress?.links !== false && progress?.maxBytes === undefined) for (const n of nodes) {
         const links = trustedCasNodeLinks(n.bytes)
         if (links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(n.hash)
         for (const link of links) if (!seen.has(link)) want.push(link)
@@ -4416,7 +4427,7 @@ export class LogSession {
           const index = cursor++
           let got: Awaited<ReturnType<LogServiceApi['getContent']>>
           try {
-            got = await this.#getContentOnce(publicNames(slices[index]!), closure, isIdle, progress?.signal, untilStored)
+            got = await this.#getContentOnce(publicNames(slices[index]!), closure, isIdle, progress?.signal, untilStored, progress?.maxBytes)
           } catch (error) {
             if (!fallback || progress?.signal?.aborted === true) throw error
             hostError ??= error instanceof Error ? error : new Error("CONTENT_HOST_FAILED", { cause: error })
@@ -4730,7 +4741,7 @@ export class LogSession {
    * asked for it or a node before it links it, and what a joined answer linked is fetched next.
    * With `untilStored`, whoever asks between the answer and the store still joins: it gets a function to call once the nodes are stored.
    */
-  #getContentOnce(hashes: readonly PublicName[], closure = false, idle = false, signal?: AbortSignal, untilStored?: (release: () => void) => void): Promise<ContentAnswer> {
+  #getContentOnce(hashes: readonly PublicName[], closure = false, idle = false, signal?: AbortSignal, untilStored?: (release: () => void) => void, maxBytes?: number): Promise<ContentAnswer> {
     const host = this.host
     if (host === null) return Promise.reject(new Error('SESSION_NO_HOST'))
     if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
@@ -4749,7 +4760,7 @@ export class LogSession {
       // request is ever in flight when preempted.
       const mayLeave = !idle && signal !== undefined
       const request = new SharedRequest<ContentAnswer>(async stop => {
-        const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(mayLeave ? { signal: stop } : {}) }
+        const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(maxBytes !== undefined ? { maxBytes } : {}), ...(mayLeave ? { signal: stop } : {}) }
         if (idle) this.#idleRequests.add(options)
         try {
           const answer = await this.#askContent(host, fresh, options)
@@ -6900,7 +6911,7 @@ export class LogSession {
     for (;;) {
       try { return await read() } catch (err) {
         if (err instanceof TopicPageMiss) { await err.page.hydrate(); continue }
-        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly nodes?: unknown } : {}
+        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly kind?: unknown; readonly parent?: unknown; readonly nodes?: unknown } : {}
         const hash = (rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string' ? rec.hash : null
         const cas = this.#modulePrograms?.options.cas
         const host = this.host
@@ -6920,7 +6931,14 @@ export class LogSession {
           await this.#fetchBeside(source, cas, host, batch).catch(() => 0)
           if (await cas.getRaw(hash, partitionOf(source)) !== null) continue
         }
-        await this.fetchContent([hash], undefined, { links: false, isPublic: source.label === 'public' })
+        // Cold SQLite root fault (manifest -> interior -> leaves): expand one bounded closure
+        // (up to 128 KiB) in a single RTT instead of 3 serial RTTs for small databases while
+        // never over-fetching multi-megabyte tables.
+        if (rec.kind === 'sqlite' && rec.parent === undefined && windows === 1) {
+          await this.fetchContent([hash], undefined, { isPublic: source.label === 'public', maxBytes: 131_072 })
+        } else {
+          await this.fetchContent([hash], undefined, { links: false, isPublic: source.label === 'public' })
+        }
       }
     }
   }

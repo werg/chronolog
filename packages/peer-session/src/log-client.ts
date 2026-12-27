@@ -11,9 +11,20 @@ export { perfCounters, resetPerfCounters, bytesToHex, hexToBytes, AUTHORITY_DOMA
 export { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 export { publicNames, type PublicName } from './public-name.js'
 export { createWrapKeyPair } from './wrap-keys.js'
-export { casRef, contentListNodes } from '@chronolog/records'
+export {
+  casRef,
+  contentListNodes,
+  contentResourceHashes,
+  encodeGitCommitPayload,
+  openContentList,
+  parseCasRef,
+  readBlobDag,
+  sha1Bytes,
+  type GitIdentity,
+} from '@chronolog/records'
 export { undominated } from '@chronolog/authority'
-export { admitKeyringAs, assertionOf, authorityStateOf, cameInThrough, inviteIdOf, pageRoleOf } from './datalog-authority.js'
+export { admitKeyringAs, assertionOf, authorityStateOf, cameInThrough, inviteIdOf, pageRoleOf, type ApprovalRule } from './datalog-authority.js'
+export type { Approver } from './log-approver.js'
 export {
   createTopicGroup,
   createOrderedSignalLane,
@@ -65,7 +76,7 @@ export {
 export type { ShownWithKeys } from './log-session-types.js'
 export type { LogHost } from './log-hosts.js'
 export { ModulePrograms, createModuleProgram, DEFAULT_PROGRAM_BUILTINS, isDeterministicSandboxCode, startPrograms, type ModuleProgram, type NamedProgram } from './log-programs.js'
-export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason, decodeEntry, readEntry } from '@chronolog/kernel'
+export { type GuestLimits, FoldInterruptedError, ProgramRejectedError, type FoldInterruption, type FoldInterruptionReason, decodeAnyEntry, decodeEntry, readEntry } from '@chronolog/kernel'
 export { LogAuthorityView, type AuthorityAt } from './log-authority-view.js'
 export { LogSessionStore } from './log-session-store.js'
 export { LogApplicationSession, DEFAULT_CHECKPOINT_EVERY, DEFAULT_RECOVERY_DELAY_MS, type LogGuardians, type LogGuardiansSetup, type LogRecoveryRequest, type LogApplicationStatus, type LogHistoryCommand, type LogHistoryPage, type LogSimulation, type LogTrial, type LogAnswer, type LogAsking, type LogContent, type LogContentGetOptions, type LogInvitation, type LogMember, type KeyringEnrollment, type LogOperation, type LogSubmission, type OpenLogApplicationOptions } from './log-application.js'
