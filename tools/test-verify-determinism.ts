@@ -104,8 +104,8 @@ const PROBE_FN = `
 import { bytesToHex, hexToBytes, KEY_SCHEME, sha256Sync, utf8 } from '@chronolog/canonical';
 import { casRef, ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putBlobDag, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
 import { evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor, QuickJsSandbox, verifyReducerPackage, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
-  ContinuationChain, DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE,
-  CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, putMachineDescriptor, putContinuationDefinition, putContinuationSeed } from '@chronolog/materializer';
+  ContinuationChain, DerivationTable, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE,
+  CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, putHostDescriptor, putContinuationDefinition, putContinuationSeed } from '@chronolog/materializer';
 import { canonicalJson } from '@chronolog/protocol';
 import { encodeEntry, readEntry, signDrafts } from '@chronolog/kernel';
 import { buildLogGenesis, genesisLogId, createLogIdentity, LogSession } from './packages/peer-session/src/log-session.ts';
@@ -129,12 +129,8 @@ const PREFIX_SOURCE = ${JSON.stringify(readFileSync(join(root, 'packages/materia
 async function finitePrefixProbe(wasmModule) {
   const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store });
   const put = async value => casRef(await cas.put(utf8(canonicalJson(value)), [], 'public'));
-  // This descriptor's ordinary QuickJS host needs only CAS. The valid empty emulator
-  // is an inert pinned dependency; no emulator or native Linux result is claimed.
-  const emulator = casRef(await cas.put(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0), [], 'public'));
   const host = casRef(await cas.put(utf8(PREFIX_SOURCE), [], 'public'));
-  const fn = await putMachineDescriptor(cas, { format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE,
-    emulator, builtin: MACHINE_BUILTIN_ID, host: { module: host, imports: {} }, maxRamBytes: 1048576, maxFuel: 1000000 });
+  const fn = await putHostDescriptor(cas, { format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE, host: { module: host, imports: {} }, maxFuel: 1000000 });
   const authorityRef = await put({ authorized: true });
   const definition = { format: CONTINUATION_DEFINITION_FORMAT, logId: 'a'.repeat(64), topic: 'vm/probe',
     incarnation: 'b'.repeat(64), revision: await put({ revision: 1 }), fn, inputs: [], quantumWork: 100,

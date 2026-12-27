@@ -2,9 +2,7 @@
  * Heavy reducer builtins, loaded lazily through one registry.
  *
  * Small builtins (`chronolog:crypto`, `cas`, `wasm`, `pages`, `prolly`) are part of the sandbox and
- * always present. Heavy ones (`chronolog:sqlite`: a multi-megabyte WebAssembly module;
- * `chronolog:machine`: a machine bridge whose emulator and disk images are tens of megabytes of
- * content) come from a `BuiltinProvider`. A `BuiltinRuntime` holds a device's providers and loads
+ * always present. A heavy one (`chronolog:sqlite`: a multi-megabyte WebAssembly module) comes from a `BuiltinProvider`. A `BuiltinRuntime` holds a device's providers and loads
  * each builtin at most once at a time (single-flight; a failed load is tried again on the next
  * request). A sandbox given the runtime loads a builtin when an invocation first needs it, and
  * hints (`prefetch`) start the same load earlier, at low priority.
@@ -20,24 +18,15 @@ import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { SqliteBuiltinDriver } from './quickjs-sandbox.js'
 
 /** Builtins that come from a provider (everything else is part of the sandbox). */
-export type ProvidedBuiltin = 'chronolog:sqlite' | 'chronolog:machine'
-export const PROVIDED_BUILTINS: readonly ProvidedBuiltin[] = Object.freeze(['chronolog:sqlite', 'chronolog:machine'])
+export type ProvidedBuiltin = 'chronolog:sqlite'
+export const PROVIDED_BUILTINS: readonly ProvidedBuiltin[] = Object.freeze(['chronolog:sqlite'])
 
 export function isProvidedBuiltin(name: string): name is ProvidedBuiltin {
   return (PROVIDED_BUILTINS as readonly string[]).includes(name)
 }
 
-/**
- * The host half of `chronolog:machine` as a provider supplies it: the id that is pinned. The bridge itself comes with the sandbox,
- * which loads it before the first invocation that may open a machine.
- */
-export interface MachineBuiltinDriver {
-  readonly builtinId: string
-}
-
 export interface ProvidedDrivers {
   readonly 'chronolog:sqlite': SqliteBuiltinDriver
-  readonly 'chronolog:machine': MachineBuiltinDriver
 }
 
 export type RuntimeLoadPhase = 'idle' | 'fetching' | 'compiling' | 'ready' | 'failed'
@@ -62,62 +51,18 @@ export interface BuiltinLoadContext {
   progress(update: BuiltinLoadProgress): void
 }
 
-/**
- * Heavy content a builtin reads on a log (machine images). A provider returns a list in the order
- * it wants it fetched: a working set first (`priority: 'high'`, single pages with `closure: false`),
- * whole trees after it, or nothing more, leaving the rest to on-demand fetches.
- */
-export interface BuiltinContent {
-  /** CAS hash (64 hex) of a node. */
-  readonly root: string
-  readonly label: string
-  /** `true` (default): the node and everything it links; `false`: the node alone (a page of a working set). */
-  readonly closure?: boolean
-  /** `high`: fetched without waiting for an idle moment. Default: the prefetch's priority. */
-  readonly priority?: 'high' | 'low'
-  /** Expected size in bytes, when known (progress shows "34 of 52 MB"). */
-  readonly bytes?: number
-}
-
-/** A topic whose programs use a builtin, as a session sees it now. */
-export interface BuiltinTopicUse {
-  readonly domain: string
-  readonly topic: string
-  /** The topic's current state. */
-  readonly state: unknown
-  /**
-   * Sessions this device ran on the topic recently: the `session` named by commands it authored on
-   * the topic in the recent-use window (empty when its commands name none).
-   */
-  readonly ranSessions: readonly string[]
-}
-
-/**
- * A log this device will execute a builtin on soon (see `docs/PERFORMANCE.md`, "Lazy builtins"):
- * the topics whose programs use it.
- */
-export interface BuiltinUse {
-  readonly logId: string
-  readonly topics: readonly BuiltinTopicUse[]
-}
-
 export interface BuiltinProvider<B extends ProvidedBuiltin = ProvidedBuiltin> {
   readonly builtin: B
   /** The pinned builtin id this provider supplies (a program pinned to another id is not served). */
   readonly id: string
-  /** For people: "SQLite", "Linux machine". */
+  /** For people: "SQLite". */
   readonly label: string
   /** Expected download size in bytes, when known. */
   readonly sizeHint?: number
   load(context: BuiltinLoadContext): Promise<ProvidedDrivers[B]>
-  /** Heavy content to prefetch for a log in recent use of this builtin. */
-  content?(use: BuiltinUse): readonly BuiltinContent[]
 }
 
 export interface RuntimeLoadState {
-  /** The builtin name for its code, `content:<root>` for content. */
-  readonly key: string
-  readonly kind: 'code' | 'content'
   readonly builtin: ProvidedBuiltin
   readonly label: string
   readonly phase: RuntimeLoadPhase
@@ -127,24 +72,20 @@ export interface RuntimeLoadState {
   readonly error: string | null
 }
 
-/** A builtin's code and content together, as a UI shows it ("Loading the Linux machine (34 of 52 MB)"). */
+/** One builtin's load, as a UI shows it ("Loading SQLite (1 of 2 MB)"). */
 export interface BuiltinProgress {
   readonly builtin: ProvidedBuiltin
   readonly label: string
-  /** `failed` when any part failed, else the earliest unfinished phase, else `ready` (or `idle`). */
   readonly phase: RuntimeLoadPhase
   readonly loadedBytes: number
-  /** Null while any part's size is unknown. */
+  /** Null while the size is unknown. */
   readonly totalBytes: number | null
 }
-
-/** Fetches one content item (its node, and everything it links unless `closure` is false), reporting bytes as nodes arrive. */
-export type BuiltinContentFetcher = (item: BuiltinContent, onBytes: (bytes: number) => void, signal: AbortSignal) => Promise<void>
 
 export interface BuiltinRuntimeOptions {
   readonly providers?: readonly BuiltinProvider[]
   /**
-   * Prefetching (`prefetch`, `prefetchContent`): `false` turns every prefetch off; loads an
+   * Prefetching (`prefetch`): `false` turns every prefetch off; loads an
    * invocation needs still happen. Default on.
    */
   readonly prefetch?: boolean
@@ -158,8 +99,6 @@ export interface BuiltinRuntimeOptions {
 }
 
 interface Entry {
-  key: string
-  kind: 'code' | 'content'
   builtin: ProvidedBuiltin
   label: string
   phase: RuntimeLoadPhase
@@ -194,20 +133,18 @@ const BUILTIN_RUNTIME_OPTIONS = optionKeys<BuiltinRuntimeOptions>()(['providers'
 
 /**
  * A device's heavy builtins: providers, load state and progress. One runtime can serve every
- * session on a device (a page's worker): content is deduplicated by root across logs.
+ * session on a device (a page's worker).
  */
 export class BuiltinRuntime {
   readonly #providers = new Map<ProvidedBuiltin, BuiltinProvider>()
   readonly #drivers = new Map<ProvidedBuiltin, unknown>()
-  readonly #entries = new Map<string, Entry>()
+  readonly #entries = new Map<ProvidedBuiltin, Entry>()
   readonly #listeners = new Set<(states: readonly RuntimeLoadState[]) => void>()
   readonly #useListeners = new Set<(builtin: ProvidedBuiltin, logId: string | null) => void>()
   readonly #used = new Map<string, Set<ProvidedBuiltin>>()
   readonly #prefetchEnabled: boolean
   readonly #saveData: () => boolean
   readonly #schedule: (work: () => void) => void
-  /** Content prefetches run one at a time, after one another. */
-  #contentQueue: Promise<void> = Promise.resolve()
   #closed = false
 
   constructor(options: BuiltinRuntimeOptions = {}) {
@@ -216,7 +153,7 @@ export class BuiltinRuntime {
       if (this.#providers.has(provider.builtin)) throw new Error(`BUILTIN_PROVIDER_DUPLICATE:${provider.builtin}`)
       this.#providers.set(provider.builtin, provider)
       this.#entries.set(provider.builtin, {
-        key: provider.builtin, kind: 'code', builtin: provider.builtin, label: provider.label, phase: 'idle',
+        builtin: provider.builtin, label: provider.label, phase: 'idle',
         loadedBytes: 0, totalBytes: provider.sizeHint ?? null, reason: null, error: null, flight: null, controller: null, demanded: false,
       })
     }
@@ -322,58 +259,6 @@ export class BuiltinRuntime {
     }
   }
 
-  /**
-   * Prefetch heavy content of a builtin (machine images), one item at a time in the order given,
-   * deduplicated by hash across every log this runtime serves. Skipped like `prefetch`.
-   */
-  prefetchContent(builtin: ProvidedBuiltin, items: readonly BuiltinContent[], fetch: BuiltinContentFetcher, options: {
-    readonly reason?: Exclude<RuntimeLoadReason, 'required'>
-    /** `high`: start without waiting for an idle moment (content this device runs next). */
-    readonly priority?: 'high' | 'low'
-  } = {}): void {
-    const reason = options.reason ?? 'recent'
-    if (!this.prefetching) return
-    for (const item of items) {
-      const key = `content:${item.root}`
-      const known = this.#entries.get(key)
-      if (known !== undefined && (known.phase === 'ready' || known.flight !== null || known.phase === 'idle')) continue
-      const entry: Entry = known ?? {
-        key, kind: 'content', builtin, label: item.label, phase: 'idle', loadedBytes: 0, totalBytes: item.bytes ?? null,
-        reason, error: null, flight: null, controller: null, demanded: false,
-      }
-      entry.phase = 'idle'
-      entry.reason = reason
-      entry.error = null
-      this.#entries.set(key, entry)
-      const run = async (): Promise<void> => {
-        if (!this.prefetching) { this.#entries.delete(key); this.#emit(); return }
-        const controller = new AbortController()
-        entry.controller = controller
-        entry.phase = 'fetching'
-        entry.loadedBytes = 0
-        this.#emit()
-        try {
-          await fetch(item, bytes => { entry.loadedBytes += bytes; this.#emit() }, controller.signal)
-          entry.phase = 'ready'
-          entry.totalBytes = entry.loadedBytes
-        } catch (error) {
-          entry.phase = 'failed'
-          entry.error = controller.signal.aborted ? 'aborted' : errorText(error)
-        } finally {
-          entry.controller = null
-          entry.flight = null
-          this.#emit()
-        }
-      }
-      const priority = item.priority ?? options.priority ?? 'low'
-      const start = (go: () => void): void => { if (priority === 'high') go(); else this.#schedule(go) }
-      const flight = this.#contentQueue.then(() => new Promise<void>(resolve => start(() => { void run().then(resolve, resolve) })))
-      entry.flight = flight
-      this.#contentQueue = flight
-    }
-    this.#emit()
-  }
-
   /** Cancel prefetches in progress (an invocation's own load keeps going). */
   abortPrefetches(): void {
     for (const entry of this.#entries.values()) {
@@ -403,26 +288,21 @@ export class BuiltinRuntime {
     return () => { this.#useListeners.delete(listener) }
   }
 
-  /** Every builtin's code and every content prefetch, as a UI shows them. */
+  /** Every builtin's load, as a UI shows them. */
   state(): readonly RuntimeLoadState[] {
     return [...this.#entries.values()].map(e => Object.freeze({
-      key: e.key, kind: e.kind, builtin: e.builtin, label: e.label, phase: e.phase,
+      builtin: e.builtin, label: e.label, phase: e.phase,
       loadedBytes: e.loadedBytes, totalBytes: e.totalBytes, reason: e.reason, error: e.error,
     }))
   }
 
-  /** One builtin's code and content together. */
+  /** One builtin's load. */
   progress(builtin: ProvidedBuiltin): BuiltinProgress {
-    const parts = [...this.#entries.values()].filter(e => e.builtin === builtin)
-    const label = this.#providers.get(builtin)?.label ?? builtin
-    const order: readonly RuntimeLoadPhase[] = ['fetching', 'compiling', 'idle']
-    const phase: RuntimeLoadPhase = parts.length === 0 ? 'idle'
-      : parts.some(p => p.phase === 'failed') ? 'failed'
-      : order.find(o => parts.some(p => p.phase === o && (o !== 'idle' || p.kind === 'content' || p.flight !== null))) ??
-        (parts.every(p => p.phase === 'ready') ? 'ready' : parts.some(p => p.phase === 'ready') ? 'ready' : 'idle')
-    const loadedBytes = parts.reduce((n, p) => n + p.loadedBytes, 0)
-    const totalBytes = parts.some(p => p.totalBytes === null) ? null : parts.reduce((n, p) => n + (p.totalBytes ?? 0), 0)
-    return { builtin, label, phase, loadedBytes, totalBytes }
+    const entry = this.#entries.get(builtin)
+    return {
+      builtin, label: this.#providers.get(builtin)?.label ?? builtin, phase: entry?.phase ?? 'idle',
+      loadedBytes: entry?.loadedBytes ?? 0, totalBytes: entry === undefined ? 0 : entry.totalBytes,
+    }
   }
 
   /** Called with the full state on every change; returns the unsubscribe function. */

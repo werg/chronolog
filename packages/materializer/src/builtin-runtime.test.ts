@@ -1,22 +1,23 @@
 import { describe, expect, it } from 'vitest'
-import { BuiltinRuntime, type BuiltinContent, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
+import type { SqliteBuiltinDriver } from './quickjs-sandbox.js'
+import { BuiltinRuntime, type BuiltinProvider } from './builtin-runtime.js'
 
-const ID = 'machine@test'
+const ID = 'sqlite@test'
 
-function provider(behaviour: { fail?: number; delayMs?: number } = {}): { provider: BuiltinProvider<'chronolog:machine'>; loads: () => number } {
+function provider(behaviour: { fail?: number; delayMs?: number } = {}): { provider: BuiltinProvider<'chronolog:sqlite'>; loads: () => number } {
   let loads = 0
   let fail = behaviour.fail ?? 0
   return {
     loads: () => loads,
     provider: {
-      builtin: 'chronolog:machine', id: ID, label: 'Linux machine', sizeHint: 100,
+      builtin: 'chronolog:sqlite', id: ID, label: 'SQLite', sizeHint: 100,
       async load(context) {
         loads++
         context.progress({ phase: 'fetching', loadedBytes: 40, totalBytes: 100 })
         if (behaviour.delayMs !== undefined) await new Promise(resolve => setTimeout(resolve, behaviour.delayMs))
         context.progress({ phase: 'compiling', loadedBytes: 100 })
         if (fail-- > 0) throw new Error('OFFLINE')
-        return { builtinId: ID } satisfies MachineBuiltinDriver
+        return { builtinId: ID } as SqliteBuiltinDriver
       },
     },
   }
@@ -28,48 +29,27 @@ describe('BuiltinRuntime', () => {
     const runtime = new BuiltinRuntime({ providers: [p] })
     const phases: string[] = []
     runtime.subscribe(states => { phases.push(states[0]!.phase) })
-    const [a, b] = await Promise.all([runtime.load('chronolog:machine'), runtime.load('chronolog:machine')])
+    const [a, b] = await Promise.all([runtime.load('chronolog:sqlite'), runtime.load('chronolog:sqlite')])
     expect(a).toBe(b)
     expect(loads()).toBe(1)
-    expect(runtime.ready('chronolog:machine')).toBe(a)
+    expect(runtime.ready('chronolog:sqlite')).toBe(a)
     expect(phases).toEqual(expect.arrayContaining(['fetching', 'compiling', 'ready']))
-    expect(runtime.progress('chronolog:machine')).toEqual({ builtin: 'chronolog:machine', label: 'Linux machine', phase: 'ready', loadedBytes: 100, totalBytes: 100 })
-    await runtime.load('chronolog:machine')
+    expect(runtime.progress('chronolog:sqlite')).toEqual({ builtin: 'chronolog:sqlite', label: 'SQLite', phase: 'ready', loadedBytes: 100, totalBytes: 100 })
+    await runtime.load('chronolog:sqlite')
     expect(loads()).toBe(1)
   })
 
   it('reports a failed load and tries again on the next request', async () => {
     const { provider: p, loads } = provider({ fail: 1 })
     const runtime = new BuiltinRuntime({ providers: [p] })
-    await expect(runtime.load('chronolog:machine')).rejects.toThrow('OFFLINE')
+    await expect(runtime.load('chronolog:sqlite')).rejects.toThrow('OFFLINE')
     expect(runtime.state()[0]).toMatchObject({ phase: 'failed', error: 'OFFLINE' })
-    await expect(runtime.load('chronolog:machine')).resolves.toEqual({ builtinId: ID })
+    await expect(runtime.load('chronolog:sqlite')).resolves.toEqual({ builtinId: ID })
     expect(loads()).toBe(2)
   })
 
   it('refuses a driver for another builtin id', async () => {
-    const runtime = new BuiltinRuntime({ providers: [{ builtin: 'chronolog:machine', id: ID, label: 'm', load: async () => ({ builtinId: 'other' }) }] })
-    await expect(runtime.load('chronolog:machine')).rejects.toThrow('BUILTIN_PROVIDER_ID_MISMATCH')
+    const runtime = new BuiltinRuntime({ providers: [{ builtin: 'chronolog:sqlite', id: ID, label: 'm', load: async () => ({ builtinId: 'other' }) as SqliteBuiltinDriver }] })
+    await expect(runtime.load('chronolog:sqlite')).rejects.toThrow('BUILTIN_PROVIDER_ID_MISMATCH')
   })
-
-  it('fetches content in order, high priority first without waiting, deduplicated by hash across logs', async () => {
-    const fetched: string[] = []
-    const queued: (() => void)[] = []
-    const runtime = new BuiltinRuntime({ schedule: work => { queued.push(work) } })
-    const fetch = async (item: BuiltinContent, onBytes: (n: number) => void) => { fetched.push(item.root); onBytes(10) }
-    const hot = { root: '11'.repeat(32), label: 'hot', closure: false, priority: 'high' as const }
-    const image = { root: '22'.repeat(32), label: 'image' }
-    runtime.prefetchContent('chronolog:machine', [hot, image], fetch)
-    // A second log naming the same image adds nothing
-    runtime.prefetchContent('chronolog:machine', [image], fetch)
-    await new Promise(resolve => setTimeout(resolve, 0))
-    expect(fetched).toEqual([hot.root])
-    while (queued.length > 0) { queued.shift()!(); await new Promise(resolve => setTimeout(resolve, 0)) }
-    expect(fetched).toEqual([hot.root, image.root])
-    expect(runtime.progress('chronolog:machine')).toMatchObject({ phase: 'ready', loadedBytes: 20, totalBytes: 20 })
-    runtime.prefetchContent('chronolog:machine', [image], fetch)
-    await new Promise(resolve => setTimeout(resolve, 0))
-    expect(fetched).toEqual([hot.root, image.root])
-  })
-
 })

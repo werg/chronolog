@@ -2,8 +2,8 @@ import { written } from './entries.fixture.js'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
-  MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox,
-  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putMachineDescriptor, putWasiProcV3Descriptor,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, QuickJsSandbox,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putHostDescriptor, putWasiProcV3Descriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, readBlobDag, type BytesStore } from '@chronolog/records'
 import * as persistence from './log-session-persistence.js'
@@ -42,7 +42,7 @@ export default {
 };
 `
 
-const MACHINE_REDUCER = `
+const HOST_REDUCER = `
 import { derive } from 'chronolog:derive';
 export default {
   reduce(state, tx, ctx) {
@@ -207,13 +207,12 @@ describe('lazy against eager replicas', () => {
     // The owner's device answers its first derivation falsely and claims that answer
     vi.spyOn(lying, 'invoke').mockImplementation(async input =>
       input.method === 'derive' && ++derives === 1 ? { ok: true, value: { output: 99, reads: {} } } : honest(input))
-    const { app, open } = await pageLog(context, MACHINE_REDUCER, async a => putMachineDescriptor(a.cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
-      emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
+    const { app, open } = await pageLog(context, HOST_REDUCER, async a => putHostDescriptor(a.cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
       host: { module: casRef(await a.cas.put(utf8(`export default {
         derive({ inputs }) { return { output: inputs.n, reads: {} }; },
         query() { return true; }
-      };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+      };`), [], 'public')), imports: {} }, maxFuel: 1_000_000,
     }), lying)
     for (const n of [1, 2]) {
       expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
@@ -251,13 +250,12 @@ describe('lazy against eager replicas', () => {
     // The owner's device answers its first derivation falsely and claims that answer
     vi.spyOn(lying, 'invoke').mockImplementation(async input =>
       input.method === 'derive' && ++derives === 1 ? { ok: true, value: { output: 99, reads: {} } } : honest(input))
-    const { app, open } = await pageLog(context, MACHINE_REDUCER, async a => putMachineDescriptor(a.cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
-      emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
+    const { app, open } = await pageLog(context, HOST_REDUCER, async a => putHostDescriptor(a.cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
       host: { module: casRef(await a.cas.put(utf8(`export default {
         derive({ inputs }) { return { output: inputs.n, reads: {} }; },
         query() { return true; }
-      };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+      };`), [], 'public')), imports: {} }, maxFuel: 1_000_000,
     }), lying)
     for (const n of [1, 2]) {
       expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
@@ -609,13 +607,12 @@ describe('lazy against eager replicas', () => {
     let derives = 0
     vi.spyOn(lying, 'invoke').mockImplementation(async input =>
       input.method === 'derive' && ++derives === 1 ? { ok: true, value: { output: 99, reads: {} } } : honest(input))
-    const { app, open } = await pageLog(context, MACHINE_REDUCER, async a => putMachineDescriptor(a.cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
-      emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
+    const { app, open } = await pageLog(context, HOST_REDUCER, async a => putHostDescriptor(a.cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
       host: { module: casRef(await a.cas.put(utf8(`export default {
         derive({ inputs }) { return { output: inputs.n, reads: {} }; },
         query() { return true; }
-      };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+      };`), [], 'public')), imports: {} }, maxFuel: 1_000_000,
     }), lying)
     const ids: string[] = []
     for (const n of [1, 2]) {

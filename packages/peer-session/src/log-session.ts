@@ -93,7 +93,7 @@ import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
-import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type UsageVector, type AuthorityOracle, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
+import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type UsageVector, type AuthorityOracle, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type VerifierJetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { casRef, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
@@ -1049,7 +1049,7 @@ export class LogSession {
   #derivations: DerivationModule | null = null
 
   // The first missing execution result can bring its siblings with it. Bound this
-  // index to recent public evidence and never traverse machine-memory trees.
+  // index to recent public evidence and never traverse process-memory trees.
   readonly #claimGroups = new Map<string, readonly string[]>()
 
   /** `sealed`: of a private `domain`, where claimers say that copies lie. */
@@ -7499,14 +7499,14 @@ export class LogSession {
   #verifierRuntime: SessionFinality | null = null
 
   /** The registry finality verifier jets are asked from first (`LogSessionOptions.finalityJets`). */
-  readonly #finalityJets: JetRegistry | null | undefined
+  readonly #finalityJets: VerifierJetRegistry | null | undefined
 
   /**
    * The finality runtime's own standard verifier jets: their hits, audits and divergences (null
    * before its first decision, or with `finalityJets: null`). They answer from a registry of their
    * own, never the shared one.
    */
-  finalityJetDiagnostics(): ReturnType<JetRegistry['diagnostics']> | null {
+  finalityJetDiagnostics(): ReturnType<VerifierJetRegistry['diagnostics']> | null {
     return this.#verifierRuntime?.runtime.standardJets?.diagnostics() ?? null
   }
 

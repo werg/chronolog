@@ -196,16 +196,6 @@ function addHexIdInto(acc: Uint8Array, accOff: number, hexId: string): void {
   }
 }
 
-/** Order-independent 16-byte fingerprint of `items` (see "Range fingerprints" above). */
-export function computeNegentropyFingerprint(items: readonly NegentropyItem[]): string {
-  FP_SCRATCH.fill(0, 0, 32)
-  for (let idx = 0; idx < items.length; idx++) {
-    assertNegentropyItem(items[idx]!)
-    addHexIdInto(FP_SCRATCH, 0, items[idx]!.id)
-  }
-  return finishFingerprint(items.length)
-}
-
 function lowerBoundFrom(
   sorted: readonly NegentropyItem[],
   from: number,

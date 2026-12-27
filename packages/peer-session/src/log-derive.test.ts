@@ -1,8 +1,7 @@
-import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex } from '@chronolog/canonical'
 import {
-  MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor, QuickJsSandbox,
+  HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor, QuickJsSandbox,
   type ReducerInvocationInput, type ReducerSandbox,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
@@ -10,8 +9,6 @@ import { createLog, createLogIdentity, LogSession } from './log-session.js'
 import { LogService } from './log-service-runtime.js'
 import { admitAs } from './datalog-authority.js'
 import type { DerivePolicy } from '@chronolog/materializer/derivation-table'
-
-const EMULATOR = new Uint8Array(readFileSync(new URL('../../materializer/assets/machine/riscv-reactor.wasm', import.meta.url)))
 
 /** The descriptor's host: a "run" adds its input to what the `kv` topic holds, and says what it read. */
 const HOST = `
@@ -57,12 +54,11 @@ describe('chronolog:derive in a log session', () => {
     const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
     const quickjs = new QuickJsSandbox()
     try {
-      const emulator = await cas.put(EMULATOR, [], 'public')
       const pkg = async (name: string, source: string, builtins: readonly ChronologBuiltinName[]) =>
         (await putPackageDag(cas, { name, version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins }, 'public')).ref
-      const descriptor = await putMachineDescriptor(cas, {
-        format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
-        host: { module: await pkg('test/host', HOST, ['chronolog:machine']), imports: {} }, maxRamBytes: 1 << 20, maxFuel: 1_000_000,
+      const descriptor = await putHostDescriptor(cas, {
+        format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
+        host: { module: await pkg('test/host', HOST, []), imports: {} }, maxFuel: 1_000_000,
       })
 
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })

@@ -18,6 +18,5 @@ export { loadedTopic, residentValue, TopicPage, TopicPageMiss, TopicState } from
 export { lazyRecord, readSoFar, topicSource, topicView, withEntry, type TopicSource } from './topic-view.js'
 export * from './compute-pool.js'
 export * from './compute-tasks.js'
-export * from './worker-jets.js'
 export { isPath, isSelfSource, isZkShownProof, MAX_SHOWN, MAX_SHOWN_BYTES, MAX_SHOWN_ROWS, namesTwice, readShown, shownFits, shownPart, shownSigners, type EarlyWord, type Given, type GivenRow, type GivenZk, type HeldRoot, type SeatOpened, type SelfSource, type SignInClaim, type ShownRow, type ShownRows, type SourceOf, type ZkShownProof } from './shown.js'
 export { ACK_OUTBOX, APPLY_OUTBOX, decodeOutboxHead, encodeOutboxHead, MAX_OUTBOX_DELIVER_BATCH, MAX_OUTBOX_PER_PART, OUTBOX_NO_END, outboxReceiverKey, outboxSenderAllowed, parseOutboxReceiverKey, type OutboxEmission, type OutboxRow, type OutboxTarget } from './outbox.js'

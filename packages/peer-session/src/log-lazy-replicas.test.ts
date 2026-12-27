@@ -6,7 +6,7 @@
 // checkpoint carries content by reference, and concurrent reads of one node fetch it once. Every
 // replica, lazy or executing, retained or reopened, ends in the same state.
 import { utf8 } from '@chronolog/canonical'
-import { MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox, putMachineDescriptor } from '@chronolog/materializer'
+import { HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, QuickJsSandbox, putHostDescriptor } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import type * as ClaimsNeeded from './claims-needed.js'
@@ -92,13 +92,12 @@ async function page(context: TestContext, claims = false) {
     return identity
   }
   const a = await device(owner, { policy: { mode: 'execute' } })
-  const descriptor = await putMachineDescriptor(a.cas, {
-    format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
-    emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
+  const descriptor = await putHostDescriptor(a.cas, {
+    format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
     host: { module: casRef(await a.cas.put(utf8(`export default {
       derive({ inputs }) { return { output: inputs.prev * 10 + inputs.n, reads: {} }; },
       query() { return true; }
-    };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
+    };`), [], 'public')), imports: {} }, maxFuel: 1_000_000,
   })
   const reducer = await putPackageDag(a.cas, { name: 'test/lazy', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' },
     files: { 'index.mjs': REDUCER }, builtins: ['chronolog:derive'] }, 'public')

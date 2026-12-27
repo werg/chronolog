@@ -17,7 +17,7 @@
  * costs no call.
  *
  * ## Fast paths
- * The runtime asks the kernel `JetRegistry` for the program's jet by program hash and
+ * The runtime asks the kernel `VerifierJetRegistry` for the program's jet by program hash and
  * `finality-verifier-v1`. A registered, unquarantined jet answers; otherwise the pinned program runs
  * in the strict sandbox profile (`pinned-wasm.ts`: no floats, no imports, fuel and memory bounds).
  * The program's bytes load and its module compiles (`WebAssembly.compile`, once per process) as
@@ -35,12 +35,11 @@
  * decides nothing for that item.
  */
 import { bytesToHex, perfCount, sha256Sync, type PrincipalId } from '@chronolog/canonical'
-import { getDefaultJetRegistry, JetRegistry, ZERO_USAGE, type ChronologJet, type ExecutionProfileId, type JetOutcome } from '@chronolog/kernel'
+import { getDefaultVerifierJetRegistry, VerifierJetRegistry, type VerifierJetImplementation } from '@chronolog/kernel'
 import { cachedPinnedWasm, callPinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { decodeVerifierOutput, encodeVerifierCall, encodeVerifierOutput, type VerifierDecision, type VerifierHeldFact } from './finality-call.js'
 import { programRef } from './program-bodies.js'
 
-export const FINALITY_PROFILE: ExecutionProfileId = 'finality-verifier-v1'
 /** The most bytes one evidence item may carry (a vote that lists the most it may fits). */
 export const MAX_EVIDENCE_BYTES = 192 * 1024
 /** A verifier program's linear memory cap. */
@@ -87,21 +86,20 @@ export interface VerifierJetResult<S = unknown> {
   readonly instructions?: number
 }
 
-export type VerifierJet<S = unknown, E = unknown, C = unknown> = ChronologJet<VerifierJetCall<S, E, C>, undefined, VerifierJetResult<S>>
+export type VerifierJet<S = unknown, E = unknown, C = unknown> = VerifierJetImplementation<VerifierJetCall<S, E, C>, VerifierJetResult<S>>
 
 /** The program hash a program's jets are registered under (the hex of its ref). */
 export function programHashOf(ref: string): string {
   return ref.replace(/^cas:sha256-/u, '')
 }
 
-/** Wrap `invoke` as a `JetOutcome` jet for `program` (abi `host-js`, profile `finality-verifier-v1`). */
+/** Wrap `invoke` as a jet for `program`. */
 export function verifierJet<S, E, C>(program: VerifierProgram<S, E, C>, jetId: string, invoke: (call: VerifierJetCall<S, E, C>) => VerifierJetResult<S>): VerifierJet<S, E, C> {
   return {
     jetId,
     version: '1',
     programHash: programHashOf(program.ref),
-    profileId: FINALITY_PROFILE,
-    invoke: (call): JetOutcome<VerifierJetResult<S>> => ({ value: invoke(call), usage: ZERO_USAGE, maxCallDepth: 0 }),
+    invoke,
   }
 }
 
@@ -221,7 +219,7 @@ interface DomainEntry {
 
 export interface FinalityRuntimeOptions {
   /** The registry to ask for jets first (default: the process default; null: no jets at all). */
-  readonly jets?: JetRegistry | null
+  readonly jets?: VerifierJetRegistry | null
   /**
    * Jets standard programs bring: they answer for a program `jets` has none for, from a registry
    * this runtime owns. They are never registered into `jets`, which other sessions share.
@@ -270,9 +268,9 @@ const emptyRecord = (domain: string): DomainDecisionRecord => ({ domain, segment
  */
 export class FinalityRuntime {
   readonly #domains = new Map<string, DomainEntry>()
-  readonly #jets: JetRegistry | null
+  readonly #jets: VerifierJetRegistry | null
   /** This runtime's own registry of the standard jets (null: `jets: null`, or none given). */
-  readonly #standard: JetRegistry | null
+  readonly #standard: VerifierJetRegistry | null
   readonly #options: FinalityRuntimeOptions
   readonly #reports: FinalityVerifierReport[] = []
   /** Domains waiting on a program's compile, notified once when it is ready. */
@@ -280,26 +278,27 @@ export class FinalityRuntime {
 
   constructor(options: FinalityRuntimeOptions = {}) {
     this.#options = options
-    this.#jets = options.jets === undefined ? getDefaultJetRegistry() : options.jets
+    this.#jets = options.jets === undefined ? getDefaultVerifierJetRegistry() : options.jets
     // Seeded here, once: what a shared registry lists never depends on whether this session decided.
     // It audits at the configured registry's rate and reports divergences to its hook, as the
     // standard jets did when they were registered there.
     const configured = this.#jets
     const standardJets = options.jets === null ? [] : options.standardJets ?? []
-    const owned = standardJets.length === 0 ? null : new JetRegistry({
+    const owned = standardJets.length === 0 ? null : new VerifierJetRegistry({
       auditSampleRate: configured?.auditSampleRate ?? 0,
       ...(configured === null ? {} : { onDivergence: record => configured.notifyDivergence(record) }),
     })
-    // The first jet given for a program and profile is the one kept
-    for (const jet of standardJets) if (!owned!.list().some(j => j.programHash === jet.programHash && j.profileId === jet.profileId)) owned!.register(jet)
+    // The first jet given for a program is the one kept
+    const given = new Set<string>()
+    for (const jet of standardJets) if (!given.has(jet.programHash) && given.add(jet.programHash)) owned!.register(jet)
     this.#standard = owned
   }
 
   /** The registry asked first (null: none configured; the standard jets may still answer). */
-  get jets(): JetRegistry | null { return this.#jets }
+  get jets(): VerifierJetRegistry | null { return this.#jets }
 
   /** This runtime's own registry of the standard jets: their hits, audits and divergences. */
-  get standardJets(): JetRegistry | null { return this.#standard }
+  get standardJets(): VerifierJetRegistry | null { return this.#standard }
 
   /** Reports of dropped and undecided calls, oldest first (bounded). */
   reports(): readonly FinalityVerifierReport[] { return this.#reports.slice() }
@@ -443,9 +442,9 @@ export class FinalityRuntime {
       // otherwise a registered, unquarantined jet answers with zero Wasm fetch/compile overhead.
       if (program !== null) {
         const hash = programHashOf(program.ref)
-        const configuredJet = this.#jets?.resolve(hash, { profileId: FINALITY_PROFILE }) ?? null
+        const configuredJet = this.#jets?.resolve(hash) ?? null
         const activeRegistry = configuredJet !== null ? this.#jets : this.#standard
-        const hasJet = configuredJet !== null || (this.#standard?.resolve(hash, { profileId: FINALITY_PROFILE }) ?? null) !== null
+        const hasJet = configuredJet !== null || (this.#standard?.resolve(hash) ?? null) !== null
         if (!hasJet || (activeRegistry?.auditSampleRate ?? 0) > 0) {
           void prepareProgram(program, this.#options.programBytes?.get(program.ref)).catch(() => undefined)
         }
@@ -504,9 +503,9 @@ export class FinalityRuntime {
     const sampleKey = `${domain}|${inst.from}|${inst.bindingRef}|${inst.calls++}`
     // The configured registry first (its own jet for a program wins), then the standard jets
     const hash = programHashOf(program.ref)
-    const fromConfigured = this.#jets?.resolve(hash, { profileId: FINALITY_PROFILE }) as VerifierJet | null | undefined ?? null
+    const fromConfigured = this.#jets?.resolve(hash) as VerifierJet | null | undefined ?? null
     const jets = fromConfigured !== null ? this.#jets : this.#standard
-    const jet = fromConfigured ?? (this.#standard?.resolve(hash, { profileId: FINALITY_PROFILE }) as VerifierJet | null | undefined ?? null)
+    const jet = fromConfigured ?? (this.#standard?.resolve(hash) as VerifierJet | null | undefined ?? null)
     const encodeInput = (state: Uint8Array) => encodeVerifierCall({ state, evidence, decide: call.decide, context: call.context, ceiling: call.ceiling, held: call.held, proposal: call.proposal })
     let result: { state: StateCell<unknown>; decision: VerifierDecision | null; instructions: number; undo: (() => void) | null }
     if (jet !== null) {
@@ -515,9 +514,8 @@ export class FinalityRuntime {
       const audit = jets!.shouldAudit(sampleKey) && cachedPinnedWasm(program.ref, PINNED_OPTIONS) !== undefined
       const before = audit ? encodeInput(stateBytes(program, inst.state)) : null
       const obj = inst.state.obj ?? program.decodeState(inst.state.bytes!)
-      const out = jet.invoke({ state: obj, evidence: call.evidence, decide: call.decide, context: call.contextObj, ceiling: call.ceiling, held: call.held, proposal: call.proposal }, undefined)
-      if (out instanceof Promise) throw new Error('FINALITY_JET_ASYNC: a verifier jet answers synchronously')
-      const value = out.value
+      const value = jet.invoke({ state: obj, evidence: call.evidence, decide: call.decide, context: call.contextObj, ceiling: call.ceiling, held: call.held, proposal: call.proposal })
+      if (value instanceof Promise) throw new Error('FINALITY_JET_ASYNC: a verifier jet answers synchronously')
       result = { state: { obj: value.state, bytes: null }, decision: value.decision, instructions: value.instructions ?? 0, undo: value.undo }
       if (audit) {
         jets!.recordAudit()

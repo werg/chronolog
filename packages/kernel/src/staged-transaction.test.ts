@@ -101,7 +101,7 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
             expectedCheckpointRoot: 'e'.repeat(64),
             inputCursor: 100,
             consumedStepId: ctx.request.id,
-            kind: 'machine-snapshot',
+            kind: 'interpreter',
             wakeAtMs: 5000,
           },
         }

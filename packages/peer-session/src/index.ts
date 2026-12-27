@@ -1,9 +1,9 @@
 // Heavy builtins load lazily: providers, the device runtime, their state and progress
 export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'
-export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
+export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin } from '@chronolog/materializer/builtin-runtime'
 export {
-  detectHostJetAbi, getDefaultJetRegistry, JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, setDefaultJetRegistry,
-  type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryDiagnostics, type JetRegistryOptions, type QuarantinedJetInfo,
+  getDefaultVerifierJetRegistry, VerifierJetRegistry, setDefaultVerifierJetRegistry,
+  type JetDivergenceRecord, type VerifierJetRegistryDiagnostics, type VerifierJetRegistryOptions,
 } from '@chronolog/kernel'
 export * from './definition.js'
 export * from '@chronolog/authority'
@@ -218,18 +218,6 @@ export type { HeaderCheck, SequenceConflict, SequenceWait } from './sequence-run
 import type { checkSequenceHeader as checkHeader } from './sequence-runtime.js'
 /** Whether a proof certifies a batch's header, from these bytes alone (docs/SOVEREIGN_DOMAINS.md §7). */
 export const checkSequenceHeader = async (...args: Parameters<typeof checkHeader>): ReturnType<typeof checkHeader> => (await import('./sequence-runtime.js')).checkSequenceHeader(...args)
-export {
-  DEFAULT_MAX_ZK_PROOF_BYTES, DEFAULT_OPTIMISTIC_TIMING, MAX_ZK_PROOF_BYTES, OPTIMISTIC_FINALITY_PROFILE, PQ_STARK_PROOF_SYSTEMS, ZK_VALIDITY_FINALITY_PROFILE,
-  OptimisticFinalityVerifier, ZkValidityFinalityVerifier, isOptimisticPolicy, isSovereignFinalityPolicy, isZkValidityPolicy,
-  optimisticAssertionDigest, optimisticDisputeMessage, optimisticGenesisHead, optimisticPolicy, optimisticPolicyProblem, optimisticProposers,
-  resolveZkValidityRegistryEntry, signOptimisticAssertion, signOptimisticDispute, sovereignFinalityBinding, sovereignFinalityPolicyProblem,
-  verifyOptimisticAssertion, verifyOptimisticDispute, zkValidityPolicy, zkValidityPolicyProblem, zkValidityPublicInputsCommitment,
-  type OptimisticAssertion, type OptimisticAssertionBody, type OptimisticDispute, type OptimisticDisputeBody, type OptimisticFaultKind,
-  type OptimisticFinalitySnapshot, type OptimisticPolicy, type OptimisticPolicyOptions, type PqStarkProofSystem,
-  type SovereignFinalityBinding, type SovereignFinalityPolicy, type SovereignMember,
-  type ZkStarkProofChecker, type ZkValidityFinalitySnapshot, type ZkValidityPolicy, type ZkValidityPolicyOptions,
-  type ZkValidityProof, type ZkValidityPublicInputs,
-} from './finality-sovereign.js'
 export {
   BACKUP_RESTORE_EQUIVOCATION_WARNING, IndexedDbStepJournal, MemoryStrictStepJournal, SeatKeyVault, StrictIndexedDbBytesStore, StrictMemoryBytesStore,
   acquireSingleTabSeatLock, checkPersistentSeatStorage, createMemorySeatLockProvider, seatLockName,

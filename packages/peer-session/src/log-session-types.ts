@@ -10,7 +10,7 @@ import type { CommitteeKind } from './sequence-member.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations/clean-fork'
-import type { ComputeRunner, DomainFoldEngine, GuestLimits, JetRegistry } from '@chronolog/kernel'
+import type { ComputeRunner, DomainFoldEngine, GuestLimits, VerifierJetRegistry } from '@chronolog/kernel'
 import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, EntryStatement, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { NegentropyMessage } from '@chronolog/kernel/negentropy'
 import type { KeptEntry } from './entry-log.js'
@@ -358,8 +358,8 @@ export interface BootResponse {
   readonly groupEpochs: Readonly<Record<string, string>>
   readonly lockboxes: readonly GroupLockbox[]
   /**
-   * Heavy builtins the hosting service expects this log's page to use (`chronolog:sqlite`,
-   * `chronolog:machine`): the client prefetches their code at low priority (`BuiltinRuntime`).
+   * Heavy builtins the hosting service expects this log's page to use (`chronolog:sqlite`):
+   * the client prefetches their code at low priority (`BuiltinRuntime`).
    * A hint, never a grant: what programs may use is what their bindings say.
    */
   readonly prefetch?: readonly string[]
@@ -977,7 +977,7 @@ export interface LogSessionOptions {
    * same without them. The standard verifiers' jets answer from the finality runtime's own registry
    * and are never registered here (`LogSession.finalityJetDiagnostics`).
    */
-  readonly finalityJets?: JetRegistry | null
+  readonly finalityJets?: VerifierJetRegistry | null
   /**
    * Run topics bound on-log (`bind` assertions) to pinned modules: the content store holding (and
    * receiving) their code, and the reducer sandbox that runs it. Without them, only `programs`

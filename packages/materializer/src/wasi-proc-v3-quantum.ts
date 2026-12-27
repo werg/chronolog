@@ -1,3 +1,4 @@
+import type { WorkingSet } from './hot-pages.js'
 import { WASM_MERKLE_CHECKPOINT_FORMAT, WASM_PROCESS_FORMAT } from './wasm-checkpoint-parts.js'
 import { pushAll } from './push-all.js'
 import type { ProcessWorkers } from './process-workers.js'
@@ -5042,23 +5043,12 @@ interface RepeatedState { readonly root: string; readonly touched: ReadonlySet<n
 const repeatedStates = new WeakMap<ContentAddressedStore, Map<string, RepeatedState>>()
 const REPEATED_REMEMBERED = 64
 
-/**
- * The 4 KiB pages of its memory a resident program's quantum touched (filled or written), between
- * the memory root it resumed from and the one it checkpointed: advice for prefetching a later resume
- * (docs/LAZY_MEMORY.md, D), in the shape of a machine's working set. Never part of the output.
- */
-export interface QuantumWorkingSet {
-  readonly from: string | null
-  readonly to: readonly string[]
-  readonly pages: readonly number[]
-}
-
 interface QuantumResult {
   readonly output: JsonValue
   readonly reads: QuantumVfsReads
   /** Why a run failed, in the engine's words: for a person reading logs, never in the output or any digest. */
   readonly diagnostic?: string
-  readonly workingSet?: QuantumWorkingSet
+  readonly workingSet?: WorkingSet
   /** The libraries it put on the drive (`BuildsAhead`). */
   readonly libraries?: readonly string[]
 }
@@ -5348,7 +5338,7 @@ interface StepProcess {
   readonly used: bigint
   readonly result: TurnResult | undefined
   readonly resumedBytes: number
-  readonly workingSet: QuantumWorkingSet | undefined
+  readonly workingSet: WorkingSet | undefined
   readonly lazy: boolean
   readonly savedImage: SavedImage | undefined
   /** The Merkle memory image in CAS that untouched pages of this instance still match. */
@@ -5664,7 +5654,7 @@ async function openProcess(context: ProcessContext, pid: number, start: ProcessS
     }
   }
 
-  let workingSet: QuantumWorkingSet | undefined
+  let workingSet: WorkingSet | undefined
   const keptImage = (): Uint8Array | undefined => snapshotOf === 'none' ? undefined : warmSnapshot
   const keptHashes = (): Uint8Array | undefined => snapshotOf === 'none' ? undefined : warmHashes
   /** Store what changed of the memory since it was last saved. */
@@ -6394,7 +6384,7 @@ async function runStep(
     }
     return res
   }
-  let workingSet: QuantumWorkingSet | undefined
+  let workingSet: WorkingSet | undefined
 
   // --- The step ---
   if (host === null) {

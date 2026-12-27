@@ -15,8 +15,6 @@
  * - **Default (`'all'`):** every topic is fast-exchanged and folded eagerly.
  */
 import { fitsTemplate } from '@chronolog/canonical'
-import type { LogEntry } from '@chronolog/kernel'
-import { commandTopics } from './log-session-derivations.js'
 
 export type TopicAffinityMode = 'all' | 'focused'
 
@@ -64,9 +62,6 @@ function validTopicName(topic: string): boolean {
 function assertTopicName(topic: string): void {
   if (!validTopicName(topic)) throw new TypeError(`TOPIC_AFFINITY_TOPIC_INVALID:${String(topic)}`)
 }
-
-/** Whether an entry carries no command at all (execution claims or previews alone). */
-export const isNotesOnly = (entry: Pick<LogEntry, 'commands' | 'takes'>): boolean => commandTopics(entry).length === 0
 
 /** Check whether any of `topics` matches a remote peer's advertised interest filter (`'*'` or topic set). */
 export function peerInterestsMatch(peerInterests: ReadonlySet<string> | '*', topics: readonly string[]): boolean {

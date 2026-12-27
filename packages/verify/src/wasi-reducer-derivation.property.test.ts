@@ -167,7 +167,7 @@ describe('Layer 3 — reducer WASI derivations', () => {
       const elsewhere = trust([claim]), moved = { ...request, context: { version: contextVersion + 1 } }
       await elsewhere.resolve(moved)
       expect(elsewhere.known(moved)?.output).toEqual(output)
-      await expect(trust([{ ...claim, runtime: 'riscv-linux-v1' }]).resolve(request)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
+      await expect(trust([{ ...claim, runtime: 'esm-quickjs' }]).resolve(request)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
     }), { numRuns: 40 })
   })
 })

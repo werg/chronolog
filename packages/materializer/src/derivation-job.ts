@@ -1,3 +1,4 @@
+import type { WorkingSet } from './hot-pages.js'
 /**
  * Derivation runs that are not reducer invocations (docs/KERNEL_WORKER.md): a `wasi-proc-v3`
  * descriptor's program, run for `DerivationTable`. A reducer host runs them where it
@@ -5,11 +6,11 @@
  * session thread); a sandbox without `runJob` runs them in process. Either way `runDerivationJob`
  * is the only executor, so output, reads, fuel and the content written are the same.
  */
-import type { ComputePriority, JetRegistry } from '@chronolog/kernel'
+import type { ComputePriority } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor } from './wasi-proc-v3.js'
-import type { QuantumObservations, QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
+import type { QuantumObservations } from './wasi-proc-v3-quantum.js'
 import type { ProcessWorkers } from './process-workers.js'
 import type { WasiProgramBuilds } from './program-builds.js'
 
@@ -23,7 +24,6 @@ export type DerivationJob =
     readonly partition: CasPartition
     readonly drvHash?: string
     readonly memoScope?: string
-    readonly auditMode?: boolean
   }
   | {
     readonly kind: 'warm-wasi-program'
@@ -43,8 +43,6 @@ export interface DerivationJobEnv {
   readonly cas: ContentAddressedStore
   /** `chronolog_proc.log_query` (a host read on a reducer worker). */
   readonly queryTopic?: ProcTopicQueryFn
-  /** Local accelerators: the session's in process; on a reducer worker, the live worker-safe ones it was sent (`worker-jets.ts`). */
-  readonly jetRegistry?: JetRegistry
   /** The asking call's priority on a pooled host (default `long`), as `DeriveScheduling`. Scheduling only. */
   readonly priority?: ComputePriority
   /** The asking call waits on this run: a pooled host never queues it (`DeriveScheduling.nested`). */
@@ -71,7 +69,7 @@ export interface DerivationJobResult {
   readonly output: JsonValue
   readonly reads?: JsonValue
   /** The pages a resident program's quantum touched (advice for a later resume, never output). */
-  readonly workingSet?: QuantumWorkingSet
+  readonly workingSet?: WorkingSet
   /** The libraries a quantum put on its drive (advice for `BuildsAhead`, never output). */
   readonly libraries?: readonly string[]
   readonly observed?: QuantumObservations
@@ -90,8 +88,6 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       context: job.context,
       partition: job.partition,
       ...(env.queryTopic === undefined ? {} : { queryTopic: env.queryTopic }),
-      ...(env.jetRegistry === undefined ? {} : { jetRegistry: env.jetRegistry }),
-      ...(job.auditMode === undefined ? {} : { auditMode: job.auditMode }),
       ...(env.programBuilds === undefined ? {} : { programBuilds: env.programBuilds }),
       ...(env.processWorkers === undefined ? {} : { workers: env.processWorkers }),
       ...(env.fetchNodes === undefined ? {} : { fetchNodes: env.fetchNodes }),

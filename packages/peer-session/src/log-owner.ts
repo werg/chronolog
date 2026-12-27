@@ -160,7 +160,7 @@ const approverPort = () => import(/*! @chronolog-lazy */ './approver-port.js')
 
 /** What a client calls of the session as it is, and what it needs for that. Whoever gives the session a method for clients too writes it here, and nowhere else. */
 const PLAIN = {
-  queryFinal: 'read', results: 'read', jetDiagnostics: 'read', keepPastCheckpoints: 'read', refusals: 'read', givenUp: 'read', leftOut: 'read', ordererToFollow: 'read',
+  queryFinal: 'read', results: 'read', keepPastCheckpoints: 'read', refusals: 'read', givenUp: 'read', leftOut: 'read', ordererToFollow: 'read',
   members: 'read', circles: 'read', openSealed: 'read', invites: 'read', releases: 'read', history: 'read', routes: 'read', approval: 'read',
   approvalObject: 'read', signersWaiting: 'read', takenOver: 'read', branchPolicies: 'read', sync: 'read', listPersistedBranches: 'read', warmCompute: 'read',
   acknowledgeRefusal: 'write', acknowledgeGivenUp: 'write', followOrderer: 'write', sealFor: 'write', join: 'write', setDisplayName: 'write', setOnline: 'write',

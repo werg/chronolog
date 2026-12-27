@@ -6,9 +6,6 @@ import { readGenesis } from './genesis-parts.js'
 
 const pad = (n: number): string => String(n).padStart(15, '0')
 
-/** Most entries one checkpoint's retention pass drops the bodies of (`#pruneHistory`). */
-export const PRUNE_BATCH_ENTRIES = 2_000
-
 /** Where a log service keeps each record in its `BytesStore`. */
 export const LogStoreKeys = {
   log: (logId: string) => `log/${logId}/`,

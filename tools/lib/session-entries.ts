@@ -108,9 +108,9 @@ export async function bundlePortableEntries(
  */
 const later = [
   {
-    // Durable storage, QuickJS, SQLite-CAS and the machine bridge
+    // Durable storage, QuickJS, SQLite-CAS and the derivations
     entries: ['index', 'browser', 'worker'],
-    inputs: /^(?:packages\/peer-session\/src\/(?:browser-capabilities|content)\.ts|packages\/materializer\/src\/(?:quickjs-sandbox|machine-bridge|machine-derivation|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u,
+    inputs: /^(?:packages\/peer-session\/src\/(?:browser-capabilities|content)\.ts|packages\/materializer\/src\/(?:quickjs-sandbox|host-descriptor|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u,
   },
   {
     // What only members who vote and may lie need (log-session-members.ts)
