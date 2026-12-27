@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- `buildTry` of `@chronolog/ui` also returns `wasm/quickjs.wasm`, which the page fetches for its new log. A server that had only the other files answered 404. A file can now be bytes (`string | Buffer`).
+
 ### On-log modules
 
 ## [0.11.0] - 2026-12-27
