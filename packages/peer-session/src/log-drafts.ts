@@ -52,13 +52,17 @@ export interface LogOpenDraft {
   readonly mine: boolean
   readonly updates: readonly DraftCommand[]
   readonly atMs: number
+  /** What the author's rights and the program say. One that is refused isn't in the state. */
+  readonly outcome: 'accepted' | 'rejected'
+  /** Why it is refused. */
+  readonly code?: string
 }
 
 /** A write that is still open (`app.draft`). */
 export interface LogDraft<Operation> {
   readonly operationId: string
-  /** Says this instead of what it said before. False: it has ended already, and says what it said. Open another. */
-  amend(text: LogDraftText): boolean
+  /** Says this instead of what it said before. False: it had ended already, and says what it said. Open another. */
+  amend(text: LogDraftText): Promise<boolean>
   /** Signs it now, where something is finished: Enter, a click elsewhere. */
   end(): Promise<Operation>
   /** Takes it back. Nothing was written. */
@@ -67,13 +71,20 @@ export interface LogDraft<Operation> {
   readonly ended: Promise<Operation | null>
 }
 
-/** What the state will be once every open draft is written (`app.drafts.view`). */
-export interface LogDraftsView {
-  /** Each open draft and what it comes to. `code` says why its author's rights or the program refuse it: then the view is without it. */
-  readonly drafts: readonly (LogOpenDraft & { readonly outcome: 'accepted' | 'rejected'; readonly code?: string })[]
-  query(topic: string, input?: unknown): Promise<unknown>
-  state(topic: string): unknown
+/** Everybody's drafts, and the state as it will be once they are written (`app.drafts`). */
+export interface LogDraftsApi {
+  /** The open drafts, the oldest first, and what each comes to. */
+  list(): Promise<readonly LogOpenDraft[]>
+  /** As `app.query`, with the drafts in the state. */
+  query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  /** As `app.topic`, with the drafts in the state. */
+  topic<T = unknown>(name: string): Promise<T | undefined>
+  /** Calls `listener` when a draft begins, says something else or ends. Returns what stops it. */
+  onChange(listener: () => void): () => void
 }
+
+/** The state at one moment, with the drafts in it. */
+interface View extends Pick<LogDraftsApi, 'query' | 'topic'> { readonly drafts: readonly LogOpenDraft[] }
 
 /** One domain with its drafts on it (`LogSession.withDrafts`). */
 export interface DomainWithDrafts {
@@ -102,7 +113,7 @@ export interface LogDraftsHost<Operation> {
   /** Whether the domain's content is told in clear, or the group that alone reads it. */
   groupOf(domain: string): string | null
   query(topic: string, input: unknown): Promise<unknown>
-  stateOf(topic: string): unknown
+  topicState(topic: string): unknown
 }
 
 interface Shown {
@@ -129,14 +140,14 @@ function decode(message: unknown): { readonly request: string; readonly version:
 }
 
 /** `app.drafts`. */
-export class LogDrafts<Operation> {
+export class LogDrafts<Operation> implements LogDraftsApi {
   readonly #host: LogDraftsHost<Operation>
   /** Every open draft by its author and request, this device's own among them. */
   readonly #open = new Map<string, Shown>()
   /** The newest version of each draft of this session, to show again to whoever comes. */
   readonly #own = new Map<string, { readonly show: () => void; readonly end: () => Promise<unknown> }>()
   readonly #listeners = new Set<() => void>()
-  #view: Promise<LogDraftsView> | null = null
+  #view: Promise<View> | null = null
   #closing = false
   #storing: Promise<void> = Promise.resolve()
   /** Those that ended a short while ago: what was said of them before may come later. */
@@ -147,25 +158,23 @@ export class LogDrafts<Operation> {
     host.lifetime.addEventListener('abort', () => { for (const { timer } of this.#open.values()) clearTimeout(timer) }, { once: true })
   }
 
-  /** Everybody's open drafts, the oldest first. */
-  list(): readonly LogOpenDraft[] {
-    return this.#inOrder().map(({ author, says }) => this.#told(author, says))
-  }
+  async list(): Promise<readonly LogOpenDraft[]> { return (await this.#now()).drafts }
+  async query<T = unknown>(topic: string, input: unknown = null): Promise<T> { return (await this.#now()).query<T>(topic, input) }
+  async topic<T = unknown>(name: string): Promise<T | undefined> { return (await this.#now()).topic<T>(name) }
 
-  /** Calls `listener` when a draft begins, says something else or ends. Returns what stops it. */
   onChange(listener: () => void): () => void {
     this.#listeners.add(listener)
     return () => { this.#listeners.delete(listener) }
   }
 
-  /** The state as it will be when every open draft is written. It stays as it is: ask again after a change. */
-  view(): Promise<LogDraftsView> {
+  /** Made once after each change, however often it is asked. */
+  #now(): Promise<View> {
     if (this.#view !== null) return this.#view
-    const made: Promise<LogDraftsView> = this.#made().catch(error => { if (this.#view === made) this.#view = null; throw error })
+    const made: Promise<View> = this.#made().catch(error => { if (this.#view === made) this.#view = null; throw error })
     return this.#view = made
   }
 
-  /** The log went on: a view that is asked for from here on is another. */
+  /** The log went on. */
   moved(): void { this.#view = null }
 
   open(text: LogDraftText, operationId: string = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32)))): LogDraft<Operation> {
@@ -221,7 +230,8 @@ export class LogDrafts<Operation> {
     return {
       operationId,
       ended,
-      amend: next => {
+      // Another tab's or worker's draft answers later, so this one does as well
+      amend: async next => {
         if (over) return false
         says = host.says(next, operationId)
         changed()
@@ -297,10 +307,6 @@ export class LogDrafts<Operation> {
     return [...this.#open.values()].sort((a, b) => a.says.atMs - b.says.atMs || (a.author < b.author ? -1 : a.author > b.author ? 1 : a.says.request < b.says.request ? -1 : 1))
   }
 
-  #told(author: PrincipalId, says: DraftSays): LogOpenDraft {
-    return { operationId: says.request, author, mine: author === this.#host.id, updates: says.commands, atMs: says.atMs }
-  }
-
   #take(author: PrincipalId, request: string, version: number, says: DraftSays, lapses: boolean): void {
     const key = `${author}:${request}`
     let shown = this.#open.get(key)
@@ -338,7 +344,7 @@ export class LogDrafts<Operation> {
     for (const listener of [...this.#listeners]) listener()
   }
 
-  async #made(): Promise<LogDraftsView> {
+  async #made(): Promise<View> {
     const host = this.#host, drafts = this.#inOrder().map(({ author, says }) => ({ by: author, says })), domains = new Map<string, DomainWithDrafts>()
     const cameTo = new Map<string, string | null>()
     await Promise.all([...new Set(drafts.map(d => d.says.domain))].map(async domain => {
@@ -349,10 +355,10 @@ export class LogDrafts<Operation> {
     return {
       drafts: drafts.map(({ by, says }) => {
         const code = cameTo.get(`${by}:${says.request}`)!
-        return { ...this.#told(by, says), outcome: code === null ? 'accepted' : 'rejected', ...(code === null ? {} : { code }) }
+        return { operationId: says.request, author: by, mine: by === host.id, updates: says.commands, atMs: says.atMs, outcome: code === null ? 'accepted' : 'rejected', ...(code === null ? {} : { code }) }
       }),
-      query: (topic, input) => domains.get(host.domainOf(topic))?.query(topic, input) ?? host.query(topic, input),
-      state: topic => { const domain = domains.get(host.domainOf(topic)); return domain === undefined ? host.stateOf(topic) : domain.topicState(topic) },
+      query: <T>(topic: string, input: unknown) => (domains.get(host.domainOf(topic)) ?? host).query(topic, input) as Promise<T>,
+      topic: async <T>(name: string) => (domains.get(host.domainOf(name)) ?? host).topicState(name) as T | undefined,
     }
   }
 }

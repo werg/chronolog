@@ -4,12 +4,11 @@ A **draft** is a write that is still open: what somebody types, drags or draws, 
 
 ```ts
 const draft = app.draft({ updates: [{ topic: 'notes', command: 'edit', input: { text: 'h' } }] })
-draft.amend({ updates: [{ topic: 'notes', command: 'edit', input: { text: 'hello' } }] })   // instead of what it said before
+await draft.amend({ updates: [{ topic: 'notes', command: 'edit', input: { text: 'hello' } }] })   // instead of what it said before
 const op = await draft.end()   // one entry, as from `app.submit`
 
 app.drafts.onChange(async () => {
-  const view = await app.drafts.view()
-  show(await view.query('notes', null), view.drafts)                           // the state with everybody's drafts in it
+  show(await app.drafts.query('notes'), await app.drafts.list())               // the state with everybody's drafts in it
 })
 ```
 
@@ -17,12 +16,14 @@ A program needs nothing for this. It runs for a draft as it runs for the entry.
 
 | | |
 | --- | --- |
-| `draft.amend({ updates })` | Says this instead. `false`: it has ended, so open another. `expects` and `content` are as for `submit`. |
+| `draft.amend({ updates })` | Says this instead. `false`: it had ended, so open another. `expects` and `content` are as for `submit`. |
 | `draft.end()` | Signs it now, where something is finished: Enter, a click elsewhere. Gives the operation. |
 | `draft.drop()` | Takes it back. Nothing is written. |
 | `draft.ended` | The operation that it became, whoever ended it, or `null` if it was dropped. |
-| `app.drafts.list()` | Everybody's open drafts, the oldest first. |
-| `app.drafts.view()` | The state as it will be once they are written: `query`, `state`, and for each draft whether it is `accepted`, or the `code` it is refused for. A refused one isn't in the state. |
+| `app.drafts.list()` | Everybody's open drafts, the oldest first, and whether each is `accepted`, or the `code` it is refused for. |
+| `app.drafts.query(topic, input)`, `.topic(name)` | As `app.query` and `app.topic`, of the state as it will be once they are written. A refused one isn't in it. |
+
+A page whose session lives in a worker has the same `draft` and `drafts` (`connectLogApplication`).
 
 ## When it goes out and when it ends
 

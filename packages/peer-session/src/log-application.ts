@@ -21,7 +21,7 @@ import { createBuiltinRuntime } from './builtin-providers.js'
 import type { LogBuiltinHints } from './log-builtin-hints.js'
 import type { TagRelay } from './log-session-tags.js'
 import type { TagMailer } from './tag-mail.js'
-import { LogDrafts, type LogDraft, type LogDraftText } from './log-drafts.js'
+import { LogDrafts, type LogDraft, type LogDraftsApi, type LogDraftText } from './log-drafts.js'
 import { LOG_CLAIMS_TOPIC, LOG_DRAFTS_TOPIC, LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
@@ -2816,7 +2816,7 @@ export class LogApplicationSession {
       domainOf: topic => session.domainOf(topic),
       groupOf: domain => { const group = label(domain); return group === 'public' ? null : group },
       query: (topic, input) => this.query(topic, input),
-      stateOf: topic => this.topic(topic),
+      topicState: topic => this.topic(topic),
     })
     session.onWritten((author, request, atMs) => { drafts.written(author, request, atMs) })
     return this.#drafts = drafts
@@ -2832,8 +2832,8 @@ export class LogApplicationSession {
     return this.#draftsOpen.open(text, operationId)
   }
 
-  /** Everybody's writes that are still open: `list`, `onChange`, and `view`, the state as it will be once they are written. */
-  get drafts(): Pick<LogDrafts<LogOperation>, 'list' | 'onChange' | 'view'> { return this.#draftsOpen }
+  /** Everybody's writes that are still open, and the state as it will be once they are written. */
+  get drafts(): LogDraftsApi { return this.#draftsOpen }
 
   /** Programs that ran for `operationId` saw this time: `submit` makes that write (`ranAlready`). */
   #ranAt(operationId: string, authorTimeMs: number): void {
