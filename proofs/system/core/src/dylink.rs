@@ -691,7 +691,7 @@ pub fn is_dl_import(name: &str) -> bool {
 pub(crate) mod runtime {
     use super::*;
     use crate::host::{Instance as HostInstance, Process, Shared, Stop};
-    use crate::meter::{WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT};
+    use crate::meter::{HOST_CALLED_DEPTH, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH};
     use alloc::collections::BTreeMap;
     use alloc::string::String;
     use alloc::vec;
@@ -980,39 +980,43 @@ pub(crate) mod runtime {
             Ok(index)
         }
 
-        fn call_guest_0<T: DlStoreData>(
+        /// Has the program run this function, which nobody can interrupt. Its calls nest as deep as the runtime has room for there: it has no proof of a run in which they go deeper, and ends it.
+        fn call_guest<T: DlStoreData>(
             mut self,
             sh: Shared,
             proc: Process,
             caller: &mut Caller<'_, T>,
             func: Func,
+            args: &[Val],
+            results: &mut [Val],
         ) -> Result<(Self, Shared, Process), Error> {
+            let (depth, exn) = (self.depth_global, self.exn_global);
+            let before = depth.get(&*caller);
+            depth.set(&mut *caller, Val::I32((WASM_MAX_CALL_DEPTH - HOST_CALLED_DEPTH) as i32))?;
             self.inside += 1;
             caller.data_mut().dl_put_state(sh, proc, self);
             let end = T::dl_alone(caller, None);
-            let res = func.call(&mut *caller, &[], &mut []);
+            let res = func.call(&mut *caller, args, results);
             T::dl_alone(caller, Some(end));
-            let (sh2, proc2, mut dl2) = caller.data_mut().dl_take_state();
-            dl2.inside -= 1;
-            match res {
-                Ok(()) => {
-                    if let Some(exn) = dl2.exn_global {
-                        if matches!(exn.get(&*caller), Val::I64(v) if v != 0) {
-                            caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                            return Err(T::dl_make_host_error(Stop::Trapped));
-                        }
-                    }
-                    Ok((dl2, sh2, proc2))
+            let (sh, proc, mut dl) = caller.data_mut().dl_take_state();
+            dl.inside -= 1;
+            let error = match res {
+                Ok(()) if !exn.is_some_and(|exn| matches!(exn.get(&*caller), Val::I64(v) if v != 0)) => {
+                    depth.set(&mut *caller, before)?;
+                    return Ok((dl, sh, proc));
                 }
-                Err(e) => {
-                    caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                    Err(T::dl_left(e))
+                Ok(()) => T::dl_make_host_error(Stop::Trapped),
+                Err(_) if matches!(depth.get(&*caller), Val::I32(d) if i64::from(d) > WASM_MAX_CALL_DEPTH) => {
+                    T::dl_make_host_error(Stop::Unsupported("dlopen of a program that cannot stop".into()))
                 }
-            }
+                Err(e) => T::dl_left(e),
+            };
+            caller.data_mut().dl_put_state(sh, proc, dl);
+            Err(error)
         }
 
         fn call_aligned_alloc<T: DlStoreData>(
-            mut self,
+            self,
             sh: Shared,
             proc: Process,
             caller: &mut Caller<'_, T>,
@@ -1023,33 +1027,13 @@ pub(crate) mod runtime {
                 Some(Extern::Func(f)) => f,
                 _ => return Ok((self, sh, proc, Err("the main does not export aligned_alloc".into()))),
             };
-            self.inside += 1;
-            caller.data_mut().dl_put_state(sh, proc, self);
             let mut results = [Val::I32(0)];
-            let end = T::dl_alone(caller, None);
-            let res = aligned.call(&mut *caller, &[Val::I32(align as i32), Val::I32(size as i32)], &mut results);
-            T::dl_alone(caller, Some(end));
-            let (sh2, proc2, mut dl2) = caller.data_mut().dl_take_state();
-            dl2.inside -= 1;
-            match res {
-                Ok(()) => {
-                    if let Some(exn) = dl2.exn_global {
-                        if matches!(exn.get(&*caller), Val::I64(v) if v != 0) {
-                            caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                            return Err(T::dl_make_host_error(Stop::Trapped));
-                        }
-                    }
-                    let ptr = match results[0] {
-                        Val::I32(v) => v as u32,
-                        _ => 0,
-                    };
-                    Ok((dl2, sh2, proc2, Ok(ptr)))
-                }
-                Err(e) => {
-                    caller.data_mut().dl_put_state(sh2, proc2, dl2);
-                    Err(T::dl_left(e))
-                }
-            }
+            let (dl, sh, proc) = self.call_guest(sh, proc, caller, aligned, &[Val::I32(align as i32), Val::I32(size as i32)], &mut results)?;
+            let ptr = match results[0] {
+                Val::I32(v) => v as u32,
+                _ => 0,
+            };
+            Ok((dl, sh, proc, Ok(ptr)))
         }
     }
 
@@ -1805,7 +1789,7 @@ pub(crate) mod runtime {
                     _ => None,
                 };
                 if let Some(f) = func {
-                    let (new_dl, new_sh, new_proc) = dl.call_guest_0(sh, proc, caller, f)?;
+                    let (new_dl, new_sh, new_proc) = dl.call_guest(sh, proc, caller, f, &[], &mut [])?;
                     dl = new_dl;
                     sh = new_sh;
                     proc = new_proc;

@@ -27040,6 +27040,98 @@
   }
  },
  {
+  "name": "libraries-nest-inside",
+  "scenario": {
+   "module": "../../system/fixtures/libraries/nests-inside.wasm",
+   "args": [
+    "prog"
+   ],
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "base64:AGFzbQEAAAABEgRgAn9/AX9gAAF/YAF/AGAAAAJEAwNlbnYGZGxvcGVuAAADZW52B2RsZXJyb3IAARZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxDmFyZ3Nfc2l6ZXNfZ2V0AAADBAMCAAMEBAFwAAEFBAEBAQQGBgF+AUIACwdRBQZtZW1vcnkCABlfX2luZGlyZWN0X2Z1bmN0aW9uX3RhYmxlAQANYWxpZ25lZF9hbGxvYwAEBl9zdGFydAAFD19fY2hyb25vbG9nX2V4bgMADAEBCjwDEAEBfiAABEAgAEEBaxADCwsSAQF+QfUDQSAoAgBqEANBgCALFgEBfkEgQSQQAhpBwABBAhAAGhABGgsLEAEAQcAACwkvbm9uZS5zbwA=",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-711ce473cd7832726c7fa1a7525ed3e5fca73e4d0a2435c69e926f435830620b",
+     "bin": "prog",
+     "module": "base64:AGFzbQEAAAABEgRgAn9/AX9gAAF/YAF/AGAAAAJEAwNlbnYGZGxvcGVuAAADZW52B2RsZXJyb3IAARZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxDmFyZ3Nfc2l6ZXNfZ2V0AAADBAMCAAMEBAFwAAEFBAEBAQQGBgF+AUIACwdRBQZtZW1vcnkCABlfX2luZGlyZWN0X2Z1bmN0aW9uX3RhYmxlAQANYWxpZ25lZF9hbGxvYwAEBl9zdGFydAAFD19fY2hyb25vbG9nX2V4bgMADAEBCjwDEAEBfiAABEAgAEEBaxADCwsSAQF+QfUDQSAoAgBqEANBgCALFgEBfkEgQSQQAhpBwABBAhAAGhABGgsLEAEAQcAACwkvbm9uZS5zbwA=",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "6de9e87bf332a65069fcfc65ff6c25f3d97b9045a5f1bffbabaf98a69159706d",
+  "leaves": [
+   "f3a73adb08aca4c7cebd84e34b277c7bdca013ee8c0a477ed16625aabb55f96f",
+   "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
+   "cafb09732380cb016820a5b8d9224a5d55be70d42c3c73597956e0fb63dc957e",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "e6fe7456138677876afc84d978b7b736f10b2d6fdd588d226539246212be7cc3",
+   "56b4386f511573f6edc1c41ee1932a7f11edc82177a554202aed5363a291d80f",
+   "b80a6224f702b30dfcbeecd9c2af9cb2688a3ab660db03cc4649445f2524fe47",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "f3cad6683709df5890ab7362daa9780906efa11f67d21b8027debed8c493fbbf",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "1b150d1f8381c1f93ef1b4a2ab9ace97c3cf53204421b233a4c02e3157284eaf",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "c384bb78979d4ec70e79ed813e6356ab2216ac57a7b5d1f300b9989d18d132d2",
+  "output": {
+   "exitCode": 0,
+   "stdout": "",
+   "stderr": ""
+  }
+ },
+ {
+  "name": "libraries-deep-inside",
+  "scenario": {
+   "module": "../../system/fixtures/libraries/nests-inside.wasm",
+   "args": [
+    "prog",
+    "deeper"
+   ],
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:dlopen of a program that cannot stop"
+ },
+ {
   "name": "libraries-start-inside",
   "scenario": {
    "module": "../../system/fixtures/libraries/starts-inside.wasm",

@@ -60,6 +60,8 @@ Every module of a process is lowered as in [exceptions](WASI_PROCESSES.md#except
 
 A C++ exception thrown in an extension and caught by the main, or in the reverse direction, and a `longjmp` across modules, therefore behave as within one module.
 
+The same lowering is there in Rust for proofs (`proofs/system/core/src/exceptions.rs`). It gives the same bytes and refuses the same modules, in the same words.
+
 ## Children
 
 A dynamic main that a process spawns (`posix_spawn` of `/pkg/<name>`, as CPython's `subprocess` and pip's build isolation do) gets the same `dl` calls, in a one-shot run and in a proc-tree process alike. It resolves libraries in the same file view, with the environment and working directory it was spawned with (by default its parent's, so the parent's `LD_LIBRARY_PATH`), and pins each by its hash. Its loaded set is its own and ends with it.
@@ -72,7 +74,7 @@ A resume, a fork or a replay re-instantiates the main and then each module in lo
 
 In a one-shot run a process is copied by `fork`, gives its instance up while it waits, and goes to a worker and back in the same way (`process-libraries.ts`). A worker loads no library: the process comes home for a `dlopen`, `dlsym`, `dlclose` or `dlerror`.
 
-**In a constructor a process cannot stop**, since the host runs it from within the `dlopen`. If it waits for another process there, the others go on from inside the call; `fork` answers `ENOSYS`.
+**In a constructor a process cannot stop**, since the host runs it from within the `dlopen`. If it waits for another process there, the others go on from inside the call; `fork` answers `ENOSYS` and `thread_start` `EAGAIN`. Its calls nest up to 504 units deep, and past that the program ends as with a full stack. The same holds for an `aligned_alloc` that the host calls.
 
 ## Instrumentation and suspension across modules
 

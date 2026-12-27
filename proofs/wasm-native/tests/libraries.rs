@@ -87,7 +87,7 @@ fn case(name: &str) -> (Vec<u8>, Invocation, String) {
 #[test]
 fn a_library_is_called_as_by_the_reference() {
     let mut wrong = vec![];
-    for name in ["libraries-called", "libraries-missing", "libraries-trapping", "libraries-atomics", "libraries-atomics-all", "libraries-waits", "libraries-threads", "libraries-throw", "libraries-uncaught", "libraries-throw-early", "libraries-throw-alloc", "libraries-start-inside", "libraries-throw-cxx"] {
+    for name in ["libraries-called", "libraries-missing", "libraries-trapping", "libraries-atomics", "libraries-atomics-all", "libraries-waits", "libraries-threads", "libraries-throw", "libraries-uncaught", "libraries-throw-early", "libraries-throw-alloc", "libraries-start-inside", "libraries-nest-inside", "libraries-throw-cxx"] {
         let (module, of, theirs) = case(name);
         let program = program(&module, &of);
         match stated::run_process(&program, &module, of, MOST) {
@@ -108,10 +108,13 @@ fn a_library_is_called_as_by_the_reference() {
         let (module, of, _) = case(name);
         assert!(stated::run_process(&program(&module, &of), &module, of, MOST).is_err(), "{name}");
     }
-    // Nor has the runtime of this one
-    let module = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/fixtures/libraries/looks-inside.wasm")).unwrap();
-    let of = asked(&[]);
-    assert!(stated::run_process(&program(&module, &of), &module, of, MOST).is_err());
+    // Nor has the runtime of these
+    for (name, args) in [("looks-inside", &["prog"][..]), ("nests-inside", &["prog", "deeper"])] {
+        let module = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../system/fixtures/libraries/{name}.wasm"))).unwrap();
+        let of = || Invocation { args: args.iter().map(|arg| arg.to_string()).collect(), ..asked(&[]) };
+        assert!(reference::run(of(), &module).is_err(), "{name}");
+        assert!(stated::run_process(&program(&module, &of()), &module, of(), MOST).is_err(), "{name}");
+    }
 }
 
 /// A program for libraries that want something of it, which says with its exit code what the body makes of them.
@@ -228,6 +231,29 @@ fn libraries_share_what_the_reference_lets_them() {
         let (run, name) = stated::run_process(&program, &module, of(), MOST).unwrap_or_else(|e| panic!("{n}: {e}"));
         assert_eq!(name, theirs.stated.names.run, "{n}");
         assert!(sound(&program, &run), "{n}");
+    }
+}
+
+/// What the linker calls has the last frames for itself. Where the program or another constructor is in those there is no proof, though the reference has one, and never one of something else.
+#[test]
+fn a_constructor_takes_no_frames_that_are_in_use() {
+    let one = one();
+    let loads = library(0, 0, "", r#"(import "env" "dlopen" (func $dlopen (param i32 i32) (result i32))) (func (export "__wasm_call_ctors") (drop (call $dlopen (i32.const 64) (i32.const 2))))"#);
+    let load = "(local.set $a (call $dlopen (i32.const 96) (i32.const 2))) (call $exit (i32.const 7))";
+    let deep = |calls: u32| {
+        let items = format!(r#"(func $go (param i32) (local $a i32) (if (local.get 0) (then (call $go (i32.sub (local.get 0) (i32.const 1))))) {load})"#);
+        main_with("", &items, &format!("(call $go (i32.const {calls}))"))
+    };
+    // The first ones have all their frames before those
+    let cases = [(deep(3), &one, true), (deep(65_000), &one, true), (deep(65_100), &one, false), (deep(3), &loads, false)];
+    for (n, (module, two, proved)) in cases.iter().enumerate() {
+        let of = || asked(&[("one.so", &one), ("two.so", two)]);
+        let theirs = reference::run(of(), module).unwrap();
+        assert!(matches!(theirs.result.outcome, Outcome::Exit(7)), "{n}: {}", theirs.result.outcome.name());
+        match stated::run_process(&program(module, &of()), module, of(), MOST) {
+            Ok((_, name)) => assert!(*proved && name == theirs.stated.names.run, "{n}"),
+            Err(why) => assert!(!proved, "{n}: {why}"),
+        }
     }
 }
 
