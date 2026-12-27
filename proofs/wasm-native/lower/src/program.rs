@@ -37,6 +37,13 @@ pub const MEMORY_MASK: u64 = (NUMBERS - 1) << MEMORY;
 pub const SLOT_MASK: u64 = (1 << MEMORY) - 1;
 /// A frame of a program. Without this bit it is one of the module that closes runs.
 pub const PROGRAM: u64 = 1 << 58;
+/// Where a line's module stands beside the frame's word, for whom a mask picks from both ([`Class::Put`], [`Class::Get`]), and where among an owner's globals those of a module begin that isn't its program.
+pub const MODULE: u32 = 59;
+pub const MODULE_GLOBALS: u32 = 20;
+/// How many modules a run can have, with the system.
+pub const MODULES: u64 = 8;
+/// The entry of a table for a function: its line, and from this bit on how far its frame is, which is a multiple of [`FRAME`]. So its module's number has room in the lowest bits of that.
+pub const ENTRY_MODULE: u32 = 40;
 /// Owner and memory of a program that has a machine with nobody but the closing module.
 pub const ALONE: u64 = PROGRAM | 1 << OWNER | 1 << MEMORY;
 /// An address of 8 bits has this bit if it is in the memory of whoever the frame says. That one's number comes in from here on, one bit further.
@@ -85,7 +92,6 @@ pub enum Space {
     Stdin = 4,
     Args = 5,
     Request = 6,
-    Table = 8,
     /// Of the module that closes a run: its memory, its table, and what it is told of the run.
     OwnMemory = 9,
     OwnTable = 10,
@@ -99,12 +105,14 @@ pub enum Space {
 
 /// Cells that one owner or one memory has lie in regions of so many bits, each at a multiple of its size: a [`Class::Bear`] says of a whole region that it begins as another one was.
 pub const REGION: u32 = 30;
-/// The regions of what has this number as an owner and as a memory: slots, globals of the owner, those of the memory, and the memory itself. As the first one's place, and the bit where the number begins.
-pub const REGIONS: [(u64, u32); 4] = [
+/// The regions of what has this number as an owner and as a memory: slots, globals of the owner, those of the memory, the memory itself, and its tables. As the first one's place, and the bit where the number
+/// begins. Those of one kind all lie on one side of those of another.
+pub const REGIONS: [(u64, u32); 5] = [
     (SLOTS, OWNER),
     (GLOBALS, OWNER),
     (GLOBALS, MEMORY),
     (memory_of(0), WINDOW + 1 - 3),
+    (tables_of(0), WINDOW + 1 - 3),
 ];
 
 /// Nobody has the last two numbers. The very last one is the end of the line of births, and the one before is what it begins as.
@@ -114,6 +122,16 @@ pub const LAST_NUMBERS: [u64; 2] = [NUMBERS - 2, NUMBERS - 1];
 pub const fn memory_of(who: u64) -> u64 {
     let number = (who & MEMORY_MASK) >> MEMORY;
     Space::Memory.first_cell() | (1 << WINDOW | number << (WINDOW + 1)) >> 3
+}
+
+/// An address in the window with this bit is in the tables that go with the memory. No address that a program computes has it.
+pub const TABLES: u32 = 51;
+/// An entry of a table has two words: which type its function has, and so many cells further where that is, as [`Class::CallR`] wants it.
+pub const WHERE_CELLS: u64 = 1 << (REGION - 1);
+
+/// The first cell of the tables that go with the memory which a frame's word names.
+pub const fn tables_of(who: u64) -> u64 {
+    memory_of(who) | 1 << (TABLES - 3)
 }
 
 /// Words of [`Space::Border`]. Rust code of the system reads and writes them like the others, but for what is said here.
@@ -324,6 +342,7 @@ pub struct Unit {
     pub system: Option<u32>,
     pub memory_pages: u32,
     pub max_pages: u32,
+    /// Cells of its tables, in both halves of their region.
     pub table_len: u64,
     /// Whole cells of its memory and its table that aren't zero at first.
     pub image: Vec<(u64, u64)>,

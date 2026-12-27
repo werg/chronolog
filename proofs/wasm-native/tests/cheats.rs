@@ -467,9 +467,9 @@ fn a_region_is_born_once() {
         assert!(!holds(&program, &run, &run.shown), "{numbers:?}");
         // The same with the line of births as it would have to be, whatever order they had
         let rows = run.rows_of("bear");
-        let width = rows.len() / 4 / numbers.len();
+        let width = rows.len() / REGIONS.len() / numbers.len();
         for (kind, (first, bit)) in REGIONS.into_iter().enumerate() {
-            let mut of: Vec<usize> = (kind..4 * numbers.len()).step_by(4).collect();
+            let mut of: Vec<usize> = (kind..REGIONS.len() * numbers.len()).step_by(REGIONS.len()).collect();
             of.sort_by_key(|n| rows[n * width + 9]);
             let mut before = first ^ 1 << bit;
             for n in of {

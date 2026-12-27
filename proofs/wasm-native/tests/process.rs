@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, content::CasNode, request, statement::Invocation};
+use chronolog_wasi_proof_core::{cas::blob_dag_hash, content::CasNode, request, statement::{Invocation, Outcome}};
 use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, CLAIMED, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
+    machine::{ALONE, CLAIMED, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, TABLES, chips},
     stated,
     system::System,
 };
@@ -197,7 +197,7 @@ fn lines_of_a_program_name_only_what_is_its_own() {
             if matches!(i.class, Class::Load | Class::Store) {
                 let memory = Space::Memory.base() | 1 << WINDOW;
                 let ours = (memory..memory + (1 << 32)).contains(&i.c[0]);
-                let table = i.c[0] >> 56 == Space::Table as u64;
+                let table = i.c[0] >> TABLES == (memory | 1 << TABLES) >> TABLES;
                 assert!(ours || table && i.class == Class::Load, "{what}");
             }
             if matches!(i.class, Class::Put | Class::Get) && n >= functions {
@@ -298,6 +298,35 @@ fn forks() -> (Vec<u8>, Invocation) {
     )
     .unwrap();
     (module, asked())
+}
+
+/// Each process has the tables that its parent had when it began, and what one of them writes there stays with it.
+#[test]
+fn processes_have_tables_of_their_own() {
+    // The child puts another function in the second entry, and ends with 41 by it. Its parent still has the old one there, by which 50 makes 52
+    let module = wat::parse_str(
+        r#"(module
+          (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+          (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (type $i (func (param i32) (result i32)))
+          (table $t 2 funcref) (elem (table $t) (i32.const 0) func $one $two)
+          (func $one (type $i) (i32.add (local.get 0) (i32.const 1)))
+          (func $two (type $i) (i32.add (local.get 0) (i32.const 2)))
+          (func (export "_start")
+            (table.set $t (i32.const 0) (ref.func $two))
+            (if (call $fork (i32.const 0) (i32.const 16)) (then (call $exit (i32.const 99))))
+            (if (i32.eqz (i32.load (i32.const 16))) (then
+              (table.set $t (i32.const 1) (ref.func $one))
+              (call $exit (call_indirect $t (type $i) (i32.const 40) (i32.const 1)))))
+            (if (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)) (then (call $exit (i32.const 98))))
+            (call $exit (i32.add (i32.load8_u (i32.const 33)) (call_indirect $t (type $i) (i32.const 50) (i32.const 1))))))"#,
+    )
+    .unwrap();
+    let theirs = exec::run(asked(), &module).unwrap();
+    assert!(matches!(theirs.result.outcome, Outcome::Exit(93)), "{}", theirs.result.outcome.name());
+    let (_, name) = stated::run_process(&program(&module, &asked()), &module, asked(), MOST).unwrap();
+    assert_eq!(name, theirs.stated.names.run);
 }
 
 /// Every row by itself, and all that they say to each other.
@@ -511,7 +540,7 @@ fn lines_say_nothing_of_their_modules_place() {
     for name in ["tool", "filter"] {
         let module = std::fs::read(here.join(format!("{name}.wasm"))).unwrap();
         let module = compile_module(&module, 1 << 32, true, TargetArch::PortableIr).unwrap();
-        let [first, other] = [1, 77].map(|number| lower::beside(&module, lower::At { number, entries: 0 }).unwrap());
+        let [first, other] = [1, 77].map(|number| lower::beside(&module, number).unwrap());
         assert_eq!(first.lines, other.lines, "{name}");
         assert_ne!(first.first_line(), other.first_line());
         assert_ne!(first.first_frame(), other.first_frame());

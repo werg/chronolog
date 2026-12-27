@@ -20,7 +20,7 @@ use crate::{
     bus::{Boundary, Tuples},
     chip::Chip,
     record::Num,
-    lower::{self, At, Role},
+    lower::{self, Role},
     machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, log_committed, time},
@@ -117,14 +117,11 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     all.dedup();
     let mut facts = Words::default();
     facts.word(all.len() as u64 + 1);
-    let guest = known(module, Some(At::default()), &mut facts)?;
+    let guest = known(module, Some(1), &mut facts)?;
     let mut units: Vec<Unit> = vec![];
     for one in all {
         // Its number is its place among those that have lines
-        let at = guest.as_ref().map(|_| At {
-            number: units.len() as u64 + 2,
-            entries: guest.iter().chain(&units).map(|u| u.table_len).sum(),
-        });
+        let at = guest.as_ref().map(|_| units.len() as u64 + 2);
         units.extend(known(one, at, &mut facts)?);
     }
     if units.len() as u64 + 2 >= lower::program::LAST_NUMBERS[0] {
@@ -159,7 +156,7 @@ impl Words {
 }
 
 /// Says what the system has to know of a module (`Facts::known` in `seal/system`). Its lines are there if there is a place for them.
-fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit>, Error> {
+fn known(module: &[u8], number: Option<u64>, facts: &mut Words) -> Result<Option<Unit>, Error> {
     facts.bytes(&blob_dag_hash(module));
     // As one that another program starts. The first of a run is the same but for its turns: if it can't start others, the rules have no place in it where it would make way, and nobody is there to make way for
     let compiled = match compile_module(module, ALL_MEMORY, true, TargetArch::PortableIr) {
@@ -173,8 +170,8 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     let whole_as_first = admission::asks(module, admission::is_dynamic_main(module), false).is_none();
     let header = &compiled.header;
     let begins = header.segments_fit && header.start_func.is_some();
-    let begun = |at: At| (at.number, lower::beside(&compiled, at));
-    let unit = match at.filter(|_| begins).map(begun) {
+    let begun = |number| (number, lower::beside(&compiled, number));
+    let unit = match number.filter(|_| begins).map(begun) {
         // One that has no proof may stand in the list. The system has nothing to begin it with then, so a run that does start it has none
         Some((2.., Err(_))) => None,
         unit => unit.map(|(_, unit)| unit).transpose()?,

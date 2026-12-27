@@ -5,9 +5,9 @@
 
 use std::collections::BTreeSet;
 
-use chronolog_wasm_compiler::ir::{CompiledModule, ConstExpr, Op};
+use chronolog_wasm_compiler::ir::{CompiledModule, ConstExpr, FuncSig, Op, ValType};
 
-use super::{Cc, Fun, K, Lower, R, Reg, Sh, V};
+use super::{program::WHERE_CELLS, Cc, Fun, K, Lower, R, Reg, Sh, V};
 
 /// Where a table's lists begin, among the cells of all tables.
 pub(super) struct Lists {
@@ -55,6 +55,36 @@ pub(super) fn references(m: &CompiledModule) -> BTreeSet<u32> {
     items.chain(globals).chain(ops).collect()
 }
 
+/// What an entry says of a function's type. It is the same number in every module, so a library can call what the program put there: three bits for each value, parameters before results, with nothing between
+/// them, and a bit above all. Types with more values than there is room for have numbers of their module, with another bit.
+pub(super) fn codes(m: &CompiledModule) -> Vec<u64> {
+    let mut long: Vec<&FuncSig> = vec![];
+    let mut code = |of| {
+        code_of(of).unwrap_or_else(|| {
+            let n = long.iter().position(|t| *t == of).unwrap_or_else(|| {
+                long.push(of);
+                long.len() - 1
+            });
+            1 << 62 | n as u64
+        })
+    };
+    m.types.iter().map(&mut code).collect()
+}
+/// None if it has more than 20 values.
+pub(super) fn code_of(of: &FuncSig) -> Option<u64> {
+    let digit = |t: &ValType| match t {
+        ValType::I32 => 1,
+        ValType::I64 => 2,
+        ValType::F32 => 3,
+        ValType::F64 => 4,
+        ValType::V128 => 5,
+        ValType::FuncRef => 6,
+        ValType::ExternRef => 7,
+    };
+    let digits: Vec<u64> = of.params.iter().map(digit).chain([0]).chain(of.results.iter().map(digit)).collect();
+    (digits.len() <= 21).then(|| digits.iter().rev().fold(1, |code, digit| code << 3 | digit))
+}
+
 impl Lower<'_> {
     /// The functions that a table can have.
     pub(super) fn functions_of(&self, table: u32) -> BTreeSet<u32> {
@@ -78,17 +108,19 @@ impl Lower<'_> {
             Some(lists) => lists.names,
             None => self.tables[table as usize].0,
         };
-        let v = g.load(at, self.place.table() + 8 * first, 8);
+        let v = g.load(at, self.place.table + 8 * first, 8);
         g.mov(dst, v);
     }
     pub(super) fn table_set(&self, g: &mut Fun, table: u32, idx: Reg, val: Reg) {
         let at = self.entry_at(g, table, idx);
-        let base = |first: u64| self.place.table() + 8 * first;
+        let base = |first: u64| self.place.table + 8 * first;
         let lists = &self.lists[table as usize];
         let entries = lists.entries.expect("a table that is written to");
         let which = g.shift(Sh::Shl, true, R(val), K(3));
-        let entry = g.load(which, base(entries), 8);
-        g.store(at, base(self.tables[table as usize].0), entry, 8);
+        for half in [0, WHERE_CELLS] {
+            let entry = g.load(which, base(entries + half), 8);
+            g.store(at, base(self.tables[table as usize].0 + half), entry, 8);
+        }
         g.store(at, base(lists.names), R(val), 8);
     }
 }

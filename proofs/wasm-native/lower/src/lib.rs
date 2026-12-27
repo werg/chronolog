@@ -241,9 +241,8 @@ struct Fun {
 #[derive(Clone, Copy)]
 struct Place {
     memory: u64,
-    table: Space,
-    /// So many entries of other modules come before its table.
-    entries: u64,
+    /// The address of its tables.
+    table: u64,
     /// Its first global, of those that the machine has for it.
     globals: u32,
     who: u64,
@@ -251,10 +250,6 @@ struct Place {
     free: bool,
 }
 impl Place {
-    /// The address of its table.
-    fn table(&self) -> u64 {
-        self.table.base() + 8 * self.entries
-    }
     /// Of our own modules there is one, whatever memory they look into.
     fn of_memory(&self, g: u32) -> Far {
         let g = self.globals + FIRST_GLOBAL + g;
@@ -272,8 +267,7 @@ impl Place {
 }
 const FIRST: Place = Place {
     memory: Space::Memory.base() | 1 << WINDOW,
-    table: Space::Table,
-    entries: 0,
+    table: Space::Memory.base() | 1 << WINDOW | 1 << TABLES,
     globals: 0,
     who: 0,
     free: false,
@@ -285,8 +279,7 @@ const GUEST: Place = Place {
 };
 const OWN: Place = Place {
     memory: Space::OwnMemory.base(),
-    table: Space::OwnTable,
-    entries: 0,
+    table: Space::OwnTable.base(),
     globals: 0,
     who: 0,
     free: true,
@@ -784,7 +777,6 @@ fn constant(c: &ConstExpr, globals: &[u64]) -> Result<u64, String> {
 }
 
 /// The largest number that a type can have in an entry of a table. None has 0, which is an entry without a function.
-const KINDS: u64 = 0xffff;
 
 struct Lower<'m> {
     m: &'m CompiledModule,
@@ -796,7 +788,7 @@ struct Lower<'m> {
     tables: Vec<(u64, u64)>,
     /// How much deeper the frames of a table's functions are, or else where all of its functions take their arguments: in the next frame ([`Out::bridge`]).
     table_steps: Vec<u64>,
-    /// Types with the same shape have the same number.
+    /// What a table says of a function with this type ([`tables::codes`]).
     types: Vec<u64>,
     /// Whether a table has functions of the program only.
     table_deep: Vec<bool>,
@@ -1037,12 +1029,10 @@ impl Lower<'_> {
                 let trap = g.trap("a call to what isn't there");
                 g.check(Cc::Lt, R(idx), K(len), trap);
                 let at = g.shift(Sh::Shl, true, R(idx), K(3));
-                let entry = g.load(at, self.place.table() + 8 * first, 8);
-                // line(24) | type(16) | frame(24)
-                let kind = g.shift(Sh::ShrU, true, entry, K(24));
-                let kind = g.alu(Alu::And, true, kind, K(KINDS));
+                let kind = g.load(at, self.place.table + 8 * first, 8);
                 let trap = g.trap("a call to another type");
                 g.check(Cc::Eq, kind, K(self.types[type_idx as usize]), trap);
+                let entry = g.load(at, self.place.table + 8 * (first + WHERE_CELLS), 8);
                 // The arguments go where all frames of a table's functions are: as far as their weight says
                 let step = self.table_steps[table as usize];
                 let deep = self.table_deep[table as usize];
@@ -1197,7 +1187,7 @@ impl Lower<'_> {
                 g.mov(to, R(dst));
                 g.mov(from, R(src));
                 g.mov(n, R(len));
-                let data = self.place.table() + 8 * first;
+                let data = self.place.table + 8 * first;
                 g.copy_up(to, self.place.memory, from, data, n);
             }
             Op::DataDrop(seg) => {
@@ -2423,36 +2413,23 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
 /// The same, and the values of a function share their slots from `room` slots on. Everybody has to take the same number: this one is for tests, where small functions share too.
 #[doc(hidden)]
 pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, String> {
-    placed(m, role, room, At::default())
+    placed(m, role, room, 1)
 }
 
-/// Where a program stands among those of a run.
-#[derive(Clone, Copy, Debug)]
-pub struct At {
-    /// The owner and the memory that have what it begins with.
-    pub number: u64,
-    /// So many entries of tables come before its own.
-    pub entries: u64,
-}
-impl Default for At {
-    fn default() -> Self {
-        Self { number: 1, entries: 0 }
-    }
-}
 /// The word of a frame of a program, without its place.
 pub const fn who(number: u64) -> u64 {
     PROGRAM | number << OWNER | number << MEMORY
 }
 
-/// The same for a program that isn't the first one of a run.
-pub fn beside(m: &CompiledModule, at: At) -> Result<Unit, String> {
-    placed(m, Role::Run, BRIDGE, at)
+/// A program beside the system: the module with this number of a run. The owner and the memory with that number have what it begins with.
+pub fn beside(m: &CompiledModule, number: u64) -> Result<Unit, String> {
+    placed(m, Role::Run, BRIDGE, number)
 }
 
-fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, String> {
+fn placed(m: &CompiledModule, role: Role, room: u32, number: u64) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
-        Role::Guest | Role::Run => Place { who: who(at.number), entries: at.entries, ..GUEST },
+        Role::Guest | Role::Run => Place { who: who(number), ..GUEST },
         Role::Closing => OWN,
         Role::System => SYSTEM,
     };
@@ -2478,19 +2455,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
     if ours && memory.initial_pages != memory.max_pages {
         return Err("a closing module whose memory can grow".into());
     }
-    let mut kinds: Vec<_> = vec![];
-    let mut kind = |t| {
-        kinds.iter().position(|k| *k == t).unwrap_or_else(|| {
-            kinds.push(t);
-            kinds.len() - 1
-        }) as u64
-            + 1
-    };
-    let types: Vec<u64> = m.types.iter().map(&mut kind).collect();
-    // An entry of a table has 16 bits for it
-    if types.iter().any(|t| *t > KINDS) {
-        return Err("more shapes of functions than a table can tell apart".into());
-    }
+    let types: Vec<u64> = tables::codes(m);
     let mut table_len = 0;
     let mut table = |n: u64| {
         table_len += n;
@@ -2516,10 +2481,6 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         }
     }
     let lists = tables::lists(m, |n| table(n).0);
-    // The instances of a module have one table between them
-    if role == Role::Run && !lists.is_empty() {
-        return Err("a program beside the system that writes to a table".into());
-    }
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
     let ends = if guest { 3 } else { 0 };
     let landing = (role == Role::System) as usize;
@@ -2663,7 +2624,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
     for (d, place_of) in m.data_segments.iter().zip(&l.data) {
         let Some(at) = &d.offset else {
             if let Some((first, _)) = place_of {
-                let at = place.table() + 8 * first;
+                let at = place.table + 8 * first;
                 let bytes = d.bytes.iter().enumerate();
                 bytes.for_each(|(i, byte)| put(at + i as u64, *byte));
             }
@@ -2694,12 +2655,16 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         if far >> 24 != 0 {
             return Err("a function with too large a frame".to_string());
         }
-        Ok(entry as u64 | kind << 24 | far << 40)
+        Ok([kind, entry as u64 | ((place.who & OWNER_MASK) >> OWNER | far) << ENTRY_MODULE])
     };
     let mut put_cell = |cell: u64, v: u64| {
-        let at = place.table() + 8 * cell;
+        let at = place.table + 8 * cell;
         let bytes = v.to_le_bytes().into_iter().enumerate();
         bytes.for_each(|(k, b)| put(at + k as u64, b));
+    };
+    let put_entry = |put: &mut dyn FnMut(u64, u64), at: u64, [kind, whither]: [u64; 2]| {
+        put(at, kind);
+        put(at + WHERE_CELLS, whither);
     };
     for e in &m.elements {
         let (Some(t), Some(at)) = (e.table_idx, &e.offset) else {
@@ -2713,7 +2678,8 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         for (i, f) in e.items.iter().enumerate() {
             let i = at + i as u64;
             // Null takes back what an earlier segment put there
-            put_cell(first + i, f.map_or(Ok(0), |f| entry_of(t, f))?);
+            let entry = f.map_or(Ok([0; 2]), |f| entry_of(t, f))?;
+            put_entry(&mut put_cell, first + i, entry);
             if let Some(lists) = l.lists.get(t as usize) {
                 put_cell(lists.names + i, f.map_or(0, |f| f as u64 + 1));
             }
@@ -2722,7 +2688,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
     for (t, lists) in l.lists.iter().enumerate() {
         let Some(first) = lists.entries else { continue };
         for f in l.functions_of(t as u32) {
-            put_cell(first + f as u64 + 1, entry_of(t as u32, f)?);
+            put_entry(&mut put_cell, first + f as u64 + 1, entry_of(t as u32, f)?);
         }
     }
     // Every number of a line has one meaning
