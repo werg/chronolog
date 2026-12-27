@@ -4,7 +4,7 @@ import type { KeptProgram, SetReducerInput } from './introduced-topics.js'
 import { type DomainFoldHeads, type DomainRows, type SharedMap, TopicPageMiss, decodeAnyEntry, draftOf, flowRulePermitsRead, isZkShownProof } from '@chronolog/kernel'
 import type { ZkSeatRuntime } from '@chronolog/zk-seat'
 import type { DomainReadSnapshot } from '@chronolog/materializer'
-import { announcedRuns, isLong, waitsForRuns } from './announced-runs.js'
+import { announcedRuns, CLAIMS_TOGETHER_MS, isLong, waitsForRuns } from './announced-runs.js'
 import { DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateRef } from './domain-tree.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
@@ -1156,7 +1156,9 @@ export class LogSession {
         }
         this.#ownBuilds.set(key, programRef)
         this.#store?.putBuild(key, programRef)
-        if (this.#deriveOptions?.attest === 'all' && domainLabel(this.#specOf(domain)) === 'public') this.#pendingBuildClaims.set(key, { domain, programRef, format })
+        if (this.#deriveOptions?.attest !== 'all' || domainLabel(this.#specOf(domain)) !== 'public') return
+        this.#pendingBuildClaims.set(key, { domain, programRef, format })
+        this.#claimsDue()
       },
       claims: key => {
         const first = new Map<string, ProgramBuildClaim>()
@@ -2490,6 +2492,7 @@ export class LogSession {
       this.#deferredFoldTimer = null
     }
     if (this.#compareTimer !== null) { clearTimeout(this.#compareTimer); this.#compareTimer = null }
+    if (this.#claimsTimer !== null) { clearTimeout(this.#claimsTimer.id); this.#claimsTimer = null }
     for (const timer of this.#dueTimers) clearTimeout(timer)
     void this.#checking?.close()
     this.#deferredFoldDomains.clear()
@@ -6120,7 +6123,7 @@ export class LogSession {
       const run = recover(err).catch((error: unknown) => { aborted ??= error; return false })
       for (const h of err.missing) fetched.set(h, run)
       return run
-    }).catch((err: unknown) => { throw aborted ?? err })
+    }).catch((err: unknown) => { throw aborted ?? err }).finally(() => { this.#claimsDue() })
   }
 
   /**
@@ -6902,23 +6905,39 @@ export class LogSession {
       this.#lookAtAsks()
       // Steps left pending past `deferUnclaimedMs` run here now
       await this.#resolveDuePending()
-      // What the fold ran for others, attested and sent in the same sync
-      if (this.owesClaims && (await this.publishAttestations()) > 0) {
-        const next = await this.#syncWithHostOnce()
-        return { ...next, pulledCount: first.pulledCount + next.pulledCount, pushedCount: first.pushedCount + next.pushedCount, rewrappedCount: first.rewrappedCount + next.rewrappedCount, rejected: [...first.rejected, ...next.rejected] }
-      }
+      // Those that could not be signed before
+      this.#claimsDue()
       return first
     })
   }
 
-  /** Whether this device executed steps it has not claimed yet: the next sync signs and sends the claims. */
-  get owesClaims(): boolean {
-    return this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0
+  #claimsTimer: { readonly atOnce: boolean; readonly id: ReturnType<typeof setTimeout> } | null = null
+  readonly #claimedListeners = new Set<() => void>()
+
+  /**
+   * The one place that decides when claims go out: what this device ran goes into an entry of its own at once where others wait for it (it said in the
+   * write that it takes long, and that it claims what it comes to), else `CLAIMS_TOGETHER_MS` after the first of those owed, with whatever else ran by then.
+   * No sync sends them earlier. Whoever closes the session asks for the rest (`publishAttestations`).
+   */
+  #claimsDue(): void {
+    if (this.#closing !== null || this.#pendingAttestations.size + this.#pendingBuildClaims.size === 0) return
+    const atOnce = [...this.#pendingAttestations.values()].some(a => a.promised === true)
+    if (this.#claimsTimer !== null) {
+      if (!atOnce || this.#claimsTimer.atOnce) return
+      clearTimeout(this.#claimsTimer.id)
+    }
+    this.#claimsTimer = { atOnce, id: setTimeout(() => {
+      this.#claimsTimer = null
+      if (this.#closing !== null) return
+      // Where it fails they are owed on, and the next fold or sync tries again
+      this.publishAttestations().then(claims => { if (claims > 0 && this.#closing === null) for (const tell of this.#claimedListeners) tell() }, () => undefined)
+    }, atOnce ? 0 : CLAIMS_TOGETHER_MS) }
   }
 
-  /** Whether others wait for one of them: this device said in a write that it takes long, and that it claims what it comes to. */
-  get owesPromised(): boolean {
-    return [...this.#pendingAttestations.values()].some(a => a.promised === true)
+  /** `listener` hears each time claims went into the outbox by themselves: they go to the service with the next `publishPending` or sync. */
+  onClaimed(listener: () => void): () => void {
+    this.#claimedListeners.add(listener)
+    return () => { this.#claimedListeners.delete(listener) }
   }
 
   /** Enqueue a public-domain `wasi-proc-v3` derivation for opt-in background SP1 proving (deduplicated by drvHash, concurrency 1). */
@@ -7044,11 +7063,18 @@ export class LogSession {
   /**
    * Sign and queue an execution claim for each derivation this device executed while folding and
    * has not claimed yet (`modules.derive.attest`): one claims-only entry per domain. Returns how
-   * many claims it queued.
+   * many claims it queued. That happens by itself (`#claimsDue`): ask for it only to have them now.
    */
   publishAttestations(): Promise<number> {
-    return this.#whileOpen(() => publishAttestations(this.#derivationAccess))
+    return this.#whileOpen(() => {
+      // One after the other, so that whoever asks finds those too that are being signed
+      const run = this.#claiming.then(() => publishAttestations(this.#derivationAccess))
+      this.#claiming = run.catch(() => 0)
+      return run
+    })
   }
+
+  #claiming: Promise<number> = Promise.resolve(0)
 
   #publishing: Promise<SessionSyncResult> | null = null
 
@@ -12611,6 +12637,7 @@ export class LogSession {
       committed: (row, folded) => {
         if (run.committed >= run.finalCount) this.#keepFolded(domain, row, folded, run.authorityVersion)
         run.committed++
+        this.#claimsDue()
         this.#runCommitted.get(run)?.(run)
         if (!run.visible && row.id === run.behind) queueMicrotask(() => { this.#reveal(domain, run) })
       },

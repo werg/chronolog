@@ -46,6 +46,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A step of a program with much memory no longer reads that memory to publish it.** The store remembers which nodes link nothing, and their size (`ContentAddressedStore.leafSize`), so
   the walks before a write or a claim, and the fetch of a checkpoint that is here already, leave the pages of its memory unread. Of `npm install` with 60 MB in use, the small steps
   take 0.3 to 0.6 s instead of 2.5 to 6 s.
+- **Short runs are claimed together.** What a device's writes came to goes out in one entry 1.5 seconds after the first of them, however often the device syncs meanwhile. Until now each sync sent what it had, so one short write made two entries. Long runs, which others wait for, are claimed at once as before.
+  - `sync()` and `syncWithHost()` don't send claims any more. A `LogSession` used without an application puts them into its outbox by itself (`onClaimed`), or at once with `publishAttestations()`. `close()` of an application sends what is owed. `owesClaims` and `owesPromised` are gone.
+  - Claims that could not be made, as where what a run came to could not be read, are tried again. They were lost.
 
 ### On-log modules
 

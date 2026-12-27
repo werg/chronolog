@@ -309,6 +309,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     await author.bootFromHost()
     expect((await author.bindTopic({ topic: 'calc', module: reducer.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
     await author.authorCommand({ topic: 'calc', command: 'run', input: {}, attest: true })
+    await author.publishAttestations()
     await author.syncWithHost()
     await host.vote(logId)
     ms += 2 * SLACK_MS

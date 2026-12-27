@@ -46,6 +46,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
       const writes = await Promise.all(Array.from({ length: 4 }, (_, n) => writer.authorCommand({
         topic: 'process', command: 'run', input: { n }, attest: true,
       })))
+      await writer.publishAttestations()
       await writer.syncWithHost()
       for (const written of writes) expect(claimsAbout(writer, '/', written.factId)).toHaveLength(1)
       const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, genesis,
@@ -86,6 +87,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
         expect((await writer.bindTopic({ topic: domain, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
         const written = await writer.authorCommand({ topic: domain, command: 'run', input: {}, attest: true })
         expect(written.provisionalOutcome?.status).toBe('accepted')
+        await writer.publishAttestations()
         await writer.syncWithHost()
         const claims = claimsAbout(writer, writer.domainOf(domain), written.factId)
         expect(claims).toHaveLength(1)
@@ -142,6 +144,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
         // The write is signed by now, and says what the caller asked for then
         inputs[0]!.z = 'caller-mutated-after-signing'
         const writes = await pending
+        await writer.publishAttestations()
         await writer.syncWithHost()
         for (const [i, written] of writes.entries()) {
           expect(written.provisionalOutcome?.status).toBe('accepted')

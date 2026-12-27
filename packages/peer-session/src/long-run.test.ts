@@ -63,10 +63,10 @@ async function page(context: TestContext, limit: { readonly clockBehindMs?: numb
     return original(...args)
   })
   context.onTestFinished(() => { spy.mockRestore() })
-  /** The service's votes over a few windows, taken by all of `apps`. */
+  /** The service's votes over a few windows, taken by all of `apps`, with the claims that each owes by then. */
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (let k = 0; k < 4; k++) {
-      for (const app of apps) await app.caughtUp()
+      for (const app of apps) { await app.session.publishAttestations(); await app.caughtUp() }
       await host.vote(genesis.logId)
       clock.t += WINDOW + 50
     }

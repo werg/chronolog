@@ -99,6 +99,7 @@ async function page(context: TestContext) {
   await a.session.syncWithHost()
   const write = async (s: LogSession, topic: string, key: string, n: number, attest = false) => {
     const { factId } = await s.authorCommand({ topic, command: 'run', input: { key, n }, attest })
+    await s.publishAttestations()
     await s.syncWithHost()
     return factId
   }
@@ -216,6 +217,7 @@ describe('lazy replicas', () => {
 
     // C executes everything and claims it: B takes the claims and folds on, running nothing
     const c = await device(await writer(), { policy: { mode: 'execute' }, attest: 'all' })
+    await c.session.publishAttestations()
     await c.session.syncWithHost()
     await b.session.syncWithHost()
     await vi.waitFor(async () => expect(await states(b.session)).toEqual([{ x: 12 }, { y: 5 }]))
@@ -231,6 +233,8 @@ describe('lazy replicas', () => {
     expect(b.session.interruptedFolds.get('/')).toMatchObject({ reason: 'derivation-pending', factId: y2 })
     const before = b.reduced.length
     advance(100) // C's claims come after the step they claim (a device's clock runs ahead of `ms` by its own writes)
+    await c.session.syncWithHost()
+    await c.session.publishAttestations()
     await c.session.syncWithHost()
     await b.session.syncWithHost()
     await vi.waitFor(async () => expect(await b.session.query('plain', null)).toEqual({ y: 56 }))

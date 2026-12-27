@@ -86,6 +86,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
     clearPureWasiProcV3Memo()
     resetPerfCounters()
     await s.authorCommand({ topic: 'proc', command: 'run', input: { stdin, run: String(++runs) } })
+    await s.publishAttestations()
     await s.syncWithHost()
     return { out: (await s.query('proc', null) as string[]).at(-1), taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
   }

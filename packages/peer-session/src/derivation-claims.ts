@@ -68,13 +68,24 @@ export async function claimsFor(session: Claiming, domain: string, answers: Iter
 /**
  * Sign and queue an execution claim for each derivation this device executed while folding and
  * has not claimed yet (`modules.derive.attest`): one entry with nothing but claims per domain. Returns how
- * many claims it queued.
+ * many claims it queued. Where that fails, those that went into no entry are owed on.
  */
 export async function publishAttestations(session: LogSessionDerivationsAccess): Promise<number> {
+  const runs = new Map(session.pendingAttestations), builds = new Map(session.pendingBuildClaims), over = new Set<string>()
+  session.pendingAttestations.clear()
+  session.pendingBuildClaims.clear()
+  try { return await claimAll(session, runs, builds, over) } catch (error) {
+    for (const [key, run] of runs) if (!over.has(run.domain) && !session.pendingAttestations.has(key)) session.pendingAttestations.set(key, run)
+    for (const [key, build] of builds) if (!over.has(build.domain) && !session.pendingBuildClaims.has(key)) session.pendingBuildClaims.set(key, build)
+    throw error
+  }
+}
+
+/** `over`: takes the domains whose entry is made. */
+async function claimAll(session: LogSessionDerivationsAccess, runs: LogSessionDerivationsAccess['pendingAttestations'], builds: LogSessionDerivationsAccess['pendingBuildClaims'], over: Set<string>): Promise<number> {
   const mine = session.identity.id
   const byDomain = new Map<string, EntryStatement[]>()
-  for (const [key, { domain, answer: a, factId, promised }] of session.pendingAttestations) {
-    session.pendingAttestations.delete(key)
+  for (const { domain, answer: a, factId, promised } of runs.values()) {
     const spec = session.domainSpecs.get(domain)
     if (spec === undefined) continue
     const label = domainLabel(spec)
@@ -83,8 +94,7 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
     byDomain.set(domain, [...byDomain.get(domain) ?? [], ...await claimsFor(session, domain, [a], session.now(), factId, promised)])
   }
   // A build is a derivation too: its key, the program it gave, the build format
-  for (const [key, { domain, programRef, format }] of session.pendingBuildClaims) {
-    session.pendingBuildClaims.delete(key)
+  for (const [key, { domain, programRef, format }] of builds) {
     const spec = session.domainSpecs.get(domain)
     if (spec === undefined || domainLabel(spec) !== 'public') continue
     if (session.derivationClaims?.claims(key, 'public').some(c => c.signerHex === mine && c.runtime === format && c.outputRoot === programRef) === true) continue
@@ -99,6 +109,7 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
     const at = session.now(), notes = [...claims, ...session.guestCredentialNotes(session.domainSpecs.get(domain)!)]
     if (!canIAttest(session, { by: mine, head: { log: hexToBytes(session.logId), domain, by: hexToBytes(mine), at }, notes, family: null })) continue
     await session.commitAuthored(domain, { at, notes }, { attest: false })
+    over.add(domain)
     queued += claims.length
   }
   return queued

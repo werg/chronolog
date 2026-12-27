@@ -83,6 +83,7 @@ async function fixture(context: TestContext) {
   const row = async (pid: string) => (await tree()).find(p => p.pid === pid)
   async function send(command: string, args: Record<string, JsonValue>) {
     const op = await app.submit({ updates: [{ topic: 'procs', input: { command, arguments: args } }] })
+    await app.session.publishAttestations()
     await app.sync()
     return op.materialized()
   }
@@ -117,6 +118,7 @@ it('reuses speculative work across process intents without changing fuel or trus
   const op = await app.submit({ operationId: 'commit', updates, attest: true })
   expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
   expect(app.costs().instantiations).toBe(runs)
+  await app.session.publishAttestations()
   await app.sync()
   const result = await tree()
   expect(result[0]!.step).toBe(before[0]!.step + 1)

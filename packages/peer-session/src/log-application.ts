@@ -1,6 +1,5 @@
 import { rootNamed, type WrongRoot } from './signed-root.js'
 import { SET_REDUCER } from '@chronolog/kernel'
-import { CLAIMS_TOGETHER_MS } from './announced-runs.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import { operationError } from './operation-error.js'
@@ -1932,6 +1931,7 @@ export class LogApplicationSession {
     if (options.deferInitialSync !== true) app.#kick(0)
     app.session.tagRelay = app.#tagRelay
     app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
+    app.session.onClaimed(() => { if (!app.#closed) app.#publicationDue() })
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
       app.#giveCertificate(domain)
       if (why === 'content' && !app.#closed) app.#scheduleVoteDue()
@@ -2555,26 +2555,7 @@ export class LogApplicationSession {
     }, this.#operationIndexes(id, record))
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
-    this.#claimsDue()
     return this.#operation(id, record)
-  }
-
-  #claimsTimer: ReturnType<typeof setTimeout> | null = null
-
-  /** What this device's writes came to goes out in an entry of its own: at once where others wait for it, else with whatever else runs in a moment. */
-  #claimsDue(): void {
-    if (this.#closed || !this.session.owesClaims) return
-    const atOnce = this.session.owesPromised
-    if (this.#claimsTimer !== null) {
-      if (!atOnce) return
-      clearTimeout(this.#claimsTimer)
-    }
-    this.#claimsTimer = setTimeout(() => {
-      this.#claimsTimer = null
-      if (this.#closed) return
-      // Where it fails they are owed on, and the next sync sends them
-      this.session.publishAttestations().then(sent => { if (sent > 0 && !this.#closed) this.#publicationDue() }, () => undefined)
-    }, atOnce ? 0 : CLAIMS_TOGETHER_MS)
   }
 
   /**
@@ -7197,10 +7178,10 @@ export class LogApplicationSession {
     return this.session.seatSecrets.waits || this.#missingKeys().some(k => !noticeTagList(lockboxes) || lockboxes.includes(lockboxTag(this.logId, { ...k, recipientHex: this.id })))
   }
 
-  /** Whether this device owes the log something nobody waits for: a checkpoint, or claims for steps it executed. */
+  /** Whether this device owes the log a checkpoint, which nobody waits for. */
   #owesLater(): boolean {
-    return this.session.owesClaims || (this.#checkpointEvery > 0 && this.#signsStates() && this.approvalScope !== 'every' &&
-      [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)].some(d => this.#checkpointDueNow(d) !== null))
+    return this.#checkpointEvery > 0 && this.#signsStates() && this.approvalScope !== 'every' &&
+      [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)].some(d => this.#checkpointDueNow(d) !== null)
   }
 
   /** Sync for what can wait, at most every `CHANGE_SYNC_LINKED_MS`. */
@@ -7518,7 +7499,6 @@ export class LogApplicationSession {
     if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
     if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
     if (this.#checkTimer !== null) clearTimeout(this.#checkTimer)
-    if (this.#claimsTimer !== null) clearTimeout(this.#claimsTimer)
     if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
     if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
     if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)
@@ -7526,7 +7506,10 @@ export class LogApplicationSession {
     for (const { stop } of [...this.#beside.values()]) stop()
     // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
     const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)
+    // What it ran is claimed now, not once the time for that has come
+    const claims = await this.session.publishAttestations().catch(() => 0)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
+    if (claims > 0 && this.session.online && !this.#needsBoot && this.#retryAt <= Date.now()) await this.session.publishPending().catch(() => undefined)
     clearTimeout(patience)
     await this.#checkpointRun
     this.#unsubscribe()

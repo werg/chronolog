@@ -83,6 +83,7 @@ describe('reading the machine at a past moment', () => {
     await record(await writer.write('process', 'run', { stdin: 'hello' }))
     // rm -rf /proj
     await record(await writer.write('vfs', 'delete', { command: 'delete', arguments: { path: '/proj' } }))
+    await writer.session.publishAttestations()
     await writer.sync()
     expect(moments.map(m => m.files)).toEqual([['/proj/a.txt'], ['/proj/a.txt', '/proj/b.txt'], ['/proj/a.txt', '/proj/b.txt'], []])
     expect(moments[2]!.process).toMatchObject({ runs: 1, text: 'echo\0hello' })

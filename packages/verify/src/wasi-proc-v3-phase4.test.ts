@@ -303,6 +303,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         },
       }],
     })
+    await writer.session.publishAttestations()
     await writer.sync()
     expect((await spawn1.finalized()).outcome).toBe('accepted')
 
@@ -319,6 +320,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const fk = await writer.submit({
       updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'p1', childPid: 'p2' } } }],
     })
+    await writer.session.publishAttestations()
     await writer.sync()
     expect((await fk.finalized()).outcome).toBe('accepted')
     const p2Start = await writer.query<{ readonly status: string; readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'p2' } })
@@ -349,6 +351,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
             },
           }],
         })
+        await writer.session.publishAttestations()
         await writer.sync()
         expect((await step.finalized()).outcome).toBe('accepted')
       }
@@ -495,6 +498,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         },
       }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await sp.finalized()).outcome).toBe('accepted')
     const p1 = await aliceApp.query<{ readonly status: string; readonly waitReason: string; readonly stdout: string; readonly checkpointRoot: string; readonly ramRoot: string; readonly nextDeadlineMs: number | null }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })
@@ -521,6 +525,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         input: { command: 'deliver', arguments: { pid: 'worker-1', kind: 'stdin', data: 'from-inbox\n', step: true } },
       }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await d1.finalized()).outcome).toBe('accepted')
     const p2 = await aliceApp.query<{ readonly status: string; readonly stdout: string; readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })
@@ -531,6 +536,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const fk = await aliceApp.submit({
       updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'worker-1', childPid: 'worker-1-clone' } } }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await fk.finalized()).outcome).toBe('accepted')
     const clone = await aliceApp.query<{ readonly checkpointRoot: string; readonly ramRoot: string }>('procs', { query: 'get', arguments: { pid: 'worker-1-clone' } })
@@ -545,6 +551,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         input: { command: 'signal', arguments: { pid: 'worker-1', signal: 'SIGUSR1', step: true } },
       }],
     })
+    await aliceApp.session.publishAttestations()
     await aliceApp.sync()
     expect((await sig.finalized()).outcome).toBe('accepted')
     const pDone = await aliceApp.query<{ readonly status: string; readonly exitCode: number; readonly stdout: string }>('procs', { query: 'get', arguments: { pid: 'worker-1' } })

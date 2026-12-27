@@ -120,8 +120,8 @@ describe('application submissions whose runs are claimed', () => {
       gate.resolve()
       await sync
     }
-    // The second write, and what both came to
-    expect(uploads).toHaveBeenCalledTimes(3)
+    // The second write
+    expect(uploads).toHaveBeenCalledTimes(2)
     expect(await app.query('process', null)).toMatchObject({ count: 2, text: 'echo\0next' })
   })
 
@@ -136,6 +136,7 @@ describe('application submissions whose runs are claimed', () => {
     expect(await app.session.publishAttestations()).toBe(0)
     const own = await app.submit({ operationId: 'own', updates: updates('local') })
     const plain = await app.submit({ operationId: 'plain', updates: updates('plain'), attest: false })
+    await app.session.publishAttestations()
     await app.sync()
     const claims = (id: string) => claimsAbout(app.session, '/', id)
     expect(claims(other.id)).toEqual([])
@@ -219,7 +220,7 @@ describe('application submissions whose runs are claimed', () => {
     const operation = await app.submit({ operationId: 'isolated', updates: updates('author'), attest: true })
     expect(await simulated).toMatchObject({ text: 'echo\0simulation' })
     expect(programFetches).toBe(1)
-    await app.sync()
+    await app.session.publishAttestations()
     expect(claimsAbout(app.session, '/', operation.id)).toHaveLength(1)
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0author' })
   })
@@ -278,7 +279,7 @@ describe('application submissions whose runs are claimed', () => {
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0at once' })
     pulled.resolve()
     await syncing
-    await app.sync()
+    await app.session.publishAttestations()
     expect(claimsAbout(app.session, '/', op.id)).toHaveLength(attest ? 1 : 0)
     expect(run).toHaveBeenCalledTimes(1)
   })
