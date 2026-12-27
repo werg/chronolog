@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { expect, it } from 'vitest'
-import { PROCESS_RULES, PUBLIC_RUN, handOverRun, openRun, runArgs, runEnvironment, runFuel, runJournal, runKey, runLimits, runOutcome, stateRun, takeRun } from './run-statement.js'
+import { PROCESS_RULES, PUBLIC_RUN, handOverRun, openRun, runArgs, runEnvironment, runFuel, runJournal, runKey, readOutcome, runLimits, runOutcome, SLICE_ENDS, sliceOutcome, RUN_ENDS, stateRun, takeRun } from './run-statement.js'
 
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex')
 const bytes = (text: string): Uint8Array => new Uint8Array(Buffer.from(text))
@@ -26,6 +26,18 @@ it('gives a run the name that all give it', () => {
     '3bd4ac90082916073bed3d18c20c43399a615db92ce34956019a6bce1b8357dd',
     '37e8633e3e1a179dd4b91f530bf923488da5922d6b30779e109a7d6f87c38239',
   ])
+})
+
+it('says of a slice that it is one, whatever it ended with', () => {
+  const ends = [...RUN_ENDS.map(end => runOutcome(end)), ...SLICE_ENDS.map(end => sliceOutcome(end))].map(hex)
+  expect(ends).toEqual(['00', '01', '02', '03', '04', '05', '06', '80', '81', '82', '83', '84', '85', '86', '87'].map(end => `${end}0000000000`))
+  expect(hex(stateRun(salt, { ...fields, rules: bytes('a slice'), outcome: sliceOutcome('exit', -2) }).run)).toBe('af542f7cdb227a132396cea0438977556af050d7c66ac64d8ecbde85335de5f6')
+  expect(hex(stateRun(salt, { ...fields, rules: bytes('a slice'), outcome: sliceOutcome('suspended', 1) }).run)).toBe('7669309dfe65820396edb08a3fc17b22765271bfb766f7a3abda513f22a4b4c7')
+  expect(readOutcome(sliceOutcome('suspended', 1))).toEqual({ slice: true, end: 'suspended', code: 1, signal: 0 })
+  expect(readOutcome(sliceOutcome('exit', -2, 9))).toEqual({ slice: true, end: 'exit', code: -2, signal: 9 })
+  expect(readOutcome(runOutcome('exit', -2))).toEqual({ slice: false, end: 'exit', code: -2, signal: 0 })
+  // `suspended` without the mark of a slice, an end that there isn't, and other lengths
+  for (const no of ['070000000000', '880000000000', 'ff0000000000', '8000000000', '80000000000000', '']) expect(readOutcome(Uint8Array.from(Buffer.from(no, 'hex')))).toBeNull()
 })
 
 it('opens single fields of a run, and none that it did not have', () => {

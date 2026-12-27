@@ -9,6 +9,7 @@ import { ANN, BEN, CHECKER, checkSealed, h, LOG, openedOf, topicOf } from './pri
 import { privateAxiomsArgs, privateCode, privateJson, readRunAxioms, type RunAxiom, RUN_AXIOMS_READS, runAxiomsArgs, runAxiomsInput } from './run-axioms.js'
 import { PRIVATE_BALANCE_REF, RUN_AXIOMS_REF } from './sealed-programs.generated.js'
 import { standInReceipt } from './sealed-stand-in.js'
+import { SLICE_OUTCOMES } from './slice-stand-in.js'
 
 vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
@@ -121,6 +122,12 @@ it('axioms are said of one run to whoever asks, without a topic', async () => {
   // Something that isn't of the run, and an axiom about what isn't opened
   expect((await t.prove(runAxiomsInput({ ...run, shown: run.shown.with(-1, run.shown.at(-1)! ^ 1) }), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:run')
   expect((await t.prove(runAxiomsInput(hidden.read(['input', 'stdout', 'outcome', 'given'])), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:axiom')
+  // A slice of a job, whose last one exits like a whole run
+  for (const slice of SLICE_OUTCOMES) {
+    const part = await t.prove(asks(256 * 65536, null, 'yes'), { module: await t.put(obeys()), args: ['x'], opens: [], slice })
+    expect((await t.prove(runAxiomsInput(part.read(['input', 'stdout', 'outcome', 'limits', 'given'])), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:outcome')
+    expect(() => readRunAxioms({ ...opened, outcome: slice }, { axioms, run: hidden.run.stated.run })).toThrow('RUN_AXIOMS_REFUSED')
+  }
   // A run that took another proof, or that doesn't show whether it did
   const took = await t.prove(asks(256 * 65536, null, 'yes'), { module: await t.put(obeys('', new Uint8Array(32).fill(9))), args: ['x'], opens: [] })
   expect((await t.prove(runAxiomsInput(took.read(['input', 'stdout', 'outcome', 'limits', 'given'])), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:given')

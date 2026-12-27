@@ -2383,6 +2383,10 @@ impl Process {
                 let unsupported = || Err(Stop::Unsupported(String::from("chronolog_proc.zk_verify")));
                 let (rl, jl) = (u(1) as usize, u(3) as usize);
                 let mem = inst.memory();
+                // Our own proofs may be larger, and are for another checker
+                if valid(mem, s(0), rl as i64) && mem[u(0) as usize..][..rl].starts_with(b"wasm-native/") {
+                    return unsupported();
+                }
                 if rl == 0 || rl > 1024 * 1024 || jl > 32 * 1024 || !valid(mem, s(0), rl as i64) || !valid(mem, s(2), jl as i64) || (s(4) != 0 && !valid(mem, s(4), 32)) {
                     return Ok(-2i32 as u32);
                 }

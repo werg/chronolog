@@ -18,6 +18,11 @@ pub use chronolog_wasm_compiler::stops;
 mod float;
 pub mod program;
 mod slots;
+<<<<<<< ours
+=======
+pub mod stops;
+mod tables;
+>>>>>>> theirs
 mod vector;
 use program::*;
 
@@ -138,6 +143,8 @@ enum I {
 enum End {
     Jump(Block),
     Br(Cc, bool, V, V, Block, Block),
+    /// By a comparison of floating point: its flags as those of `I::Float`.
+    BrFloat(u64, V, V, Block, Block),
     Return,
     Halt,
     /// To this line, with this frame. Only the system goes so.
@@ -203,7 +210,7 @@ impl I {
 
 impl End {
     fn uses(&mut self, mut f: impl FnMut(&mut V)) {
-        if let End::Br(_, _, a, b, ..) | End::Go(a, b) = self {
+        if let End::Br(_, _, a, b, ..) | End::BrFloat(_, a, b, ..) | End::Go(a, b) = self {
             f(a);
             f(b);
         }
@@ -211,7 +218,11 @@ impl End {
     fn to(&self) -> [Option<Block>; 2] {
         match self {
             End::Jump(a) => [Some(*a), None],
+<<<<<<< ours
             End::Br(.., a, b) | End::Due(a, b) => [Some(*a), Some(*b)],
+=======
+            End::Br(.., a, b) | End::BrFloat(.., a, b) => [Some(*a), Some(*b)],
+>>>>>>> theirs
             _ => [None; 2],
         }
     }
@@ -797,6 +808,8 @@ struct Lower<'m> {
     types: Vec<u64>,
     /// Whether a table has functions of the program only.
     table_deep: Vec<bool>,
+    /// More about each table, if the program writes to one.
+    lists: Vec<tables::Lists>,
     /// Where the bytes of each data segment are among the cells of the tables, and the global that says how many it still has.
     data: Vec<Option<(u64, u32)>>,
     /// The number of its first own global.
@@ -1107,14 +1120,8 @@ impl Lower<'_> {
             }
             Op::ConstRef(d, _, f) => g.mov(d, K(f.map_or(0, |f| f as u64 + 1))),
             Op::RefIsNull { dst, src } => return self.set(g, Cc::Eq, true, dst, R(src), K(0)),
-            Op::TableGet { dst, table, idx } => {
-                let (first, len) = self.tables[table as usize];
-                let trap = g.trap("an entry that a table doesn't have");
-                g.check(Cc::Lt, R(idx), K(len), trap);
-                let at = g.shift(Sh::Shl, true, R(idx), K(3));
-                let entry = g.load(at, self.place.table() + 8 * first, 8);
-                g.mov(dst, entry);
-            }
+            Op::TableGet { dst, table, idx } => self.table_get(g, dst, table, idx),
+            Op::TableSet { table, idx, val } => self.table_set(g, table, idx, val),
             Op::MemorySize(d) => g.i(I::Get(d, self.of_memory(PAGES))),
             Op::MemoryGrow { dst, delta } => {
                 let most = g.of_memory(MOST);
@@ -1342,15 +1349,8 @@ impl Lower<'_> {
 
     /// How deep the functions of a table lie. One number for all of them for now, since the arguments are placed before it is known which one is called.
     fn table_step(&self, table: u32) -> u64 {
-        let mut steps: Vec<u64> = self
-            .m
-            .elements
-            .iter()
-            .filter(|e| e.table_idx == Some(table))
-            .flat_map(|e| &e.items)
-            .flatten()
-            .map(|f| self.step(*f))
-            .collect();
+        let of = self.functions_of(table);
+        let mut steps: Vec<u64> = of.iter().map(|f| self.step(*f)).collect();
         steps.sort_unstable();
         steps.dedup();
         match steps[..] {
@@ -1368,7 +1368,48 @@ struct Facts {
     known: Vec<(u32, V, u32)>,
     sets: Vec<Option<(u32, Comparison, [u32; 2])>>,
 }
-type Comparison = (Cc, bool, V, V);
+#[derive(Clone, Copy)]
+enum Comparison {
+    Whole(Cc, bool, V, V),
+    /// By `program::floats::sum`.
+    Float(u64, V, V),
+}
+impl Comparison {
+    fn of(i: &I) -> Option<Self> {
+        match *i {
+            I::Set(cc, wide, _, a, b) => Some(Self::Whole(cc, wide, a, b)),
+            I::Float(Class::FSum, flags, _, a, b) if floats::sum::compares(flags) => {
+                Some(Self::Float(flags, a, b))
+            }
+            _ => None,
+        }
+    }
+    fn operands(self) -> [V; 2] {
+        match self {
+            Self::Whole(_, _, a, b) | Self::Float(_, a, b) => [a, b],
+        }
+    }
+    /// This, or that it isn't so.
+    fn unless(self, not: bool) -> Self {
+        match self {
+            Self::Whole(cc, wide, a, b) if not => Self::Whole(cc.not(), wide, a, b),
+            Self::Float(flags, a, b) if not => Self::Float(flags ^ floats::sum::NOT, a, b),
+            is => is,
+        }
+    }
+    fn set(self, d: Reg) -> I {
+        match self {
+            Self::Whole(cc, wide, a, b) => I::Set(cc, wide, d, a, b),
+            Self::Float(flags, a, b) => I::Float(Class::FSum, flags, d, a, b),
+        }
+    }
+    fn branch(self, yes: Block, no: Block) -> End {
+        match self {
+            Self::Whole(cc, wide, a, b) => End::Br(cc, wide, a, b, yes, no),
+            Self::Float(flags, a, b) => End::BrFloat(flags, a, b, yes, no),
+        }
+    }
+}
 impl Facts {
     fn new(regs: usize) -> Self {
         Self {
@@ -1395,7 +1436,7 @@ impl Facts {
     }
     fn set(&self, r: Reg) -> Option<Comparison> {
         let (block, is, count) = self.sets[r as usize]?;
-        (block == self.block && [is.2, is.3].map(|v| self.count(v)) == count).then_some(is)
+        (block == self.block && is.operands().map(|v| self.count(v)) == count).then_some(is)
     }
     fn write(&mut self, d: Reg, i: &I) {
         self.writes[d as usize] += 1;
@@ -1403,11 +1444,14 @@ impl Facts {
         self.sets[d as usize] = None;
         match *i {
             I::Mov(_, v) => self.known[d as usize] = (self.block, v, self.count(v)),
-            I::Set(cc, w, _, a, b) if a != R(d) && b != R(d) => {
-                let count = [self.count(a), self.count(b)];
-                self.sets[d as usize] = Some((self.block, (cc, w, a, b), count));
+            _ => {
+                if let Some(is) = Comparison::of(i)
+                    && !is.operands().contains(&R(d))
+                {
+                    let count = is.operands().map(|v| self.count(v));
+                    self.sets[d as usize] = Some((self.block, is, count));
+                }
             }
-            _ => {}
         }
     }
 }
@@ -1504,9 +1548,9 @@ impl Fun {
                 i.uses(|v| facts.find(v));
                 // A comparison with 0 of a comparison
                 if let I::Set(cc @ (Cc::Eq | Cc::Ne), _, d, R(r), K(0)) = i
-                    && let Some((of, wide, a, b)) = facts.set(r)
+                    && let Some(is) = facts.set(r)
                 {
-                    i = I::Set(if cc == Cc::Eq { of.not() } else { of }, wide, d, a, b);
+                    i = is.unless(cc == Cc::Eq).set(d);
                 }
                 if let Some(v) = compute(&i) {
                     i = I::Mov(*i.def().unwrap(), K(v));
@@ -1542,16 +1586,9 @@ impl Fun {
             end.uses(|v| facts.find(v));
             if let End::Br(cc @ (Cc::Eq | Cc::Ne), w, a, b, yes, no) = end {
                 if let (R(r), K(0)) = (*a, *b)
-                    && let Some((of, wide, x, y)) = facts.set(r)
+                    && let Some(is) = facts.set(r)
                 {
-                    *end = End::Br(
-                        if *cc == Cc::Eq { of.not() } else { of },
-                        wide,
-                        x,
-                        y,
-                        *yes,
-                        *no,
-                    );
+                    *end = is.unless(*cc == Cc::Eq).branch(*yes, *no);
                 } else if let (K(x), K(y)) = (*a, *b) {
                     *end = End::Jump(if holds(*cc, *w, x, y) { *yes } else { *no });
                 }
@@ -1956,6 +1993,12 @@ impl Out {
                     let (line, frame) = (self.reg(line, spare), self.reg(frame, spare + 1));
                     self.put(Class::Go, line, 0, frame, [0; 3]);
                 }
+                End::BrFloat(flags, x, y, yes, no) => {
+                    let (x, y) = (self.reg(x, spare), self.reg(y, spare + 1));
+                    // Its result goes to a slot that nobody reads
+                    self.put(Class::FSum, x, spare, y, [flags, to(yes) as u64, 0]);
+                    self.lines.last_mut().unwrap().next = to(no);
+                }
                 End::Return => self.put(Class::Ret, RETURN, 0, 0, [f.step.wrapping_neg(), 0, 0]),
                 End::Halt => self.put(Class::Halt, 0, 0, 0, [0; 3]),
                 End::Settle => {
@@ -1997,6 +2040,10 @@ impl Out {
             i.next = find(i.next);
             if matches!(i.class, Class::BrI | Class::BrR | Class::Due) {
                 i.c[1] = (find(i.c[1] as u32) ^ i.next) as u64;
+            }
+            if i.class == Class::FSum && i.c[1] != 0 {
+                let other = find(std::mem::take(&mut i.c[1]) as u32) ^ i.next;
+                i.c[0] |= (other as u64) << floats::sum::WHERE;
             }
             if matches!(i.class, Class::Call | Class::CallR) {
                 i.c[0] = find(i.c[0] as u32) as u64;
@@ -2476,6 +2523,11 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
             lengths.push(n);
         }
     }
+    let lists = tables::lists(m, |n| table(n).0);
+    // The instances of a module have one table between them
+    if role == Role::Run && !lists.is_empty() {
+        return Err("a program beside the system that writes to a table".into());
+    }
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
     let ends = if guest { 3 } else { 0 };
     let landing = (role == Role::System) as usize;
@@ -2488,20 +2540,15 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         tables,
         table_steps: vec![],
         types,
-        table_deep: vec![true; m.tables.len()],
+        table_deep: vec![],
+        lists,
         data,
         globals: place.globals + FIRST_GLOBAL + LENGTHS + lengths.len() as u32,
     };
-    for e in &m.elements {
-        if let Some(t) = e.table_idx
-            && e.items
-                .iter()
-                .flatten()
-                .any(|f| (*f as usize) < m.imports.len())
-        {
-            l.table_deep[t as usize] = false;
-        }
-    }
+    let of_system = |f: &u32| (*f as usize) < m.imports.len();
+    l.table_deep = (0..m.tables.len() as u32)
+        .map(|t| !l.functions_of(t).iter().any(of_system))
+        .collect();
     l.table_steps = (0..m.tables.len() as u32)
         .map(|t| l.table_step(t))
         .collect();
@@ -2640,39 +2687,50 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
             .for_each(|(i, byte)| put(memory_at + at + i as u64, *byte));
     }
     let mut bridges = BTreeMap::new();
+    // What a table has for a function
+    let mut entry_of = |t: u32, f: u32| {
+        let type_of = m.func_type_indices[f as usize] as usize;
+        let kind = l.types[type_of];
+        let (entry, step) = (entries[l.callee(f)], l.step(f));
+        let far = l.table_steps[t as usize];
+        let entry = if step == far {
+            entry
+        } else {
+            let of = &m.types[type_of];
+            *(bridges.entry((entry, step))).or_insert_with(|| out.bridge(entry, step, of))
+        };
+        if far >> 24 != 0 {
+            return Err("a function with too large a frame".to_string());
+        }
+        Ok(entry as u64 | kind << 24 | far << 40)
+    };
+    let mut put_cell = |cell: u64, v: u64| {
+        let at = place.table() + 8 * cell;
+        let bytes = v.to_le_bytes().into_iter().enumerate();
+        bytes.for_each(|(k, b)| put(at + k as u64, b));
+    };
     for e in &m.elements {
         let (Some(t), Some(at)) = (e.table_idx, &e.offset) else {
             continue;
         };
         let at = constant(at, &own)?;
-        if at + e.items.len() as u64 > l.tables[t as usize].1 {
+        let (first, len) = l.tables[t as usize];
+        if at + e.items.len() as u64 > len {
             return Err("elements outside of the table".into());
         }
         for (i, f) in e.items.iter().enumerate() {
-            let at = place.table() + 8 * (l.tables[t as usize].0 + at + i as u64);
-            let mut put = |entry: u64| {
-                let bytes = entry.to_le_bytes().into_iter().enumerate();
-                bytes.for_each(|(k, b)| put(at + k as u64, b));
-            };
-            let Some(f) = f else {
-                // It takes back what an earlier segment put there
-                put(0);
-                continue;
-            };
-            let type_of = m.func_type_indices[*f as usize] as usize;
-            let kind = l.types[type_of];
-            let (entry, step) = (entries[l.callee(*f)], l.step(*f));
-            let entry = if step == l.table_steps[t as usize] {
-                entry
-            } else {
-                let of = &m.types[type_of];
-                *(bridges.entry((entry, step))).or_insert_with(|| out.bridge(entry, step, of))
-            };
-            let far = l.table_steps[t as usize];
-            if far >> 24 != 0 {
-                return Err("a function with too large a frame".into());
+            let i = at + i as u64;
+            // Null takes back what an earlier segment put there
+            put_cell(first + i, f.map_or(Ok(0), |f| entry_of(t, f))?);
+            if let Some(lists) = l.lists.get(t as usize) {
+                put_cell(lists.names + i, f.map_or(0, |f| f as u64 + 1));
             }
-            put(entry as u64 | kind << 24 | far << 40);
+        }
+    }
+    for (t, lists) in l.lists.iter().enumerate() {
+        let Some(first) = lists.entries else { continue };
+        for f in l.functions_of(t as u32) {
+            put_cell(first + f as u64 + 1, entry_of(t as u32, f)?);
         }
     }
     // Every number of a line has one meaning

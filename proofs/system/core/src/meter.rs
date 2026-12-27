@@ -82,7 +82,7 @@ const ALLOWED_PROC_IMPORTS: &[&str] = &[
     "log_query", "sql_query", "sql_exec", "source_query", "source_push", "user_lookup", "topic_write",
     "cas_get", "cas_put", "sha256", "sha1", "deflate_raw", "inflate_raw",
     "spawn", "last_out_len", "read_last_out", "poll_event", "await_input",
-    "tty_size", "present_frame", "zk_verify",
+    "tty_size", "present_frame", "zk_verify", "zk_verify_module",
 ];
 /// Dynamic-linking host functions imported from `env` (`DL_FUNCTIONS` in `wasm-instrumentation.ts`):
 /// `(name, i32_param_count)`, each returning one `i32`.

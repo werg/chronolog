@@ -546,3 +546,21 @@ fn calls_at_the_greatest_depth() {
     assert_eq!(none.len(), 1);
     assert!(none[0].1.contains('7'));
 }
+
+/// A program without a proof may be one that a run could start. A run that does start it has none either.
+#[test]
+fn a_program_without_a_proof_is_not_started() {
+    let child = |body: &str| module("(table 1 funcref) (elem declare func $exit)", body);
+    let start = |child: Vec<u8>| {
+        let (tool, mut of) = case("spawn-json");
+        of.executables.iter_mut().for_each(|e| e.module = child.clone());
+        let program = program(&tool, &of);
+        (program.others.len(), program.run(&request_of(&tool, of), MOST).map(|run| run.steps))
+    };
+    let (known, run) = start(child("(call $exit (i32.const 3))"));
+    assert_eq!(known, 1);
+    run.unwrap();
+    let (known, run) = start(child("(table.set (i32.const 0) (ref.func $exit)) (call $exit (i32.const 3))"));
+    assert_eq!(known, 0);
+    assert!(run.is_err());
+}

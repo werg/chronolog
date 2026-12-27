@@ -17,6 +17,7 @@ import { ROOT_FOLLOWS_ARGS, type RootFollowsAsk, readRootFollows, rootFollowsInp
 import { readableRun, type RunToRead } from './run-axioms.js'
 import { KEPT_CODE_REF, PRIVATE_BALANCE_REF, PRIVATE_HISTORY_REF, PRIVATE_NOTES_REF, ROOT_FOLLOWS_REF } from './sealed-programs.generated.js'
 import { standInReceipt } from './sealed-stand-in.js'
+import { asSlice, SLICE_OUTCOMES } from './slice-stand-in.js'
 
 vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
@@ -49,24 +50,25 @@ async function setUp(topic: string, bind = topic, config: Readonly<Record<string
     await expect.poll(async () => { await app.sync(); rows = (await app.show('/', rootFollowsRows(topic)))?.rows[0]; return rows !== undefined }, { timeout: 30_000, interval: 100 }).toBe(true)
     return rows!
   }
-  const run = async (name: string, stdin: Uint8Array, args: readonly string[], place: Uint8Array) => {
+  const run = async (name: string, stdin: Uint8Array, args: readonly string[], place: Uint8Array, slice?: Uint8Array) => {
     const module = await wasm(name), salt = new Uint8Array(32).fill(5)
-    const out = await runWasiProcessForProof({
+    const whole = await runWasiProcessForProof({
       cas: app.cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: module, maxFuel: 200_000_000, maxMemoryBytes: 256 * 65536 },
       inputs: { args: [...args], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(stdin) }, context: {}, partition: 'public', salt, place,
     })
-    const { exitCode, stderr } = out.output as { exitCode: number; stderr: string }, read = readableRun(out, PRIVATE_HISTORY_READS, standInReceipt(out.journal))
+    const out = slice === undefined ? whole : asSlice(whole, salt, slice)
+    const { exitCode, stderr } = whole.output as { exitCode: number; stderr: string }, read = readableRun(out, PRIVATE_HISTORY_READS, standInReceipt(out.journal))
     return { why: exitCode === 0 ? null : stderr.trim(), read, opened: openedOf(read.shown) }
   }
   /** The one proof of the steps from `from` to `to`. */
-  const history = async (from: number, to: number, o: Partial<FoldedRules> = {}) => {
+  const history = async (from: number, to: number, o: Partial<FoldedRules> = {}, slice?: Uint8Array) => {
     const { log, topic: at } = { log: genesis.logId, topic, ...o }, steps: RunToRead[] = []
     for (let i = from; i < to; i++) {
       const { args, place } = privateStateRun({ log, topic: at, author: principalOf(ANN.publicKeyHex) })
       const { read } = await run('private-balance', advanceInput({ key: h(i + 1), state: amount(left[i]!), nextKey: h(i + 2), asks: amount(left[i]! - left[i + 1]!) }), args, place)
       steps.push(o.image === undefined ? read : { ...read, receipt: standInReceipt(read.journal, hexToBytes(o.image)) })
     }
-    const made = await run('private-history', privateHistoryInput({ steps }), privateHistoryArgs({ log, topic: at, from: head(from), program: PRIVATE_BALANCE_REF, ...o }), new Uint8Array(32).fill(8))
+    const made = await run('private-history', privateHistoryInput({ steps }), privateHistoryArgs({ log, topic: at, from: head(from), program: PRIVATE_BALANCE_REF, ...o }), new Uint8Array(32).fill(8), slice)
     expect(made.why).toBe(null)
     return made.read
   }
@@ -98,6 +100,8 @@ describe('a root that follows from another', () => {
     expect(await no({ history: await t.history(0, 1) })).toBe('root-follows:broken')
     expect(await no({ history: await t.history(1, 2) })).toBe('root-follows:broken')
     expect(await no({ history: await t.history(0, 2, { topic: 'other' }) })).toBe('root-follows:history')
+    // The same history, but by a slice of a job
+    for (const slice of SLICE_OUTCOMES) expect(await no({ history: await t.history(0, 2, {}, slice) })).toBe('root-follows:history')
     // Another root than the rows are under, another topic, and another program than the one that is bound
     expect(await no({ to: { ...to, root: to.root.map(b => b ^ 1) } })).toBe('root-follows:root')
     expect(await no({ topic: 'other' })).toBe('root-follows:topic')

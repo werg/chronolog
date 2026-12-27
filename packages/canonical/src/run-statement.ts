@@ -11,6 +11,8 @@ import { sha256Sync } from './sync-hash.js'
 export const RUN_FIELDS = ['program', 'rules', 'args', 'input', 'environment', 'grants', 'limits', 'place', 'outcome', 'stdout', 'stderr', 'effects', 'reads', 'state', 'fuel', 'given'] as const
 export type RunField = (typeof RUN_FIELDS)[number]
 export { PROCESS_RULES }
+/** The `rules` of one slice of a job (docs/WASM_NATIVE_JOBS.md): those of a process, by their name. */
+export const SLICE_RULES: string = PROCESS_RULES.replace(' ', ' quantum ')
 /** The salt of a public run: everybody has its keys. */
 export const PUBLIC_RUN: Uint8Array = new Uint8Array(32)
 
@@ -132,4 +134,24 @@ export function runOutcome(end: (typeof RUN_ENDS)[number], code = 0, signal = 0)
   new DataView(out.buffer).setInt32(1, code, true)
   out[5] = signal
   return out
+}
+
+/**
+ * Added to the number of an end if the run is a slice of a longer one (docs/WASM_NATIVE_JOBS.md). Everybody can prove the last slice of a job from a state of their own making, and it exits like any
+ * program. So no slice has an outcome that a whole run can have, and who compares with `exit` refuses it.
+ */
+const SLICE = 0x80
+/** How a slice ended: like its job, or `suspended`, and the job goes on from its `state`. */
+export const SLICE_ENDS = [...RUN_ENDS, 'suspended'] as const
+/** `outcome` of a slice. For `suspended` the code says what the job waits for. */
+export function sliceOutcome(end: (typeof SLICE_ENDS)[number], code = 0, signal = 0): Uint8Array {
+  const out = runOutcome('exit', code, signal)
+  out[0] = SLICE | SLICE_ENDS.indexOf(end)
+  return out
+}
+/** What an `outcome` says. Null if no run and no slice has it. */
+export function readOutcome(outcome: Uint8Array): { readonly slice: boolean; readonly end: (typeof SLICE_ENDS)[number]; readonly code: number; readonly signal: number } | null {
+  const slice = outcome[0]! >= SLICE, end = (slice ? SLICE_ENDS : RUN_ENDS)[outcome[0]! & ~SLICE]
+  if (outcome.length !== 6 || end === undefined) return null
+  return { slice, end, code: new DataView(outcome.buffer, outcome.byteOffset, 6).getInt32(1, true), signal: outcome[5]! }
 }
