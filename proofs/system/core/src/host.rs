@@ -16,7 +16,7 @@
 use crate::content::{Content, Hash};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
 use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
-use crate::script::{is_script, program_of, Holds, Not, ProgramFiles, SCRIPT_HEAD};
+use crate::script::{program_of, starts_another, Holds, Not, ProgramFiles, SCRIPT_HEAD};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
 use crate::signals::{Begins, Signals};
 use crate::sockets::{self, Passed, Endpoint, EndpointKind, Net};
@@ -4964,8 +4964,8 @@ impl ProgramFiles for Startable<'_> {
                 unsupported("wasi_ext.posix_spawn of a program file").map_err(Not::Stop)
             } else if !self.may_run(mode) {
                 Err(ERRNO_ACCES.into())
-            } else if is_script(&head) {
-                Ok(Holds::Script { head, path: called })
+            } else if starts_another(&head) {
+                Ok(Holds::Another { head, path: called })
             } else {
                 Err(ERRNO_NOEXEC.into())
             };
@@ -4986,11 +4986,11 @@ impl ProgramFiles for Startable<'_> {
         if head.starts_with(b"\0asm") {
             return Err(Not::Stop(no_program));
         }
-        if !is_script(&head) {
+        if !starts_another(&head) {
             return Err(ERRNO_NOEXEC.into());
         }
         self.sh.charge_host(self.inst, head.len() as u64)?;
-        Ok(Holds::Script { head, path: if path.starts_with("/pkg/") { file } else { called } })
+        Ok(Holds::Another { head, path: if path.starts_with("/pkg/") { file } else { called } })
     }
 }
 

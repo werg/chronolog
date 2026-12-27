@@ -7,7 +7,7 @@ import { moduleRejection } from './wasm-compile-budget.js'
 import {
   madeWith, posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SHARED_MEMORY_PATH, WasiExt, type StoredEndpoints, type StoredWasiExt, type DeviceNode,
 } from './wasi-ext.js'
-import { isScript, programOf, SCRIPT_HEAD } from './script-line.js'
+import { programOf, SCRIPT_HEAD, startsAnother } from './script-line.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGNALS_NOT_ENDING, SIGSEGV, SIGWINCH, SIGXCPU } from './process-signals.js'
 import {
   DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
@@ -3241,17 +3241,17 @@ function buildQuantumWasiHost(init: {
           // A command that is no program may be a script, whose file its interpreter finds in `/bin`
           const file = `/bin/${command}`, node = readable(() => init.packages.at(file))
           if (typeof node === 'number' || node?.kind !== 'file') return { program: { command } }
-          const script = readable(() => headOf(PagedFile.over(node.reader, pageStore)))
-          if (typeof script === 'number' || !isScript(script)) return { program: { command } }
-          charge(script.length)
-          return { script, path: path.startsWith('/pkg/') ? file : called }
+          const head = readable(() => headOf(PagedFile.over(node.reader, pageStore)))
+          if (typeof head === 'number' || !startsAnother(head)) return { program: { command } }
+          charge(head.length)
+          return { head, path: path.startsWith('/pkg/') ? file : called }
         }
         const file = fileOf(path) as PagedFile, sub = pkgSub(path), programRef = sub === null ? undefined : init.programFile(sub.slice(1))
         if (file.byteLength > WASM_ENGINE_LIMITS.module_size) return mayRun(path) ? 45 : 2 // ENOEXEC, EACCES
         charge(Math.min(SCRIPT_HEAD, file.byteLength))
         if (programRef === undefined) {
           const head = headOf(file)
-          if (!isWasmMagic(head)) return !mayRun(path) ? 2 : isScript(head) ? { script: head, path: called } : 45 // EACCES, ENOEXEC
+          if (!isWasmMagic(head)) return !mayRun(path) ? 2 : startsAnother(head) ? { head, path: called } : 45 // EACCES, ENOEXEC
         }
         charge(file.byteLength)
         return { program: programRef !== undefined ? { programRef } : { bytes: file.bytes(), ...(sub === null ? {} : { file: path }) } }

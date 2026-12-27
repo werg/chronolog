@@ -31,6 +31,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A draft that only its author can finish** ([DRAFTS.md](docs/DRAFTS.md#when-it-goes-out-and-when-it-ends)): `app.draft({ updates, untilEnd: true })`, for what means nothing before its end, like a shape that is being dragged. A page loads the code of drafts with its first draft.
 - **epoll, eventfd and signalfd** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#waiting-for-many)): `epoll_open`, `epoll_ctl` and `epoll_wait`, `event_open` and `sig_open`, with Linux's numbers and rules (`EPOLLET`, `EPOLLONESHOT`,
   `EPOLLEXCLUSIVE`, epolls in epolls). They watch all that a job has but files. A wait costs by what has changed and not by what is watched.
+- **An ELF file starts the command `/bin/ld.so`** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#scripts)), as a script starts its interpreter. A package by that name says what becomes of Linux executables.
+  Without one, starting such a file stays `NOEXEC`.
 
 ### On-log modules
 

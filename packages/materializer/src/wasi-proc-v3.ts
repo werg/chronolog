@@ -58,7 +58,7 @@ import { type ChronologCallHost, chronologCalls } from './wasi-chronolog-calls.j
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { baseDirectory, type Directory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, openingRights, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
-import { isScript, programOf, SCRIPT_HEAD } from './script-line.js'
+import { programOf, SCRIPT_HEAD, startsAnother } from './script-line.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
@@ -1309,7 +1309,7 @@ function scriptCommand(
       if (st?.kind !== 'file') return ERRNO_NOEXEC
       const head = new Uint8Array(Math.min(SCRIPT_HEAD, st.size))
       files.open(path).readInto(0, head)
-      return isScript(head) ? { script: head, path } : ERRNO_NOEXEC
+      return startsAnother(head) ? { head, path } : ERRNO_NOEXEC
     },
   })
   return typeof found === 'number' ? null : { ref: packages[found.program.command]!, bin: found.program.command, args: found.args }
@@ -2762,28 +2762,28 @@ function buildProcessHost(
     read({ path, called, command }) {
       if (command === null) {
         const found = readable(() => fileProgram(path))
-        return typeof found === 'number' ? found : found instanceof Uint8Array ? { script: found, path: called } : { program: found }
+        return typeof found === 'number' ? found : found instanceof Uint8Array ? { head: found, path: called } : { program: found }
       }
       const program = childProgram(shared.packages[command]!, command)
       if (program !== null) return { program }
       // A command that is no program may be a script, whose file its interpreter finds in `/bin`
       const file = `/bin/${command}`, st = readable(() => shared.vfs.stat(file))
       if (st === null || typeof st === 'number' || st.kind !== 'file') return ERRNO_NOEXEC
-      const script = readable(() => headOf(file, st.size))
-      if (typeof script === 'number' || !isScript(script)) return ERRNO_NOEXEC
-      chargeHost(script.length)
-      return { script, path: path.startsWith('/pkg/') ? file : called }
+      const head = readable(() => headOf(file, st.size))
+      if (typeof head === 'number' || !startsAnother(head)) return ERRNO_NOEXEC
+      chargeHost(head.length)
+      return { head, path: path.startsWith('/pkg/') ? file : called }
     },
   })
-  /** The program in the file at `path`, or the head of a script that may be run, or an errno. */
+  /** The program in the file at `path`, or the head of one that may be run and starts another, or an errno. */
   const fileProgram = (path: string): ResolvedProgram | Uint8Array | number => {
     const st = shared.vfs.stat(path)!
     if (st.size > WASM_ENGINE_LIMITS.module_size) return ERRNO_NOEXEC
-    const script = headOf(path, st.size)
-    chargeHost(script.length)
-    if (isScript(script)) return mayRun(st.mode) ? script : ERRNO_ACCES
+    const head = headOf(path, st.size)
+    chargeHost(head.length)
+    if (startsAnother(head)) return mayRun(st.mode) ? head : ERRNO_ACCES
     const unusable = mayRun(st.mode) ? ERRNO_NOEXEC : ERRNO_ACCES
-    if (!isWasmMagic(script)) return unusable
+    if (!isWasmMagic(head)) return unusable
     chargeHost(st.size)
     const file = shared.vfs.open(path), { knownRoot } = file
     let root = knownRoot, program: ProgramSource = { held: () => true, read: () => file.bytes() }

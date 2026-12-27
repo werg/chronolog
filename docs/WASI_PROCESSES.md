@@ -439,7 +439,9 @@ A file that begins with `#!` starts the program that its first line names, by Li
   program. (To run a file without `#!` as its own script is a shell's affair.) A carriage return belongs to the name, so a script with Windows line ends is mostly `NOENT`.
 - A script and its interpreter need the execute right (`ACCES`): the owner's, or anybody's for a run that began with `UID=0`. A missing interpreter is `NOENT`, a directory `ACCES`. A relative name counts
   from the process's directory. The interpreter may be a script too: five in a row start, the sixth is `LOOP`.
-- A package's command may be a script. Its interpreter finds it as `/bin/<command>`, unless it was called by another path of that directory.
+- **An ELF file** starts the command `/bin/ld.so`, as `/bin/ld.so --argv0 <first argument> <path> <the caller's other arguments>`, which is how glibc's is called. It is an ordinary program of a package by that name, and
+  what it does with the file is its own affair: the kernel runs no machine code. All else is as for a script. Without the command it is `NOEXEC`, as for a file of another machine.
+- A package's command may be a script or an ELF file. Its interpreter finds it as `/bin/<command>`, unless it was called by another path of that directory.
 - The start reads the beginning of the file and pays for a call and these bytes. It counts as a read of the file.
 - **A run whose own command is a script is a run of the interpreter.** That is settled before the run has its name, so its statement names the interpreter's module and its arguments, with the script's
   path among them. The interpreter has to be a command of the run's packages. `wasiRunCommand` (`@chronolog/materializer`) says what a descriptor and its inputs come to; whoever starts a long-running job by a
