@@ -1306,6 +1306,23 @@ export const CHECK_ENTRIES = 5_000
  * authority's checkpoint is small and nearly every log's authority is quiet, so it is renewed sooner.
  */
 export const CHECKPOINT_VOTES = 64, AUTHORITY_CHECKPOINT_VOTES = 8
+/** What a device knows of the last checkpoint of a domain. */
+interface LastCheckpoint {
+  /** Its cut. */
+  readonly throughMs: number
+  /** How many settled entries it covers. */
+  readonly covers: number
+  /** Up to how many settled entries none is owed: what it covers, or all that had settled when somebody else had published one or a try failed. */
+  readonly settled: number
+  /** How many withdrawn facts it leaves out. */
+  readonly withdrawn: number
+  /** The height it stands at in an ordered domain. */
+  readonly height: number
+  /** When this device published it or went on from it. */
+  readonly atMs: number
+  /** The cut when this device last tried to publish one, whatever came of it. */
+  readonly triedMs: number
+}
 /** Why a checkpoint is owed: `facts` or `votes` past the last; `atOnce`: `minIntervalMs` does not hold it back. */
 interface CheckpointOwed { readonly by: 'facts' | 'votes'; readonly atOnce: boolean }
 /**
@@ -1533,15 +1550,8 @@ export class LogApplicationSession {
   readonly #checkpointQuietMs: number
   readonly #firstQueries: readonly PictureQuestion[]
   readonly #checkpointServiceWaitMs: number
-  readonly #checkpointTime = new Map<string, number>()
-  /** Each domain's settled entry count at the last checkpoint this device published or started from. */
-  readonly #checkpointedAt = new Map<string, number>()
-  /** Each domain's settled entry count in the newest checkpoint this device published or started from (not a failed attempt). */
-  readonly #checkpointCovers = new Map<string, number>()
-  /** Each domain's cut in the last checkpoint this device published or started from. */
-  readonly #checkpointThrough = new Map<string, number>()
-  /** Each domain's cut when this device last tried to publish one, whatever came of it. */
-  readonly #checkpointTried = new Map<string, number>()
+  /** By domain, what this device learned of its last checkpoint since it opened (`#lastCheckpoint`). */
+  readonly #checkpoints = new Map<string, Partial<LastCheckpoint>>()
   /** How many entries of the log have settled, and since when it has been that many (`#quietIn`). */
   #settledSince = { count: -1, atMs: 0 }
   /** Whether somebody new is about to read the log: what settled is published without waiting for quiet. */
@@ -1562,7 +1572,20 @@ export class LogApplicationSession {
    */
   checkpointedCount(name = ROOT_TOPIC): number {
     const domain = this.session.domainOf(name)
-    return this.#checkpointCovers.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0
+    return this.#lastCheckpoint(domain).covers
+  }
+
+  /** The newest checkpoint of `domain` that this device published, started from or heard of. */
+  #lastCheckpoint(domain: string): LastCheckpoint {
+    const base = this.session.checkpointBaseOf(domain), covers = base?.entryCount ?? 0
+    return {
+      throughMs: base?.throughMs ?? Number.NEGATIVE_INFINITY, covers, settled: covers, withdrawn: base?.withdrawn ?? 0, height: 0,
+      atMs: Number.NEGATIVE_INFINITY, triedMs: Number.NEGATIVE_INFINITY, ...this.#checkpoints.get(domain),
+    }
+  }
+
+  #noteCheckpoint(domain: string, learned: Partial<LastCheckpoint>): void {
+    this.#checkpoints.set(domain, { ...this.#checkpoints.get(domain), ...learned })
   }
   readonly #unsubscribe: () => void
   readonly content: LogContent
@@ -4839,12 +4862,7 @@ export class LogApplicationSession {
     for (const d of res.installed) {
       this.checkpointNotes.delete(d)
       const base = this.session.checkpointBaseOf(d)
-      if (base !== undefined) {
-        this.#checkpointedAt.set(d, base.entryCount)
-        this.#checkpointCovers.set(d, base.entryCount)
-        this.#checkpointThrough.set(d, base.throughMs)
-        this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
-      }
+      if (base !== undefined) this.#noteCheckpoint(d, { throughMs: base.throughMs, covers: base.entryCount, settled: base.entryCount, withdrawn: base.withdrawn, atMs: this.#clock() })
     }
     return res
   }
@@ -5925,7 +5943,7 @@ export class LogApplicationSession {
     if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.session.online && this.#signsStates() && this.approvalScope !== 'every') {
       const nowMs = (this.#openOptions.now ?? Date.now)()
       for (const domain of [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]) {
-        const lastTime = this.#checkpointTime.get(domain), spaced = lastTime === undefined ? 0 : lastTime + this.#checkpointMinIntervalMs - nowMs
+        const spaced = this.#lastCheckpoint(domain).atMs + this.#checkpointMinIntervalMs - nowMs
         const wait = this.#checkpointOwed(domain) !== null ? spaced : Math.max(spaced, this.#quietIn(domain) ?? Number.POSITIVE_INFINITY)
         if (wait > 0) delay = Math.min(delay, wait + 50)
       }
@@ -6575,12 +6593,8 @@ export class LogApplicationSession {
       else this.pictureGaps.delete(d)
       const picture = bundle.picture === null ? undefined : await this.#putCheckpointPart(d, encodePicture(bundle.picture), PICTURE_MEDIA_TYPE)
       const published = await this.session.publishCheckpoint(bundle, { ...await this.#keepBundle(d, encodeCheckpointBundle(bundle)), ...(isAuthority ? {} : checkpointPartsOf(bundle)) }, picture)
-      this.#checkpointedAt.set(d, bundle.count)
-      this.#checkpointCovers.set(d, bundle.count)
-      this.#checkpointedWithdrawn.set(d, bundle.base.withdrawn)
-      this.#checkpointThrough.set(d, bundle.base.throughMs)
-      if (bundle.base.height !== undefined) this.#checkpointedHeight.set(d, bundle.base.height)
-      this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
+      const { throughMs, withdrawn, height } = bundle.base
+      this.#noteCheckpoint(d, { throughMs, covers: bundle.count, settled: bundle.count, withdrawn, ...(height === undefined ? {} : { height }), atMs: this.#clock() })
       // Null: it waits for the votes of other signers
       if (published !== null) out.push(published)
     }
@@ -6600,16 +6614,10 @@ export class LogApplicationSession {
     return (await this.#contentStore()).put(part, { mediaType, ...(group === 'public' ? { visibility: 'public' } : { visibility: 'private', group, deduplicate: true }) })
   }
 
-  /** How many withdrawn facts each domain's last published checkpoint left out. */
-  readonly #checkpointedWithdrawn = new Map<string, number>()
-  /** The height each ordered domain's last published checkpoint stands at. */
-  readonly #checkpointedHeight = new Map<string, number>()
-
   /** The newest checkpoint of `domain` a reader can start from, by its cut, as far as this device knows (-Infinity: none). */
   #checkpointCut(domain: string): number {
     const offered = this.session.lastBootResponse?.bestCheckpoints[domain]
-    return Math.max(this.#checkpointThrough.get(domain) ?? this.session.checkpointBaseOf(domain)?.throughMs ?? Number.NEGATIVE_INFINITY,
-      offered?.bundle !== undefined ? offered.throughMs : Number.NEGATIVE_INFINITY)
+    return Math.max(this.#lastCheckpoint(domain).throughMs, offered?.bundle !== undefined ? offered.throughMs : Number.NEGATIVE_INFINITY)
   }
 
   /**
@@ -6620,24 +6628,25 @@ export class LogApplicationSession {
     const tip = this.session.finality(domain)
     if (tip.finalThroughMs === null || tip.sequence?.height === 0) return null
     if (this.session.owesStart(domain)) return { by: 'facts', atOnce: false }
+    const last = this.#lastCheckpoint(domain)
     // After a withdrawal at once: readers that started from a checkpoint wait for one without it
-    if (this.#withdrawn(domain) > (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0)) {
+    if (this.#withdrawn(domain) > last.withdrawn) {
       return this.session.checkpointStale(domain) ? null : { by: 'facts', atOnce: true }
     }
     // And after content was hidden: a new reader goes on from one past it
-    if (this.session.hiddenPast(domain, this.#checkpointedHeight.get(domain) ?? 0, this.#checkpointCut(domain))) return { by: 'facts', atOnce: true }
+    if (this.session.hiddenPast(domain, last.height, this.#checkpointCut(domain))) return { by: 'facts', atOnce: true }
     const tail = this.#settledPast(domain)
     if (tail >= this.#checkpointEvery) return { by: 'facts', atOnce: tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery }
     if (this.#quietIn(domain) === 0) return { by: 'facts', atOnce: this.#newReader }
     const limit = domain === AUTHORITY_DOMAIN ? AUTHORITY_CHECKPOINT_VOTES : CHECKPOINT_VOTES
     const cut = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs
-    const from = Math.max(this.#checkpointCut(domain), this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY)
+    const from = Math.max(this.#checkpointCut(domain), last.triedMs)
     return this.session.votesBehindCut(domain, from, cut, limit) >= limit ? { by: 'votes', atOnce: false } : null
   }
 
   /** How many entries of `domain` settled past its last checkpoint, as far as this device knows. */
   #settledPast(domain: string): number {
-    return this.session.finality(domain).finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
+    return this.session.finality(domain).finalCount - this.#lastCheckpoint(domain).settled
   }
 
   /** How long until what settled past `domain`'s last checkpoint is published, for nothing more settles in the log (`quietMs`); null when nothing did. */
@@ -6682,8 +6691,7 @@ export class LogApplicationSession {
     if (latest?.bundle === undefined || latest.throughMs <= this.#checkpointCut(domain)) return false
     const first = domain === AUTHORITY_DOMAIN ? null : this.session.firstFactAfter(domain, latest.throughMs)
     if (domain === AUTHORITY_DOMAIN ? latest.throughMs < from : first !== null && first <= from) return false
-    this.#checkpointThrough.set(domain, latest.throughMs)
-    this.#checkpointedAt.set(domain, this.session.finality(domain).finalCount)
+    this.#noteCheckpoint(domain, { throughMs: latest.throughMs, settled: this.session.finality(domain).finalCount })
     return true
   }
 
@@ -6855,7 +6863,7 @@ export class LogApplicationSession {
     // Enough authority facts to be worth a checkpoint of each domain that holds it back
     for (const _ of owed?.by === 'facts' ? this.session.domains : []) {
       const { domain } = this.#authorityCut()
-      if (domain === null || (this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY) >= (this.session.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY)) break
+      if (domain === null || this.#lastCheckpoint(domain).triedMs >= (this.session.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY)) break
       await this.#tryCheckpoint(domain)
     }
     if (this.#authorityCut().throughMs > this.#checkpointCut(AUTHORITY_DOMAIN)) await this.#tryCheckpoint(AUTHORITY_DOMAIN)
@@ -6863,17 +6871,16 @@ export class LogApplicationSession {
   }
 
   #checkpointDueNow(domain: string): CheckpointOwed | null {
-    const owed = this.#checkpointOwed(domain), lastTime = this.#checkpointTime.get(domain)
-    return owed !== null && !owed.atOnce && this.#checkpointMinIntervalMs > 0 && lastTime !== undefined &&
-      (this.#openOptions.now ?? Date.now)() - lastTime < this.#checkpointMinIntervalMs ? null : owed
+    const owed = this.#checkpointOwed(domain)
+    return owed !== null && !owed.atOnce && this.#clock() - this.#lastCheckpoint(domain).atMs < this.#checkpointMinIntervalMs ? null : owed
   }
 
   async #tryCheckpoint(domain: string): Promise<void> {
     const tip = this.session.finality(domain)
     if (tip.finalThroughMs === null) return
-    this.#checkpointTried.set(domain, domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs)
+    this.#noteCheckpoint(domain, { triedMs: domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs })
     try {
-      if (this.#withdrawn(domain) <= (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0) && await this.#publishedElsewhere(domain)) return
+      if (this.#withdrawn(domain) <= this.#lastCheckpoint(domain).withdrawn && await this.#publishedElsewhere(domain)) return
       // Nothing to publish yet: asked again after as long a quiet
       if ((await this.publishCheckpoint(domain)).length === 0) this.#settledSince = { ...this.#settledSince, atMs: this.#clock() }
       this.checkpointNotes.delete(domain)
@@ -6881,7 +6888,7 @@ export class LogApplicationSession {
       // A checkpoint is an optimization for readers: a failed one never fails the sync
       this.#noteRetryAfter(err)
       this.checkpointNotes.set(domain, err instanceof Error ? err.message : String(err))
-      this.#checkpointedAt.set(domain, tip.finalCount)
+      this.#noteCheckpoint(domain, { settled: tip.finalCount })
     }
   }
 
