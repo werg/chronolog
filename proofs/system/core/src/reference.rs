@@ -11,7 +11,7 @@
 
 use crate::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
 use crate::admission::{constant, sections};
-use crate::meter::{encode_u32, Rejected, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH};
+use crate::meter::{encode_u32, Rejected, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH, WASM_TURN_END_GLOBAL_EXPORT, WASM_TURN_TABLE_EXPORT};
 use crate::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use crate::statement::{Invocation, ModuleIdentity};
 use crate::{classify, conclude, setup, End};
@@ -24,7 +24,7 @@ use core::cell::RefCell;
 use core::fmt;
 use wasmi::{
     AsContextMut, Caller, CompilationMode, Config, Engine, Error, Extern, ExternType, Func, FuncType, Global, Linker, Memory, Module, ResumableCall,
-    ResumableCallHostTrap, Store, TrapCode, Val, ValType,
+    Instance as Linked, Nullable, Ref, ResumableCallHostTrap, Store, TrapCode, Val, ValType,
 };
 
 const COPY_PAGE: usize = 4096;
@@ -38,6 +38,8 @@ const REPEATED_FUEL: i64 = i64::MAX / 2;
 #[derive(Debug)]
 enum HostStop {
     By(Stop),
+    /// Its turn is over, between two instructions.
+    Over,
     /// It repeats its parent's steps, and the next is another thread's. This one goes on with the answer, or with the call.
     Turned(Option<u32>),
 }
@@ -79,14 +81,21 @@ impl Ctx {
         let admitted = crate::admission::admit(bytes, memory)?;
         let compile = |bytes: &[u8]| Module::new(&self.engine, bytes).map_err(|e| Stop::Fault(alloc::format!("ENGINE_COMPILE: {e}")));
         let calls = |module: &Module, name: &str| module.imports().any(|i| i.module() == "wasi_ext" && i.name() == name);
-        let mut module = compile(&admitted.metered.bytes)?;
+        let mut metered = admitted.metered.bytes;
+        let asks = crate::admission::asks(bytes, admitted.dynamic, child);
+        let whole = asks.is_none();
+        let asks = asks.filter(|asks| !asks.is_empty());
+        if let Some(asks) = &asks {
+            let linking = if admitted.dynamic { crate::meter::LinkingMode::Main } else { crate::meter::LinkingMode::None };
+            metered = crate::meter::instrument_asking(bytes, memory, linking, asks).map_err(|Rejected(why)| Stop::Fault(alloc::format!("ASKS: {why}")))?.bytes;
+        }
+        let mut module = compile(&metered)?;
         let mut globals = Vec::new();
         if calls(&module, "thread_start") {
-            let (shared, names) = share_globals(&admitted.metered.bytes).map_err(|Rejected(why)| Stop::Fault(alloc::format!("GLOBALS: {why}")))?;
+            let (shared, names) = share_globals(&metered).map_err(|Rejected(why)| Stop::Fault(alloc::format!("GLOBALS: {why}")))?;
             (module, globals) = (compile(&shared)?, names);
         }
         let forks = calls(&module, "fork");
-        let whole = crate::admission::may_run_whole(bytes, child).unwrap_or(true);
         Ok(Rc::new(Program {
             module,
             segments_fit: admitted.segments_fit,
@@ -116,8 +125,12 @@ enum Step {
     /// A host call's answer, and what it wrote into the program's memory. `stopped`: it stopped there, so another thread may
     /// have run before it went on.
     Answer { value: u32, writes: Vec<(usize, Vec<u8>)>, stopped: bool },
+    /// What others had written into the memory that they share, taken as a turn began. `in_call`: which goes on in a call without an answer.
+    Taken { writes: Vec<(usize, Vec<u8>)>, in_call: bool },
     /// The call it is in starts a thread.
     Starts { tid: u32, arg: u32 },
+    /// Its turn was over between two calls, where it had used so much fuel since the step before.
+    Over { used: i64 },
     /// The thread that runs is another one from here on.
     Turns(u32),
     /// The thread that ran has ended.
@@ -177,6 +190,10 @@ struct Data {
     threads: BTreeMap<u32, Thread>,
     /// What each thread has of its own, the depth of its calls last. None for a program that starts no threads.
     globals: Vec<Global>,
+    /// In each module of the process: the fuel at which it asks whether its turn is over.
+    turn_ends: Vec<Global>,
+    /// The fuel with which the program went on after the last step.
+    from: i64,
     /// The program's `wasi_thread_start`.
     entry: Option<Func>,
     whole: bool,
@@ -230,6 +247,17 @@ impl crate::dylink::runtime::DlStoreData for Data {
         };
         Error::host(HostStop::By(Stop::Unsupported(alloc::format!("{call} of a program that cannot stop"))))
     }
+    fn dl_loaded(caller: &mut Caller<'_, Self>, instance: &Linked) {
+        lets_ask(caller, instance);
+    }
+    fn dl_alone(caller: &mut Caller<'_, Self>, end: Option<i64>) -> i64 {
+        let was = match caller.data().turn_ends.first().map(|g| g.get(&*caller)) {
+            Some(Val::I64(end)) => end,
+            _ => -1,
+        };
+        Within(caller).set_turn_end(end.unwrap_or(-1));
+        was
+    }
     fn dl_dl_import_handler(name: &'static str) -> fn(Caller<'_, Self>, &[Val], &mut [Val]) -> Result<(), Error> {
         match name {
             "dlopen" => dl_call_dlopen,
@@ -246,6 +274,11 @@ impl Data {
     fn step(&mut self, step: Step) {
         if let Some(steps) = &mut self.steps {
             steps.push(Rc::new(step));
+        }
+    }
+    fn taken(&mut self, writes: Vec<(usize, Vec<u8>)>, in_call: bool) {
+        if !writes.is_empty() {
+            self.step(Step::Taken { writes, in_call });
         }
     }
 }
@@ -316,6 +349,11 @@ impl<C: AsContextMut<Data = Data>> Instance for Within<'_, C> {
             let _ = g.set(&mut *self.0, Val::I64(value));
         }
     }
+    fn set_turn_end(&mut self, fuel: i64) {
+        for end in self.0.as_context().data().turn_ends.clone() {
+            let _ = end.set(&mut *self.0, Val::I64(fuel));
+        }
+    }
     fn has_threads(&mut self) -> Result<bool, Stop> {
         let store = self.0.as_context();
         let data = store.data();
@@ -380,37 +418,69 @@ fn repeated<C: AsContextMut<Data = Data>>(at: &mut C) -> Option<Result<u32, Host
         if !matches!(*step, Step::Turns(_)) {
             repeat.next += 1;
         }
-        let (done, turns) = (repeat.next == repeat.steps.len(), repeat.turns().is_some());
         match &*step {
             Step::Turns(_) => return Some(Err(HostStop::Turned(None))),
+            Step::Over { .. } => unreachable!("no call"),
             Step::Starts { tid, arg } => begin(at, *tid, *arg),
             Step::Copied(pid) => {
                 data.threads.clear();
                 data.tid = *pid;
             }
+            Step::Taken { writes, .. } => write(at, writes),
             // In a call: `thread_exit`
             Step::Ended => return Some(Err(HostStop::By(Stop::Turn(alloc::boxed::Box::new(Turn::Ended))))),
             Step::Answer { value, writes, stopped } => {
-                let mut inst = Within(at);
-                for (from, bytes) in writes {
-                    inst.memory()[*from..*from + bytes.len()].copy_from_slice(bytes);
+                write(at, writes);
+                if *stopped {
+                    take_again(at, false);
                 }
+                let repeat = at.as_context_mut().data_mut().repeat.as_ref().map(|r| (r.next == r.steps.len(), r.turns().is_some()));
+                let (done, turns) = repeat.expect("steps to repeat");
+                let mut inst = Within(at);
                 if done {
                     let mut shared = inst.0.as_context_mut().data_mut().shared.take().expect("shared");
                     let pid = inst.0.as_context().data().tid as i32;
                     shared.sync_to(&mut inst);
-                    let taken = shared.take_shared(pid, &mut inst);
+                    let taken = shared.take_shared(pid, &mut inst).map(|all| copied(inst.memory(), all));
+                    shared.begin_turn(&mut inst);
                     let mut store = at.as_context_mut();
                     let data = store.data_mut();
                     data.shared = Some(shared);
                     data.steps = data.repeat.take().map(|r| r.steps);
-                    if let Err(stop) = taken {
-                        return Some(Err(HostStop::By(stop)));
+                    match taken {
+                        Ok(writes) => data.taken(writes, false),
+                        Err(stop) => return Some(Err(HostStop::By(stop))),
                     }
                 }
                 return Some(if *stopped && turns { Err(HostStop::Turned(Some(*value))) } else { Ok(*value) });
             }
         }
+    }
+}
+
+fn write<C: AsContextMut<Data = Data>>(at: &mut C, writes: &[(usize, Vec<u8>)]) {
+    let mut inst = Within(at);
+    for (from, bytes) in writes {
+        inst.memory()[*from..*from + bytes.len()].copy_from_slice(bytes);
+    }
+}
+
+fn copied(memory: &[u8], all: Vec<core::ops::Range<usize>>) -> Vec<(usize, Vec<u8>)> {
+    all.into_iter().map(|of| (of.start, memory[of].to_vec())).collect()
+}
+
+/// A turn that begins here takes what its parent's took. `in_call`: also if that goes on in a call.
+fn take_again<C: AsContextMut<Data = Data>>(at: &mut C, in_call: bool) {
+    loop {
+        let mut store = at.as_context_mut();
+        let repeat = store.data_mut().repeat.as_mut().expect("steps to repeat");
+        let Some(step) = repeat.steps.get(repeat.next).cloned() else { return };
+        let Step::Taken { writes, in_call: its } = &*step else { return };
+        if *its && !in_call {
+            return;
+        }
+        repeat.next += 1;
+        write(at, writes);
     }
 }
 
@@ -580,6 +650,8 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
             arg: None,
             threads: BTreeMap::new(),
             globals: Vec::new(),
+            turn_ends: Vec::new(),
+            from: 0,
             entry: None,
             whole: program.whole,
             dylink: None,
@@ -644,6 +716,7 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
                 if let Some(slot) = results.first_mut() {
                     *slot = Val::I32(value as i32);
                 }
+                goes_on(&mut caller);
                 Ok(())
             })
             .map_err(|e| Stop::Fault(alloc::format!("LINK: {e}")))?;
@@ -654,6 +727,7 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
     let depth = instance.get_global(&store, WASM_DEPTH_GLOBAL_EXPORT);
     let grow = instance.get_global(&store, WASM_GROW_REFUSED_GLOBAL_EXPORT);
     (store.data_mut().memory, store.data_mut().fuel) = (memory, fuel);
+    lets_ask(&mut store, &instance);
     if let Some(d) = depth {
         let _ = d.set(&mut store, Val::I32(0));
     }
@@ -690,6 +764,62 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
     Ok(Live { store, start, depth, grow, at: None })
 }
 
+/// The module `instance` asks `turn_over`, if it does.
+fn lets_ask<C: AsContextMut<Data = Data>>(at: &mut C, instance: &Linked) {
+    let (Some(end), Some(table)) = (instance.get_global(&*at, WASM_TURN_END_GLOBAL_EXPORT), instance.get_table(&*at, WASM_TURN_TABLE_EXPORT)) else { return };
+    // One that comes later has the end that the others have
+    if let Some(now) = at.as_context().data().turn_ends.first().map(|g| g.get(&*at)) {
+        end.set(&mut *at, now).expect("a global of ours");
+    }
+    let asked = Func::wrap(&mut *at, turn_over);
+    table.set(&mut *at, 0, Ref::Func(Nullable::Val(asked))).expect("a table of ours");
+    at.as_context_mut().data_mut().turn_ends.push(end);
+}
+
+/// The program goes on. One that repeats does so up to the next step, which can be where its parent's turn was over: no place before
+/// that had used as much.
+fn goes_on<C: AsContextMut<Data = Data>>(at: &mut C) {
+    let store = at.as_context();
+    let data = store.data();
+    if data.steps.is_none() && data.repeat.is_none() {
+        return;
+    }
+    let over = data.repeat.as_ref().map(|r| match r.steps.get(r.next).map(|step| &**step) {
+        Some(Step::Over { used }) => Some(*used),
+        _ => None,
+    });
+    let mut inst = Within(at);
+    let fuel = inst.fuel();
+    match over {
+        Some(used) => inst.set_turn_end(used.map_or(-1, |used| fuel - used)),
+        None => at.as_context_mut().data_mut().from = fuel,
+    }
+}
+
+/// `poll`: the program has used its turn, and is at a place where the runtime can stop it.
+fn turn_over(mut caller: Caller<'_, Data>) -> Result<(), Error> {
+    let used = caller.data().from - Within(&mut caller).fuel();
+    let data = caller.data_mut();
+    if let Some(repeat) = &mut data.repeat {
+        repeat.next += 1;
+        take_again(&mut caller, false);
+        if caller.data().repeat.as_ref().is_some_and(|r| r.turns().is_some()) {
+            return Err(Error::host(HostStop::Turned(Some(0))));
+        }
+        goes_on(&mut caller);
+        return Ok(());
+    }
+    let mut shared = data.shared.take().expect("shared");
+    let pid = data.process.as_ref().expect("process").pid();
+    let over = shared.turn_over(pid as u32, &mut Within(&mut caller));
+    let data = caller.data_mut();
+    if over {
+        data.step(Step::Over { used });
+    }
+    data.shared = Some(shared);
+    if over { Err(Error::host(HostStop::Over)) } else { Ok(()) }
+}
+
 /// Runs the thread that is next in `live` until it stops, or ends the process.
 fn go_on(live: &mut Live) -> Result<Turn, End> {
     let stop = |e: &Error| match e.downcast_ref::<HostStop>() {
@@ -713,10 +843,11 @@ fn go_on(live: &mut Live) -> Result<Turn, End> {
                     return Err(End::Stopped(Stop::Unsupported("a wasi_thread_start of another type".to_string())));
                 }
                 let mut results: Vec<Val> = ty.results().iter().map(|t| Val::default_for_ty(*t)).collect();
+                goes_on(&mut live.store);
                 entry.call_resumable(&mut live.store, &args, &mut results)
             }
-            Some((trap, goes_on)) => {
-                let answer = match goes_on {
+            Some((trap, how)) => {
+                let answer = match how {
                     GoesOn::With(value) => Ok(value),
                     GoesOn::Repeats => repeated(&mut live.store).expect("a step to repeat"),
                     GoesOn::Makes(call) => make(&mut live.store, &call).map_err(HostStop::By),
@@ -727,6 +858,7 @@ fn go_on(live: &mut Live) -> Result<Turn, End> {
                         let results = trap.host_func().ty(&live.store).results().len();
                         let entry = if live.store.data().arg.is_some() { live.store.data().entry } else { live.start }.expect("an entry");
                         let mut out: Vec<Val> = entry.ty(&live.store).results().iter().map(|t| Val::default_for_ty(*t)).collect();
+                        goes_on(&mut live.store);
                         trap.resume(&mut live.store, &value[..results], &mut out)
                     }
                     Err(HostStop::By(Stop::Turn(how))) => {
@@ -735,6 +867,7 @@ fn go_on(live: &mut Live) -> Result<Turn, End> {
                         return Ok(*how);
                     }
                     Err(HostStop::By(stop)) => return Err(End::Stopped(stop)),
+                    Err(HostStop::Over) => unreachable!("no call"),
                     Err(HostStop::Turned(answer)) => {
                         live.at = Some((trap, answer.map_or(GoesOn::Repeats, GoesOn::With)));
                         repeat_turn(live);
@@ -761,6 +894,10 @@ fn go_on(live: &mut Live) -> Result<Turn, End> {
                 Ok(Turn::Ended)
             }
             Ok(ResumableCall::HostTrap(trap)) => {
+                if let Some(HostStop::Over) = trap.host_error().downcast_ref::<HostStop>() {
+                    live.at = Some((trap, GoesOn::With(0)));
+                    return Ok(Turn::After);
+                }
                 if let Some(HostStop::Turned(answer)) = trap.host_error().downcast_ref::<HostStop>() {
                     let goes_on = answer.map_or(GoesOn::Repeats, GoesOn::With);
                     live.at = Some((trap, goes_on));
@@ -817,6 +954,7 @@ fn repeat_turn(live: &mut Live) {
     let tid = repeat.turns().expect("another thread's turn");
     repeat.next += 1;
     live.turn_to(tid);
+    take_again(&mut live.store, true);
 }
 
 struct Job {
@@ -895,12 +1033,12 @@ impl Job {
     fn turn(&mut self, pid: u32, tid: u32) -> Result<(), Stop> {
         let mut proc = self.procs.remove(&pid).expect("a process that runs");
         self.sh.run_for(proc.budget);
-        let from = self.sh.remaining();
+        let (from, whole) = (self.sh.remaining(), proc.program.whole);
         let result = self.run(pid, tid, &mut proc);
         self.drain_killed();
-        // The runtime lets another go on inside so long a turn, at a place the guest does not know
-        if self.sh.schedule.crowded() && from - self.sh.remaining() >= PROCESS_TURN_FUEL {
-            return Err(Stop::Unsupported("a long turn of a process that others wait for".to_string()));
+        // The runtime may have a form of it that stops, or none
+        if whole && self.sh.schedule.crowded() && from - self.sh.remaining() >= PROCESS_TURN_FUEL {
+            return Err(Stop::Unsupported("a long turn of a program that cannot stop".to_string()));
         }
         let ended = match result {
             Ok(None) => {
@@ -947,8 +1085,15 @@ impl Job {
             live.turn_to(tid);
         }
         self.sh.sync_to(&mut live.inst());
+        // One that repeats has its turn after that
         if live.store.data().repeat.is_none() {
-            self.sh.take_shared(pid as i32, &mut live.inst())?;
+            let taken = self.sh.take_shared(pid as i32, &mut live.inst())?;
+            if live.store.data().steps.is_some() {
+                let writes = copied(live.inst().memory(), taken);
+                let in_call = matches!(live.at, Some((_, GoesOn::Makes(_))));
+                live.store.data_mut().taken(writes, in_call);
+            }
+            self.sh.begin_turn(&mut live.inst());
         }
         let ran = loop {
             live.store.data_mut().shared = Some(core::mem::take(&mut self.sh));

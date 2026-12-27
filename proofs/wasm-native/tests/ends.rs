@@ -618,7 +618,7 @@ fn a_run_ends_only_as_the_program_does() {
     // The row of a trap for an access that lies within the memory, in a run where all else is as if it had trapped: only that row's own condition isn't met
     let further = |which: &dyn Fn(u64) -> bool| {
         change(&within, &|u| {
-            let lines = (u.first_line as u64..).zip(&mut u.lines);
+            let lines = (u.first_line()..).zip(&mut u.lines);
             let loads = lines.filter(|(line, i)| i.class == Class::Load && which(*line));
             loads.for_each(|(_, i)| i.c[0] += 1)
         })
@@ -690,7 +690,7 @@ fn our_own_modules_neither_stop_nor_trap() {
         let mut seen = [0; 3];
         // Each kind of line once, as what is asked of it hangs on nothing else
         let mut kinds = std::collections::BTreeSet::new();
-        for (line, i) in (unit.first_line as u64..).zip(&unit.lines) {
+        for (line, i) in (unit.first_line()..).zip(&unit.lines) {
             let stop = |frame: u64| passes("stopped", &[1, line, frame, 64]);
             if kinds.insert((i.class as u64, i.b, i.d, 0)) {
                 assert!(!stop(frame) && stop(frame | PROGRAM));

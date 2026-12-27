@@ -1,0 +1,50 @@
+;; Lists of buffers that are 4 GiB together, and a byte more. A guest's own numbers for sizes end there.
+(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $fd_write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $flags (param i32 i32) (result i32)))
+  (import "wasi_ext" "sock_pair" (func $pair (param i32 i32) (result i32)))
+  ;; Never called: a program that could start another runs in the form that stops, whose pipes hold 64 KiB
+  (import "wasi_ext" "fork" (func (param i32 i32) (result i32)))
+  (memory (export "memory") 66 66)
+  (data (i32.const 64) "dgram\nbytes\n")
+  (func $ok (param i32) (if (local.get 0) (then (unreachable))))
+  (func $write (param $fd i32) (param $at i32) (param $length i32)
+    (i32.store (i32.const 8) (local.get $at)) (i32.store (i32.const 12) (local.get $length))
+    (call $ok (call $fd_write (local.get $fd) (i32.const 8) (i32.const 1) (i32.const 0))))
+  ;; a number of up to two digits
+  (func $say (param $n i32)
+    (i32.store8 (i32.const 32) (i32.add (i32.const 48) (i32.div_u (local.get $n) (i32.const 10))))
+    (i32.store8 (i32.const 33) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+    (i32.store8 (i32.const 34) (i32.const 10))
+    (call $write (i32.const 1) (i32.const 32) (i32.const 3)))
+  ;; 1024 times the 4 MiB from 64 KiB on, the last with `$more`
+  (func $list (param $more i32) (local $i i32)
+    (loop $next
+      (i32.store (i32.add (i32.const 1024) (i32.shl (local.get $i) (i32.const 3))) (i32.const 0x10000))
+      (i32.store (i32.add (i32.const 1028) (i32.shl (local.get $i) (i32.const 3))) (i32.const 0x400000))
+      (br_if $next (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 1024))))
+    (i32.store (i32.const 9212) (i32.add (i32.const 0x400000) (local.get $more))))
+  ;; what `$from` has for the whole list
+  (func $read (param $from i32)
+    (call $ok (call $fd_read (local.get $from) (i32.const 1024) (i32.const 1024) (i32.const 16)))
+    (call $write (i32.const 1) (i32.const 0x10000) (i32.load (i32.const 16))))
+  (func $sums (param $more i32) (local $a i32) (local $b i32)
+    (call $list (local.get $more))
+    ;; No datagram is that long (EMSGSIZE), and one that was sent comes
+    (call $ok (call $pair (i32.const 2) (i32.const 40)))
+    (local.set $a (i32.load (i32.const 40))) (local.set $b (i32.load (i32.const 44)))
+    (call $say (call $fd_write (local.get $a) (i32.const 1024) (i32.const 1024) (i32.const 16)))
+    (call $write (local.get $a) (i32.const 64) (i32.const 6))
+    (call $read (local.get $b))
+    ;; A stream takes and gives what it has room for: 64 KiB
+    (call $ok (call $pair (i32.const 1) (i32.const 40)))
+    (local.set $a (i32.load (i32.const 40))) (local.set $b (i32.load (i32.const 44)))
+    (call $write (local.get $a) (i32.const 70) (i32.const 6))
+    (call $read (local.get $b))
+    (call $ok (call $flags (local.get $a) (i32.const 4)))
+    (call $ok (call $fd_write (local.get $a) (i32.const 1024) (i32.const 1024) (i32.const 16)))
+    (call $say (i32.div_u (i32.load (i32.const 16)) (i32.const 0x10000))))
+  (func (export "_start")
+    (call $sums (i32.const 0))
+    (call $sums (i32.const 1))))

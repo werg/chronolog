@@ -498,7 +498,7 @@ impl Program {
             lines,
             tables,
             pins,
-            n_public: n_public as usize,
+            n_public: usize::try_from(n_public).ok()?,
         })
     }
 

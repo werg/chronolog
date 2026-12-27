@@ -1,0 +1,75 @@
+;; Does much on the drive, or writes much. Each argument is a letter, three digits N, a digit P and a directory below /mnt with
+;; its slash. The names there are "é", three digits and 16 times P letters:
+;;   f  writes N files, each of two digits of its number  d  makes N directories  u  deletes N files  t  gives N files a time
+;;   x  makes that directory  r  renames it (its name is one letter) to the next letter  b, e  write N KiB of 0xff to stdout or stderr
+(module
+  (import "wasi_snapshot_preview1" "args_sizes_get" (func $sizes (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "args_get" (func $args (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_filestat_set_times" (func $times (param i32 i32 i32 i32 i64 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 2 2)
+  (data (i32.const 256) "mnt/")
+  (func $check (param i32) (if (local.get 0) (then (call $exit (local.get 0)))))
+  (func $digit (param i32) (result i32) (i32.sub (i32.load8_u (local.get 0)) (i32.const 48)))
+  (func $do (param $arg i32)
+    (local $op i32) (local $n i32) (local $pad i32) (local $at i32) (local $i i32) (local $len i32)
+    (local.set $op (i32.load8_u (local.get $arg)))
+    (local.set $n (i32.add (i32.mul (call $digit (i32.add (local.get $arg) (i32.const 1))) (i32.const 100))
+      (i32.add (i32.mul (call $digit (i32.add (local.get $arg) (i32.const 2))) (i32.const 10)) (call $digit (i32.add (local.get $arg) (i32.const 3))))))
+    (local.set $pad (i32.mul (call $digit (i32.add (local.get $arg) (i32.const 4))) (i32.const 16)))
+    (local.set $arg (i32.add (local.get $arg) (i32.const 5)))
+    (local.set $at (i32.const 260))
+    (block $end (loop $copy
+      (br_if $end (i32.eqz (i32.load8_u (local.get $arg))))
+      (i32.store8 (local.get $at) (i32.load8_u (local.get $arg)))
+      (local.set $at (i32.add (local.get $at) (i32.const 1))) (local.set $arg (i32.add (local.get $arg) (i32.const 1)))
+      (br $copy)))
+    (if (i32.eq (local.get $op) (i32.const 120)) (then
+      (call $check (call $mkdir (i32.const 3) (i32.const 256) (i32.sub (local.get $at) (i32.const 257)))) (return)))
+    (if (i32.eq (local.get $op) (i32.const 114)) (then
+      (i32.store (i32.const 384) (i32.load (i32.const 256)))
+      (i32.store8 (i32.const 388) (i32.add (i32.load8_u (i32.const 260)) (i32.const 1)))
+      (call $check (call $rename (i32.const 3) (i32.const 256) (i32.const 5) (i32.const 3) (i32.const 384) (i32.const 5))) (return)))
+    (i32.store (i32.const 0) (i32.const 65536))
+    (if (i32.or (i32.eq (local.get $op) (i32.const 98)) (i32.eq (local.get $op) (i32.const 101))) (then
+      (i32.store (i32.const 4) (i32.const 1024))
+      (block $done (loop $more
+        (br_if $done (i32.eqz (local.get $n)))
+        (call $check (call $write (select (i32.const 1) (i32.const 2) (i32.eq (local.get $op) (i32.const 98))) (i32.const 0) (i32.const 1) (i32.const 8)))
+        (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+        (br $more)))
+      (return)))
+    (i32.store16 (local.get $at) (i32.const 0xa9c3))
+    (memory.fill (i32.add (local.get $at) (i32.const 5)) (i32.const 110) (local.get $pad))
+    (local.set $len (i32.add (i32.sub (local.get $at) (i32.const 251)) (local.get $pad)))
+    (block $done (loop $next
+      (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+      (i32.store8 offset=2 (local.get $at) (i32.add (i32.const 48) (i32.div_u (local.get $i) (i32.const 100))))
+      (i32.store8 offset=3 (local.get $at) (i32.add (i32.const 48) (i32.rem_u (i32.div_u (local.get $i) (i32.const 10)) (i32.const 10))))
+      (i32.store8 offset=4 (local.get $at) (i32.add (i32.const 48) (i32.rem_u (local.get $i) (i32.const 10))))
+      (if (i32.eq (local.get $op) (i32.const 100)) (then (call $check (call $mkdir (i32.const 3) (i32.const 256) (local.get $len)))))
+      (if (i32.eq (local.get $op) (i32.const 117)) (then (call $check (call $unlink (i32.const 3) (i32.const 256) (local.get $len)))))
+      (if (i32.eq (local.get $op) (i32.const 116)) (then
+        (call $check (call $times (i32.const 3) (i32.const 0) (i32.const 256) (local.get $len) (i64.const 0) (i64.add (i64.const 1500000000000000000) (i64.extend_i32_u (local.get $i))) (i32.const 4)))))
+      (if (i32.eq (local.get $op) (i32.const 102)) (then
+        (call $check (call $open (i32.const 3) (i32.const 0) (i32.const 256) (local.get $len) (i32.const 1) (i64.const 0x1fffffff) (i64.const 0) (i32.const 0) (i32.const 8)))
+        (i32.store (i32.const 0) (i32.add (local.get $at) (i32.const 3))) (i32.store (i32.const 4) (i32.const 2))
+        (call $check (call $write (i32.load (i32.const 8)) (i32.const 0) (i32.const 1) (i32.const 12)))
+        (call $check (call $close (i32.load (i32.const 8))))))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $next))))
+  (func (export "_start") (local $i i32)
+    (memory.fill (i32.const 65536) (i32.const 255) (i32.const 1024))
+    (call $check (call $sizes (i32.const 16) (i32.const 20)))
+    (call $check (call $args (i32.const 1024) (i32.const 2048)))
+    (block $done (loop $next
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br_if $done (i32.ge_u (local.get $i) (i32.load (i32.const 16))))
+      (call $do (i32.load (i32.add (i32.const 1024) (i32.mul (local.get $i) (i32.const 4)))))
+      (br $next)))))

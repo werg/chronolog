@@ -7,6 +7,7 @@
 //! canonicalization come from these bytes. `proofs/wasi/host` checks the two rewriters agree on
 //! every fixture and on a generated corpus.
 
+use crate::stops::Asks;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -62,6 +63,9 @@ const SIMD_TABLE: [u8; 256] = [
 pub const WASM_FUEL_GLOBAL_EXPORT: &str = "__chronolog_fuel";
 pub const WASM_DEPTH_GLOBAL_EXPORT: &str = "__chronolog_depth";
 pub const WASM_GROW_REFUSED_GLOBAL_EXPORT: &str = "__chronolog_grow_refused";
+/// Of the form that asks whether its turn is over (`instrument_asking`): the fuel at which it does, and a table with the function that it asks.
+pub const WASM_TURN_END_GLOBAL_EXPORT: &str = "__chronolog_turn_end";
+pub const WASM_TURN_TABLE_EXPORT: &str = "__chronolog_turn";
 
 /// `WasmModuleRejectedError(reason)`; the runtime maps every reason to `wasi:module_rejected`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -547,6 +551,9 @@ struct FunctionMetering<'a> {
     parameter_weight: u64,
     /// For `LinkingMode::Side`, defined globals (`idx >= imported_globals`) shift up by 3.
     global_shift_from: Option<u32>,
+    /// Where it asks whether its turn is over, and with what code.
+    asks: Asks,
+    ask: &'a [u8],
 }
 
 #[allow(unused_assignments)]
@@ -589,9 +596,14 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
     let mut overrun: i64 = -1;
     let mut depth: i64 = 1;
     let mut finished = false;
+    // The question goes behind the charge of the stretch that begins there
+    let mut asks = m.asks.entry;
     macro_rules! emit_stretch {
         () => {{
             charge_sequence(&mut body_out, m.fuel_global, charged);
+            if core::mem::take(&mut asks) {
+                body_out.extend_from_slice(m.ask);
+            }
             body_out.extend_from_slice(&stretch);
             stretch.clear();
         }};
@@ -627,7 +639,7 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
         let start = r.pos;
         let op = r.byte()?;
         let sub = skip_immediates(&mut r, op)?;
-        let simd_entry = if op == 0xfd { SIMD_TABLE[sub as usize] } else { 0 };
+        let simd_entry = if op == 0xfd { SIMD_TABLE[crate::fit(sub as u64)] } else { 0 };
         cost += if simd_entry != 0 { 1 + i64::from((simd_entry >> 4) & 3) } else { op_fuel(op) };
         if op == 0xfc && (sub == 8 || sub == 10 || sub == 11) {
             bulk_charge_sequence(&mut segment, m.fuel_global, scratch_i32);
@@ -674,6 +686,7 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
             0x03 => {
                 depth += 1;
                 close_segment!();
+                asks = m.asks.loops;
             }
             0x05 => close_segment!(),
             0x0b => {
@@ -742,6 +755,22 @@ pub fn instrument_with(
     linking: LinkingMode,
     validate: impl Fn(&[u8]) -> bool,
 ) -> R<Metered> {
+    rewrite(bytes, memory_max_bytes, linking, validate, None)
+}
+
+/// The metered module that also asks, where the runtime may stop it (`stops::asks`), whether its turn is over: it calls the function in
+/// `WASM_TURN_TABLE_EXPORT` once its fuel is not above `WASM_TURN_END_GLOBAL_EXPORT`. For an engine that can stop only in a call.
+pub fn instrument_asking(bytes: &[u8], memory_max_bytes: u64, linking: LinkingMode, asks: &[Asks]) -> R<Metered> {
+    rewrite(bytes, memory_max_bytes, linking, validate, Some(asks).filter(|asks| asks.iter().any(|a| a.entry || a.loops)))
+}
+
+fn rewrite(
+    bytes: &[u8],
+    memory_max_bytes: u64,
+    linking: LinkingMode,
+    validate: impl Fn(&[u8]) -> bool,
+    asks: Option<&[Asks]>,
+) -> R<Metered> {
     let side = linking == LinkingMode::Side;
     let clamp_pages: u64 = memory_max_bytes / 65_536;
     if bytes.len() < 8 || bytes[0..4] != [0x00, 0x61, 0x73, 0x6d] {
@@ -776,6 +805,7 @@ pub fn instrument_with(
     let mut has_tag_section = false;
     let mut memory_max_bytes_out: u64 = 0;
     let mut memories = 0u32;
+    let mut tables = 0u32;
     let mut export_names: Vec<&str> = Vec::new();
     let mut code_bodies: Option<Vec<&[u8]>> = None;
     let mut memory_section: Option<Vec<u8>> = None;
@@ -884,6 +914,7 @@ pub fn instrument_with(
                             return rej("table_type");
                         }
                         read_limits(&mut s, true)?;
+                        tables += 1;
                         if let Some(ref mut v) = rewritten {
                             v.extend_from_slice(&body[import_start..s.pos]);
                         }
@@ -960,6 +991,7 @@ pub fn instrument_with(
             }
             4 => {
                 let n = s.u32()?;
+                tables += n;
                 for _ in 0..n {
                     if !is_ref(s.byte()?) {
                         return rej("table_type");
@@ -1044,22 +1076,47 @@ pub fn instrument_with(
     let fuel_global = if side { imported_globals } else { defined_globals };
     let depth_global = fuel_global + 1;
     let grow_global = fuel_global + 2;
-    let new_globals: [[u8; 5]; 3] = [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]];
-    let export_entry = |name: &str, index: u32| -> Vec<u8> {
+    // A library has the turn's end for itself, behind its own globals
+    let turn_end = if side { imported_globals + 3 + defined_globals } else { grow_global + 1 };
+    let mut new_globals: Vec<[u8; 5]> = Vec::new();
+    if !side {
+        new_globals.extend([[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]);
+    }
+    if asks.is_some() {
+        new_globals.push([0x7e, 0x01, 0x42, 0x7f, 0x0b]);
+    }
+    let export_entry = |name: &str, kind: u8, index: u32| -> Vec<u8> {
         let mut e = Vec::new();
         encode_u32(&mut e, name.len() as u32);
         e.extend_from_slice(name.as_bytes());
-        e.push(0x03);
+        e.push(kind);
         encode_u32(&mut e, index);
         e
     };
-    let new_exports = [
-        export_entry(WASM_FUEL_GLOBAL_EXPORT, fuel_global),
-        export_entry(WASM_DEPTH_GLOBAL_EXPORT, depth_global),
-        export_entry(WASM_GROW_REFUSED_GLOBAL_EXPORT, grow_global),
-    ];
+    let mut new_exports: Vec<Vec<u8>> = Vec::new();
+    if !side {
+        new_exports.extend([
+            export_entry(WASM_FUEL_GLOBAL_EXPORT, 3, fuel_global),
+            export_entry(WASM_DEPTH_GLOBAL_EXPORT, 3, depth_global),
+            export_entry(WASM_GROW_REFUSED_GLOBAL_EXPORT, 3, grow_global),
+        ]);
+    }
 
     let mut extra_types: Vec<Vec<u8>> = Vec::new();
+    let mut ask = Vec::new();
+    if asks.is_some() {
+        new_exports.extend([export_entry(WASM_TURN_END_GLOBAL_EXPORT, 3, turn_end), export_entry(WASM_TURN_TABLE_EXPORT, 1, tables)]);
+        // if (fuel <= end) call_indirect () -> ()
+        ask.push(0x23);
+        encode_u32(&mut ask, fuel_global);
+        ask.push(0x23);
+        encode_u32(&mut ask, turn_end);
+        ask.extend_from_slice(&[0x57, 0x04, 0x40, 0x41, 0x00, 0x11]);
+        encode_u32(&mut ask, type_results.len() as u32);
+        encode_u32(&mut ask, tables);
+        ask.push(0x0b);
+        extra_types.push(alloc::vec![0x60, 0x00, 0x00]);
+    }
     let mut extra_type_index: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
     let mut block_types: Vec<Vec<u8>> = Vec::with_capacity(body_count);
     for i in 0..body_count {
@@ -1119,8 +1176,11 @@ pub fn instrument_with(
         }
     };
     let mut import_done = !side;
-    let mut global_done = side;
-    let mut export_done = side;
+    let mut table_done = asks.is_none();
+    let mut global_done = new_globals.is_empty();
+    let mut export_done = new_exports.is_empty();
+    // One function
+    const TURN_TABLE: &[u8] = &[0x70, 0x01, 0x01, 0x01];
     let side_imports_only: Vec<u8> = if side && import_section.is_none() {
         let mut v = alloc::vec![3u8];
         append_side_counter_imports(&mut v);
@@ -1129,23 +1189,27 @@ pub fn instrument_with(
         Vec::new()
     };
     let globals_only: Vec<u8> = {
-        let mut v = alloc::vec![3u8];
+        let mut v = alloc::vec![new_globals.len() as u8];
         for g in &new_globals {
             v.extend_from_slice(g);
         }
         v
     };
     let exports_only: Vec<u8> = {
-        let mut v = alloc::vec![3u8];
+        let mut v = alloc::vec![new_exports.len() as u8];
         for e in &new_exports {
             v.extend_from_slice(e);
         }
         v
     };
-    let emit_missing_before = |out: &mut Vec<u8>, id: u8, import_done: &mut bool, global_done: &mut bool, export_done: &mut bool| {
+    let emit_missing_before = |out: &mut Vec<u8>, id: u8, import_done: &mut bool, table_done: &mut bool, global_done: &mut bool, export_done: &mut bool| {
         if !*import_done && rank(id) > 20 {
             emit(out, 2, &[&side_imports_only]);
             *import_done = true;
+        }
+        if !*table_done && rank(id) > 40 {
+            emit(out, 4, &[&[1], TURN_TABLE]);
+            *table_done = true;
         }
         if !*global_done && rank(id) > 60 {
             emit(out, 6, &[&globals_only]);
@@ -1162,7 +1226,7 @@ pub fn instrument_with(
         if id == 0 {
             continue;
         }
-        emit_missing_before(&mut out, id, &mut import_done, &mut global_done, &mut export_done);
+        emit_missing_before(&mut out, id, &mut import_done, &mut table_done, &mut global_done, &mut export_done);
         if id == 1 && !extra_types.is_empty() {
             let entries: Vec<&[u8]> = extra_types.iter().map(|t| t.as_slice()).collect();
             let v = append_entries(body, &entries)?;
@@ -1176,21 +1240,23 @@ pub fn instrument_with(
                 continue;
             }
         }
-        if id == 6 && !side {
+        if id == 4 && !table_done {
+            let v = append_entries(body, &[TURN_TABLE])?;
+            emit(&mut out, 4, &[&v]);
+            table_done = true;
+            continue;
+        }
+        if id == 6 && !global_done {
             let v = append_entries(body, &global_entries)?;
             emit(&mut out, 6, &[&v]);
             global_done = true;
             continue;
         }
         if id == 7 {
-            if side {
-                let shifted = shift_export_globals(body, imported_globals)?;
-                emit(&mut out, 7, &[&shifted]);
-            } else {
-                let v = append_entries(body, &export_entries)?;
-                emit(&mut out, 7, &[&v]);
-                export_done = true;
-            }
+            let shifted = if side { shift_export_globals(body, imported_globals)? } else { body.to_vec() };
+            let v = append_entries(&shifted, &export_entries)?;
+            emit(&mut out, 7, &[&v]);
+            export_done = true;
             continue;
         }
         if id == 5 {
@@ -1217,6 +1283,8 @@ pub fn instrument_with(
                             result_block_type: &block_types[i],
                             parameter_weight: type_param_weights[ty],
                             global_shift_from: side.then_some(imported_globals),
+                            asks: asks.and_then(|asks| asks.get(i)).copied().unwrap_or_default(),
+                            ask: &ask,
                         },
                     )?;
                     encode_u32(&mut content, instrumented.len() as u32);
@@ -1228,7 +1296,7 @@ pub fn instrument_with(
         }
         emit(&mut out, id, &[body]);
     }
-    emit_missing_before(&mut out, 11, &mut import_done, &mut global_done, &mut export_done);
+    emit_missing_before(&mut out, 11, &mut import_done, &mut table_done, &mut global_done, &mut export_done);
     Ok(Metered { bytes: out, max_memory_bytes: memory_max_bytes_out })
 }
 
