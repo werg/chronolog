@@ -1,7 +1,15 @@
 #!/bin/bash
-# Builds seal.wasm and translate.wasm, which both prover and verifier take in: a verifier with other bytes accepts none of the proofs. All of its memory is there from the start, and what isn't used costs nothing.
+# Builds seal.wasm, translate.wasm and system.wasm, which both prover and verifier take in: a verifier with other bytes accepts none of the proofs. All of its memory is there from the start, and what isn't used costs nothing.
+# --check: whether the modules that lie here are what their sources give. They are the same wherever they are built.
 set -eu; cd "$(dirname "$0")"; root=$(git rev-parse --show-toplevel); cargo=${CARGO_HOME:-$HOME/.cargo}
 toolchain=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' "$root/rust-toolchain.toml")
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=/chronolog"$'\x1f'"--remap-path-prefix=$cargo=/cargo"$'\x1f'"-Clink-arg=--initial-memory=536870912"$'\x1f'"-Clink-arg=--max-memory=536870912"$'\x1f'"-Clink-arg=-zstack-size=1048576"$'\x1f'"-Clink-arg=--export=__heap_base"
+export RUSTC_WRAPPER=$PWD/rustc.sh
+# Cargo doesn't build again what an earlier rustc.sh has built, so each has a folder of its own.
+export CARGO_TARGET_DIR=$PWD/target/$(sha256sum rustc.sh | cut -c1-12)
 "$cargo/bin/cargo" "+$toolchain" build --release --target wasm32-unknown-unknown
-cd ..; for f in seal translate; do cp seal/target/wasm32-unknown-unknown/release/$f.wasm .; ls -l $f.wasm; done
+made=$CARGO_TARGET_DIR/wasm32-unknown-unknown/release
+for f in seal translate system; do
+  if [ "${1:-}" = --check ]; then cmp $made/$f.wasm ../$f.wasm || { echo "$f.wasm isn't what its sources give: run seal/build.sh" >&2; exit 1; }
+  else cp $made/$f.wasm ..; ls -l ../$f.wasm; fi
+done

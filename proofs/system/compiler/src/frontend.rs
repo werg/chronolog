@@ -330,6 +330,7 @@ struct FuncCompiler<'a> {
     max_frame_slots: u32,
     ops: Vec<Op>,
     br_tables: Vec<u32>,
+    places: Vec<(u32, u32)>,
     ctrl: Vec<CtrlFrame>,
     /// Index of the current stretch's `Op::ChargeFuel(0)` placeholder to backpatch on stretch close.
     stretch_charge_idx: usize,
@@ -793,6 +794,7 @@ fn compile_function(
         max_frame_slots: num_locals + result_count,
         ops: Vec::new(),
         br_tables: Vec::new(),
+        places: Vec::new(),
         ctrl: vec![CtrlFrame {
             kind: CtrlKind::Function,
             param_count: 0,
@@ -817,6 +819,7 @@ fn compile_function(
 
     let mut ops_reader = body.get_operators_reader().map_err(|e| Stop::Fault(format!("OPS: {e}")))?;
     while !ops_reader.eof() {
+        let at = ops_reader.original_position() as u32;
         let op = ops_reader.read().map_err(|e| Stop::Fault(format!("OP: {e}")))?;
         let simd_sub = simd_sub_opcode(&op);
         let op_weight = simd_sub.map_or(i64::from(!matches!(op, Operator::Nop | Operator::Block { .. } | Operator::Else | Operator::End)), simd_fuel_weight);
@@ -848,6 +851,9 @@ fn compile_function(
                 let entry_height = if unreach { 0 } else { fc.stack_height - p };
                 fc.close_stretch();
                 let loop_label = fc.ops.len() as u32;
+                if !unreach {
+                    fc.places.push((loop_label, at));
+                }
                 fc.start_stretch();
                 fc.ctrl.push(CtrlFrame {
                     kind: CtrlKind::Loop,
@@ -942,6 +948,11 @@ fn compile_function(
                 fc.start_piece();
             }
             continue;
+        }
+
+        // Every call is one op
+        if matches!(op, Operator::Call { .. } | Operator::CallIndirect { .. }) {
+            fc.places.push((fc.ops.len() as u32, at));
         }
 
         // Emit IR for reachable operators.
@@ -1394,5 +1405,6 @@ fn compile_function(
         depth_weight,
         ops: fc.ops,
         br_tables: fc.br_tables,
+        places: fc.places,
     })
 }

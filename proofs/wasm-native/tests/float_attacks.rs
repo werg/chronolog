@@ -1,0 +1,38 @@
+//! Rows of the float chips that a prover could make and the reference wouldn't: each is refused by one constraint, which nothing else covers.
+
+use chronolog_wasm_native::{chip::Chip, float};
+
+fn sums() -> (Chip, chronolog_wasm_native::chip::Lin) {
+    let mut c = Chip::new("float sums");
+    let [_on, a, b, k] = std::array::from_fn(|_| c.input());
+    let found = c.input_or(float::find_sum(0, 0, 0));
+    let out = float::sum(&mut c, &a, &b, &k, &found);
+    (c, out)
+}
+
+/// A digit of how far something is moved, as the prover gives it: three bits and their products.
+fn digit(v: u64) -> u64 {
+    let [a, b, c] = [v & 1, v >> 1 & 1, v >> 2 & 1];
+    v | (a & b) << 3 | (a & c) << 4 | (b & c) << 5 | (a & b & c) << 6
+}
+
+/// The sum of the two least numbers that aren't zero is twice the least. Moved up all the way, as if it were normal, its exponent less one is below 0, and it would be 12 bits of
+/// 4,045: infinity. Only "the exponent is not below 0" says no.
+#[test]
+fn a_sum_too_small_for_its_exponent_is_no_infinity() {
+    let (chip, out) = sums();
+    let (a, b, k) = (1, 1, float::sum::F64);
+    let honest = float::find_sum(a, b, k);
+    let columns = chip.fill(&[1, a, b, k, honest], 0);
+    assert_eq!(chip.broken_bits(&columns, 0), 0);
+    assert_eq!(columns.eval(&out, 0), 2);
+
+    // Up by 52 in place of 1: digits 4 and 6; the exponent 1 - 52 in 12 bits; infinite
+    let up = digit(52 & 7) | digit(52 >> 3) << 7;
+    let mut found = honest & !(((1 << 14) - 1) << 14) | up << 14;
+    found = found & !(((1 << 12) - 1) << 32) | ((1u64 << 12) + 1 - 52) << 32;
+    found |= 1 << 45;
+    let columns = chip.fill(&[1, a, b, k, found], 0);
+    assert_eq!(columns.eval(&out, 0), 0x7ff0_0000_0000_0000);
+    assert_eq!(chip.broken_bits(&columns, 0), 1, "one constraint, and only that one");
+}

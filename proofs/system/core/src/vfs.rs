@@ -2,17 +2,19 @@
 //! over a witnessed drive.
 //!
 //! `/mnt` is the committed drive plus an in-run overlay, `/tmp` lives only for the run, `/dev`
-//! holds the per-invocation devices and `/pkg` lists the descriptor's packages. The committed
+//! holds the per-invocation devices, and `/pkg` the packages (`packages`). The committed
 //! drive is not trusted: the prover supplies the entries, listings and page-file nodes the run
 //! looks at, and every lookup is recorded in the read set exactly as the runtime records it. The
 //! journal commits that read set; a replica checks it against its own drive (prolly lookups, no
-//! Wasm). File contents are opened inside the guest: every page-file node is hashed, so content
-//! is bound by the `pageRoot` the recorded entry names.
+//! Wasm). File contents are opened inside the guest: every node that the run looks at is hashed, so
+//! content is bound by the `pageRoot` the recorded entry names (`content`).
 
-use crate::cas::{cas_node_hash, hex};
+use crate::cas::hex;
+use crate::content::{Content, Nodes, Stored};
 use crate::host::Stop;
 use crate::json::{js_cmp, Json};
 use crate::meter::{Reader, Rejected};
+use crate::packages::{Packages, Seen};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -33,10 +35,10 @@ pub const ERRNO_NOTEMPTY: u32 = 55;
 pub const ERRNO_ROFS: u32 = 69;
 pub const ERRNO_XDEV: u32 = 75;
 
-/// The largest drive file a proof reads or changes: a larger one is recorded by its pages.
+/// The largest file that a run changes and a proof shows: a larger one is recorded by its pages.
 pub const PROVEN_FILE_BYTES: u64 = 16 << 20;
 /// `DRIVE_INLINE_WRITE_BYTES`: past it the runtime records files by reference, which a proof does not.
-const INLINE_WRITE_BYTES: usize = 16 * 1024;
+const INLINE_WRITE_BYTES: u64 = 16 * 1024;
 /// `DRIVE_INLINE_WRITE_FILES`: more files than this go by reference too, however small.
 const INLINE_WRITE_FILES: usize = 64;
 
@@ -63,8 +65,12 @@ pub struct VfsEntry {
     pub size: Option<i64>,
     pub page_root: Option<String>,
     pub page_size: Option<i64>,
+    /// The blob of a file that isn't in pages.
+    pub blob: Option<String>,
     pub target: Option<String>,
     pub updated_at_ms: Option<i64>,
+    /// The time a program gave it, as the entry says it.
+    pub mtime_ns: Option<String>,
 }
 
 impl VfsEntry {
@@ -74,6 +80,17 @@ impl VfsEntry {
         } else {
             0o644
         }
+    }
+    fn pages(&self) -> Option<&String> {
+        self.page_root.as_ref().filter(|root| !root.is_empty())
+    }
+    /// `contentRef`: pages go first.
+    fn blob(&self) -> Option<&String> {
+        self.blob.as_ref().filter(|_| self.pages().is_none())
+    }
+    /// `entryTime`: one that is no number of up to 19 digits counts for nothing.
+    fn time(&self) -> Option<u64> {
+        self.mtime_ns.as_ref().filter(|t| (1..=19).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
     }
 }
 
@@ -86,7 +103,7 @@ pub fn digest_str(s: &str) -> String {
 pub fn vfs_entry_digest(e: Option<&VfsEntry>) -> Option<String> {
     let e = e?;
     let opt_str = |v: &Option<String>| v.as_ref().map(|s| Json::Str(s.clone())).unwrap_or(Json::Null);
-    let doc = Json::Object(alloc::vec![
+    let mut doc = alloc::vec![
         (String::from("kind"), Json::Str(e.kind.clone())),
         (String::from("ino"), Json::Int(e.ino.unwrap_or(10))),
         (String::from("version"), Json::Int(e.version.unwrap_or(1))),
@@ -95,25 +112,24 @@ pub fn vfs_entry_digest(e: Option<&VfsEntry>) -> Option<String> {
         (String::from("pageRoot"), opt_str(&e.page_root)),
         (String::from("target"), opt_str(&e.target)),
         (String::from("updatedAtMs"), Json::Int(e.updated_at_ms.unwrap_or(0))),
-    ]);
-    Some(digest_str(&doc.canonical_string()))
+    ];
+    for (key, value) in [("ref", e.blob()), ("mtimeNs", e.mtime_ns.as_ref())] {
+        if let Some(value) = value {
+            doc.push((String::from(key), Json::Str(value.clone())));
+        }
+    }
+    Some(digest_str(&Json::Object(doc).canonical_string()))
 }
 
-/// A CAS node supplied by the prover.
-pub struct CasNode {
-    pub bytes: Vec<u8>,
-    pub links: Vec<[u8; 32]>,
-}
-
-/// What the prover claims about the committed drive. Nothing here is trusted: entries and
-/// listings enter the read set, and page-file nodes are checked against their hashes.
+/// What the prover claims about the committed drive, and the nodes of the files and packages that the run
+/// opens. Nothing here is trusted: entries and listings enter the read set, and nodes are checked against their hashes.
 #[derive(Default)]
 pub struct DriveWitness {
     /// `context.drive.treeRoot` is set. Without it the drive is an empty root directory.
     pub mounted: bool,
     pub entries: BTreeMap<String, Option<VfsEntry>>,
     pub dirs: BTreeMap<String, Vec<String>>,
-    pub nodes: BTreeMap<[u8; 32], CasNode>,
+    pub nodes: Nodes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +156,7 @@ pub struct OverlayNode {
     pub kind: NodeKind,
     pub ino: i64,
     pub mode: i64,
-    pub bytes: Rc<Vec<u8>>,
+    pub bytes: Content,
     /// A drive file as the run found it, which no write has changed yet: `PagedFile`'s base.
     pub base: bool,
     pub target: Option<String>,
@@ -360,9 +376,7 @@ fn missing(what: &str, key: &str) -> Stop {
 /// The run's namespace state.
 pub struct Vfs {
     pub drive: DriveWitness,
-    /// Package names (`/pkg/<name>`), in any order.
-    pub packages: Vec<String>,
-    pub path_inodes: bool,
+    pub packages: Packages,
     /// Whether the run sees the log as files (`ChronologFs`), which are not proved.
     pub log_files: bool,
     /// `posix-processes-v1` profile: `/bin`, `/usr`, `/nix`, symlinks, nanosecond mtimes, modes.
@@ -422,13 +436,14 @@ impl Vfs {
         Ok(place)
     }
 
-    pub fn new(drive: DriveWitness, packages: Vec<String>, path_inodes: bool, time_ms: i64) -> Vfs {
+    /// `packages` are names with references.
+    pub fn new(mut drive: DriveWitness, packages: Vec<(String, String)>, path_inodes: bool, time_ms: i64) -> Vfs {
+        let packages = Packages::new(Rc::new(core::mem::take(&mut drive.nodes)), packages, path_inodes);
         let mut tmp_nodes = BTreeMap::new();
-        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: time_ms, mtime_ns: None, unset: false, phase: None });
+        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Content::default(), base: false, target: None, updated_at_ms: time_ms, mtime_ns: None, unset: false, phase: None });
         Vfs {
             drive,
             packages,
-            path_inodes,
             log_files: false,
             posix: false,
             time_ms,
@@ -462,7 +477,7 @@ impl Vfs {
             kind: NodeKind::Dir,
             ino: 23,
             mode: 0o755,
-            bytes: Rc::new(Vec::new()),
+            bytes: Content::default(),
             base: false,
             target: None,
             updated_at_ms: self.time_ms,
@@ -570,7 +585,7 @@ impl Vfs {
             kind: NodeKind::Symlink,
             ino: self.next_ino - 1,
             mode: 0o777,
-            bytes: Rc::new(Vec::new()),
+            bytes: Content::default(),
             base: false,
             target: Some(String::from(target)),
             updated_at_ms: self.time_ms,
@@ -628,16 +643,6 @@ impl Vfs {
             at = next;
         }
         Ok(Err(ERRNO_LOOP))
-    }
-
-    fn package_inode(&self, path: &str, legacy: i64) -> i64 {
-        if !self.path_inodes {
-            return legacy;
-        }
-        let mut full = String::from("/pkg");
-        full.push_str(path);
-        let d = digest_str(&full);
-        (1i64 << 48) + i64::from_str_radix(&d[..12], 16).unwrap_or(0)
     }
 
     fn prolly_get(&self, sub: &str) -> Result<Option<VfsEntry>, Stop> {
@@ -698,9 +703,12 @@ impl Vfs {
         false
     }
 
-    /// `openCommitted`: the content of a committed drive file, opened inside the guest.
-    pub fn open_committed(&mut self, raw: &str) -> Result<Option<Vec<u8>>, Stop> {
+    /// `open`: the content of a file in a package or on the committed drive, which is read where the run looks.
+    pub fn open_stored(&mut self, raw: &str) -> Result<Option<Content>, Stop> {
         let Some((ns, sub)) = self.place(raw)? else { return Ok(None) };
+        if let Some(seen) = self.seen(ns, &sub)? {
+            return Ok(if let Seen::File { content, .. } = seen { Some(content) } else { None });
+        }
         if ns != Ns::Mnt || self.mnt_overlay.contains_key(&sub) || self.mnt_deleted_anc(&sub) {
             return Ok(None);
         }
@@ -710,98 +718,26 @@ impl Vfs {
         if e.kind != "file" || size == 0 {
             return Ok(None);
         }
-        let Some(root) = e.page_root.as_ref().filter(|root| !root.is_empty()) else {
-            return Err(Stop::Unsupported(alloc::format!("file_by_reference (the drive file {raw}, which is not in pages)")));
-        };
-        if size as u64 > PROVEN_FILE_BYTES {
-            return Err(Stop::Unsupported(alloc::format!("the drive file {raw}, which is larger than 16 MiB")));
+        let nodes = &self.packages.nodes;
+        let file = Content::from(match (e.pages(), e.blob()) {
+            (Some(root), _) => Stored::pages(nodes, root, e.page_size)?,
+            (None, Some(root)) => Stored::blob(nodes, parse_cas_ref(root).ok_or_else(|| Stop::Fault(String::from("WASI_PROC_V3_REF_FILE_INVALID")))?)?,
+            (None, None) => return Err(Stop::Unsupported(alloc::format!("drive_entry (the drive file {raw}, which has no content)"))),
+        });
+        if file.len() as i64 != size {
+            return Err(Stop::Fault(String::from("WASI_PROC_V3_FILE_SIZE_MISMATCH")));
         }
-        let bytes = self.read_page_file(root, e.page_size)?;
-        if bytes.len() as i64 != size {
-            return Err(Stop::Fault(String::from("WASI_PROC_V3_PAGE_FILE_SIZE_MISMATCH")));
-        }
-        Ok(Some(bytes))
+        Ok(Some(file))
     }
 
-    fn node(&self, hash: &[u8; 32]) -> Result<&CasNode, Stop> {
-        let node = self.drive.nodes.get(hash).ok_or_else(|| missing("page node", &hex(hash)))?;
-        if cas_node_hash(&node.bytes, &node.links) != *hash {
-            return Err(Stop::Fault(alloc::format!("WITNESS_FORGED: page node {}", hex(hash))));
+    /// What the packages have at a place that is theirs.
+    fn seen(&mut self, ns: Ns, sub: &str) -> Result<Option<Seen>, Stop> {
+        match ns {
+            Ns::Pkg => self.packages.stat(sub),
+            Ns::Bin => self.packages.bin(sub),
+            Ns::Usr => self.packages.usr(sub),
+            _ => Ok(None),
         }
-        Ok(node)
-    }
-
-    /// Read a `MerklePageFile` whole: manifest, 64-way interior nodes and pages, each hashed.
-    fn read_page_file(&self, page_root: &str, expected_page_size: Option<i64>) -> Result<Vec<u8>, Stop> {
-        let corrupt = |what: &str| Stop::Fault(alloc::format!("{what}"));
-        let root = parse_cas_ref(page_root).ok_or_else(|| corrupt("CAS_REF_INVALID"))?;
-        let manifest = self.node(&root)?;
-        let text = core::str::from_utf8(&manifest.bytes).map_err(|_| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?;
-        let m = crate::json::parse(text).map_err(|_| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?;
-        let page_size = m.get("pageSize").and_then(Json::as_int).filter(|p| matches!(p, 4096 | 16384 | 65536));
-        let (Some(1), Some(page_size)) = (m.get("v").and_then(Json::as_int), page_size) else {
-            return Err(corrupt("MERKLE_PAGE_MANIFEST_INVALID"));
-        };
-        if expected_page_size.is_some_and(|p| p != page_size) {
-            return Err(corrupt("MERKLE_PAGE_SIZE_MISMATCH"));
-        }
-        let byte_length = m.get("byteLength").and_then(Json::as_int).filter(|n| *n >= 0).ok_or_else(|| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?;
-        let depth = m.get("depth").and_then(Json::as_int).filter(|d| (0..=6).contains(d)).ok_or_else(|| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?;
-        let tree_root = match m.get("treeRoot") {
-            Some(Json::Null) => None,
-            Some(Json::Str(s)) if s.len() == 64 => Some(parse_hex32(s).ok_or_else(|| corrupt("MERKLE_PAGE_MANIFEST_INVALID"))?),
-            _ => return Err(corrupt("MERKLE_PAGE_MANIFEST_INVALID")),
-        };
-        let page_count = (byte_length as u64).div_ceil(page_size as u64);
-        let required = {
-            let (mut cap, mut d) = (1u64, 0i64);
-            while cap < page_count {
-                cap *= 64;
-                d += 1;
-            }
-            d
-        };
-        if page_count > 64u64.pow(6) || depth != required || (page_count == 0 && tree_root.is_some()) {
-            return Err(corrupt("MERKLE_PAGE_MANIFEST_INVALID"));
-        }
-        if byte_length as u64 > PROVEN_FILE_BYTES {
-            return Err(corrupt("MERKLE_PAGE_SIZE_MISMATCH"));
-        }
-        let mut out = alloc::vec![0u8; byte_length as usize];
-        let Some(tree_root) = tree_root else { return Ok(out) };
-        // What a node names must be among its links: only those are there on every device.
-        if !manifest.links.contains(&tree_root) {
-            return Err(corrupt("MERKLE_PAGE_LINK_MISSING"));
-        }
-        for index in 0..page_count {
-            let mut current = Some(tree_root);
-            let mut d = depth;
-            while d > 0 {
-                let Some(hash) = current else { break };
-                let stride = 64u64.pow((d - 1) as u32);
-                let slot = ((index / stride) % 64) as usize;
-                let interior = self.node(&hash)?;
-                if interior.bytes.len() != 64 * 32 {
-                    return Err(corrupt("MERKLE_PAGE_INTERIOR_CORRUPT"));
-                }
-                let mut child = [0u8; 32];
-                child.copy_from_slice(&interior.bytes[slot * 32..slot * 32 + 32]);
-                if child != [0u8; 32] && !interior.links.contains(&child) {
-                    return Err(corrupt("MERKLE_PAGE_LINK_MISSING"));
-                }
-                current = if child == [0u8; 32] { None } else { Some(child) };
-                d -= 1;
-            }
-            let Some(leaf) = current else { continue };
-            let page = self.node(&leaf)?;
-            if page.bytes.len() as i64 != page_size {
-                return Err(corrupt("MERKLE_PAGE_LEAF_CORRUPT"));
-            }
-            let start = (index * page_size as u64) as usize;
-            let end = (start + page_size as usize).min(out.len());
-            out[start..end].copy_from_slice(&page.bytes[..end - start]);
-        }
-        Ok(out)
     }
 
     pub fn stat(&mut self, raw: &str) -> Result<Option<Stat>, Stop> {
@@ -831,49 +767,20 @@ impl Vfs {
             }
             Ns::Tmp => self.tmp_nodes.get(&sub).map(overlay_stat),
             Ns::Nix => self.nix_nodes.get(&sub).map(overlay_stat),
-            Ns::Usr => match sub.as_str() {
-                "/" => Some(dir(21, 0o555)),
-                "/include" => Some(dir(24, 0o555)),
-                "/lib" => Some(dir(25, 0o555)),
-                "/share" => Some(dir(26, 0o555)),
-                _ => {
-                    let top = sub[1..].split('/').next().unwrap_or("");
-                    if matches!(top, "include" | "lib" | "share") && !self.packages.is_empty() {
-                        return Err(Stop::Unsupported(alloc::format!("package file {raw}")));
-                    }
-                    None
-                }
-            },
-            Ns::Bin => {
-                if sub == "/" {
-                    Some(dir(22, 0o555))
-                } else {
-                    let name = &sub[1..];
-                    if !name.contains('/') && self.packages.iter().any(|p| p == name) {
-                        return Err(Stop::Unsupported(alloc::format!("package file {raw}")));
-                    }
-                    None
-                }
-            }
-            Ns::Pkg => {
-                if sub == "/" {
-                    Some(dir(3, 0o555))
-                } else {
-                    let rest = &sub[1..];
-                    let (name, rel) = match rest.find('/') {
-                        Some(i) => (&rest[..i], &rest[i..]),
-                        None => (rest, "/"),
-                    };
-                    if !self.packages.iter().any(|p| p == name) {
-                        None
-                    } else if rel == "/" {
-                        // A package index always contains its own root directory.
-                        Some(dir(self.package_inode(&sub, 4), 0o555))
-                    } else {
-                        return Err(Stop::Unsupported(alloc::format!("package file {raw}")));
-                    }
-                }
-            }
+            Ns::Pkg | Ns::Bin | Ns::Usr => self.seen(ns, &sub)?.map(|seen| match seen {
+                Seen::Dir { ino } => dir(ino, 0o555),
+                Seen::File { ino, content, executable } => Stat {
+                    kind: NodeKind::File,
+                    ino,
+                    size: content.len() as i64,
+                    mode: if executable { 0o555 } else { 0o444 },
+                    updated_at_ms: 0,
+                    mtime_ns: None,
+                    target: None,
+                    read_only: true,
+                    committed: false,
+                },
+            }),
             Ns::Mnt => {
                 if let Some(o) = self.mnt_overlay.get(&sub) {
                     return Ok(Some(overlay_stat(o)));
@@ -896,7 +803,7 @@ impl Vfs {
     }
 
     /// A file the run put there, and its `base`.
-    pub fn read_overlay(&self, raw: &str) -> (Rc<Vec<u8>>, bool) {
+    pub fn read_overlay(&self, raw: &str) -> (Content, bool) {
         let node = match split(raw, self.posix) {
             Some((Ns::Tmp, sub)) => self.tmp_nodes.get(&sub),
             Some((Ns::Nix, sub)) => self.nix_nodes.get(&sub),
@@ -945,57 +852,9 @@ impl Vfs {
                     _ => None,
                 }
             }
-            Ns::Usr => {
-                if sub == "/" {
-                    Some(alloc::vec![
-                        item("bin", NodeKind::Dir, 22),
-                        item("include", NodeKind::Dir, 24),
-                        item("lib", NodeKind::Dir, 25),
-                        item("share", NodeKind::Dir, 26),
-                    ])
-                } else if matches!(sub.as_str(), "/include" | "/lib" | "/share") {
-                    if self.packages.is_empty() {
-                        Some(Vec::new())
-                    } else {
-                        return Err(Stop::Unsupported(alloc::format!("package listing {raw}")));
-                    }
-                } else {
-                    None
-                }
-            }
-            Ns::Bin => {
-                if sub == "/" {
-                    let mut names = self.packages.clone();
-                    names.sort_by(|a, b| js_cmp(a, b));
-                    let items = names.iter().enumerate().map(|(i, n)| {
-                        let mut p = String::from("/");
-                        p.push_str(n);
-                        item(n, NodeKind::File, self.package_inode(&p, 100 + i as i64))
-                    });
-                    Some(items.collect())
-                } else {
-                    None
-                }
-            }
-            Ns::Pkg => {
-                if sub == "/" {
-                    let mut names = self.packages.clone();
-                    names.sort_by(|a, b| js_cmp(a, b));
-                    let items = names.iter().enumerate().map(|(i, n)| {
-                        let mut p = String::from("/");
-                        p.push_str(n);
-                        item(n, NodeKind::Dir, self.package_inode(&p, 100 + i as i64))
-                    });
-                    Some(items.collect())
-                } else {
-                    let name = sub[1..].split('/').next().unwrap_or("");
-                    if !self.packages.iter().any(|p| p == name) {
-                        None
-                    } else {
-                        return Err(Stop::Unsupported(alloc::format!("package listing {raw}")));
-                    }
-                }
-            }
+            Ns::Usr => self.packages.list_usr(&sub)?,
+            Ns::Bin => self.packages.list_bin(&sub)?,
+            Ns::Pkg => self.packages.list(&sub)?,
             Ns::Mnt => {
                 let Some(st) = self.stat(raw)? else { return Ok(None) };
                 if st.kind != NodeKind::Dir {
@@ -1035,7 +894,7 @@ impl Vfs {
     }
 
     pub fn write_file(&mut self, raw: &str, bytes: Vec<u8>) -> Result<u32, Stop> {
-        self.write_file_shared(raw, Rc::new(bytes), false, None)
+        self.write_file_shared(raw, bytes.into(), false, None)
     }
 
     pub fn chmod(&mut self, raw: &str, mode: i64) -> Result<u32, Stop> {
@@ -1068,7 +927,7 @@ impl Vfs {
     }
 
     /// `writeFile`, keeping a reference to the writer's buffer (the overlay stores the view).
-    pub fn write_file_shared(&mut self, raw: &str, bytes: Rc<Vec<u8>>, base: bool, set_mode: Option<i64>) -> Result<u32, Stop> {
+    pub fn write_file_shared(&mut self, raw: &str, mut bytes: Content, base: bool, set_mode: Option<i64>) -> Result<u32, Stop> {
         let mode = set_mode.unwrap_or(0o644);
         let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
@@ -1102,6 +961,10 @@ impl Vfs {
         };
         let unset = self.posix && if cur.is_none() { set_mode.is_none() } else { map.get(&sub).is_some_and(|n| n.unset) };
         let mode = cur.filter(|_| !unset).map_or(mode, |c| c.mode);
+        if unset {
+            // `mode_of` looks whether it is a program
+            bytes.to_change(u64::MAX)?;
+        }
         let node = OverlayNode { kind: NodeKind::File, ino, mode, bytes, base, target: None, updated_at_ms: self.time_ms, mtime_ns, unset, phase };
         match ns {
             Ns::Tmp => { self.tmp_nodes.insert(sub, node); }
@@ -1140,7 +1003,7 @@ impl Vfs {
         self.holds_node(&sub);
         let mtime_ns = self.touched(ns, &sub);
         let phase = (ns == Ns::Mnt).then_some(self.phase);
-        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: self.time_ms, mtime_ns, unset: false, phase };
+        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Content::default(), base: false, target: None, updated_at_ms: self.time_ms, mtime_ns, unset: false, phase };
         match ns {
             Ns::Tmp => { self.tmp_nodes.insert(sub, node); }
             Ns::Nix => { self.nix_nodes.insert(sub, node); }
@@ -1284,12 +1147,8 @@ impl Vfs {
             self.moves.push((from, to));
             return Ok(ERRNO_SUCCESS);
         }
-        let (bytes, base) = match self.open_committed(from_raw)? {
-            // `readRange(0, st.size)`: zero-padded or cut to the stat size.
-            Some(mut b) => {
-                b.resize(st.size.max(0) as usize, 0);
-                (Rc::new(b), true)
-            }
+        let (bytes, base) = match self.open_stored(from_raw)? {
+            Some(file) => (file, true),
             None => self.read_overlay(from_raw),
         };
         let rc = self.write_file_shared(to_raw, bytes, base, Some(st.mode))?;
@@ -1342,13 +1201,13 @@ impl Vfs {
         if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).count() > INLINE_WRITE_FILES {
             return Err(Stop::Unsupported(String::from("large_output (more than 64 files written to the drive)")));
         }
-        if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).map(|(_, n)| n.bytes.len()).sum::<usize>() > INLINE_WRITE_BYTES {
+        if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).map(|(_, n)| n.bytes.len()).sum::<u64>() > INLINE_WRITE_BYTES {
             return Err(Stop::Unsupported(String::from("large_output (more than 16 KiB written to the drive)")));
         }
         for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::File) {
             cmds.push(cmd(
                 "writeFile",
-                alloc::vec![("path", Json::Str((*p).clone())), ("base64", Json::Str(crate::json::base64(&e.bytes))), ("mode", Json::Int(mode_of(e)))],
+                alloc::vec![("path", Json::Str((*p).clone())), ("base64", Json::Str(crate::json::base64(&e.bytes.whole()?))), ("mode", Json::Int(mode_of(e)))],
             ));
         }
         Ok(cmds)
@@ -1411,7 +1270,7 @@ fn ns_name(ns: Ns) -> &'static str {
 
 /// A file's mode: a linked program is executable until a `chmod` says otherwise.
 fn mode_of(n: &OverlayNode) -> i64 {
-    if n.unset && is_program(&n.bytes) { 0o755 } else { n.mode }
+    if n.unset && matches!(&n.bytes, Content::Held(bytes) if is_program(bytes)) { 0o755 } else { n.mode }
 }
 
 /// Whether a file is a linked program (`isProgramModule`): a module that exports the function `_start`, looked for among its
@@ -1460,7 +1319,7 @@ fn entry_stat(e: &VfsEntry) -> Stat {
         size: e.size.unwrap_or(0),
         mode: e.mode.unwrap_or(e.default_mode()),
         updated_at_ms: e.updated_at_ms.unwrap_or(0),
-        mtime_ns: None,
+        mtime_ns: e.time(),
         target: e.target.clone(),
         read_only: false,
         committed: e.kind == "file",

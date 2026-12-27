@@ -7,7 +7,7 @@ publish = false
 description = "Prototype: proves WebAssembly runs as WebAssembly, on word-level chips over binary fields (docs/WASM_NATIVE_PROOFS.md)"
 
 [workspace]
-members = ["lower"]
+members = ["lower", "state"]
 
 [dependencies]
 binius-alloc = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
@@ -30,6 +30,7 @@ binius-transcript = { git = "https://github.com/binius-zk/binius64", rev = "bd41
 binius-utils = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
 binius-verifier = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
 blake3 = "=1.8.9"
+bytes = "1"
 chronolog-run-statement = { path = "../system/run-statement" }
 chronolog-wasi-proof-core = { path = "../system/core" }
 chronolog-wasm-lower = { path = "lower" }

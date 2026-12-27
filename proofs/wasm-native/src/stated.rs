@@ -4,24 +4,33 @@
 //! The program is given in the open, or it is hidden too. Then the proof of a run shows what the program is known by: a salted hash of its module and of what that is lowered to. That the one comes from
 //! the other is shown by a [`Translation`], which is proved once for each program and holds for all of its runs.
 
-use std::sync::OnceLock;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use chronolog_run_statement::{Digest, limits};
-use chronolog_wasi_proof_core::cas::blob_dag_hash;
+use chronolog_wasi_proof_core::{cas::blob_dag_hash, host, statement::Invocation};
 use chronolog_wasm_compiler::{TargetArch, compile_module};
 use rand::CryptoRng;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
     Error,
+    bus::{Boundary, Tuples},
+    chip::Chip,
+    record::Num,
     lower::{self, Role},
-    machine::{COMMITMENT, HIDDEN, Program, Run, Runs, Unit, chips},
+    machine::{self, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Program, Run, Runs, Space, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
-    system::System,
+    system::{Packed, Soundness, System, log_committed, time},
+    wide::{Pinned, Root},
 };
 
 /// Made by `seal/build.sh`.
 const SEAL: &[u8] = include_bytes!("../seal.wasm");
+/// The reference's own system, which answers the calls of programs (`seal/system`). It's part of what a verifier knows, like the other two.
+const SYSTEM: &[u8] = include_bytes!("../system.wasm");
 const TRANSLATE: &[u8] = include_bytes!("../translate.wasm");
 /// The memory that a module can have at most, so that only what it says itself keeps it from growing. A run that went over its limit has no proof.
 const ALL_MEMORY: u64 = 1 << 32;
@@ -94,6 +103,134 @@ pub fn program(module: &[u8]) -> Result<Program, Error> {
         guest: Some(unit(module, Role::Guest)?),
         hidden: false,
         facts: lower::facts(Some(&blob_dag_hash(module))),
+        pinned: true,
+    })
+}
+
+/// A program that all may know, with the system: its runs may use whatever the reference has for them. `others`: the modules that the run may start.
+pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
+    static ONCE: OnceLock<Unit> = OnceLock::new();
+    let first = ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"));
+    let mut all = vec![module];
+    all.extend(others);
+    all.sort_unstable();
+    all.dedup();
+    let mut facts = Words::default();
+    facts.word(all.len() as u64);
+    let mut guest = None;
+    for one in all {
+        let program = known(one, one == module, &mut facts)?;
+        guest = guest.or(program);
+    }
+    let first_cell = Space::Facts.first_cell();
+    let cells = (first_cell..).zip(facts.0).filter(|(_, v)| *v != 0);
+    Ok(Program {
+        first: first.clone(),
+        guest,
+        hidden: false,
+        facts: cells.collect(),
+        pinned: true,
+    })
+}
+
+/// Words, and texts by their length that fill whole words.
+#[derive(Default)]
+struct Words(Vec<u64>);
+impl Words {
+    fn word(&mut self, word: u64) {
+        self.0.push(word);
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.0.extend(bytes.chunks(8).map(|c| {
+            let mut word = [0; 8];
+            word[..c.len()].copy_from_slice(c);
+            u64::from_le_bytes(word)
+        }));
+    }
+}
+
+/// Says what the system has to know of a module (`Facts::known` in `seal/system`). With `runs` its lines are there.
+fn known(module: &[u8], runs: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
+    facts.bytes(&blob_dag_hash(module));
+    let compiled = |child| compile_module(module, ALL_MEMORY, child, TargetArch::PortableIr);
+    let (root, child) = match (compiled(false), compiled(true)) {
+        (Ok(root), Ok(child)) => (root, child),
+        (Err(host::Stop::ModuleRejected), _) => {
+            facts.0.extend([0; 6]);
+            return Ok(None);
+        }
+        (Err(e), _) | (_, Err(e)) => return Err(format!("not a module by the rules: {e:?}").into()),
+    };
+    let header = &root.header;
+    let unit = if runs && header.segments_fit && header.start_func.is_some() {
+        Some(lower::unit(&root, Role::Run)?)
+    } else {
+        None
+    };
+    let flags = [
+        true,
+        header.segments_fit,
+        header.start_func.is_some(),
+        header.whole,
+        child.header.whole,
+        header.has_memory_export,
+        header.has_memory,
+        unit.is_some(),
+    ];
+    let flags = (0..).zip(flags).map(|(i, flag)| (flag as u64) << i);
+    facts.word(flags.sum());
+    let memory = root.memory.as_ref();
+    let pages = memory.map_or([0; 2], |m| [m.initial_pages, m.max_pages]);
+    facts.0.extend(pages.map(u64::from));
+    let begins = unit.as_ref();
+    let begins = begins.map_or([0; 2], |u| [u.first_line as u64, u.first_frame()]);
+    facts.0.extend(begins);
+    facts.word(root.imports.len() as u64);
+    for (i, kind) in root.imports.iter().zip(&root.func_type_indices) {
+        for text in [&i.module, &i.name] {
+            facts.word(text.len() as u64);
+            facts.bytes(text.as_bytes());
+        }
+        facts.word(root.types[*kind as usize].params.len() as u64);
+    }
+    Ok(unit)
+}
+
+/// The run of a [`process`] that `of` asks for, and its name.
+pub fn run_process(
+    program: &Program,
+    module: &[u8],
+    mut of: Invocation,
+    max_steps: u64,
+) -> Result<(Run, Digest), Error> {
+    // The system knows modules by their hashes
+    for e in &mut of.executables {
+        e.module = blob_dag_hash(&e.module).to_vec();
+    }
+    let asked = lower::request(&of.encode(&blob_dag_hash(module)));
+    let run = program
+        .run(&asked, max_steps)
+        .map_err(|e| format!("no proof: {e:?}"))?;
+    let name = lower::output(&run.shown, 0);
+    let name = name.try_into().map_err(|_| "a run without a name")?;
+    Ok((run, name))
+}
+
+/// Proves a run of a [`process`].
+pub fn prove_process(
+    program: &Program,
+    module: &[u8],
+    of: Invocation,
+    max_steps: u64,
+    most_words: usize,
+    rng: impl CryptoRng,
+) -> Result<Proof, Error> {
+    let open = of.salt == [0; 32];
+    let (run, name) = run_process(program, module, of, max_steps)?;
+    Ok(Proof {
+        run: name,
+        program: None,
+        shards: prove_run(program, &run, open, most_words, rng)?,
     })
 }
 
@@ -104,6 +241,7 @@ pub fn hidden() -> Program {
         guest: None,
         hidden: true,
         facts: lower::facts(None),
+        pinned: true,
     }
 }
 
@@ -141,6 +279,7 @@ pub fn translation() -> Program {
     static ONCE: OnceLock<Unit> = OnceLock::new();
     Program {
         first: own(TRANSLATE, &ONCE),
+        pinned: true,
         ..Default::default()
     }
 }
@@ -149,18 +288,109 @@ fn kind(program: &Program) -> Kind {
     match program {
         Program { hidden: true, .. } => Kind::Hidden,
         Program { guest: Some(_), .. } => Kind::Known,
+        Program { first, .. } if first.system.is_some() => Kind::Known,
         _ => Kind::Translation,
     }
 }
 
-fn system(program: &Program, sizes: &Sizes, shards: usize) -> Result<System, Error> {
-    let all = chips();
+/// What the pinned lines of a program are known by: their hash, how much is committed to beside them, and the rate.
+type Key = ([u8; 32], usize, usize);
+
+/// The roots of programs' lines. Each takes a commitment to all of the program's lines, so it is made once.
+static ROOTS: Mutex<Option<HashMap<Key, Root>>> = Mutex::new(None);
+/// The commitments that a prover used last. They take some hundred bytes for each line.
+static KEPT: Mutex<Vec<(Key, Arc<Pinned<Packed>>)>> = Mutex::new(vec![]);
+const KEEP: usize = 4;
+
+/// The smallest class with room for the program's lines.
+fn least(program: &Program) -> usize {
+    match program.pinned {
+        true => KnownLines::new(program).log_words(),
+        false => 0,
+    }
+}
+
+/// The chips that have rows, with how many.
+fn with_rows(sizes: &[Option<usize>]) -> Vec<(Chip, usize)> {
+    let each = chips().into_iter().zip(sizes);
+    each.filter_map(|(c, n)| Some((c, (*n)?))).collect()
+}
+
+/// All that proofs of a program's runs with tables of these sizes have in common.
+struct Setup {
+    system: System,
+    /// Of a program with pinned lines, and what they are known by.
+    lines: Option<(KnownLines, Key)>,
+}
+
+impl Setup {
+    fn new(
+        program: &Program,
+        sizes: &Sizes,
+        shards: usize,
+        log_inverse_rate: usize,
+        hiding: bool,
+    ) -> Result<Self, Error> {
+        let lines = program.pinned.then(|| KnownLines::new(program));
+        let system = system_at(program, lines.as_ref(), sizes, shards, log_inverse_rate, hiding)?;
+        let Some(lines) = lines else {
+            return Ok(Self { system, lines: None });
+        };
+        let mut hash = blake3::Hasher::new();
+        lines.pins.iter().for_each(|w| {
+            hash.update(&w.to_le_bytes());
+        });
+        let key = (hash.finalize().into(), system.committed_words(), log_inverse_rate);
+        let known = || ROOTS.lock().unwrap().get_or_insert_default().get(&key).copied();
+        let mut this = Self { system, lines: Some((lines, key)) };
+        let root = known().unwrap_or_else(|| this.pinned().expect("pinned lines").root);
+        this.system = this.system.with_root(root);
+        Ok(this)
+    }
+
+    /// The commitment to the lines.
+    fn pinned(&self) -> Option<Arc<Pinned<Packed>>> {
+        let (lines, key) = self.lines.as_ref()?;
+        let mut kept = KEPT.lock().unwrap();
+        let one = match kept.iter().position(|(k, _)| k == key) {
+            Some(at) => kept.remove(at).1,
+            None => {
+                let mut pins = vec![vec![]; self.system.n_chips() - 1];
+                pins.push(lines.pins.clone());
+                Arc::new(time("known lines", || self.system.pin(&pins)))
+            }
+        };
+        ROOTS.lock().unwrap().get_or_insert_default().insert(*key, one.root);
+        kept.insert(0, (*key, one.clone()));
+        kept.truncate(KEEP);
+        Some(one)
+    }
+
+    fn prove(&self, boundary: &Boundary, run: &Run, shards: &machine::Shards, rng: impl CryptoRng) -> Vec<Vec<u8>> {
+        let columns = |shard| {
+            let mut all = shards.columns(shard);
+            all.extend(self.lines.as_ref().map(|(lines, _)| lines.columns(run, shard)));
+            all
+        };
+        let pinned = self.pinned();
+        self.system.prove_pinned(pinned.as_deref(), &[], boundary, columns, rng)
+    }
+}
+
+fn system_at(
+    program: &Program,
+    lines: Option<&KnownLines>,
+    sizes: &Sizes,
+    shards: usize,
+    log_inverse_rate: usize,
+    hiding: bool,
+) -> Result<System, Error> {
     let sizes = match sizes {
         Sizes::Class(class) if CLASSES.contains(class) => of_class(kind(program), *class, shards),
         Sizes::Class(_) => return Err("a class that there isn't".into()),
         Sizes::Each(sizes) => sizes.clone(),
     };
-    if sizes.len() != all.len()
+    if sizes.len() != chips().len()
         || sizes.iter().flatten().any(|n| !(3..=30).contains(n))
         || !(1..=1 << 16).contains(&shards)
         // Nobody says anything about a program that is known but the verifier
@@ -168,15 +398,17 @@ fn system(program: &Program, sizes: &Sizes, shards: usize) -> Result<System, Err
     {
         return Err("sizes that no proof has".into());
     }
-    Ok(System::new(
-        all.into_iter()
-            .zip(sizes)
-            .filter_map(|(c, n)| Some((c, n?)))
-            .collect(),
-        1,
-        true,
-        shards,
-    ))
+    // One is before the first step
+    if steps(&sizes, shards) >= MOST_STEPS - 1 {
+        return Err("more steps than the time has room for".into());
+    }
+    let known = lines.map(|l| (l.chip.clone(), l.log_rows));
+    let chips: Vec<_> = with_rows(&sizes).into_iter().chain(known).collect();
+    if lines.is_some_and(|l| l.log_words() > log_committed(&chips, log_inverse_rate)) {
+        return Err("tables too small for so many lines of the program".into());
+    }
+    Soundness::before(&chips, shards, log_inverse_rate).holds()?;
+    Ok(System::new(chips, log_inverse_rate, hiding, shards))
 }
 
 /// The run of `program` that `of` asks for: its rows, its name, and what a hidden program is known by. A hidden program comes with its secret.
@@ -227,30 +459,48 @@ fn prove_run(
 ) -> Result<Shards, Error> {
     // What is committed besides the tables is only known with their sizes
     let mut room = most_words;
-    let (sizes, shards, system) = loop {
+    let least = least(program);
+    let (sizes, shards, setup) = loop {
         if !open {
             let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
-            let (class, n) = class_for(kind(program), &rows, most_words)?;
+            let (class, n) = class_for(kind(program), &rows, least, most_words)?;
             let shards = run.split_into(n, of_class(kind(program), class, n), &mut rng);
             let sizes = Sizes::Class(class);
-            let system = system(program, &sizes, n)?;
-            break (sizes, shards, system);
+            let setup = Setup::new(program, &sizes, n, 1, true)?;
+            break (sizes, shards, setup);
         }
-        let shards = run.shards(room, &mut rng);
+        let mut shards = run.shards(room, &mut rng);
+        // Empty rows where the program is long and the run short
+        while log_committed(&with_rows(&shards.sizes), 1) < least {
+            shards.sizes[LINES] = shards.sizes[LINES].map(|n| n + 1);
+        }
         let sizes = Sizes::Each(shards.sizes.clone());
-        let system = system(program, &sizes, shards.count())?;
-        if system.committed_words() <= most_words || shards.words() > room {
-            break (sizes, shards, system);
+        let setup = Setup::new(program, &sizes, shards.count(), 1, true)?;
+        if setup.system.committed_words() <= most_words || shards.words() > room {
+            break (sizes, shards, setup);
         }
         room = shards.words() - 1;
     };
-    let proofs = system.prove(
-        &[],
-        &program.boundary(&run.shown),
-        |i| shards.columns(i),
-        rng,
-    );
+    let proofs = setup.prove(&program.boundary(&run.shown), run, &shards, rng);
     Ok(Shards { sizes, proofs })
+}
+
+/// Proofs for a fold, which hides them: they show all to whoever makes it. Also what they were made with, and what they are about.
+pub fn prove_open(
+    program: &Program,
+    run: &Run,
+    most_words: usize,
+    log_inverse_rate: usize,
+    mut rng: impl CryptoRng,
+) -> Result<(System, Boundary, Vec<Vec<u8>>), Error> {
+    let kind = kind(program);
+    let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
+    let (class, n) = class_for(kind, &rows, least(program), most_words)?;
+    let shards = run.split_into(n, of_class(kind, class, n), &mut rng);
+    let setup = Setup::new(program, &Sizes::Class(class), n, log_inverse_rate, false)?;
+    let boundary = program.boundary(&run.shown);
+    let proofs = setup.prove(&boundary, run, &shards, rng);
+    Ok((setup.system, boundary, proofs))
 }
 
 /// `most_words`: how much is committed to for each shard, a power of two. A shard takes about 100 bytes of memory for each of these words.
@@ -302,7 +552,8 @@ pub fn prove_translation(
 }
 
 fn holds(program: &Program, shows: &[u8], shards: &Shards) -> Result<(), Error> {
-    system(program, &shards.sizes, shards.proofs.len())?.verify(
+    let setup = Setup::new(program, &shards.sizes, shards.proofs.len(), 1, true)?;
+    setup.system.verify(
         &[],
         &program.boundary(&lower::shown(shows)),
         &shards.proofs,
@@ -325,6 +576,84 @@ pub fn verify_hidden(known_by: &Commitment, proof: &Proof) -> Result<(), Error> 
     holds(&hidden(), &[proof.run, *known_by].concat(), &proof.shards)
 }
 
+/// The boundary of a hidden program's run, as a fold has it: all is the same for every run, but the words of what it shows, which are the outer statement's (the name, then the commitment).
+pub fn named(name: &Digest, known_by: &Commitment) -> [Tuples<Num>; 2] {
+    let of = |said: &[u8]| hidden().boundary(&lower::shown(said)).numbers(|n| n);
+    let own = of(&[*name, *known_by].concat());
+    // The words that the statement decides are those that differ where all of it does
+    let [zeros, ones] = [of(&[0; 64]), of(&[0xff; 64])];
+    let sides = own.into_iter().zip(zeros.iter().zip(&ones));
+    let mut public = 0;
+    let all = sides.map(|(own, (zeros, ones))| {
+        let tuples = own.into_iter().zip(zeros.iter().zip(ones));
+        tuples
+            .map(|((tag, words), ((_, a), (_, b)))| {
+                let each = words.iter().zip(a.iter().zip(b));
+                let words = each.map(|(w, (a, b))| match a == b {
+                    true => Num::from(*w),
+                    false => {
+                        public += 1;
+                        Num::public(*w)
+                    }
+                });
+                (tag, words.collect())
+            })
+            .collect()
+    });
+    let all: Vec<Tuples<Num>> = all.collect();
+    assert_eq!(public, 8, "the statement is four words of the name and four of the commitment");
+    [all[0].clone(), all[1].clone()]
+}
+
 pub fn verify_translation(of: &Translation) -> Result<(), Error> {
     holds(&translation(), &of.program, &of.shards)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table of a program's lines has one word for up to 64 of them, and the classes leave room for that.
+    #[test]
+    fn known_lines_fit_into_every_class() {
+        let module = wat::parse_str("(module (func (export \"_start\")))").unwrap();
+        for program in [hidden(), translation(), process(&module, &[]).unwrap()] {
+            let lines = KnownLines::new(&program);
+            for class in CLASSES {
+                let of = Sizes::Class(class);
+                let system = system_at(&program, Some(&lines), &of, 1, 1, false);
+                if class < lines.log_words() {
+                    assert!(system.is_err());
+                } else {
+                    assert_eq!(system.unwrap().committed_words(), 1 << class);
+                }
+            }
+        }
+    }
+
+    /// With more rows the number of steps would run into the fuel.
+    #[test]
+    fn the_steps_fit_below_the_fuel() {
+        let sizes = |log| {
+            let mut each = vec![Some(3); chips().len()];
+            each[HIDDEN].fill(None);
+            each[0] = Some(log);
+            Sizes::Each(each)
+        };
+        let refused = |log, shards| {
+            system_at(&translation(), None, &sizes(log), shards, 1, true)
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert_eq!(
+            refused(29, 1).unwrap(),
+            "more steps than the time has room for"
+        );
+        assert_eq!(
+            refused(14, 1 << 15).unwrap(),
+            "more steps than the time has room for"
+        );
+        let all = of_class(Kind::Known, 24, 1);
+        assert!(steps(&all, 512) < MOST_STEPS);
+    }
 }

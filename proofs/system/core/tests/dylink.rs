@@ -193,7 +193,7 @@ fn reference_executes_dylink_dlopen_dlsym_call_param_counts_dlclose_dlerror() {
     use chronolog_wasi_proof_core::cas::{cas_node_hash, cas_ref, hex};
     use chronolog_wasi_proof_core::reference::run;
     use chronolog_wasi_proof_core::statement::{Invocation, Outcome};
-    use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
+    use chronolog_wasi_proof_core::{content::CasNode, vfs::VfsEntry};
 
     let side_bytes = build_valid_side_module();
     let mut page_buf = vec![0u8; 4096];
@@ -376,6 +376,7 @@ fn reference_executes_dylink_dlopen_dlsym_call_param_counts_dlclose_dlerror() {
             page_size: Some(4096),
             target: None,
             updated_at_ms: Some(1_765_584_000_000),
+            ..Default::default()
         }),
     );
     inv.drive.entries.insert("/missing.so".into(), None);
@@ -395,7 +396,7 @@ fn reference_executes_dylink_dlopen_dlsym_call_param_counts_dlclose_dlerror() {
 fn loads(library: &str) -> Result<chronolog_wasi_proof_core::statement::Outcome, String> {
     use chronolog_wasi_proof_core::cas::{cas_node_hash, cas_ref, hex};
     use chronolog_wasi_proof_core::statement::Invocation;
-    use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
+    use chronolog_wasi_proof_core::{content::CasNode, vfs::VfsEntry};
 
     let fixture = |name: &str| std::fs::read(format!("{}/../../wasi/fixtures/posix-v1/{name}.wasm", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let bytes = fixture(library);

@@ -221,6 +221,21 @@ function callTopics(mirror: Mirror, wire: WireTopics, host: HostReads, read: Set
   }
 }
 
+/** Whom a call may ask about one by one, before it gets what everybody holds at once. */
+const ASKED_SINGLY = 16
+/** What the principals of a call hold (`authorityGrants`): the author's came with it, and the session is asked for anybody else's. */
+function callGrants(author: string | undefined, authorHolds: readonly string[], host: HostReads): NonNullable<ReducerInvocationInput['authorityGrants']> {
+  const asked = new Set<string>()
+  const all = (): Readonly<Record<string, readonly string[]>> => host.read({ kind: 'grants', payload: {} }) as Readonly<Record<string, readonly string[]>>
+  const held = (who: string): readonly string[] => {
+    if (who === author) return authorHolds
+    if (!asked.has(who) && asked.size >= ASKED_SINGLY) { const table = all(); return Object.hasOwn(table, who) ? table[who]! : [] }
+    asked.add(who)
+    return host.read({ kind: 'grants', payload: { who } }) as readonly string[]
+  }
+  return lazyRecord({ has: who => held(who).length > 0, names: () => Object.keys(all()), get: held })
+}
+
 /** The compute tasks a reducer worker serves (`{ t: 'compute' }`): the kernel's. */
 const COMPUTE_TASKS: ReadonlyMap<string, ComputeTask> = new Map(kernelComputeTasks.map(task => [task.kind, task]))
 
@@ -364,6 +379,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       ...(wire.bound ? { topicBindings } : {}),
       state,
       topics,
+      authorityGrants: callGrants(wire.rest.tx?.author, wire.authorHolds, hostReads),
       cas,
       ...(wire.observeReads ? { onCasRead: (hash: string) => { reads.add(hash) } } : {}),
       // A function never crosses: the sets go back with the call's answer

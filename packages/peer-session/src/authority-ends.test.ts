@@ -1,9 +1,9 @@
 /** When rights end by the clock, and when a domain has to be closed past it. */
 import { describe, expect, it } from 'vitest'
-import { ANYONE, holdsWithin, PAGE, SIGNED_IN, withinUntil } from '@chronolog/authority'
+import { ANYONE, can, holdsWithin, PAGE, SIGNED_IN, withinUntil } from '@chronolog/authority'
 import { END_WAIT_MS, endsIn, openEnds } from './authority-ends.js'
-import { grant, HOUR, lend, member, MIN, page, pid, responsible, revoke, START, type Page } from './authority-page.fixture.js'
-import type { AuthorityGenesis } from './datalog-authority.js'
+import { expectReplay, grant, HOUR, lend, member, MIN, page, pid, responsible, revoke, START, type Page } from './authority-page.fixture.js'
+import type { AuthorityAssertion, AuthorityGenesis } from './datalog-authority.js'
 import { createLogIdentity } from './log-session.js'
 
 const DAY = 24 * HOUR, FRIDAY = START + DAY
@@ -96,4 +96,92 @@ it('until when somebody writes in a domain is one answer, however they come to i
     for (let at = FRIDAY - 1; at < FRIDAY + 12; at++) expect(holdsWithin(p.state(), subject, 'write', at, domain), `${subject} ${domain} ${at - FRIDAY}`).toBe(at <= until)
   }
   expect(seen.size).toBeGreaterThan(4)
+})
+
+describe('nobody passes on a right for longer than they have it', () => {
+  const invite = (role: string): AuthorityAssertion => ({ relation: 'invite', publicKeyHex: createLogIdentity().publicKeyHex, role, maxUses: 1, expiresAtMs: FRIDAY + DAY })
+  const role = (name: string, caps: readonly string[]): AuthorityAssertion => ({ relation: 'role', name, label: name, caps: [...caps] })
+  /** A page where ann has `rights` until Friday, and ben is in with nothing. */
+  const until = (rights: string, more: AuthorityAssertion[] = []) => {
+    const p = open(), [ann, ben] = [createLogIdentity(), createLogIdentity()]
+    const admitted = [ann, ben].map(({ publicKeyHex }): AuthorityAssertion => ({ relation: 'admit', principalHex: publicKeyHex }))
+    p.ok(p.owner, [...admitted, ...more])
+    p.ok(p.owner, [grant(pid(ann), rights, PAGE, FRIDAY)])
+    const says = (...list: AuthorityAssertion[]): string => { const res = p.submit(ann, list); return res.ok ? 'ok' : `${res.code}: ${res.reason}` }
+    return { p, ann, ben, says }
+  }
+  const NO_END = /^AUTHORITY_UNAUTHORIZED: .* for as long as it is given/u
+
+  it('by a grant: not without an end, nor with a later one; until the same time or an earlier one, and by whoever has no end', () => {
+    const { p, ben, says } = until('admin')
+    expect(says(grant(pid(ben), 'admin'))).toMatch(NO_END)
+    expect(says(grant(pid(ben), 'reader'))).toMatch(NO_END)
+    expect(says(grant(pid(ben), 'admin', PAGE, FRIDAY + 1))).toMatch(NO_END)
+    expect(p.regs().grants.has(`${pid(ben)} admin ${PAGE}`)).toBe(false)
+    expect(says(grant(pid(ben), 'admin', PAGE, FRIDAY - 1))).toBe('ok')
+    // An end that is there is raised as far as it was theirs to give, and no further
+    expect(says(grant(pid(ben), 'admin', PAGE, FRIDAY + 1))).toMatch(NO_END)
+    expect(says(grant(pid(ben), 'admin'))).toMatch(NO_END)
+    expect(says(grant(pid(ben), 'admin', PAGE, FRIDAY))).toBe('ok')
+    expect([FRIDAY, FRIDAY + 1].map(at => can(p.state(), pid(ben), 'admit', PAGE, at))).toEqual([true, false])
+    // The other end of the chain: what ben got ends with it too
+    expect(p.submit(ben, [grant('acct:cleo', 'reader')]).ok).toBe(false)
+    p.ok(p.owner, [grant(pid(ben), 'admin')])
+    p.ok(ben, [grant('acct:cleo', 'reader')])
+    expectReplay(p)
+  })
+
+  it('by several rights the latest end counts, and taking away needs none', () => {
+    const { p, ann, ben, says } = until('admin', [grant('grp:team', 'admin'), grant('acct:cleo', 'reader')])
+    expect(says(revoke('acct:cleo', 'reader'))).toBe('ok')
+    p.ok(p.owner, [member('grp:team', pid(ann), FRIDAY + 5)])
+    expect(says(grant(pid(ben), 'admin', PAGE, FRIDAY + 6))).toMatch(NO_END)
+    expect(says(grant(pid(ben), 'admin', PAGE, FRIDAY + 5))).toBe('ok')
+  })
+
+  it('by a group: a member is in it no longer than whoever puts them there has what it gives', () => {
+    const { p, ben, says } = until('admin', [grant('grp:team', 'writer'), grant('grp:week', 'writer', PAGE, FRIDAY - 5), grant('grp:board', 'owner')])
+    expect(says(member('grp:team', pid(ben)))).toMatch(NO_END)
+    expect(says(member('grp:team', pid(ben), FRIDAY + 1))).toMatch(NO_END)
+    expect(says(member('grp:team', pid(ben), FRIDAY))).toBe('ok')
+    expect(says(member('grp:team', pid(ben)))).toMatch(NO_END)
+    expect(says({ relation: 'group_member', group: 'grp:team', member: pid(ben), remove: true })).toBe('ok')
+    // What the group has ends before what they have
+    expect(says(member('grp:week', pid(ben)))).toBe('ok')
+    expect(says(member('grp:board', pid(ben), FRIDAY - 1))).toMatch(/^AUTHORITY_UNAUTHORIZED/u)
+    expect(can(p.state(), pid(ben), 'write', PAGE, FRIDAY)).toBe(false)
+  })
+
+  it('by an invitation or an approval, which give without an end', () => {
+    const { p, says } = until('admin', [grant('grp:helpers', 'reader')]), key = createLogIdentity()
+    expect(says(invite('reader'))).toMatch(NO_END)
+    p.ok(p.owner, [invite('reader')])
+    p.ok(p.owner, [{ relation: 'admission_mode', mode: 'approval' }])
+    expect(p.join(key, 'dan').ok).toBe(true)
+    expect(says({ relation: 'approve_join', principalHex: key.id, role: 'reader' })).toMatch(NO_END)
+    // With an end they give the role first, and then let in who has it
+    expect(says(grant('acct:dan', 'reader', PAGE, FRIDAY), { relation: 'approve_join', principalHex: key.id })).toBe('ok')
+    expect([FRIDAY, FRIDAY + 1].map(at => can(p.state(), pid(key), 'read', PAGE, at))).toEqual([true, false])
+  })
+
+  it('by what a role is: it has no end, so whoever adds to it has none either', () => {
+    const { p, says } = until('owner', [role('helper', ['read', 'write'])])
+    p.ok(p.owner, [grant('acct:cleo', 'helper')])
+    expect(says(role('helper', ['read', 'write', 'admit']))).toMatch(NO_END)
+    expect(says({ relation: 'capability', name: 'blog.publish', label: 'Publish', defaultRoles: ['helper'] })).toMatch(NO_END)
+    expect(says({ relation: 'capability', name: 'blog.publish', label: 'Publish' })).toBe('ok')
+    expect(says(role('helper', ['read']))).toBe('ok')
+    p.ok(p.owner, [grant('grp:readers', 'reader')])
+    p.ok(p.owner, [role('helper', ['read', 'write', 'admit'])])
+    expect(can(p.state(), 'acct:cleo', 'admit', PAGE, FRIDAY + DAY)).toBe(true)
+  })
+
+  it('by a key bound to an account, or a keyring', () => {
+    const { p, says } = until('owner', [grant('acct:cleo', 'writer'), grant('keyring:backup', 'reader')]), [key, ring] = [createLogIdentity(), createLogIdentity()]
+    expect(says({ relation: 'admit', principalHex: key.publicKeyHex, accountId: 'cleo' })).toMatch(NO_END)
+    expect(says({ relation: 'admit', principalHex: ring.publicKeyHex, keyringScope: 'backup' })).toMatch(NO_END)
+    // An account whose rights end first
+    p.ok(p.owner, [grant('acct:dan', 'writer', PAGE, FRIDAY - 1)])
+    expect(says({ relation: 'admit', principalHex: key.publicKeyHex, accountId: 'dan' })).toBe('ok')
+  })
 })
