@@ -20,14 +20,18 @@ fn main() -> Result<(), chronolog_wasm_native::Error> {
     };
     let (program, secret) = stated::hide(&wasm, [2; 32])?;
     let (run, ..) = stated::run(&program, Some(&secret), &of, 1 << 32)?;
-    let (_, translation, _) = stated::run_translation(&wasm, &secret, 1 << 32)?;
+    // With RUN_ONLY=1 there is no translation, which takes longer
+    let translation = match std::env::var_os("RUN_ONLY") {
+        Some(_) => run.n_rows().iter().map(|(name, _)| (*name, 0)).collect(),
+        None => stated::run_translation(&wasm, &secret, 1 << 32)?.1.n_rows(),
+    };
     println!(
         "{:>16} {:>6} {:>10} {:>10}",
         "", "words", "run", "translation"
     );
     // Words of all rows, and of the tables, which have a power of two of them and at least 8
     let (mut exact, mut whole) = ([0; 2], [0; 2]);
-    let rows = run.n_rows().into_iter().zip(translation.n_rows());
+    let rows = run.n_rows().into_iter().zip(translation);
     for (chip, ((name, a), (_, b))) in chips().iter().zip(rows) {
         let words = chip.n_words();
         println!("{name:>16} {words:>6} {a:>10} {b:>10}");

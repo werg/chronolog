@@ -16,6 +16,7 @@ use crate::{
     Error,
     lower::{self, Role},
     machine::{COMMITMENT, HIDDEN, Program, Run, Runs, Unit, chips},
+    sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::System,
 };
 
@@ -46,8 +47,8 @@ pub struct Translation {
 
 #[derive(Clone, Debug)]
 pub struct Shards {
-    /// How many rows each chip has in every shard, as a power of two. It is in the open, and so is the number of shards.
-    pub sizes: Vec<Option<usize>>,
+    /// It is in the open, and so is the number of shards.
+    pub sizes: Sizes,
     pub proofs: Vec<Vec<u8>>,
 }
 
@@ -144,8 +145,21 @@ pub fn translation() -> Program {
     }
 }
 
-fn system(program: &Program, sizes: &[Option<usize>], shards: usize) -> Result<System, Error> {
+fn kind(program: &Program) -> Kind {
+    match program {
+        Program { hidden: true, .. } => Kind::Hidden,
+        Program { guest: Some(_), .. } => Kind::Known,
+        _ => Kind::Translation,
+    }
+}
+
+fn system(program: &Program, sizes: &Sizes, shards: usize) -> Result<System, Error> {
     let all = chips();
+    let sizes = match sizes {
+        Sizes::Class(class) if CLASSES.contains(class) => of_class(kind(program), *class, shards),
+        Sizes::Class(_) => return Err("a class that there isn't".into()),
+        Sizes::Each(sizes) => sizes.clone(),
+    };
     if sizes.len() != all.len()
         || sizes.iter().flatten().any(|n| !(3..=30).contains(n))
         || !(1..=1 << 16).contains(&shards)
@@ -157,7 +171,7 @@ fn system(program: &Program, sizes: &[Option<usize>], shards: usize) -> Result<S
     Ok(System::new(
         all.into_iter()
             .zip(sizes)
-            .filter_map(|(c, n)| Some((c, (*n)?)))
+            .filter_map(|(c, n)| Some((c, n?)))
             .collect(),
         1,
         true,
@@ -203,19 +217,30 @@ pub fn run(
     Ok((run, name, known_by))
 }
 
+/// `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
 fn prove_run(
     program: &Program,
     run: &Run,
+    open: bool,
     most_words: usize,
     mut rng: impl CryptoRng,
 ) -> Result<Shards, Error> {
     // What is committed besides the tables is only known with their sizes
     let mut room = most_words;
-    let (shards, system) = loop {
+    let (sizes, shards, system) = loop {
+        if !open {
+            let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
+            let (class, n) = class_for(kind(program), &rows, most_words)?;
+            let shards = run.split_into(n, of_class(kind(program), class, n), &mut rng);
+            let sizes = Sizes::Class(class);
+            let system = system(program, &sizes, n)?;
+            break (sizes, shards, system);
+        }
         let shards = run.shards(room, &mut rng);
-        let system = system(program, &shards.sizes, shards.count())?;
+        let sizes = Sizes::Each(shards.sizes.clone());
+        let system = system(program, &sizes, shards.count())?;
         if system.committed_words() <= most_words || shards.words() > room {
-            break (shards, system);
+            break (sizes, shards, system);
         }
         room = shards.words() - 1;
     };
@@ -225,10 +250,7 @@ fn prove_run(
         |i| shards.columns(i),
         rng,
     );
-    Ok(Shards {
-        sizes: shards.sizes,
-        proofs,
-    })
+    Ok(Shards { sizes, proofs })
 }
 
 /// `most_words`: how much is committed to for each shard, a power of two. A shard takes about 100 bytes of memory for each of these words.
@@ -241,10 +263,11 @@ pub fn prove(
     rng: impl CryptoRng,
 ) -> Result<Proof, Error> {
     let (run, name, known_by) = run(program, secret, of, max_steps)?;
+    let open = of.salt == [0; 32] && !program.hidden;
     Ok(Proof {
         run: name,
         program: known_by,
-        shards: prove_run(program, &run, most_words, rng)?,
+        shards: prove_run(program, &run, open, most_words, rng)?,
     })
 }
 
@@ -274,7 +297,7 @@ pub fn prove_translation(
     let (program, run, known_by) = run_translation(module, secret, max_steps)?;
     Ok(Translation {
         program: known_by,
-        shards: prove_run(&program, &run, most_words, rng)?,
+        shards: prove_run(&program, &run, false, most_words, rng)?,
     })
 }
 

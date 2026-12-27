@@ -11,6 +11,7 @@ use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     lower,
     machine::{Run, Runs, Space, chips},
+    sizes::Sizes,
     stated::{self, Question},
     system::System,
 };
@@ -276,6 +277,52 @@ fn arguments_that_nobody_can_give_are_refused() {
     assert!(changed(|given| given[1].1 += 1).is_err());
     assert!(changed(|given| given[2].1 += 1 << 32).is_err());
     assert!(run(lower::input(&[&args.join(&0)], &of.input)).is_err());
+}
+
+/// Whoever sees proofs of private runs can't tell which of them did more of what.
+#[test]
+fn proofs_of_different_runs_look_the_same() {
+    let body = r#"(local $n i32) (local $a i64)
+      (drop (call $size (i32.const 0) (i32.const 4)))
+      (local.set $n (i32.load (i32.const 4)))
+      (loop $l
+        (local.set $a (i64.div_u (i64.mul (local.get $a) (i64.const 77)) (i64.const 3)))
+        (br_if $l (i32.gt_s (local.tee $n (i32.sub (local.get $n) (i32.const 1))) (i32.const 0))))"#;
+    let module = wat::parse_str(format!(
+        r#"(module (import "wasi_snapshot_preview1" "args_sizes_get" (func $size (param i32 i32) (result i32)))
+          (memory (export "memory") 1) (func (export "_start") {body}))"#
+    ))
+    .unwrap();
+    let run = |salt: [u8; 32], n: usize, most: usize| {
+        let of = Question {
+            salt,
+            args: vec![vec![b'x'; n]],
+            max_fuel: 1 << 30,
+            max_memory: 1 << 20,
+            ..Default::default()
+        };
+        let program = stated::program(&module).unwrap();
+        let proof = stated::prove(&program, None, &of, 1 << 24, 1 << most, rng()).unwrap();
+        stated::verify(&program, &proof).unwrap();
+        let bytes: Vec<usize> = proof.shards.proofs.iter().map(Vec::len).collect();
+        (proof, bytes)
+    };
+    let (one, bytes) = run([1; 32], 3, 24);
+    let (other, others) = run([2; 32], 300, 24);
+    assert!(matches!(one.shards.sizes, Sizes::Class(_)));
+    assert_eq!((&one.shards.sizes, bytes), (&other.shards.sizes, others));
+    // More of one thing than a small class has room for, in shards
+    let (many, bytes) = run([1; 32], 3000, 20);
+    assert_eq!(many.shards.sizes, Sizes::Class(20));
+    assert!(bytes.len() > 1);
+    let program = stated::program(&module).unwrap();
+    for sizes in [Sizes::Class(19), Sizes::Class(21), Sizes::Class(31)] {
+        let mut wrong = many.clone();
+        wrong.shards.sizes = sizes;
+        assert!(stated::verify(&program, &wrong).is_err());
+    }
+    // Anybody can count what a public run did
+    assert!(matches!(run([0; 32], 3, 24).0.shards.sizes, Sizes::Each(_)));
 }
 
 /// The way that the closing modules hash a file gives its BLAKE3, however long its two parts are.

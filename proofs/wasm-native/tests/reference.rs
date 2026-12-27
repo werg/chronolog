@@ -480,8 +480,7 @@ fn an_entry_that_is_taken_back_is_not_called() {
         let items = format!(
             "(table 2 funcref) (elem (i32.const 0) $number $number) {later} (func $number (result i32) (i32.const 7))"
         );
-        let body =
-            "(call $put (i64.extend_i32_u (call_indirect (result i32) (i32.const 1))))";
+        let body = "(call $put (i64.extend_i32_u (call_indirect (result i32) (i32.const 1))))";
         wat(&items, body, 8)
     };
     agree(&module(""), &[], &[], false);

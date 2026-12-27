@@ -827,7 +827,7 @@ const HIDDEN_CELLS: usize = N_CHIPS - 10;
 const HIDDEN_ENDS: usize = N_CHIPS - 9;
 /// Those that give what the verifier would, if it knew the program.
 pub const HIDDEN: std::ops::Range<usize> = HIDDEN_LINES..HIDDEN_ENDS + 1;
-const BLIND: usize = N_CHIPS - 8;
+pub const BLIND: usize = N_CHIPS - 8;
 const GROWN_CELLS: usize = N_CHIPS - 7;
 const PAGES: usize = N_CHIPS - 6;
 const CELLS: usize = N_CHIPS - 5;
@@ -1574,7 +1574,7 @@ pub struct Shards<'a> {
 }
 
 /// The smallest table.
-const LEAST: usize = 3;
+pub const LEAST: usize = 3;
 
 fn words(chips: &[Chip], sizes: &[Option<usize>]) -> usize {
     let each = chips.iter().zip(sizes);
@@ -1617,10 +1617,20 @@ impl Shards<'_> {
 impl Run {
     /// Which rows are in which shard says nothing about the run and needs no order: the bus connects them all.
     pub fn split(&self, n: usize, rng: &mut impl CryptoRng) -> Shards<'_> {
+        self.split_into(n, self.sizes(n), rng)
+    }
+
+    /// The same with tables of these sizes, which have to have room for the rows.
+    pub fn split_into(
+        &self,
+        n: usize,
+        sizes: Vec<Option<usize>>,
+        rng: &mut impl CryptoRng,
+    ) -> Shards<'_> {
         let blind = |_| std::array::from_fn(|_| rng.next_u64());
         Shards {
             run: self,
-            sizes: self.sizes(n),
+            sizes,
             blinds: (0..if n > 1 { n } else { 0 }).map(blind).collect(),
         }
     }
