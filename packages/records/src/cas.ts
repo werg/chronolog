@@ -530,8 +530,10 @@ export class ContentAddressedStore {
    * an invocation restarts after each fault, so a working set larger than the LRU cache would
    * otherwise evict what the restart needs again. Bounded by the cache's byte capacity.
    */
-  readonly #retained = new Map<string, { readonly node: CasNode; readonly partitions: Set<CasPartition> }>()
+  readonly #retained = new Map<string, { readonly node: CasNode; readonly partitions: Set<CasPartition>; ahead?: boolean }>()
   #retainedBytes = 0
+  /** Bytes that `readAhead` loaded and a reader then read (`aheadRead`). */
+  #aheadRead = 0
   /** `#sweepEpoch` as the first of them was read: content deleted since may be among them. */
   #retainedEpoch = 0n
   #retainers = 0
@@ -1638,7 +1640,8 @@ export class ContentAddressedStore {
    * Read ahead for a reader holding `retainReads({ wholeTrees: true })`: load what lies under `roots`
    * into the nodes it retains, breadth first, until `maxBytes` more are held. Read-ahead fills at most
    * half of the retained bound, so what the reader does ask for keeps the other half. Best effort:
-   * a node the store does not hold is skipped. Returns the bytes it added.
+   * a node the store does not hold is skipped. Returns the bytes it added; `aheadRead` says how many
+   * of all it ever added were then read.
    */
   async readAhead(roots: readonly string[], allowedPartition: CasPartition | 'any', maxBytes: number): Promise<number> {
     const before = this.#retainedBytes
@@ -1653,7 +1656,8 @@ export class ContentAddressedStore {
           const hash = level[at]!
           if (seen.has(hash) || !HEX32.test(hash)) continue
           seen.add(hash)
-          const held = this.getSyncView(hash, allowedPartition)
+          const retained = this.#retained.get(hash)
+          const held = isIn(retained, allowedPartition) ? retained.node : this.getSyncView(hash, allowedPartition)
           if (held === null) batch.push(hash)
           else for (const link of held.links) next.push(link)
         }
@@ -1662,7 +1666,9 @@ export class ContentAddressedStore {
         const nodes = await this.getMany(batch, allowedPartition, { cache: false, view: true })
         for (const [i, node] of nodes.entries()) {
           if (node === null) continue
+          const known = this.#retained.has(batch[i]!)
           if (!this.#retain(batch[i]!, node, this.#partitionOf(batch[i]!, allowedPartition))) return this.#retainedBytes - before
+          if (!known) this.#retained.get(batch[i]!)!.ahead = true
           for (const link of node.links) next.push(link)
         }
       }
@@ -1670,6 +1676,9 @@ export class ContentAddressedStore {
     }
     return this.#retainedBytes - before
   }
+
+  /** Bytes that `readAhead` loaded and a reader then read, since this store was opened: how good its guesses are. */
+  get aheadRead(): number { return this.#aheadRead }
 
   /**
    * Read a faulted node's descendants and requested siblings breadth first, bounded by node
@@ -1819,6 +1828,10 @@ export class ContentAddressedStore {
     }
     const retained = this.#retained.get(hash)
     if (isIn(retained, allowedPartition)) {
+      if (retained.ahead === true) {
+        retained.ahead = false
+        this.#aheadRead += retained.node.bytes.byteLength
+      }
       return retained.node
     }
     const cached = this.#cache.get(hash)

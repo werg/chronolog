@@ -29,6 +29,7 @@ import process from 'node:process'
 import { Buffer } from 'node:buffer'
 import type { casRef, computeBlobDagHash } from '../packages/records/src/cas-objects.js'
 import { BUILT_ON, builtHere, HERE, NOT_TO_COMMIT } from './lib/built-on.ts'
+import { lockedFor } from './lib/crate-lock.ts'
 import { sourceConstants } from './lib/pinned-source.ts'
 
 interface FinalityProgramSpec {
@@ -82,13 +83,14 @@ const programRef = (bytes: Uint8Array): string => casRefFn(computeBlobDagHashFn(
 async function sourceDigest(): Promise<{ readonly files: string[]; readonly sha256: string }> {
   const of = async (dir: string, more: readonly string[] = []): Promise<string[]> =>
     ['Cargo.toml', ...more, ...(await readdir(join(root, dir, 'src'))).filter(f => f.endsWith('.rs')).map(f => `src/${f}`)].map(f => `${dir}/${f}`)
-  const files = [...await of('rust/core/finality-verifiers'), ...await of('rust/core/tree'), 'rust/core/Cargo.toml', 'rust/core/Cargo.lock'].sort()
+  const files = [...await of('rust/core/finality-verifiers'), ...await of('rust/core/tree'), 'rust/core/Cargo.toml'].sort()
   const h = createHash('sha256')
   for (const f of files) {
     h.update(`${f}\0`)
     h.update(await readFile(join(root, f)))
     h.update('\0')
   }
+  h.update(lockedFor(await readFile(join(root, 'rust/core/Cargo.lock'), 'utf8'), ['chronolog-finality-verifiers']))
   h.update(await readFile(join(root, 'rust-toolchain.toml')))
   return { files, sha256: h.digest('hex') }
 }
