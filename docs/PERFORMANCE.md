@@ -80,7 +80,7 @@ observe. Session rematerialize reuses stable kernel inputs and diffs only the re
 **Signature verification.** Every runtime signs and verifies ML-DSA-65 with one module, `packages/protocol/wasm/mldsa65.wasm` (RustCrypto `ml-dsa` 0.1.2, built by `tools/build-mldsa-wasm.mjs`), synchronously, with a bounded digest-keyed memo shared by asynchronous entrypoints and synchronous reducers. It holds expanded signing keys and verifying keys (the matrix Â) in bounded caches. `mldsa65-noble.test.ts` checks it against noble and `pnpm test:mldsa65-differential` against native OpenSSL. Costs and the signature census of a page are in [PQC at scale](PQC_AT_SCALE.md); `bench/mldsa.bench.ts` re-measures them.
 
 **Host bridges are synchronous; `handleAsyncify` is the callback wrapper.** Chronolog loads the
-sync QuickJS-NG build (`@jitl/quickjs-ng-wasmfile-release-sync`), so every host function (`ctx`
+sync build of QuickJS-NG (`packages/materializer/wasm/quickjs.wasm`), so every host function (`ctx`
 members, `chronolog:*` builtins, view reads, the interrupt handler) is a plain synchronous call.
 `quickjs-emscripten-core` routes every C→host callback through `handleAsyncify(asyncify, fn)`,
 which without asyncify just calls `fn()`: its inclusive time in a profile is the host work beneath
@@ -475,9 +475,9 @@ Ideas evaluated and not done:
 - **Bytecode caching (the real win for std modules).** A module compiled in one context cannot be
   run in another: bytecode keeps its realm and would resolve globals in the old context. Caching
   therefore means serializing bytecode once per module hash and reading it into each fresh context.
-  The stock `@jitl/quickjs-ng-wasmfile-release-sync` build cannot do this. `QTS_bjson_encode` and
+  The interface of quickjs-emscripten, which our build has too, cannot do this. `QTS_bjson_encode` and
   `QTS_bjson_decode` call `JS_WriteObject`/`JS_ReadObject` with flags `0`, and reading bytecode fails
-  with "no bytecode allowed". The FFI also has no call to run a read module. A custom wasm build would
+  with "no bytecode allowed". The FFI also has no call to run a read module. The build would
   need:
   1. `QTS_bjson_encode(ctx, val, JS_WRITE_OBJ_BYTECODE)` on a `compileOnly` module.
   2. `QTS_bjson_decode(ctx, data, JS_READ_OBJ_BYTECODE)`.

@@ -29,7 +29,7 @@ async function setup(sandbox = new QuickJsSandbox()) {
 
 describe('QuickJsSandbox deterministic stack limit', () => {
 
-  it('throws a caught overflow at the same depth on fresh and pooled runtimes and fresh sandboxes', async () => {
+  it('throws a caught overflow at the same depth in built and restored runtimes and fresh sandboxes', async () => {
     const results: JsonValue[] = []
     for (const sandbox of [new QuickJsSandbox(), new QuickJsSandbox()]) {
       const invoke = await setup(sandbox)
@@ -78,7 +78,7 @@ describe('QuickJsSandbox deterministic stack limit', () => {
     for (const run of runs) expect(run).toEqual(runs[0])
   }, 120_000)
 
-  it('pins the exact trap depths and builtin errors tools/test-quickjs-stack.mjs compares across hosts', async () => {
+  it('pins the exact trap depths and builtin errors tools/test-quickjs-stack.ts compares across hosts', async () => {
     const probe = await runStackProbe()
     const top = probe.top as { trap: string; builtins: Record<string, string> }
     expect(top.trap).toBe('276 RangeError: Maximum call stack size exceeded')
@@ -95,7 +95,7 @@ describe('QuickJsSandbox deterministic stack limit', () => {
       traps.push((level as { trap: string }).trap)
       level = (level as { inner: typeof level }).inner
     }
-    expect(traps.map(t => Number(t.split(' ')[0]))).toEqual([274, 41, 41, 41, 41])
+    expect(traps.map(t => Number(t.split(' ')[0]))).toEqual([274, 42, 42, 42, 42])
     expect(level).toMatchObject({ trap: '15 RangeError: Maximum call stack size exceeded', builtins: { stringify: 'RangeError: Maximum call stack size exceeded' } })
   }, 90_000)
 })

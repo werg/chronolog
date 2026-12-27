@@ -35,9 +35,7 @@ if (wanted !== null && (values['require-all'] || wanted.some(host => !Object.has
 
 const workspace = resolve(import.meta.dirname, '..')
 const probe = join(workspace, 'packages/materializer/src/quickjs-stack-probe.ts')
-const require = createRequire(join(workspace, 'packages/materializer/package.json'))
-const wasmPath = join(require.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'), '../dist/emscripten-module.wasm')
-const wasm = readFileSync(wasmPath)
+const wasm = readFileSync(join(workspace, 'packages/materializer/wasm/quickjs.wasm'))
 const dir = ownedTempDir('qjs-stack-')
 
 async function bundle(contents: string, platform: Platform, external: string[] = []): Promise<string> {

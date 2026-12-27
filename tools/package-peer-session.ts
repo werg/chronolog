@@ -101,7 +101,6 @@ assert(
     || value.path === './webrtc.mjs'
     || value.path === LIVE_VIEW
     || value.path === 'quickjs-emscripten-core'
-    || value.path === '@jitl/quickjs-ng-wasmfile-release-sync'
     || (value.path === 'binaryen' && value.kind === 'dynamic-import')),
   'The session artifact may import only declared zero-node-gyp runtime dependencies',
 )
@@ -185,7 +184,7 @@ const inputs = [...new Set([
   ...wasmArtifactInputs(),
   'packages/materializer/reducer-env.d.ts',
   'tools/package-peer-session.ts', 'tools/lib/session-entries.ts', 'tools/lib/npm-cli.ts', 'tools/lib/bundled-notices.ts', 'tools/lib/cargo-notices.ts',
-  'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
+  'packages/materializer/quickjs/LICENSE', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort()
 
 const changed = git(['status', '--porcelain', '--untracked-files=all', '--', ...inputs]).trim()
@@ -235,6 +234,8 @@ const weriftVersion = weriftDir !== null
   : null
 const bundledNativeRtc = nativeRtc ? `werift@${weriftVersion}` : null
 files.set('THIRD_PARTY_NOTICES.txt', await bundledNpmNotices(root, runtimeInputs)
+  + '\nQuickJS: quickjs-ng and quickjs-emscripten (MIT)\n'
+  + await readFile(join(root, 'packages/materializer/quickjs/LICENSE'), 'utf8')
   + '\nsqlite-vec v0.1.9 (MIT OR Apache-2.0)\n'
   + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT'), 'utf8')
   + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE'), 'utf8')
@@ -254,7 +255,6 @@ files.set('package.json', JSON.stringify({
   files: ['examples', 'LICENSE', '*.mjs', '*.d.ts', 'chunks', 'types', 'wasm', 'README.md', 'THIRD_PARTY_NOTICES.txt', 'provenance.json'],
   dependencies: {
     'quickjs-emscripten-core': '0.32.0',
-    '@jitl/quickjs-ng-wasmfile-release-sync': '0.32.0',
     binaryen: '123.0.0',
   },
   engines: { node: '>=24.5' },

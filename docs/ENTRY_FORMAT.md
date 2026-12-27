@@ -95,6 +95,7 @@ others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, 
 | `account` | The account it signed in as |
 | `created` | The date in ms |
 | `rules`, `roles` | The hashes of the rules and of the roles it starts with |
+| `interpreter` | The hash of the interpreter of its JavaScript reducers ([Domains](SOVEREIGN_DOMAINS.md) §4) |
 | `grants` | What it grants from its start |
 | `signers` | Whose keys change who signs, and who counts the days |
 | `start` | The hash of the lists of signers that follow from the genesis, so that whoever is shown one of them elsewhere needs this part alone ([Going by another log](SHOWN.md)) |

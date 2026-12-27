@@ -143,8 +143,6 @@ export interface WireSandboxOptions {
   readonly auditMode?: boolean
   readonly watchdogMs?: number
   readonly unmeteredWatchdogMs?: number
-  readonly vmImages?: boolean
-  readonly nestedQueryMemo?: boolean
 }
 
 /** One topic as a call sees it. */
@@ -899,8 +897,6 @@ function wireOptions(options: QuickJsSandboxOptions): WireSandboxOptions {
     ...(options.auditMode === undefined ? {} : { auditMode: options.auditMode }),
     ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
     ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),
-    ...(options.vmImages === undefined ? {} : { vmImages: options.vmImages }),
-    ...(options.nestedQueryMemo === undefined ? {} : { nestedQueryMemo: options.nestedQueryMemo }),
   }
 }
 
@@ -1655,7 +1651,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   /** Remember the program a call ran, for workers still to come. */
   ran(sandbox: WorkerSandbox, input: ReducerInvocationInput): void {
     if (this.#options.spawn === undefined) return
-    const key = JSON.stringify([input.moduleSpecifier, input.exportName, input.casPartition, input.maxMemoryBytes])
+    const key = JSON.stringify([input.moduleSpecifier, input.exportName, input.casPartition, input.maxMemoryBytes, input.interpreter ?? null])
     // Newest last; the same name under another import map is another version, which took its place
     this.#ran.delete(key)
     this.#ran.set(key, { sandbox, program: programOf(input) })

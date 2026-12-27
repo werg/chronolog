@@ -12,6 +12,7 @@ import { evaluateReference, tupleKey } from '@chronolog/datalog'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
+  QUICKJS_INTERPRETER_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   admitAs,
@@ -44,7 +45,7 @@ function authorityLog(name: string) {
     creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
-    roles: STANDARD_ROLES_REF,
+    roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }],
     trustedIssuers: [issuer.publicKeyHex],
     maxAttestationSkewMs: 300_000,

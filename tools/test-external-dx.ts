@@ -130,7 +130,8 @@ try {
       await writeFile(join(appDir, 'consumer.mts'), `
         import type { LogApplicationSession, LogCheckpointBase, OwnVote, VerifiedEffectRelease } from '@chronolog/peer-session'
         import { RegistryClient } from '@chronolog/pack'
-        import { createLiveView, createSessionEffects } from '@chronolog/peer-session'
+        import { createLiveView } from '@chronolog/peer-session'
+        import { createSessionEffects } from '@chronolog/peer-session/effects'
         export function observe(session: LogApplicationSession) {
           const effects = createSessionEffects(session)
           return createLiveView(session, view => ({ logId: effects.owner.logId, root: view.stateRoot }))

@@ -82,6 +82,9 @@
       "@chronolog/materializer/quickjs-sandbox": [
         "./packages/materializer/src/quickjs-sandbox.ts"
       ],
+      "@chronolog/materializer/quickjs-interpreter": [
+        "./packages/materializer/src/quickjs-interpreter.ts"
+      ],
       "@chronolog/materializer/sandbox-errors": [
         "./packages/materializer/src/sandbox-errors.ts"
       ],

@@ -1243,6 +1243,7 @@ export class LogService {
     this.#saveMeta(log)
     this.#saveAuthority(log)
     await this.#nameContent(logId, contentNamer.genesis, contentResourceHashes([genesis]))
+    await this.#noteLacks(logId, [parseCasRef(genesis.interpreter)])
     await this.#submitTogether(logId, params)
     return genesis
   }
@@ -3944,6 +3945,7 @@ export class LogService {
     this.#putAuthority(logId, null, registers)
     this.#logs.delete(logId)
     await this.#load(logId)
+    await this.#noteLacks(logId, [parseCasRef(genesis.interpreter)])
     await this.#noteGiven(logId, given.map(({ row }) => row))
     return null
   }

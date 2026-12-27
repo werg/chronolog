@@ -15,7 +15,7 @@ export interface InstrumentationPolicy {
   readonly poll?: NativeWasmPollHook | undefined
   /** See `WasmInstrumentationOptions.fixedMemories`. */
   readonly fixedMemories?: boolean
-  /** See `WasmInstrumentationOptions.words`. */
+  /** See `WasmInstrumentationOptions.words` and `.interpreter`. */
   readonly restarts?: boolean
 }
 
@@ -651,6 +651,13 @@ export interface WasmInstrumentationOptions {
    */
   readonly fixedMemories?: boolean
   /**
+   * An interpreter of reducers (`quickjs-interpreter.ts`), whose imports and exports the caller has checked: it takes its memory
+   * and its host functions from the bridge and has a start function, which runs before the host can set the counter. So the counter
+   * begins with this many instructions. Each call begins with the memory written anew, so it is held to what `words` is, and has one
+   * mutable global, its stack pointer.
+   */
+  readonly interpreter?: { readonly instructions: bigint }
+  /**
    * A program whose instance begins each call as it was compiled (batch-machine.ts). It may import these functions of the host and no others, each as `parameters` and
    * `results` say (value types). Its mutable globals are exported (`isWasmStateGlobal`), so that they can be put back. Whatever else it could keep something in is refused.
    */
@@ -660,15 +667,18 @@ export interface WasmInstrumentationOptions {
 }
 
 const STATE_GLOBAL = '__chronolog_global_'
-/** Whether an export is one of the module's own mutable globals (`WasmInstrumentationOptions.words`). */
+/** Whether an export is one of the module's own mutable globals (`WasmInstrumentationOptions.words`, `.interpreter`). */
 export const isWasmStateGlobal = (name: string): boolean => name.startsWith(STATE_GLOBAL)
 
 const DL_FUNCTIONS: ReadonlyMap<string, number> = new Map([['dlopen', 2], ['dlsym', 2], ['dlclose', 1], ['dlerror', 0], ['dl_param_counts', 3]])
 
 export type InstrumentWasmOptions = WasmInstrumentationOptions
 
-const policyOf = (options: InstrumentWasmOptions): InstrumentationPolicy => options.forbidFloats !== true && options.fixedMemories !== true && options.words === undefined ? PRODUCTION_ADMISSION
-  : { native: false, ...(options.forbidFloats === true ? { forbidFloats: true } : {}), ...(options.fixedMemories === true ? { fixedMemories: true } : {}), ...(options.words === undefined ? {} : { restarts: true }) }
+const policyOf = ({ forbidFloats, fixedMemories, words, interpreter }: InstrumentWasmOptions): InstrumentationPolicy => {
+  const restarts = words !== undefined || interpreter !== undefined
+  return forbidFloats !== true && fixedMemories !== true && !restarts ? PRODUCTION_ADMISSION
+    : { native: false, ...(forbidFloats === true ? { forbidFloats } : {}), ...(fixedMemories === true ? { fixedMemories } : {}), ...(restarts ? { restarts } : {}) }
+}
 
 export function validateWasmModule(bytes: Uint8Array, options: InstrumentWasmOptions = {}): { readonly maxMemoryBytes: number } {
   const policy = policyOf(options)
@@ -884,13 +894,14 @@ function rewriteWasm(
         const word = mod === options.words?.module && kind === 0 ? options.words.functions.get(field) : undefined
         const allowedProc = allowProcImports && mod === PROC_IMPORT_MODULE && kind === 0x00 &&
           (ALLOWED_PROC_IMPORTS.has(field) || (options.allowHttpWait === true && field === 'await_http'))
+        if (options.interpreter !== undefined && kind === 0x02) { memoryLimits(s); continue }
         if (policy.native && kind === 0x02) {
           const limits = memoryLimits(s)
           rewritten?.push(body.subarray(importStart, headerEnd), limits)
           continue
         }
         if (!allowedChronolog && !allowedWasi && !allowedProc && !allowedExt && !allowedDl && !allowedSide && word === undefined &&
-            !(policy.native && kind === 0x00)) {
+            !((policy.native || options.interpreter !== undefined) && kind === 0x00)) {
           throw new WasmModuleRejectedError(`import_forbidden:${mod}.${field}`)
         }
         const type = s.u32()
@@ -964,7 +975,7 @@ function rewriteWasm(
       const n = s.u32()
       for (let i = 0; i < n; i++) {
         const name = s.name()
-        if (options.words !== undefined && name.startsWith(STATE_GLOBAL)) throw new WasmModuleRejectedError('reserved_export')
+        if (policy.restarts === true && name.startsWith(STATE_GLOBAL)) throw new WasmModuleRejectedError('reserved_export')
         exportNames.add(name)
         const kind = s.byte()
         if (kind === 4) throw new WasmModuleRejectedError('tag_export_forbidden')
@@ -977,7 +988,7 @@ function rewriteWasm(
         }
       }
     } else if (id === 8) {
-      if (!policy.native) throw new WasmModuleRejectedError('start_function')
+      if (!policy.native && options.interpreter === undefined) throw new WasmModuleRejectedError('start_function')
       startFunction = s.u32()
     } else if (policy.forbidFloats && (id === 9 || id === 11)) {
       // Inspect active segment offsets and element expressions, skipping opaque data bytes.
@@ -1023,6 +1034,10 @@ function rewriteWasm(
       while (!r.done) skipImmediates(r, r.byte(), policy)
     }
     return
+  }
+  if (options.interpreter !== undefined) {
+    const kept = globalTypes.filter(({ mutable }) => mutable === 1)
+    if (kept.length !== 1 || kept[0]!.type !== 0x7f) throw new WasmModuleRejectedError('interpreter_state')
   }
   if (exportNames.has(WASM_FUEL_GLOBAL_EXPORT) || exportNames.has(WASM_DEPTH_GLOBAL_EXPORT) || exportNames.has(WASM_GROW_REFUSED_GLOBAL_EXPORT)) throw new WasmModuleRejectedError('reserved_export')
   if ((codeBodies?.length ?? 0) !== funcTypes.length - importedFuncs) throw new WasmModuleRejectedError('function_code_mismatch')
@@ -1071,14 +1086,14 @@ function rewriteWasm(
   const depthGlobal = fuelGlobal + 1
   const growGlobal = fuelGlobal + 2
   const globalIndex = (index: number): number => side && index >= importedGlobals ? index + 3 : index
-  const newGlobalEntries = side ? [] : [[0x7e, 0x01, 0x42, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
+  const newGlobalEntries = side ? [] : [[0x7e, 0x01, 0x42, ...encodeS64(options.interpreter?.instructions ?? 0n), 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b], [0x7f, 0x01, 0x41, 0x00, 0x0b]]
   const exportEntry = (name: string, globalIndex: number): number[] => {
     const bytes = utf8(name)
     return [...encodeU32(bytes.byteLength), ...bytes, 0x03, ...encodeU32(globalIndex)]
   }
   const newExportEntries = side ? [] : [
     exportEntry(WASM_FUEL_GLOBAL_EXPORT, fuelGlobal), exportEntry(WASM_DEPTH_GLOBAL_EXPORT, depthGlobal), exportEntry(WASM_GROW_REFUSED_GLOBAL_EXPORT, growGlobal),
-    ...options.words === undefined ? [] : globalTypes.flatMap(({ type, mutable }, i) => {
+    ...policy.restarts !== true ? [] : globalTypes.flatMap(({ type, mutable }, i) => {
       if (mutable === 0) return []
       // No host can read or write one of these
       if (type === VAL_V128 || isRefValType(type)) throw new WasmModuleRejectedError('global_state')

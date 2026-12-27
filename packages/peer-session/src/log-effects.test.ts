@@ -2,7 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { effectPayloadDigest, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
-import { bindLogEffects, readSessionEffects, seedStandardModules } from './log-effects.js'
+import { bindLogEffects, createSessionEffects, readSessionEffects, seedStandardModules } from './log-effects.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { createTransactionalEffectSink, type EffectSink } from './effect-delivery.js'
 import { LogApplicationSession } from './log-application.js'
@@ -70,7 +70,7 @@ describe('effects on the page log', () => {
     const { app, writer, open } = await setup()
     await app.write('payments', 'pay', { amount: 5, to: 'bob' }, { once: { name: 'pay-1', ends: null } })
     const [intention] = await intentions(app)
-    const effects = app.effects()
+    const effects = createSessionEffects(app)
     const request = { effectId: intention!.id, payloadDigest: effectPayloadDigest(intention!.payload), destination: 'ledger' }
 
     // Nothing is released before a release is recorded, nor before it is final
@@ -87,7 +87,7 @@ describe('effects on the page log', () => {
     // A writer is not the configured capability: its release is refused by the program
     const other = await open(writer, new MemoryBytesStore())
     await other.sync()
-    const refused = await other.effects().request({ ...request, destination: 'ledger' })
+    const refused = await createSessionEffects(other).request({ ...request, destination: 'ledger' })
     expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'effect_capability_required: administrator' })
 
     // A payment asked for again, on this device or another of the same person, counts once and has one effect
@@ -144,7 +144,7 @@ describe('effects on the page log', () => {
     const releases = readSessionEffects(replica)
     await app.write('payments', 'pay', { amount: 5, to: 'bob' }, { operationId: 'pay-1' })
     const [intention] = await intentions(app)
-    const request = await app.effects().request({ effectId: intention!.id, payloadDigest: effectPayloadDigest(intention!.payload), destination: 'ledger' })
+    const request = await createSessionEffects(app).request({ effectId: intention!.id, payloadDigest: effectPayloadDigest(intention!.payload), destination: 'ledger' })
     await request.materialized()
     await reconcilePeerSessions(app.session, replica)
     expect(await releases.release(intention!.id)).toMatchObject({ kind: 'pending' })
@@ -152,7 +152,7 @@ describe('effects on the page log', () => {
     await reconcilePeerSessions(app.session, replica)
     // The replica folds the new final prefix in its own time
     await expect.poll(async () => (await releases.release(intention!.id)).kind, { timeout: 20_000 }).toBe('released')
-    const [here, there] = [await releases.release(intention!.id), await app.effects().release(intention!.id)]
+    const [here, there] = [await releases.release(intention!.id), await createSessionEffects(app).release(intention!.id)]
     if (here.kind !== 'released' || there.kind !== 'released') throw new Error(JSON.stringify([here, there]))
     expect(here.release.record).toEqual(there.release.record)
     expect(isVerifiedEffectRelease(here.release)).toBe(true)
@@ -165,8 +165,8 @@ describe('effects on the page log', () => {
     const { app } = await setup()
     expect((await app.session.bindTopic({ topic: 'loose', module: EFFECTS_PROGRAM_REF, exportName: 'effects', initialState: {}, config: CONFIG })).ok).toBe(true)
     await app.sync()
-    expect(await app.effects({ topic: 'loose' }).release('a'.repeat(64))).toEqual({ kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' })
-    expect(await app.effects({ topic: 'nowhere' }).release('a'.repeat(64))).toEqual({ kind: 'unsupported', reason: 'effect-topic-unknown' })
+    expect(await createSessionEffects(app, { topic: 'loose' }).release('a'.repeat(64))).toEqual({ kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' })
+    expect(await createSessionEffects(app, { topic: 'nowhere' }).release('a'.repeat(64))).toEqual({ kind: 'unsupported', reason: 'effect-topic-unknown' })
     await app.close()
   }, 120_000)
 })

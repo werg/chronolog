@@ -5,6 +5,7 @@ import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
+  QUICKJS_INTERPRETER_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
   applyAuthorityEntry,
@@ -100,7 +101,7 @@ describe('guardian recovery (Layer 3)', () => {
       // With an account, the owner's guardians recover it: only a device signed in as it asks
       const genesis: AuthorityGenesis = {
         logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), ...(withAccount ? { creatorAccountId: 'acct:owner' } : {}),
-        authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [],
+        authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF, grants: [],
         trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
       }
       let regs = AuthorityRegisters.initial(genesis)

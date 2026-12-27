@@ -18,7 +18,7 @@ import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession, LogService, QUICKJS_INTERPRETER_REF, admitPrincipal, createLog, createLogIdentity, bindingProgramHash, stateRootOf } from '@chronolog/peer-session'
-import { bindLogEffects, createTransactionalEffectSink, effectPayloadDigest, type EffectSink } from '@chronolog/peer-session/effects'
+import { bindLogEffects, createSessionEffects, createTransactionalEffectSink, effectPayloadDigest, type EffectSink } from '@chronolog/peer-session/effects'
 
 const PAYMENTS = `export default {
   reduce(state, tx, ctx) {
@@ -86,7 +86,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
         } else if (s.kind === 'release') {
           const intention = (await intentions()).find(i => i.payload.request === `pay-${s.request}`)
           if (intention === undefined) continue
-          await app.effects().request({ effectId: intention.id, payloadDigest: effectPayloadDigest(intention.payload), destination: 'ledger' })
+          await createSessionEffects(app).request({ effectId: intention.id, payloadDigest: effectPayloadDigest(intention.payload), destination: 'ledger' })
           released.add(s.request)
         } else if (s.kind === 'sync') {
           await app.sync()
@@ -123,8 +123,8 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       // A replica from the service releases the same records
       const replica = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
       await replica.sync()
-      const mine = await app.effects().releases({ limit: 256 })
-      const theirs = await replica.effects().releases({ limit: 256 })
+      const mine = await createSessionEffects(app).releases({ limit: 256 })
+      const theirs = await createSessionEffects(replica).releases({ limit: 256 })
       expect(mine.kind).toBe('final')
       expect(theirs.kind === 'final' && theirs.releases.map(r => r.id)).toEqual(mine.kind === 'final' && mine.releases.map(r => r.id))
       await replica.close()

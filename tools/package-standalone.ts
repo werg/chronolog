@@ -240,34 +240,36 @@ export const STANDALONE_SPECS: Readonly<Record<string, StandalonePackageSpec>> =
       'std-modules': 'packages/materializer/src/std-modules.ts',
       'reducer-types': 'packages/materializer/src/reducer-types.ts',
       'reducer-host': 'packages/materializer/src/reducer-host.ts',
+      'quickjs-interpreter': 'packages/materializer/src/quickjs-interpreter.ts',
       'protocol-engine': 'packages/materializer/src/protocol-engine.ts',
       'protocol-wasi': 'packages/materializer/src/protocol-wasi.ts',
       'protocol-artifacts': 'packages/materializer/src/protocol-artifacts.generated.ts',
       fuel: 'packages/materializer/src/fuel.ts',
       'sqlite-driver': 'packages/materializer/src/sqlite-driver.ts',
     },
-    portableEntries: ['index', 'std-modules', 'reducer-types', 'reducer-host', 'protocol-engine', 'protocol-wasi', 'protocol-artifacts', 'fuel', 'sqlite-driver'],
-    externals: ['quickjs-emscripten-core', '@jitl/quickjs-ng-wasmfile-release-sync'],
+    portableEntries: ['index', 'std-modules', 'reducer-types', 'reducer-host', 'quickjs-interpreter', 'protocol-engine', 'protocol-wasi', 'protocol-artifacts', 'fuel', 'sqlite-driver'],
+    externals: ['quickjs-emscripten-core'],
     // The stoppable-build compiler loads binaryen when a run first compiles; nothing else reaches it.
     dynamicExternals: ['binaryen'],
     allowedTypeImports: ['quickjs-emscripten-core', 'binaryen'],
     dependencies: {
       'quickjs-emscripten-core': '0.32.0',
-      '@jitl/quickjs-ng-wasmfile-release-sync': '0.32.0',
       binaryen: '123.0.0',
     },
     assets: [
       { src: 'packages/materializer/reducer-env.d.ts', dest: 'reducer-env.d.ts' },
       // The Raft/Malachite step reactor: read and compiled only by createWasiProtocolEngine.
       { src: 'packages/materializer/wasm/engine.wasm', dest: 'wasm/engine.wasm' },
+      { src: 'packages/materializer/wasm/quickjs.wasm', dest: 'wasm/quickjs.wasm' },
     ],
     extraExports: {
       './reducer-env': { types: './reducer-env.d.ts' },
       './engine.wasm': './wasm/engine.wasm',
+      './quickjs.wasm': './wasm/quickjs.wasm',
     },
     extraInputs: ['protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml', 'tools/lib/cargo-notices.ts'],
     async extraNotices(root) {
-      return '\n' + await cargoNotices(root, 'protocols/Cargo.toml', 'wasm32-wasip1')
+      return '\n' + await readFile(join(root, 'packages/materializer/quickjs/LICENSE'), 'utf8') + '\n' + await cargoNotices(root, 'protocols/Cargo.toml', 'wasm32-wasip1')
     },
     keywords: ['chronolog', 'quickjs', 'wasm', 'deterministic', 'sandbox', 'reducers'],
     async smokeTest(dir) {

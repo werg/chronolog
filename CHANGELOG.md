@@ -17,6 +17,20 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A device that starts a batch program's domain from a checkpoint no longer waits for what the domain began with.** Nobody but a device that folds it from the start needs that, and a service may have dropped it long ago.
 - **What a batch program lacks on this device is always waited for.** With no service and no link, a first state or another module that wasn't there passed for content that is no such thing on any device.
 - **A batch program says itself what another one hears of it** (`verdict(message, host)`), for suites that play the log around that other one. **Breaking:** `readJudge`, `verdictMessage` and `JudgeMessage` are gone from `@chronolog/peer-session/testing`.
+- **Breaking: a log can carry the interpreter of its JavaScript reducers** ([SOVEREIGN_DOMAINS.md](docs/SOVEREIGN_DOMAINS.md#interpreters-of-javascript-reducers)). A binding pinned to a build that a device wasn't built with was refused there. Now the device fetches that build by its hash, checks it and runs it,
+  and waits while it can't be had. A shared branch takes the interpreters of its topics along. An interpreter's ref is the hash of QuickJS's bytes with the prelude and the name of the host bridge, no longer of a build's name, so every binding has another program hash. `DEFAULT_RUNTIME_MANIFEST.js` names the host bridge (`quickjs-bridge@1`).
+  - The genesis names the interpreter (`interpreter`), and a genesis without one is refused. Every new log also carries it, 0.5 MB as stored compressed: a device with that build puts it there in the background, once. Nothing waits for that.
+  - A machine's descriptor names the interpreter of its device host (`host.interpreter`, filled in by `putMachineDescriptor`), so descriptors have other refs. A converter of a release line runs under the interpreter of the binding.
+  - `@chronolog/peer-session/quickjs-interpreter` has `interpreterBody`, which makes an interpreter from a build of QuickJS.
+- **Functions made in a loop see the variables of their own turn.** In a reducer, a turn that ended with `continue`, or with an exception that left a `try`, shared its variables with the next one: `for (let i = 0; i < 3; i++) { made.push(() => i); continue }` gave functions that all answer 3, for 0, 1, 2.
+  A function in a block no longer takes a name that a block around it declares, and assigning to a `const` before its declaration is a `ReferenceError`. That is what the language says. Programs that ran into one of these now give another result.
+- **Breaking: Chronolog brings its own build of QuickJS** (`packages/materializer/wasm/quickjs.wasm`). `@jitl/quickjs-ng-wasmfile-release-sync` is no dependency any more. Whoever serves the files of `@chronolog/peer-session` themselves serves `wasm/quickjs.wasm` in place of `emscripten-module.wasm`.
+  - It is quickjs-ng 0.19.0, for 0.12.1. New in reducers: `using` with `DisposableStack`, `AsyncDisposableStack` and `SuppressedError`, `Iterator.prototype.join`, `includes`, `chunks` and `windows`, `JSON.rawJSON`, `atob` and `btoa`. Positions in the `stack` of an error are other ones by some characters, and a program's fuel can differ a little.
+  - `packages/materializer/quickjs/build.sh` makes these bytes from pinned sources ([how to put in another](docs/SOVEREIGN_DOMAINS.md)).
+- **No call of a reducer sees what an earlier one left in the engine's memory.** Each runs in the instance of its depth, whose memory is written whole before it. An interpreter that a log carries may keep nothing beside that memory, or it is refused.
+- **Breaking:** `setVmImageBudget`, `vmImageBudget` and `DEFAULT_VM_IMAGE_BUDGET_BYTES` are gone, and `vmImages` and `nestedQueryMemo` of a reducer host. Nobody set them.
+- **Breaking:** `createSessionEffects` and `readSessionEffects` come from `@chronolog/peer-session/effects` alone. The main entry had them too, and `app.effects()` was a third name for the first, so every page loaded that code.
+- **Breaking:** the protocol's number is 7.
 
 ### On-log modules
 

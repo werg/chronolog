@@ -162,18 +162,16 @@ export type { RecoveryNumber } from './log-recovery.js'
 export type { RecoveryGuardianSpec } from './recovery-shares.js'
 export { seatSecretsIn } from './seat-secrets.js'
 export { standingOf, type LogStanding, type StandingGuard, type StandingRecovery } from './authority-standing.js'
-export {
-  createSessionEffects,
-  readSessionEffects,
-  type EffectReleasePage,
-  type EffectReleaseRequest,
-  type EffectReleaseResult,
-  type EffectSettlement,
-  type EffectSource,
-  type LogEffectReader,
-  type LogSessionEffects,
-  type SessionEffectsOptions,
-  type VerifiedEffectRelease,
+export type {
+  EffectReleasePage,
+  EffectReleaseRequest,
+  EffectReleaseResult,
+  EffectSettlement,
+  EffectSource,
+  LogEffectReader,
+  LogSessionEffects,
+  SessionEffectsOptions,
+  VerifiedEffectRelease,
 } from './effect-release.js'
 export type {
   LogEffectDeliveryPass,

@@ -33,6 +33,8 @@ async function page(domains: number | Readonly<Record<string, 'public' | 'privat
   await setup.bootFromHost()
   const topics = ['list', ...Object.keys(kinds).map(name => `${name}/list`)]
   for (const topic of topics) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
+  // Which the device would do some seconds after it opened, in time that isn't simulated
+  await setup.carryInterpreter()
   await setup.close()
 
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
