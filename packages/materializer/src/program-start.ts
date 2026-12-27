@@ -9,7 +9,7 @@ import type { ReducerInvocationInput } from './quickjs-sandbox.js'
  */
 
 /** What starting a program depends on: the same for every call of one binding on one label. */
-export type ProgramStart = Pick<ReducerInvocationInput, 'imports' | 'builtins' | 'moduleSpecifier' | 'exportName' | 'cas' | 'casPartition' | 'maxMemoryBytes' | 'closedImports' | 'machine' | 'interpreter'> & {
+export type ProgramStart = Pick<ReducerInvocationInput, 'imports' | 'builtins' | 'moduleSpecifier' | 'exportName' | 'cas' | 'casPartition' | 'maxMemoryBytes' | 'closedImports' | 'interpreter'> & {
   /** The binding may derive: its program imports `chronolog:derive`. */
   readonly derives?: boolean
 }
@@ -22,10 +22,10 @@ const NO_DERIVATIONS: DeriveHost = Object.freeze({ answer: () => undefined, reso
 
 /** What a call says about its program, without the call. */
 export function programOf(input: ReducerInvocationInput): ProgramStart {
-  const { imports, builtins, moduleSpecifier, exportName, cas, casPartition, maxMemoryBytes, closedImports, machine, derive, interpreter } = input
+  const { imports, builtins, moduleSpecifier, exportName, cas, casPartition, maxMemoryBytes, closedImports, derive, interpreter } = input
   return {
     imports, builtins, moduleSpecifier, exportName, cas, casPartition, maxMemoryBytes, derives: derive !== undefined,
-    ...(closedImports === undefined ? {} : { closedImports }), ...(machine === undefined ? {} : { machine }), ...(interpreter === undefined ? {} : { interpreter }),
+    ...(closedImports === undefined ? {} : { closedImports }), ...(interpreter === undefined ? {} : { interpreter }),
   }
 }
 

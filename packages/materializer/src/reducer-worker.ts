@@ -5,17 +5,15 @@
  * Invocations and derivation jobs (`derivation-job.ts`) run one at a time in arrival order; CAS and
  * host-read replies are handled as they arrive. The same code serves the host's in-process endpoint (`inProcessReducerEndpoint`).
  */
-import type { MachineWorkingSet } from './machine-bridge.js'
 import { perfCount, perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { detectEnvironment, kernelComputeTasks, lazyRecord, runComputeTask, WorkerJetRegistry, type ComputeTask } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, DEFAULT_CAS_CACHE_BYTES, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
-import { BuiltinRuntime, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
+import { BuiltinRuntime, type BuiltinProvider } from './builtin-runtime.js'
 import type { DeriveHost } from './derive-bridge.js'
 import type { DerivationJobEnv } from './derivation-job.js'
 import type * as Continuations from './wasm-continuation-prototype.js'
-import { MACHINE_BUILTIN_ID } from './machine-name.js'
 import type { ProcessWorkers } from './process-workers.js'
 import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
 import {
@@ -297,24 +295,13 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
   }
 
   /**
-   * Heavy builtins a sandbox loads on demand, as the session's would: `chronolog:sqlite` here, and
-   * `chronolog:machine` through the session's runtime (a `builtin` host read of the running call),
-   * so the machine's state and load progress show there. Uses are reported to the session (`use`).
+   * Heavy builtins a sandbox loads on demand, as the session's would: `chronolog:sqlite`, here or
+   * through the session's runtime. Uses are reported to the session (`use`).
    */
   const sandboxBuiltins = (sid: number, wire: WireSandboxOptions): BuiltinRuntime => {
     const providers: BuiltinProvider[] = []
     if (options.loadSqliteDriver !== undefined) {
       providers.push({ builtin: 'chronolog:sqlite', id: DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']!, label: 'SQLite', load: () => wire.sessionSqlite === true ? sessionDriver() : driver() })
-    }
-    if (wire.machine === true) {
-      providers.push({
-        builtin: 'chronolog:machine', id: MACHINE_BUILTIN_ID, label: 'Linux machine',
-        load: async () => {
-          const reply = await ask(current)({ kind: 'builtin', payload: { builtin: 'chronolog:machine' } })
-          if ('error' in reply) throw fromWireError(reply.error)
-          return reply.value as MachineBuiltinDriver
-        },
-      })
     }
     const runtime = new BuiltinRuntime({ prefetch: false, providers })
     runtime.onUse((builtin, logId) => { post({ t: 'use', sid, builtin, logId }) })
@@ -331,14 +318,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     ...(wire.watchdogMs === undefined ? {} : { watchdogMs: wire.watchdogMs }),
     ...(wire.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: wire.unmeteredWatchdogMs }),
   })
-
-  /** The machine working sets each call reported (`observeWorkingSets`), until its answer carries them. */
-  const workingSetsOf = new Map<number, readonly MachineWorkingSet[]>()
-  const takeWorkingSets = (id: number): { workingSets?: readonly MachineWorkingSet[] } => {
-    const sets = workingSetsOf.get(id)
-    workingSetsOf.delete(id)
-    return sets === undefined ? {} : { workingSets: sets }
-  }
 
   /** The mirrored topics each call read since it last told the session. */
   const topicsReadOf = new Map<number, Set<string>>()
@@ -383,7 +362,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       cas,
       ...(wire.observeReads ? { onCasRead: (hash: string) => { reads.add(hash) } } : {}),
       // A function never crosses: the sets go back with the call's answer
-      ...(wire.observeWorkingSets === true ? { onMachineWorkingSets: (sets: readonly MachineWorkingSet[]) => { workingSetsOf.set(id, sets) } } : {}),
     }
   }
 
@@ -392,7 +370,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     const reads = new Set<string>()
     let value: unknown, error: ReturnType<typeof toWireError> | undefined
     try { value = await call(reads) } catch (cause) { error = toWireError(cause) }
-    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts: [], reads: [...reads], ...lastTopics(id), ...takeWorkingSets(id), perf: {} })
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts: [], reads: [...reads], ...lastTopics(id), perf: {} })
   }
 
   /** Run one call with `cas` recording its writes (a job's durable ones too); reply with value or error, writes, reads, perf. */
@@ -422,7 +400,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     for (const { partition, hash } of durable) recorded.delete(`${partition}:${hash}`)
     const puts = [...recorded.values()]
     const report = jets.take()
-    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], ...lastTopics(id), ...takeWorkingSets(id), perf, ...(report === undefined ? {} : { jets: report }) },
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], ...lastTopics(id), perf, ...(report === undefined ? {} : { jets: report }) },
       [...puts.map(put => put.bytes.buffer as ArrayBuffer), ...durable.map(put => put.bytes.buffer as ArrayBuffer)])
   }
 

@@ -8,7 +8,7 @@ import { continuationBuildKey, isContinuationBuildOf } from './program-builds.js
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { DerivationTable, type DerivationAnswer, type DerivationClaim, type DerivationTableOptions, type DerivePolicy } from './derivation-table.js'
-import { parseMachineHotPages } from './machine-hot-pages.js'
+import { parseHotPages } from './hot-pages.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { FoldInterruptedError, type UsageVector } from '@chronolog/kernel'
 import {
@@ -477,7 +477,7 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     const o = await origin()
     const second = o.answers[1]!
     expect(second.hotPagesRef ?? 'none').toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
-    const sets = parseMachineHotPages((await o.cas.get(hex(second.hotPagesRef!), 'public'))!.bytes)!
+    const sets = parseHotPages((await o.cas.get(hex(second.hotPagesRef!), 'public'))!.bytes)!
     expect(sets).toHaveLength(1)
     expect(sets[0]!.pages).toEqual(expect.arrayContaining([5, 77, 300, 400, 500, 700, 800]))
     // Advice: nothing a run computes names it

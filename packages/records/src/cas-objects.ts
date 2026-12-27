@@ -27,7 +27,6 @@ export type ChronologBuiltinName =
   | 'chronolog:wasm'
   | 'chronolog:pages'
   | 'chronolog:prolly'
-  | 'chronolog:machine'
   | 'chronolog:derive'
 
 const ALLOWED_BUILTINS = new Set<string>([
@@ -38,8 +37,7 @@ const ALLOWED_BUILTINS = new Set<string>([
   'chronolog:wasm',
   'chronolog:pages',
   'chronolog:prolly',
-  // Declaring it grants nothing: the invocation's `machine` grant does (see quickjs-sandbox)
-  'chronolog:machine',
+  // Declaring it grants nothing: the invocation's `derive` host does (see quickjs-sandbox)
   'chronolog:derive',
 ])
 

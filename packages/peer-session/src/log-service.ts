@@ -722,8 +722,7 @@ export { seedStandardModules, STANDARD_MODULE_IMPORTS, standardModulesIn, standa
 export { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 export { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'
-export { machineProvider, machineImageContent, type MachineProviderOptions } from './machine-provider.js'
-export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
+export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin } from '@chronolog/materializer/builtin-runtime'
 
 export { evaluateLogAuthority } from './log-entries.js'
 export { DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'

@@ -1,3 +1,4 @@
+import type { WorkingSet } from './hot-pages.js'
 /**
  * Derivation runs that are not reducer invocations (docs/KERNEL_WORKER.md): a `wasi-proc-v3`
  * descriptor's program, run for `DerivationTable`. A reducer host runs them where it
@@ -9,7 +10,7 @@ import type { ComputePriority, JetRegistry } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor } from './wasi-proc-v3.js'
-import type { QuantumObservations, QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
+import type { QuantumObservations } from './wasi-proc-v3-quantum.js'
 import type { ProcessWorkers } from './process-workers.js'
 import type { WasiProgramBuilds } from './program-builds.js'
 
@@ -71,7 +72,7 @@ export interface DerivationJobResult {
   readonly output: JsonValue
   readonly reads?: JsonValue
   /** The pages a resident program's quantum touched (advice for a later resume, never output). */
-  readonly workingSet?: QuantumWorkingSet
+  readonly workingSet?: WorkingSet
   /** The libraries a quantum put on its drive (advice for `BuildsAhead`, never output). */
   readonly libraries?: readonly string[]
   readonly observed?: QuantumObservations

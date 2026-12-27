@@ -10,7 +10,6 @@
  *   same host runs its calls on an in-process endpoint: the same messages, proxies and host reads.
  * - A caller may pass a bare `QuickJsSandbox` as `sandbox`.
  */
-import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, getOwn, optionKeys, perfCount } from '@chronolog/canonical'
 import { TopicPage, applyWorkerJetReport, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type TopicSource, type WireJetReport, type WireJets } from '@chronolog/kernel'
@@ -133,8 +132,6 @@ export interface WireSandboxOptions {
   readonly sqlite: boolean
   /** The session loads heavy builtins on demand (`QuickJsSandboxOptions.builtins`): so does the worker. */
   readonly builtins?: boolean
-  /** The session's runtime has a `chronolog:machine` provider: the worker loads the machine through it (a `builtin` host read). */
-  readonly machine?: boolean
   /**
    * The session's runtime has a `chronolog:sqlite` provider: the worker takes SQLite's compiled
    * module from it (a `builtin` host read, answered after the module is posted), never its own.
@@ -171,7 +168,7 @@ export interface WireTopics {
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive' | 'authorityGrants'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive' | 'authorityGrants'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
@@ -182,8 +179,6 @@ export interface WireInvocation {
   /** Topics have programs that answer queries (`WireTopic.binding`). */
   readonly bound: boolean
   readonly observeReads: boolean
-  /** The caller takes the working sets of the machines the call ran (`onMachineWorkingSets`): sent back with its answer. */
-  readonly observeWorkingSets?: true
   /** A query that may ask for other domains. Their states stay with the session: one that does ask ends with `DOMAINS_ELSEWHERE`, and runs again in process. */
   readonly domains?: true
 }
@@ -222,7 +217,7 @@ export type FromWorker =
   /** A host read of call `id` (`HOST_READS`), answered with `{ t: 'read', rid, reply }`; `topics` as in `done`. */
   | { readonly t: 'read'; readonly rid: number; readonly id: number; readonly read: HostRead; readonly topics: readonly string[] }
   /** A builtin a sandbox's calls used (`BuiltinRuntime.noteUse`), for the session's runtime (prefetch hints). */
-  | { readonly t: 'use'; readonly sid: number; readonly builtin: 'chronolog:machine' | 'chronolog:sqlite'; readonly logId: string | null }
+  | { readonly t: 'use'; readonly sid: number; readonly builtin: 'chronolog:sqlite'; readonly logId: string | null }
   /** A compiled WASI continuation module produced on a worker: broadcast to sibling workers. */
   | { readonly t: 'wasm-continuation'; readonly moduleHash: string; readonly module: WebAssembly.Module }
   /** The programs this worker keeps between their steps, whenever they change (`KeptPrograms`). */
@@ -238,8 +233,6 @@ export type FromWorker =
     readonly reads: readonly string[]
     /** The topics the call read (or found missing) in its mirror since it last said so: those it asked for, the session knows. */
     readonly topics?: readonly string[]
-    /** The working sets of the machines the call ran, when it was asked for them (`observeWorkingSets`). */
-    readonly workingSets?: readonly MachineWorkingSet[]
     readonly perf: Readonly<Record<string, number>>
     /** What the call's jets did on a worker, for the session registry (`applyWorkerJetReport`). */
     readonly jets?: WireJetReport
@@ -265,9 +258,8 @@ export type FromWorker =
  *   cannot be read, so it is not taken but built again.
  * - `missing`: content a WASI derivation job lacks and the session's store too (`fetchMissing`): the session asks
  *   the log for it, and the job reads it from the store.
- * - `builtin`: the worker loads `chronolog:machine` through the session's runtime
- *   (`builtins.load`), so its state and load progress show where the application looks; and
- *   `chronolog:sqlite`, whose compiled module the session posts to the worker before it answers
+ * - `builtin`: the worker loads `chronolog:sqlite` through the session's runtime
+ *   (`builtins.load`), whose compiled module the session posts to the worker before it answers
  *   (one download and compile per device, `PoolWorker.ensureSqlite`).
  * The worker keeps each answer for the rest of the call. Only the final attempt's meter and result
  * are reported, so outcome, state and fuel are those of the in-process sandbox. To add a kind, add
@@ -281,7 +273,7 @@ export interface HostReadPayloads {
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string } | { readonly key: string; readonly programRef: string; readonly format: string }
   readonly missing: MissingContent
-  readonly builtin: { readonly builtin: 'chronolog:machine' | 'chronolog:sqlite' }
+  readonly builtin: { readonly builtin: 'chronolog:sqlite' }
 }
 export type HostReadKind = keyof HostReadPayloads
 export type HostRead = { readonly [K in HostReadKind]: { readonly kind: K; readonly payload: HostReadPayloads[K] } }[HostReadKind]
@@ -400,7 +392,7 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
   },
   builtin: {
     offered: (context: HostReadContext): boolean =>
-      context.builtins?.provider('chronolog:machine') !== undefined || context.builtins?.provider('chronolog:sqlite') !== undefined,
+      context.builtins?.provider('chronolog:sqlite') !== undefined,
     async serve({ input, builtins }: HostReadContext, { builtin }: HostReadPayloads['builtin']): Promise<unknown> {
       if (builtins === undefined) throw new Error(`BUILTIN_PROVIDER_MISSING:${builtin}`)
       const driver = await builtins.load(builtin, { logId: input?.logId ?? null })
@@ -892,7 +884,6 @@ function wireOptions(options: QuickJsSandboxOptions): WireSandboxOptions {
   return {
     sqlite: options.sqliteDriver !== undefined,
     ...(options.builtins === undefined ? {} : { builtins: true }),
-    ...(options.builtins?.provider('chronolog:machine') === undefined ? {} : { machine: true }),
     ...(options.builtins?.provider('chronolog:sqlite') === undefined ? {} : { sessionSqlite: true }),
     ...(options.auditMode === undefined ? {} : { auditMode: options.auditMode }),
     ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
@@ -912,10 +903,9 @@ function invocationPriority(input: ReducerInvocationInput): ComputePriority {
  * (the parity tests compare them). A compute task's are kept apart (`pool.worker:`, `#taskOn`):
  * they count work the session also does itself (its signature checks), and would double it.
  */
-function settle(cas: ContentAddressedStore, reply: Done, onCasRead?: (hash: string) => void, onWorkingSets?: (sets: readonly MachineWorkingSet[]) => void): void {
+function settle(cas: ContentAddressedStore, reply: Done, onCasRead?: (hash: string) => void): void {
   for (const put of reply.puts) cas.putSync(put.bytes, put.links, put.partition)
   if (onCasRead !== undefined) for (const hash of reply.reads) onCasRead(hash)
-  if (onWorkingSets !== undefined && reply.workingSets !== undefined) onWorkingSets(reply.workingSets)
   for (const [name, n] of Object.entries(reply.perf)) perfCount(name, n)
 }
 
@@ -954,7 +944,7 @@ class WorkerSandbox implements ReducerSandbox {
 
   /**
    * Whether this sandbox's calls must run in process: its jet registry holds a live jet a reducer
-   * call can reach (`riscv-linux-v1` machines, `wasm-pure` modules, ...) that workers cannot run
+   * call can reach (`wasm-pure` modules, ...) that workers cannot run
    * (not worker-safe, or a worker could not build it lately), so a worker would run the canonical
    * engine many times slower. Worker-safe jets go with the call (`#jetsFor`). `wasi-proc-v3` jets
    * are decided per job (`DerivationTable`).
@@ -1018,7 +1008,7 @@ class WorkerSandbox implements ReducerSandbox {
       topicsRead: names => { want(mirror, names); for (const name of names) source?.note?.(name) },
     })
     if (reply.error?.kind === 'error' && reply.error.code === DOMAINS_ELSEWHERE) throw new DomainsElsewhere(reply.error.message)
-    settle(input.cas, reply, input.onCasRead, input.onMachineWorkingSets)
+    settle(input.cas, reply, input.onCasRead)
     this.#applyJets(reply)
     this.#host.ran(this, input)
     return answer(reply, hostFailure) as ReducerInvocationResult
@@ -1100,7 +1090,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, authorityGrants, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, authorityGrants, ...rest } = input
   if (stateTopic !== undefined) want(mirror, [stateTopic])
   const sent = topicDelta(mirror, topics, topicBindings)
   const stateRef: WireInvocation['state'] = stateTopic !== undefined && state !== null && typeof state === 'object' && mirror.topics.get(stateTopic)?.value === state
@@ -1113,7 +1103,6 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, 
     authorHolds: getOwn(authorityGrants, input.tx?.author ?? '') ?? [],
     bound: topicBindings !== undefined,
     observeReads: input.onCasRead !== undefined,
-    ...(input.onMachineWorkingSets !== undefined ? { observeWorkingSets: true as const } : {}),
   }
   if (mirror.imports !== imports) { mirror.imports = imports; out.imports = imports }
   if (mirror.builtins !== builtins) { mirror.builtins = builtins; out.builtins = builtins }
@@ -1698,7 +1687,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   }
 
   /** A worker's sandbox used a builtin: the session's runtime records it (its prefetch hints read it). */
-  noteUse(sid: number, builtin: 'chronolog:machine' | 'chronolog:sqlite', logId: string | null): void {
+  noteUse(sid: number, builtin: 'chronolog:sqlite', logId: string | null): void {
     this.#runtimes.get(sid)?.noteUse(builtin, logId)
   }
 

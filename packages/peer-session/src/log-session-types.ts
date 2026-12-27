@@ -358,8 +358,8 @@ export interface BootResponse {
   readonly groupEpochs: Readonly<Record<string, string>>
   readonly lockboxes: readonly GroupLockbox[]
   /**
-   * Heavy builtins the hosting service expects this log's page to use (`chronolog:sqlite`,
-   * `chronolog:machine`): the client prefetches their code at low priority (`BuiltinRuntime`).
+   * Heavy builtins the hosting service expects this log's page to use (`chronolog:sqlite`):
+   * the client prefetches their code at low priority (`BuiltinRuntime`).
    * A hint, never a grant: what programs may use is what their bindings say.
    */
   readonly prefetch?: readonly string[]

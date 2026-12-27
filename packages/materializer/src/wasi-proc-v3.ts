@@ -1,3 +1,4 @@
+import type { WorkingSet } from './hot-pages.js'
 import { pushAll } from './push-all.js'
 import { assertWasmCompilable, isModuleRejection, moduleRejection } from './wasm-compile-budget.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, getOwn, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
@@ -42,7 +43,7 @@ import { watchedCalls } from './wasi-watch.js'
 import { madeWith, posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU } from './process-signals.js'
 import { PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
-import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet, type RunMount } from './wasi-proc-v3-quantum.js'
+import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type RunMount } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, wasiProcV3BuildSource, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
@@ -4380,7 +4381,7 @@ type WasiProcV3RunResult = {
   readonly output: JsonValue
   readonly reads: WasiProcV3Reads
   /** For a quantum of a resident program: the memory pages it touched (advice, never in the output). */
-  readonly workingSet?: QuantumWorkingSet
+  readonly workingSet?: WorkingSet
   /** For a quantum: the libraries it put on its drive (advice, never in the output). */
   readonly libraries?: readonly string[]
 }

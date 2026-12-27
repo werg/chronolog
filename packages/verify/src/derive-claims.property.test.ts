@@ -1,7 +1,7 @@
 import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import {
-  DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor,
+  DerivationTable, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor,
   type DerivationClaim, type ReducerInvocationInput, type ReducerInvocationResult,
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -41,9 +41,9 @@ describe('Layer 3 — chronolog:derive claim selection', () => {
   it('folds what execution folds whenever every trusted claim is honest, whatever the policy', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const ref = async (v: JsonValue) => `cas:sha256-${await cas.put(utf8(canonicalJson(v)), [], 'public')}`
-    const fn = await putMachineDescriptor(cas, {
-      format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: await ref('emulator'), builtin: MACHINE_BUILTIN_ID,
-      host: { module: await ref('host'), imports: {} }, maxRamBytes: 65536, maxFuel: 1000,
+    const fn = await putHostDescriptor(cas, {
+      format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
+      host: { module: await ref('host'), imports: {} }, maxFuel: 1000,
     })
     await fc.assert(fc.asyncProperty(
       fc.integer({ min: 0, max: 9 }), fc.integer({ min: 0, max: 2 }),
@@ -55,7 +55,7 @@ describe('Layer 3 — chronolog:derive claim selection', () => {
         for (const c of raw) {
           const honestRun = run(a, c.sawB)
           const output = c.honest ? honestRun.output : { v: honestRun.output.v + c.lie }
-          claims.push({ runtime: MACHINE_PROFILE, signerHex: SIGNERS[c.signer]!, outputRoot: await ref(output), readsRoot: await ref(honestRun.reads), factId: 'f'.repeat(64) })
+          claims.push({ runtime: HOST_PROFILE, signerHex: SIGNERS[c.signer]!, outputRoot: await ref(output), readsRoot: await ref(honestRun.reads), factId: 'f'.repeat(64) })
         }
         const request = { fn, inputs: { a }, context: { b } }
         const answer = async (policy: ConstructorParameters<typeof DerivationTable>[0]['policy']) => {

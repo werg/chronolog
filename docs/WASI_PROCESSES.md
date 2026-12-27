@@ -5,7 +5,7 @@ A program built for WASI Preview 1 runs in Chronolog so that every device comes 
 ## Commands inside reducers
 
 `putWasiProcV3Descriptor()` stores a grant: one exact program and its fixed limits. Bind its
-reference in the topic's `config.derive.descriptors`, just as for a machine descriptor.
+reference in the topic's `config.derive.descriptors`, just as for any derivation descriptor.
 
 ```ts
 import { casRef, putBlobDag } from '@chronolog/records'

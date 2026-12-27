@@ -17,20 +17,19 @@
  * 4. Closed imports: a worker-hosted fold and an in-process fold of the same facts agree on every
  *    outcome, refusal and state, including an import outside the closed set and nested `ctx.query`.
  */
-import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { HostFaultError, perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchPolicyLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol/branch-policy'
 import {
-  CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PAGE_SIZE, MACHINE_PROFILE,
-  putMachineDescriptor, QuickJsSandbox, seedStandardModules, type DeriveHost, type DeriveView, type ReducerSandbox,
+  CAS_BUILTIN_ID, CRYPTO_BUILTIN_ID, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE,
+  putHostDescriptor, QuickJsSandbox, seedStandardModules, type DeriveHost, type DeriveView, type ReducerSandbox,
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
 import { DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, residentValue, SharedMap, SovereignFuelMeter, TopicPage, topicView } from '@chronolog/kernel'
-import { computeCasHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
+import { computeCasHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '../../materializer/src/wasi-proc-v3.js'
@@ -48,8 +47,6 @@ import { LogService, LogSession, createLog, createLogIdentity } from '../../peer
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 
 const LOG_ID = 'ab'.repeat(32)
-const EMULATOR = new Uint8Array(readFileSync(new URL('../../materializer/assets/machine/riscv-reactor.wasm', import.meta.url)))
-
 const hosts: WorkerReducerHost[] = []
 const sandboxes: ReducerSandbox[] = []
 afterAll(async () => {
@@ -85,11 +82,9 @@ export default {
   },
   query(state) { return state; },
 };`
-/** The descriptor's host: adds its input to what `kv` holds, after `spin` rounds of work (it imports the machine, opens none). */
-const HOST = `import { open } from 'chronolog:machine';
-export default {
+/** The descriptor's host: adds its input to what `kv` holds, after `spin` rounds of work. */
+const HOST = `export default {
   derive({ inputs, context }) {
-    if (typeof open !== 'function') throw new Error('no machine');
     const b = context && typeof context.b === 'number' ? context.b : 0;
     let x = 0;
     for (let i = 0; i < inputs.spin; i++) x = (x * 31 + i) % 1000003;
@@ -138,10 +133,9 @@ async function programSetup() {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const pkg = async (name: string, source: string, builtins: readonly ChronologBuiltinName[]) =>
     (await putPackageDag(cas, { name, version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins }, 'public')).ref
-  const emulator = await cas.put(EMULATOR, [], 'public')
-  const descriptor = await putMachineDescriptor(cas, {
-    format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
-    host: { module: await pkg('test/host', HOST, ['chronolog:machine']), imports: {} }, maxRamBytes: 1 << 20, maxFuel: 50_000_000,
+  const descriptor = await putHostDescriptor(cas, {
+    format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE,
+    host: { module: await pkg('test/host', HOST, []), imports: {} }, maxFuel: 50_000_000,
   })
   const wasiV3 = await putWasiProcV3Descriptor(cas, {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
@@ -464,51 +458,6 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     expect(reference['lost']).toMatchObject({ thrown: expect.any(String), message: expect.stringContaining('NOT_NOW') })
     expect(stdout('refused')).toEqual({ ok: false, error: expect.stringContaining('refused x') })
     expect((reference['bound'] as { output: { usage: { wasmOps: number } } }).output.usage.wasmOps).toBeGreaterThan(0)
-  }, 120_000)
-
-  it('a machine run on a worker reports the pages it touched, as in process: the same answer and the same advice', async () => {
-    const { BuiltinRuntime } = await import('@chronolog/materializer/builtin-runtime')
-    const { machineProvider } = await import('../../peer-session/src/machine-provider.js')
-    // A guest that counts in x5 and stores the count to RAM_BASE + 256: it touches the first pages alone
-    const program = new Uint8Array(new Uint32Array([0x00000317, 0x00128293, 0x10533023, 0xff9ff06f]).buffer)
-    const host = `import { open } from 'chronolog:machine';
-export default {
-  derive({ inputs, emulator }) {
-    const m = open({ emulator, snapshot: null, ramRoot: inputs.ramRoot, ramSize: 1048576 });
-    m.step(inputs.cycles);
-    const roots = m.checkpoint();
-    m.close();
-    return { output: roots, reads: {} };
-  },
-  query() { return true; },
-};`
-    const run = async (sandbox: ReducerSandbox) => {
-      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-      const emulator = await cas.put(EMULATOR, [], 'public')
-      const fn = await putMachineDescriptor(cas, {
-        format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
-        host: { module: `cas:sha256-${await cas.put(utf8(host), [], 'public')}`, imports: {} }, maxRamBytes: 1 << 20, maxFuel: 1_000_000,
-      })
-      const ram = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: h => { throw new Error(`missing ${h}`) } })
-      ram.writeFrom(0, program)
-      ram.writeFrom((1 << 20) - MACHINE_PAGE_SIZE, new Uint8Array(MACHINE_PAGE_SIZE))
-      const request = { fn, inputs: { ramRoot: `cas:sha256-${ram.commit()}`, cycles: 2000 }, context: null }
-      const table = new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' }, logId: LOG_ID })
-      await table.resolve(request)
-      const answer = table.known(request)!
-      const advice = answer.hotPagesRef === undefined ? null : new TextDecoder().decode((await cas.get(answer.hotPagesRef.slice('cas:sha256-'.length), 'public'))!.bytes)
-      return { outputRoot: answer.outputRoot, advice }
-    }
-    const pool = await readyWorkerHost()
-    const onWorker = pool.sandbox({ builtins: new BuiltinRuntime({ prefetch: false, providers: [machineProvider()] }) })
-    sandboxes.push(onWorker)
-    const inProcess = new QuickJsSandbox()
-    sandboxes.push(inProcess)
-    const reference = await run(inProcess)
-    expect(reference.advice).not.toBeNull()
-    // The sets cross back with the call's answer: a callback cannot be posted to a worker
-    expect(await run(onWorker)).toEqual(reference)
-    expect(pool.poolStats().inProcessCalls).toBe(0)
   }, 120_000)
 })
 

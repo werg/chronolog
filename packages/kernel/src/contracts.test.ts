@@ -16,22 +16,22 @@ describe('JetRegistry', () => {
       jetId: 'jet-riscv',
       version: '1.0.0',
       programHash: progHash,
-      profileId: 'riscv-linux-v1',
+      profileId: 'wasm-pure',
       invoke: () => ({ value: 'riscv', usage: ZERO_USAGE, maxCallDepth: 0 }),
     })
 
     expect(registry.resolve(progHash)?.jetId).toBe('jet-generic')
-    expect(registry.resolve(progHash, { profileId: 'riscv-linux-v1' })?.jetId).toBe('jet-riscv')
+    expect(registry.resolve(progHash, { profileId: 'wasm-pure' })?.jetId).toBe('jet-riscv')
     expect(registry.resolve(progHash, { profileId: 'wasi-proc-v3' })?.jetId).toBe('jet-generic')
-    expect(registry.resolve(progHash, { profileId: 'riscv-linux-v1', disableJets: true })).toBeNull()
+    expect(registry.resolve(progHash, { profileId: 'wasm-pure', disableJets: true })).toBeNull()
 
     // Quarantine falls back cleanly to null (canonical CAS execution)
     registry.quarantine('jet-riscv', 'differential_mismatch', 1234)
     expect(registry.isQuarantined('jet-riscv')).toBe(true)
     expect(registry.quarantineInfo('jet-riscv')?.reason).toBe('differential_mismatch')
-    expect(registry.resolve(progHash, { profileId: 'riscv-linux-v1' })).toBeNull()
+    expect(registry.resolve(progHash, { profileId: 'wasm-pure' })).toBeNull()
 
     registry.unquarantine('jet-riscv')
-    expect(registry.resolve(progHash, { profileId: 'riscv-linux-v1' })?.jetId).toBe('jet-riscv')
+    expect(registry.resolve(progHash, { profileId: 'wasm-pure' })?.jetId).toBe('jet-riscv')
   })
 })

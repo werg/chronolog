@@ -3,7 +3,7 @@ import { utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, contentResourceHashes, parseCasRef } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
-import { MACHINE_PROFILE } from './machine-derivation.js'
+import { HOST_PROFILE } from './host-descriptor.js'
 import { continuationFixture } from './continuation-test-fixture.js'
 import { ContinuationChain, continuationDefinitionRef, continuationRequest,
   advanceContinuationRound, validateContinuationDefinition } from './continuation-chain.js'
@@ -71,7 +71,7 @@ describe('finite continuation prefixes through the existing derivation table', (
       const readsRoot = await env.put({ context: null })
       const signerHex = 'c'.repeat(64)
       const { table, counts } = env.createTable({ mode: 'trust', trustedSigners: new Set([signerHex]), threshold: 1 },
-        () => [{ runtime: MACHINE_PROFILE, signerHex, outputRoot: falseOutput, readsRoot, factId: 'd'.repeat(64) }])
+        () => [{ runtime: HOST_PROFILE, signerHex, outputRoot: falseOutput, readsRoot, factId: 'd'.repeat(64) }])
       await table.resolve(request)
       expect(table.known(request)?.basis).toBe('claimed')
       const chain = await env.open(table)
@@ -81,7 +81,7 @@ describe('finite continuation prefixes through the existing derivation table', (
     } finally { env.dispose() }
   })
 
-  it('does not execute an eligible machine claim during claims-only advancement or tail verification', async () => {
+  it('does not execute an eligible claim during claims-only advancement or tail verification', async () => {
     const env = await continuationFixture()
     try {
       const producer = env.createTable(), source = await env.open(producer.table)
@@ -90,7 +90,7 @@ describe('finite continuation prefixes through the existing derivation table', (
       const { outputRoot, readsRoot } = producer.table.known(request)!
       const signerHex = 'c'.repeat(64)
       const { table, counts } = env.createTable({ mode: 'claims-only', trustedSigners: new Set([signerHex]), threshold: 1 },
-        () => [{ runtime: MACHINE_PROFILE, signerHex, outputRoot, readsRoot, factId: 'd'.repeat(64) }])
+        () => [{ runtime: HOST_PROFILE, signerHex, outputRoot, readsRoot, factId: 'd'.repeat(64) }])
       await table.resolve(request)
       expect(table.known(request)?.basis).toBe('claimed')
       const chain = await env.open(table), before = chain.frontier

@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -6,20 +5,17 @@ import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/
 import { FoldInterruptedError } from '@chronolog/kernel'
 import { DerivationTable, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
 import { MissingDependencyError } from './sandbox-errors.js'
-import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
 import { refOf, SAYS_OTHERWISE } from './quickjs-builds.fixture.js'
-import { MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor } from './machine-derivation.js'
+import { HOST_DESCRIPTOR_FORMAT, HOST_PROFILE, putHostDescriptor } from './host-descriptor.js'
 import { QuickJsSandbox, type ReducerInvocationInput, type ReducerInvocationResult } from './quickjs-sandbox.js'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { buildInvocationWasiProcWasm } from './wasi-process-test-fixture.js'
 
-const EMULATOR = new Uint8Array(readFileSync(new URL('../assets/machine/riscv-reactor.wasm', import.meta.url)))
 
 /** A descriptor host: the "run" adds an input to a context value, and records that it read it. */
 const HOST = `
-import { open } from 'chronolog:machine';
 export default {
-  derive({ inputs, context }) { return { output: { sum: inputs.a + context.b, opened: typeof open }, reads: { b: context.b } }; },
+  derive({ inputs, context }) { return { output: { sum: inputs.a + context.b }, reads: { b: context.b } }; },
   query(context, q) { return q.query === 'valid' && q.reads.b === context.b; },
 };
 `
@@ -40,13 +36,9 @@ export default {
 
 async function setup() {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const emulator = await cas.put(EMULATOR, [], 'public')
   const host = `cas:sha256-${await cas.put(utf8(HOST), [], 'public')}`
   const reducer = `cas:sha256-${await cas.put(utf8(REDUCER), [], 'public')}`
-  const fn = await putMachineDescriptor(cas, {
-    format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: `cas:sha256-${emulator}`, builtin: MACHINE_BUILTIN_ID,
-    host: { module: host, imports: {} }, maxRamBytes: 1 << 20, maxFuel: 1_000_000,
-  })
+  const fn = await putHostDescriptor(cas, { format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE, host: { module: host, imports: {} }, maxFuel: 1_000_000 })
   return { cas, fn, reducer }
 }
 
@@ -102,7 +94,7 @@ const put = async (env: Env, v: JsonValue) => `cas:sha256-${await env.cas.put(ut
 
 /** A claim: the output and the read set of the run it reports, stored. */
 async function claim(env: Env, output: JsonValue, reads: JsonValue, signerHex: string): Promise<DerivationClaim> {
-  return { runtime: MACHINE_PROFILE, signerHex, outputRoot: await put(env, output), readsRoot: await put(env, reads), factId: 'f'.repeat(64) }
+  return { runtime: HOST_PROFILE, signerHex, outputRoot: await put(env, output), readsRoot: await put(env, reads), factId: 'f'.repeat(64) }
 }
 
 const ALICE = '1'.repeat(64)
@@ -111,7 +103,7 @@ const BOB = '2'.repeat(64)
 describe('chronolog:derive', () => {
   it('runs a device host under the interpreter its descriptor names, whichever the device was built with and the asking reducer runs under', async () => {
     const env = await setup(), sandbox = new QuickJsSandbox(), says = `cas:sha256-${await env.cas.put(utf8(`export default { derive() { try { return { output: String(1n / 0n), reads: {} } } catch (e) { return { output: e.message, reads: {} } } }, query() { return true } }`), [], 'public')}`
-    const descriptor = async (host: { readonly interpreter?: string }) => putMachineDescriptor(env.cas, { format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: await readDescriptorEmulator(env), builtin: MACHINE_BUILTIN_ID, host: { module: says, imports: {}, ...host }, maxRamBytes: 1 << 20, maxFuel: 1_000_000 })
+    const descriptor = async (host: { readonly interpreter?: string }) => putHostDescriptor(env.cas, { format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE, host: { module: says, imports: {}, ...host }, maxFuel: 1_000_000 })
     const own = await descriptor({}), other = await descriptor({ interpreter: refOf(SAYS_OTHERWISE) })
     // Another run by its name: what one gave is never taken for the other
     expect(other).not.toBe(own)
@@ -122,7 +114,7 @@ describe('chronolog:derive', () => {
     await expect(output(other)).rejects.toMatchObject({ code: 'MISSING_DEPENDENCY', hash: refOf(SAYS_OTHERWISE).slice('cas:sha256-'.length) })
     await putBlobDag(env.cas, SAYS_OTHERWISE, 'public')
     expect(await output(other)).toBe('BigInt division by null')
-    await expect(descriptor({ interpreter: 'quickjs' })).rejects.toThrow('MACHINE_DESCRIPTOR_INTERPRETER_INVALID')
+    await expect(descriptor({ interpreter: 'quickjs' })).rejects.toThrow('HOST_DESCRIPTOR_INTERPRETER_INVALID')
   }, 60_000)
 
   it('hashes what a call asks for once, however often its keys are needed, and by content', async () => {
@@ -138,7 +130,7 @@ describe('chronolog:derive', () => {
     const ran = await hashed(async () => {
       expect(t.answer(req)).toBeUndefined()
       await t.resolve(req)
-      expect(t.answer(req)).toEqual({ output: { sum: 42, opened: 'function' } })
+      expect(t.answer(req)).toEqual({ output: { sum: 42 } })
     })
     expect(counts.runs).toBe(1)
     expect(ran).toBeGreaterThan(20_000)
@@ -150,7 +142,7 @@ describe('chronolog:derive', () => {
     inputs.a = 3
     expect(t.answer(req)).toBeUndefined()
     await t.resolve(req)
-    expect(t.answer(req)).toEqual({ output: { sum: 43, opened: 'function' } })
+    expect(t.answer(req)).toEqual({ output: { sum: 43 } })
     expect(t.known(req)?.keys.drvHash).not.toBe(drvHash)
     sandbox.dispose()
   })
@@ -160,16 +152,16 @@ describe('chronolog:derive', () => {
     const sandbox = new QuickJsSandbox()
     const { t, counts } = table(env, sandbox, { mode: 'execute' })
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
-    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42 } })
     expect(counts.runs).toBe(1)
     // A reducer that catches everything still never sees the interrupt
-    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, inputs: { a: 3 } }, swallow: true })))).toEqual({ out: { sum: 43, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, inputs: { a: 3 } }, swallow: true })))).toEqual({ out: { sum: 43 } })
     expect(counts.runs).toBe(2)
     // Known answers cost no run
-    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42 } })
     expect(counts.runs).toBe(2)
     // Another context is another answer
-    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, context: { b: 1 } } })))).toEqual({ out: { sum: 3, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req: { ...req, context: { b: 1 } } })))).toEqual({ out: { sum: 3 } })
     expect(counts.runs).toBe(3)
     sandbox.dispose()
   })
@@ -178,17 +170,17 @@ describe('chronolog:derive', () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
-    const honest = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
+    const honest = await claim(env, { sum: 42 }, { b: 40 }, ALICE)
     const trust = (threshold: number): DerivePolicy => ({ mode: 'trust', trustedSigners: new Set([ALICE, BOB]), threshold })
 
     const taken = table(env, sandbox, trust(1), [honest])
-    expect(value(await sandbox.invoke(call(env, taken.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, taken.t, { req })))).toEqual({ out: { sum: 42 } })
     expect(taken.counts).toEqual({ runs: 0, checks: 1 })
     expect(taken.t.known(req)?.basis).toBe('claimed')
 
     // The drive moved on: what the claim read is no longer there, so it runs
     const stale = table(env, sandbox, trust(1), [honest])
-    expect(value(await sandbox.invoke(call(env, stale.t, { req: { ...req, context: { b: 7 } } })))).toEqual({ out: { sum: 9, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, stale.t, { req: { ...req, context: { b: 7 } } })))).toEqual({ out: { sum: 9 } })
     expect(stale.counts).toEqual({ runs: 1, checks: 1 })
 
     const untrusted = table(env, sandbox, trust(1), [{ ...honest, signerHex: '3'.repeat(64) }])
@@ -220,14 +212,14 @@ describe('chronolog:derive', () => {
     const sandbox = new QuickJsSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
     const trust = (threshold: number): DerivePolicy => ({ mode: 'trust', trustedSigners: new Set([ALICE, BOB]), threshold })
-    const right = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
-    const wrong = await claim(env, { sum: 99, opened: 'function' }, { b: 40 }, ALICE)
+    const right = await claim(env, { sum: 42 }, { b: 40 }, ALICE)
+    const wrong = await claim(env, { sum: 99 }, { b: 40 }, ALICE)
 
     // Alice equivocates (two outputs for one read set): only Bob's claim counts
     const seen: string[] = []
     const s1 = counting(sandbox)
     const t1 = new DerivationTable({ cas: env.cas, sandbox: s1, allowed: new Set([env.fn]), policy: trust(1), claims: () => [right, wrong, { ...right, signerHex: BOB }], onEquivocation: signer => { seen.push(signer) } })
-    expect(value(await sandbox.invoke(call(env, t1, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t1, { req })))).toEqual({ out: { sum: 42 } })
     expect(seen).toEqual([ALICE])
     expect(s1.counts).toEqual({ runs: 0, checks: 1 })
     expect(t1.known(req)?.claimers).toEqual([BOB])
@@ -236,7 +228,7 @@ describe('chronolog:derive', () => {
     const disputes: unknown[] = []
     const s2 = counting(sandbox)
     const t2 = new DerivationTable({ cas: env.cas, sandbox: s2, allowed: new Set([env.fn]), policy: trust(1), claims: () => [right, { ...wrong, signerHex: BOB }], onDispute: d => { disputes.push(d) } })
-    expect(value(await sandbox.invoke(call(env, t2, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t2, { req })))).toEqual({ out: { sum: 42 } })
     expect(disputes).toHaveLength(1)
     expect(s2.counts.runs).toBe(1)
     expect(t2.known(req)?.basis).toBe('executed')
@@ -247,7 +239,7 @@ describe('chronolog:derive', () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
-    const honest = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
+    const honest = await claim(env, { sum: 42 }, { b: 40 }, ALICE)
     const executed = await sandbox.invoke(call(env, table(env, sandbox, { mode: 'execute' }).t, { req }))
     const claimed = await sandbox.invoke(call(env, table(env, sandbox, { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, [honest]).t, { req }))
     expect(executed.ok && claimed.ok).toBe(true)
@@ -266,15 +258,15 @@ describe('chronolog:derive', () => {
     expect((err as FoldInterruptedError).detail).toMatch(/^DERIVATION_AWAITING_ATTESTATION:/u)
     expect(waiting.counts.runs).toBe(0)
 
-    const right = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
-    const wrong = await claim(env, { sum: 7, opened: 'function' }, { b: 40 }, BOB)
+    const right = await claim(env, { sum: 42 }, { b: 40 }, ALICE)
+    const wrong = await claim(env, { sum: 7 }, { b: 40 }, BOB)
     const disputed = table(env, sandbox, policy, [right, wrong])
     const err2 = await sandbox.invoke(call(env, disputed.t, { req })).then(() => null, (e: unknown) => e)
     expect((err2 as FoldInterruptedError).detail).toMatch(/^DERIVATION_DISPUTED:/u)
     expect(disputed.counts.runs).toBe(0)
 
     const attested = table(env, sandbox, policy, [right])
-    expect(value(await sandbox.invoke(call(env, attested.t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, attested.t, { req })))).toEqual({ out: { sum: 42 } })
     expect(attested.t.executes).toBe(false)
     sandbox.dispose()
   })
@@ -321,11 +313,11 @@ describe('chronolog:derive', () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()
     const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
-    const lie = await claim(env, { sum: 1000, opened: 'function' }, { b: 40 }, ALICE)
+    const lie = await claim(env, { sum: 1000 }, { b: 40 }, ALICE)
     const overturns: unknown[] = []
     const s1 = counting(sandbox)
     const t = new DerivationTable({ cas: env.cas, sandbox: s1, allowed: new Set([env.fn]), policy: { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims: () => [lie], onOverturn: o => { overturns.push(o) } })
-    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 1000, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 1000 } })
     expect(t.hasClaimed).toBe(true)
     const r = await t.verifyClaimed()
     expect(r.verified).toBe(0)
@@ -333,9 +325,9 @@ describe('chronolog:derive', () => {
     expect(overturns).toHaveLength(1)
     expect(t.hasClaimed).toBe(false)
     expect(t.known(req)?.basis).toBe('executed')
-    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42, opened: 'function' } })
+    expect(value(await sandbox.invoke(call(env, t, { req })))).toEqual({ out: { sum: 42 } })
 
-    const honest = await claim(env, { sum: 42, opened: 'function' }, { b: 40 }, ALICE)
+    const honest = await claim(env, { sum: 42 }, { b: 40 }, ALICE)
     const t2 = new DerivationTable({ cas: env.cas, sandbox: counting(sandbox), allowed: new Set([env.fn]), policy: { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, claims: () => [honest] })
     await sandbox.invoke(call(env, t2, { req }))
     expect((await t2.verifyClaimed()).verified).toBe(1)
@@ -414,9 +406,8 @@ async function logSetup(queriesLog: boolean) {
   const env = await setup()
   const host = `cas:sha256-${await env.cas.put(utf8(LOG_HOST), [], 'public')}`
   const prices = `cas:sha256-${await env.cas.put(utf8(PRICES), [], 'public')}`
-  const fn = await putMachineDescriptor(env.cas, {
-    format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator: await readDescriptorEmulator(env),
-    builtin: MACHINE_BUILTIN_ID, host: { module: host, imports: {} }, maxRamBytes: 1 << 20, maxFuel: 1_000_000,
+  const fn = await putHostDescriptor(env.cas, {
+    format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE, host: { module: host, imports: {} }, maxFuel: 1_000_000,
     ...(queriesLog ? { queriesLog: true as const } : {}),
   })
   const at = (topics: Record<string, JsonValue>, derive: DerivationTable, req: JsonValue): ReducerInvocationInput => ({
@@ -426,11 +417,6 @@ async function logSetup(queriesLog: boolean) {
     topicBindings: { prices: { module: 'app/prices', export: 'default' } },
   })
   return { env: { ...env, fn }, at }
-}
-
-async function readDescriptorEmulator(env: Env): Promise<string> {
-  const { readMachineDescriptor } = await import('./machine-derivation.js')
-  return (await readMachineDescriptor(env.cas, env.fn)).emulator
 }
 
 describe('chronolog:derive reading the log', () => {

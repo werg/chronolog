@@ -1151,9 +1151,9 @@ export interface OpenLogApplicationOptions {
   /** When true, bypass all registered jets and execute canonical WebAssembly modules directly. */
   readonly auditMode?: boolean
   /**
-   * The device's heavy builtins (`chronolog:sqlite`, `chronolog:machine`), loaded when a program
+   * The device's heavy builtins (`chronolog:sqlite`), loaded when a program
    * first needs one or a hint asks (docs/PERFORMANCE.md, "Lazy builtins"). Default: the given
-   * sandbox's runtime, else `createBuiltinRuntime({ providers: [machineProvider()] })`.
+   * sandbox's runtime, else `createBuiltinRuntime()`.
    * One runtime may serve every session of a page's worker.
    */
   readonly builtins?: BuiltinRuntime
@@ -1543,8 +1543,8 @@ export class LogApplicationSession {
   #hints: LogBuiltinHints | null = null
   /**
    * The heavy builtins this session's programs load on demand, with their load state and progress
-   * (`state()`, `progress('chronolog:machine')`, `subscribe()`): "Loading the Linux machine (34 of
-   * 52 MB)" instead of a page that looks frozen.
+   * (`state()`, `progress('chronolog:sqlite')`, `subscribe()`): "Loading SQLite (1 of 2 MB)"
+   * instead of a page that looks frozen.
    */
   builtins!: BuiltinRuntime
   readonly #changeListeners = new Set<(change: LogChange) => void>()
@@ -1896,14 +1896,13 @@ export class LogApplicationSession {
     if (options.peers !== undefined) import('./log-peer-mesh.js').catch(() => undefined)
     // Loaded on open: the package's passive entries never pull in the reducer runtime.
     // bench/checks/page-size.check.ts counts these (`ON_OPEN`)
-    const [, , { LogBuiltinHints: Hints }, { machineProvider }] = await Promise.all([
+    const [, , { LogBuiltinHints: Hints }] = await Promise.all([
       import('@chronolog/materializer/reducer-host-local'),
       Promise.all([preloadMLDSA65(), preloadStateTree()]),
       import('./log-builtin-hints.js'),
-      import('./machine-provider.js'),
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
-      createBuiltinRuntime({ providers: [machineProvider()] })
+      createBuiltinRuntime()
     const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
     // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
     const reducerHost = options.reducerHost ?? defaultReducerHost()
@@ -1966,7 +1965,6 @@ export class LogApplicationSession {
     if (options.host != null && session.authority?.latest().registers.wrapKeys.has(session.identity.id) !== true) void import('./log-entrance.js').catch(() => undefined)
     hints = app.#hints = new Hints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
-      ...(derive !== undefined ? { derive } : {}),
       ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
     })
     await hints.open()
@@ -2611,7 +2609,6 @@ export class LogApplicationSession {
       if (early !== null) this.#operations.delete(early)
       throw error
     }
-    this.#hints?.authored([first, ...rest])
     const record = recordOf(authored.entry), id = authored.entry.request!.id
     this.#operations.set(id, record)
     // Kept by its request's id, its fact's, and those of its commands, which programs see (`tx.opId`)
@@ -6449,7 +6446,6 @@ export class LogApplicationSession {
       this.#checkSoon()
       this.#silentSinceMs = null
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
-      this.#hints?.afterSync()
       answered = true
       await this.#chooseHosts()
       if (await this.#hosts?.served() === true) this.#atOtherHost()

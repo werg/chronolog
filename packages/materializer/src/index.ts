@@ -2,12 +2,11 @@ export * from './std-modules.js'
 export * from './quickjs-sandbox.js'
 export { programOf, programStart, type ProgramStart } from './program-start.js'
 export * from './builtin-runtime.js'
-export * from './machine-bridge.js'
 export {
   detectHostJetAbi, getDefaultJetRegistry, JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, setDefaultJetRegistry,
   type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryDiagnostics, type JetRegistryOptions, type QuarantinedJetInfo,
 } from '@chronolog/kernel'
-export * from './machine-derivation.js'
+export * from './host-descriptor.js'
 export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export * from './wasi-proc-v3.js'
 export { describeWasiProcV3Writes } from './wasi-proc-v3-writes.js'

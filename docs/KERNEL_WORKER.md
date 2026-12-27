@@ -67,7 +67,7 @@ A worker runs one call at a time, so the host keeps a small **pool** (`WorkerRed
   `own` too, ahead of peers' `ingest` work; the order work is scheduled in never changes a result. It is scheduling only: stripped before posting, never part of a
   memo key, the VM image key, a result or anything hashed.
 - **Nested runs never queue**: a run its caller is suspended on (a `derive` host read's derivation
-  run or machine run, a job's `topicQuery`) carries the caller's priority and `nested`
+  run, a job's `topicQuery`) carries the caller's priority and `nested`
   (`DeriveScheduling`, through `DeriveHost.resolve`, `DerivationJobEnv` and
   `ReducerInvocationInput.nested`). It takes a free worker, else a worker started for it (served
   before any queued call), else the in-process endpoint; never a place behind other work.
@@ -82,7 +82,7 @@ A worker runs one call at a time, so the host keeps a small **pool** (`WorkerRed
   in-process endpoint (on a phone: the one worker boots Linux, the user's write still folds). One
   that queued while a worker was busy for less than `spareAfterMs` moves there once that worker
   turns long (a timer at its call's start plus `spareAfterMs`).
-- **Bounded waiting for `long` (aging)**: a `long` call is a Linux command, a machine derivation
+- **Bounded waiting for `long` (aging)**: a `long` call is a Linux command, a derivation
   or a build the user started, so it must not starve while the user types or peers sync. A queued
   call's rank rises with its wait: one priority level per half of `agingMs` (`LONG_AGING_MS`, 2 s,
   tunable per host), so `verify` ranks with `ingest` after 1 s and `long` after 2 s; it never
@@ -149,8 +149,7 @@ Worker to session:
 
 - `get { rid, cid, keys }`: CAS keys the worker's cache misses (a fault, or its read-ahead).
 - `read { rid, id, read: { kind, payload } }`: a host read of call `id` (below).
-- `use { sid, builtin, logId }`: sandbox `sid` used a builtin (`chronolog:machine`,
-  `chronolog:sqlite`) on `logId` for the first time on this worker; the host calls the session
+- `use { sid, builtin, logId }`: sandbox `sid` used a builtin (`chronolog:sqlite`) on `logId` for the first time on this worker; the host calls the session
   runtime's `noteUse(builtin, logId)` (the runtime of the sandbox's `QuickJsSandboxOptions.builtins`),
   which its prefetch hints read. Fire-and-forget, no reply.
 - `done { id, value | error, puts, durable?, reads, perf }`: the result, every node the call
@@ -187,7 +186,7 @@ in `reducer-worker.ts`):
 | `derive` | `{ request }` | `input.derive.resolve(request, view)`, then `input.derive.answer(request, view, input.tx?.factId)`, with `view` = `{ topics, topicBindings, imports }` |
 | `topicState` | `{ name }` | the state of the topic, loaded from storage when it is still there |
 | `topicQuery` | `{ topic, query }` | a job's `queryTopic(topic, query)` (`chronolog_proc.log_query` of a descriptor with `queriesLog`) |
-| `builtin` | `{ builtin: 'chronolog:machine' }` | `builtins.load(builtin, { logId })` on the session sandbox's runtime, answered `{ builtinId }` |
+| `builtin` | `{ builtin: 'chronolog:sqlite' }` | loads the builtin through the session sandbox's runtime and posts the worker its module before answering |
 
 - `derive`: the proxy's `answer` reads the call's answers; a miss ends the attempt with the
   sandbox's existing `DerivationPendingError`, whose retry calls the proxy's async `resolve`, which
@@ -198,10 +197,6 @@ in `reducer-worker.ts`):
 - A read the session cannot answer ends the call; the program never learns of it. The error
   crosses as a `WireError`, and the host rethrows the session's own error object (a
   `FoldInterruptedError` stays one).
-- `builtin`: a worker sandbox whose session sandbox has a `chronolog:machine` provider
-  (`WireSandboxOptions.machine`) gets a provider of its own that asks the session, so the first
-  import of the machine loads it through the session's runtime: its state and load progress
-  (`fetching`, `ready`) show where the application looks. It is asked under the running call's id.
 - Each handler says from its `HostReadContext` (`{ input?, job?, builtins? }`) whether a call
   offers it (`offered`) and answers it (`serve`).
 - Only the final attempt's meter and result are reported, so outcome, state and fuel equal the
@@ -355,8 +350,7 @@ and worker start (`preloadMLDSA65`). Authority hook bodies (inline in `authority
 256 KiB) compile asynchronously before the authority fold takes the facts that bind them
 (`prepareAuthorityHooks`: a session's ingest and local authoring, the service's submit and stored
 facts, recovery); only a body that stands for its ref is compiled, since the
-cache is keyed by ref. A reducer call that reaches a large module it has not compiled (a machine
-emulator at `open`, a `chronolog:wasm` module or a pure-WASM reducer) throws
+cache is keyed by ref. A reducer call that reaches a large module it has not compiled (a `chronolog:wasm` module or a pure-WASM reducer) throws
 `PendingWasmCompileError`. The program cannot catch it (it latches like a missing node). The
 sandbox compiles the module asynchronously and runs the call again from the start (`vm.compile-restart`,
 `MAX_COMPILES_PER_INVOCATION`, 16 per call; past it the module compiles synchronously, counted as

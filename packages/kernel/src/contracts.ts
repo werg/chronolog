@@ -11,7 +11,6 @@ export type ExecutionProfileId =
   | 'wasi-cas-v1'
   | 'wasi-proc-v3'
   | 'datalog-v1'
-  | 'riscv-linux-v1'
   /** A finality verifier program (docs/SOVEREIGN_DOMAINS.md §3): pinned wasm, float-free, zero-import, fuel- and memory-bounded. */
   | 'finality-verifier-v1'
 
@@ -45,7 +44,7 @@ export interface DurableContinuation {
   readonly expectedCheckpointRoot: string
   readonly inputCursor: number
   readonly consumedStepId: string
-  readonly kind: 'cooperative' | 'transformed-wasm' | 'interpreter' | 'machine-snapshot'
+  readonly kind: 'cooperative' | 'transformed-wasm' | 'interpreter'
   readonly wakeAtMs?: number
   readonly wakeAtVirtualTime?: bigint
 }

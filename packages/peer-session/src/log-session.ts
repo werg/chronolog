@@ -1052,7 +1052,7 @@ export class LogSession {
   #derivations: DerivationModule | null = null
 
   // The first missing execution result can bring its siblings with it. Bound this
-  // index to recent public evidence and never traverse machine-memory trees.
+  // index to recent public evidence and never traverse process-memory trees.
   readonly #claimGroups = new Map<string, readonly string[]>()
 
   /** `sealed`: of a private `domain`, where claimers say that copies lie. */
