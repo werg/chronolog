@@ -1,17 +1,22 @@
 //! `fixtures <directory>`: proves the cases of `CASES` as public runs and as hidden ones, checks each proof, and writes it with what a checker is given. The one command that makes them again is
 //! `node tools/make-wasm-native-proofs.ts`.
+//!
+//! And `private-balance-last-slice`, which nobody may take for a run: a proof that is right, by somebody who enlarged the balance in the middle of the program.
 
 use std::path::Path;
 
 use chronolog_run_statement as statement;
-use chronolog_wasi_proof_core::request;
-use chronolog_wasm_native::stated::{self, Question};
+use chronolog_wasi_proof_core::{request, statement::Invocation};
+use chronolog_wasm_native::{
+    slices::{self, FULL, Kept, Slice},
+    stated::{self, Question},
+};
 use chronolog_wasm_native_checker::{
     By, holds, program,
     wire::{self, With},
 };
 use rand::rng;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Each kind once by the small program, and the larger one as the answer to a derivation: a proof has more than 1 MB.
 const CASES: [(&str, &[&str]); 2] = [
@@ -90,5 +95,116 @@ fn main() {
                 .unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
             write(kind, With::Names, proof, start);
         }
+        if name == "private-balance" {
+            last_slice(
+                || {
+                    request::read(&input.to_string(), &fixtures)
+                        .expect("a request")
+                        .0
+                },
+                &module,
+                &Path::new(&out).join("private-balance-last-slice"),
+            );
+        }
     }
+}
+
+/// What the balance is to become. The case takes 30 from 100.
+const MORE: u64 = 1_000_000;
+
+/// The last slice of a job that nobody ran: the program stops when it has seen that there is enough and has named the old balance, the new one is made larger in its memory, and it goes on from there.
+fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
+    let start = std::time::Instant::now();
+    let program = slices::program(module).expect("a program that can stop");
+    // Whoever changes a memory at random may well make a program that never ends
+    let go = |from: Option<&Kept>, quantum| {
+        let slice = Slice {
+            from,
+            quantum,
+            salt: [3; 32],
+        };
+        let (_, _, came, next) = slices::run(&program, module, asked(), &slice, 1 << 21).ok()?;
+        Some((came, next))
+    };
+    let said = |out: &[u8]| serde_json::from_slice(out).unwrap_or(Value::Null);
+    let honest = said(&go(None, FULL).expect("a run").0.stdout);
+    let mut kept = go(None, 400).expect("a slice").1;
+    let from = loop {
+        let now = kept.expect("a stop where the balance lies in memory");
+        let lies = |changed: &Kept| {
+            let Some((came, None)) = go(Some(changed), FULL) else {
+                return false;
+            };
+            let lie = said(&came.stdout);
+            lie["was"] == honest["was"]
+                && lie["says"] == honest["says"]
+                && lie["is"] != honest["is"]
+        };
+        if let Some(changed) = enlarged(&now).into_iter().find(lies) {
+            break changed;
+        }
+        kept = go(Some(&now), 400).expect("a slice").1;
+    };
+    println!(
+        "a balance of {MORE} after {} slices and {} fuel",
+        from.slices, from.fuel
+    );
+    let slice = Slice {
+        from: Some(&from),
+        quantum: FULL,
+        salt: [3; 32],
+    };
+    let (told, next) = slices::prove(
+        &program,
+        module,
+        asked(),
+        &slice,
+        MOST_STEPS,
+        // A state is hashed at both ends, so a slice is larger than the runs above, and a shard of all words that these may have would take a few GB
+        1 << 25,
+        rng(),
+    )
+    .expect("a proof");
+    assert!(next.is_none());
+    stated::verify(&program, &told.proof).expect("as a slice it holds");
+    let bytes = wire::write(With::Names, &told.proof.shards);
+    assert!(
+        !holds(&bytes, &told.proof.run, By::Module(module)),
+        "a slice as a run"
+    );
+    let came = &told.came;
+    let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).expect("text");
+    let shown = json!({
+        "from": hex(&from.name()), "quantum": told.quantum, "outcome": hex(&came.outcome),
+        "stdout": text(&came.stdout), "stderr": text(&came.stderr), "fuel": came.fuel, "instructions": came.instructions,
+    });
+    std::fs::create_dir_all(dir).expect("a directory");
+    std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
+    std::fs::write(dir.join("run.bin"), told.proof.run).expect("written");
+    std::fs::write(dir.join("slice.json"), format!("{shown:#}\n")).expect("written");
+    println!(
+        "private-balance last slice: {} bytes, {:?}",
+        bytes.len(),
+        start.elapsed()
+    );
+}
+/// This state with the new balance changed, wherever it could lie.
+fn enlarged(of: &Kept) -> Vec<Kept> {
+    let mut all = vec![];
+    for (number, page) in &of.memory {
+        for (at, _) in page
+            .windows(8)
+            .enumerate()
+            .filter(|(_, w)| **w == 70u64.to_le_bytes())
+        {
+            let mut changed = of.clone();
+            let page = changed.memory.get_mut(number).expect("the page");
+            page[at..at + 8].copy_from_slice(&MORE.to_le_bytes());
+            all.push(changed);
+        }
+    }
+    all
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
