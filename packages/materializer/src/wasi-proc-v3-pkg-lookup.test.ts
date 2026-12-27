@@ -2,6 +2,7 @@ import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { CAS_BLOB_CHUNK_BYTES, casRef, ContentAddressedStore, MemoryBytesStore, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
+import { prefetchStartFiles } from './wasi-proc-v3-vfs.js'
 import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 // A lookup in a mounted package loads what the lookup needs (docs/WASI_PROCESSES.md): CPython
@@ -178,5 +179,25 @@ describe('wasi-proc-v3: a lookup in a mounted package', () => {
       expect(at.brought).toBe(all)
       expect(at.said.output).toEqual(warm.said.output)
     }
+
+    // Brought before the run, in three requests, the run asks for nothing: only by the package whose program it is
+    const full = new ContentAddressedStore({ store: new MemoryBytesStore() }), lib = await putTreeDag(full, files, 'public')
+    const tool = await putPackageDag(full, { runtime: 'wasi-proc-v3', files: { 'bin/tool.wasm': reads(listed.map(of)), 'start-files': utf8(list) }, tool: { bin: { tool: 'bin/tool.wasm' }, libRoot: lib.ref } })
+    const stranger = await putPackageDag(full, { runtime: 'wasi-proc-v3', files: { 'start-files': utf8('m1.py') }, tool: { libRoot: lib.ref } })
+    const here = new ContentAddressedStore({ store: new MemoryBytesStore() }), asked: number[] = []
+    const bring = async (hashes: readonly string[]) => {
+      asked.push(hashes.length)
+      for (const hash of hashes) { const node = (await full.get(hash, 'public'))!; await here.put(node.bytes, node.links, 'public') }
+    }
+    here.markPartial()
+    await bring([tool.hash, stranger.hash, ...await full.reachable([tool.manifest.files['bin/tool.wasm']!.slice(-64)])])
+    for (let again = 0; again < 2; again++) await prefetchStartFiles(here, tool.ref, [stranger.ref, tool.ref], bring)
+    expect(asked.slice(1)).toEqual([2, start.length, 3])
+    clearPureWasiProcV3Memo()
+    const ran = await executeWasiProcV3({
+      cas: here, partition: 'public', inputs: {}, context: {}, fetchMissing: async () => { throw new Error('asked for more') },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: tool.ref, packages: { tool: tool.ref }, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 },
+    })
+    expect(ran.output).toMatchObject({ stdout: 'module03cccccccc', exitCode: 0 })
   })
 })

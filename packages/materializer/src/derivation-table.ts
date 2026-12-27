@@ -15,13 +15,13 @@ import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type Deriv
 export { runDerivationJob }
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
-import { prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
+import { prefetchStartFiles, prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { BuildsAhead, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
 import type { WasiRunLane } from './wasi-run-lane.js'
 export {
   BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim,
 } from './program-builds.js'
-export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
+export { prefetchStartFiles, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export { readWasiProcV3Descriptor, wasiProcV3Needs, wasiProcV3Packages } from './wasi-proc-v3.js'
 export type { MissingContent } from './derivation-job.js'
 export { clearWarmContinuationInstances, continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
@@ -1164,8 +1164,10 @@ export class DerivationTable implements DeriveHost {
       const record = (v: JsonValue | undefined): Readonly<Record<string, JsonValue>> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Readonly<Record<string, JsonValue>> : {}
       const given = record(record(request.inputs).packages)
       const refs = [...Object.values(await wasiProcV3Packages(cas, d, readPart)), ...Object.values(given)]
-      const want = await unheld(refs.filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref)).map(parseCasRef))
+      const mounted = refs.filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref)), want = await unheld(mounted.map(parseCasRef))
       if (want.length > 0) await fetch(want, { links: false })
+      // A process that goes on has read what a start reads
+      if (typeof record(record(request.inputs).quantum).checkpointRoot !== 'string') await prefetchStartFiles(cas, d.program, mounted, fetch, readPart)
     }
     // Private drive/file/checkpoint hashes live in sealed private CAS only — never ask the public host for them.
     if (partition !== 'public') {

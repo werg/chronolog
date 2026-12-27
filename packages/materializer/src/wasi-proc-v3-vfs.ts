@@ -827,6 +827,37 @@ function fileIndex(entries: Readonly<Record<string, string>>, prefix = '', dir?:
 const packageIndexes = new Map<string, FileIndex>()
 const libraryIndexes = new Map<string, FileIndex>()
 const startLists = new Map<string, ReadonlySet<string>>()
+/** The content of the library's files that the list `bytes` names. */
+function startContents(bytes: Uint8Array, contentOf: (path: string) => string | undefined): Set<string> {
+  return new Set(new TextDecoder().decode(bytes).split('\n', MAX_START_FILES).flatMap(path => contentOf(path) ?? []))
+}
+
+/**
+ * Bring what `program` reads of its package's library when it starts, if one of `packages` has it as a program of its own and says so
+ * (`START_FILES`): in at most three requests, before the run asks for it.
+ */
+export async function prefetchStartFiles(
+  cas: ContentAddressedStore, program: string, packages: Iterable<string>,
+  fetch: (hashes: readonly string[], options: { readonly links: false }) => Promise<unknown>, partition: CasPartition | 'any' = 'public',
+): Promise<void> {
+  const bring = async (hashes: Iterable<string>) => {
+    const all = [...hashes], held = await cas.getMany(all, partition), lacking = all.filter((_, i) => held[i] === null)
+    if (lacking.length > 0) await fetch(lacking, { links: false })
+    return cas.getMany(all, partition)
+  }
+  const refs = [...new Set(packages)], nodes = await cas.getMany(refs.map(parseCasRef), partition)
+  for (const [i, node] of nodes.entries()) {
+    const pkg = node === null ? null : packageNodeOf(node), lib = pkg?.tool?.libRoot
+    if (lib === undefined || !Object.hasOwn(pkg!.files, START_FILES)) continue
+    if (refs[i] !== program && ![...Object.values(pkg!.files), ...Object.values(pkg!.tool?.continuation ?? {})].includes(program)) continue
+    const [tree, list] = await bring([parseCasRef(lib), parseCasRef(pkg!.files[START_FILES]!)])
+    if (!tree || !list || list.links.length > 0) return
+    const { entries } = treeNodeOf(tree)
+    const files = await bring(startContents(list.bytes, path => Object.hasOwn(entries, path) ? parseCasRef(entries[path]!) : undefined))
+    await bring(new Set(files.flatMap(file => file?.links ?? [])))
+    return
+  }
+}
 const NO_FILES: ReadonlySet<string> = new Set()
 const MAX_INDEXES = 128
 const blobSizes = new Map<string, number>()
@@ -1031,14 +1062,7 @@ export class PackageMounts {
   #startOf(idx: PackageMount): ReadonlySet<string> {
     const { lib, start, library } = idx, list = start === undefined || library === undefined ? null : this.#cas.getSyncView(start, this.#partition)
     if (list === null || list.links.length > 0) return NO_FILES
-    return kept(startLists, MAX_INDEXES, `${lib!}/${start!}`, () => {
-      const files = new Set<string>()
-      for (const path of new TextDecoder().decode(list.bytes).split('\n', MAX_START_FILES)) {
-        const hash = library!.files.get('/lib/' + path)
-        if (hash !== undefined) files.add(hash)
-      }
-      return files
-    })
+    return kept(startLists, MAX_INDEXES, `${lib!}/${start!}`, () => startContents(list.bytes, path => library!.files.get('/lib/' + path)))
   }
 
   /** `missing`, of the library's file `hash`, is not held: the files of a start come together, first what each begins with and then the rest of them. */
