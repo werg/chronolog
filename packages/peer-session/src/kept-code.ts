@@ -22,7 +22,7 @@ export interface KeptLaw {
 }
 
 /** What `kept-code` has to see of the checker's run. Its proof shows none of it. */
-export const KEPT_CODE_READS = ['program', 'args', 'environment', 'grants', 'outcome', 'reads'] as const
+export const KEPT_CODE_READS = ['program', 'args', 'environment', 'grants', 'outcome', 'reads', 'given'] as const
 
 /** The bytes as a `Wasm.File.File`, 256 of them in each number. */
 export function fileTerm(bytes: Uint8Array): string {
@@ -33,7 +33,7 @@ export function fileTerm(bytes: Uint8Array): string {
   }
   return `${pieces.join('(')}"std.List.Defs.[]"${')'.repeat(Math.max(pieces.length - 1, 0))}`
 }
-/** The arguments of the checker's run. The proof is its input. Nothing else may be given to it: no variables, no files. */
+/** The arguments of the checker's run. The proof is its input. Nothing else may be given to it: no variables, no files, no other proofs. */
 export const lawCheckerArgs = (law: KeptLaw, program: Uint8Array): readonly string[] =>
   ['antt-core', '--proves', law.statement.replace('{file}', () => fileTerm(program)), 'submission.a']
 

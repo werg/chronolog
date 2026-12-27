@@ -68,6 +68,7 @@ const axioms = [
 - A path begins with `input` or `output` (what the program read and printed, as JSON) or another field of the run that is opened to `run-axioms`, such as `reads`. `'*'` is all there are.
   Numbers are whole, or whole numbers written in a text.
 - An axiom about something that isn't there doesn't hold. Neither does one that nobody knows, or an empty list. The program exits with 1 then, and there is no answer to prove.
+- The run has to show that it took no other proofs (`given`), or there is no answer (`run-axioms:given`).
 - The output's `says` is shown to everybody. The hidden program puts there what may be known.
 - **It is a rule for each run, and no proof about the program.** That it would keep the axioms on an input that nobody tried isn't said. A log that takes only steps with such a proof needs no more: whatever the program
   is, the log's state has kept them at every step.
@@ -78,8 +79,9 @@ const axioms = [
 `{"state":…, "asks":…}` and prints `{"state":…, "says":…}`. Each step is `advance { proof, says? }`, the proof of `run-axioms`. The log takes it if it holds and is for this topic, the
 axioms are the topic's, the state before is the log's, and **the code is the topic's code**. Axioms may speak of `words`, the public words of the command, and of `author` too.
 
-`code` is a commitment to everything that a run is given besides its input: program, arguments, environment, grants, limits, and what it read of the drive. The program alone would say little: an interpreter A run that took other proofs (`given`) has no code: its proof shows that there are such proofs, not that the program had one in its hands, so on one input it could say two things (`run-axioms:code`).
-with another script is another program. So the state is what one hidden program makes of the owner's commands, one after the other, and each time the axioms held.
+`code` is a commitment to everything that a run is given besides its input: program, arguments, environment, grants, limits, and what it read of the drive. The program alone would say little: an interpreter
+with another script is another program. A run that took other proofs (`given`) has no code: its proof shows that there are such proofs, not that the program had one in its hands, so on one input it could say two things
+(`run-axioms:code`). So the state is what one hidden program makes of the owner's commands, one after the other, and each time the axioms held.
 
 The hidden run is proved on the reference image, since a jet's image names its program. That costs about 250 to 300 cycles for each byte of the hidden module and 25 for each unit of its fuel, so it is for small programs as yet.
 `run-axioms` itself is public and may be proved on a jet. No proof of either has been made and measured yet.
@@ -114,6 +116,6 @@ be brought again.
   that is a WASI command. The program itself can't call WASI.
 - **What stays visible:** which law it is, and that some program was proved to keep it.
 - **It is proved once for a program,** not at each step. Afterwards a topic goes on as it did, with the same `code`.
-- The checker's run may have had nothing but its arguments and its input: no other variables, and no files.
+- The checker's run may have had nothing but its arguments and its input: no other variables, no files, and no other proofs.
 - The checkers are those of Chronolog Rattle, as commands (`antt/image/command.sh`). A law names a checker by the module that runs, so one that throws or catches would have to be named by what Chronolog lowers it to. `rust/core/kept-code/src/link.rs` has to make the same bytes as `link` of `@chronolog/proof-checker`, and
   `rust/core/kept-code/tests/linked.json` holds it to that.

@@ -40,7 +40,7 @@ const sha256: Sha256Hex = bytes => bytesToHex(sha256Sync(bytes))
 
 /** A hidden run as `run-axioms` and `kept-code` read it. */
 export interface RunToRead {
-  /** The run with the fields that these programs have to see (`handOverRun`): `RUN_AXIOMS_READS`, or what the axioms are about and `outcome`. */
+  /** The run with the fields that these programs have to see (`handOverRun`): `RUN_AXIOMS_READS`, or what the axioms are about, `outcome` and `given`. */
   readonly shown: Uint8Array
   /** What its proof shows. */
   readonly journal: Uint8Array

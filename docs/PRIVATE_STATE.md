@@ -83,15 +83,17 @@ import { readRootFollows, rootFollowsInput, rootFollowsRows } from '@chronolog/p
 const { rows: [from] } = await app.show(domain, rootFollowsRows(topic))   // `to`: the same, later
 const { program } = await app.showBinding(topic)
 const stdin = rootFollowsInput({ log, topic, named: false, program, from, to, history })
-// Whoever checks the proof. `reducer`: the module of `chronolog/private-state` that they go by
-const { from, to, rules, steps } = readRootFollows(opened, { reducer })
+// Whoever checks the proof. `reducer`: the module of `chronolog/private-state` that they go by. `image`: what the steps were proved by, null for the reference guest
+const { log, from, to, topic, rules, steps } = readRootFollows(opened, { reducer, image: null })
 ```
 
 - **The rules are the log's own.** They are read from the binding that both roots name, so nobody can show a history by other rules. That the topic had them all the time between isn't said, and doesn't matter: each step was proved by them.
+- **Whoever reads it has to compare the rest:** `log`, `from` and `to` with roots that the log's signers signed, the `topic`, and `rules.program` with `code` and `axioms` with the rules that they mean. Whoever binds a topic picks
+  all of these. `readRootFollows` compares the reducer and the images alone, and takes no image that wasn't named: one of somebody's own could have proved any step.
 - `named: false` keeps the topic's name hidden, and its commitments are never shown.
 - **The signers are still needed for this:** that these are roots of the log at all, which one is the newest, and that a step was asked for by its author. The proof has the author's id (`words`) and not their signature.
 - **It is about one topic.** Of the rest of the root it says nothing. Topics whose reducer is JavaScript, or that go by their members' word, have no such proof.
-- `laws` of the binding aren't looked at. If there are any, the reader asks for their proofs (`kept-code`) too.
+- `laws` of the binding aren't looked at. If there are any, `rules` has them with their `keeper`, and the reader asks for their proofs (`kept-code`) too.
 
 ## Without a proof
 

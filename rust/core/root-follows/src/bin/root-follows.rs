@@ -167,9 +167,10 @@ fn follows(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
         .and_then(Json::as_int)
         .zip(hash(&said, "words"))
         .ok_or(of)?;
-    let kept = ["program", "image", "code", "axioms"]
+    // The history went by the first four. The laws are said as they are bound: nobody looked at them, and whoever reads this has to know that there are some
+    let kept = ["program", "image", "code", "axioms", "laws", "keeper"]
         .iter()
-        .filter_map(|name| Some((String::from(*name), rules.get(name)?.clone())))
+        .filter_map(|name| Some((String::from(*name), config.get(name)?.clone())))
         .collect();
     let string = |s: String| Json::Str(s);
     let out = vec![

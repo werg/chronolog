@@ -4,10 +4,10 @@
  */
 import { concatBytes, hexToBytes, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor, shownPart, type ShownRow, type ShownRows } from '@chronolog/kernel'
-import type { JsonValue } from '@chronolog/protocol'
 import type { OpenFields } from '../../materializer/src/wasi-process-proof.js'
 import { number, type RunToRead, runToRead, value } from './run-axioms.js'
 import { saidBy } from './said-by.js'
+import type { PrivateRules } from './private-history.js'
 import { PRIVATE_HISTORY_REF, ROOT_FOLLOWS_REF } from './sealed-programs.generated.js'
 
 const ANSWER = 'chronolog-root-follows/v1'
@@ -46,10 +46,10 @@ export interface RootFollows {
   readonly topic: string | null
   /** The module that the log runs for the topic. What the rules mean there, it decides. */
   readonly reducer: string
-  /** From the binding's config, which both roots name. */
-  readonly rules: { readonly program: string; readonly image?: string; readonly code?: string; readonly axioms?: JsonValue }
+  /** From the binding's config, which both roots name. Whether the program keeps the `laws` nobody looked at here (`readKeptCode`). */
+  readonly rules: PrivateRules
   readonly history: string
-  /** The image that the history was proved by, if not by the reference guest: somebody else's could have proved anything. */
+  /** The image that the proof of the history was made by, if not by the reference guest: somebody else's could have proved anything. */
   readonly own: string | null
   readonly steps: number
   /** Who took which step with which public words (`privateHistoryWords`). */
@@ -57,13 +57,16 @@ export interface RootFollows {
 }
 
 /**
- * What `root-follows` said in a sealed run, from the fields that its proof opens. Throws if another program said it, if it refused, if the log runs another `reducer` than expected,
- * or if the history was proved by an image other than `own`.
+ * What `root-follows` said in a sealed run, from the fields that its proof opens. Throws if another program said it, if it refused, if the log runs another `reducer` than expected, if
+ * the steps were proved by another `image` than that (null: the reference guest), or their history by another than `own`. Somebody's own image could have proved anything.
+ *
+ * The rest is the caller's to compare, and says nothing until they do: `log`, `from` and `to` with roots that the log's signers signed, `topic`, and of `rules` the `program` with its
+ * `code` and `axioms`. Whoever binds a topic picks these. If there are `laws`, each needs a proof of its own that `rules.code` keeps it.
  */
-export function readRootFollows(open: OpenFields, expect: { readonly reducer: string; readonly own?: string }): RootFollows {
+export function readRootFollows(open: OpenFields, expect: { readonly reducer: string; readonly image: string | null; readonly own?: string }): RootFollows {
   const no = (code: string): never => { throw new Error(`ROOT_FOLLOWS_${code}`) }
   const said = saidBy(open, { program: [ROOT_FOLLOWS_REF] }, no) as unknown as RootFollows
   if (said.format !== ANSWER || said.history !== PRIVATE_HISTORY_REF) return no('PROGRAM')
-  if (said.own !== (expect.own ?? null)) return no('IMAGE')
+  if (said.own !== (expect.own ?? null) || (said.rules.image ?? null) !== expect.image) return no('IMAGE')
   return said.reducer === expect.reducer ? said : no('REDUCER')
 }

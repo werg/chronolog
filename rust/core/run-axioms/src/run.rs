@@ -54,7 +54,7 @@ impl<'a> SealedRun<'a> {
     /// What the log knows of the code. Two runs of one code on one input have the same output. So there is none of a run that took other proofs (`given`): its own proof
     /// shows that there are such proofs, and not that the program had one in its hands.
     pub fn code(&self, key: &Hash) -> Option<Hash> {
-        if self.field(Field::Given) != Some(&[]) {
+        if !self.alone() {
             return None;
         }
         let mut all = Vec::new();
@@ -64,5 +64,9 @@ impl<'a> SealedRun<'a> {
             all.extend_from_slice(value);
         }
         Some(commit(key, &all))
+    }
+    /// Whether it shows that it took no other proofs. Of one that did, its own proof doesn't show that they were what the program had.
+    pub fn alone(&self) -> bool {
+        self.field(Field::Given) == Some(&[])
     }
 }

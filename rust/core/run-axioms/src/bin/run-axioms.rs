@@ -51,6 +51,9 @@ fn answer(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
     let at = |field: &str, name: &str| values.iter().find(|(f, _)| *f == field).and_then(|(_, v)| v.get(name)).map(Json::canonical_string);
     let says = at("output", "says").unwrap_or_else(|| "null".into());
     if !of_topic {
+        if !run.alone() {
+            return Err("run-axioms:given");
+        }
         let run_is = hex(&run.name());
         return r.0.is_empty().then(|| format!("{{\"format\":\"chronolog-run-axioms/v1\",\"run\":\"{run_is}\",\"says\":{says}}}\n").into_bytes()).ok_or("run-axioms:input");
     }

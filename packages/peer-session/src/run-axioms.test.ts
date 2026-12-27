@@ -110,7 +110,7 @@ describe('a topic whose program and state nobody sees', () => {
 it('axioms are said of one run to whoever asks, without a topic', async () => {
   const t = await topicOf('run-axioms', {}), axioms: readonly RunAxiom[] = [['in', ['output', 'says'], ['yes', 'no']], ['same', ['limits', 'memory'], ['input', 'state']]]
   const hidden = await t.prove(asks(256 * 65536, null, 'yes'), { module: await t.put(obeys()), args: ['x'], opens: [] })
-  const run = hidden.read(['input', 'stdout', 'outcome', 'limits'])
+  const run = hidden.read(['input', 'stdout', 'outcome', 'limits', 'given'])
   const said = await t.prove(runAxiomsInput(run), { args: runAxiomsArgs(axioms) })
   expect(said.why).toBe(null)
   const opened = openedOf(said.read(['program', 'args', 'outcome', 'stdout']).shown)
@@ -120,5 +120,9 @@ it('axioms are said of one run to whoever asks, without a topic', async () => {
   expect(() => readRunAxioms({ ...opened, program: hexToBytes(PRIVATE_BALANCE_REF.slice(-64)) }, { axioms, run: hidden.run.stated.run })).toThrow('RUN_AXIOMS_PROGRAM')
   // Something that isn't of the run, and an axiom about what isn't opened
   expect((await t.prove(runAxiomsInput({ ...run, shown: run.shown.with(-1, run.shown.at(-1)! ^ 1) }), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:run')
-  expect((await t.prove(runAxiomsInput(hidden.read(['input', 'stdout', 'outcome'])), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:axiom')
+  expect((await t.prove(runAxiomsInput(hidden.read(['input', 'stdout', 'outcome', 'given'])), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:axiom')
+  // A run that took another proof, or that doesn't show whether it did
+  const took = await t.prove(asks(256 * 65536, null, 'yes'), { module: await t.put(obeys('', new Uint8Array(32).fill(9))), args: ['x'], opens: [] })
+  expect((await t.prove(runAxiomsInput(took.read(['input', 'stdout', 'outcome', 'limits', 'given'])), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:given')
+  expect((await t.prove(runAxiomsInput(hidden.read(['input', 'stdout', 'outcome', 'limits'])), { args: runAxiomsArgs(axioms) })).why).toBe('run-axioms:given')
 }, 60_000)

@@ -18,13 +18,13 @@ pub mod link;
 
 pub const FORMAT: &str = "chronolog-kept-code/v1";
 const GAP: &str = "{file}";
-/// Whether a run was given nothing but its arguments and its input: no variables, no programs or files, and nothing that it read. The checker's word is worth something only
+/// Whether a run was given nothing but its arguments and its input: no variables, no programs or files, nothing that it read, and no other proofs. The checker's word is worth something only
 /// then: a variable of its environment could change it. When it ran is its own affair.
 fn bare(run: &SealedRun) -> bool {
     let nothing = environment(0, "", "/mnt", &[("PWD", "/mnt")]).unwrap_or_default();
     // The time and the id come first, and the id ends with the first zero after the time
     let given = run.field(Field::Environment).and_then(|e| e.get(8..)).and_then(|e| e.get(e.iter().position(|b| *b == 0)?..));
-    given == nothing.get(8..) && [Field::Grants, Field::Reads].iter().all(|f| run.field(*f) == Some(&[]))
+    run.alone() && given == nothing.get(8..) && [Field::Grants, Field::Reads].iter().all(|f| run.field(*f) == Some(&[]))
 }
 
 /// The bytes as a number, little-endian, in decimal.

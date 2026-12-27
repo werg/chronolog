@@ -9,6 +9,7 @@ import { checkPrivateHistory } from './private-history.js'
 import { ANN, BEN, CHECKER, checkSealed, h, LOG, openedOf, topicOf } from './private-state-fixture.js'
 import { privateCode, type PrivateCodeValues } from './run-axioms.js'
 import { KEPT_CODE_REF, RUN_AXIOMS_REF } from './sealed-programs.generated.js'
+import { standInReceipt } from './sealed-stand-in.js'
 
 vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
@@ -17,11 +18,16 @@ const linked = JSON.parse(readFileSync(new URL('../../../rust/core/kept-code/tes
 }
 const [echo, long] = ['echo', 'a long one'].map(name => linked.cases.find(c => c.name === name && c.shell === 1)!).map(c => ({ program: hexToBytes(c.program), whole: hexToBytes(c.linked!) }))
 const shell = hexToBytes(linked.shells[1]!), codeKey = h(0xc0de)
-const checks = (yes: string) => binaryen.parseText(`(module
+const TAKEN = new Uint8Array(32).fill(9), escaped = (bytes: Uint8Array) => bytesToHex(bytes).replace(/../gu, '\\$&')
+/** With `takes` it also takes another proof. */
+const checks = (yes: string, takes = false) => binaryen.parseText(`(module
+  ${takes ? '(import "chronolog_proc" "zk_verify" (func $holds (param i32 i32 i32 i32 i32) (result i32)))' : ''}
   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (memory (export "memory") 1)
+  ${takes ? `(data (i32.const 61000) "${escaped(standInReceipt(TAKEN))}") (data (i32.const 62000) "${escaped(TAKEN)}")` : ''}
   (func (export "_start")
+    ${takes ? `(drop (call $holds (i32.const 61000) (i32.const ${standInReceipt(TAKEN).length}) (i32.const 62000) (i32.const ${TAKEN.length}) (i32.const 0)))` : ''}
     (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 100)) (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
     (call $exit (i32.ne (i32.load8_u (i32.const 64)) (i32.const ${yes.charCodeAt(0)})))))`).emitBinary()
 
@@ -75,6 +81,9 @@ describe('a hidden program that was proved to keep a law', () => {
     // A run whose environment or files stay hidden, or aren't the ones that it had
     for (const field of KEPT_CODE_READS) expect(await why(await check(program, 'yes', { reads: KEPT_CODE_READS.filter(f => f !== field) }))).toMatch(/^kept-code:(checker|asked|refused)$/)
     expect(await why({ ...good, shown: good.shown.with(-1, good.shown.at(-1)! ^ 1) })).toBe('kept-code:run')
+    // The law's own checker, given another proof as well: what the checker made of it nobody here knows
+    const taking = { ...law, checker: await t.put(checks('y', true)) }, took = await check(program, 'yes', { module: taking.checker, reads: [...KEPT_CODE_READS, 'given'] })
+    expect(await why(took, {}, keptCodeArgs(taking))).toBe('kept-code:checker')
     // Another shell, or a program that isn't the one behind the commitment
     expect(await why(good, { shell: shell.slice(1) })).toBe('kept-code:shell')
     expect(await why(good, { codes: [{ codeKey, values: (await runs(long!.whole)).values }] })).toBe('kept-code:module')
