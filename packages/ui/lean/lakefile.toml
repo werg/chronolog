@@ -1,0 +1,48 @@
+name = "ui"
+version = "0.1.0"
+defaultTargets = ["Ui", "Board", "Checks"]
+
+# What the libraries have, which `Ui.Jsx` reads
+[[input_file]]
+name = "elements"
+path = "Ui/elements.json"
+text = true
+
+[[input_file]]
+name = "radix"
+path = "Ui/radix.json"
+text = true
+
+[[lean_lib]]
+name = "Ui"
+needs = ["elements", "radix"]
+
+[[lean_lib]]
+name = "Board"
+
+[[lean_lib]]
+name = "Checks"
+
+[[lean_lib]]
+name = "Stars"
+
+[[lean_lib]]
+name = "Members"
+
+[[lean_lib]]
+name = "Invites"
+
+[[lean_lib]]
+name = "Releases"
+
+[[lean_lib]]
+name = "Owner"
+
+[[lean_lib]]
+name = "Tasks"
+
+[[lean_lib]]
+name = "RadixStars"
+
+[[lean_lib]]
+name = "Gallery"

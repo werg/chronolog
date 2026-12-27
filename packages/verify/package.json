@@ -9,7 +9,8 @@
     "./tla": "./src/tla.ts",
     "./dst": "./src/dst.ts",
     "./lean": "./src/lean.ts",
-    "./lean-program": "./src/lean-program.ts"
+    "./lean-program": "./src/lean-program.ts",
+    "./lean-checkers": "./src/lean-checkers.ts"
   },
   "dependencies": {
     "@chronolog/canonical": "workspace:*",
