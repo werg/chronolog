@@ -38,6 +38,7 @@ fn entry(v: &Json) -> Option<VfsEntry> {
         page_size: int("pageSize"),
         target: text("target"),
         updated_at_ms: int("updatedAtMs"),
+        ..Default::default()
     })
 }
 
