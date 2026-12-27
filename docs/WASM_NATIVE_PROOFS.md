@@ -36,7 +36,7 @@ through the same functions and options as for the other profiles. A Worker gives
 
 The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof. A proof of another version is refused.
 
-**What a check takes.** The module has 1.9 MB, or 2.7 MB metered and 0.7 MB packed; a page loads it with the first such proof. Six proofs, metered, on one thread of a laptop with much other work (load 35): 0.9 to 1.4 s, 585,000 to 673,000 of the 4,000,000 units of fuel that one check may use
+**What a check takes.** The module has 1.9 MB, or 2.7 MB metered and 0.7 MB packed; a page loads it with the first such proof. Six proofs, metered, on one thread of a laptop with much other work: 0.9 to 1.4 s, 585,000 to 673,000 of the 4,000,000 units of fuel that one check may use
 (`ZK_VERIFY_BUDGET`), and 67 to 84 MB of memory, at most 96. SIMD makes no difference (1% less fuel), so the checker does without. A Worker has 128 MB for everything: one check at a time fits, two don't.
 
 ## Left before it is the default for private state
@@ -97,33 +97,7 @@ The checker has its own tests:
 
 ## For reviewers
 
-**What we claim**
-
-| Claim | Rests on | Code | Tests |
-| --- | --- | --- | --- |
-| *Soundness.* Who has a proof that the checker takes for a name and a known program knows a run of it that has this name, by the rules of the reference interpreter. | below, 1 to 5 | `src/stated.rs` (what is checked), `src/system.rs` (in which order numbers are drawn) | `tests/stated.rs`, `tests/ends.rs`, `tests/reference.rs`, `checker/tests/refusals.rs` |
-| The rows of a chip are what an instruction does. | that the constraints are right, which only reading shows | `src/machine.rs`, `src/arith.rs` | `tests/reference.rs`, `tests/cheats.rs` |
-| Chips fit to each other: one memory, one path through the program, each cell with one history. | 1, 3 | `src/bus.rs` | `tests/bus.rs`, `tests/cheats.rs` |
-| The lines that are proved are those of the module. | that compiler and lowering are right: they are trusted, and run in the checker | `lower/`, `proofs/system/compiler` | `tests/reference.rs` |
-| The name is that of the run. | 2, and the pinned `seal.wasm` | `seal/`, `proofs/system/run-statement` | `tests/stated.rs` |
-| All tables are in one commitment, and what is opened is what was committed. | 1, 2, 4 | `src/wide.rs`, `src/opening.rs` | `src/wide.rs` |
-| *Hiding.* A proof of a hidden run tells its class of sizes, the number of shards, the program (or its commitment) and the name, and nothing else. | 2, 5, good random numbers of the prover's machine | `src/system.rs` (`Outer`), `src/wide.rs` (mask and random rows), `src/bus.rs` (blinds), `src/sizes.rs` | `tests/stated.rs` (equal sizes and lengths); **that nothing else shows has an argument and no test** |
-| With its translation, a hidden program's commitment is that of a module by the rules. | as for soundness | `seal/translate`, `stated::verify_translation` | `tests/stated.rs` |
-
-**What it rests on**
-
-1. Random numbers from GF(2^128) after everything they depend on is committed to or said (Fiat and Shamir's way). The transcript is upstream's; what comes first into it is in `System::about` and `System::shared`.
-2. SHA-256 and BLAKE3 as random oracles where numbers are drawn, and without collisions elsewhere.
-3. Two products of messages are equal only if the messages are the same, but for a chance of about the number of messages in 2^128.
-4. The code's distance, up to half of it, for which there are proofs: 232 queries at rate 1/2, so 2^-96 for each opening. Nothing is assumed beyond that half. All parts added up come to about 2^-95 for a proof. This is less than the 128 bits that is usual for signatures.
-5. Binius64 at the pinned revision (`Cargo.toml`): its fields, sumchecks, BaseFold, and Iron Spartan, by which the proof hides. We use its parts in our own order and read them; upstream makes no promise for this use.
-
-**Known limits**
-
-- Nothing here is proved by a machine, and there is no written proof of the whole. The paragraphs above and in *How it works* are the argument.
-- Whoever made a proof can't be made to forget: with good random numbers it hides, and there is no defence against a prover's machine that chooses bad ones.
-- A checker that takes long on a made-up proof is stopped by its fuel and its memory, and that is a refusal. A panic inside is one too.
-- The holes that were found before are listed at the end of *Checks*. The two places where the most were found are the bus and the lowering of tables. Shards, hidden programs and the wrapper that hides were read the least.
+The claim, the assumptions, the argument step by step with the code for each, the error in bits and what is open are in [WASM_NATIVE_SECURITY.md](WASM_NATIVE_SECURITY.md). What the checker trusts besides is above, in *Checking one*.
 
 **How to make one and check it**
 

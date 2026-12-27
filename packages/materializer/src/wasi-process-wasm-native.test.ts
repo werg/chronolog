@@ -94,7 +94,7 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
   it('say themselves by which program they are, and nothing in a certificate chooses it', async () => {
     const run = await runScenario(asked('private-balance')), other = await runScenario(asked('private-notes'))
     const { cas, proof } = await certified('private-balance-public', run)
-    const refuse = (p: object, why: string, o: VerifyWasiProcessProofOptions = {}) => expect(verifyWasiProcessProof(cas, { ...proof, proof: { ...proof.proof, ...p } } as WasiProcessProof, o), why).rejects.toThrow(why)
+    const refuse = (p: object, why: string, o: VerifyWasiProcessProofOptions = {}) => expect(verifyWasiProcessProof(cas, { ...proof, proof: { ...proof.proof, ...p } }, o), why).rejects.toThrow(why)
     await refuse({ image: module(other) }, 'WASI_PROCESS_IMAGE_MISMATCH')
     await refuse({ image: '' }, 'WASI_PROCESS_IMAGE_MISMATCH')
     await refuse({ verifierRef: RECEIPT_VERIFIER_CAS_REF }, 'WASI_PROCESS_PROOF_FORMAT')
