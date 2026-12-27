@@ -10,17 +10,17 @@ import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
 import { WASM_NATIVE_CHECKER_CAS_REF } from './wasm-native-checker-artifact.js'
 import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_COMPILER_VK, WASI_SP1_QUANTUM_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
-import { isInlineWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
+import { fitsWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { FuelExhaustedError, FuelMeter } from './wasm-sandbox.js'
 import {
-  CAS_REF_RE, HEX64, isRecord, limitsDoc, normalizeWasiProcessInvocation, stableJson, wasiProcessOutput, wasiProcessQuestion, wasiProcessReads, type OpenFields, type WasiProcessExecutable,
+  CAS_REF_RE, HEX64, isRecord, limitsDoc, normalizeWasiProcessInvocation, stableJson, wasiProcessOutput, wasiProcessQuestion, wasiProcessReads, wasiProcessStreams, type OpenFields, type WasiProcessExecutable, type WasiProcessStreams,
 } from './wasi-process-statement.js'
 import { wasiProcessProofModule, type WasiProcessRun } from './wasi-process-run.js'
 
 export * from './wasi-process-run.js'
 export {
-  normalizeWasiProcessInvocation, stableJson, wasiProcessEnvList, wasiProcessFields, wasiProcessFuel, wasiProcessOutput, wasiProcessQuestion, wasiProcessReads,
+  normalizeWasiProcessInvocation, stableJson, wasiProcessEnvList, wasiProcessContent, wasiProcessFields, wasiProcessFuel, wasiProcessOutput, wasiProcessQuestion, wasiProcessReads,
   type GivenProof, type OpenFields, type WasiProcessExecutable, type WasiProcessInvocation, type WasiProcessOutcome,
 } from './wasi-process-statement.js'
 
@@ -1166,6 +1166,8 @@ function parseExecutables(raw: unknown): WasiProcessExecutable[] {
 export interface AdoptedWasiProcess {
   /** The proven runtime output, as executing this derivation returns it. */
   readonly output: JsonValue
+  /** What the output names by reference of stdout and stderr: to be stored with it. The content of files (`wasiProcessContent`) is not in a run. */
+  readonly streams: WasiProcessStreams
   /** The read set the run observed: validate it against the context. */
   readonly observed: WasiProcV3Reads
   /** The read set executing it reports: the observed one, for every outcome. */
@@ -1188,10 +1190,9 @@ function adoptedRun(open: OpenFields): AdoptedWasiProcess {
   // would tell it so. So such a run says what it says of the proofs it took, and is no answer for whoever didn't check them
   if (open.given?.length !== 0) throw new Error('WASI_PROCESS_TAKES_PROOFS')
   const output = wasiProcessOutput(open), observed = wasiProcessReads(open)
-  // A proven output must be the one this runtime records for the run: posix/v1 writes inline
-  if (isRecord(output) && output.rejected === undefined && !isInlineWasiProcV3Output(output)) throw new Error('WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE')
+  if (!fitsWasiProcV3Output(output)) throw new Error('WASI_PROCESS_OUTPUT_INVALID')
   if (!isRecord(observed.entries) || !isRecord(observed.dirs) || !Array.isArray(observed.log)) throw new Error('WASI_PROCESS_READS_INVALID')
-  return { output, observed, reads: observed }
+  return { output, streams: wasiProcessStreams(open), observed, reads: observed }
 }
 
 /**

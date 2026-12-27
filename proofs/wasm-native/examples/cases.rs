@@ -75,7 +75,13 @@ fn one(
     let lowered = start.elapsed();
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let journal = match case["journal"].as_str() {
-        Some(journal) => journal.into(),
+        Some(journal) => {
+            if std::env::var_os("THEIRS").is_some() {
+                let theirs = exec::run(read()?.0, &module).map_err(|e| format!("not in the reference: {e:?}"))?;
+                println!("{name}: {:?}, fuel {}", theirs.result.outcome, theirs.result.fuel_used);
+            }
+            journal.into()
+        }
         None => {
             let theirs = exec::run(read()?.0, &module)
                 .map_err(|e| format!("not in the reference: {e:?}"))?;
@@ -86,9 +92,10 @@ fn one(
             hex(&theirs.stated.names.run)
         }
     };
+    let most = std::env::var("LOG_STEPS").map_or(29, |n| n.parse().unwrap());
     let start = Instant::now();
     let (steps, said) =
-        stated::look_at_process(&program, &module, of, 1 << 29).map_err(|e| e.to_string())?;
+        stated::look_at_process(&program, &module, of, 1 << most).map_err(|e| e.to_string())?;
     let mut out = format!(
         "{steps} steps, lowered in {lowered:.2?}, ran in {:.2?}",
         start.elapsed()

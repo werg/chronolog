@@ -4,6 +4,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { FoldInterruptedError } from '@chronolog/kernel'
+import { contentResourceHashes, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { standInReceipt } from '../../peer-session/src/sealed-stand-in.js'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
@@ -75,6 +76,39 @@ describe('a proof that holds', () => {
         await expect(replica.t.resolve(other)).rejects.toThrow(FoldInterruptedError)
         expect(replica.rejected).toEqual(['WASI_PROCESS_READS_STALE'])
       }
+    }
+  }, 120_000)
+  it('is adopted with an output by reference once the device has what that names', async () => {
+    const claimsOnly = { policy: { mode: 'claims-only' as const, trustedSigners: new Set<string>(), threshold: 1 } }
+    for (const [name, inRun] of [['large-write', false], ['many-files', false], ['binary-output', true]] as const) {
+      const st = await scenarioStore(scenario(name)), proof = await certified(st), request = { fn: st.fn, inputs: st.inputs, context: st.context }
+      const executed = table(st, [])
+      await executed.t.resolve(request)
+      const answer = executed.t.known(request)!, named = contentResourceHashes([answer.output])
+      expect(named).toHaveLength(1)
+      // Another device, which has all but what the run made
+      const other = await scenarioStore(scenario(name))
+      for (const ref of [proof.proof.receiptRef, proof.runRef]) await putBlobDag(other.cas, (await readBlobDag(st.cas, parseCasRef(ref), 'public'))!, 'public')
+      expect(await other.cas.get(named[0]!, 'public')).toBeNull()
+      const alone = table(other, [proof], claimsOnly)
+      if (inRun) await alone.t.resolve(request)
+      else {
+        await expect(alone.t.resolve(request)).rejects.toThrow(FoldInterruptedError)
+        expect(alone.rejected).toEqual(['WASI_PROCESS_CONTENT_MISSING'])
+        const asked: string[] = []
+        const online = table(other, [proof], { ...claimsOnly, prefetchRun: async hashes => {
+          for (const hash of hashes) {
+            asked.push(hash)
+            const node = (await st.cas.get(hash, 'public'))!
+            await other.cas.put(node.bytes, node.links, 'public')
+          }
+        } })
+        await online.t.resolve(request)
+        expect(online.t.known(request)).toMatchObject({ basis: 'proven', outputRoot: answer.outputRoot })
+        expect(asked).toEqual([...named])
+      }
+      if (inRun) expect(alone.t.known(request)).toMatchObject({ basis: 'proven', outputRoot: answer.outputRoot })
+      expect(await other.cas.get(named[0]!, 'public'), name).not.toBeNull()
     }
   }, 120_000)
 })

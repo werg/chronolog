@@ -2,7 +2,7 @@ import { bytesToBase64, getOwn, utf8, perfCount } from '@chronolog/canonical'
 import { claimsIn, sealedClaim, type SealedClaim } from '@chronolog/derivations'
 import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type LogEntry, type PendingStep, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, contentResourceHashes, parseCasRef, prefetchMerklePages, putBlobDag, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { DeriveKeyMemo, deriveInputsRef, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import type { MachineWorkingSet } from './machine-bridge.js'
@@ -31,7 +31,7 @@ import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
 export { wasmCheckpointParts }
 import { continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import {
-  adoptWasiProcessBatchProof, adoptWasiProcessProof, isWasiProcessBatchProof, wasiProcessProofPrograms,
+  adoptWasiProcessBatchProof, adoptWasiProcessProof, isWasiProcessBatchProof, wasiProcessContent, wasiProcessProofPrograms,
   WASI_PROCESS_BATCH_PROOF_FORMAT, WASI_PROCESS_CHAIN_PROOF_FORMAT, WASI_PROCESS_PROOF_FORMAT,
   WASI_SP1_COMPILE_PROOF_FORMAT, WASI_SP1_VK_FORMAT, wasiSp1VkWord, type WasiSp1VkWord,
   type WasiProcessBatchProof, type WasiProcessBatchStatement, type WasiProcessChainProof,
@@ -1023,6 +1023,19 @@ export class DerivationTable implements DeriveHost {
       }
       if (!valid) {
         this.#options.onProofRejected?.(keys.drvHash, new Error('WASI_PROCESS_READS_STALE'))
+        continue
+      }
+      // An answer names only content that whoever applies it can get: else this device runs it
+      for (const bytes of Object.values(adopted.streams)) await putBlobDag(cas, bytes, partition)
+      const content = wasiProcessContent(adopted.output).map(parseCasRef)
+      const absentOf = async () => (await Promise.all(content.map(async h => await cas.get(h, readPart) === null ? [h] : []))).flat()
+      let wanting = await absentOf()
+      if (wanting.length > 0 && this.#options.prefetchRun !== undefined) {
+        await this.#options.prefetchRun(wanting).catch(() => {})
+        wanting = await absentOf()
+      }
+      if (wanting.length > 0) {
+        this.#options.onProofRejected?.(keys.drvHash, new Error('WASI_PROCESS_CONTENT_MISSING'))
         continue
       }
       const store = (v: JsonValue, reads = false) => cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)

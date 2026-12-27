@@ -1080,6 +1080,10 @@ pub(crate) mod runtime {
         fn dl_make_host_error(stop: Stop) -> Error;
         /// The error of a guest function that `dlopen` called. One that waits or starts a process there cannot be gone on with.
         fn dl_left(e: Error) -> Error;
+        /// A library is there, and may ask whether the process's turn is over.
+        fn dl_loaded(caller: &mut Caller<'_, Self>, instance: &Instance);
+        /// Nobody else runs before a function that `dlopen` calls is through: its turn has no end, or that which it had. The end before.
+        fn dl_alone(caller: &mut Caller<'_, Self>, end: Option<i64>) -> i64;
         fn dl_dl_import_handler(name: &'static str) -> fn(Caller<'_, Self>, &[Val], &mut [Val]) -> Result<(), Error>;
     }
 
@@ -1310,7 +1314,9 @@ pub(crate) mod runtime {
             func: Func,
         ) -> Result<(Self, Shared, Process), Error> {
             caller.data_mut().dl_put_state(sh, proc, self);
+            let end = T::dl_alone(caller, None);
             let res = func.call(&mut *caller, &[], &mut []);
+            T::dl_alone(caller, Some(end));
             let (sh2, proc2, dl2) = caller.data_mut().dl_take_state();
             match res {
                 Ok(()) => {
@@ -1343,7 +1349,9 @@ pub(crate) mod runtime {
             };
             caller.data_mut().dl_put_state(sh, proc, self);
             let mut results = [Val::I32(0)];
+            let end = T::dl_alone(caller, None);
             let res = aligned.call(&mut *caller, &[Val::I32(align as i32), Val::I32(size as i32)], &mut results);
+            T::dl_alone(caller, Some(end));
             let (sh2, proc2, dl2) = caller.data_mut().dl_take_state();
             match res {
                 Ok(()) => {
@@ -1892,6 +1900,15 @@ pub(crate) mod runtime {
                 caller.data_mut().dl_put_state(sh, proc, dl);
                 return Err(unlike::<T>(&p.path, &format!("{stop:?}")));
             }
+            let asks = crate::stops::asks(to_meter, crate::meter::LinkingMode::Side)
+                .and_then(|asks| crate::meter::instrument_asking(to_meter, dl.max_memory_bytes, crate::meter::LinkingMode::Side, &asks).map_err(|Rejected(why)| why));
+            let metered = match asks {
+                Ok(m) => m,
+                Err(why) => {
+                    caller.data_mut().dl_put_state(sh, proc, dl);
+                    return Err(unlike::<T>(&p.path, &why));
+                }
+            };
             let compiled = match Module::new(&engine, &metered.bytes) {
                 Ok(m) => m,
                 Err(e) => {
@@ -2073,6 +2090,7 @@ pub(crate) mod runtime {
                     return Err(unlike::<T>(&p.path, &"an import of another type"));
                 }
             };
+            T::dl_loaded(caller, &instance);
             dl.modules.push(LinkedRecord {
                 path: p.path.clone(),
                 global,

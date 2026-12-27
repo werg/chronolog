@@ -47,7 +47,7 @@ The descriptor links its program, so whoever keeps the descriptor keeps the code
 | Input | Meaning |
 | --- | --- |
 | `args` | The complete argv, including argv[0]. |
-| `env` | The complete environment. Nothing is inherited, except what a package sets for its program. `PWD` is always the start directory. |
+| `env` | The complete environment. Nothing is inherited, except what a package sets for its program. `PWD` is the start directory if none is given, and a child without an environment of its own inherits it as it is, wherever it starts. |
 | `cwd` | The absolute directory the program starts in, `/mnt` if left out. |
 | `stdin`, `stdinBase64` or `stdinRef` | Standard input: text, bytes, or a blob in the content store (`cas:sha256-…`, for example `chronolog:cas.put`'s or an earlier run's `stdoutRef`), at most 4 MiB. `stdinRef` goes before `stdinBase64`, and that before `stdin`. |
 | `timeMs` | What the clock shows, 0 if left out: `tx.clockMs`, see [below](#a-run-that-takes-long). |
@@ -564,14 +564,27 @@ and files with modes and times.
   long-running job is such a run.
   The mode of what the run did not write is staged alone (`chmod`), so a write to the file by another run stays.
 
+## Content by hash
+
+`cas_get` gives a program the content of a hash or a `cas:sha256-…` reference, `cas_put` keeps some, with links to other content, and `spawn { program }` starts a
+program by its reference. All three take only content that the run has heard of (else -3, and `proc:unknown_package`). That is what these name:
+
+- its arguments, the values of its environment, and its packages. A reference counts where it is the whole argument or value;
+- an answer to a query of the log, also inside of objects and lists;
+- the links of content that it got by `cas_get`;
+- itself: what it kept by `cas_put`.
+
+Nothing else counts that the device knows. A program that is to read the drive's root, its input by reference (`stdinRef`) or something from another input by hash
+has to be given the hash as an argument. So what a run could get follows from what a statement of it says, and a proof can show it.
+
 ## Host calls of a resident process
 
 A resident process has every call of `chronolog_proc` that a one-shot run has, with the same answers at the same price
 ([`wasi-chronolog-calls.ts`](../packages/materializer/src/wasi-chronolog-calls.ts) is both hosts' code), so one program, such as a shell, runs either way. Two things
 differ:
 
-- `cas_get` and `cas_put` take content that an answer to one of its queries named, what that content links, and what the process made itself. That holds in any
-  later step: a checkpoint lists it, and links what the process made.
+- `cas_get` and `cas_put` take [content](#content-by-hash) that an answer to one of its queries named, what that content links, and what the process made itself, and not
+  what its arguments name. That holds in any later step: a checkpoint lists it, and links what the process made.
 - `spawn`, which runs a program to its end within the call, answers `{"ok":false,"code":"proc:spawn_unavailable"}`: no step could be stopped in it. `posix_spawn` starts one.
 
 A topic write that has no room left in the step answers -4 ([drive files](#drive-files-in-wasi-proc-v3)).
@@ -842,9 +855,8 @@ the run as `{ rejected: 'wasi:output_too_large' }`, a deterministic answer that 
 set, instead of a host fault on every replica. Storing a blob costs no fuel: usage is fixed before
 the output is recorded, so it is the same however a file or stream is recorded.
 
-A `posix/v1` process proof records every write and stream inline, so a run whose output names a
-blob is not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`), and a proof whose output the
-runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE`).
+A process proof says the same output ([WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md)); a run that is refused for its output is
+not provable (`WASI_PROCESS_NOT_PROVABLE:large_output`).
 
 ### Content lists
 

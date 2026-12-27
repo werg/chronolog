@@ -130,8 +130,8 @@ fn blob_height(bytes: u64) -> u32 {
 enum Shape {
     /// `openBlobDagSync`: one leaf of any size, or a tree of 64 KiB leaves.
     Blob { root: Hash, height: u32 },
-    /// `MerklePageFile`: a page that no node is there for holds zeros.
-    Pages { root: Option<Hash>, depth: u32, page: u64 },
+    /// `MerklePageFile`: a page that no node is there for holds zeros. `manifest` names it.
+    Pages { manifest: Hash, root: Option<Hash>, depth: u32, page: u64 },
 }
 
 /// A file that is held by its reference, read where the run looks.
@@ -159,7 +159,8 @@ impl Stored {
     /// The page file `page_root`, by its manifest.
     pub fn pages(nodes: &Rc<Nodes>, page_root: &str, expected_page_size: Option<i64>) -> Result<Stored, Stop> {
         let invalid = || corrupt("MERKLE_PAGE_MANIFEST_INVALID");
-        let manifest = nodes.get(&crate::vfs::parse_cas_ref(page_root).ok_or_else(|| corrupt("CAS_REF_INVALID"))?)?;
+        let name = crate::vfs::parse_cas_ref(page_root).ok_or_else(|| corrupt("CAS_REF_INVALID"))?;
+        let manifest = nodes.get(&name)?;
         let text = core::str::from_utf8(&manifest.bytes).map_err(|_| invalid())?;
         let m = crate::json::parse(text).map_err(|_| invalid())?;
         let page = m.get("pageSize").and_then(Json::as_int).filter(|p| matches!(p, 4096 | 16384 | 65536));
@@ -187,19 +188,27 @@ impl Stored {
         if root.is_some_and(|root| !manifest.links.contains(&root)) {
             return Err(corrupt("MERKLE_PAGE_LINK_MISSING"));
         }
-        Ok(Stored { nodes: nodes.clone(), len, shape: Shape::Pages { root, depth, page: page as u64 } })
+        Ok(Stored { nodes: nodes.clone(), len, shape: Shape::Pages { manifest: name, root, depth, page: page as u64 } })
+    }
+
+    /// By what it was opened, and whether that is a page file.
+    pub fn named(&self) -> (Hash, bool) {
+        match self.shape {
+            Shape::Blob { root, .. } => (root, false),
+            Shape::Pages { manifest, .. } => (manifest, true),
+        }
     }
 
     fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), Stop> {
         match self.shape {
             _ if out.is_empty() => Ok(()),
             Shape::Blob { root, height } => self.read_blob(&root, self.len, height, offset, out),
-            Shape::Pages { root, depth, page } => {
+            Shape::Pages { root, depth, page, .. } => {
                 let mut at = 0;
                 while at < out.len() {
                     let pos = offset + at as u64;
-                    let from = (pos % page) as usize;
-                    let take = (page as usize - from).min(out.len() - at);
+                    let from = crate::fit(pos % page);
+                    let take = (crate::fit(page) - from).min(out.len() - at);
                     let part = &mut out[at..at + take];
                     match self.leaf(root, depth, pos / page)? {
                         None => part.fill(0),
@@ -224,7 +233,7 @@ impl Stored {
             if !leaf.links.is_empty() || leaf.bytes.len() as u64 != size {
                 return Err(broken_blob());
             }
-            out.copy_from_slice(&leaf.bytes[offset as usize..offset as usize + out.len()]);
+            out.copy_from_slice(&leaf.bytes[crate::fit(offset)..crate::fit(offset) + out.len()]);
             return Ok(());
         }
         let branch = self.nodes.branch(hash)?;
@@ -236,11 +245,11 @@ impl Stored {
         while at < out.len() {
             let pos = offset + at as u64;
             let start = pos / room * room;
-            let (child, bytes) = branch.children[(pos / room) as usize];
+            let (child, bytes) = branch.children[crate::fit(pos / room)];
             if bytes != room.min(size - start) {
                 return Err(broken_blob());
             }
-            let take = ((start + bytes - pos) as usize).min(out.len() - at);
+            let take = crate::fit(start + bytes - pos).min(out.len() - at);
             self.read_blob(&child, bytes, height - 1, pos - start, &mut out[at..at + take])?;
             at += take;
         }
@@ -306,7 +315,7 @@ impl Content {
         debug_assert!(offset + out.len() as u64 <= self.len());
         match self {
             Content::Held(bytes) => {
-                out.copy_from_slice(&bytes[offset as usize..offset as usize + out.len()]);
+                out.copy_from_slice(&bytes[crate::fit(offset)..crate::fit(offset) + out.len()]);
                 Ok(())
             }
             Content::Stored(file) => file.read(offset, out),
@@ -315,7 +324,7 @@ impl Content {
 
     /// The first `len` bytes, or all there are.
     pub fn start(&self, len: u64) -> Result<Vec<u8>, Stop> {
-        let mut out = alloc::vec![0; self.len().min(len) as usize];
+        let mut out = alloc::vec![0; crate::fit(self.len().min(len))];
         self.read(0, &mut out)?;
         Ok(out)
     }

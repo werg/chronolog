@@ -111,6 +111,8 @@ pub struct SlotHeader {
     pub has_memory_export: bool,
     /// Exported `_start` function index (defined or imported), if any.
     pub start_func: Option<u32>,
+    /// Of a program that can ask for libraries: how many entries its own table has, which they would share.
+    pub linker_table: Option<u32>,
     pub num_imports: u32,
     pub num_defined_funcs: u32,
     pub num_globals: u32,

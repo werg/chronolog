@@ -17,9 +17,9 @@ use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, 
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
-use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{Border, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, MEMORY, MOST_ARGUMENTS, OWNER, OWNER_MASK};
-use runtime::{bear, bytes, enter, give, must, no, number, room, say, see};
+use chronolog_wasi_proof_core::{classify, conclude, fit, root_process, setup_by, End};
+use chronolog_wasm_lower::program::{ASKED, Border, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, MEMORY, MOST_ARGUMENTS, OWNER, OWNER_MASK};
+use runtime::{bear, bytes, claim, enter, give, must, no, number, room, say, see};
 
 const PAGE_SIZE: u64 = 65_536;
 const COPY_PAGE: usize = 4096;
@@ -64,6 +64,7 @@ struct Header {
     start_func: Option<u32>,
     whole: bool,
     has_memory_export: bool,
+    linker_table: Option<u32>,
 }
 /// The same with the memory that it may have.
 struct CompiledModule {
@@ -94,8 +95,9 @@ impl Facts {
         let flag = |i: u32| flags >> i & 1 != 0;
         let pages = [self.word(), self.word()];
         let begins = [self.word(), self.word()];
+        let table = self.word();
         let imports = (0..self.word())
-            .map(|_| Import { module: self.text(), field: self.text(), params: self.word() as usize })
+            .map(|_| Import { module: self.text(), field: self.text(), params: fit(self.word()) })
             .collect();
         Known {
             hash,
@@ -105,6 +107,7 @@ impl Facts {
                 start_func: flag(2).then_some(0),
                 whole: flag(3),
                 has_memory_export: flag(5),
+                linker_table: (table != 0).then(|| table as u32 - 1),
             },
             whole_as_child: flag(4),
             has_memory: flag(6),
@@ -151,6 +154,8 @@ impl CoreCtx {
 
 trait HostDispatch {
     fn call(&mut self, inst: &mut dyn Instance, module: &str, field: &str, args: &[u64]) -> Result<u32, Stop>;
+    /// The program has used its turn, at a place where it can stop. Whether it does.
+    fn turn_over(&mut self, inst: &mut dyn Instance) -> bool;
 }
 
 /// A call that has to wait for others, and its answer once there is one.
@@ -168,6 +173,8 @@ struct LiveInstance {
     /// Bytes of memory that it has.
     len: usize,
     fuel: i64,
+    /// Its turn is over once no more fuel than this is left.
+    turn_end: i64,
     /// Where it goes on, and with which frame. Nothing if it has no function to begin with.
     at: Option<[u64; 2]>,
     started: bool,
@@ -225,8 +232,14 @@ impl Instance for LiveInstance {
     fn set_fuel(&mut self, value: i64) {
         self.fuel = value;
     }
+    fn set_turn_end(&mut self, fuel: i64) {
+        self.turn_end = fuel;
+    }
 }
 impl LiveInstance {
+    /// Its lines ask at every place where its turn can end.
+    const CUTS: bool = true;
+
     fn instantiate(module: Rc<CompiledModule>) -> Result<Self, Stop> {
         if !module.header.segments_fit {
             return Err(Stop::Trapped);
@@ -241,7 +254,7 @@ impl LiveInstance {
                 *frame = with(number, *frame);
             }
         }
-        let mut this = Self { module, number, len: 0, fuel: 0, at, started: false, pending: None, answer: 0 };
+        let mut this = Self { module, number, len: 0, fuel: 0, turn_end: -1, at, started: false, pending: None, answer: 0 };
         if at.is_some() {
             this.measure();
         }
@@ -263,7 +276,7 @@ impl LiveInstance {
         let len = room(self.module.most_pages as u32) as u64 * PAGE_SIZE;
         // What lies further is out of this module's sight
         must(len < 1 << 31);
-        self.len = len as usize;
+        self.len = fit(len);
     }
 
     fn answer_pending(&mut self, value: u32, writes: &[(usize, &[u8])]) {
@@ -300,6 +313,9 @@ impl LiveInstance {
             }
             let depth = match why {
                 Why::Returned => return Err(End::Returned),
+                // It goes on right behind that place
+                Why::Asked if host.turn_over(self) => return Ok(Some(Turn::After)),
+                Why::Asked => continue,
                 Why::Call(import, args) => {
                     match self.call(host, import, args)? {
                         Some(how) => return Ok(Some(how)),
@@ -341,7 +357,10 @@ impl LiveInstance {
         let most = used + self.fuel.max(0) as u64;
         give(Border::Line, &[line, frame]);
         give(Border::Answer, &[self.answer as u64]);
-        give(Border::Allowed, &[most]);
+        // A turn without an end is over at a time that no run comes to, and so is one that ends beyond what the time holds
+        let due = self.fuel.checked_sub(self.turn_end).filter(|_| self.turn_end >= 0);
+        let due = due.map(|left| used + left.max(0) as u64).filter(|due| *due < 1 << (64 - FUEL_BIT));
+        give(Border::Allowed, &[most, due.map_or(u64::MAX, |due| due << FUEL_BIT)]);
         enter();
         let [time, line, frame, why] = core::array::from_fn(|i| number(Space::Border, 8 * i as u32));
         let now = time >> FUEL_BIT;
@@ -353,8 +372,9 @@ impl LiveInstance {
         self.measure();
         match why {
             0 => Why::Returned,
+            ASKED => Why::Asked,
             CALL.. => {
-                let import = (why - CALL) as usize;
+                let import = fit(why - CALL);
                 let params = self.module.imports[import].params;
                 must(params <= MOST_ARGUMENTS);
                 let from = 8 * Border::Arguments as u32;
@@ -368,11 +388,19 @@ impl LiveInstance {
 /// Why a program came back.
 enum Why {
     Returned,
+    Asked,
     Ended(Ended),
     Call(usize, Vec<u64>),
 }
 
 include!(concat!(env!("OUT_DIR"), "/job.rs"));
+
+/// The run has a proof of another one, if that is folded into its own. A run says so by its name, and nothing else counts as one here.
+fn proven(_: &[u8], journal: &[u8], image: &[u8; 32]) -> bool {
+    let Ok(name) = journal.try_into() else { return false };
+    claim(image, name);
+    true
+}
 
 #[no_mangle]
 pub extern "C" fn _start() {
@@ -382,7 +410,8 @@ pub extern "C" fn _start() {
     unsafe { LAST = known.len() as u32 };
     let ctx = Rc::new(CoreCtx { known, programs: Default::default(), counters: Default::default() });
     let asked = bytes(Space::Request, 8, number(Space::Request, 0));
-    let (inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());
+    let (mut inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());
+    inv.proven = Some(proven);
     drop(asked);
     // In place of a module stands its hash
     let root = |hash: &[u8]| Digest::try_from(hash).unwrap_or_else(|_| no());

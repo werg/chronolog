@@ -6,13 +6,11 @@ import {
   computeMerkleRamRoot4KiB, createSp1ProverClient,
   parseWasiProcessChainJournal, proveQuantumChainViaClient,
 
-  QuickJsSandbox, runWasiProcessForProof, verifyWasiProcessChainProof,
-
-  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  QuickJsSandbox, verifyWasiProcessChainProof,
   WASI_SP1_AGGREGATOR_VK, WASI_SP1_QUANTUM_VK,
 } from '@chronolog/materializer'
 import { scenarioStore, type Case } from '../../materializer/src/wasi-process-proof-fixture.js'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putPackageDag } from '@chronolog/records'
 import { createLogIdentity } from './log-session-identity.js'
 import { createLog, LogService, LogSession } from './log-session.js'
 
@@ -26,13 +24,11 @@ export default {
     const out = derive({
       fn: ctx.config.derive.descriptors[0],
       inputs: tx.payload.inputs,
-      context: tx.payload.context,
-    });
+      context: tx.payload.context });
     if (out.rejected) return { ok: false, code: out.rejected };
     return { ok: true, state: { count: (state?.count ?? 0) + 1, out } };
   },
-  query(state) { return state; },
-};
+  query(state) { return state; } };
 `
 
 function readSp1Fixture(name: string) {
@@ -42,8 +38,7 @@ function readSp1Fixture(name: string) {
     vkHex: bytesToHex(new Uint8Array(readFileSync(new URL('vk.bin', dir)))),
     /** What the proof of a run shows, and what one of several proofs or of a build says. */
     get shows() { return bytesToHex(new Uint8Array(readFileSync(new URL('journal.bin', dir)))) },
-    get journal() { return readFileSync(new URL('journal.json', dir), 'utf8') },
-  }
+    get journal() { return readFileSync(new URL('journal.json', dir), 'utf8') } }
 }
 
 describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingestion for LogSession', () => {
@@ -115,45 +110,6 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
     })
     expect(verified).toEqual(chainStmt)
   }, 120_000)
-
-  it('runWasiProcessForProof refuses cas_get, by whichever guest the proof would be', async () => {
-    // Minimal Wasm module importing `chronolog_proc.cas_get(i32,i32,i32,i32)->i32` and calling it
-    // on the 64-byte hex hash placed at memory offset 0 via stdin/data, reading into offset 128.
-    // Built with raw Wasm binary encoding (zero external dependencies):
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const rootHash = await cas.put(utf8('a node'), [], 'public')
-    const hashAscii = utf8(rootHash) // 64 bytes
-    const encU32 = (n: number): number[] => {
-      const out: number[] = []
-      let v = n >>> 0
-      do { let b = v & 0x7f; v >>>= 7; if (v !== 0) b |= 0x80; out.push(b) } while (v !== 0)
-      return out
-    }
-    const sec = (id: number, body: number[]): number[] => [id, ...encU32(body.length), ...body]
-    const str = (s: string): number[] => { const b = [...utf8(s)]; return [...encU32(b.length), ...b] }
-    // Type 0: (i32, i32, i32, i32) -> i32; Type 1: () -> ()
-    const typeSec = sec(1, [2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0])
-    const importSec = sec(2, [1, ...str('chronolog_proc'), ...str('cas_get'), 0x00, 0])
-    const funcSec = sec(3, [1, 1])
-    const memSec = sec(5, [1, 0x00, 1])
-    const exportSec = sec(7, [2, ...str('memory'), 0x02, 0, ...str('_start'), 0x00, 1])
-    // _start: drop(cas_get(0, 64, 128, 256))
-    const codeBody = [0, 0x41, 0, 0x41, 0x40, 0x41, 0x80, 0x01, 0x41, 0x80, 0x02, 0x10, 0, 0x1a, 0x0b]
-    const codeSec = sec(10, [1, ...encU32(codeBody.length), ...codeBody])
-    const dataSeg = [0, 0x41, 0, 0x0b, ...encU32(hashAscii.length), ...hashAscii]
-    const dataSec = sec(11, [1, ...dataSeg])
-    const wasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...typeSec, ...importSec, ...funcSec, ...memSec, ...exportSec, ...codeSec, ...dataSec])
-
-    const program = casRef((await putBlobDag(cas, wasm, 'public')).hash)
-    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 1_000_000, maxMemoryBytes: 1024 * 1024 }
-    const inputs = { args: ['cas-test', casRef(rootHash)], cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) }
-
-    // What the store has isn't in the statement, so no proof can say what the program was told
-    for (const guest of [{}, { allowSp1HostImports: true }]) {
-      await expect(runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public', ...guest }))
-        .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.cas_get')
-    }
-  })
 
   it('opt-in modules.derive.sp1Prover forwards prover errors cleanly and cancels in-flight requests on close()', async () => {
     const sandbox = new QuickJsSandbox()
