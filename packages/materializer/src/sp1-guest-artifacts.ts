@@ -21,4 +21,4 @@ export const WASI_SP1_QUANTUM_ELF_SHA256 = 'cf51a1f9f667e91f790a446cc9d6ffadf208
 export const WASI_SP1_QUANTUM_VK = 'e34a061ea6e41d7dbcb4c31a26f5a44bdde0a35b2b202e3865ed4c386702170e'
 export const WASI_SP1_QUANTUM_AOT_BASE_ELF_SHA256 = '6a1c9d1828a8ee87011e22ee77e84dbe677a74d2a0259814c34d34586b137c22'
 /** Digest of the SP1 guest sources (`tools/lib/receipt-verifier-inputs.ts`). */
-export const WASI_SP1_GUEST_SOURCES_SHA256 = '084b7c24e51409c2cac0aa77555dfb6c974e0884725639314d3930c63802437a'
+export const WASI_SP1_GUEST_SOURCES_SHA256 = '7ee556cfb36b77fed88e7d3685ef9b81ab70d528c2c6d18a2fbd6c6bd6a345c8'

@@ -104,7 +104,7 @@ fn eval_const(c: &ConstExpr, globals: &[Val]) -> Val {
 }
 
 /// Outcome of a single internal step of [`LiveInstance`].
-enum StepSignal {
+#[allow(clippy::large_enum_variant)] enum StepSignal {
     Turn(Turn),
     FuelSuspended,
 }
