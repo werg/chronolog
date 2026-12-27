@@ -405,6 +405,21 @@ fn branches_tables_and_calls() {
     agree(&wat(items, &body, (n + 3) * 8), &[], &[], true);
 }
 
+/// More fuel than a line has room for, before one that begins a call.
+#[test]
+fn a_call_after_much_fuel() {
+    let items = r#"
+  (global $n (mut i32) (i32.const 0))
+  (func $loop (local i32)
+    (loop (global.set $n (i32.add (global.get $n) (i32.const 1)))
+      (br_if 0 (i32.lt_u (local.tee 0 (i32.add (local.get 0) (i32.const 1))) (i32.const 4)))))"#;
+    let much = "(drop (i32.const 1))".repeat(20);
+    let body = format!(
+        "(call $loop) {much} (if (global.get $n) (then (call $loop) {much} (call $loop) {much})) (call $put (i64.extend_i32_u (global.get $n)))"
+    );
+    agree(&wat(items, &body, 8), &[], &[], true);
+}
+
 /// A table whose functions take more or less of the stack, called by one that goes on using its own slots, also from within each other.
 #[test]
 fn a_table_of_large_and_small_frames() {

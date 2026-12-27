@@ -1795,6 +1795,13 @@ impl Out {
         });
     }
 
+    /// A line that begins a call. It says where the function goes back to: right after this line, wherever `put` had to bring it.
+    fn call(&mut self, class: Class, a: Reg, d: Reg, b: Reg, step: u64) {
+        self.put(class, a, d, b, [0, step, 0]);
+        let line = self.lines.last_mut().unwrap();
+        line.c[0] = line.next as u64;
+    }
+
     /// Whatever closes the run, or goes on with it, has its place for that at the first line.
     fn settle(&mut self) {
         self.put(Class::Settle, 0, 0, 0, [0; 3]);
@@ -1938,8 +1945,7 @@ impl Out {
         for i in 0..params {
             self.put(Class::Put, i, d, b, frame(step - FRAME, i));
         }
-        let back = self.here() as u64 + 1;
-        self.put(Class::Call, 0, d, b, [back, step - FRAME, 0]);
+        self.call(Class::Call, 0, d, b, step - FRAME);
         self.lines.last_mut().unwrap().next = entry;
         // The function goes back by all of its step, so this is the caller's frame, and only one slot of it is free
         for i in 0..results {
@@ -2161,17 +2167,15 @@ impl Out {
             }
             I::Get(d, f) => self.put(Class::Get, 0, d, 0, far(f)),
             I::Call(f) => {
-                calls.push((self.lines.len(), f));
-                let back = self.here() as u64 + 1;
                 let deep = self.traps.is_some_and(|first| f >= first);
                 let (d, b) = self.deeper(steps[f], deep);
-                self.put(Class::Call, 0, d, b, [back, steps[f], 0]);
+                self.call(Class::Call, 0, d, b, steps[f]);
+                calls.push((self.lines.len() - 1, f));
             }
             I::CallR(v, step, deep) => {
                 let v = self.reg(v, spare);
-                let back = self.here() as u64 + 1;
                 let (d, b) = self.deeper(step, deep);
-                self.put(Class::CallR, v, d, b, [back, 0, 0]);
+                self.call(Class::CallR, v, d, b, 0);
             }
             I::Grow(a) => {
                 let a = self.reg(a, spare);
