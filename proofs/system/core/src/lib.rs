@@ -33,6 +33,7 @@ pub mod meter;
 pub mod packages;
 pub mod schedule;
 pub mod shared_maps;
+pub mod side_atomics;
 pub mod slices;
 pub mod sockets;
 pub mod staging;
@@ -173,6 +174,9 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
     };
     if sh.holds_much() {
         return Err(outside("a run that may hold more than 1 GiB in files"));
+    }
+    if sh.vfs.log.asks_much(header.max_fuel, sh.used()) {
+        return Err(outside("so many questions to the log, or so late, that the runtime may refuse them"));
     }
     let outcome = match result {
         Ok(code) => Outcome::Exit(code),

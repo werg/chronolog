@@ -340,7 +340,7 @@ export function listingDigest(names: readonly string[]): string {
 }
 
 /** An answer wraps a state or a result in one object (`{ value }`), and those may be as large as a value may be. */
-const TOPIC_ANSWER_LIMITS = { maxBytes: JSON_VALUE_LIMITS.maxBytes + 16, maxNodes: JSON_VALUE_LIMITS.maxNodes + 1, maxDepth: JSON_VALUE_LIMITS.maxDepth + 1 }
+export const TOPIC_ANSWER_LIMITS = { maxBytes: JSON_VALUE_LIMITS.maxBytes + 16, maxNodes: JSON_VALUE_LIMITS.maxNodes + 1, maxDepth: JSON_VALUE_LIMITS.maxDepth + 1 }
 
 /** What a read set names of a topic query's answer. */
 export function topicAnswerDigest(answer: { readonly value?: JsonValue; readonly error?: string }): string {
