@@ -8,8 +8,8 @@ import type { LogProgram } from './log-programs.js'
 import type { TopicKeys } from './log-session-states.js'
 import type { TopicNodes } from './topic-nodes.js'
 
-/** Limits for a binding that has no reason for others. */
-export const BATCH_LIMITS: BatchLimits = Object.freeze({ maxGuard: 2 ** 33, memoryBytes: 128 * 1024 * 1024, judgeFuel: 4_000_000 })
+/** Limits for a binding that has no reason for others. A verdict costs less than a quarter of what a fact may take at most. */
+export const BATCH_LIMITS: BatchLimits = Object.freeze({ maxGuard: 2 ** 33, memoryBytes: 128 * 1024 * 1024, judgeFuel: 200_000 })
 /** `config` of a binding under the interpreter `batch`: the program's own bytes, which only it reads, and where the host stops it. */
 export interface BatchBindingConfig {
   /** In hex. */

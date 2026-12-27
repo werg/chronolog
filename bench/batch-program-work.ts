@@ -9,7 +9,7 @@ const round = (n: number, digits = 3): number => Number(n.toPrecision(digits))
 const cpu = (globalThis as { process?: { threadCpuUsage?: () => { user: number; system: number } } }).process?.threadCpuUsage
 const now = cpu === undefined ? (): number => performance.now() : (): number => { const { user, system } = cpu(); return (user + system) / 1_000 }
 
-/** The time spent in modules, from outside: the rest is the host's. */
+/** The time spent in calls of modules, with the words they say: the rest is what the host does around them. */
 const inside = { ms: 0 }
 const timed = (call: unknown) => (...args: number[]): unknown => {
   const start = now()
@@ -28,7 +28,7 @@ export interface Row {
   readonly what: string
   /** The best of the rounds: the others have waited for something else. */
   readonly usPerEntry: number
-  /** Of that, what the host itself took: messages, nodes, hashes. */
+  /** Of that, what the host took outside of the calls: messages, new nodes, hashes. */
   readonly hostUsPerEntry: number
   readonly instructionsPerEntry: number
   readonly callsPerEntry: number

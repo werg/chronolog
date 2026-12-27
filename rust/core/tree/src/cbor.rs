@@ -68,3 +68,34 @@ pub fn key_step(item: &[u8]) -> Result<Vec<u8>> {
         _ => Err(Error::Value("a key is text, bytes or a whole number of 64 bits")),
     }
 }
+
+/// Whether `b` is one value, plain or with others inside, and nothing more, in the one form there is; `below` is how many steps may go into it.
+pub fn whole(b: &[u8], below: usize) -> Result<()> {
+    if item(b, 0, below)? == b.len() { Ok(()) } else { Err(Error::Value("something follows its end")) }
+}
+fn item(b: &[u8], at: usize, below: usize) -> Result<usize> {
+    let (major, n, size) = head(b, at)?;
+    let mut to = at + size;
+    if !matches!(major, 4 | 5) {
+        to = end(b, at)?;
+        return if plain(&b[at..to]) { Ok(to) } else { Err(BAD) };
+    }
+    if n > 0 && below == 0 {
+        return Err(Error::Value("nested too deep"));
+    }
+    let mut last: &[u8] = &[];
+    for _ in 0..n {
+        if major == 5 {
+            let from = to;
+            to = end(b, from)?;
+            let key = &b[from..to];
+            if (last.len(), last) >= (key.len(), key) {
+                return Err(Error::Value("the keys of a map are not in order"));
+            }
+            key_step(key)?;
+            last = key;
+        }
+        to = item(b, to, below - 1)?;
+    }
+    Ok(to)
+}

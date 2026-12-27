@@ -83,15 +83,12 @@ const send = async (s: LogSession, input: Uint8Array, authorTimeMs?: number) => 
 }
 const balance = async (s: LogSession, name: string): Promise<number> => amountOf(await s.query('t0', { name: READ, ask: utf8(name) }) as Uint8Array)
 
-/** The next version of the tests' program: it takes over from these modules, with the state as it is or after converting it. `cured`: it can add to `poison`. */
-async function nextVersion(converts: string | null, same: string | null = null, cured = false): Promise<string> {
+/** The next version of the tests' program: it takes over from these modules, with the state as it is or after converting it. */
+async function nextVersion(converts: string | null, same: string | null = null): Promise<string> {
   const bytes = WASM.slice(), at = bytes.findIndex((_, i) => bytes[i] === 0x11 && bytes.subarray(i, i + 32).every(b => b === 0x11) && bytes.subarray(i + 32, i + 64).every(b => b === 0x22))
   const hash = (module: string | null) => module === null ? new Uint8Array(32) : hexToBytes(module.slice('cas:sha256-'.length))
   bytes.set([...hash(same), ...hash(converts)], at)
-  // The name of the row that breaks it when something is added
-  const poison = utf8('poison'), name = bytes.findIndex((_, i) => poison.every((b, j) => bytes[i + j] === b))
-  expect([at, name].every(i => i > 0)).toBe(true)
-  if (cured) bytes.set(utf8('cured!'), name)
+  expect(at).toBeGreaterThan(0)
   return `cas:sha256-${await cas.put(bytes, [], 'public')}`
 }
 const program = (module: string, own: Uint8Array = config({ split: BigInt(TOPICS.length) })) => ({ topic: TOPICS, interpreter: 'batch', module, config: batchConfig(own) })
@@ -419,8 +416,11 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     const none = await a.prove(DOMAIN, ['t9', 'x'], 'final', { neighbours: sealed })
     expect(check(one.topicsRoot, ['t9', 'x'], none.witness)).toEqual({ found: false })
     expect([none.root, none.cut]).toEqual([one.topicsRoot, one.cut])
-    // The program of the tests has trees of another kind (domain-tree-topics.test.ts has a witness for a row), and nothing is thrown away for that
-    await expect(a.prove(DOMAIN, ['t0', 'x'], one.state)).rejects.toThrow('BATCH_PROOF_FORMAT')
+    // So has every topic of the program, down to its rows
+    const paid = ['t0', utf8('p1')], row = await a.prove(DOMAIN, paid, one.state, { neighbours: sealed })
+    expect(check(one.topicsRoot, paid, row.witness)).toMatchObject({ found: 'value', value: 970 })
+    if (sealed) await expect(a.prove(DOMAIN, ['t0', 'x'], one.state)).rejects.toThrow('STATE_TREE_NEIGHBOUR')
+    expect(check(one.topicsRoot, ['t0', 'x'], (await a.prove(DOMAIN, ['t0', 'x'], one.state, { neighbours: sealed })).witness)).toEqual({ found: false })
     await send(a, give('p1', 'p3', 5))
     await settle()
     const two = await a.finalState(DOMAIN)
@@ -626,7 +626,8 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     expect(new Set(roots).size).toBe(3)
     await expect(a.changes('t0', 'fixture/rows/1', before, a.captureSnapshot(), () => undefined)).rejects.toThrow('BATCH_CHANGES_OTHER_PROGRAM')
     clock.t += 10
-    await send(a, give('p1', 'p3', 5))
+    // Its rows are bytes after a conversion, so nothing can be added to them unseen
+    await send(a, pay('p1', 'p3', 5))
     expect([await balance(a, 'p1'), await balance(a, 'p3')]).toEqual([965, 1_005])
     const cold = await coldCopy(a, open)
     expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
@@ -674,7 +675,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     await same()
     // Topics that had nothing in them when it took over
     for (let i = 0; i < 20; i++) await write(set(utf8(`new${i}`), amount(i)))
-    await write(give('p1', 'p3', 5))
+    await write(pay('p1', 'p3', 5))
     expect([await has(a, 'p1'), await has(a, 'p3'), await has(a, 'new7')]).toEqual([965, 1_005, 7])
     expect((await a.batchTopics('row/*')).length).toBeGreaterThanOrEqual(topics.length)
     await same()
@@ -732,20 +733,6 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     await a.close()
   })
 
-  it('gives what the last program could not put in to the next one', async () => {
-    const { a, clock, open, module } = await setUp(sealed)
-    clock.t += 10
-    await send(a, give('p1', 'poison', 5))
-    clock.t += 10
-    expect(await a.rebindTopic(program(await nextVersion(module)))).toMatchObject({ ok: true })
-    expect([await balance(a, 'p1'), await balance(a, 'poison')]).toEqual([995, 0])
-    clock.t += 10
-    expect(await a.rebindTopic(program(await nextVersion(a.bindings()[0]!.module, null, true)))).toMatchObject({ ok: true })
-    const cold = await coldCopy(a, open)
-    for (const s of [a, cold]) expect([await balance(s, 'p1'), await balance(s, 'poison'), stateRootOf(s.getEngine(DOMAIN))]).toEqual([995, 5, stateRootOf(a.getEngine(DOMAIN))])
-    for (const s of [a, cold]) await s.close()
-  })
-
   if (sealed) it('stops where it lacks a key, and goes on when it has it', async () => {
     const { a, clock, open, module } = await setUp(sealed)
     clock.t += 10
@@ -756,7 +743,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     // The next program converts the topics, and writes them with the new key
     expect(await a.rebindTopic(program(await nextVersion(module)))).toMatchObject({ ok: true })
     clock.t += 10
-    const root = stateRootOf(a.getEngine(DOMAIN)), { factId } = await send(a, give('p1', 'p3', 5)), cold = open(createLogIdentity())
+    const root = stateRootOf(a.getEngine(DOMAIN)), { factId } = await send(a, pay('p1', 'p3', 5)), cold = open(createLogIdentity())
     await giveTo(cold, AUTHORITY, a.heldEntries(AUTHORITY)!)
     const [first] = a.heldEntries(DOMAIN)!
     await hand([first!], cold, 1)

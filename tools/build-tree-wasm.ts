@@ -25,7 +25,8 @@ const MODULES = [
     args: [] as readonly string[],
     exports: [
       ...READ, 'build', 'edit', 'covered', 'record', 'recorded', 'key_of', 'keys_at', 'written_with', 'keys_of_edit', 'keys_hash', 'holds', 'seats', 'show_seat',
-      ...['new', 'free', 'open', 'release', 'keep', 'load', 'place', 'build', 'edit', 'whole', 'keys', 'proof', 'write'].map(name => `nodes_${name}`),
+      'whole_value',
+      ...['new', 'free', 'open', 'release', 'keep', 'load', 'place', 'build', 'edit', 'edit_with', 'told', 'whole', 'keys', 'list', 'differ', 'proof', 'write', 'write_after'].map(name => `nodes_${name}`),
     ],
   },
   { name: 'tree-check', args: ['--no-default-features'] as readonly string[], exports: [...READ] },

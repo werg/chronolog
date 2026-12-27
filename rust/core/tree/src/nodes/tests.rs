@@ -943,3 +943,84 @@ fn a_very_long_text_has_its_pieces_in_rows() {
         }
     }
 }
+
+/// The keys of a map, `most` at a time, with everything loaded that it asks for.
+fn listed(shelf: &Shelf, one: &mut Instance, tree: Id, name: &str, most: usize) -> Vec<Vec<u8>> {
+    let (path, mut all) = ([layout::text(name)], Vec::<Vec<u8>>::new());
+    loop {
+        match one.nodes.list(&mut one.store, tree, &path, all.last().map(|key| &key[..]), most).unwrap() {
+            Listed::Nothing => panic!("a map stands there"),
+            Listed::Lacking(lacking) => for digest in lacking {
+                let mut asked = false;
+                one.with(shelf, |_, _| if core::mem::replace(&mut asked, true) { Ok(()) } else { Err(Error::Missing(digest)) }).unwrap();
+            },
+            Listed::Keys(keys) => {
+                let last = keys.len() < most;
+                all.extend(keys);
+                if last {
+                    return all;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_map_is_listed_alike_warm_and_cold_in_any_steps() {
+    for private in [false, true] {
+        let keys = if private { all_keys(2) } else { vec![] };
+        let mut shelf = Shelf::default();
+        let (root, top, model) = some_cut(&mut shelf, &keys, 300, 300);
+        let mut lists = Vec::new();
+        for most in [1, 7, 10_000] {
+            let mut one = Instance::new(&keys, 300);
+            let tree = one.open(&shelf, &root, top);
+            lists.push(listed(&shelf, &mut one, tree, "accounts", most));
+            // And once more, with all of it here
+            lists.push(listed(&shelf, &mut one, tree, "accounts", most));
+        }
+        assert!(lists.windows(2).all(|two| two[0] == two[1]));
+        let mut sorted = lists[0].clone();
+        sorted.sort();
+        assert_eq!(sorted, model.maps[0].keys().cloned().collect::<Vec<_>>());
+        // With a node missing in the middle nothing is said, not even the keys before it
+        let mut one = Instance::new(&keys, 300);
+        let tree = one.open(&shelf, &root, top);
+        one.with(&shelf, |store, _| store.at(tree, &[layout::text("accounts")])).unwrap();
+        assert!(matches!(one.nodes.list(&mut one.store, tree, &[layout::text("accounts")], None, 10_000).unwrap(), Listed::Lacking(all) if !all.is_empty()));
+        one.with(&shelf, |store, _| store.at(tree, &[layout::text("nobody")])).unwrap();
+        assert_eq!(one.nodes.list(&mut one.store, tree, &[layout::text("nobody")], None, 5).unwrap(), Listed::Nothing);
+    }
+}
+
+#[test]
+fn what_is_written_after_a_state_is_enough_for_whoever_has_only_that() {
+    for seed in 1..=10 {
+        let (mut random, mut shelf, mut model) = (Random(seed * 32_452_843), Shelf::default(), Model::default());
+        let cut = if seed % 2 == 0 { 300 } else { CUT };
+        let new = || Instance { nodes: Nodes::public().with_cut(cut), ..Instance::new(&[], cut) };
+        let mut one = new();
+        let mut tree = one.nodes.build(&mut one.store, &Model::empty()).unwrap();
+        let first = one.nodes.write_after(&one.store, tree, None).unwrap();
+        let mut top = shelf.put(&mut one.known, &first).unwrap();
+        for _ in 0..25 {
+            let edits_now = model.change(&mut random, 40);
+            let next = one.with(&shelf, |store, nodes| nodes.edit(store, tree, &edits(&edits_now))).unwrap();
+            let made = one.with(&shelf, |store, nodes| nodes.write_after(store, next, Some(tree))).unwrap();
+            if !made.is_empty() {
+                // Whoever keeps the nodes has those of the state before, and gets these
+                let mut has = shelf.below(top);
+                top = shelf.put(&mut one.known, &made).unwrap();
+                has.extend(made.iter().map(|node| one.known.0[&node.digest]));
+                assert!(shelf.below(top).is_subset(&has));
+            }
+            tree = next;
+            // Whole from what the shelf has now
+            let mut cold = new();
+            let root = one.store.digest(tree);
+            let there = cold.open(&shelf, &root, top);
+            load_all(&shelf, &mut cold);
+            model.check(&shelf, &mut cold, there, &mut random, 10);
+        }
+    }
+}

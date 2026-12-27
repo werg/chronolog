@@ -5,7 +5,6 @@
  * |---|---|
  * | `topic`, `write` | by topic: its state, the id of its last accepted write |
  * | `tree` | by topic of a batch program: its state, a tree of its own that hangs here by its root. No topic stands here and under `topic` too |
- * | `waiting` | by topic of a batch program: what was added and the program could not put in, in the order of the log. Only where there is any |
  * | `program` | by topic, and by the name with a `*` that topics are made by: the hash of the program bound to it |
  * | `own` | by topic that somebody introduced: its reducer and whose it is (`OwnTopic`) |
  * | `results` | by topic: the results it keeps, by their numbers |
@@ -66,18 +65,18 @@ const NONCE = new Uint8Array(12)
 /** A key for each part and the places of the content it leads to: they say all that is sealed, so none ever seals two things. */
 const partKey = (key: StateKey, digest: Uint8Array, places: readonly string[]): Uint8Array => hkdfSha256(key.seal, digest, concatBytes(utf8('part'), ...places.map(hexToBytes)), 32)
 
-const EMPTY = { topic: {}, tree: {}, waiting: {}, program: {}, own: {}, write: {}, results: {}, last: {}, imported: {}, guests: {}, once: {} }
+const EMPTY = { topic: {}, tree: {}, program: {}, own: {}, write: {}, results: {}, last: {}, imported: {}, guests: {}, once: {} }
 const NOTHING = noRows()
 
 const resultRow = (r: WriteResult): unknown => [hexToBytes(r.factId), r.operationId, hexToBytes(r.authorHex), r.timeMs, r.result]
 const resultRows = ({ first, kept }: TopicResults): Map<number, unknown> => new Map(kept.map((r, i) => [first + i, resultRow(r)]))
 
-/** The edits for one topic, in a private state or a public one. It stands under `topic`, or, with a batch program, under `tree` and `waiting`, and never under both. What was there and goes needn't be loaded. */
+/** The edits for one topic, in a private state or a public one. It stands under `topic`, or, with a batch program, under `tree`, and never under both. What was there and goes needn't be loaded. */
 function topicEdits(topic: string, before: TopicState, after: TopicState, isPrivate: boolean, out: Edit[]): void {
   const was = before.has(topic) ? before.raw(topic) : undefined, now = after.has(topic) ? after.raw(topic) : undefined
   const wasTree = was instanceof TopicTree ? was : null, nowTree = now instanceof TopicTree ? now : null, wasPlain = before.has(topic) && wasTree === null
   const wasLoaded = wasPlain && (!(was instanceof TopicPage) || was.resident)
-  const at = (member: 'topic' | 'tree' | 'waiting'): Path => [member, topic]
+  const at = (member: 'topic' | 'tree'): Path => [member, topic]
   if (after.has(topic) && nowTree === null) {
     const value = residentValue(now) ?? null
     if (wasLoaded) for (const edit of changes(residentValue(was) ?? null, value, at('topic'))) out.push(edit)
@@ -86,10 +85,6 @@ function topicEdits(topic: string, before: TopicState, after: TopicState, isPriv
   const from = wasTree?.state?.root, to = nowTree?.state?.root
   if (to === undefined) { if (from !== undefined) out.push({ path: at('tree'), gone: true }) }
   else if (from === undefined || !equalBytes(from, to)) out.push({ path: at('tree'), known: to, private: isPrivate })
-  const waited = wasTree?.waiting ?? [], waits = nowTree?.waiting ?? []
-  if (waits.length === 0) { if (waited.length > 0) out.push({ path: at('waiting'), gone: true }) }
-  else if (waited.length === 0) out.push({ path: at('waiting'), value: waits })
-  else for (const edit of changes(waited, waits, at('waiting'))) out.push(edit)
 }
 
 /** `log` as a value. */
@@ -267,11 +262,6 @@ function edits(before: DomainRows, after: DomainRows, logBefore: LogRows | null,
   return { base: out, records }
 }
 
-const addsOf = (value: unknown): readonly Uint8Array[] => {
-  if (!Array.isArray(value) || value.length === 0 || !value.every(add => add instanceof Uint8Array)) throw damaged('what waits for a topic')
-  return value
-}
-
 /** A map as the tree gives it: with text keys only it is an object, and so is an empty one. */
 const entriesOf = (value: unknown): [unknown, unknown][] => value instanceof Map ? [...value as Map<unknown, unknown>] : Object.entries(value as object)
 
@@ -391,18 +381,17 @@ export class DomainTree {
     this.#tops.set(ref.root, ref)
     const tree = this.#parts.open(hexToBytes(ref.root))
     return this.#reading(tree, async () => {
-      const [names, trees, waiting, programs, writes, results, last, imported, guests, once, log, history, deadlines, exportKeys, outReceivers, own] = await Promise.all([
-        this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['tree'], 'keys'), this.#at(tree, ['waiting']), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']), this.#at(tree, ['guests']), this.#marksOf(tree),
+      const [names, trees, programs, writes, results, last, imported, guests, once, log, history, deadlines, exportKeys, outReceivers, own] = await Promise.all([
+        this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['tree'], 'keys'), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']), this.#at(tree, ['guests']), this.#marksOf(tree),
         this.#at(tree, ['log'], 'whole', null), this.#at(tree, ['history'], 'whole', null), this.#at(tree, ['deadlines'], 'whole', null), this.#at(tree, ['export'], 'keys', null), this.#at(tree, ['out'], 'keys', null), this.#at(tree, ['own']),
       ])
       if ((trees as string[]).length > 0) await this.#topics.ready()
       const states = new TopicState()
       for (const topic of names as string[]) states.set(topic, this.#page(tree, ['topic', topic], rows => rows.states.raw(topic), value => value))
-      const waits = new Map(entriesOf(waiting).map(([topic, adds]) => [topic as string, addsOf(adds)]))
-      for (const topic of new Set([...trees as string[], ...waits.keys()])) {
+      for (const topic of trees as string[]) {
         // One name has one state
         if (states.has(topic)) throw damaged(`${topic} stands under two members`)
-        states.set(topic, new TopicTree((trees as string[]).includes(topic) ? this.#treeAt(tree, topic) : null, waits.get(topic)))
+        states.set(topic, new TopicTree(this.#treeAt(tree, topic)))
       }
       const ids = (value: unknown) => new SharedMap(entriesOf(value).map(([topic, id]) => [topic as string, hexOf(id)]))
       const rows: DomainRows = {
@@ -520,8 +509,8 @@ export class DomainTree {
   }
 
   /**
-   * Loads a part of a batch program's topic. What it says is only for the program: nobody looks here for content that it names. A program may keep its trees in
-   * nodes of another form than ours (`stateParts`). Then there are no witnesses below its topics. A fold looks for wrong nodes, not this.
+   * Loads a part of a batch program's topic. What it says is only for the program: nobody looks here for content that it names. A fold looks for
+   * wrong nodes, not this.
    */
   async #loadTopic(topic: string, digest: Uint8Array): Promise<void> {
     await this.#topics.ready()
@@ -529,7 +518,7 @@ export class DomainTree {
     if (part === null) throw damaged('not a part of a state')
     try { this.#parts.load(digest, part.bytes) } catch (error) {
       throwHostFault(error)
-      throw new Error(`BATCH_PROOF_FORMAT: a node of ${topic} is wrong, or its program keeps another kind of tree`, { cause: error })
+      throw damaged(`a wrong node of ${topic}`)
     }
     this.#links.set(bytesToHex(digest), { hash, links: part.links })
   }

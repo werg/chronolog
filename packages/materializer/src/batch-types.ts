@@ -1,7 +1,7 @@
 /**
- * Batch programs, as the fold sees them: a WebAssembly module takes the states of some topics and a batch of facts, and gives their new
- * states, one outcome for each fact and the nodes that are new. `loadBatchProgram(module, bytes, limits)` in batch-program.ts compiles one and
- * gives a `BatchProgram`; the messages between host and module are in batch-messages.ts.
+ * Batch programs, as the fold sees them: a runner takes the states of some topics and a batch of facts, and gives their new
+ * states, one outcome for each fact and the nodes that are new. What a fact does is said by a WebAssembly module, which gets one fact at a time and asks the runner for all it
+ * wants to know of the states (batch-words.ts). `loadBatchProgram(module, bytes, limits)` in batch-program.ts compiles one and gives a `BatchProgram`.
  *
  * Everything here is synchronous and a function of what goes in. Nothing is stored: the caller stores `nodes`, or drops them with the
  * result. **A refused fact may change topics** (a ledger takes its fee), so take what a run gives whatever the outcomes say.
@@ -9,8 +9,8 @@
  *
  * ## Topics
  * Each topic has a state tree of its own, and `bound` says from a fact's bytes alone which topics it uses and how. A program sees the
- * topics it is given and no others. What the facts of one call do to each other goes through the states of the topics and nothing else, so
- * facts that share no topic can run together or apart. The root over all topics is the caller's; a program never sees the list of them.
+ * topics that the fact names and no others. What the facts of one call do to each other goes through the states of the topics and nothing else, so
+ * any cut of them into calls comes to the same. The root over all topics is the caller's; a program never sees the list of them.
  *
  * ## What a call throws
  * Whatever is thrown is no outcome, and nobody may record it as one. The call did nothing, and can be made again.
@@ -134,13 +134,8 @@ export interface BatchSignature {
 
 /** What follows from a fact's bytes alone, without any state or key. */
 export interface BatchBound {
-  /** The most fuel it can count. */
+  /** The most fuel it may take (`WASM_INSTRUCTIONS_PER_FUEL` instructions each). A fact that would take more is refused, and has taken all of it. */
   readonly fuel: number
-  /**
-   * The most memory of an instance it can take, in bytes, with every node it may need. What nodes take differs from device to device, so running
-   * out of memory over them can be no outcome. Hence `bound` refuses a fact that could need more than its share.
-   */
-  readonly room: number
   /** The topics it uses, sorted by the bytes of their names, each once. None for bytes that the program will refuse as garbage. */
   readonly uses: readonly BatchUse[]
   /**
@@ -180,7 +175,7 @@ export interface BatchOutcome {
   /** `accepted`, or why not. */
   readonly code: string
   readonly stage: string
-  /** What the program's own rules counted, never what the meter did. For `program:work_limit` the most they could have counted. */
+  /** What the runner counted: the program's instructions, its words and the bytes of its messages. For `program:work_limit` all that the fact might take. */
   readonly fuel: number
   readonly answer: Uint8Array
   /** It is refused for good: by its word this program, with the same config, refuses the entry in every later state and at any later time. */
@@ -188,8 +183,8 @@ export interface BatchOutcome {
 }
 
 /**
- * The host's own refusal: the program fails at this fact also alone, in a fresh instance and with twice as much of everything. Whatever it does
- * wrong with it comes to this, so that no fact and no mistake of a program stops a log.
+ * The runner's own refusal: the fact took more fuel than it may, or the program failed at it. Whatever it does wrong with it comes to this, so that no fact and no mistake of a
+ * program stops a log.
  */
 export const WORK_LIMIT = 'program:work_limit'
 /** The stage of `WORK_LIMIT`. */
@@ -218,23 +213,13 @@ export interface BatchNode extends CasNode {
 export interface BatchMade {
   /** Null: nothing is in it any more. A topic that is used and emptied is as one that never was. */
   readonly states: readonly (BatchState | null)[]
-  /** The nodes under them that were not there before, the lower ones first (none if nothing changed). */
+  /** The nodes under them that the states before didn't have at the same place, the lower ones first (none if nothing changed). */
   readonly nodes: readonly BatchNode[]
 }
 /** What `merge` made of a topic. */
 export interface BatchMerged {
   readonly state: BatchState | null
   readonly nodes: readonly BatchNode[]
-  /** Which of the adds the program failed at, by their place in the list. */
-  readonly waiting: readonly number[]
-}
-/**
- * Something that was added to a topic by a fact that counted, and that the program failed to put in. The topic is as if it had not come, on every
- * device. The caller keeps it beside the topic, shows it as arrived and waiting, and gives it to `merge` again under the next program.
- */
-export interface BatchWaiting extends BatchAdd {
-  /** The number of the fact in the call. */
-  readonly fact: number
 }
 /** The first states: the program says which topics there are. */
 export interface BatchStarted {
@@ -280,11 +265,6 @@ export interface BatchRun {
   readonly facts: readonly BatchFact[]
   /** What `bound` says of each fact under this config. */
   readonly bounds: readonly (BatchBound | null)[]
-  /**
-   * Decide each fact by itself, in an instance of its own. That is what its outcome means, and it is much slower. With a program that keeps its word it
-   * changes nothing. It is for those who come to another root than the others: with this all come to the same, whatever the program does.
-   */
-  readonly alone?: boolean
   /** Also give the states after each fact, and their nodes. */
   readonly each?: boolean
   /** Then every topic has to be given with its state. */
@@ -292,7 +272,7 @@ export interface BatchRun {
   /** The witnesses of a private state may show the places of neighbouring rows. Without it `evidence` may end as the fault `neighbours`. */
   readonly neighbours?: boolean
 }
-/** Something added to a topic, in the bytes of the program: `merge` puts it into the state. `topic` is the topic's number in the call. */
+/** Something added to a topic, with the place where it belongs: `merge` puts it into the state. `topic` is the topic's number in the call. */
 export interface BatchAdd {
   readonly topic: number
   readonly add: Uint8Array
@@ -305,8 +285,6 @@ export interface BatchResult {
   readonly outcomes: readonly BatchOutcome[]
   /** One for each fact: what it added, also if it was refused. */
   readonly adds: readonly (readonly BatchAdd[])[]
-  /** What of that is not in the states of topics that were given. */
-  readonly waiting: readonly BatchWaiting[]
   /** With `each`, one for each fact: the topics it wrote, as they were after it. One that it left as it was may be missing. With a `trace` also those it only added to, if their state was given. */
   readonly each?: readonly (readonly { readonly topic: number; readonly state: BatchState | null }[])[]
   /** With `trace`, one for each fact. */
@@ -366,8 +344,6 @@ export interface BatchAbout {
   readonly interfaces: readonly string[]
   /** The modules (content hashes) it can follow: with their state as it is, or after `adopt`. One that is not here it cannot follow. */
   readonly adopts: readonly { readonly module: string; readonly how: 'same' | 'converts' }[]
-  /** Instructions for each unit of fuel, before a fact is run alone. */
-  readonly guard: number
   /**
    * Its commands count only in an entry whose part `approved` says that its author was asked about exactly them. The host sees to
    * that, at the entry's place, before the program runs. The module writes the field only as `true`.
@@ -396,17 +372,17 @@ export interface BatchHost {
  * log, as the meter's own rules are.
  */
 export interface BatchLimits {
-  /** The most instructions one fact may take in company, whatever the module's `guard` says. Alone it is twice as many. */
+  /** The most instructions one fact may take, whatever `bound` says. */
   readonly maxGuard: number
-  /** The most memory of an instance in company, in bytes (whole pages of 64 KiB). Alone it is twice as much. */
+  /** The most memory of an instance, in bytes (whole pages of 64 KiB). */
   readonly memoryBytes: number
-  /** The units of fuel that a step judged for another program counts as, whatever that step says. */
+  /** The units of fuel that a verdict on another program's step costs, whatever that step says. A step that takes more has none. */
   readonly judgeFuel: number
 }
 
 /**
- * A module that is compiled and has said what it is. It keeps instances between calls, which hold the nodes they have read; that saves
- * time and changes no answer.
+ * A module that is compiled and has said what it is, with its runner. That keeps the nodes it has read or made and the instances, which saves time and changes no answer: the
+ * module itself begins every call as it was compiled.
  */
 export interface BatchProgram {
   /** Its content hash. */
@@ -414,8 +390,8 @@ export interface BatchProgram {
   readonly about: BatchAbout
   readonly limits: BatchLimits
   /**
-   * What follows from each fact's bytes alone: the most fuel it can count, the topics it uses, and what it says as an entry of its own. Null
-   * for one whose answer does not come in time, or that could need more than `limits.memoryBytes`: such a fact uses nothing and is refused
+   * What follows from each fact's bytes alone: the most fuel it may take, the topics it uses, and what it says as an entry of its own. Null
+   * for one whose answer does not come in time: such a fact uses nothing and is refused
    * with `program:work_limit`. Another config may give another answer. `stopped` hears why, which is for people alone and never an outcome.
    */
   bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[]
@@ -423,8 +399,8 @@ export interface BatchProgram {
   start(context: BatchContext, genesis: Uint8Array, host: BatchHost, keysOf?: (name: string) => readonly BatchKey[]): BatchStarted | BatchRefused
   run(context: BatchContext, run: BatchRun, host: BatchHost): BatchResult
   /**
-   * Put into `topic` what was added to it, all under the one `stateKey` of `context`: with adds from several, one call for each, rising.
-   * Among adds of one key the order changes nothing, and the state is the one that `run` gives.
+   * Put into `topic` what was added to it, all under the one `stateKey` of `context`: with adds from several, one call for each, rising. The runner does that
+   * itself, and it never fails. Among adds of one key the order changes nothing, and the state is the one that `run` gives.
    */
   merge(context: BatchContext, topic: BatchTopic, adds: readonly Uint8Array[], host: BatchHost): BatchMerged
   /** Run one step again from its evidence alone, that of a fact or of a conversion. No key of the log is needed. */
@@ -440,15 +416,15 @@ export interface BatchProgram {
   follows(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore): 'same' | 'converts' | BatchRefused
   /**
    * One step of converting a topic of `before`; `so` is what the step before this one gave. The program cuts a large topic into steps, so that
-   * no topic is too large: a step may take what one fact may take in reading and loading, however many there are. What it makes of a topic
+   * no topic is too large: a step may take 2^32 instructions, however many there are. What it makes of a topic
    * depends on the topic, its name and the two configs alone, so it can be made as soon as the change is known and stays right until
    * the topic is written again. If one topic is refused, the program follows in none.
    *
    * A program that does not answer is refused with `PROGRAM_FAILED`, since otherwise it would stop the log for good. That holds for what it
-   * does itself, in a fresh instance; whatever this device or its copy of the state is to blame for is thrown, as everywhere.
+   * does itself; whatever this device or its copy of the state is to blame for is thrown, as everywhere.
    */
   adopt(context: BatchContext, before: BatchBefore, topic: BatchTopic, host: BatchHost, so?: BatchAdopted, trace?: BatchTraceKind): BatchAdopted | BatchRefused
-  /** Drop the instances: their memory, and any key in it. */
+  /** Drop all that is kept: instances, nodes and any key. */
   forget(): void
 }
 
@@ -463,7 +439,7 @@ export class MissingPartsError extends MissingContentNodesError {
   }
 }
 
-/** Nodes are missing for fact number `done.outcomes.length` of a `run`, and `done` is what came of the facts before it: go on from there. */
+/** Nodes are missing for fact number `done.outcomes.length` of a `run`, and maybe for others after it, and `done` is what came of the facts before it: go on from there. */
 export class BatchInterruptedError extends MissingContentNodesError {
   /** Empty where another module is missing. */
   readonly parts: MissingPartsError['parts']
@@ -502,11 +478,11 @@ export class WrongNodeError extends Error {
 }
 
 /**
- * Why the program did not answer, in its own words: the host sent something it may not; the config is none of this program; the tables are
- * none that any version of it wrote; it does not offer this interface; a witness would show neighbours; no room; no key opens a place; a
- * fact is dated before the one ahead of it, so the host has the order wrong; a topic is used that was not given, or only as `unseen`.
+ * Why there is no answer. The program says: the runner sent something it may not; the config is none of this program; the tables are none that any version of it
+ * wrote; it does not offer this interface. The runner says: a witness would show neighbours; no key opens a place; a fact is dated before the one ahead of it, so the
+ * caller has the order wrong; a topic is used that was not given, or only as `unseen`.
  */
-export type BatchFaultReason = 'message' | 'config' | 'state' | 'interface' | 'neighbours' | 'memory' | 'key' | 'time' | 'topics'
+export type BatchFaultReason = 'message' | 'config' | 'state' | 'interface' | 'neighbours' | 'key' | 'time' | 'topics'
 export class BatchFaultError extends Error {
   readonly code = 'BATCH_FAULT' as const
   constructor(

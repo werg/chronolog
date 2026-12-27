@@ -142,6 +142,16 @@ export class StateParts {
     return typeof count === 'number' ? readParts(this.#module.output(), count) : count
   }
 
+  /** The parts of `tree` that `before` doesn't have at the same place (null: all of them), for whoever has all of that state and maybe no other. */
+  writeAfter(tree: PartsTree, before: PartsTree | null): readonly NewPart[] | NotShown {
+    const at = this.#at
+    const count = this.#module.result(e => e.nodes_write_after(at, tree.id, before === null ? 0xffff_ffff : before.id))
+    return typeof count === 'number' ? readParts(this.#module.output(), count) : count
+  }
+
+  /** For whoever has paths and values as bytes and hands them on (`TreeWords`). */
+  words(): TreeWords { return new TreeWords(this.#module, () => this.#at) }
+
   /**
    * From here on the parts of the states with these roots are kept, and nobody has to have kept any other: `write` gives those again that were made here, and
    * `placeOf` names no part that may be gone. Only parts that were loaded can't be given again, so every state that still lacks some has to be among these.
@@ -163,6 +173,104 @@ export class StateParts {
     const at = this.#at
     if (!this.#module.lost) this.#module.run(e => { e.nodes_free(at) })
     this.#id = -1
+  }
+}
+
+const u32 = (n: number): Uint8Array => new Uint8Array(Uint32Array.of(n).buffer)
+const NOTHING = new Uint8Array(0)
+
+/** Edits, each a path with its new value or null. */
+export type WordEdits = readonly (readonly [path: Uint8Array, value: Uint8Array | null])[]
+/** As `putEdits` writes them. */
+const editParts = (edits: WordEdits): Uint8Array[] => edits.flatMap(([path, value]) => value === null ? [path, Uint8Array.of(0)] : [path, Uint8Array.of(1), u32(value.length), value])
+
+/** What stands somewhere: bytes, null for nothing, or the digests of the parts to load before that can be said. */
+export type WordAnswer = Uint8Array | null | { readonly lacking: readonly Uint8Array[] }
+/** What a place holds: `value` for a plain one, `long` for a long text or byte string. */
+export type PlaceKind = 'nothing' | 'value' | 'record' | 'map' | 'list' | 'long'
+const PLACE_KINDS: readonly PlaceKind[] = ['nothing', 'value', 'record', 'map', 'list', 'long', 'long']
+
+/**
+ * The states of one `StateParts` by bytes: a path as the module reads it, a count (4, the lower byte first) and for each step its length (4) and its bytes; a value in
+ * canonical CBOR. A path that is none, or an edit that can't be made, throws an `Error`.
+ */
+export class TreeWords {
+  readonly #module: TreeModule<TreeExports>
+  readonly #of: () => number
+  constructor(module: TreeModule<TreeExports>, of: () => number) { this.#module = module; this.#of = of }
+
+  #say(kind: number | NotShown): WordAnswer {
+    if (typeof kind !== 'number') return { lacking: [kind.digest] }
+    if (kind === 0) return null
+    const out = this.#module.output()
+    return kind === 1 ? out : { lacking: Array.from({ length: out.length / 32 }, (_, i) => out.slice(32 * i, 32 * (i + 1))) }
+  }
+  /** All that stands there. */
+  value(tree: PartsTree, path: Uint8Array): WordAnswer {
+    const at = this.#of()
+    return this.#say(this.#module.callOn([path], (e, size) => e.nodes_whole(at, tree.id, size)))
+  }
+  /** What stands there: a plain value, or how much, bytes of a long text or byte string, members of a map or list. */
+  place(tree: PartsTree, path: Uint8Array): { readonly kind: PlaceKind; readonly count: number; readonly value?: Uint8Array } | { readonly lacking: readonly Uint8Array[] } {
+    const kind = this.#module.callOn([path], (e, size) => e.get(tree.id, size))
+    if (typeof kind !== 'number') return { lacking: [kind.digest] }
+    const name = PLACE_KINDS[kind]!
+    if (kind === 0) return { kind: name, count: 0 }
+    const out = this.#module.output()
+    if (kind === 1) return { kind: name, count: 1, value: out.subarray(32) }
+    return { kind: name, count: kind === 2 ? 64 : Number(new DataView(out.buffer, out.byteOffset).getBigUint64(32, true)) }
+  }
+  /** Up to `most` keys of the map there that come after the key `after`, each with its length (4) before it. */
+  list(tree: PartsTree, path: Uint8Array, most: number, after: Uint8Array = NOTHING): WordAnswer {
+    const at = this.#of()
+    return this.#say(this.#module.callOn([path, u32(most), after], (e, size) => e.nodes_list(at, tree.id, size)))
+  }
+  /** The same for the keys under which `tree` has something else than `was`. */
+  differ(was: PartsTree, tree: PartsTree, path: Uint8Array, most: number, after: Uint8Array = NOTHING): WordAnswer {
+    const at = this.#of()
+    return this.#say(this.#module.callOn([path, u32(most), after], (e, size) => e.nodes_differ(at, was.id, tree.id, size)))
+  }
+  /** The state after the edits, each a path with its new value or null. `keys`: those of this one edit, for a tree from a witness (`open`). */
+  with(tree: PartsTree, edits: WordEdits, keys?: Uint8Array): PartsTree | NotShown {
+    const at = this.#of(), parts = editParts(edits)
+    const id = keys === undefined ? this.#module.callOn(parts, (e, size) => e.nodes_edit(at, tree.id, size))
+      : this.#module.callOn([keys.length === 0 ? Uint8Array.of(0) : Uint8Array.of(2), ...keys.length === 0 ? [] : [u32(keys.length), keys], ...parts], (e, size) => e.nodes_edit_with(at, tree.id, size))
+    return typeof id !== 'number' ? id : this.#tree(id)
+  }
+  #tree(id: number): PartsTree {
+    this.#module.run(e => { e.digest(id) })
+    return { id, root: this.#module.output() }
+  }
+
+  // ---- for a judge ----
+
+  /** Notes from here on what is looked into. */
+  record(): void { this.#module.run(e => { e.record() }) }
+  /** The witness for all since the last `record` that has no such end yet, as far as it lies in `tree`. */
+  recorded(tree: PartsTree, neighbours: boolean): Uint8Array {
+    this.#module.result(e => e.recorded(tree.id, neighbours ? 1 : 0))
+    return this.#module.output()
+  }
+  /** Ends a recording that nobody needs. */
+  unrecorded(tree: PartsTree): void { this.#module.run(e => { e.recorded(tree.id, 1) }) }
+  /** The keys that these edits of a private state need, from all it has, the one to write with last. */
+  keysFor(tree: PartsTree, edits: WordEdits, keys: readonly PlaceKey[]): Uint8Array {
+    const parts = editParts(edits)
+    this.#module.callOn([u32(keys.length), ...keys.flatMap(k => [k.secret, k.inside]), ...parts], (e, size) => e.keys_of_edit(tree.id, size))
+    return this.#module.output()
+  }
+  /** Whether the keys of one edit cover it. */
+  covered(tree: PartsTree, edits: WordEdits, keys: Uint8Array): boolean | NotShown {
+    const parts = editParts(edits)
+    const covered = this.#module.callOn([Uint8Array.of(2), u32(keys.length), keys, ...parts], (e, size) => e.covered(tree.id, size))
+    return typeof covered === 'number' ? covered === 1 : covered
+  }
+  /** The state with this root as far as `witness` shows it. */
+  open(root: Uint8Array, witness: Uint8Array): PartsTree { return this.#tree(this.#module.open(root, witness, { maxBytes: 2 ** 26, maxNodes: 2 ** 20 })) }
+  /** Takes in the keys of maps and the pieces of long values that `value` has: a witness has only their places and digests. */
+  told(value: Uint8Array): void {
+    const at = this.#of()
+    this.#module.callOn([value], (e, size) => e.nodes_told(at, size))
   }
 }
 

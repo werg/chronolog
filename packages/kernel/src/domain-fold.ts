@@ -1092,8 +1092,8 @@ export interface DomainFoldState {
   readonly results?: readonly (readonly [string, TopicResults])[]
   /** `[topic, times]`: each topic's deadlines (absent when none has one). */
   readonly deadlines?: readonly (readonly [string, readonly number[]])[]
-  /** `[topic, state, what waits]` of batch programs' topics, by topic (absent when none has one). */
-  readonly trees?: readonly (readonly [string, TreeState | null, readonly Uint8Array[]])[]
+  /** `[topic, state]` of batch programs' topics, by topic (absent when none has one). */
+  readonly trees?: readonly (readonly [string, TreeState | null])[]
 }
 
 /** The results a topic keeps, oldest first, and which number the first has among all it ever had. */
@@ -1420,7 +1420,7 @@ export class DomainFoldEngine {
       ...(this.#at.once.size > 0 ? { once: [...this.#at.once.entries()].map(([map, marks]) => [map, [...marks]] as const) } : {}),
       ...(this.#at.results.size > 0 ? { results: [...this.#at.results].map(([topic, results]) => [topic, residentValue(results)] as const) } : {}),
       ...(this.#at.deadlines.size > 0 ? { deadlines: [...this.#at.deadlines] } : {}),
-      ...(trees.length > 0 ? { trees: trees.map(([topic, tree]) => [topic, tree.state, tree.waiting] as const) } : {}),
+      ...(trees.length > 0 ? { trees: trees.map(([topic, tree]) => [topic, tree.state] as const) } : {}),
     }
   }
 
@@ -1476,7 +1476,7 @@ export class DomainFoldEngine {
     for (const [topic, own] of state.own ?? []) this.#at.own.set(topic, own)
     for (const [who, row] of state.guests ?? []) this.#at.guests.set(who, row)
     for (const [, marks] of state.once ?? []) for (const [name, entry] of marks) this.#at.once.set(name, entry)
-    for (const [topic, tree, waiting] of state.trees ?? []) this.#at.states.set(topic, new TopicTree(tree, waiting))
+    for (const [topic, tree] of state.trees ?? []) this.#at.states.set(topic, new TopicTree(tree))
     for (const [topic, factId] of state.lastOps) this.#at.writes.set(topic, factId)
     for (const [principal, opId, authorTimestampMs] of state.authorLastOps) {
       if (!HEX64.test(principal)) throw new Error('FOLD_STATE_INVALID: authorLastOps is keyed by principal id')
@@ -1842,8 +1842,8 @@ export class DomainFoldEngine {
     const now = new Map(group.topics)
     let done = 0
     void (async () => {
-      const states = new Map<string, TreeState | null>(), waiting = new Map<string, readonly Uint8Array[]>()
-      for (const [topic, tree] of group.topics) { states.set(topic, await this.#merged(topic, tree)); waiting.set(topic, tree.waiting) }
+      const states = new Map<string, TreeState | null>()
+      for (const [topic, tree] of group.topics) states.set(topic, await this.#merged(topic, tree))
       const commands = group.jobs.map(({ row, plan }, i) => {
         const shown = group.shown[i]?.given
         return { entry: row.entry, input: plan!.batch!.input, atMs: clockOf(row), placeMs: placeOf(row), ...(shown !== undefined && shown.length > 0 ? { shown } : {}) }
@@ -1861,9 +1861,7 @@ export class DomainFoldEngine {
         const job = group.jobs[done]!, shown = group.shown[done], { id: factId, by } = job.row.entry, { index, topic, bound: { uses } } = job.plan!.batch!, run = job.run!
         const accepted = result.code === 'accepted', next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
         for (const u of uses) if (u.how !== 'add') run.reads.set(u.name, now.get(u.name)!)
-        // What it failed to put in stays beside the states from here on
-        for (const [name, add] of result.waiting) waiting.set(name, [...waiting.get(name)!, add])
-        for (const [name, state] of result.states) next.set(name, new TopicTree(state, waiting.get(name)))
+        for (const [name, state] of result.states) next.set(name, new TopicTree(state))
         for (const [name, add] of result.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
         if (accepted && shown !== undefined) for (const [name, record] of shown.records) next.set(name, record)
         run.outcomes.push({ factId, index, topic, status: accepted ? 'accepted' : 'rejected', ...(accepted ? {} : { reason: result.code }), usage: ZERO_USAGE, totalFuel: result.fuel, ...(result.answer.length > 0 ? { answer: result.answer } : {}) })
@@ -2798,9 +2796,8 @@ export class DomainFoldEngine {
               const atMs = clockOf(row)
               await batch.program.run([{ entry, input: batch.input, atMs, placeMs: placeOf(row), ...(given.length > 0 ? { shown: given } : {}) }], states, atMs, result => { done = result })
               if (done === undefined) throw new Error('BATCH_RUN_INCOMPLETE')
-              const waiting = new Map<string, readonly Uint8Array[]>([...trees].map(([name, tree]) => [name, tree.waiting])), next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
-              for (const [name, add] of done.waiting) waiting.set(name, [...waiting.get(name)!, add])
-              for (const [name, state] of done.states) next.set(name, new TopicTree(state, waiting.get(name)))
+              const next = new Map<string, unknown>(), adds = new Map<string, Uint8Array[]>()
+              for (const [name, state] of done.states) next.set(name, new TopicTree(state))
               for (const [name, add] of done.adds) if (!next.has(name)) adds.set(name, [...adds.get(name) ?? [], add])
               batchLeft = { states: next, adds, written: done.code === 'accepted' ? uses.filter(u => u.how === 'write').map(u => u.name) : [] }
             }

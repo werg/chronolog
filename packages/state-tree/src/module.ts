@@ -90,6 +90,16 @@ export class TreeModule<E extends CheckExports = CheckExports> {
     return this.result(e => run(e, size))
   }
 
+  /** The same on bytes that are there already, one behind the other. */
+  callOn(parts: readonly Uint8Array[], run: (exports: E, size: number) => number): number | NotShown {
+    const size = parts.reduce((n, part) => n + part.length, 0)
+    let at = this.run(e => e.input(size)) >>> 0
+    if (at === 0) throw new HostFaultError('STATE_TREE_MEMORY: there is no room for it')
+    const memory = new Uint8Array(this.#exports.memory.buffer)
+    for (const part of parts) { memory.set(part, at); at += part.length }
+    return this.result(e => run(e, size))
+  }
+
   /** What a call gave: `call` for one without bytes. */
   result(run: (exports: E) => number): number | NotShown {
     const result = this.run(run)

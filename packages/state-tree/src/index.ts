@@ -303,12 +303,14 @@ export function showRight(tree: Tree, audience: string, person: Seated, device: 
 }
 
 export { type Answer, changes, type Edit, type NotShown, pathLimits, type SeatBinding, TreeKeyError, WitnessError, type WitnessLimits }
+/** Whether these bytes are one value that a state can have so many steps from its root. */
+export const isTreeValue = (value: Uint8Array, depth: number): boolean => host.load().callOn([value], (e, size) => e.whole_value(depth, size)) === 1
 /** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
 export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }, states?: boolean): StateParts => new StateParts(host.load(), keys, states)
 
 export { deriveMapPlaceKey, encodeStepBytes, extractPrivatePathSalt, placeOfStep, seatHandleDigest, seatSubjectDigest } from './witness.js'
 export { valuesIn } from './values-in.js'
 export type { PlaceKey } from './exports.js'
-export type { NewPart, PartLink, PartPlace, PartsTree, StateParts, WholeAnswer } from './parts.js'
+export type { NewPart, PartLink, PartPlace, PartsTree, PlaceKind, StateParts, TreeWords, WholeAnswer, WordAnswer, WordEdits } from './parts.js'
 export type { Path, Plain, Step } from './value.js'
 export { type Scope, scopeOf, type Use, useOf } from './uses.js'

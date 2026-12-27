@@ -36,7 +36,7 @@ const send = async (s: LogSession, input: Uint8Array) => {
   return s.authorCommand({ topic: bound!.topics[0]!.name, command: 'entry', input })
 }
 
-/** Where an entry may cost 20,000 units, a payment announces a good fifth of that: twice as many as one sender may have tried in vain. */
+/** Where an entry may cost 1,500 units, a payment announces a good fifth of that: twice as many as one sender may have tried in vain. */
 const JUNK = 10 * TRIED.each
 
 const GROUP = 'a1'.repeat(32), KEY = generateEpochKey()
@@ -132,7 +132,7 @@ it.each([
 }, 120_000)
 
 it('of two payments with the same money a link brings one in, junk counts against the link, and what a batch names is taken anyway', async () => {
-  const { owner, session, clock } = await setUp({ factFuel: 20_000 }), judge = await session(owner), payer = await session(createLogIdentity(), null)
+  const { owner, session, clock } = await setUp({ factFuel: 1_500 }), judge = await session(owner), payer = await session(createLogIdentity(), null)
   await reconcilePeerSessions(judge, payer)
   const one = await send(payer, pay('p1', 'p2', 1_000))
   clock.ahead += 5
@@ -171,7 +171,7 @@ it('what a batch names is taken by a device that had let it go: there somebody e
 }, 120_000)
 
 it('somebody who hands in junk is handed on no more for a while, and everybody else is', async () => {
-  const { owner, app, host, genesis, session, stored } = await setUp({ factFuel: 20_000 }), judge = await app(owner), offered = vi.spyOn(judge.session, 'ingestOffer')
+  const { owner, app, host, genesis, session, stored } = await setUp({ factFuel: 1_500 }), judge = await app(owner), offered = vi.spyOn(judge.session, 'ingestOffer')
   const junk = await session(createLogIdentity(), null), payer = await session(createLogIdentity(), null)
   for (const s of [junk, payer]) await reconcilePeerSessions(judge.session, s)
   const handIn = async (from: LogSession, id: string, caller: string) => {
@@ -205,7 +205,7 @@ it('in a private domain nobody is tried: whoever reads it and may not write ther
 }, 120_000)
 
 it('a member that names junk in its batch gets no more of it in than one sender may, and what another member names is looked at all the same', async () => {
-  const members = [1, 2, 3].map(() => createLogIdentity()), { owner, session, clock } = await setUp({ factFuel: 20_000, members })
+  const members = [1, 2, 3].map(() => createLogIdentity()), { owner, session, clock } = await setUp({ factFuel: 1_500, members })
   const judge = await session(owner), other = await session(members[0]!), junk = await session(createLogIdentity(), null), payer = await session(createLogIdentity(), null)
   for (const s of [junk, payer]) await reconcilePeerSessions(judge, s)
   const ids: string[] = [], known = (some: readonly string[]) => some.filter(id => judge.knownFact(DOMAIN, id) !== undefined)

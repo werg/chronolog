@@ -59,11 +59,10 @@ ones would have two roots.
   moves all items behind it.
 
 **The topics of a [batch program](BATCH_PROGRAMS.md)** stand under a member of their own, `tree`, each by the root of its own tree. The others stand under `topic`, and no topic
-under both. What a program failed to put into a topic stands under `waiting`, by topic, in the order of the log; a topic for which nothing waits is not there.
+under both.
 
 - The digest of the member `tree` is the root of a tree that has these topics and nothing else. So a path through all topics of a program needs nothing of the rest of the domain.
 - Nobody but the program's module looks into such a topic. Only the module knows which content its rows name; a value that looks like the name of content is none by itself.
-- What waits is part of the state: two domains that differ in nothing else have two roots.
 - When a topic goes over from one kind of program to the other, one step takes it out of the one member and puts it into the other.
 
 **The authority state** is a tree of the same kind. Its registers stand in maps and lists. Beside them the
