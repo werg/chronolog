@@ -8,9 +8,9 @@
 
 use chronolog_wasm_native::{
     sizes::{Kind, class_for},
-    stated::{self, Proof, Question},
+    stated::{self, Proof, Question, TOO_LARGE},
 };
-use chronolog_wasm_native_checker::{program, unpinned, wire};
+use chronolog_wasm_native_checker::wire;
 use rand::{SeedableRng, rngs::StdRng};
 
 /// So much of a run is proved: beyond that it isn't tried.
@@ -32,9 +32,6 @@ impl<'a> Reader<'a> {
         self.take(n as usize)
     }
 }
-
-/// Begins the reason if the proof is refused for its size alone.
-pub const TOO_LARGE: &str = "too large";
 
 /// The run's name, what a hidden program is known by (32 bytes, or zeros), and the proof. `most_words`: how much is committed to at once; it takes about 100 bytes of memory for each.
 ///
@@ -70,10 +67,10 @@ pub fn prove(
         return Err("a request with more than belongs to it".into());
     }
     let (program, secret) = if program_salt == [0; 32] {
-        (program(module)?, None)
+        (stated::program(module)?, None)
     } else {
         let (program, secret) = stated::hide(module, program_salt)?;
-        (unpinned(program), Some(secret))
+        (program, Some(secret))
     };
     let rng = StdRng::from_seed(seed);
     let (run, name, known_by) = stated::run(&program, secret.as_ref(), &of, MOST_STEPS)?;
@@ -100,10 +97,14 @@ pub fn prove(
         program: known_by,
         shards: stated::prove_run(&program, &run, open, most_words, rng)?,
     };
+    let bytes = wire::write(wire::With::Names, &proof.shards);
+    if bytes.len() > wire::MAX_BYTES {
+        return Err(format!("{TOO_LARGE}: a proof of {} bytes", bytes.len()).into());
+    }
     Ok([
         &proof.run[..],
         &proof.program.unwrap_or_default(),
-        &wire::write(wire::With::Names, &proof.shards),
+        &bytes,
     ]
     .concat())
 }

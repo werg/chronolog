@@ -28,7 +28,7 @@ use crate::{
     listed::Beside,
     modules::{self, Checked, Modules, Outline, Rooted, Whose},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
-    system::{Packed, Soundness, System, has_places, log_committed, time},
+    system::{MOST_PRODUCTS, Packed, Soundness, System, has_places, log_committed, time},
     wide::{Pinned, Root},
 };
 
@@ -595,6 +595,8 @@ fn kept<K: PartialEq, T>(
 
 /// The rate of every proof that somebody sends, as a power of a half.
 const RATE: usize = 1;
+/// Begins the reason if a proof is refused for nothing but its size: a folded one may still be made.
+pub const TOO_LARGE: &str = "too large";
 
 /// The modules of a program as whoever proves its runs has them: their tables, and what these are known by.
 struct Known {
@@ -752,7 +754,12 @@ fn system_at(
     // One shard alone draws its numbers itself
     let sound = if shards == 1 { sound } else { sound.with_work() };
     sound.holds()?;
-    Ok(System::of_arrays(chips, arrays, log_inverse_rate, hiding, shards, sound.work))
+    let system = System::of_arrays(chips, arrays, log_inverse_rate, hiding, shards, sound.work);
+    let products = system.products();
+    if products > MOST_PRODUCTS {
+        return Err(format!("{TOO_LARGE}: {products} products check it, and a device takes {MOST_PRODUCTS}").into());
+    }
+    Ok(system)
 }
 
 /// The two tables of each module.
@@ -1110,6 +1117,23 @@ mod tests {
         }
         let of = |last: usize| Shards { sizes: Sizes::Class(24), proofs: vec![vec![0; 100], vec![0; 100], vec![0; last]] }.count();
         assert_eq!([of(100), of(WORK_BYTES)], [3, 2]);
+    }
+
+    /// A device checks a run that knows dozens of modules, too, and one that no device could check is refused by the prover and by the checker.
+    #[test]
+    fn a_module_more_costs_a_check_little() {
+        let program = process(&wat::parse_str("(module (func (export \"_start\")))").unwrap(), &[]).unwrap();
+        let mut outline = Outline::of(&program);
+        let mut with = |modules: usize| {
+            outline.modules.truncate(1);
+            outline.modules.resize(1 + modules, [10, 6]);
+            outline.whose = Whose::System(modules as u64);
+            system_at(&outline, &Sizes::Class(24), 1, RATE, true).map(|s| s.products())
+        };
+        let [one, many] = [1, 33].map(|n| with(n).unwrap());
+        assert!((many - one) / 32 < 1000, "{one} products with one module, {many} with 33");
+        let why = with(100).err().unwrap().to_string();
+        assert!(why.starts_with(TOO_LARGE), "{why}");
     }
 
     /// With more rows the number of steps would run into the fuel.

@@ -57,6 +57,8 @@ pub(crate) struct Around {
     pub verifier: IOPVerifier<B128>,
     pub layout: Arc<WitnessLayout<B128>>,
     constants: Vec<B128>,
+    /// How many products it has, before they are filled up to a power of two.
+    pub products: usize,
 }
 impl Around {
     pub fn new(inner: IronSpartanBuilderChannel<B128>) -> Self {
@@ -72,6 +74,7 @@ impl Around {
         }
         Self {
             constants: cs.constants().to_vec(),
+            products: cs.mul_constraints().len(),
             verifier: IOPVerifier::new(ConstraintSystemPadded::new(cs)),
             layout: Arc::new(layout.with_blinding()),
         }

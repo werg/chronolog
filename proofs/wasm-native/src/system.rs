@@ -191,6 +191,10 @@ pub fn log_committed(chips: &[(Chip, usize)], log_inverse_rate: usize) -> usize 
     committed(chips, log_inverse_rate).log_len() + 1
 }
 
+/// So many products the outer circuit of a hiding proof may have. They are filled up to a power of two, and with twice as many a check takes more than the 96 MiB that a checker has in a Worker
+/// (tools/test-wasm-native-checker-memory.ts). What one device can't check none takes.
+pub const MOST_PRODUCTS: usize = 1 << 17;
+
 /// Chips with the number of rows of each, as a power of two. A clone shares everything but the roots, so there can be one for each choice of modules ([`System::with_roots`]).
 #[derive(Clone)]
 pub struct System {
@@ -219,6 +223,13 @@ pub struct Made {
     compiler: BaseFoldVerifierCompiler<B128>,
     /// For hiding: the proof around the proof.
     outer: Option<Around>,
+}
+
+impl Made {
+    /// How many products the circuit around a hiding proof has.
+    pub fn products(&self) -> usize {
+        self.outer.as_ref().map_or(0, |o| o.products)
+    }
 }
 
 type Checked<C, E> = Result<(C, Vec<E>, E), Error>;
