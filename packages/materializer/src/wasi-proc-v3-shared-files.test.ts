@@ -165,3 +165,18 @@ it('a program that closes descriptor 3 or puts a file there finds its files, acr
     expect(await run(drive('old '), second)).toMatchObject({ status: 'exited', stdout: 'old \nold \none ' })
   }
 })
+
+// A libc takes the rights of what it opens from those descriptor 3 passes on, whatever lies there
+it('a log on descriptor 3 leaves other files readable', async () => {
+  const { drive, run } = await job(wat(program('mnt/a', `
+    (local.set $a (call $open (i32.const 0) (i64.const 0x40) (i32.const 1)))
+    (call $ok (call $dup2 (local.get $a) (i32.const 3)))
+    (call $ok (call $fdstat (i32.const 3) (i32.const 200)))
+    ;; Itself it is only written
+    (call $is (i32.and (i32.load (i32.const 208)) (i32.const 0x42)) (i32.const 0x40))
+    (call $show (call $open (i32.const 0) (i64.and (i64.load (i32.const 216)) (i64.const 2)) (i32.const 0)))
+    ;; A file on another number passes on what it has
+    (call $ok (call $fdstat (local.get $a) (i32.const 200)))
+    (call $is (i32.and (i32.load (i32.const 216)) (i32.const 0x42)) (i32.const 0x40))`)))
+  expect(await run(drive('old '))).toMatchObject({ status: 'exited', stdout: 'old \n' })
+})

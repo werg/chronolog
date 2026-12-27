@@ -19,6 +19,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod admission;
+pub mod calls;
 pub mod cas;
 pub mod cbor;
 pub mod content;

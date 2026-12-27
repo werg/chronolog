@@ -912,7 +912,7 @@ pub fn instrument_with(
                         return rej("v128_boundary");
                     }
                     if allowed_ext {
-                        let expected = crate::host::call_params(module, field);
+                        let expected = crate::calls::call_params(module, field);
                         let ok = match (type_param_bytes.get(ty), type_results.get(ty), expected) {
                             (Some(params), Some(results), Some(expected)) => {
                                 params.len() == expected.len()

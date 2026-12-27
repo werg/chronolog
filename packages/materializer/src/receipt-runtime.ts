@@ -6,6 +6,8 @@ export interface ReceiptProof {
   readonly journal: Uint8Array
   /** An explicit image (32 bytes, RISC Zero digest order): a jet's. Default: the reference image. */
   readonly image?: Uint8Array
+  /** The program itself, for a checker that takes programs and no images. */
+  readonly module?: Uint8Array
 }
 export interface ReceiptLimits { readonly fuel?: FuelMeter; readonly maxMemoryBytes?: number; readonly maxReceiptBytes?: number }
 
@@ -15,6 +17,7 @@ interface VerifierExports extends WebAssembly.Exports {
   readonly chronolog_zk_free: (ptr: number, size: number) => void
   readonly chronolog_zk_verify: (receipt: number, receiptLength: number, journal: number, journalLength: number) => number
   readonly chronolog_zk_verify_image: (receipt: number, receiptLength: number, journal: number, journalLength: number, image: number) => number
+  readonly chronolog_zk_verify_module?: (receipt: number, receiptLength: number, journal: number, journalLength: number, module: number, moduleLength: number) => number
 }
 
 /** The pinned receipt checker, metered (`wasi-process-verifier.ts` loads it). It says that the journal is an image's; what the journal states is the caller's to check. */
@@ -38,7 +41,7 @@ export function createReceiptVerifier(module: WebAssembly.Module): { verify(inpu
       const exports = instantiateWasm(module).exports as unknown as VerifierExports
       const counter = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
       const depth = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
-      fuel.charge(hostBytesFuel(proof.receipt.length + proof.journal.length))
+      fuel.charge(hostBytesFuel(proof.receipt.length + proof.journal.length + (input.module?.length ?? 0)))
       const perFuel = BigInt(WASM_INSTRUCTIONS_PER_FUEL), budget = BigInt(fuel.remaining) * perFuel
       counter.value = budget
       depth.value = 0
@@ -49,7 +52,15 @@ export function createReceiptVerifier(module: WebAssembly.Module): { verify(inpu
         new Uint8Array(exports.memory.buffer, receipt, proof.receipt.length).set(proof.receipt)
         new Uint8Array(exports.memory.buffer, journal, proof.journal.length).set(proof.journal)
         let verdict: number
-        if (input.image === undefined) verdict = exports.chronolog_zk_verify(receipt, proof.receipt.length, journal, proof.journal.length)
+        if (input.module !== undefined) {
+          const program = input.module, check = exports.chronolog_zk_verify_module
+          if (!(program instanceof Uint8Array) || input.image !== undefined || check === undefined) throw new Error('WASI_PROCESS_PROOF_IMAGE_INVALID')
+          // Its own allocation refuses a module that is larger than it takes
+          const at = exports.chronolog_zk_alloc(program.length)
+          if (at === 0) throw new Error('WASI_PROCESS_PROOF_ALLOCATION_FAILED')
+          new Uint8Array(exports.memory.buffer, at, program.length).set(program)
+          verdict = check(receipt, proof.receipt.length, journal, proof.journal.length, at, program.length)
+        } else if (input.image === undefined) verdict = exports.chronolog_zk_verify(receipt, proof.receipt.length, journal, proof.journal.length)
         else {
           if (!(input.image instanceof Uint8Array) || input.image.length !== 32) throw new Error('WASI_PROCESS_PROOF_IMAGE_INVALID')
           const image = exports.chronolog_zk_alloc(32)
