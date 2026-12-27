@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.8.0] - 2026-12-27
+
+### Outer shell
+
 - **A write goes out before its programs run**, to its peers and to the service, and always in the same way. It used to be held until its run had ended here, ran again whenever
   somebody else wrote meanwhile, and could get lost with the tab. What it came to follows in an entry of its own (docs/DERIVATIONS.md).
   - `submit({ attest })` is `true` or `false`; `'deferred'` is gone. For a session `modules.derive.attest` is `false`, `'own'` or `'all'` (`true` before).
