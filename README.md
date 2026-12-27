@@ -13,7 +13,7 @@ Every write is a signed operation in a log. Peers replicate the log and run the 
 
 ## Quick start
 
-Install the runtime with Node.js 22.15 or newer and run the counter example it ships with. It prints `Counter: 3`.
+Install the runtime with Node.js 24.5 or newer and run the counter example it ships with. It prints `Counter: 3`.
 
 ```sh
 npm install @chronolog/peer-session
@@ -63,7 +63,7 @@ In the [browser demo](https://www.gabrielpickard.com/chronolog/), Alice and Bob 
 
 ![The browser demo after both replicas exchanged operations: each lists the requests in its own arrival order, and both agree that Bob holds the seat](docs/images/reservations.png)
 
-To run it from a checkout, use Node.js 22.15+ and pnpm 10.12.4: `pnpm install --frozen-lockfile`, then `pnpm demo`.
+To run it from a checkout, use Node.js 24.5+ and pnpm 10.12.4: `pnpm install --frozen-lockfile`, then `pnpm demo`.
 
 ## How it works
 
@@ -108,7 +108,7 @@ Tables can carry row-level write policies, and rows can be sealed to selected re
 
 ## Runtimes
 
-The runtime needs **Node.js 22.15 or newer** outside the browser and has no native C/C++ build dependencies.
+The runtime needs **Node.js 24.5 or newer** outside the browser and has no native C/C++ build dependencies.
 
 - **Node.js:** durable storage on the built-in `node:sqlite`.
 - **Browsers:** a dedicated Worker per tab owns keys, storage and reducer execution over shared IndexedDB ([browser storage](docs/browser-storage.md)).
@@ -147,7 +147,7 @@ Most applications need only `@chronolog/peer-session`. The other packages are it
 
 ## Development
 
-From a checkout, with Node.js 22.15+ and pnpm 10.12.4:
+From a checkout, with Node.js 24.5+ and pnpm 10.12.4:
 
 ```sh
 pnpm install --frozen-lockfile

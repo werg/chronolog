@@ -431,7 +431,7 @@ function jsonResponse(body: unknown, status = 200, extra?: Readonly<Record<strin
 }
 
 /**
- * Create a reusable, WinterCG-native (Cloudflare Workers, Deno, Bun, Node 22+) HTTP handler
+ * Create a reusable, WinterCG-native (Cloudflare Workers, Deno, Bun, Node 24.5+) HTTP handler
  * serving content-addressed CAS nodes, BFS subgraphs (`?subgraph=1`), ML-DSA-65-verified
  * derivation/audit attestations, and `chronolog-tree/v1` static files with metadata-first 304 & Range/206.
  */

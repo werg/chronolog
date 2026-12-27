@@ -82,7 +82,7 @@ interface NodeSqliteDatabaseLike {
 /**
  * Creates a `SqliteDriver` backed by Node's built-in `node:sqlite` (`DatabaseSync`),
  * resolved dynamically via `process.getBuiltinModule` so this module stays 100% portable
- * across Cloudflare Workers, browsers, and Node 22.15+.
+ * across Cloudflare Workers, browsers, and Node 24.5+.
  */
 export function createNodeSqliteDriver(filename = ':memory:'): SqliteDriver {
   const proc = (globalThis as { process?: { getBuiltinModule?(name: string): unknown } }).process

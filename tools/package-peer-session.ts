@@ -68,7 +68,7 @@ if (nativeRtc) {
     bundle: true,
     platform: 'node',
     format: 'esm',
-    target: 'node22',
+    target: 'node24',
     metafile: true,
     absWorkingDir: root,
     external: [...pureExternals, './webrtc.mjs'],
@@ -198,10 +198,10 @@ const version = values.release ? baseVersion : `${baseVersion}${baseVersion.incl
 await rm(packageRoot, { force: true, recursive: true })
 await mkdir(packageRoot, { recursive: true })
 const files = new Map<string, string | Uint8Array>()
-// Ship runnable plain-ESM `.mjs` examples in the published tarball (Node >=22.15 consumers).
+// Ship runnable plain-ESM `.mjs` examples in the published tarball (Node >=24.5 consumers).
 for (const name of exampleNames) {
   const tsCode = await readFile(join(root, `examples/${name}.ts`), 'utf8')
-  const { code } = await transform(tsCode, { loader: 'ts', format: 'esm', target: 'node22' })
+  const { code } = await transform(tsCode, { loader: 'ts', format: 'esm', target: 'node24' })
   files.set(`examples/${name}.mjs`, code.replace(/(from\s+['"]\.\/[^'"]+)\.ts(['"])/gu, '$1.mjs$2'))
 }
 for (const file of allOutputFiles) files.set(relative(packageRoot, file.path).replaceAll('\\', '/'), file.contents)
@@ -257,7 +257,7 @@ files.set('package.json', JSON.stringify({
     '@jitl/quickjs-ng-wasmfile-release-sync': '0.32.0',
     binaryen: '123.0.0',
   },
-  engines: { node: '>=22.15' },
+  engines: { node: '>=24.5' },
 }, null, 2) + '\n')
 
 for (const [path, content] of files) {

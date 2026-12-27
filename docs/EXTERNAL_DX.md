@@ -1,6 +1,6 @@
 # Building on Chronolog (External Developer Guide)
 
-This guide covers building applications, reducers, blind hosts, and custom sovereign-log stacks **outside** the Chronolog monorepo using published npm packages—no native C/C++ builds (`node-gyp`), Node.js >= 22.15, browsers, and Cloudflare Workers.
+This guide covers building applications, reducers, blind hosts, and custom sovereign-log stacks **outside** the Chronolog monorepo using published npm packages—no native C/C++ builds (`node-gyp`), Node.js >= 24.5, browsers, and Cloudflare Workers.
 
 ---
 
@@ -128,7 +128,7 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | Package | Portable (Browser / Edge) | Role |
 | --- | --- | --- |
 | `@chronolog/peer-session` | Yes (subpaths split Node vs Browser/Workers) | Full session runtime, key groups, HTTP/WebRTC sync, browser tab owners, blind-host kernel (`./kernel`), CAS mirror (`./mirror`), consumer test harness (`./testing`), reducer types (`./reducer-types`, `./reducer-env`). |
-| `@chronolog/pack` | Node >= 22.15 | `chronolog` CLI, deterministic `esbuild-wasm` reducer packer, determinism linter, npm/JSR tarball ingester, bundle emitters, ambient reducer TS types (`./reducer-env`). |
+| `@chronolog/pack` | Node >= 24.5 | `chronolog` CLI, deterministic `esbuild-wasm` reducer packer, determinism linter, npm/JSR tarball ingester, bundle emitters, ambient reducer TS types (`./reducer-env`). |
 | `@chronolog/protocol` | Yes | Deterministic CBOR, ML-DSA-65 signing/verification, canonical JSON, claims, and effect identities. |
 | `@chronolog/crypto` | Yes | Pure post-quantum ML-KEM-768 HPKE, epoch AEAD, and Shamir secret sharing (`./shamir`). |
 | `@chronolog/records` | Yes (`./native` is Node) | Merkle-DAG `ContentAddressedStore`, `MemoryBytesStore`, `NativeBytesStore` (`node:sqlite`), `IndexedDbBytesStore`, CAS maps/blobs/trees/packages, framed channels. |

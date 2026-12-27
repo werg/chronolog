@@ -1,6 +1,6 @@
 # Getting started
 
-In a new directory with Node.js 22.15 or newer:
+In a new directory with Node.js 24.5 or newer:
 
 ```sh
 npm init -y

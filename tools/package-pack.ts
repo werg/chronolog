@@ -45,7 +45,7 @@ const bundled = await build({
   splitting: true,
   platform: 'node',
   format: 'esm',
-  target: 'node22',
+  target: 'node24',
   metafile: true,
   absWorkingDir: root,
   external: ['node:*', 'esbuild-wasm', 'esbuild-wasm/*', '@chronolog/peer-session', '@chronolog/peer-session/*'],
@@ -60,7 +60,7 @@ const cliBundled = await build({
   bundle: true,
   platform: 'node',
   format: 'esm',
-  target: 'node22',
+  target: 'node24',
   metafile: true,
   absWorkingDir: root,
   external: ['node:*', 'esbuild-wasm', 'esbuild-wasm/*', '@chronolog/peer-session', '@chronolog/peer-session/*'],
@@ -124,7 +124,7 @@ files.set('package.json', JSON.stringify({
   peerDependenciesMeta: {
     '@chronolog/peer-session': { optional: true },
   },
-  engines: { node: '>=22.15' },
+  engines: { node: '>=24.5' },
 }, null, 2) + '\n')
 
 for (const [path, content] of files) {

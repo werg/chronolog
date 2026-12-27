@@ -132,7 +132,7 @@ export async function buildStandalonePackage(
         bundle: true,
         platform: 'node',
         format: 'esm',
-        target: 'node22',
+        target: 'node24',
         metafile: true,
         absWorkingDir: REPO_ROOT,
         external: externalList,
@@ -292,7 +292,7 @@ export async function buildStandalonePackage(
     dependencies: spec.dependencies ?? {},
     ...(spec.peerDependencies ? { peerDependencies: spec.peerDependencies } : {}),
     ...(spec.peerDependenciesMeta ? { peerDependenciesMeta: spec.peerDependenciesMeta } : {}),
-    engines: { node: '>=22.15' },
+    engines: { node: '>=24.5' },
   }
   files.set('package.json', `${JSON.stringify(pkgJson, null, 2)}\n`)
 

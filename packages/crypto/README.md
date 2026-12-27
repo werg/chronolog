@@ -1,6 +1,6 @@
 # `@chronolog/crypto`
 
-Pure-JS and WebCrypto cryptography for Chronolog. No native builds; identical behaviour in Node.js 22.15+, browsers and Cloudflare Workers.
+Pure-JS and WebCrypto cryptography for Chronolog. No native builds; identical behaviour in Node.js 24.5+, browsers and Cloudflare Workers.
 
 ## Exports
 

@@ -340,7 +340,7 @@ flowchart TD
 
 Code, data pages, packages, trees, encrypted blobs, derivations and continuations share the explicit-link CAS. `BytesStore` supplies memory, IndexedDB and built-in Node SQLite storage. Peer/HTTP synchronization and mirrors move facts and CAS nodes without assigning them authority.
 
-Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependencies**:
+Chronolog requires **Node.js >= 24.5** and has **no native C/C++ build dependencies**:
 
 - **Node.js:** durable storage on the built-in `node:sqlite`. One process owns a device directory: `openExclusiveSqliteFence()` holds an OS-level exclusive SQLite lock, and `startNativeIpcServer({ fence })` serves other local processes only while that fence is held.
 - **Browsers:** each tab's dedicated Worker owns keys, storage and reducer execution over shared multi-tab IndexedDB; the page imports a passive RPC facade (`@chronolog/peer-session/browser`) that never loads storage, QuickJS or SQLite. `connectTabWorkerOwner` / `serveTabWorkerOwner` wire up the Worker, its services and network leader election ([browser storage](browser-storage.md)).
