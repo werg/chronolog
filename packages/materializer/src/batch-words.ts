@@ -112,7 +112,7 @@ const PATH = [I32, I32, I32]
 const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], results: readonly number[], word: Word]>> = {
   topic: [[I32, I32], [I32], (speaker, host, at, size) => {
     speaker.pay(PRICE.word)
-    if (size >>> 0 > MAX_BATCH_NAME_BYTES || size === 0) throw wrong('a name of a topic that is none')
+    if (size >>> 0 > MAX_BATCH_NAME_BYTES) throw wrong('a name of a topic that is none')
     speaker.pay(PRICE.byte * size)
     let name: string
     try { name = decodeUtf8(speaker.bytes(at, size)) } catch (error) { throw error instanceof Stopped ? error : wrong('a name of a topic that is none') }

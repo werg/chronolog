@@ -9,12 +9,13 @@ import { bytesToHex, concatBytes, hexToBytes, isTemplate, isTopicName, sha256Syn
 import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TopicTree, type TreeState } from '@chronolog/kernel'
 import type { StatePart } from '@chronolog/materializer'
 import type * as BatchHostModule from '@chronolog/materializer/batch-program'
-import type { BatchAdopted, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchFact, BatchHost, BatchLimits, BatchPlace, BatchProgram, BatchRefused, BatchResult, BatchState, BatchTopic } from '@chronolog/materializer/batch-program'
+import type { BatchAbout, BatchAdopted, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchFact, BatchHeld, BatchHost, BatchLimits, BatchPlace, BatchProgram, BatchRefused, BatchResult, BatchState, BatchTopic } from '@chronolog/materializer/batch-program'
 import { CasContentInvalidError, CasMissingNodeError, readBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './datalog-authority.js'
-import { BatchInterfaceUnknownError, type BatchAccess, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
+import { BatchInterfaceUnknownError, type BatchAccess, type BatchBindingConfig, type BatchQuery, type PlaceBelow } from './batch-config.js'
 import { declaredContent } from './log-programs.js'
 import type { TopicKeys } from './log-session-states.js'
+import type { BatchBoundBelow } from './log-session-types.js'
 import type { TopicNodes } from './topic-nodes.js'
 
 /** The most a module, or what a program begins with, may take. */
@@ -247,20 +248,20 @@ export class BatchBinding implements BatchDomainProgram {
     return of === undefined || was === null ? null : { module: of, config: was.program }
   }
 
-  /** The names of the program's tables of amounts, or null if it can't run. */
-  async amounts(): Promise<readonly string[] | null> {
+  /** What the program says of itself, or null if it can't run. */
+  async about(): Promise<BatchAbout | null> {
     await this.ready()
-    return this.#now()?.program.about.amounts ?? null
+    return this.#now()?.program.about ?? null
   }
   /** Whether it can go on from what `held` bound: with its topics as they are, or once `adopt` has converted each. */
   async follows(held: BatchBinding): Promise<'same' | 'converts' | BatchRefused> {
-    const { binding } = held, amounts = await held.amounts()
+    const { binding } = held, was = await held.about()
     await this.ready()
     const ready = this.#now(), before = this.#before(binding)
-    if (ready === null || before === null || amounts === null) return { refused: 'module' }
+    if (ready === null || before === null || was === null) return { refused: 'module' }
     // Its topics would have other names from now on
     if (prefixOf(binding.config) !== this.#below) return { refused: 'below' }
-    try { return ready.program.follows(ready.context, before, amounts) } catch (error) { throw this.#fault(error) }
+    try { return ready.program.follows(ready.context, before, was) } catch (error) { throw this.#fault(error) }
   }
 
   /** The state of `topic` as this program keeps it, from this place of the log on. */
@@ -353,9 +354,9 @@ export class BatchBinding implements BatchDomainProgram {
       const state = nodes.made(result.nodes, keys?.epoch), made = (s: BatchState | null): TreeState | null => s === null ? null : state(s)
       // They live on in the states: this one holds those that no fact left behind it
       result.states.forEach((s, i) => { if (s !== 'unseen') now.set(names[i]!, made(s)) })
-      result.outcomes.forEach(({ code, stage, fuel, answer }, i) => {
+      result.outcomes.forEach(({ code, stage, at: by, fuel, answer }, i) => {
         done({
-          code, stage, fuel, answer,
+          code, stage, fuel, answer, ...(by === undefined ? {} : { at: this.#below + by }),
           states: result.each![i]!.map(({ topic, state: s }) => [names[topic]!, made(s)] as const),
           adds: result.adds[i]!.map(({ topic, add }) => [names[topic]!, withEpoch(keys, add)] as const),
         })
@@ -391,9 +392,9 @@ export class BatchBinding implements BatchDomainProgram {
 
   /** What it answers from the states that `stateOf` gives. */
   async ask(query: unknown, stateOf: StateOf): Promise<Uint8Array> {
-    const { name, ask, topics = [] } = (query ?? {}) as Partial<BatchQuery>
+    const { name, ask, topics = [], at } = (query ?? {}) as Partial<BatchQuery>
     if (typeof name !== 'string' || !(ask instanceof Uint8Array) || !Array.isArray(topics) || !topics.every((t): t is string => typeof t === 'string' && t.startsWith(this.#below))) throw new Error('BATCH_QUERY_INVALID: a batch program is asked { name, ask, topics? }')
-    const ready = await this.#offering(name), { host: { BatchFaultError }, program, context } = ready, given = new Map<string, BatchTopic>(), keys = this.#access.keys(this.#domain)
+    const ready = await this.#offering(name, at, stateOf), { host: { BatchFaultError }, program, context } = ready, given = new Map<string, BatchTopic>(), keys = this.#access.keys(this.#domain)
     const give = async (topic: string): Promise<void> => { given.set(topic, this.#topic(topic, (await stateOf(topic))?.state ?? null, keys)) }
     for (const topic of topics) await give(topic)
     return this.#call(ready, call => program.query(context, [...given.values()], name, ask, call), async error => {
@@ -404,8 +405,8 @@ export class BatchBinding implements BatchDomainProgram {
   }
 
   /** What differs in `topic` between two states of it, in parts to be applied in this order. */
-  async changes(name: string, topic: string, from: TreeState | null, to: TreeState | null): Promise<readonly BatchChanges[]> {
-    const ready = await this.#offering(name), now = this.#topic(topic, to, this.#access.keys(this.#domain))
+  async changes(name: string, topic: string, from: TreeState | null, to: TreeState | null, at?: PlaceBelow, stateOf?: StateOf): Promise<readonly BatchChanges[]> {
+    const ready = await this.#offering(name, at, stateOf), now = this.#topic(topic, to, this.#access.keys(this.#domain))
     return this.#call(ready, call => {
       const parts: BatchChanges[] = []
       ready.program.changes(ready.context, bare(from), now, name, call, part => { parts.push(part) })
@@ -413,9 +414,42 @@ export class BatchBinding implements BatchDomainProgram {
     })
   }
 
-  async #offering(name: string): Promise<Ready> {
+  /** What `topic` is held by if it has a program of its own below this one. Null: nothing began there. */
+  async held({ topic, atMs }: PlaceBelow, stateOf: StateOf): Promise<BatchHeld | null> {
     await this.ready()
-    const ready = this.#now(), offers = ready?.program.about.interfaces ?? []
+    const ready = this.#now(), state = (await stateOf(topic))?.state ?? null
+    if (ready === null || state === null) return null
+    const keys = this.#access.keys(this.#domain)
+    return this.#call(ready, call => ready.program.held(this.#topic(topic, state, keys), atMs, call))
+  }
+  /** Whether what `topic` holds is this program's own, or with `at` that of the one which stands there: neither has one of its own below that. */
+  async owns(topic: string, at?: PlaceBelow, stateOf?: StateOf): Promise<boolean> {
+    const ready = await this.#at(at, stateOf), { host: { placeIn }, program: { about }, context } = ready ?? this.#now()!
+    if (ready === null) return false
+    const name = this.#own(topic), top = context.at
+    if (top === undefined) return placeIn(about.below, name) === null
+    return name === top || name.startsWith(`${top}/`) && placeIn(about.below, name.slice(top.length + 1)) === null
+  }
+  /** This program, or the one that stands at `at`. */
+  async #at(at: PlaceBelow | undefined, stateOf: StateOf | undefined): Promise<Ready | null> {
+    await this.ready()
+    const ready = this.#now()
+    if (ready === null || at === undefined) return ready
+    const held = await this.held(at, stateOf!)
+    if (held === null) throw new Error(`BATCH_NO_PROGRAM_BELOW:${at.topic}`)
+    const program = await this.#modules.load(held.program, ready.program.limits)
+    return program === null ? null : { host: ready.host, program, context: { config: held.config, place: ready.context.place, at: this.#own(at.topic) } }
+  }
+  /** What a program says that is to be asked below this one, for whoever writes the ask. */
+  async boundBelow({ module, config, input }: { readonly module: string; readonly config: Uint8Array; readonly input: Uint8Array }): Promise<BatchBoundBelow | null> {
+    await this.ready()
+    const ready = this.#now(), hash = MODULE.exec(module)?.[1], program = ready === null || hash === undefined ? null : await this.#modules.load(hash, ready.program.limits)
+    if (ready === null || program === null) return null
+    return program.needs({ config, place: ready.context.place }, input)
+  }
+
+  async #offering(name: string, at?: PlaceBelow, stateOf?: StateOf): Promise<Ready> {
+    const ready = await this.#at(at, stateOf), offers = ready?.program.about.interfaces ?? []
     if (ready === null || !offers.includes(name)) throw new BatchInterfaceUnknownError(name, offers)
     return ready
   }

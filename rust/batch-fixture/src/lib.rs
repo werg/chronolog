@@ -12,8 +12,10 @@
 //! `["cap", key, most, amount]` adds the amount to a row that has `most` or less. `["put", name, value]` adds to the table `notes`, and `["empty"]` empties it.
 //! `["ask", hash, message, instructions, program]` answers what that program says to the message.
 //! `["spin", fuel, units, row]` reads the row and works; it may take so much fuel. `["keep", …, row]` tries to know how often it was called.
+//! `["all", …]` is in below.rs.
 //! `["bad", when, what, n, row]` misbehaves on purpose: `when` is `bound`, `run` or, after it has read and written the row, `late`; `what` is in `misbehave`.
 #![allow(static_mut_refs)]
+mod below;
 mod cbor;
 mod room;
 mod words;
@@ -190,6 +192,7 @@ fn count(payload: &[u8]) -> u64 {
             "many" => 50 * number(&args, 1).min(MANY),
             "spin" | "walk" => return number(&args, 0),
             "judge" => 250_000,
+            "all" => 2_000,
             "ask" => number(&args, 2).div_ceil(10_000) + 100 + bytes(&args, 3).len() as u64 / 10,
             "bad" if matches!(args.get(1).and_then(|v| v.t()), Some("memory")) => 1_000 + number(&args, 2).saturating_mul(1_000),
             "bad" => 1_000,
@@ -348,7 +351,7 @@ fn answer(input: &[u8]) -> Res<V> {
                 let moves = (!moves.is_empty()).then(|| ("moves", V::L(vec![V::T(moves.into())])));
                 map([("module", V::B(of().to_vec())), ("how", V::T(how.into()))].into_iter().chain(moves))
             }).into())),
-        ]));
+        ].into_iter().chain(below::about())));
     }
     let split = split(&config(&m)?);
     for name in ["log", "module", "creator"] {
@@ -360,20 +363,36 @@ fn answer(input: &[u8]) -> Res<V> {
             let fact = Fact { at_ms: 0, id: Vec::new(), payload: part(&m, "payload")?, seal: part(&m, "seal")? };
             misbehave(&fact, "bound")?;
             let how = |h: How| match h { How::Read => "read", How::Fixed => "fixed", How::Write => "write", How::Spend => "spend", How::Add => "add" };
-            let uses = uses(&fact, split).into_iter().map(|(name, h)| {
+            let all = below::all(&fact.payload);
+            let uses = all.as_ref().map_or_else(|| uses(&fact, split), |all| all.uses()).into_iter().map(|(name, h)| {
                     let turn = Some(turn(&fact, split, &name)).filter(|turn| *turn > 0).map(V::U);
                     V::L([V::T(name), V::T(how(h).into())].into_iter().chain(turn).collect())
                 })
                 .collect();
             let signers = V::L(signers(&fact.payload).into_iter().map(V::B).collect());
-            Ok(message("bound", [("fuel", V::U(count(&fact.payload))), ("uses", V::L(uses)), ("signers", signers)].into_iter().chain(entry(&fact).map(|e| ("entry", e)))))
+            Ok(message("bound", [("fuel", V::U(count(&fact.payload))), ("uses", V::L(uses)), ("signers", signers)].into_iter().chain(entry(&fact).map(|e| ("entry", e))).chain(all.and_then(|all| all.asks()).map(|asks| ("asks", asks)))))
         }
-        "run" => {
+        "admit" | "run" | "settle" => {
             let f = m.get("fact").ok_or(MESSAGE)?;
-            run(&Fact { at_ms: f.get("atMs").and_then(|t| t.u()).ok_or(MESSAGE)?, id: part(f, "id")?, payload: part(f, "payload")?, seal: part(f, "seal")? }, split)
+            let fact = Fact { at_ms: f.get("atMs").and_then(|t| t.u()).ok_or(MESSAGE)?, id: part(f, "id")?, payload: part(f, "payload")?, seal: part(f, "seal")? };
+            match below::all(&fact.payload) {
+                Some(all) => all.answer(kind, &m, &fact),
+                None if kind == "admit" => Ok(message("admitted", [])),
+                // It has the last word, and says what its work said
+                None if kind == "settle" => {
+                    let ran = m.get("ran").and_then(|r| r.get("answer")).cloned().ok_or(MESSAGE)?;
+                    Ok(message("judged", [("code", V::T("accepted".into())), ("stage", V::T("rules".into())), ("answer", ran)]))
+                }
+                None => run(&fact, split),
+            }
         }
         "start" => start(&part(&m, "genesis")?, split),
         "query" => {
+            // How often a function of `below.rs` counted, in the topic that is given
+            if m.get("interface").and_then(|i| i.t()) == Some("fixture/count/1") {
+                let ask = part(&m, "ask")?;
+                return Ok(message("answer", [("bytes", V::B(get(Topic(0), &ask).unwrap_or_default()))]));
+            }
             if m.get("interface").and_then(|i| i.t()) != Some("fixture/read/1") {
                 return Err(Stop::Fault("interface"));
             }
