@@ -1,5 +1,6 @@
-import { encodeKernelCbor, type DomainProgram, type OwnTopic, type ReducerAsked, type TopicIntroducer } from '@chronolog/kernel'
-import { isBindConfig, type BindRegister } from './datalog-authority.js'
+/** Decides about `setReducer` (docs/TOPIC_TREE.md). Loaded with the first one: most pages never see any. */
+import { encodeKernelCbor, type OwnTopic, type ReducerAsked, type ReducerDecision } from '@chronolog/kernel'
+import { isBindConfig } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
 
@@ -30,7 +31,7 @@ export interface SetReducerInput {
 }
 
 /** What is kept of an introduced reducer: its program and the interpreter that its name stood for. */
-interface KeptProgram extends ReducerProgram { readonly interpreterRef: string }
+export interface KeptProgram extends ReducerProgram { readonly interpreterRef: string }
 
 const NAME = /^[^\s\0*]{1,256}$/u, CAS = /^cas:sha256-[0-9a-f]{64}$/u, OWNER = /^(?:pid:[0-9a-f]{64}|acct:[^\s\0]{1,256})$/u, HASH = /^[0-9a-f]{64}$/u
 /** The most bytes that stand beside a topic: every device keeps them for each. A program's code lies in content. */
@@ -65,7 +66,7 @@ const takesUnknown = ({ topic, has }: ReducerAsked, config: unknown): boolean =>
   return Array.isArray(from) && from.some(name => typeof name === 'string' && !name.startsWith(`${topic}/`) && !name.includes('*') && !has(name))
 }
 
-function decide(asked: ReducerAsked): ReturnType<TopicIntroducer['decide']> {
+export function decide(asked: ReducerAsked): ReducerDecision {
   const { topic, domain, author, account, position, authority, was, above } = asked, input = readInput(asked.input)
   if (input === null || !NAME.test(topic)) return { refused: 'REDUCER_MALFORMED' }
   // What the log bound by its authority changes there alone
@@ -103,12 +104,3 @@ function decide(asked: ReducerAsked): ReturnType<TopicIntroducer['decide']> {
     sealed: was.sealed || input.sealed === true, below: input.below ?? was.below, ...(input.owner === undefined ? {} : { owner: input.owner, with: null }),
   } }
 }
-
-/** What stands beside an introduced topic, as a binding of the log's authority says it: programs are made of those. */
-export function bindingOfOwn({ programHash, program, revision }: OwnTopic, domain: string, topics: readonly string[] = []): BindRegister {
-  const { interpreterRef, ...named } = program as KeptProgram
-  return { topics, domain, ...named, interpreterRef, initialState: null, programHash, revision, boundMs: topics.map(() => 0), sinceMs: 0 }
-}
-
-/** Decides who may give a topic a reducer, for the fold; `programFor` makes the program of a binding. */
-export const topicIntroducer = (programFor: (binding: BindRegister) => Promise<DomainProgram>): TopicIntroducer => ({ decide, program: (own, domain) => programFor(bindingOfOwn(own, domain)) })

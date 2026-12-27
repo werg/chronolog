@@ -2325,7 +2325,7 @@ export class DomainFoldEngine {
           let above: OwnTopic | undefined
           for (const name of namesAbove(topic)) if ((above = getOwn(name)) !== undefined) break
           const was = getOwn(topic)
-          const decided = this.#introducer.decide({ topic, domain: this.domain, input, author, account, position: row.authorityPosition, authority: row.authority, there: there(topic), has: name => { note(name); return there(name) }, was, above })
+          const decided = await this.#introducer.decide({ topic, domain: this.domain, input, author, account, position: row.authorityPosition, authority: row.authority, there: there(topic), has: name => { note(name); return there(name) }, was, above })
           if ('refused' in decided) return `${decided.refused}:${topic}`
           const { own, state } = decided
           await this.#programOf(own.programHash, own)

@@ -1,6 +1,6 @@
 import type { JsonValue } from '@chronolog/protocol'
-import { namesAbove, SET_REDUCER, type DomainProgram, type TopicIntroducer } from '@chronolog/kernel'
-import { bindingOfOwn, topicIntroducer, type SetReducerInput } from './introduced-topics.js'
+import { namesAbove, SET_REDUCER, type DomainProgram, type OwnTopic, type TopicIntroducer } from '@chronolog/kernel'
+import type { KeptProgram, SetReducerInput } from './introduced-topics.js'
 import { type DomainFoldHeads, type DomainRows, type SharedMap, TopicPageMiss, decodeAnyEntry, draftOf, flowRulePermitsRead, isZkShownProof } from '@chronolog/kernel'
 import type { ZkSeatRuntime } from '@chronolog/zk-seat'
 import type { DomainReadSnapshot } from '@chronolog/materializer'
@@ -629,6 +629,17 @@ const ordering = () => import('./log-session-ordering.js')
 const trials = () => import('./log-session-trials.js')
 /** Whether what an entry names is neither here nor at the service: a mistake of who made it, and no wait helps. */
 const namesNothing = (err: unknown): boolean => /^CONTENT_(?:MISSING|NOT_PUBLIC|UNAVAILABLE|INVALID)\b/u.test(errorMessage(err))
+/** What stands beside a topic that somebody introduced, as a binding of the log's authority says it: programs are made of those. */
+function bindingOfOwn({ programHash, program, revision }: OwnTopic, domain: string): BindRegister {
+  const { interpreterRef, ...named } = program as KeptProgram
+  return { topics: [], domain, ...named, interpreterRef, initialState: null, programHash, revision, boundMs: [], sinceMs: 0 }
+}
+/** Who may give a topic a reducer: loaded with the first `setReducer`. A device that can't load it stops there and goes on later: that says nothing of the entry. */
+const introduced = laterCode(() => import('./introduced-topics.js'))
+const decidesReducer: TopicIntroducer['decide'] = async asked => {
+  const { decide } = introduced.now ?? await introduced().catch(() => { throw new FoldInterruptedError({ reason: 'host-fault', detail: 'INTRODUCED_TOPICS_NOT_LOADED' }) })
+  return decide(asked)
+}
 /** What goes between logs: loaded with the first. */
 const family = () => import('./log-session-family.js')
 /** Authoring and publishing entries: loaded beside the opening of a session (`LogSession.open`), then called synchronously. */
@@ -8120,7 +8131,7 @@ export class LogSession {
   }
   /** Decides about `setReducer`, and makes the programs it names. */
   get #introducer(): TopicIntroducer | null {
-    if (this.#introducerMade === null && this.#modulePrograms !== null) this.#introducerMade = topicIntroducer(async binding => await this.#ownProgram(binding) as DomainProgram)
+    if (this.#introducerMade === null && this.#modulePrograms !== null) this.#introducerMade = { decide: decidesReducer, program: async (own, domain) => await this.#ownProgram(bindingOfOwn(own, domain)) as DomainProgram }
     return this.#introducerMade
   }
 

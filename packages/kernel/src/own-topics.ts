@@ -40,9 +40,11 @@ export interface ReducerAsked {
   readonly above: OwnTopic | undefined
 }
 
+export type ReducerDecision = { readonly own: OwnTopic; readonly state?: unknown } | { readonly refused: string }
+
 export interface TopicIntroducer {
   /** What `asked` comes to. A new topic begins with `state`. */
-  decide(asked: ReducerAsked): { readonly own: OwnTopic; readonly state?: unknown } | { readonly refused: string }
+  decide(asked: ReducerAsked): ReducerDecision | Promise<ReducerDecision>
   /** The program that an introduced topic runs. */
   program(own: OwnTopic, domain: string): DomainProgram | Promise<DomainProgram>
 }
