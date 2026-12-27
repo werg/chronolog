@@ -6,7 +6,7 @@ const FROM: &str = "\nstruct CoreSpawner {";
 const TO: &str = "\n/// Execute an invocation via";
 
 fn main() {
-    let reference = "../../../wasi/compiler/src/exec.rs";
+    let reference = "../../../system/compiler/src/exec.rs";
     println!("cargo::rerun-if-changed={reference}");
     let text = fs::read_to_string(reference).expect("the reference");
     let once = |mark: &str| {

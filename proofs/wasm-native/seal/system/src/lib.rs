@@ -1,6 +1,6 @@
 //! The system of a run whose programs are proved as WebAssembly: this module comes first, starts the program, answers its calls, and says the run's name (docs/RUN_STATEMENT.md).
 //!
-//! What calls do is the reference's own code (`proofs/wasi/core`), and so is the loop over processes, turns and ends, which `build.rs` takes from the reference's executor. Here is what an instance of a program is:
+//! What calls do is the reference's own code (`proofs/system/core`), and so is the loop over processes, turns and ends, which `build.rs` takes from the reference's executor. Here is what an instance of a program is:
 //! its lines run in the same machine, and it comes back for a call or at its end. What it cost is in the machine's time, and its memory lies in the upper half of this module's addresses.
 //!
 //! The verifier says in `Space::Facts` which programs there are and what the rules say of each. The prover brings the invocation, with the hash of each module in its place.

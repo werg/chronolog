@@ -1,4 +1,4 @@
-//! The shared cases (`proofs/wasi/fixtures/cases.json`) as processes: which have a run with the name that they should have, and with PROVE set which have a proof. `cases [part of a name | =name]..`, all without one.
+//! The shared cases (`proofs/system/cases.json`) as processes: which have a run with the name that they should have, and with PROVE set which have a proof. `cases [part of a name | =name]..`, all without one.
 //!
 //! PART=i/n takes every n-th case from the i-th on, for several machines or processes.
 
@@ -20,7 +20,7 @@ fn main() {
     let words = std::env::var("LOG_WORDS").map_or(24, |n| n.parse().unwrap());
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
     let cases: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(dir.join("cases.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(dir.join("../../system/cases.json")).unwrap()).unwrap();
     let mut all: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for case in cases.as_array().unwrap().iter().skip(part).step_by(parts) {
         let name = case["name"].as_str().unwrap();

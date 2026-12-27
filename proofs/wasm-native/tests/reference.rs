@@ -76,7 +76,7 @@ fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
 fn sealed_programs() {
     let cases = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../wasi/fixtures/cases.json"
+        "/../system/cases.json"
     ))
     .unwrap();
     let read = |name: &str| {

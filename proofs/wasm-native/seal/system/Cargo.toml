@@ -11,6 +11,6 @@ name = "system"
 crate-type = ["cdylib"]
 
 [dependencies]
-chronolog-wasi-proof-core = { path = "../../../wasi/core" }
+chronolog-wasi-proof-core = { path = "../../../system/core" }
 chronolog-wasm-lower = { path = "../../lower" }
 runtime = { path = "../runtime", package = "chronolog-wasm-native-runtime" }
