@@ -223,6 +223,7 @@ impl<N: Nodes> Follow<'_, N> {
                 };
             }
         }
+        let old = was;
         let mut children = match was {
             Some(HOLE) | None => [HOLE; CHILDREN],
             Some(was) => {
@@ -234,7 +235,7 @@ impl<N: Nodes> Follow<'_, N> {
             }
         };
         let each = 1u64 << (6 * (level - 1));
-        let mut rest = pages;
+        let (mut rest, mut same) = (pages, true);
         for (i, child) in children.iter_mut().enumerate() {
             let (from, to) = (first + i as u64 * each, first + (i as u64 + 1) * each);
             let n = rest.iter().take_while(|p| u64::from(p.number) < to).count();
@@ -246,10 +247,16 @@ impl<N: Nodes> Follow<'_, N> {
             } else {
                 Some(*child)
             };
-            *child = self.node(level - 1, from, was, here)?;
+            let new = self.node(level - 1, from, was, here)?;
+            same &= new == *child;
+            *child = new;
         }
         if !rest.is_empty() {
             return Err(Broken::Pages);
+        }
+        // It hashed to that already
+        if let Some(old) = old.filter(|_| same) {
+            return Ok(old);
         }
         let made = node(self.hash, &children);
         if made != HOLE {
