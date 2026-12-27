@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, request, statement::Invocation, vfs::CasNode};
+use chronolog_wasi_proof_core::{cas::blob_dag_hash, request, statement::Invocation, content::CasNode};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
