@@ -57,6 +57,13 @@ export interface BatchQuery {
   readonly name: string
   readonly ask: Uint8Array
   readonly topics?: readonly string[]
+  /** For a program that stands below the bound one. */
+  readonly at?: PlaceBelow
+}
+/** A topic with a program of its own below another program ("Programs below a program" in docs/BATCH_PROGRAMS.md), and the time for which it is asked: a program that was announced holds from its time on. */
+export interface PlaceBelow {
+  readonly topic: string
+  readonly atMs: number
 }
 
 /** The program doesn't offer this interface: another version of it may. */

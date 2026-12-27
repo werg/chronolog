@@ -228,9 +228,10 @@ const receipt = await bank.show('/', [
 | `path` | |
 |---|---|
 | `['id']` | The entry's id, 32 bytes. Show it, or the reader knows only that this came of some entry |
-| `['parts', n]` | What came of its command `n`, counted from 0: one of the next three |
+| `['parts', n]` | What came of its command `n`, counted from 0: `answer`, `refused` or `unfinished` |
 | `['parts', n, 'answer']` | It was accepted, and this is what the program answered (`result`), or `null` |
 | `['parts', n, 'refused']` | It was refused, with this code |
+| `['parts', n, 'at']` | The topic whose program refused it, if that is [one below](BATCH_PROGRAMS.md#programs-below-a-program) the one it was written to. Else nothing stands here |
 | `['parts', n, 'unfinished']` | `true`: it goes on in another entry |
 | `[]` | The entry's place in the history. This is the row to take, if the receipt is to count once |
 

@@ -6,7 +6,7 @@
  * - `TopicNow` is one topic during a call: what one fact writes stays apart until it counts (`commit`, or `drop`), and what the facts of a batch wrote goes into
  *   the tree at once, so that the nodes that they share are made once.
  */
-import { AMOUNT, AMOUNTS, bytesToHex, compareBytes, equalBytes, stepBytes } from '@chronolog/canonical'
+import { AMOUNT, AMOUNTS, bytesToHex, compareBytes, equalBytes, joinBytes, stepBytes } from '@chronolog/canonical'
 import { contentResourceHashes, mayNameContent } from '@chronolog/records'
 import { stateParts, TreeKeyError, valuesIn, WitnessError, type NewPart, type NotShown, type PartsTree, type PlaceKind, type StateParts, type TreeWords, type WordEdits } from '@chronolog/state-tree'
 import { Stopped } from './batch-stopped.js'
@@ -52,6 +52,8 @@ export function readPath(bytes: Uint8Array): WordPath | null {
     if (at + 4 > bytes.length) return null
     const from = at + 4, end = from + sizeAt(bytes, at), kind = bytes[from]
     if (end > bytes.length || !isKeyIn(bytes, from, end)) return null
+    // The empty text at the top is the runner's (ROW_PATH)
+    if (i === 0 && kind === 1 && end - from === 1) return null
     // In a topic amounts stand in tables of their own from the top, so nothing that is written or dropped beside them has any below it
     if (is === 'amount' || i > 0 && (is === 'amounts') !== (kind === AMOUNT || kind === AMOUNTS) || i === 0 && kind === AMOUNT) return null
     is = kind === AMOUNT ? 'amount' : kind === AMOUNTS ? 'amounts' : 'row'
@@ -59,6 +61,8 @@ export function readPath(bytes: Uint8Array): WordPath | null {
   }
   return at === bytes.length ? { bytes, key: keyOf(bytes), ends, is } : null
 }
+/** Where the runner keeps which program a topic has that lies below another program's. No word leads there, and no list names it. */
+export const ROW_PATH: WordPath = { bytes: Uint8Array.of(1, 0, 0, 0, 1, 0, 0, 0, 1), key: keyOf(Uint8Array.of(1, 0, 0, 0, 1, 0, 0, 0, 1)), ends: [5], is: 'row' }
 /** Whether these bytes are one step, a key of a map. */
 export const isKey = (step: Uint8Array): boolean => isKeyIn(step, 0, step.length)
 function isKeyIn(bytes: Uint8Array, from: number, end: number): boolean {
@@ -397,7 +401,15 @@ export class TopicNow {
   /** The keys of each edit, for a judge of a private state. */
   editKeys: Uint8Array[] | null = null
 
-  constructor(readonly name: string, readonly source: TreeSource, tree: PartsTree | null, readonly wants?: Map<string, Look>) { this.#tree = tree }
+  /** `held`: it may have a row of the runner's, which stays out of what lists and sizes say. */
+  constructor(readonly name: string, readonly source: TreeSource, tree: PartsTree | null, readonly held: boolean, readonly wants?: Map<string, Look>) { this.#tree = tree }
+
+  // ---- the runner's row ----
+
+  row(): Uint8Array | null { return this.#value(ROW_PATH) }
+  setRow(row: Uint8Array): void { this.set(ROW_PATH, row) }
+  /** Whether nothing is in it, no row either. */
+  get empty(): boolean { return this.#at(ROOT_PATH) === null }
 
   // ---- reading ----
 
@@ -449,6 +461,13 @@ export class TopicNow {
     return value
   }
   place(path: WordPath): Place {
+    if (this.held && path.ends.length === 0) {
+      const { kind, size } = this.#place(path), own = size - (size > 0 && this.row() !== null ? 1 : 0)
+      return own === 0 ? NOWHERE : { kind, size: own }
+    }
+    return this.#place(path)
+  }
+  #place(path: WordPath): Place {
     const at = this.#at(path)
     if (at === null) return { kind: 'nothing', size: 0 }
     if ('path' in at) return at.value === null ? { kind: 'nothing', size: 0 } : placeOf(at.value)
@@ -464,6 +483,11 @@ export class TopicNow {
   }
   /** Keys of the map at `path`, each with its length before it; null where there is none. */
   list(path: WordPath, most: number, after: Uint8Array): Uint8Array | null {
+    // One more than was asked for, since the row may be among them
+    if (this.held && path.ends.length === 0) return this.place(path).kind === 'nothing' ? null : ownNames(this.#list(path, most + 1, after), most)
+    return this.#list(path, most, after)
+  }
+  #list(path: WordPath, most: number, after: Uint8Array): Uint8Array | null {
     const tree = this.#treeAt(path)
     if (tree === null) return null
     const { words } = this.source, keys = this.#full('list', path, () => words.list(tree, path.bytes, most, after), (tree, words) => words.list(tree, path.bytes, most, after))
@@ -472,6 +496,9 @@ export class TopicNow {
   }
   /** Keys under which this has something else than `was`, both without any writes. */
   differ(was: TopicNow, path: WordPath, most: number, after: Uint8Array): Uint8Array {
+    return this.held && path.ends.length === 0 ? ownNames(this.#differ(was, path, most + 1, after), most)! : this.#differ(was, path, most, after)
+  }
+  #differ(was: TopicNow, path: WordPath, most: number, after: Uint8Array): Uint8Array {
     const { words } = this.source, [from, to] = [was, this].map(t => t.#tree ?? this.source.empty()) as [PartsTree, PartsTree]
     return this.#full('differ', path, () => words.differ(from, to, path.bytes, most, after), () => null)!
   }
@@ -544,6 +571,8 @@ export class TopicNow {
    * of its own at once, and doesn't wait for the other facts.
    */
   prepare(now: boolean): void {
+    // Whoever writes over an amount has read it in the same call
+    this.#known.clear()
     if (this.#own.size === 0) return
     // What goes can change the place of what stands beside it, so only the tree knows what it takes
     const inTree = now || this.#tried !== undefined || [...this.#own.all.values()].some(({ path, value }) => value === null || this.#done.at(path) === 'across' || !this.#way(path))
@@ -590,6 +619,14 @@ export class TopicNow {
     this.#own.clear()
     this.#tried = undefined
     this.#maps.clear()
+  }
+
+  /** What counts by now, for whoever may have to come `back` to it. */
+  mark(): PartsTree | null { return this.tree() }
+  back(to: PartsTree | null): void {
+    this.drop()
+    this.#done.clear()
+    this.#becomes(to)
   }
 
   #flush(): void {
@@ -660,4 +697,15 @@ export class TopicNow {
   end(): void { for (const tree of this.#made) this.source.release(tree); this.#made.clear() }
 }
 const NO_STEPS = new Uint8Array(4)
+/** The first `most` of these keys, each with its length before it, without the runner's. */
+function ownNames(keys: Uint8Array | null, most: number): Uint8Array | null {
+  if (keys === null) return null
+  const out: Uint8Array[] = []
+  for (let at = 0; at < keys.length && out.length < most;) {
+    const end = at + 4 + sizeAt(keys, at)
+    if (end - at !== 5 || keys[at + 4] !== 1) out.push(keys.subarray(at, end))
+    at = end
+  }
+  return joinBytes(out)
+}
 export const ROOT_PATH: WordPath = { bytes: NO_STEPS, key: '', ends: [], is: 'row' }

@@ -109,7 +109,7 @@ import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
 import type { OwnContent } from './own-content.js'
-import { isBatch, type BatchQuery } from './batch-config.js'
+import { isBatch, type BatchQuery, type PlaceBelow } from './batch-config.js'
 import type { BatchChanges } from '@chronolog/materializer/batch-program'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
 import type { OwnReadingAccess } from './own-reading.js'
@@ -208,6 +208,7 @@ import type * as LogContentProbe from './log-content-probe.js'
 import type { ContentToSend, walkContent as WalkContentFn } from './log-content-probe.js'
 import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, type ContentFetchLimits } from './content-limits.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
+import type { DomainWithDrafts, DraftSays } from './log-drafts.js'
 import {
   type LogSessionDerivationsAccess, type OwnDraft,
   ingestClaims,
@@ -289,6 +290,7 @@ import type {
   RebindTopicResult,
   BatchBindRefused,
   BatchFinalState,
+  BatchBoundBelow,
   BatchPayloadBound,
   BindTopicResult,
   LogSessionSnapshot,
@@ -498,6 +500,7 @@ export {
   type RebindTopicResult,
   type BatchBindRefused,
   type BatchFinalState,
+  type BatchBoundBelow,
   type BatchPayloadBound,
   type BindTopicResult,
   type LogSessionSnapshot,
@@ -3596,6 +3599,15 @@ export class LogSession {
     return (await this.#batchCalls()).boundOf(this.domainOf(topic), topic, payload)
   }
 
+  /**
+   * What the program `ask.module` says of `ask.input` if it stands below the batch program that runs `topic`: the `fuel`, `uses` and `signers` for the ask that an entry makes of it
+   * (docs/BATCH_PROGRAMS.md, "Programs below a program"). Null as with `boundOf`.
+   */
+  async boundBelow(topic: string, ask: { readonly module: string; readonly config: Uint8Array; readonly input: Uint8Array }): Promise<BatchBoundBelow | null> {
+    this.#assertOpen()
+    return (await this.#batchCalls()).boundBelow(this.domainOf(topic), topic, ask)
+  }
+
   /** The topics of a batch program that fit `template` and have anything in them, or anything that waits, in order. */
   async batchTopics(template: string, at: 'live' | 'final' = 'live'): Promise<readonly string[]> {
     this.#assertOpen()
@@ -3607,10 +3619,11 @@ export class LogSession {
    * in parts to be applied in this order; `from` null is the state with nothing in it. A state is a snapshot, or one that `finalState` gave and that may have
    * been written down: then the parts of it have to be there still, or this throws. Where it throws, what `take` was given so far is to be dropped.
    * It throws `BATCH_CHANGES_OTHER_PROGRAM` when another module wrote `from`: whoever keeps a copy begins again from nothing.
+   * Topics that have a program of their own below it are left out. With `at` it is about one of those and what that program keeps, in the words of its interface.
    */
-  async changes(topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: (topic: string, part: BatchChanges) => void): Promise<void> {
+  async changes(topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: (topic: string, part: BatchChanges) => void, at?: PlaceBelow): Promise<void> {
     this.#assertOpen()
-    return (await this.#batchCalls()).changes(this.domainOf(topic), topic, name, from, to, take)
+    return (await this.#batchCalls()).changes(this.domainOf(topic), topic, name, from, to, take, at)
   }
 
   /**
@@ -6787,12 +6800,19 @@ export class LogSession {
     return this.#whileOpen(async () => {
       if (params.shown !== undefined) await this.#takeShown(params.shown)
       const topics = params.parts.map(p => p.topic), domain = this.domainOfAll(topics)
-      await this.arrived([domain], params.signal)
+      return this.#onFolded(domain, topics, params.signal, async pending => (await branches()).simulateCommand(this.#branchesAccess, { ...params, domain, trial: pending }))
+    })
+  }
+
+  /** What `run` finds on this device's state of `domain`, once all that `topics` rest on is folded. `pending`: other entries wait. */
+  #onFolded<T>(domain: string, topics: readonly string[], signal: AbortSignal | undefined, run: (pending: boolean) => Promise<T>): Promise<T> {
+    return this.#whileOpen(async () => {
+      await this.arrived([domain], signal)
       if (this.#pendingSteps.has(domain)) await this.#withDomainLock(domain, () => this.#actOnPending(domain, this.#untilFolded(domain, topics)))
       for (;;) {
         const pending = this.#pendingSteps.has(domain)
         try {
-          return await (await branches()).simulateCommand(this.#branchesAccess, { ...params, domain, trial: pending })
+          return await run(pending)
         } catch (err) {
           // Its programs read another topic that waits
           if (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished' || !await this.#withDomainLock(domain, () => this.#actOnPending(domain, once(topics)))) throw err
@@ -6800,6 +6820,20 @@ export class LogSession {
       }
     })
   }
+
+  /** `domain` as it will be once `drafts` are entries of their authors (log-drafts.ts). It stays as it is, whatever the log does meanwhile. */
+  withDrafts(domain: string, drafts: readonly { readonly by: PrincipalId; readonly says: DraftSays }[]): Promise<DomainWithDrafts> {
+    return this.#onFolded(domain, [...new Set(drafts.flatMap(d => d.says.commands.map(c => c.topic)))], undefined, async pending =>
+      (await branches()).withDrafts(this.#branchesAccess, domain, drafts, pending))
+  }
+
+  /** What entries of this device in `domain` say of it as a guest now. */
+  guestNotes(domain: string): readonly EntryStatement[] { return this.#guestCredentialNotes(this.#domainSpecs.get(domain)!) }
+
+  #written: ((author: PrincipalId, request: string, atMs: number) => void) | null = null
+
+  /** Tells `listener` of each entry that comes to be held here, by whom and for which request it is. */
+  onWritten(listener: (author: PrincipalId, request: string, atMs: number) => void): void { this.#written = listener }
 
   /**
    * Make a write that perhaps changes nothing (`readOrWrite`): what it answers if its programs end soon and only read, or what `write` made of it. `write` authors
@@ -13560,6 +13594,7 @@ export class LogSession {
         if (this.#domainSpecs.has(domain)) this.#noteKnown(domain, row.copy)
         if (!isNew || entry === null || !this.#domainSpecs.has(domain)) return
         this.#noteOwnRequest(domain, entry)
+        if (entry.request !== null) this.#written?.(entry.by, entry.request.id, entry.head.at!)
         this.#ingestClaims(domain, entry)
         if (this.#anybodyWrites(domain)) this.#spared.note(domain, this.#personOf(entry), entry.head.at!, entry.id)
       },
@@ -14694,6 +14729,6 @@ function commandView(entry: LogEntry): { readonly writing: LogEntry; readonly im
 function commandParts({ commands }: LogEntry, hidden: boolean, outcomeOf: (index: number) => CommandOutcomeRecord | undefined): SettledCommand['parts'] {
   return commands.map(({ topic, command, input }, index) => {
     const outcome = outcomeOf(index)
-    return { topic, command, ...(hidden ? {} : { input }), ...(outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}) }) }
+    return { topic, command, ...(hidden ? {} : { input }), ...(outcome === undefined ? {} : { outcome: outcome.status, ...(outcome.reason !== undefined ? { reason: outcome.reason } : {}), ...(outcome.at !== undefined ? { at: outcome.at } : {}) }) }
   })
 }

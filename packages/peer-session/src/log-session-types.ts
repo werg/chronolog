@@ -1,3 +1,4 @@
+import type { BatchBound } from '@chronolog/materializer/batch-program'
 import type { BlobReference } from './content-bytes.js'
 import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
@@ -10,7 +11,7 @@ import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations/clean-fork'
 import type { ComputeRunner, DomainFoldEngine, GuestLimits, JetRegistry } from '@chronolog/kernel'
-import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
+import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, EntryStatement, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { NegentropyMessage } from '@chronolog/kernel/negentropy'
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
@@ -651,6 +652,9 @@ export interface BatchPayloadBound {
   readonly topics: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add' }[]
 }
 
+/** What a program says of an input that it is to be asked below another one (`LogSession.boundBelow`). */
+export type BatchBoundBelow = Pick<BatchBound, 'fuel' | 'uses' | 'signers'>
+
 export interface BatchFinalState {
   readonly state: StateRef
   readonly topicsRoot: Uint8Array
@@ -845,6 +849,8 @@ export interface CandidateSimulationOptions {
   /** Content ids the write declares beyond its parts' references (`LogSubmission.content`): what its programs may read. */
   readonly content?: readonly string[]
   readonly shown?: ShownWithKeys
+  /** Whose write it is, and what the entry says of that: this device's, if nothing is said. */
+  readonly by?: { readonly id: PrincipalId; readonly notes: readonly EntryStatement[] }
   /** Stops a one-shot run of this simulation on a run lane at once (`modules.derive.runLane`); it then rejects with the reason. */
   readonly signal?: AbortSignal
 }
@@ -1163,6 +1169,8 @@ export interface SettledCommand {
     /** Its outcome in the settled fold; absent until the fold reached it. */
     readonly outcome?: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
     readonly reason?: string
+    /** The topic whose program refused it, if that is one below `topic` (docs/BATCH_PROGRAMS.md, "Programs below a program"). */
+    readonly at?: string
   }[]
 }
 
