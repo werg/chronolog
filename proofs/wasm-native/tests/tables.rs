@@ -309,6 +309,8 @@ fn a_program_beside_the_system_writes_to_no_table() {
     let set = module("(table.set $t (i32.const 0) (ref.func $one)) (i32.const 0)");
     let why = stated::process(&set, &[]).err().unwrap().to_string();
     assert!(why.contains("table"), "{why}");
+    // Where it is only one that a run may start, the others have their proofs
     let get = module("(ref.is_null (table.get $t (i32.const 0)))");
-    assert!(stated::process(&get, &[&set]).is_ok());
+    let beside = stated::process(&get, &[&set]).unwrap();
+    assert!(beside.others.is_empty());
 }
