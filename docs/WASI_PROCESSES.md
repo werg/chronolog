@@ -929,10 +929,15 @@ tests: the calls that mount (`unshare`, `mount`, `chroot`) are still to come. Wi
   has a restored checkpoint: the job's host state has `views`, and each process the number of its own.
 - Where a mount is read-only, whatever would change something by that name is `ROFS`: opening to write, creating, truncating,
   `path_create_directory`, `path_symlink`, `path_mkfifo`, removing, a rename from or to it, times and modes. `EXIST` and
-  `NOENT` come first. Times and modes by a descriptor are `ROFS` unless the file has another name in the view that may be
-  written. Stat calls show no write bits. Devices and FIFOs can be written.
+  `NOENT` come first. Times and modes by a descriptor are `ROFS` if it was opened where a mount is read-only, whatever other names the
+  file has, as on Linux; its process's children and a checkpoint keep that. Stat calls show no write bits. Devices and FIFOs can be written.
+- What is mounted needs something at its name to be mounted on, which is a read of the step like any other. In a private file system it is made.
 - What is mounted, and a directory above it, is not removed or renamed (`BUSY`).
-- An open file stays open. An open directory is a place: paths from it are looked up by the name that the view has for it.
+- An open file stays open. An open directory is a place: paths from it are looked up by the name that the view has for it. If that is
+  no more the name it was opened by, the view is searched for another, which costs 100 fuel per row after the first 16. So does each
+  mount in a directory that `fd_readdir` lists.
+- What each call of the table costs is said with it in `rust/file-view/src/lib.rs`. But for that search, and making and storing a table, none goes through all rows.
+  Its WebAssembly has the same bytes wherever it is built: `node tools/build-file-view.ts --check` builds it and compares.
 - A private file system is kept beside `/tmp` in the checkpoint (paths `tmpfsN/...`), counts toward the same limit,
   and goes when the last process that sees it ends.
 - `vfsAllow` is a table too, of the whole job: `/mnt` is closed but for its paths. What a process sees has to be in both.
