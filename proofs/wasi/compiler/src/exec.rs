@@ -328,9 +328,11 @@ impl LiveInstance {
                     }
                 }
                 Op::ExitDepth(w) => self.depth -= w,
+                // A charge of 0 was joined to an earlier one. A slice that ended there would end elsewhere than in a translated program
+                Op::ChargeFuel(0) => {}
                 Op::ChargeFuel(cost) => {
                     if quantum_suspend {
-                        if (self.fuel <= 0 || self.fuel < cost) && *fuel_spent > 0 {
+                        if self.fuel < cost && *fuel_spent > 0 {
                             self.frames.last_mut().unwrap().pc -= 1;
                             counters.ir_ops_executed += ops_ran - 1;
                             return Ok(StepSignal::FuelSuspended);
@@ -349,7 +351,7 @@ impl LiveInstance {
                     let len = u64::from(self.slots[base + len_slot as usize].as_u32());
                     let cost = (len >> 6) as i64;
                     if quantum_suspend {
-                        if (self.fuel <= 0 || self.fuel < cost) && *fuel_spent > 0 {
+                        if self.fuel < cost && *fuel_spent > 0 {
                             self.frames.last_mut().unwrap().pc -= 1;
                             counters.ir_ops_executed += ops_ran - 1;
                             return Ok(StepSignal::FuelSuspended);
@@ -2734,6 +2736,7 @@ pub mod quantum {
     fn build_quantum_journal(
         module_ref: &str,
         max_memory_bytes: u64,
+        max_step_fuel: u64,
         step_index: u64,
         fuel_used: u64,
         input_digest: &[u8; 32],
@@ -2753,6 +2756,8 @@ pub mod quantum {
         j.push_str(&hex(input_digest));
         j.push_str("\",\"maxMemoryBytes\":");
         push_u64_dec(&mut j, max_memory_bytes);
+        j.push_str(",\"maxStepFuel\":");
+        push_u64_dec(&mut j, max_step_fuel);
         j.push_str(",\"module\":\"");
         j.push_str(module_ref);
         j.push_str("\",\"nextCheckpointRoot\":\"");
@@ -2961,6 +2966,7 @@ pub mod quantum {
         let journal = build_quantum_journal(
             &module_ref,
             max_memory_bytes,
+            max_step_fuel,
             step_index,
             fuel_used,
             &input_digest,

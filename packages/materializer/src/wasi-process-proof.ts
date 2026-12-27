@@ -782,6 +782,7 @@ export interface WasiQuantumStepStatement {
   readonly nextCheckpointRoot: string
   readonly inputDigest: string
   readonly outputsDigest: string
+  readonly maxStepFuel: number
   readonly fuelUsed: number
 }
 
@@ -789,6 +790,8 @@ export interface WasiProcessChainStatement {
   readonly format: typeof WASI_PROCESS_CHAIN_JOURNAL_FORMAT
   readonly module: string
   readonly maxMemoryBytes: number
+  /** How much each step could take. Where a step ends shows in what a program reads, so the same work in other slices is other work. */
+  readonly maxStepFuel: number
   readonly fromStep: number
   readonly toStep: number
   readonly startRamRoot: string
@@ -799,6 +802,8 @@ export interface WasiProcessChainStatement {
   readonly totalFuelUsed: number
   readonly stepVks: readonly string[]
   readonly stepJournalSha256s: readonly string[]
+  /** What each step was given (`quantumInputDigest`). Only the reader knows what it should have been given. */
+  readonly inputDigests: readonly string[]
 }
 
 export interface WasiProcessChainProof {
@@ -819,6 +824,7 @@ export function parseWasiProcessChainJournal(bytes: Uint8Array | string): WasiPr
   if (!isRecord(parsed) || parsed.format !== WASI_PROCESS_CHAIN_JOURNAL_FORMAT ||
     typeof parsed.module !== 'string' || !CAS_REF_RE.test(parsed.module) ||
     !Number.isSafeInteger(parsed.maxMemoryBytes) || (parsed.maxMemoryBytes as number) <= 0 ||
+    !Number.isSafeInteger(parsed.maxStepFuel) || (parsed.maxStepFuel as number) <= 0 ||
     !Number.isSafeInteger(parsed.fromStep) || (parsed.fromStep as number) < 0 ||
     !Number.isSafeInteger(parsed.toStep) || (parsed.toStep as number) < (parsed.fromStep as number) ||
     typeof parsed.startRamRoot !== 'string' || !HEX64.test(parsed.startRamRoot) ||
@@ -831,13 +837,16 @@ export function parseWasiProcessChainJournal(bytes: Uint8Array | string): WasiPr
     !Array.isArray(parsed.stepVks) || parsed.stepVks.length !== parsed.stepsCount ||
     !parsed.stepVks.every(v => typeof v === 'string' && HEX64.test(v)) ||
     !Array.isArray(parsed.stepJournalSha256s) || parsed.stepJournalSha256s.length !== parsed.stepsCount ||
-    !parsed.stepJournalSha256s.every(h => typeof h === 'string' && HEX64.test(h))) {
+    !parsed.stepJournalSha256s.every(h => typeof h === 'string' && HEX64.test(h)) ||
+    !Array.isArray(parsed.inputDigests) || parsed.inputDigests.length !== parsed.stepsCount ||
+    !parsed.inputDigests.every(h => typeof h === 'string' && HEX64.test(h))) {
     throw new Error('WASI_PROCESS_JOURNAL_INVALID')
   }
   const stmt: WasiProcessChainStatement = {
     format: WASI_PROCESS_CHAIN_JOURNAL_FORMAT,
     module: parsed.module,
     maxMemoryBytes: parsed.maxMemoryBytes as number,
+    maxStepFuel: parsed.maxStepFuel as number,
     fromStep: parsed.fromStep as number,
     toStep: parsed.toStep as number,
     startRamRoot: parsed.startRamRoot,
@@ -848,6 +857,7 @@ export function parseWasiProcessChainJournal(bytes: Uint8Array | string): WasiPr
     totalFuelUsed: parsed.totalFuelUsed as number,
     stepVks: parsed.stepVks as string[],
     stepJournalSha256s: parsed.stepJournalSha256s as string[],
+    inputDigests: parsed.inputDigests as string[],
   }
   const canonical = stableJson(stmt as unknown as JsonValue)
   if (text !== canonical) throw new Error('WASI_PROCESS_JOURNAL_NON_CANONICAL')
@@ -892,6 +902,8 @@ function domainHashBytes(domain: string, ...parts: Uint8Array[]): Uint8Array {
 const QUANTUM_RAM_PAGE_BYTES = 4096
 const QUANTUM_PAGE_DOMAIN = 'chronolog-wasi-quantum-page/v1'
 const QUANTUM_NODE_DOMAIN = 'chronolog-wasi-quantum-node/v1'
+/** What a step's journal names its input by, if the step had no files (`compute_input_digest`). */
+export const quantumInputDigest = (stdin: Uint8Array): string => bytesToHex(domainHashBytes('chronolog-wasi-quantum-input/v1', stdin))
 /** What a step's journal and a chain's name a checkpoint by (`checkpoint_root`). */
 export const quantumCheckpointRoot = (checkpoint: Uint8Array): string => bytesToHex(domainHashBytes('chronolog-wasi-quantum-ckpt/v1', checkpoint))
 /** Precomputed `domainHash('chronolog-wasi-quantum-page/v1', new Uint8Array(4096))`. */

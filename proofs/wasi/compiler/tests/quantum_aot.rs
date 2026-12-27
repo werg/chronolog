@@ -239,6 +239,7 @@ fn assert_canonical_step_journal(res: &AotQuantumStepResult) {
         "fuelUsed",
         "inputDigest",
         "maxMemoryBytes",
+        "maxStepFuel",
         "module",
         "nextCheckpointRoot",
         "nextRamRoot",
@@ -592,4 +593,75 @@ fn emit_rv64im_non_quantum_is_distinct_from_quantum_and_unchanged() {
     let quantum = emit_rv64im_quantum(&compiled, cfg);
     assert!(quantum.instruction_count > plain.instruction_count);
     assert!(quantum.br_table_offsets.len() > plain.br_table_offsets.len());
+}
+
+/// A module without imports whose memory of one page and start function have this body.
+fn build_start_wasm(body: &[u8]) -> Vec<u8> {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    push_section(&mut wasm, 1, &[1, 0x60, 0, 0]);
+    push_section(&mut wasm, 3, &[1, 0]);
+    push_section(&mut wasm, 5, &[1, 0x00, 1]);
+    let mut exports = vec![2];
+    push_str(&mut exports, "memory");
+    exports.extend_from_slice(&[0x02, 0]);
+    push_str(&mut exports, "_start");
+    exports.extend_from_slice(&[0x00, 0]);
+    push_section(&mut wasm, 7, &exports);
+    let mut code = vec![1];
+    push_uleb(&mut code, body.len() as u32 + 1);
+    code.push(0);
+    code.extend_from_slice(body);
+    push_section(&mut wasm, 10, &code);
+    wasm
+}
+
+#[test]
+fn a_slice_of_any_size_ends_at_the_same_place_in_both_engines() {
+    // if 1 { memory[0] = 7 }; the pieces after `if` and after `end` have no charge of their own
+    let joined = build_start_wasm(&[0x41, 1, 0x04, 0x40, 0x41, 0, 0x41, 7, 0x36, 2, 0, 0x0b, 0x0b]);
+    let mut suspended = 0;
+    for (name, module, most) in [("joined", joined, 12), ("nested", build_nested_recursive_wasm(6), 40)] {
+        for slice in 1..=most {
+            let (mut ram, mut interpreted, mut translated) = (Vec::new(), None::<Vec<u8>>, None::<Vec<u8>>);
+            for step in 0..400 {
+                let a = run_quantum_step(&module, 1 << 24, step, slice, &ram, interpreted.as_deref(), &[]).unwrap();
+                let b = run_aot_quantum_step(&module, 1 << 24, step, slice, &ram, translated.as_deref(), &[]).unwrap();
+                assert_eq!((&a.outcome, a.fuel_used, &a.next_ram_root), (&b.outcome, b.fuel_used, &b.next_ram_root), "{name}, slices of {slice}, step {step}");
+                if a.outcome != QuantumOutcome::Suspended { break; }
+                suspended += 1;
+                (ram, interpreted, translated) = (a.next_ram, Some(a.next_checkpoint), Some(b.next_checkpoint));
+            }
+        }
+    }
+    assert!(suspended > 300, "{suspended}");
+}
+
+#[test]
+fn a_checkpoint_says_how_deep_its_frames_are() {
+    let module = build_nested_recursive_wasm(200);
+    let first = run_aot_quantum_step(&module, 1 << 24, 0, 300, &[], None, &[]).unwrap();
+    assert_eq!(first.outcome, QuantumOutcome::Suspended);
+    let honest = decode_aot_checkpoint(&first.next_checkpoint).unwrap();
+    assert!(honest.call_stack.len() > 5 && honest.depth > 0);
+    assert!(run_aot_quantum_step(&module, 1 << 24, 1, 300, &first.next_ram, Some(&first.next_checkpoint), &[]).is_ok());
+    // With less depth than its frames weigh, the calls that are still allowed would lead out of the stacks
+    for depth in [0, honest.depth - 1, honest.depth + 1] {
+        let mut forged = honest.clone();
+        forged.depth = depth;
+        let said = run_aot_quantum_step(&module, 1 << 24, 1, 300, &first.next_ram, Some(&encode_aot_checkpoint(&forged)), &[]);
+        assert_eq!(said.err().as_deref(), Some("AOT_QUANTUM_FRAME_DEPTH"), "depth {depth} instead of {}", honest.depth);
+    }
+}
+
+#[test]
+fn calls_nest_as_deep_as_in_the_interpreter() {
+    // memory[0] += 1; if memory[0] < 20,000 { call itself }
+    let mut body = vec![0x41, 0, 0x41, 0, 0x28, 2, 0, 0x41, 1, 0x6a, 0x36, 2, 0, 0x41, 0, 0x28, 2, 0, 0x41];
+    push_sleb(&mut body, 20_000);
+    body.extend_from_slice(&[0x48, 0x04, 0x40, 0x10, 0, 0x0b, 0x0b]);
+    let module = build_start_wasm(&body);
+    let a = run_quantum_step(&module, 1 << 24, 0, 1 << 40, &[], None, &[]).unwrap();
+    let b = run_aot_quantum_step(&module, 1 << 24, 0, 1 << 40, &[], None, &[]).unwrap();
+    assert_eq!((&a.outcome, a.fuel_used, &a.next_ram_root), (&b.outcome, b.fuel_used, &b.next_ram_root));
+    assert_eq!((a.outcome, u32::from_le_bytes(a.next_ram[..4].try_into().unwrap())), (QuantumOutcome::Exited(0), 20_000));
 }

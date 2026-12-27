@@ -332,6 +332,17 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
       }),
     ).rejects.toThrow('CONTINUATION_SP1_FUEL_MISMATCH')
 
+    // Other slices, another input or files that nobody compared are not the work that the definition asks for
+    const ask = { definition, fromStateRef: initialStateRef, toStateRef: goodToStateRef, chainProof, endCheckpoint: fx.checkpoint, trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]) }
+    await expect(verifyContinuationSp1ChainProof(cas, { ...ask, stdin: [new Uint8Array(), utf8('x')] })).rejects.toThrow('CONTINUATION_SP1_INPUT_MISMATCH')
+    await expect(verifyContinuationSp1ChainProof(cas, { ...ask, stdin: Array.from({ length: 4 }, () => new Uint8Array()) })).rejects.toThrow('CONTINUATION_SP1_INPUT_MISMATCH')
+    await expect(advanceContinuationFromSp1Chain(cas, {
+      definition: { ...definition, quantumWork: 1999 },
+      frontier: { ref: seedRef, sequence: 0, stateRef: initialStateRef, status: 'runnable' },
+      chainProof, endCheckpoint: fx.checkpoint, trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
+    })).rejects.toThrow('CONTINUATION_SP1_WORK_MISMATCH')
+    await expect(verifyContinuationSp1ChainProof(cas, { ...ask, definition: { ...definition, inputs: [{ name: 'file', ref: initialStateRef }] } })).rejects.toThrow('CONTINUATION_SP1_INPUTS')
+
     // 6. Untrusted step VK
     await expect(
       verifyContinuationSp1ChainProof(cas, {

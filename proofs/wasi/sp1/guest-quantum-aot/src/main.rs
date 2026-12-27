@@ -802,10 +802,9 @@ pub extern "C" fn rust_main() -> ! {
     stdin_buf.extend_from_slice(witness.stdin_chunk);
     let host = AotQuantumHost::new(stdin_buf, normalized_drive, open_fds);
 
-    // A program reads nothing of either that it has not written. A slot of a frame that it hasn't written goes into the
-    // checkpoint as it is, whatever it holds
+    // A checkpoint takes the slots of a frame as they are, also those that the program hasn't written, so they have to hold zeros
     let wasm_stack_bytes = (meta.stack_bytes as usize).next_multiple_of(8);
-    let mut wasm_stack_words: Vec<u64> = alloc_unwritten(wasm_stack_bytes / 8);
+    let mut wasm_stack_words = vec![0u64; wasm_stack_bytes / 8];
     let mut fp_stack_words: Vec<u64> = alloc_unwritten(FP_STACK_BYTES / 8);
     let wasm_base = wasm_stack_words.as_mut_ptr() as u64;
     let fp_base = fp_stack_words.as_mut_ptr() as u64;
@@ -868,7 +867,7 @@ pub extern "C" fn rust_main() -> ! {
                 )
             };
             resume_plan =
-                build_resume_plan(meta.func_offsets, &call_stack, wasm_base, wasm_bytes)
+                build_resume_plan(meta.func_offsets, meta.depth_weights, restored_depth, &call_stack, wasm_base, wasm_bytes)
                     .unwrap_or_else(|_| syscall_halt(3));
             let entry_pc_off = resume_plan[0].func_pc_off;
             ctx.resume_depth = resume_plan.len() as u64;
@@ -904,9 +903,6 @@ pub extern "C" fn rust_main() -> ! {
                 (outcome, Vec::new(), 0)
             } else {
                 let entry_pc_off = u64::from(meta.func_offsets[(start_fn - num_imports) as usize]);
-                // A host passes nothing, which is 0 for the one kind of parameter that gets this far
-                let params = meta.types[meta.func_type_indices[start_fn as usize] as usize].params.len();
-                wasm_stack_words[..params * (SLOT_BYTES as usize / 8)].fill(0);
                 let status = enter(&HOST_ABI, &mut ctx, entry_pc_off);
                 let fuel_used = fuel_init.saturating_sub(ctx.fuel).max(0) as u64;
                 classify_native_status(
@@ -961,6 +957,7 @@ pub extern "C" fn rust_main() -> ! {
     let journal = build_aot_quantum_journal(
         &module_ref,
         witness.max_memory_bytes,
+        witness.max_step_fuel,
         witness.step_index,
         fuel_used,
         &input_digest,

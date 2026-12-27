@@ -22,12 +22,12 @@ use std::io::Read;
 use std::process::ExitCode;
 
 /// Pinned universal SP1 Hypercube v6.10.0 reference guest VK (`wasi-sp1-ref`).
-const SP1_REFERENCE_VK_HEX: &str = "2724e8575519a02a17010266d2963f42f4029b6b4167555319055d3a0919ae2f";
+const SP1_REFERENCE_VK_HEX: &str = "ed506d2631269116c023360b08992b526e3a5e180b729364c7913d6014022201";
 /// Pinned SP1 Hypercube v6.10.0 recursive batch & multi-quantum chain aggregator VK (`wasi-sp1-aggregator`).
-const SP1_AGGREGATOR_VK_HEX: &str = "2f9d1d17072d8e168fcd3e5a21b14d363653af149beca74cf28c16063f570e0a";
+const SP1_AGGREGATOR_VK_HEX: &str = "a73949293e7372564fa0f7787b870a3003eb937e0d9eb0629f984331f8495e3a";
 /// Pinned SP1 Hypercube v6.10.0 proof-carrying Mode B compiler VK (`wasi-sp1-compiler`).
-const SP1_COMPILER_VK_HEX: &str = "32c25c38e07a0a3d166a8f1444792f3d1655943c0ea23c74e6574134937c4f42";
-const SP1_QUANTUM_VK_HEX: &str = "e34a061ea6e41d7dbcb4c31a26f5a44bdde0a35b2b202e3865ed4c386702170e";
+const SP1_COMPILER_VK_HEX: &str = "7565137416526d5adc2f6d11fb4dca3769696b1dfddf5c499b54d63e4e0ee01b";
+const SP1_QUANTUM_VK_HEX: &str = "fe956d3961fe385a9696501cb7d6b44d60710248db4c18458314ba7795d60a17";
 
 fn b64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
@@ -65,6 +65,11 @@ fn hex_bytes32(h: &str) -> Option<[u8; 32]> {
 
 fn sha256_hex(payload: &[u8]) -> String {
     Sha256::digest(payload).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a journal in JSON says, if its text is the one that its guest writes for that: a name that stands there twice could say one thing to a guest and another here.
+fn said(text: &str) -> Option<serde_json::Value> {
+    serde_json::from_str::<serde_json::Value>(text).ok().filter(|said| said.to_string() == text)
 }
 
 fn sha(parts: &[&[u8]]) -> Hash {
@@ -160,7 +165,7 @@ fn verify_batch(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
         _ => return fail("batch certificate lacks receiptRef or batchJournalRef"),
     };
     let Ok(batch_text) = std::str::from_utf8(&batch_journal) else { return fail("batch journal is not UTF-8") };
-    let Ok(batch_stmt) = serde_json::from_str::<serde_json::Value>(batch_text) else { return fail("batch journal is not JSON") };
+    let Some(batch_stmt) = said(batch_text) else { return fail("batch journal is not as the aggregator writes it") };
     if batch_stmt["format"] != "chronolog-wasi-process-batch/v1" {
         return fail("batch journal format is not chronolog-wasi-process-batch/v1");
     }
@@ -218,7 +223,7 @@ fn verify_compile(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
         _ => return fail("compile certificate lacks receiptRef or journalRef"),
     };
     let Ok(journal_text) = std::str::from_utf8(&journal) else { return fail("compile journal is not UTF-8") };
-    let Ok(stmt) = serde_json::from_str::<serde_json::Value>(journal_text) else { return fail("compile journal is not JSON") };
+    let Some(stmt) = said(journal_text) else { return fail("compile journal is not as the compiler writes it") };
     if stmt["format"] != "chronolog-wasi-sp1-compile/v1" {
         return fail("compile journal format is not chronolog-wasi-sp1-compile/v1");
     }
@@ -251,7 +256,7 @@ fn verify_chain(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
         _ => return fail("chain certificate lacks receiptRef or chainJournalRef"),
     };
     let Ok(chain_text) = std::str::from_utf8(&chain_journal) else { return fail("chain journal is not UTF-8") };
-    let Ok(stmt) = serde_json::from_str::<serde_json::Value>(chain_text) else { return fail("chain journal is not JSON") };
+    let Some(stmt) = said(chain_text) else { return fail("chain journal is not as the aggregator writes it") };
     if stmt["format"] != "chronolog-wasi-process-chain/v1" {
         return fail("chain journal format is not chronolog-wasi-process-chain/v1");
     }
@@ -406,6 +411,19 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use chronolog_run_statement::{hand_over, leaves, limits};
+
+    #[test]
+    fn a_journal_says_each_name_once() {
+        let honest = r#"{"format":"chronolog-wasi-process-batch/v1","runs":[]}"#;
+        assert_eq!(said(honest).unwrap()["format"], "chronolog-wasi-process-batch/v1");
+        // A guest that writes a text it was given into its journal could be given the end of one: a reader that takes the last of two equal names reads another statement
+        let forged = r#"{"format":"chronolog-wasi-quantum-step/v1","module":"x","format":"chronolog-wasi-process-batch/v1","runs":[]}"#;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(forged).unwrap()["format"], "chronolog-wasi-process-batch/v1");
+        assert!(said(forged).is_none());
+        for other in [r#"{"runs":[],"format":"x"}"#, r#"{"format": "x"}"#, "{\"format\":\"x\"}\n", r#"{"format":"\u0078"}"#, ""] {
+            assert!(said(other).is_none(), "{other}");
+        }
+    }
 
     #[test]
     fn a_certificate_shows_what_the_run_is_for_and_what_its_image_says() {

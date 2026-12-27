@@ -79,6 +79,7 @@ fn assert_canonical_step_journal(step: &QuantumStepResult) {
         "fuelUsed",
         "inputDigest",
         "maxMemoryBytes",
+        "maxStepFuel",
         "module",
         "nextCheckpointRoot",
         "nextRamRoot",
