@@ -111,7 +111,10 @@ describe('a device keeps its own fold across reopen', () => {
     await again.sync()
     expect(await again.query('counter', null)).toEqual({ n: FACTS + 1, last: { i: 'shown' } })
     write()
-    await expect.poll(kept, { timeout: 5_000 }).toBeGreaterThan(before)
+    // At once then: it waited long enough
+    await cas.stored()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(kept()).toBeGreaterThan(before)
     expect(await new ContentAddressedStore({ store: content }).get(left, 'public')).not.toBeNull()
     // It can't be stored at all: said, and the page still closes
     const faults = vi.fn()
@@ -122,6 +125,28 @@ describe('a device keeps its own fold across reopen', () => {
     await app.write('counter', 'inc', { i: 'more' })
     await expect.poll(() => [...app.session.unsavedFolds.values()], { timeout: 5_000 }).toEqual(['CONTENT_NOT_STORED'])
     expect(faults).toHaveBeenCalledOnce()
+  }, 60_000)
+
+  it('a fold that took long is kept at once, so that a page that ends soon after has not folded for nothing', async context => {
+    const { open, writer } = await page()
+    const store = new MemoryBytesStore(), first = await open(store)
+    await first.sync()
+    for (let i = 0; i < FACTS; i++) await (await first.write('counter', 'inc', { i })).materialized()
+    await first.close()
+    const bare = await withoutKeptFolds(store), invoke = Object.getOwnPropertyDescriptor(QuickJsSandbox.prototype, 'invoke')!.value as (this: QuickJsSandbox, ...args: Parameters<QuickJsSandbox['invoke']>) => ReturnType<QuickJsSandbox['invoke']>
+    let slow = true
+    vi.spyOn(QuickJsSandbox.prototype, 'invoke').mockImplementation(async function (this: QuickJsSandbox, ...args) {
+      if (args[0].method === 'reduce' && slow) { slow = false; await new Promise(resolve => setTimeout(resolve, 1_100)) }
+      return invoke.apply(this, args)
+    })
+    context.onTestFinished(() => { vi.restoreAllMocks() })
+    const saved = counter('saved'), app = await open(bare, writer)
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    await app.query('counter', null)
+    expect(slow).toBe(false)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(counter('saved')).toBeGreaterThan(saved)
   }, 60_000)
 
   it('what a write names is stored before anybody else hears of the write, and a page that closes stores what it showed', async context => {

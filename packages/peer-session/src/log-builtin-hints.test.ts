@@ -37,7 +37,7 @@ function fakeSqlite(): { provider: BuiltinProvider<'chronolog:sqlite'>; loads: (
 function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<string, unknown>> = {}, remote?: { from: ContentAddressedStore; into: ContentAddressedStore }, awaiting: ReadonlySet<string> = new Set()) {
   const fetched: { hashes: readonly string[]; links: boolean }[] = []
   const acting = new Set<string>()
-  const code: { hash: string; links: boolean }[] = []
+  const code: { hash: string; links: boolean }[] = [], asks: number[] = []
   const copy = async (hash: string, links: boolean): Promise<void> => {
     const node = await remote?.from.get(hash, 'any')
     if (node == null || remote === undefined) return
@@ -52,6 +52,7 @@ function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<
     fetchContent: async (hashes: readonly string[], _limits?: unknown, progress?: { onBytes?: (n: number) => void; links?: false }) => {
       // A program's own code (read to see what it imports) is not a prefetch
       if (progress?.onBytes === undefined) {
+        asks.push(hashes.length)
         for (const hash of hashes) { code.push({ hash, links: progress?.links !== false }); await copy(hash, progress?.links !== false) }
         return 0
       }
@@ -60,7 +61,7 @@ function stubSession(bindings: readonly BindRegister[], states: Readonly<Record<
       return hashes.length
     },
   }
-  return { session: session as unknown as LogSession, fetched, code, acting }
+  return { session: session as unknown as LogSession, fetched, code, asks, acting }
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 5))
@@ -83,7 +84,7 @@ async function hintsFor(options: {
   const sqlite = fakeSqlite()
   const builtins = new BuiltinRuntime({ providers: [sqlite.provider, machineProvider()], schedule: now, saveData: options.saveData ?? false })
   const cas = options.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const { session, fetched, code, acting } = stubSession(options.bindings, options.states, options.remote === undefined ? undefined : { from: options.remote, into: cas }, options.awaiting)
+  const { session, fetched, code, asks, acting } = stubSession(options.bindings, options.states, options.remote === undefined ? undefined : { from: options.remote, into: cas }, options.awaiting)
   cas.putSync(MACHINE_DESCRIPTOR, [], 'public')
   const policy = options.policy === undefined || options.policy === 'execute' ? { mode: 'execute' as const } : { mode: options.policy, trustedSigners: new Set<string>(), threshold: 1 }
   const hints = new LogBuiltinHints({
@@ -93,7 +94,7 @@ async function hintsFor(options: {
   })
   await hints.open()
   await settle()
-  return { hints, builtins, fetched, code, acting, sqliteLoads: sqlite.loads }
+  return { hints, builtins, fetched, code, asks, acting, sqliteLoads: sqlite.loads }
 }
 
 const vmBinding = binding({ topic: 'vm', domain: 'app', module: `cas:sha256-${hex(9)}`, imports: {}, config: { derive: { descriptors: [`cas:sha256-${DESCRIPTOR}`] } } })
@@ -177,6 +178,18 @@ describe('page-log builtin hints', () => {
     hints.afterSync()
     await settle()
     expect(fetchedRoots(fetched)).toEqual([DESCRIPTOR])
+  })
+
+  it('twenty descriptors are one request, and one that nobody has hides none of the others', async () => {
+    const remote = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const machines = Array.from({ length: 20 }, (_, i) => remote.putSync(new TextEncoder().encode(JSON.stringify({ format: 'chronolog-machine-descriptor/v1', profile: 'riscv-linux-v1', i })), [], 'public'))
+    const descriptors = [...machines, hex(7)].map(hash => `cas:sha256-${hash}`)
+    const { hints, fetched, asks } = await hintsFor({ remote, bindings: [binding({ topic: 'vm', domain: 'app', module: `cas:sha256-${hex(9)}`, imports: {}, config: { derive: { descriptors } } })] })
+    hints.afterSync()
+    await settle()
+    expect(asks[0]).toBe(21)
+    expect(asks.filter(count => count === 1).length).toBeLessThanOrEqual(1)
+    expect(fetchedRoots(fetched)).toEqual(machines)
   })
 
   it('a run in the boot tail fetches the images when this device executes, not under trust even when it attests', async () => {

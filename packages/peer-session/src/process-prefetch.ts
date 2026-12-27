@@ -42,8 +42,7 @@ export class ProcessPrefetch {
           try {
             const rest = continuationProgramRest(progNode.bytes)
             if (rest !== undefined) {
-              const wanted: string[] = []
-              for (const hash of rest) if (await cas.get(hash, 'public') === null) wanted.push(hash)
+              const held = await cas.getMany(rest, 'public', { view: true }), wanted = rest.filter((_, i) => held[i] === null)
               const restFetch = wanted.length > 0 ? fetch(wanted) : Promise.resolve()
               const [warm] = await Promise.all([
                 warmWasiContinuationProgramFromStream(

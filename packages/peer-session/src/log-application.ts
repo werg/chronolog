@@ -1175,7 +1175,8 @@ export interface OpenLogApplicationOptions {
    * claimed by an owner or admin of the log and fetches only what came after it (`trust:
    * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
    * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
-   * facts settled past the last one (default 256; 0 never), once many votes did
+   * facts settled past the last one (default 256; 0 never), or once the runs of fewer took long
+   * (`CHECKPOINT_TAIL_FUEL`), once many votes did
    * (`CHECKPOINT_VOTES`), or once any did and nothing more for `quietMs` (default 15 s) and the last
    * one is five minutes old (`CHECKPOINT_RENEW_MS`), so a small page has one too. An invitation, and a key sealed to a new device, wait for no quiet. `minIntervalMs` also spaces
    * publications by elapsed time (default 0); a withdrawal does not wait, and neither does a tail
@@ -1321,6 +1322,9 @@ export const DEFAULT_CHECKPOINT_EVERY = 256
  * `minIntervalMs`: the interval bounds what checkpoints cost, never how much a reader folds.
  */
 export const CHECKPOINT_TAIL_BOUND = 8
+/** A tail is also published, however few entries it has, once their runs computed this much, about a second for a device that starts before them, and the last one is a minute old. */
+export const CHECKPOINT_TAIL_FUEL = 25_000
+const CHECKPOINT_RUNS_MS = 60_000
 /** How long a closing page waits for its host to answer what is under way. */
 const CLOSE_WAIT_MS = 2_000
 /** So long after it opened a device begins to check the states it took on others' signatures. */
@@ -1350,8 +1354,8 @@ interface LastCheckpoint {
   /** The cut when this device last tried to publish one, whatever came of it. */
   readonly triedMs: number
 }
-/** Why a checkpoint is owed: `facts` or `votes` past the last; `atOnce`: `minIntervalMs` does not hold it back. */
-interface CheckpointOwed { readonly by: 'facts' | 'votes'; readonly atOnce: boolean }
+/** Why a checkpoint is owed: `facts`, what their `runs` computed, or `votes` past the last; `atOnce`: `minIntervalMs` does not hold it back. */
+interface CheckpointOwed { readonly by: 'facts' | 'runs' | 'votes'; readonly atOnce: boolean }
 /**
  * How long a domain settles nothing new before what it settled since its last checkpoint is published, however little
  * (`checkpoints.quietMs`): a new device reads one small checkpoint in place of the entries with their signatures.
@@ -6020,8 +6024,8 @@ export class LogApplicationSession {
     if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.session.online && this.#signsStates() && this.approvalScope !== 'every') {
       const nowMs = (this.#openOptions.now ?? Date.now)()
       for (const domain of [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]) {
-        const spaced = this.#lastCheckpoint(domain).atMs + this.#checkpointMinIntervalMs - nowMs
-        const wait = this.#checkpointOwed(domain) !== null ? spaced : Math.max(spaced, this.#quietIn(domain) ?? Number.POSITIVE_INFINITY)
+        const owed = this.#checkpointOwed(domain), spaced = this.#lastCheckpoint(domain).atMs + this.#checkpointSpacing(owed) - nowMs
+        const wait = owed !== null ? spaced : Math.max(spaced, this.#quietIn(domain) ?? Number.POSITIVE_INFINITY)
         if (wait > 0) delay = Math.min(delay, wait + 50)
       }
     }
@@ -6711,7 +6715,7 @@ export class LogApplicationSession {
 
   /**
    * Why a checkpoint of `domain` is owed, or null: `facts` when `publishEvery` settled past the last
-   * one, `votes` when only enough votes did.
+   * one, `runs` when those of fewer computed enough, `votes` when only enough votes did.
    */
   #checkpointOwed(domain: string): CheckpointOwed | null {
     const tip = this.session.finality(domain)
@@ -6725,6 +6729,7 @@ export class LogApplicationSession {
     // And after content was hidden: a new reader goes on from one past it
     if (this.session.hiddenPast(domain, last.height, this.#checkpointCut(domain))) return { by: 'facts', atOnce: true }
     const tail = this.#settledPast(domain)
+    if (tail < this.#checkpointEvery && this.session.tailFuel(domain, tail) >= CHECKPOINT_TAIL_FUEL) return { by: 'runs', atOnce: false }
     if (tail >= this.#checkpointEvery) return { by: 'facts', atOnce: tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery }
     if (this.#quietIn(domain) === 0) return { by: 'facts', atOnce: this.#newReader }
     const limit = domain === AUTHORITY_DOMAIN ? AUTHORITY_CHECKPOINT_VOTES : CHECKPOINT_VOTES
@@ -6959,7 +6964,11 @@ export class LogApplicationSession {
 
   #checkpointDueNow(domain: string): CheckpointOwed | null {
     const owed = this.#checkpointOwed(domain)
-    return owed !== null && !owed.atOnce && this.#clock() - this.#lastCheckpoint(domain).atMs < this.#checkpointMinIntervalMs ? null : owed
+    return owed !== null && !owed.atOnce && this.#clock() - this.#lastCheckpoint(domain).atMs < this.#checkpointSpacing(owed) ? null : owed
+  }
+
+  #checkpointSpacing(owed: CheckpointOwed | null): number {
+    return owed?.by === 'runs' ? Math.max(this.#checkpointMinIntervalMs, CHECKPOINT_RUNS_MS) : this.#checkpointMinIntervalMs
   }
 
   async #tryCheckpoint(domain: string): Promise<void> {
