@@ -72,6 +72,20 @@ kernel's, on the devices of readers; no reducer sees a key, and a service sees s
 - A sealed branch has a fold of its own, even where it shares an order with others. Who can't read it can't tell what came of a write in it, so nothing outside may depend on that, unless the write shows a proof.
 - Words go from a wider audience to a narrower one by themselves, and the other way only when somebody sends them.
 
+**A ledger and processes, together.** A ledger's topics and those of an operating system already are topics of one kind of log. Four rules keep them apart, and each can go by itself, in this order:
+
+1. **One write with both.** A command of a batch program has to be alone in its write (`topic:one_command`), so a payment and what it pays for are always two steps. It may stand beside others instead: all of them count, or none.
+   Which topics the ledger's part uses still follows from its bytes. Where the ledger refuses and takes its fee, the fee stays and the rest of the write is dropped. Where another part refuses, the ledger's changes nothing.
+   Rights stay as they are: the program decides about its part, the log about the others.
+2. **One statement about a run.** "This run, by this program, gave this" is said today by the log's own fold, by a run's record with checkers, by a proof's journal, and by code that turns one into another. It becomes one statement under the run's id. The
+   kernel checks it, by running it again, by the signatures of checkers or by a proof, and hands it to programs as it does rows of another domain ([SHOWN.md](SHOWN.md)), with what stands behind it. A contract says what it asks for.
+3. **A process that is a contract.** A ledger asks a contract a question and carries out its answer. The one asked may be a topic with its own reducer, which answers in the same form. The ledger checks the answer as
+   it does any other, so that nothing is made or lost still rests on the ledger alone. This needs calls between topics of more than one step (below), and that such a topic is named in what the signed bytes say is used.
+4. **A process tree with an account.** What it computes and stores is paid from there. What others are paid is added, and additions don't wait for each other.
+
+All or nothing holds within one order only. An operating system and a ledger with orders of their own stay two steps, joined by a request that is carried out once: then those who settle the ledger don't have to follow each command of a shell. Only trees that
+handle money belong into the ledger's order.
+
 **Side by side.** Topics of one order run at once where they touch different states ([PARALLEL_FOLDS.md](PARALLEL_FOLDS.md)). Topics with orders of their own share nothing but the root's rules.
 
 **A reducer for each process.** Each process has its own state, rights and program. The processes of a pipeline are a group: they run together and what came of them is written down once, since one more
