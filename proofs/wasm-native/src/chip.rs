@@ -95,6 +95,15 @@ impl Lin {
     pub fn bits(&self, from: usize, n: usize) -> Self {
         self.shl(64 - from - n).shr(64 - n)
     }
+    /// Bit `i` alone, moved to `place`. Of bits next to each other all but the ends cancel out, so a sum of them costs no more than one.
+    pub fn bit_at(&self, i: usize, place: usize) -> Self {
+        let upto = |i: usize, place: usize| self.shl(63 - i).shr(63 - place);
+        let mut out = upto(i, place);
+        if i > 0 && place > 0 {
+            out = &out ^ &upto(i - 1, place - 1);
+        }
+        out
+    }
     /// Bit `i`, over the whole word.
     pub fn mask(&self, i: usize) -> Self {
         self.shl(63 - i).top()
@@ -105,6 +114,10 @@ impl Lin {
     }
     pub fn rotr(&self, n: usize) -> Self {
         self.shifted(ShiftVariant::Rotr, n % 64)
+    }
+    /// The top bit comes in from above.
+    pub fn sar(&self, n: usize) -> Self {
+        self.shifted(ShiftVariant::Sar, n)
     }
     /// Shifts within the low and the high half.
     pub fn shl32(&self, n: usize) -> Self {
@@ -206,6 +219,15 @@ enum Fill {
     Carries32(Lin, Lin),
     MulLow(Lin, Lin),
     MulHigh(Lin, Lin),
+    /// The carries of several sums, one for each of these ranges of bits, of which nothing goes from one to the next. A sum may be of the one before it, so all are worked out as many times as they are.
+    Sums {
+        a: Lin,
+        b: Lin,
+        carry_in: Lin,
+        ranges: Vec<(u32, u32)>,
+    },
+    /// Whatever fits, by the prover's own reckoning.
+    Found(Vec<Lin>, fn(&[u64]) -> u64),
     /// Half of a product in GF(2^128). A number is two words, the lower one first.
     FieldLow([Lin; 4]),
     FieldHigh([Lin; 4]),
@@ -227,6 +249,8 @@ impl Fill {
                 arithmetic,
             } => [a, b, carry_in].into_iter().chain(arithmetic).collect(),
             Fill::FieldLow(all) | Fill::FieldHigh(all) => all.iter_mut().collect(),
+            Fill::Sums { a, b, carry_in, .. } => vec![a, b, carry_in],
+            Fill::Found(from, _) => from.iter_mut().collect(),
         }
     }
 }
@@ -391,6 +415,33 @@ impl Chip {
         let into = &self.and(arithmetic, &c.shl(1)) ^ carry_in;
         self.ands.push([a ^ &into, b ^ &into, &c ^ &into]);
         (c, into)
+    }
+
+    /// Several sums in one word, each in a range of bits that begins at one of `starts` and ends where the next begins. `of` gives `a`, `b` and the carries in (bits at `starts`) by the word that this
+    /// returns, which has the carries out of every bit: so a sum may be of the ones before it.
+    pub fn sums(&mut self, starts: &[u32], of: impl FnOnce(&Lin) -> [Lin; 3]) -> Lin {
+        assert!(starts[0] == 0 && starts.is_sorted());
+        let c = Lin::word(self.fills.len() as u32);
+        let [a, b, carry_in] = of(&c);
+        let ends = starts[1..].iter().copied().chain([64]);
+        let ranges: Vec<_> = starts.iter().copied().zip(ends).collect();
+        let mut into = &c.shl(1) ^ &carry_in;
+        for (start, _) in &ranges[1..] {
+            // Not what the range below carries out
+            into = &into ^ &c.bit_at(*start as usize - 1, *start as usize);
+        }
+        self.ands.push([&a ^ &into, &b ^ &into, &c ^ &into]);
+        self.commit(Fill::Sums {
+            a,
+            b,
+            carry_in,
+            ranges,
+        })
+    }
+
+    /// A word that the prover works out from others, and that constraints have to bind as if it were free.
+    pub fn found(&mut self, from: Vec<Lin>, f: fn(&[u64]) -> u64) -> Lin {
+        self.commit(Fill::Found(from, f))
     }
 
     pub fn mul(&mut self, a: &Lin, b: &Lin) -> (Lin, Lin) {
@@ -607,6 +658,43 @@ impl Chip {
                             out[i] = (a[i] & b[i]) | ((a[i] | b[i]) & !sum);
                         }
                     }
+                    Fill::Sums {
+                        a: x,
+                        b: y,
+                        carry_in,
+                        ranges,
+                    } => {
+                        // The operands may read this very column, so nothing else holds on to it here
+                        let own = unsafe { shared.0.add((w << log_rows) + first) };
+                        for _ in ranges {
+                            eval(x, &mut a[..n]);
+                            eval(y, &mut b[..n]);
+                            eval(carry_in, &mut c[..n]);
+                            for i in 0..n {
+                                k[i] = ranges.iter().fold(0, |all, (start, end)| {
+                                    let width = end - start;
+                                    let part =
+                                        |w: u64| w >> start << (64 - width) >> (64 - width);
+                                    let (x, y) = (part(a[i]), part(b[i]));
+                                    let sum = x.wrapping_add(y).wrapping_add(part(c[i]) & 1);
+                                    all | ((x & y) | ((x | y) & !sum)) << start
+                                });
+                            }
+                            // SAFETY: as for `out`, which isn't used in this arm.
+                            unsafe { std::ptr::copy_nonoverlapping(k.as_ptr(), own, n) };
+                        }
+                    }
+                    Fill::Found(from, f) => {
+                        let mut of = vec![0; from.len() * n];
+                        for (l, to) in from.iter().zip(of.chunks_mut(n)) {
+                            eval(l, to);
+                        }
+                        let mut args = vec![0; from.len()];
+                        for i in 0..n {
+                            (args.iter_mut().zip(of.chunks(n))).for_each(|(a, all)| *a = all[i]);
+                            out[i] = f(&args);
+                        }
+                    }
                     Fill::MulLow(x, y) | Fill::MulHigh(x, y) => {
                         eval(x, &mut a[..n]);
                         eval(y, &mut b[..n]);
@@ -671,6 +759,24 @@ impl Chip {
             }
         }
         Ok(())
+    }
+
+    /// How many bits of its constraints a row breaks. For tests that look for a way around them.
+    pub fn broken_bits(&self, columns: &Columns, row: usize) -> u32 {
+        let at = |l: &Lin| columns.eval(l, row);
+        let ands = self.ands.iter().map(|[a, b, c]| at(a) & at(b) ^ at(c));
+        let muls = self.muls.iter().map(|[a, b, lo, hi]| {
+            let all = at(a) as u128 * at(b) as u128;
+            (all as u64 ^ at(lo)) | ((all >> 64) as u64 ^ at(hi))
+        });
+        let fields = self.fields.iter().map(|m| {
+            let [a, b, c, d, lo, hi] = m.each_ref().map(at);
+            let of = halves(field(a, b) * field(c, d));
+            (of[0] ^ lo) | (of[1] ^ hi)
+        });
+        let zeros = self.zeros.iter().map(at);
+        let all = ands.chain(muls).chain(fields).chain(zeros);
+        all.map(u64::count_ones).sum()
     }
 
     pub fn table<'a>(&self, columns: &'a Columns) -> ValueTable<&'a [Word]> {
