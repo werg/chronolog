@@ -142,13 +142,15 @@ They are also from before sizes were hidden. That makes the proof of `private-ba
 
 The three tables for ends without an exit are in every proof, so that nobody sees whether they were used. They add 9 KB. In 5 runs each the median for `private-balance` went from 0.93 to 0.98 s, and for `private-notes` the difference was within the noise (3.9 and 3.8 s).
 
-Floating point: 131,072 of each in a hiding proof (`examples/float.rs`), the best of three, with 8 threads on the ARM server. Its load was 30 to 45 on 20 cores, so these are rough. Seconds are those of all cores together, less what the loop takes without them.
+Floating point: about 131,000 of each in a hiding proof (`examples/float.rs`), the best of three, with 8 threads on the ARM server, and 3 for the last two. Its load was 30 to 45 on 20 cores, so these are rough. Seconds are those of all cores together, less what the loop takes without them.
 
 | Instruction | Rows for each | Core seconds | Core seconds for a million |
 | --- | --- | --- | --- |
 | `i64.add`, `i64.mul` | 1 | 2.3, 4.9 | 17, 37 |
 | `f64.add`, `f32.add` | 1 | 6.6 | 51 |
 | `f64.mul`, `f64.div`, `f64.sqrt` | 1 | 9.2 to 9.7 | 70 to 74 |
+| `f64.lt` and a `select` | 2 | 6.9 | 53 |
+| `f64.floor` | 8 | 25 | 191 |
 
 The other instructions take 1 row (comparisons, with the branch that goes by one, `min`, `max`, `abs`, `neg`, changes of width), 3 (`copysign`), 4 or 7 (from whole numbers of 32 and of 64 bits), 7 or 8 (roundings of an `f64`; `ceil`, `floor` and `trunc` of an `f32` take 2 more), and 4 to 9 (to whole numbers below 2^31 or 2^52). A constant operand is a row more.
 
