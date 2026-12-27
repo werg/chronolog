@@ -80,8 +80,9 @@ describe('an ordered domain before its first batch', () => {
     await gossip(a, w, q)
     for (const s of [a, w, q]) expect(await s.queryFinal('pay', 'pay', null)).toMatchObject({ kind: 'final', value: ['one'] })
     await anchor(w, q)
+    // The program is another one, and the topic goes on from what it began with
     for (const s of [a, w, q]) {
-      expect(await s.queryFinal('pay', 'pay', null)).toMatchObject({ kind: 'final', value: ['two'], cut: { sequence: { height: 0 } } })
+      expect(await s.queryFinal('pay', 'pay', null)).toMatchObject({ kind: 'final', value: ['one'], cut: { sequence: { height: 0 } } })
       expect(s.finality('pay').sequence!.atMs).toBe(reboundMs)
     }
     const now = a.finality('pay')
@@ -94,7 +95,7 @@ describe('an ordered domain before its first batch', () => {
     expect(await q.publishBatches()).toHaveLength(1)
     await gossip(a, w, q)
     for (const s of [a, w, q]) {
-      expect(await s.queryFinal('pay', 'pay', null)).toMatchObject({ kind: 'final', value: ['two', 'x'], cut: { sequence: { height: 1 } } })
+      expect(await s.queryFinal('pay', 'pay', null)).toMatchObject({ kind: 'final', value: ['one', 'x'], cut: { sequence: { height: 1 } } })
       expect([early, x].map(id => s.factStatus('pay', id))).toEqual(['refused', 'final'])
       const { finalThroughMs, sequence } = s.finality('pay')
       expect(sequence!.atMs).toBeGreaterThan(reboundMs)

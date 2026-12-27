@@ -129,9 +129,9 @@ it('each member has its place in the root', () => {
   const root = (topics: Record<string, unknown>) => bytesToHex(make().root(rowsOf(topics)))
   expect({ topic: root({ page: { n: 1 } }), tree: root({ 'account/1': new TopicTree(state) }), waiting: root({ 'account/1': new TopicTree(null, [new Uint8Array([7])]) }) }).toMatchInlineSnapshot(`
     {
-      "topic": "fbe5261f47f1fad47d609c4653c1f5c71f6bda07b524c56cd60ed94bee98c5f4",
-      "tree": "9507457a11e640d23772ab62b62f77b9b56ce0a1b6cb7dae689e4dacec8ff7fa",
-      "waiting": "9972ae87dd611cce068a879aae04754f220121ddd1412ffc38247adf728004af",
+      "topic": "021811df1e353393c6c36dd70176bf00f76c6622cd13caab236c8f79fa852e36",
+      "tree": "1c76b1a6bf3f805b08b70b36c3df88865c2c582f20757597f043dcc11715582c",
+      "waiting": "4c9c2c286d3c4dcc668cb8b370339fc7022d7baeb2d416389ae298a73f709271",
     }
   `)
   expect(root({ 'account/1': new TopicTree(state, [new Uint8Array([7])]) })).not.toBe(root({ 'account/1': new TopicTree(state) }))

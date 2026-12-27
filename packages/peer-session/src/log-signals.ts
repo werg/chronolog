@@ -112,6 +112,8 @@ export interface LogSignalSendOptions {
   readonly signal?: AbortSignal
   /** How long the frame lives (default 30 s, at most 120 s). */
   readonly ttlMs?: number
+  /** Over links or not at all: the frame goes to those recipients this session is linked to, unsigned, and to nobody else. */
+  readonly linksOnly?: boolean
 }
 
 export interface LogSignalDiagnostics {
@@ -439,6 +441,13 @@ export class LogSignals {
     if (!this.canSend) throw new LogSignalFrameError('SIGNAL_UNAUTHORIZED')
     const target = options.to ?? options.stream?.target ?? null, to = target === null ? null : principalOf(target)
     const draft = await this.#compose(topic, payload, to, options.ttlMs ?? DEFAULT_SIGNAL_TTL_MS)
+    if (options.linksOnly === true) {
+      if (this.#paused) return { seq: draft.seq }
+      const recipients = this.#recipients(topic), frame = encodeLinkSignalFrame(draft)
+      const sent = await Promise.all([...this.#routes].filter(([member, route]) => to === null ? recipients.has(member) : route.peer === to).map(([, route]) => route.trySend(frame.bytes).catch(() => false)))
+      if (sent.includes(true)) this.#diag.linkOnly += 1
+      return { seq: draft.seq }
+    }
     // A paused session's frame reaches its sibling sessions alone
     const frame = this.#paused ? null : await this.#send(draft, to)
     this.#toSiblings(draft, frame)

@@ -11,7 +11,7 @@ export const CHRONOLOG_VERSION = '0.7.2'
  * The one number of everything two builds have to agree on: what goes over the wire between devices, services, tabs and workers, what a log's
  * entries fold to, and what is stored. Any change to one of them raises it (`protocol-number.test.ts`). A build reads and speaks its own only.
  */
-export const CHRONOLOG_PROTOCOL = 4
+export const CHRONOLOG_PROTOCOL = 5
 
 /** The WebSocket close code of a service that speaks another protocol. Whoever gets it does not connect again. */
 export const PROTOCOL_MISMATCH_CLOSE = 4009

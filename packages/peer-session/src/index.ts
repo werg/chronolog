@@ -158,6 +158,7 @@ import type { reconcilePeerSessions as reconcileSessions } from './log-peer-fact
 /** Give two sessions what each of them lacks of the other's, without a service: once both have the same. */
 export const reconcilePeerSessions = async (...sessions: Parameters<typeof reconcileSessions>): ReturnType<typeof reconcileSessions> => (await import('./log-peer-facts.js')).reconcilePeerSessions(...sessions)
 export * from './log-branch.js'
+export * from './live-topic.js'
 // Types: the code loads with its first use, the ways in from `@chronolog/peer-session/entrance`
 export type * from './log-sql-branch.js'
 export type { LogJoin } from './log-entrance.js'
