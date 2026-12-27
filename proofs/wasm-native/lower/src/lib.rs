@@ -120,6 +120,8 @@ enum I {
     Sha(V, V),
     /// One step of BLAKE3.
     Blake(V, V, V),
+    /// The region that begins at the second cell was the one at the first when it was then: [`Class::Bear`].
+    Bear(V, V, V),
     Fuel(u64),
     /// The same, by what a register has.
     Pay(V),
@@ -167,7 +169,7 @@ impl I {
                 f(a);
                 f(b);
             }
-            I::Select(_, a, b, c) | I::Blake(a, b, c) => [a, b, c].into_iter().for_each(f),
+            I::Select(_, a, b, c) | I::Blake(a, b, c) | I::Bear(a, b, c) => [a, b, c].into_iter().for_each(f),
             I::Get(..) | I::Call(_) | I::Fuel(_) | I::Settle | I::Time(_) | I::Frame(..) => {}
         }
     }
@@ -232,6 +234,8 @@ struct Fun {
 struct Place {
     memory: u64,
     table: Space,
+    /// So many entries of other modules come before its table.
+    entries: u64,
     /// Its first global, of those that the machine has for it.
     globals: u32,
     who: u64,
@@ -239,6 +243,10 @@ struct Place {
     free: bool,
 }
 impl Place {
+    /// The address of its table.
+    fn table(&self) -> u64 {
+        self.table.base() + 8 * self.entries
+    }
     /// Of our own modules there is one, whatever memory they look into.
     fn of_memory(&self, g: u32) -> Far {
         let g = self.globals + FIRST_GLOBAL + g;
@@ -257,6 +265,7 @@ impl Place {
 const FIRST: Place = Place {
     memory: Space::Memory.base() | 1 << WINDOW,
     table: Space::Table,
+    entries: 0,
     globals: 0,
     who: 0,
     free: false,
@@ -269,6 +278,7 @@ const GUEST: Place = Place {
 const OWN: Place = Place {
     memory: Space::OwnMemory.base(),
     table: Space::OwnTable,
+    entries: 0,
     globals: 0,
     who: 0,
     free: true,
@@ -1012,7 +1022,7 @@ impl Lower<'_> {
                 let trap = g.trap("a call to what isn't there");
                 g.check(Cc::Lt, R(idx), K(len), trap);
                 let at = g.shift(Sh::Shl, true, R(idx), K(3));
-                let entry = g.load(at, self.place.table.base() + 8 * first, 8);
+                let entry = g.load(at, self.place.table() + 8 * first, 8);
                 // line(24) | type(16) | frame(24)
                 let kind = g.shift(Sh::ShrU, true, entry, K(24));
                 let kind = g.alu(Alu::And, true, kind, K(KINDS));
@@ -1092,7 +1102,7 @@ impl Lower<'_> {
                 let trap = g.trap("an entry that a table doesn't have");
                 g.check(Cc::Lt, R(idx), K(len), trap);
                 let at = g.shift(Sh::Shl, true, R(idx), K(3));
-                let entry = g.load(at, self.place.table.base() + 8 * first, 8);
+                let entry = g.load(at, self.place.table() + 8 * first, 8);
                 g.mov(dst, entry);
             }
             Op::MemorySize(d) => g.i(I::Get(d, self.of_memory(PAGES))),
@@ -1178,7 +1188,7 @@ impl Lower<'_> {
                 g.mov(to, R(dst));
                 g.mov(from, R(src));
                 g.mov(n, R(len));
-                let data = self.place.table.base() + 8 * first;
+                let data = self.place.table() + 8 * first;
                 g.copy_up(to, self.place.memory, from, data, n);
             }
             Op::DataDrop(seg) => {
@@ -2237,6 +2247,14 @@ impl Out {
                 );
                 self.put(Class::Blake, a, 0, b, [c as u64, 0, 0]);
             }
+            I::Bear(a, b, c) => {
+                let (a, b, c) = (
+                    self.reg(a, spare),
+                    self.reg(b, spare + 1),
+                    self.reg(c, spare + 2),
+                );
+                self.put(Class::Bear, a, 0, b, [c as u64, 0, 0]);
+            }
             I::Show(a, b) => {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Show, a, 0, b, [0; 3]);
@@ -2341,9 +2359,37 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
 /// The same, and the values of a function share their slots from `room` slots on. Everybody has to take the same number: this one is for tests, where small functions share too.
 #[doc(hidden)]
 pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, String> {
+    placed(m, role, room, At::default())
+}
+
+/// Where a program stands among those of a run.
+#[derive(Clone, Copy, Debug)]
+pub struct At {
+    /// The owner and the memory that have what it begins with.
+    pub number: u64,
+    pub line: u32,
+    /// So many entries of tables come before its own.
+    pub entries: u64,
+}
+impl Default for At {
+    fn default() -> Self {
+        Self { number: 1, line: GUEST_LINES, entries: 0 }
+    }
+}
+/// The word of a frame of a program, without its place.
+pub const fn who(number: u64) -> u64 {
+    PROGRAM | number << OWNER | number << MEMORY
+}
+
+/// The same for a program that isn't the first one of a run.
+pub fn beside(m: &CompiledModule, at: At) -> Result<Unit, String> {
+    placed(m, Role::Run, BRIDGE, at)
+}
+
+fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
-        Role::Guest | Role::Run => GUEST,
+        Role::Guest | Role::Run => Place { who: who(at.number), entries: at.entries, ..GUEST },
         Role::Closing => OWN,
         Role::System => SYSTEM,
     };
@@ -2407,7 +2453,8 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
         }
     }
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
-    let ends = if guest { 3 } else { 0 };
+    // Rows of the machine lead to the ends that the first program has, whichever runs
+    let ends = if guest && at.line == GUEST_LINES { 3 } else { 0 };
     let landing = (role == Role::System) as usize;
     let before = 2 + ends + landing;
     let mut l = Lower {
@@ -2514,7 +2561,7 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
 
     let steps: Vec<u64> = all.iter().map(|f| f.step).collect();
     let mut out = Out {
-        first: if guest { GUEST_LINES } else { 0 },
+        first: if guest { at.line } else { 0 },
         traps: guest.then_some(l.funcs),
         room,
         ..Default::default()
@@ -2527,7 +2574,7 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
         out.lines[line].next = entries[f];
     }
     assert_eq!(entries[0], out.first, "a program begins at its first line");
-    if guest {
+    if ends > 0 {
         let lines = Ended::ALL.map(Ended::line);
         assert_eq!(entries[2..5], lines, "rows of the machine lead there");
     }
@@ -2555,7 +2602,7 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
     for (d, place_of) in m.data_segments.iter().zip(&l.data) {
         let Some(at) = &d.offset else {
             if let Some((first, _)) = place_of {
-                let at = place.table.base() + 8 * first;
+                let at = place.table() + 8 * first;
                 let bytes = d.bytes.iter().enumerate();
                 bytes.for_each(|(i, byte)| put(at + i as u64, *byte));
             }
@@ -2580,7 +2627,7 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
             return Err("elements outside of the table".into());
         }
         for (i, f) in e.items.iter().enumerate() {
-            let at = place.table.base() + 8 * (l.tables[t as usize].0 + at + i as u64);
+            let at = place.table() + 8 * (l.tables[t as usize].0 + at + i as u64);
             let mut put = |entry: u64| {
                 let bytes = entry.to_le_bytes().into_iter().enumerate();
                 bytes.for_each(|(k, b)| put(at + k as u64, b));
@@ -2735,6 +2782,34 @@ fn system_import(name: &str, place: Place) -> Option<Fun> {
             f = Fun::new(4, 4, FRAME, place);
             f.i(I::Put(R(0), GUEST.of_memory(MOST)));
             f.i(I::Get(0, GUEST.of_memory(PAGES)));
+            f.end(End::Return);
+        }
+        // see(number, _, _, _): from now on the upper half of its addresses is the memory with this number. It is part of the word of every frame, and whoever goes back from here takes it along
+        "topic_write" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let (back, frame) = (f.reg(), f.reg());
+            f.i(I::Get(back, Far::Frame(0, RETURN, false)));
+            f.i(I::Frame(frame, !MEMORY_MASK));
+            let caller = f.alu(Alu::Sub, true, R(frame), K(FRAME));
+            let number = f.shift(Sh::Shl, true, R(0), K(MEMORY as u64));
+            let caller = f.alu(Alu::Xor, true, caller, number);
+            f.mov(0, K(0));
+            f.end(End::Go(R(back), caller));
+        }
+        // bear(from, to, at, _): the owner and the memory `to` begin as `from` was at this time, or as it is now
+        "spawn" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let (now, at) = (f.reg(), f.reg());
+            f.i(I::Time(now));
+            f.i(I::Select(at, R(2), R(now), R(2)));
+            for (first, bit) in REGIONS {
+                let [from, to] = [0, 1].map(|r| {
+                    let number = f.shift(Sh::Shl, true, R(r), K(bit as u64));
+                    f.alu(Alu::Xor, true, number, K(first))
+                });
+                f.i(I::Bear(from, to, R(at)));
+            }
+            f.mov(0, K(0));
             f.end(End::Return);
         }
         "sha256" => {
