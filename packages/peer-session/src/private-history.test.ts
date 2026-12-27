@@ -89,7 +89,9 @@ describe('the history of a private topic', () => {
     // An earlier history by other rules, or a step in its place, or none that goes on
     expect(await why({ earlier: read(one), steps: steps.slice(1) }, { ...rules, from: h(9) })).toBe('private-history:earlier')
     expect(await why({ earlier: steps[0]!, steps: steps.slice(1) })).toBe('private-history:earlier')
-    expect(await why({ earlier: read(one), steps: [] })).toBe('private-history:input')
+    // With no step after it a history is what it was, and there is none without any step
+    expect(readPrivateHistory(opened(await fold({ earlier: read(one), steps: [] })), rules)).toMatchObject({ now: privateHead(h(2), amount(70n)), steps: 1 })
+    expect(await why({ steps: [] })).toBe('private-history:input')
     // Nothing is proved of a step or a history that has no proof, or one by another image
     await expect(fold({ steps: [{ ...steps[0]!, receipt: utf8('none') }] })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
     await expect(fold({ steps: [await step(0, { image: h(7) })] })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')

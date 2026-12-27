@@ -35,6 +35,7 @@ const PROGRAMS = [
   { file: 'private-notes.wasm', crate: 'chronolog-sealed-guest', bin: 'private-notes', constant: 'PRIVATE_NOTES', what: 'Amounts that change hands unseen', features: [], stack: 65536 },
   { file: 'kept-code.wasm', crate: 'chronolog-kept-code', bin: 'kept-code', constant: 'KEPT_CODE', what: 'That a hidden program was proved to keep a law', features: [], stack: 65536 },
   { file: 'private-history.wasm', crate: 'chronolog-private-history', bin: 'private-history', constant: 'PRIVATE_HISTORY', what: 'One proof of all steps of a private topic', features: [], stack: 1048576 },
+  { file: 'root-follows.wasm', crate: 'chronolog-root-follows', bin: 'root-follows', constant: 'ROOT_FOLLOWS', what: 'That what one root has of a private topic follows from what another had', features: [], stack: 1048576 },
   { file: 'run-axioms.wasm', crate: 'chronolog-run-axioms', bin: 'run-axioms', constant: 'RUN_AXIOMS', what: 'Axioms that hold of a run by a hidden program', features: [], stack: 1048576 },
 ] as const
 const problems: string[] = []

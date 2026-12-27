@@ -72,6 +72,27 @@ const { now, steps, words } = readPrivateHistory(opened, rules)
 - Laws of a hidden program (`laws`) are proved once and not here. Histories of notes (`spend`) have no such proof yet: it would have to know every mark that was spent.
 - No real proof of it has been made yet.
 
+### From one root to another
+
+A signed root says what a topic's state is, and its signers are believed for that. `root-follows` (`rust/core/root-follows`) takes a part of that away: it shows that what a later root has of the topic follows, by the topic's rules,
+from what an earlier root had. It reads the topic's commitment and the hash of its program under both roots, the bytes of that program, and the one proof of the history between:
+
+```js
+import { readRootFollows, rootFollowsInput, rootFollowsRows } from '@chronolog/peer-session/root-follows'
+
+const { rows: [from] } = await app.show(domain, rootFollowsRows(topic))   // `to`: the same, later
+const { program } = await app.showBinding(topic)
+const stdin = rootFollowsInput({ log, topic, named: false, program, from, to, history })
+// Whoever checks the proof. `reducer`: the module of `chronolog/private-state` that they go by
+const { from, to, rules, steps } = readRootFollows(opened, { reducer })
+```
+
+- **The rules are the log's own.** They are read from the binding that both roots name, so nobody can show a history by other rules. That the topic had them all the time between isn't said, and doesn't matter: each step was proved by them.
+- `named: false` keeps the topic's name hidden, and its commitments are never shown.
+- **The signers are still needed for this:** that these are roots of the log at all, which one is the newest, and that a step was asked for by its author. The proof has the author's id (`words`) and not their signature.
+- **It is about one topic.** Of the rest of the root it says nothing. Topics whose reducer is JavaScript, or that go by their members' word, have no such proof.
+- `laws` of the binding aren't looked at. If there are any, the reader asks for their proofs (`kept-code`) too.
+
 ## Without a proof
 
 A proof takes minutes. A topic can go by its members' word in place of it. **That is not zero knowledge**: they see the state, and enough of them together can make something false pass. The config has

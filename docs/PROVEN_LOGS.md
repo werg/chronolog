@@ -148,6 +148,8 @@ version, limits and genesis. `steps` is the Merkle root over (input hash, root a
 | `stood` | The claim lay in the reader's log for a set time and no question went unanswered (ledger spec 07) | A watcher, bonds or members who care, and the reader's own finality | Vaults, larger L2s |
 | `own` | This device follows the source itself | Reading it | A page beside its Home |
 
+For one topic with a private state the `proof` kind is built ([PRIVATE_STATE.md](PRIVATE_STATE.md#from-one-root-to-another)), without admission.
+
 These are not equal: `stood` means nothing when nobody watched. The value a program gets always says what it rests on.
 
 **A proof shows what its rules cover, and no more.** For a full claim the step includes admission: the author's signature
