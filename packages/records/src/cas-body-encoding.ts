@@ -1,11 +1,18 @@
 import { deflateSync, inflateSync } from 'fflate'
 import { perfCount } from '@chronolog/canonical'
 
+/**
+ * `chunkSize`: how much `node:zlib` allocates for its output at a time, 16 KiB when not told. A node is often smaller, and what it
+ * inflates to is a view of that allocation: a kept 4 KiB node would keep 16. Its length is known, so it gets as much as it takes.
+ */
+interface ZlibSizes { readonly chunkSize: number }
+const MIN_CHUNK = 64
+
 type NativeZlib = {
-  deflateRawSync(buf: Uint8Array, options?: { readonly level?: number }): Uint8Array
-  readonly deflateRaw?: (buf: Uint8Array, options: { readonly level?: number }, done: (error: Error | null, compressed: Uint8Array) => void) => void
-  inflateRawSync(buf: Uint8Array, options?: { readonly maxOutputLength?: number }): Uint8Array
-  readonly inflateRaw?: (buf: Uint8Array, options: { readonly maxOutputLength?: number }, done: (error: Error | null, plain: Uint8Array) => void) => void
+  deflateRawSync(buf: Uint8Array, options?: ZlibSizes & { readonly level?: number }): Uint8Array
+  readonly deflateRaw?: (buf: Uint8Array, options: ZlibSizes & { readonly level?: number }, done: (error: Error | null, compressed: Uint8Array) => void) => void
+  inflateRawSync(buf: Uint8Array, options?: ZlibSizes & { readonly maxOutputLength?: number }): Uint8Array
+  readonly inflateRaw?: (buf: Uint8Array, options: ZlibSizes & { readonly maxOutputLength?: number }, done: (error: Error | null, plain: Uint8Array) => void) => void
 }
 
 /**
@@ -81,7 +88,11 @@ const SAMPLE_BYTES = 4 * 1024
  * then save the required 1/8, so only long repeats could, which ciphertext and packed media lack.
  */
 const MAX_ENTROPY_BITS = 7
-const LEVEL = 6
+/**
+ * How hard deflate looks. A program's memory pages are small nodes, made anew with each saved step: level 3 takes two thirds of level
+ * 6's time for about 1 % of their size more. A larger node is mostly a program or a file, written once and sent often.
+ */
+const levelOf = (plain: Uint8Array): 3 | 6 => plain.byteLength < POOLED_MIN_BYTES ? 3 : 6
 
 /** Deterministic RFC 1951 raw deflate (identical output bytes across Node, browsers, and Workers). */
 export function deflateRawDeterministic(plain: Uint8Array, level: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 = 6): Uint8Array {
@@ -185,8 +196,14 @@ function saves(compressedBytes: number, plainBytes: number): boolean {
 export function encodeCasBody(plain: Uint8Array, compression: CasCompression = 'deflate-raw'): Uint8Array {
   if (!worthDeflating(plain, compression)) return plain
   countDeflate(plain.byteLength)
-  return frameDeflated(plain, nativeZlib !== null ? nativeZlib.deflateRawSync(plain, { level: LEVEL }) : deflateSync(plain, { level: LEVEL }))
+  return frameDeflated(plain, nativeZlib !== null ? nativeZlib.deflateRawSync(plain, deflateOptions(plain)) : deflateSync(plain, { level: levelOf(plain) }))
 }
+
+/** Raw deflate of so much gives no more than this (stored blocks and their heads), so all of it comes in one piece. */
+const deflateOptions = (plain: Uint8Array): ZlibSizes & { readonly level: number } => ({ level: levelOf(plain), chunkSize: Math.max(MIN_CHUNK, plain.byteLength + (plain.byteLength >>> 8) + 64) })
+/** One spare byte, as `decodeCasBody` says; and no more than so many compressed bytes can give, whatever length they declare. */
+const inflateOptions = (declared: number, compressed: number): ZlibSizes & { readonly maxOutputLength: number } =>
+  ({ maxOutputLength: declared + 1, chunkSize: Math.max(MIN_CHUNK, Math.min(declared + 1, compressed * DEFLATE_MAX_RATIO)) })
 
 function worthDeflating(plain: Uint8Array, compression: CasCompression): boolean {
   return compression !== 'none' && plain.byteLength >= CAS_COMPRESSION_MIN_BYTES && plain.byteLength <= CAS_COMPRESSED_MAX_PLAIN_BYTES &&
@@ -234,7 +251,7 @@ export async function encodeCasBodyAsync(plain: Uint8Array, compression: CasComp
   if (deflateRaw !== undefined && plain.byteLength >= POOLED_MIN_BYTES && worthDeflating(plain, compression)) {
     countDeflate(plain.byteLength)
     return frameDeflated(plain, await new Promise<Uint8Array>((resolve, reject) => {
-      deflateRaw(plain, { level: LEVEL }, (error, compressed) => { if (error === null) resolve(compressed); else reject(error) })
+      deflateRaw(plain, deflateOptions(plain), (error, compressed) => { if (error === null) resolve(compressed); else reject(error) })
     }))
   }
   if (nativeZlib !== null || !nativeDeflateStream || plain.byteLength < NATIVE_STREAM_MIN_BYTES || !worthDeflating(plain, compression)) return encodeCasBody(plain, compression)
@@ -260,7 +277,7 @@ export function decodeCasBody(body: Uint8Array, maxPlainBytes: number): Uint8Arr
   let plain: Uint8Array
   try {
     if (nativeZlib !== null) {
-      plain = plainBytes(nativeZlib.inflateRawSync(body.subarray(HEADER_BYTES), { maxOutputLength: declared + 1 }))
+      plain = plainBytes(nativeZlib.inflateRawSync(body.subarray(HEADER_BYTES), inflateOptions(declared, body.byteLength)))
     } else {
       plain = inflateSync(body.subarray(HEADER_BYTES), { out: new Uint8Array(declared + 1) })
     }
@@ -301,7 +318,7 @@ async function inflatePooled(inflateRaw: NonNullable<NativeZlib['inflateRaw']>, 
   const declared = declaredPlainLength(body, maxPlainBytes)
   countInflate(declared)
   const raw = await new Promise<Uint8Array>((resolve, reject) => {
-    inflateRaw(body.subarray(HEADER_BYTES), { maxOutputLength: declared + 1 }, (error, plain) => { if (error === null) resolve(plain); else reject(inflateRefusal(error)) })
+    inflateRaw(body.subarray(HEADER_BYTES), inflateOptions(declared, body.byteLength), (error, plain) => { if (error === null) resolve(plain); else reject(inflateRefusal(error)) })
   })
   return checkedPlain(plainBytes(raw), declared)
 }

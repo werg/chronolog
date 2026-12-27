@@ -152,15 +152,15 @@ function rememberVerifiedBytes(hash: string, encoded: Uint8Array): void {
   }
 }
 
-/** Return the actual hash; an expected hash only selects an exact-byte comparison candidate. */
-function hashAgainstExpected(expected: string, encoded: Uint8Array): string {
+/** Return the actual hash; an expected hash only selects an exact-byte comparison candidate. `own`: nobody else holds `encoded`, or ever changes it. */
+function hashAgainstExpected(expected: string, encoded: Uint8Array, own = false): string {
   const known = verifiedNodes.get(expected)
   if (known !== undefined && equalBytes(known, encoded)) {
     verifiedNodes.delete(expected)
     verifiedNodes.set(expected, known)
     return expected
   }
-  return hashCasNode(encoded)
+  return own ? hashFreshCasNode(encoded) : hashCasNode(encoded)
 }
 
 /** Bytes of nodes that one transaction writes, beyond its first node. */
@@ -170,8 +170,8 @@ const MAX_WHOLE = 16_384
 /** Max keys per single `BytesStore.getMany` call (`BYTES_STORE_CONDITIONAL_BATCH_LIMIT`). */
 const CAS_GET_MANY_CHUNK = 128
 
-/** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. */
-async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[]): Promise<void> {
+/** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. `own`: as `hashAgainstExpected`'s. */
+async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[], own = false): Promise<void> {
   const toHash: { readonly hash: string; readonly raw: Uint8Array }[] = []
   for (const item of items) {
     const known = verifiedNodes.get(item.hash)
@@ -183,7 +183,7 @@ async function assertCasHashesMatch(items: readonly { readonly hash: string; rea
     toHash.push(item)
   }
   if (toHash.length === 0) return
-  const actual = await hashCasNodes(toHash.map(item => item.raw))
+  const actual = await hashEncodings(toHash.map(item => item.raw), own)
   for (let i = 0; i < toHash.length; i++) {
     if (actual[i] !== toHash[i]!.hash) throw new Error(`CAS_CORRUPT: ${toHash[i]!.hash}`)
   }
@@ -237,10 +237,16 @@ function assertStrictlyAscendingLinks(links: readonly string[]): void {
 }
 
 export function decodeCasNode(encoded: Uint8Array): CasNode {
+  const { bytes, links } = checkedNodeView(encoded)
+  return { bytes: copyBytes(bytes), links }
+}
+
+/** `decodeCasNode`, whose data is a view of `encoded`: for bytes the store holds as its own, and never hands out to be changed. */
+function checkedNodeView(encoded: Uint8Array): CasNode {
   // The framing says all there is to check. What it refuses, the decoder below names.
   try {
     const { data, end, links } = casNodeFrame(encoded, true)
-    return { bytes: copyBytes(encoded.subarray(data, end)), links }
+    return { bytes: encoded.subarray(data, end), links }
   } catch { /* below */ }
   const decoded = assertCanonicalCbor(encoded, DEFAULT_DECODE_LIMITS)
   if (!Array.isArray(decoded) || decoded.length !== 2) throw new Error('CAS_NODE_INVALID')
@@ -251,7 +257,7 @@ export function decodeCasNode(encoded: Uint8Array): CasNode {
     if (!(item instanceof Uint8Array) || item.length !== 32) throw new Error('CAS_NODE_LINK_INVALID')
     links.push(bytesToHex(item))
   }
-  return { bytes: copyBytes(bytes), links }
+  return { bytes, links }
 }
 
 /**
@@ -346,14 +352,18 @@ export function hashCasNode(encoded: Uint8Array): string {
  * bytes against its hash (`casNodeHashMatches`, `putManyVerified`) compares them instead of hashing
  * again. `webCrypto` is `hashDomainMany`'s.
  */
-export async function hashCasNodes(encoded: readonly Uint8Array[], options: { readonly webCrypto?: boolean } = {}): Promise<string[]> {
+export function hashCasNodes(encoded: readonly Uint8Array[], options: { readonly webCrypto?: boolean } = {}): Promise<string[]> {
+  return hashEncodings(encoded, false, options)
+}
+
+async function hashEncodings(encoded: readonly Uint8Array[], own: boolean, options: { readonly webCrypto?: boolean } = {}): Promise<string[]> {
   // Captured before hashing, as `hashCasNode` does: what is remembered is what was hashed
-  const captured = encoded.map(bytes => bytes.byteLength <= MAX_VERIFIED_NODE_BYTES ? copyBytes(bytes) : bytes)
+  const captured = own ? encoded : encoded.map(bytes => bytes.byteLength <= MAX_VERIFIED_NODE_BYTES ? copyBytes(bytes) : bytes)
   countHash(captured.length)
   const digests = await hashDomainMany('cas', captured, options)
   return captured.map((bytes, index) => {
     const hash = bytesToHex(digests[index]!)
-    if (bytes !== encoded[index]) rememberVerifiedBytes(hash, bytes)
+    if (bytes.byteLength <= MAX_VERIFIED_NODE_BYTES) rememberVerifiedBytes(hash, bytes)
     return hash
   })
 }
@@ -1621,14 +1631,14 @@ export class ContentAddressedStore {
     assertHashHex(expectedHash)
     if (encoded.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
     let captured = copyBytes(encoded)
-    let actual = hashAgainstExpected(expectedHash, captured)
+    let actual = hashAgainstExpected(expectedHash, captured, true)
     if (actual !== expectedHash && isCompressedCasBody(captured)) {
       // A compressed transfer body: only its inflated canonical bytes are hashed and stored.
       const plain = this.#inflateTransferred(captured, { inflated: 0 })
-      if (plain !== null) { captured = plain; actual = hashAgainstExpected(expectedHash, plain) }
+      if (plain !== null) { captured = plain; actual = hashAgainstExpected(expectedHash, plain, true) }
     }
     if (actual !== expectedHash) throw new Error(`CAS_HASH_MISMATCH: expected ${expectedHash}, got ${actual}`)
-    const node = decodeCasNode(captured)
+    const node = checkedNodeView(captured)
     assertStrictlyAscendingLinks(node.links)
     await this.#persistNodes([{ hash: expectedHash, encoded: captured, node, partition, force: true }], publication)
     this.#touchCache(expectedHash, captured, partition, true)
@@ -1671,7 +1681,7 @@ export class ContentAddressedStore {
       let captured = copyBytes(item.bytes)
       if (isCompressedCasBody(captured)) {
         const plain = this.#inflateTransferred(captured, budget)
-        if (plain !== null && hashAgainstExpected(item.hash, plain) === item.hash) { frame = captured; captured = plain }
+        if (plain !== null && hashAgainstExpected(item.hash, plain, true) === item.hash) { frame = captured; captured = plain }
       }
       let encoded: Uint8Array
       let node: CasNode
@@ -1685,17 +1695,17 @@ export class ContentAddressedStore {
         // Canonical [bytes, links] starts with 0x82. Use that only to choose
         // which representation to check first. A leaf may start with any byte.
         const canonicalFirst = captured[0] === 0x82
-        const canonical = canonicalFirst && hashAgainstExpected(item.hash, captured) === item.hash
+        const canonical = canonicalFirst && hashAgainstExpected(item.hash, captured, true) === item.hash
         const leaf = canonical ? null : encodeCasNode(captured)
-        if (leaf !== null && hashAgainstExpected(item.hash, leaf) === item.hash) {
+        if (leaf !== null && hashAgainstExpected(item.hash, leaf, true) === item.hash) {
           if (captured.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
           encoded = leaf
           node = { bytes: captured, links: [] }
-        } else if (canonical || (!canonicalFirst && hashAgainstExpected(item.hash, captured) === item.hash)) {
+        } else if (canonical || (!canonicalFirst && hashAgainstExpected(item.hash, captured, true) === item.hash)) {
           // A malformed node whose bytes match the supplied hash still gets
           // its precise decoder error, even with a noncanonical array header.
           if (captured.byteLength > this.#maxChunkBytes + 65_536) throw new Error('CAS_CHUNK_TOO_LARGE')
-          node = decodeCasNode(captured)
+          node = checkedNodeView(captured)
           assertStrictlyAscendingLinks(node.links)
           encoded = captured
         } else {
@@ -1924,9 +1934,9 @@ export class ContentAddressedStore {
         return raw === null ? null : { hash, partition, raw }
       }))
       const held = read.filter(item => item !== null)
-      await assertCasHashesMatch(held)
+      await assertCasHashesMatch(held, true)
       for (const { hash, partition, raw } of held) {
-        const node = decodeCasNode(raw)
+        const node = checkedNodeView(raw)
         this.#learn(hash, partition, node)
         this.#touchCache(hash, raw, partition)
         // Read-ahead is a guess: it may fill only half the retained bound, so the nodes a reader
@@ -2078,13 +2088,11 @@ export class ContentAddressedStore {
       if (stored === null) continue
       const raw = await this.#readBodyAsync(stored, partition, hash)
       if (raw === null) continue
-      await assertCasHashesMatch([{ hash, raw }])
+      await assertCasHashesMatch([{ hash, raw }], true)
       if (epoch !== this.#sweepEpoch) return this.get(hash, allowedPartition, options)
-      const node = decodeCasNode(raw)
+      const node = checkedNodeView(raw)
       this.#learn(hash, partition, node)
-      // decodeCasNode already returned a fresh copy; only a cached node needs a defensive one.
-      if (options.cache === false) return node
-      this.#touchCache(hash, raw, partition)
+      if (options.cache !== false) this.#touchCache(hash, raw, partition)
       return { bytes: copyBytes(node.bytes), links: [...node.links] }
     }
     return null
@@ -2147,18 +2155,13 @@ export class ContentAddressedStore {
       remaining = nextRemaining
     }
     if (fetched.length > 0) {
-      await assertCasHashesMatch(fetched)
+      await assertCasHashesMatch(fetched, true)
       if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
       for (const { hash, partition, raw } of fetched) {
-        const node = decodeCasNode(raw)
+        const node = checkedNodeView(raw)
         this.#learn(hash, partition, node)
         if (options.cache !== false) this.#touchCache(hash, raw, partition)
-        const positions = missingPositions.get(hash)!
-        for (const pos of positions) {
-          out[pos] = options.view === true || (options.cache === false && positions.length === 1)
-            ? node
-            : { bytes: copyBytes(node.bytes), links: [...node.links] }
-        }
+        for (const pos of missingPositions.get(hash)!) out[pos] = options.view === true ? node : { bytes: copyBytes(node.bytes), links: [...node.links] }
       }
     }
     return out

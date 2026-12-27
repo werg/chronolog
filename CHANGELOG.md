@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Nodes are read and stored with fewer copies.** What a store fetched or received itself is hashed and decoded where it lies; only what it hands out is copied. Compressed nodes get buffers of their size instead of 16 KB each, and nodes below 32 KiB
+  deflate at level 3. For 4 KiB nodes storing takes about 30 % less time, and a cold read holds a third of the memory. Which bytes a node hashes to is unchanged.
 - **A page asks its service only where there may be something new** ([the service connection](docs/PAGE_PEERS.md#the-service-connection)). Each write and each chore pulled every domain: with 20 domains 42 requests for one write, and none now. Opening, coming back and a new stream take one question for all domains, and a pull for each that has something. **Breaking for whoever hosts or forwards log services:** there is a new read method, `newsSince` (in `LOG_SERVICE_METHODS`), and a change notice names its domains to readers (`LogChangeNotice.domains`).
 - **Breaking: the log and a branch of it are read and written alike** (`LogPlace`, [README](packages/peer-session/README.md#branches-and-previews)). A branch has `readView()`, `content` and `submit({ mayOnlyRead: true })`. Through an owner's port each view of a branch brings only the topics that changed since the last one.
   Its `topicState` is `topic`, and its `subscribe` is `onChange`.
