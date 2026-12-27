@@ -109,7 +109,7 @@ import { LogAuthorityView } from './log-authority-view.js'
 import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopics, isDeterministicSandboxCode, ModulePrograms, type LogProgram, type ProgramQueryOptions } from './log-programs.js'
 import type { BatchCalls } from './batch-calls.js'
 import type { OwnContent } from './own-content.js'
-import { isBatch, type BatchQuery } from './batch-config.js'
+import { isBatch, type BatchQuery, type PlaceBelow } from './batch-config.js'
 import type { BatchChanges } from '@chronolog/materializer/batch-program'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
 import type { OwnReadingAccess } from './own-reading.js'
@@ -289,6 +289,7 @@ import type {
   RebindTopicResult,
   BatchBindRefused,
   BatchFinalState,
+  BatchBoundBelow,
   BatchPayloadBound,
   BindTopicResult,
   LogSessionSnapshot,
@@ -498,6 +499,7 @@ export {
   type RebindTopicResult,
   type BatchBindRefused,
   type BatchFinalState,
+  type BatchBoundBelow,
   type BatchPayloadBound,
   type BindTopicResult,
   type LogSessionSnapshot,
@@ -3596,6 +3598,15 @@ export class LogSession {
     return (await this.#batchCalls()).boundOf(this.domainOf(topic), topic, payload)
   }
 
+  /**
+   * What the program `ask.module` says of `ask.input` if it stands at `ask.topic`, below the batch program that runs `topic`: the `fuel`, `uses` and `signers` for the ask that an entry makes of it
+   * (docs/BATCH_PROGRAMS.md, "Programs below a program"). Null as with `boundOf`.
+   */
+  async boundBelow(topic: string, ask: { readonly topic: string; readonly module: string; readonly config: Uint8Array; readonly input: Uint8Array }): Promise<BatchBoundBelow | null> {
+    this.#assertOpen()
+    return (await this.#batchCalls()).boundBelow(this.domainOf(topic), topic, ask)
+  }
+
   /** The topics of a batch program that fit `template` and have anything in them, or anything that waits, in order. */
   async batchTopics(template: string, at: 'live' | 'final' = 'live'): Promise<readonly string[]> {
     this.#assertOpen()
@@ -3607,10 +3618,11 @@ export class LogSession {
    * in parts to be applied in this order; `from` null is the state with nothing in it. A state is a snapshot, or one that `finalState` gave and that may have
    * been written down: then the parts of it have to be there still, or this throws. Where it throws, what `take` was given so far is to be dropped.
    * It throws `BATCH_CHANGES_OTHER_PROGRAM` when another module wrote `from`: whoever keeps a copy begins again from nothing.
+   * Topics that have a program of their own below it are left out. With `at` it is about one of those and what that program keeps, in the words of its interface.
    */
-  async changes(topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: (topic: string, part: BatchChanges) => void): Promise<void> {
+  async changes(topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: (topic: string, part: BatchChanges) => void, at?: PlaceBelow): Promise<void> {
     this.#assertOpen()
-    return (await this.#batchCalls()).changes(this.domainOf(topic), topic, name, from, to, take)
+    return (await this.#batchCalls()).changes(this.domainOf(topic), topic, name, from, to, take, at)
   }
 
   /**

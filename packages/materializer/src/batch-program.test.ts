@@ -68,7 +68,7 @@ describe('a program', () => {
   it('says what it is', () => {
     expect(program.about).toEqual({
       interfaces: ['fixture/read/1', 'fixture/rows/1'], approves: false,
-      adopts: [{ module: '11'.repeat(32), how: 'same', moves: [] }, { module: '22'.repeat(32), how: 'converts', moves: [] }], amounts: ['money'],
+      adopts: [{ module: '11'.repeat(32), how: 'same', moves: [] }, { module: '22'.repeat(32), how: 'converts', moves: [] }], amounts: ['money'], functions: ['run'], below: [],
     })
   })
 
@@ -463,7 +463,7 @@ describe('following another program', () => {
   const last = (steps: readonly (BatchAdopted | BatchRefused)[]): BatchState => taken(steps.at(-1)!).state!
 
   it('says how, and whether it takes the config', () => {
-    const tables = ['money']
+    const tables = { amounts: ['money'], below: [] }
     expect(program.follows(PUBLIC, from('11'), tables)).toBe('same')
     expect(program.follows(PUBLIC, OLD, tables)).toBe('converts')
     expect(program.follows(PUBLIC, from('33'), tables)).toEqual({ refused: 'module' })
@@ -476,12 +476,12 @@ describe('following another program', () => {
 
     it('is refused if it has a table less and does not say that it moves it', async () => {
       const [forgets, moves] = await Promise.all([load(withTables(WASM, 'funds'), {}, 'c2'.repeat(32)), load(withTables(WASM, 'funds', 'money'), {}, 'c3'.repeat(32))])
-      for (const module of ['11', '22']) expect(forgets.follows(PUBLIC, from(module), ['money'])).toEqual({ refused: 'amounts' })
-      expect(moves.follows(PUBLIC, OLD, ['money'])).toBe('converts')
+      for (const module of ['11', '22']) expect(forgets.follows(PUBLIC, from(module), { amounts: ['money'], below: [] })).toEqual({ refused: 'amounts' })
+      expect(moves.follows(PUBLIC, OLD, { amounts: ['money'], below: [] })).toBe('converts')
       // As its states are it moves nothing
-      expect(moves.follows(PUBLIC, from('11'), ['money'])).toEqual({ refused: 'amounts' })
-      expect(moves.follows(PUBLIC, OLD, ['money', 'fees'])).toEqual({ refused: 'amounts' })
-      expect(program.follows(PUBLIC, OLD, [])).toBe('converts')
+      expect(moves.follows(PUBLIC, from('11'), { amounts: ['money'], below: [] })).toEqual({ refused: 'amounts' })
+      expect(moves.follows(PUBLIC, OLD, { amounts: ['money', 'fees'], below: [] })).toEqual({ refused: 'amounts' })
+      expect(program.follows(PUBLIC, OLD, { amounts: [], below: [] })).toBe('converts')
     })
 
     it('keeps them, renames their table and adds up several, and nothing is lost', async () => {

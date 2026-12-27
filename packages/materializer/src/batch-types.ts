@@ -4,8 +4,7 @@
  * wants to know of the states (batch-words.ts). `loadBatchProgram(module, bytes, limits)` in batch-program.ts compiles one and gives a `BatchProgram`.
  *
  * Everything here is synchronous and a function of what goes in. Nothing is stored: the caller stores `nodes`, or drops them with the
- * result. **A refused fact may change topics** (a ledger takes its fee), so take what a run gives whatever the outcomes say.
- * Only the host's own refusal, `program:work_limit`, always leaves everything as it was.
+ * result. **A refused fact may change topics** (what `admit` wrote stays, and so does what a `run` wrote that says no by itself), so take what a run gives whatever the outcomes say.
  *
  * ## Topics
  * Each topic has a state tree of its own, and `bound` says from a fact's bytes alone which topics it uses and how. A program sees the
@@ -52,6 +51,8 @@ export interface BatchContext {
   readonly place: BatchPlace
   /** For private states, and only for them: the number of the key that this call writes under. */
   readonly stateKey?: number
+  /** The topic where the program stands if that is below another program. By its own names that one is the topic with the empty name, and all else lies below it. What callers give and are told has whole names. */
+  readonly at?: string
 }
 
 /** The state of a topic: copying it is copying this. */
@@ -144,6 +145,47 @@ export interface BatchBound {
    */
   readonly signers: readonly Uint8Array[]
   readonly entry?: BatchEntry
+  /**
+   * Whom it asks below its program, in the order of the topics. Then `fuel`, `uses` and `signers` are those of all of them together, and `own` has what the program
+   * says of itself.
+   */
+  readonly asks?: readonly BatchAsk[]
+  readonly own?: Pick<BatchBound, 'fuel' | 'uses' | 'signers'>
+}
+/** What a fact asks of a program below the one that it is for ("Programs below a program" in docs/BATCH_PROGRAMS.md). */
+export interface BatchAsk {
+  /** As the one above names it. */
+  readonly topic: string
+  readonly program: string
+  /** For all that happens there and below. */
+  readonly fuel: number
+  /** The payload for that one. */
+  readonly input: Uint8Array
+  /** What it may touch and whose signatures it holds, all below it included, by its own names for its topics. */
+  readonly uses: readonly BatchUse[]
+  readonly signers: readonly Uint8Array[]
+  /** The topic begins with this fact. */
+  readonly begins?: BatchBegins
+}
+export interface BatchBegins {
+  readonly config: Uint8Array
+  /** So long before it holds has a change to be announced (ms). */
+  readonly notice: number
+}
+/** The most programs that one asks for one fact, how many layers there can be with the topmost, and the longest config of one below. */
+export const MAX_BATCH_ASKS = 16, MAX_BATCH_LAYERS = 4, MAX_BELOW_CONFIG_BYTES = 64 * 1024
+/** What a topic below a program is held by: its row, as it holds at some time. */
+export interface BatchHeld extends BatchBegins {
+  readonly program: string
+  readonly ended: boolean
+  /** What was announced and doesn't hold yet. */
+  readonly next?: BatchNext
+}
+/** What of a row is another from `fromMs` on. */
+export interface BatchNext extends Partial<BatchBegins> {
+  readonly fromMs: number
+  readonly program?: string
+  readonly end?: true
 }
 /** The most signers of one fact. */
 export const MAX_BATCH_SIGNERS = 512
@@ -175,6 +217,8 @@ export interface BatchOutcome {
   /** `accepted`, or why not. */
   readonly code: string
   readonly stage: string
+  /** The topic whose program said no, if that is one below. */
+  readonly at?: string
   /** What the runner counted: the program's instructions, its words and the bytes of its messages. For `program:work_limit` all that the fact might take. */
   readonly fuel: number
   readonly answer: Uint8Array
@@ -184,7 +228,7 @@ export interface BatchOutcome {
 
 /**
  * The runner's own refusal: the fact took more fuel than it may, or the program failed at it. Whatever it does wrong with it comes to this, so that no fact and no mistake of a
- * program stops a log.
+ * program stops a log. It leaves everything as it was, but for what an `admit` had written before.
  */
 export const WORK_LIMIT = 'program:work_limit'
 /** The stage of `WORK_LIMIT`. */
@@ -338,6 +382,7 @@ export interface BatchChanges {
   readonly rows: readonly BatchRow[]
 }
 
+export type BatchFunction = 'admit' | 'run' | 'settle'
 /** What a program says of itself. */
 export interface BatchAbout {
   /** What `query` and `changes` can be asked by, with version (`ledger/read/1`). */
@@ -351,6 +396,10 @@ export interface BatchAbout {
   }[]
   /** The names of its tables of amounts. It can write in no other, so a program that follows it knows what it has to carry over. */
   readonly amounts: readonly string[]
+  /** What the runner calls it for with a fact. */
+  readonly functions: readonly BatchFunction[]
+  /** Where it keeps topics with programs of their own: names, in which a last `*` stands for one more. */
+  readonly below: readonly string[]
   /**
    * Its commands count only in an entry whose part `approved` says that its author was asked about exactly them. The host sees to
    * that, at the entry's place, before the program runs. The module writes the field only as `true`.
@@ -399,9 +448,10 @@ export interface BatchProgram {
   /**
    * What follows from each fact's bytes alone: the most fuel it may take, the topics it uses, and what it says as an entry of its own. Null
    * for one whose answer does not come in time: such a fact uses nothing and is refused
-   * with `program:work_limit`. Another config may give another answer. `stopped` hears why, which is for people alone and never an outcome.
+   * with `program:work_limit`. Another config may give another answer. `stopped` hears why, which is for people alone and never an outcome. With `at` it is what an ask says of a
+   * program below: the names in `uses` are then its own.
    */
-  bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[]
+  bound(context: Pick<BatchContext, 'config' | 'place' | 'at'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[]
   /** The first states. In a private log `keysOf` gives the keys of each topic's place, since only the program knows which topics there will be. */
   start(context: BatchContext, genesis: Uint8Array, host: BatchHost, keysOf?: (name: string) => readonly BatchKey[]): BatchStarted | BatchRefused
   run(context: BatchContext, run: BatchRun, host: BatchHost): BatchResult
@@ -426,9 +476,12 @@ export interface BatchProgram {
   changes(context: BatchContext, from: BatchState | null, topic: BatchTopic, name: string, host: BatchHost, take: (part: BatchChanges) => void): void
   /**
    * Whether it can go on from `before` with the config of `context`: with the states as they are, or once `adopt` has converted each.
-   * `amounts`: the tables of amounts that `before` has (`BatchAbout`). One that this program neither has nor moves is refused, so that no update loses a balance.
+   * `was`: what `before` says of itself. A table of amounts that this program neither has nor moves is refused, so that no update loses a balance, and so is one that no longer keeps programs
+   * where that one did.
    */
-  follows(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore, amounts: readonly string[]): 'same' | 'converts' | BatchRefused
+  follows(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore, was: Pick<BatchAbout, 'amounts' | 'below'>): 'same' | 'converts' | BatchRefused
+  /** What a topic below this program is held by at a time, or null if nothing began there. */
+  held(topic: BatchTopic, atMs: number, host: BatchHost): BatchHeld | null
   /**
    * One step of converting a topic of `before`; `so` is what the step before this one gave. The program cuts a large topic into steps, so that
    * no topic is too large: a step may take 2^32 instructions, however many there are. What it makes of a topic

@@ -1,3 +1,4 @@
+import type { BatchBound } from '@chronolog/materializer/batch-program'
 import type { BlobReference } from './content-bytes.js'
 import type { LogStanding } from './authority-standing.js'
 import type { PrincipalId } from '@chronolog/canonical'
@@ -650,6 +651,9 @@ export interface BatchPayloadBound {
   readonly fuel: number
   readonly topics: readonly { readonly name: string; readonly how: 'read' | 'write' | 'add' }[]
 }
+
+/** What a program says of an input that it is to be asked below another one (`LogSession.boundBelow`). */
+export type BatchBoundBelow = Pick<BatchBound, 'fuel' | 'uses' | 'signers'>
 
 export interface BatchFinalState {
   readonly state: StateRef

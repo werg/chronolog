@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const crate = join(root, 'rust/batch-fixture')
 const out = join(root, 'packages/materializer/src/fixtures/batch-program')
-const SOURCES = ['Cargo.lock', 'Cargo.toml', 'src/cbor.rs', 'src/lib.rs', 'src/room.rs', 'src/words.rs'] as const
+const SOURCES = ['Cargo.lock', 'Cargo.toml', 'src/below.rs', 'src/cbor.rs', 'src/lib.rs', 'src/room.rs', 'src/words.rs'] as const
 // More than any test allows: the host lowers it. A small stack, since each call begins with a copy of all the memory
 const FLAGS = '-C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=32768'
 const sha256 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex')

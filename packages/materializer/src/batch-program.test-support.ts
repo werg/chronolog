@@ -263,3 +263,26 @@ export function random(seed: number): (below: number) => number {
 }
 
 export const load = (bytes: Uint8Array, limits: Partial<BatchLimits> = {}, module = MODULE): Promise<BatchProgram> => loadBatchProgram(module, bytes, { ...LIMITS, ...limits })
+
+// ---- programs below a program (rust/batch-fixture/src/below.rs) ----
+
+/** `wasm` with other bytes in the one place where `was` stands. */
+export function patched(wasm: Uint8Array, was: string, then: string): Uint8Array {
+  const out = wasm.slice(), at = find(out, was)
+  if (at < 0 || find(out, was, at + 1) >= 0) throw new Error(`${was} doesn't stand in one place`)
+  out.set(key(then), at)
+  return out
+}
+function find(bytes: Uint8Array, name: string, from = 0): number {
+  const want = key(name)
+  for (let at = from; at + want.length <= bytes.length; at++) if (want.every((b, i) => bytes[at + i] === b)) return at
+  return -1
+}
+/** The program that has others below it. */
+export const aboveOf = (wasm: Uint8Array): Uint8Array => patched(wasm, 'alone   ', 'above   ')
+/** Plain values as CBOR. What is undefined is left out. */
+export const cbor = (value: unknown): CborValue => value instanceof Uint8Array || value === null || typeof value !== 'object' ? (typeof value === 'number' ? BigInt(value) : value as CborValue)
+  : Array.isArray(value) ? value.map(cbor) : new Map(Object.entries(value).filter(([, v]) => v !== undefined).map(([name, v]) => [name, cbor(v)]))
+export interface Says { no?: string; trap?: string; looks?: [string, Uint8Array][]; changes?: Record<string, unknown>[]; quiet?: true }
+/** A fact for the program that has others below it. `own`: what it calls its own topic. */
+export const all = (own: string, says: Says, ...asks: CborValue[]): Uint8Array => encodeCanonicalCbor(['all', own, cbor(says), asks])
