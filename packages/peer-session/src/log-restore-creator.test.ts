@@ -20,7 +20,7 @@ async function page() {
   }])), address: HERE } as unknown as LogServiceApi
   const genesis = await createLog(service, {
     finality: notaryPolicy(service.info().voterId, { quietMs: 0, intervalMs: 0 }), creator: agentKey, creatorAccountId: 'acct:agent', grants: [],
-    trustedIssuers: [identity.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
+    trustedIssuers: [identity.publicKeyHex],
   })
   const open = async (who: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity: who, host, store, syncIntervalMs: 0 })
@@ -28,10 +28,10 @@ async function page() {
     return app
   }
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: agentKey, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: agentKey, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(BOOK), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'book', module, initialState: [] })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'book', module, initialState: [] })).ok).toBe(true)
   const agent = await open(agentKey)
   expect((await agent.session.submitAuthority([{ relation: 'grant', subject: `acct:${ADA}`, role: 'owner', target: 'page' }, { relation: 'grant', subject: `acct:${BO}`, role: 'writer', target: 'page' }])).ok).toBe(true)
   const signIn = async (accountId: string, store?: MemoryBytesStore) => {
@@ -43,7 +43,7 @@ async function page() {
   /** The votes the service itself holds. */
   const votes = async (app: LogApplicationSession) => {
     const out: string[] = []
-    for (const domain of [AUTHORITY_DOMAIN, 'app']) out.push(...(await service.pullAfter(genesis.logId, domain, '', { reader: signHostRequest({ logId: genesis.logId, to: HERE, action: 'read', body: null, signer: app.identity, issuedAtMs: Date.now() }), votesAfter: '' })).votes.map(v => v.id))
+    for (const domain of [AUTHORITY_DOMAIN, '/']) out.push(...(await service.pullAfter(genesis.logId, domain, '', { reader: signHostRequest({ logId: genesis.logId, to: HERE, action: 'read', body: null, signer: app.identity, issuedAtMs: Date.now() }), votesAfter: '' })).votes.map(v => v.id))
     return out
   }
   return { agent, agentKey, genesis, host, open, signIn, write, votes, lose: () => { service = fresh() }, cut: (method: string) => { down = method }, get service() { return service } }
@@ -72,10 +72,10 @@ async function givenBack(bo = false) {
 describe('a service that lost a log', () => {
   it('has it back from the device that made it, whose writes are not final, until the owner adds what is beyond that copy', async () => {
     const p = await givenBack()
-    const finalBefore = p.agent.session.finality('app').finalCount
+    const finalBefore = p.agent.session.finality().finalCount
     await p.write(p.agent, 'agent, after')
     expect(p.agent.status).toMatchObject({ hostRestored: true, onlyHere: 0 })
-    expect(p.agent.session.finality('app').finalCount).toBe(finalBefore)
+    expect(p.agent.session.finality().finalCount).toBe(finalBefore)
     expect(p.agent.members().map(m => m.accountId)).not.toContain(ADA)
 
     // By itself, with the sync that finds the log given back
@@ -92,7 +92,7 @@ describe('a service that lost a log', () => {
     expect(late.topic('book')).toEqual([...all, 'ada, after'])
     // Every vote it gave is there again, and it gave none since
     expect(new Set(await p.votes(p.ada))).toEqual(new Set(p.before))
-    expect(p.agent.session.finality('app').finalCount).toBeLessThanOrEqual(Math.max(finalBefore, p.ada.session.finality('app').finalCount))
+    expect(p.agent.session.finality().finalCount).toBeLessThanOrEqual(Math.max(finalBefore, p.ada.session.finality().finalCount))
     expect(late.session.wrongRoots).toEqual([])
   }, 120_000)
 
@@ -133,7 +133,7 @@ describe('a service that lost a log', () => {
   it('takes nothing from a stranger', async () => {
     const p = await givenBack(), stranger = createLogIdentity(), { logId } = p.genesis
     const give = (domain: string) => p.service.giveCopy(logId, { domain, entries: [], keys: [] }, signHostRequest({ logId, to: HERE, action: 'give_copy', body: { domain, end: 'log' }, signer: stranger, issuedAtMs: Date.now() }))
-    await expect(give('app')).rejects.toThrow('COPY_UNAUTHORIZED')
+    await expect(give('/')).rejects.toThrow('COPY_UNAUTHORIZED')
     await expect(give(AUTHORITY_DOMAIN)).rejects.toThrow('COPY_UNAUTHORIZED')
     await p.ada.sync()
     expect(p.ada.status.onlyHere).toBe(0)

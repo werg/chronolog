@@ -20,7 +20,7 @@ export interface ShowRowsAccess {
   readonly logId: string
   readonly keyOf: KeyOf
   readonly states: Pick<DomainStates, 'reading'>
-  logGenesis(): Promise<DomainLogGenesis>
+  readonly genesis: DomainLogGenesis
   /** The authority as this device knows it. */
   registers(): AuthorityRegisters
   /** Entries of the authority by their ids, whole. */
@@ -68,7 +68,7 @@ async function stepShown(session: ShowRowsAccess, registers: AuthorityRegisters,
 
 /** Rows of `domain` for others. `checkpoint` is one of this log with the word of enough signers, `hints` what came beside it or what this device made it of. */
 export async function showRows(session: ShowRowsAccess, { domain, votes }: { readonly domain: string; readonly votes: BootCheckpoint['votes'] | EarlyVote }, hints: SignedState, asked: readonly ShowRow[], { as, self = false, from = NO_STEP, neighbours = false }: ShowRowsOptions = {}): Promise<ShownWithKeys> {
-  const named = rootNamed('vote' in votes ? [votes.vote] : votes), genesis = await session.logGenesis(), registers = session.registers(), last = registers.signers.step
+  const named = rootNamed('vote' in votes ? [votes.vote] : votes), genesis = session.genesis, registers = session.registers(), last = registers.signers.step
   if (named === null) throw new Error('CHECKPOINT_VOTES_INVALID')
   if (!sameStep(named.under, last)) throw new Error('SHOW_STEP_OLD: these votes stand under an earlier step of the log')
   if (!self && as === undefined && from.number !== 0) throw new Error('SHOW_FROM: who does not know this log begins at its genesis')

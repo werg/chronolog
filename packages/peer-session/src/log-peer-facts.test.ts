@@ -23,8 +23,8 @@ describe('the fact protocol on a link', () => {
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
     await a.write('feed', 'add', 'real')
     await a.sync()
-    const ids = a.session.peerItems('feed').map(i => i.id)
-    const [fact] = await given(a.session, 'feed', ids)
+    const ids = a.session.peerItems('/').map(i => i.id)
+    const [fact] = await given(a.session, '/', ids)
     expect(fact).toBeDefined()
     const violations: string[] = []
     const linkTo = (session: typeof b.session) => {
@@ -37,31 +37,31 @@ describe('the fact protocol on a link', () => {
     // A fact whose author signature does not cover its payload
     const one = linkTo(b.session)
     const tampered = badlySigned(fact!)
-    await one.theirs.send(encodePeerFactMessage({ t: 'entries', d: 'feed', entries: [tampered.entry], keys: tampered.keys }))
+    await one.theirs.send(encodePeerFactMessage({ t: 'entries', d: '/', entries: [tampered.entry], keys: tampered.keys }))
     await expect.poll(() => one.link.stats.receivedMessages, { timeout: 5_000 }).toBe(1)
     await one.link.settled()
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(violations).toEqual(['PEER_FACT_INVALID'])
     expect(one.link.stats.rejected).toBe(1)
-    expect(b.session.peerItems('feed')).toEqual([])
+    expect(b.session.peerItems('/')).toEqual([])
     one.stop.abort()
 
     // A vote signed by someone else than the voter it names
     const two = linkTo(b.session)
     const stranger = createLogIdentity()
-    const { entry } = await signedVote({ publicKey: a.session.identity.publicKey, signingSeed: stranger.signingSeed }, { logId: a.logId, domain: 'feed', at: Date.now(), list: [[ids[0]!, fact!.said.head.at!]] })
-    await two.theirs.send(encodePeerFactMessage({ t: 'votes', d: 'feed', votes: [entry] }))
+    const { entry } = await signedVote({ publicKey: a.session.identity.publicKey, signingSeed: stranger.signingSeed }, { logId: a.logId, domain: '/', at: Date.now(), list: [[ids[0]!, fact!.said.head.at!]] })
+    await two.theirs.send(encodePeerFactMessage({ t: 'votes', d: '/', votes: [entry] }))
     await expect.poll(() => two.link.stats.receivedMessages, { timeout: 5_000 }).toBe(1)
     await two.link.settled()
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(violations).toEqual(['PEER_FACT_INVALID', 'PEER_FACT_INVALID'])
-    expect(votesBy(b.session, 'feed', a.publicKeyHex)).toHaveLength(0)
+    expect(votesBy(b.session, '/', a.publicKeyHex)).toHaveLength(0)
     two.stop.abort()
 
     // The genuine fact is taken
     const three = linkTo(b.session)
-    await three.theirs.send(encodePeerFactMessage({ t: 'entries', d: 'feed', entries: [fact!.entry], keys: fact!.keys }))
-    await expect.poll(() => b.session.peerItems('feed').some(i => i.id === ids[0]), { timeout: 5_000 }).toBe(true)
+    await three.theirs.send(encodePeerFactMessage({ t: 'entries', d: '/', entries: [fact!.entry], keys: fact!.keys }))
+    await expect.poll(() => b.session.peerItems('/').some(i => i.id === ids[0]), { timeout: 5_000 }).toBe(true)
     expect(three.link.stats.factsReceived).toBe(1)
     three.stop.abort()
   }, 120_000)
@@ -74,7 +74,7 @@ describe('the fact protocol on a link', () => {
     await a.write('feed', 'add', large)
     await a.write('feed', 'add', 'small')
     await reconcilePeerSessions(a.session, b.session)
-    expect(b.session.peerItems('feed').map(i => i.id).sort()).toEqual(a.session.peerItems('feed').map(i => i.id).sort())
+    expect(b.session.peerItems('/').map(i => i.id).sort()).toEqual(a.session.peerItems('/').map(i => i.id).sort())
     await expect.poll(() => b.query('feed', null)).toEqual(await a.query('feed', null))
 
     const refused = async (...frames: Uint8Array[]) => {
@@ -107,8 +107,8 @@ describe('the fact protocol on a link', () => {
 
   it('sends each vote once a link, however many came before', async () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity()
-    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { quietMs: 10, intervalMs: 0 }), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }] })
-    const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, now: () => clock.t })
+    const { genesis, entries: facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { quietMs: 10, intervalMs: 0 }) })
+    const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, now: () => clock.t })
     await give(session, 'authority', facts)
     const stop = new AbortController()
     const linkTo = () => {
@@ -251,7 +251,7 @@ it('a fold can receive a missing node on the very link delivering the fact', asy
   reader.start()
   try {
     await a.write('feed', 'add', 'data')
-    sender.push('feed', a.session.peerItems('feed').map(i => i.id))
+    sender.push('/', a.session.peerItems('/').map(i => i.id))
     await expect.poll(() => reader.stats.factsReceived, { timeout: 5000 }).toBe(1)
     expect(response).toEqual([{ hash, encoded }])
   } finally { stop.abort() }

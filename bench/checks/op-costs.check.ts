@@ -72,10 +72,7 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
     creator: owner,
     // Votes follow every entry half a second later, whatever is measured then. They have a budget of their own (`server-load.check.ts`), so none is due here, and the service doesn't look
     finality: sharedPolicy(service.info().voterId, { quietMs: 3_600_000, intervalMs: 3_600_000 }),
-    domains: [
-      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
-    ],
+    settings: { notes: { readers: { group: SECRET } } },
     // The secret group is the writer's (1): a cut keeps page readers out of its keys
     initialAuthority: [
       { relation: 'target_policy', target: `keys:${SECRET}`, inherit: false },
@@ -84,12 +81,12 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
     initialGroups: [groupEpoch(SECRET, secretKey)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   setup.setGroupKey(SECRET, secretKey)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
-  for (const [domain, topic] of [['feed', 'feed'], ['secret', 'notes']] as const) {
-    expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+  for (const [domain, topic] of [['/', 'feed'], ['notes', 'notes']] as const) {
+    expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
   }
   // 0 owner, 1 writer (holds the secret group), the rest readers
   for (let i = 1; i < n; i++) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: identities[i]!.publicKeyHex, role: i === 1 ? 'writer' : 'reader' })
@@ -304,22 +301,22 @@ describe('signatures and bytes per page-log operation', () => {
       // the one before: neither end has a frame left to send when a write is measured, nor when it
       // is done
       const settledLinks = async () => { await Promise.all([owner.peers.settled(), writer.peers.settled()]) }
-      const votes = () => owner.session.peerVoteItems('feed').map(i => i.id).join()
+      const votes = () => owner.session.peerVoteItems('/').map(i => i.id).join()
       await writer.write('feed', 'add', 'warm')
-      await waitFor(() => owner.session.peerItems('feed').length === 1, 20_000)
+      await waitFor(() => owner.session.peerItems('/').length === 1, 20_000)
       await settledLinks()
       const signed = votes()
       // As deployed: the link carries the fact and the service's change notice still reaches the owner
       record('receivePublicViaPeer', await page.measure(REPS, async r => {
         await writer.write('feed', 'add', `peer ${r}`)
-        await waitFor(() => owner.session.peerItems('feed').length === 2 + r, 20_000)
+        await waitFor(() => owner.session.peerItems('/').length === 2 + r, 20_000)
         await settledLinks()
       }))
       // The owner reads only what the link carries: its pulls are refused meanwhile
       page.gates[0]!.paused = true
       record('receivePublicViaPeerOnly', await page.measure(REPS, async r => {
         await writer.write('feed', 'add', `peer only ${r}`)
-        await waitFor(() => owner.session.peerItems('feed').length === 2 + REPS + r, 20_000)
+        await waitFor(() => owner.session.peerItems('/').length === 2 + REPS + r, 20_000)
         await settledLinks()
       }))
       // No vote was signed meanwhile: the windows held facts and their reconciliation alone

@@ -40,17 +40,17 @@ async function setup() {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
   const identity = createLogIdentity()
   const genesis = await createLog(service, {
-    creator: identity, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t', 't2'] }, { domain: 'later', topics: ['u'] }],
+    creator: identity, settings: { u: { readers: 'public' } },
     finality: { signers: { roles: ['owner', 'admin'] }, quietMs: 1_000, intervalMs: 0 },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const sandbox = new QuickJsSandbox()
   onTestFinished(() => { sandbox.dispose() })
-  const first = new LogSession({ logId: genesis.logId, identity, host: service, domains: genesis.domains, modules: { cas, sandbox }, now })
+  const first = new LogSession({ logId: genesis.logId, identity, host: service, genesis, modules: { cas, sandbox }, now })
   await first.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(REDUCER), [], 'public')}`
-  for (const [domain, topic] of [['app', 't'], ['app', 't2'], ['later', 'u']] as const) {
-    expect((await first.bindTopic({ domain, topic, module, initialState: { n: 0 } })).ok).toBe(true)
+  for (const topic of ['t', 't2', 'u']) {
+    expect((await first.bindTopic({ topic, module, initialState: { n: 0 } })).ok).toBe(true)
   }
   const open = async (who = createLogIdentity(), store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity: who, host: service, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -110,7 +110,7 @@ it('whatever text a program answers with is recorded, checkpointed and reloaded,
   const reader = await open(who, store)
   await reader.caughtUp()
   expect([...reader.checkpointNotes]).toEqual([])
-  expect(reader.session.checkpointBaseOf('app')).toBeDefined()
+  expect(reader.session.checkpointBaseOf('/')).toBeDefined()
   expect(await reader.query('t', null)).toEqual({ n })
   expect(await reader.results('t')).toEqual(results)
   await reader.close()
@@ -126,13 +126,13 @@ it('a state holds each such text the same on every device, and through a checkpo
     await settle()
     await other.sync()
     expect(await owner.query('t', null)).toEqual({ n: ++n, title })
-    expect(await owner.publishCheckpoint('app')).toHaveLength(1)
+    expect(await owner.publishCheckpoint('/')).toHaveLength(1)
     const fresh = await open()
     await fresh.caughtUp()
-    expect(fresh.session.checkpointBaseOf('app')).toBeDefined()
+    expect(fresh.session.checkpointBaseOf('/')).toBeDefined()
     for (const app of [other, fresh]) {
       expect(await app.query('t', null)).toEqual({ n, title })
-      expect(stateRootOf(app.session.getEngine('app'))).toBe(stateRootOf(owner.session.getEngine('app')))
+      expect(stateRootOf(app.session.getEngine())).toBe(stateRootOf(owner.session.getEngine()))
     }
     await fresh.close()
   }

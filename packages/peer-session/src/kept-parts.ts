@@ -1,3 +1,4 @@
+import { nameInKey } from '@chronolog/canonical'
 /**
  * A device's store of the parts of its states (domain-tree.ts): content nodes under their hashes, each once. They stand outside of what a session reads when it
  * opens, so opening costs what is looked at and not what there is.
@@ -28,7 +29,7 @@ export class KeptParts {
 
   constructor(store: BytesStore, logId: string, domain: string, order: WriteOrder) {
     this.#store = store
-    this.#prefix = `state-parts/${logId}/${encodeURIComponent(domain)}/`
+    this.#prefix = `state-parts/${logId}/${nameInKey(domain)}/`
     this.#order = order
   }
 

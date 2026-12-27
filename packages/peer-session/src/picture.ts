@@ -143,7 +143,6 @@ export function pictureView(pictures: readonly Picture[]): { readonly view: LogR
     stateRoot: root,
     authorityRoot: null,
     bindingsRoot: root,
-    get viewRoots() { return miss('viewRoots') },
     get topics() { return miss('topics') },
     topic: <T>(topic: string) => value(topic, undefined) as T | undefined,
     query: async <T>(topic: string, input: unknown = null): Promise<T> => {
@@ -179,7 +178,6 @@ export function askedOf<View extends LogReadView>(live: View): { readonly view: 
   const view = {
     ...live,
     get topics() { answerable = false; return live.topics },
-    get viewRoots() { answerable = false; return live.viewRoots },
     topic: <T>(topic: string) => { note(topic, undefined); return live.topic<T>(topic) },
     query: <T>(topic: string, input: unknown = null) => { note(topic, input); return live.query<T>(topic, input) },
     queryMany: (requests: readonly LogReadViewQuery[]) => {
@@ -188,7 +186,7 @@ export function askedOf<View extends LogReadView>(live: View): { readonly view: 
     },
     topicSource: (topic: string) => { const source = live.topicSource(topic); if (source === null) without.add(topic); return source },
     readEvents: (options?: LogReadEventsOptions) => { answerable = false; return live.readEvents(options) },
-    evidenceForDomain: (domain: string) => { answerable = false; return live.evidenceForDomain(domain) },
+    evidenceForDomain: (name?: string) => { answerable = false; return live.evidenceForDomain(name) },
     can: (capability: string, principalHex?: string) => { answerable = false; return live.can(capability, principalHex) },
   }
   return { view, asked: () => answerable && questions.size > 0 ? { questions: [...questions.values()], without: [...without] } : null }

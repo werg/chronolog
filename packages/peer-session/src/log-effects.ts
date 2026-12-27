@@ -22,8 +22,9 @@ export async function bindLogEffects(app: LogApplicationSession, config: EffectP
   if (normalized.source.topic === topic) throw new Error('EFFECT_SOURCE_RECURSION')
   const source = app.session.authority?.latest().registers.bindingOf(normalized.source.topic)
   if (source === undefined) throw new Error('EFFECT_SOURCE_UNBOUND')
+  if (app.session.domainOf(topic) !== source.domain) throw new Error(`EFFECT_PARTITION_MISMATCH: ${topic} is not in the domain ${source.domain} of ${normalized.source.topic}`)
   await seedStandardModules(app.cas, ['chronolog/effects'])
-  const bound = await app.session.bindTopic({ domain: source.domain, topic, module: EFFECTS_PROGRAM_REF, exportName: 'effects',
+  const bound = await app.session.bindTopic({ topic, module: EFFECTS_PROGRAM_REF, exportName: 'effects',
     imports: source.imports, builtins: source.builtins, initialState: {}, config: normalized })
   if (!bound.ok) throw Object.assign(new Error(`EFFECT_BIND_REFUSED:${bound.code}`), { code: bound.code })
   const sealed = await app.session.submitAuthority([{ relation: 'seal', action: 'bind', resource: topic }])

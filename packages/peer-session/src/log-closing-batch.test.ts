@@ -30,7 +30,7 @@ it.for([
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
   const genesis = await createLog(host, {
     creator: ids[0]!, finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
-    domains: [{ domain: 'pay', isDefaultDomain: true, privacy: { content: 'public' }, topics: ['pay'], finality: bftPolicy(members.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 1_500, intervalMs: 0 }) }],
+    settings: { '/': { order: bftPolicy(members.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 1_500, intervalMs: 0 }) } },
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })
   const apps: LogApplicationSession[] = []
@@ -47,7 +47,7 @@ it.for([
     apps.push(app)
   }
   const module = await apps[0]!.cas.put(utf8(LIST), [], 'public')
-  await apps[0]!.session.bindTopic({ domain: 'pay', topic: 'pay', module: `cas:sha256-${module}` })
+  await apps[0]!.session.bindTopic({ topic: 'pay', module: `cas:sha256-${module}` })
   for (const [i, a] of apps.slice(0, 3).entries()) for (const b of apps.slice(i + 1, 3)) {
     const [left, right] = memoryFrameLanePair(), stop = new AbortController(), first = a.publicKeyHex < b.publicKeyHex
     context.onTestFinished(() => { stop.abort() })
@@ -64,12 +64,12 @@ it.for([
   }
   for (const app of apps.slice(0, 3)) {
     const member = await joinCommittee(app.session, {
-      domain: 'pay', engine,
+      domain: '/', engine,
       clock: { now, after: (ms, run) => { const timer = setTimeout(run, Math.max(0, ms - early)); return () => { clearTimeout(timer) } } },
     })
     context.onTestFinished(() => member.close())
   }
-  const height = (app: LogApplicationSession) => app.session.finality('pay').sequence!.height
+  const height = (app: LogApplicationSession) => app.session.finality().sequence!.height
   const quiet = async () => { for (let calm = 0, last = -1; calm < 6;) { const h = height(apps[0]!); calm = h === last && apps.every(a => height(a) === h) ? calm + 1 : 0; last = h; await new Promise(done => setTimeout(done, 500)) } }
   await quiet()
   const before = height(apps[0]!)
@@ -78,7 +78,7 @@ it.for([
 
   await apps[2]!.submit({ updates: [{ topic: 'pay', input: 'one' }] })
   // The batch with the entry, and then the one that closes the window behind it
-  const closing = () => apps[0]!.session.sequenceCertificates('pay').filter(c => c.batch.height > before + 1 && c.batch.ids.length === 0).at(-1)
+  const closing = () => apps[0]!.session.sequenceCertificates().filter(c => c.batch.height > before + 1 && c.batch.ids.length === 0).at(-1)
   await vi.waitUntil(() => closing() !== undefined, { timeout: 30_000, interval: 20 })
   const at = Date.now()
   await vi.waitUntil(() => apps.every(a => height(a) >= closing()!.batch.height), { timeout: 30_000, interval: 20 })

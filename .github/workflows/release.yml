@@ -379,8 +379,8 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          # npm can expose package metadata several minutes before the CDN serves the .tgz tarball.
-          deadline=$((SECONDS + 900))
+          # npm takes a package first and serves it later: 0.9.0's metadata came after 17 minutes, and its .tgz later still.
+          deadline=$((SECONDS + 3600))
           for spec in \
             "@chronolog/peer-session@$PEER_SESSION_VERSION" \
             "@chronolog/pack@$PACK_VERSION" \

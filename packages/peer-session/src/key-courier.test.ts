@@ -45,7 +45,7 @@ describe('Milestone 3: narrow courier role', () => {
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner, creatorAccountId: 'owner',
       trustedIssuers: [issuer.publicKeyHex],
-      domains: [{ domain: 'notes', privacy: { content: { group: 'default' } }, isDefaultDomain: true, topics: ['notes'] }],
+      settings: { '/': { readers: { group: 'default' } } },
     })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -55,11 +55,11 @@ describe('Milestone 3: narrow courier role', () => {
       logId: genesis.logId,
       identity: owner,
       host,
-      domains: genesis.domains,
+      genesis,
       modules: { cas: setupCas, sandbox },
     })
     await setup.bootFromHost()
-    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module: modRef, imports: { 'app/notes': modRef } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'notes', module: modRef, imports: { 'app/notes': modRef } })).ok).toBe(true)
 
     const ownerApp = await LogApplicationSession.open({
       genesis,
@@ -161,14 +161,14 @@ describe('Milestone 3: narrow courier role', () => {
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner, creatorAccountId: 'owner',
       trustedIssuers: [issuer.publicKeyHex],
-      domains: [{ domain: 'notes', privacy: { content: { group: 'default' } }, isDefaultDomain: true, topics: ['notes'] }],
+      settings: { '/': { readers: { group: 'default' } } },
     })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()
     const modRef = `cas:sha256-${await setupCas.put(utf8(NOTES_MOD), [], 'public')}`
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox } })
     await setup.bootFromHost()
-    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module: modRef, imports: { 'app/notes': modRef } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'notes', module: modRef, imports: { 'app/notes': modRef } })).ok).toBe(true)
     const ownerApp = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await ownerApp.sync()
     await (await ownerApp.write('notes', 'add', { text: 'before the keyring' })).finalized()

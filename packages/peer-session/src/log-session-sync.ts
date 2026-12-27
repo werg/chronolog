@@ -133,6 +133,13 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
   }
   try {
     for (const [domain, items] of byDomain) {
+      // A device's own writes go below a name as soon as it says that a domain begins there. Where the log takes that back, they count nowhere
+      const named = () => session.authorityView === null ? session.domainSpecs.has(domain) : session.authorityView.latest().registers.began.get(domain) !== undefined
+      if (!named()) {
+        authorityRefreshed ||= await session.refreshAuthority()
+        if (authorityRefreshed && !named()) for (const item of items) await refuse(domain, item, 'UNKNOWN_DOMAIN', `the log has no domain ${domain}`)
+        if (!named()) continue
+      }
       const spec = session.domainSpecs.get(domain)!
       try {
         for (let at = 0; at < items.length; ) {
@@ -240,7 +247,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
     session.pendingOutbox.length = keep
     for (const item of done) session.store?.deleteOutbox(item.factId)
   }
-  for (const domain of refusedDomains) await session.rebuildDomainEngine(domain)
+  for (const domain of refusedDomains) if (session.domainSpecs.has(domain)) await session.rebuildDomainEngine(domain)
 
   if (done.size) await session.store?.flush()
   return { agedMeanwhile, ordered, pulledCount: 0, pushedCount, rewrappedCount, rejected }

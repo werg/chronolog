@@ -69,7 +69,7 @@ function model(writes: readonly Write[]) {
 }
 
 function engine(random: () => number, faults: Map<string, number>) {
-  const e = new DomainFoldEngine({ domain: 'd', label: 'public', topics: [...TOPICS], logId: LOG_ID })
+  const e = new DomainFoldEngine({ domain: 'd', label: 'public', logId: LOG_ID })
   let running = 0, most = 0
   const pause = () => random() < 0.3 ? Promise.resolve() : new Promise(r => setTimeout(r, random() * 3))
   const program = (hash: string): DomainProgram => ({

@@ -37,18 +37,17 @@ async function setupKvLog(topics: readonly string[] = ['wm', 'win/a', 'win/b']) 
   const bob = createLogIdentity()
   const genesis = await createLog(host, {
     creator: alice, creatorAccountId: 'alice',
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: [...topics] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({
-    logId: genesis.logId, identity: alice, host, domains: genesis.domains,
+    logId: genesis.logId, identity: alice, host, genesis,
     modules: { cas, sandbox: new QuickJsSandbox() },
   })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(KV_PROGRAM), [], 'public')}`
   for (const topic of topics) {
-    expect((await setup.bindTopic({ domain: 'app', topic, module, initialState: {} })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic, module, initialState: {} })).ok).toBe(true)
   }
   await setup.close()
   return { host, alice, bob, genesis }
@@ -98,7 +97,7 @@ describe('per-topic interest groups', () => {
     const opA = await writer.write('win/a', 'set', { x: 1 })
     await waitUntil(() => {
       const state = reader.topic('win/a')
-      return reader.session.peerItems('app').some(i => i.id === opA.id) &&
+      return reader.session.peerItems('/').some(i => i.id === opA.id) &&
         typeof state === 'object' && state !== null && 'x' in state && (state as { x?: number }).x === 1
     })
     expect(reader.topic('win/a')).toEqual({ x: 1 })
@@ -106,11 +105,11 @@ describe('per-topic interest groups', () => {
     // 2. Write to unfocused topic `win/b`: NOT pushed immediately (held in background trickle queue)!
     const opB = await writer.write('win/b', 'set', { y: 2 })
     await new Promise(r => setTimeout(r, 80))
-    expect(reader.session.peerItems('app').some(i => i.id === opB.id)).toBe(false)
+    expect(reader.session.peerItems('/').some(i => i.id === opB.id)).toBe(false)
 
     // 3. Joining `win/b` immediately flushes the deferred fact over the peer link!
     const leaveWinB = reader.interests.join('win/b')
-    await waitUntil(() => reader.session.peerItems('app').some(i => i.id === opB.id))
+    await waitUntil(() => reader.session.peerItems('/').some(i => i.id === opB.id))
     expect((await reader.readView()).topic('win/b')).toEqual({ y: 2 })
 
     leaveWinA()
@@ -135,11 +134,11 @@ describe('per-topic interest groups', () => {
     let changes = 0
     reader.session.onChange(() => { changes++ })
     const opB = await writer.write('win/b', 'set', { k: 'bg' })
-    const facts = await given(writer.session, 'app', [opB.id])
+    const facts = await given(writer.session, '/', [opB.id])
     expect(facts[0]!.said.commands.map(c => c.topic)).toEqual(['win/b'])
 
     // Ingesting an unfocused topic fact stores it without immediately folding/notifying
-    const ingested = await give(reader.session, 'app', facts)
+    const ingested = await give(reader.session, '/', facts)
     expect(ingested.added).toEqual([facts[0]!.said.id])
     expect(changes).toBe(0)
 

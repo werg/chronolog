@@ -7,74 +7,18 @@
  * time everything is decided through. A domain that was never on the lane has no record here, and
  * nothing of this module runs for it.
  */
-import { type PrincipalId, NO_STEP, type StepName } from '@chronolog/canonical'
+import { type PrincipalId, NO_STEP } from '@chronolog/canonical'
 import { compareAuthored } from './log-entries.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
-import { laneOfPolicy } from './domain-records.js'
+import type { LaneRecord, LaneSegment } from './lane-records.js'
 import type { VerifierHeldFact } from './finality-call.js'
 import type { DomainDecisions, FactDecision } from './log-anchors.js'
 import type { ChainRow, LogRows } from './log-rows.js'
 import type { FinalityVerifierReport } from './finality-runtime.js'
 import type { ResolveRegistry } from './log-session-finality.js'
-import type { OrderingLane, VerifierBinding } from './log-session-types.js'
 import { sequenceProfile } from './program-registry.js'
-import { SequenceRuntime, sequenceBindingRef, type SequenceBinding, type SequenceConflict, type SequenceProgram, type SequenceRecord, type SequenceWait, type HeldSince, type SettledBatch, type Since } from './sequence-runtime.js'
-import { isSequencePolicy, sequenceGenesis, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
-
-/** Whether the chain only waits for its next certificate. One that names an unknown step may be a forgery, and holds nobody up. */
-export const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.kind === 'certificate' || waiting?.kind === 'step'
-/** Where a batch stands: of two at one place, one is a lie. */
-export const batchPlace = (domain: string, { step, height }: Pick<SequenceBatch, 'step' | 'height'>): string => `${stepPlace(domain, step)}${height}`
-export const stepPlace = (domain: string, step: StepName): string => `${domain}\0${step.hash}\0`
-
-export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName }
-
-/** One stretch of a domain's history on one lane, in the authority domain's positions. */
-export interface LaneSegment {
-  readonly lane: OrderingLane
-  /** Its first author time (-Infinity for the first segment). */
-  readonly from: number
-  /** Its last author time (+Infinity for the latest). */
-  readonly until: number
-  readonly bindings: readonly BindingAt[]
-}
-
-/** A domain's segments, from its finality register; neighbours on one lane are one segment. */
-export function laneSegments(bindings: readonly BindingAt[]): readonly LaneSegment[] {
-  const lanes = bindings.map(b => ({ from: b.from, lane: laneOfPolicy(b.verifier.policy) }))
-  const starts = lanes.filter((l, i) => i === 0 || lanes[i - 1]!.lane !== l.lane)
-  return starts.map(({ lane, from }, i) => {
-    const until = i + 1 < starts.length ? starts[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
-    return { lane, from: i === 0 ? Number.NEGATIVE_INFINITY : from, until, bindings: bindings.filter(b => (i === 0 || b.from >= from) && b.from <= until) }
-  })
-}
-
-/** Up to when every date is decided once the entry at this place of the order is folded. */
-export const reachedBy = ({ floors, cuts }: Pick<LaneRecord, 'floors' | 'cuts'>, place: number): number => Math.min(floors[place]! - 1, cuts[place]!)
-
-/** A domain's decisions on its lanes. */
-export interface LaneRecord extends DomainDecisions {
-  /** Every final fact past the base, in the order it folds. */
-  readonly order: readonly string[]
-  /** For each of them the position its topics' bindings are read at: the authority cut of its batch, or its author time where it settled in authored order. */
-  readonly cuts: readonly number[]
-  /** Of each, its batch's time; its own where no batch settled it. */
-  readonly times: readonly number[]
-  /** For each of them the floor of its batch; null where it settled in authored order. */
-  readonly floors: readonly (number | null)[]
-  readonly chain: SequenceChain
-  /** Why the chain does not advance now; null while the domain is in authored order. */
-  readonly waiting: SequenceWait | null
-  readonly conflicts: readonly SequenceConflict[]
-  /** The policy that certifies the next height; null while the domain is in authored order. */
-  readonly policy: SequencePolicy | null
-  /** The position of that policy's binding (what its committee's votes name). */
-  readonly epoch: number | null
-  /** The log's last step at that position (`SequenceBinding.step`). */
-  readonly step: StepName
-  /** Whether a batch under that step settled here (`SequenceRecord.begun`). */
-  readonly begun: boolean
-}
+import { SequenceRuntime, type SequenceRuntimeOptions, sequenceBindingRef, type SequenceBinding, type SequenceProgram, type SequenceRecord, type HeldSince, type SettledBatch, type Since } from './sequence-runtime.js'
+import { isSequencePolicy, sequenceGenesis, type SequencePolicy } from './settled-sequence.js'
 
 export interface LaneInput {
   readonly segments: readonly LaneSegment[]
@@ -92,6 +36,14 @@ export interface LaneInput {
   readonly base?: { readonly throughMs: number; readonly log: Pick<LogRows, 'settled'> }
   /** Decide one authored-order segment over the facts dated in it. */
   readonly authored: (segment: LaneSegment, held: readonly VerifierHeldFact[]) => DomainDecisions | null
+  /** The rules themselves (`OrderedRules`): their batches say who judges the next one. */
+  readonly rules?: {
+    readonly settled: (batch: SettledBatch) => LaneSegment
+    /** The chain starts over: who judges its first batch. */
+    readonly back: () => LaneSegment
+    /** Whether this device takes no more batches of the one who orders now. */
+    readonly stays: () => boolean
+  }
 }
 
 export interface SessionLanesOptions {
@@ -100,7 +52,7 @@ export interface SessionLanesOptions {
   readonly onReady: (domain: string) => void
   readonly onReport?: (r: FinalityVerifierReport) => void
   readonly onSettled?: (domain: string, batch: SettledBatch) => void
-  readonly onGivenUp?: (domain: string, batches: readonly SettledBatch[]) => void
+  readonly onGivenUp?: SequenceRuntimeOptions['onGivenUp']
   readonly onStartOver?: (domain: string) => void
   readonly since?: () => Since
 }
@@ -122,6 +74,8 @@ export class SessionLanes {
       ...(options.since !== undefined ? { since: options.since } : {}),
     })
   }
+
+  readonly refOf = sequenceBindingRef
 
   /** The last record of `domain`; undefined for one never on the lane. */
   record(domain: string): LaneRecord | undefined { return this.#records.get(domain) }
@@ -149,7 +103,7 @@ export class SessionLanes {
   #certifying(segment: LaneSegment, resolve: ResolveRegistry): readonly SequenceBinding[] {
     return segment.bindings.flatMap(b => {
       const { verifier, policy } = b.verifier
-      return isSequencePolicy(policy) ? [{ from: b.from, policy, program: this.#programFor(verifier, policy, resolve(verifier, b.from)), step: b.step }] : []
+      return isSequencePolicy(policy) ? [{ from: b.from, policy, ...(b.rulesMs === undefined ? {} : { rulesMs: b.rulesMs }), ...(b.after === undefined ? {} : { after: b.after }), program: this.#programFor(verifier, policy, resolve(verifier, b.from)), step: b.step }] : []
     })
   }
 
@@ -170,7 +124,7 @@ export class SessionLanes {
   decide(domain: string, input: LaneInput): LaneRecord {
     const decisions = new Map<string, FactDecision>()
     const order: string[] = [], cuts: number[] = [], times: number[] = [], floors: (number | null)[] = []
-    const base = input.base
+    const { base, rules } = input
     let through: number | null = base?.throughMs ?? null
     let last: SequenceRecord | null = null
     const certifying = new Map(input.segments.map(s => [s, this.bindings([s], input.resolve)] as const))
@@ -201,9 +155,9 @@ export class SessionLanes {
         if (cut !== null) through = Math.max(through ?? cut, Math.min(cut, segment.until))
         if (cut === null || cut < segment.until) break
       } else {
-        const record = this.runtime.evaluate(domain, { segment: { from: segment.from, until: segment.until, bindings: certifying.get(segment)! }, held, ceiling: input.ceiling, isVoid: input.isVoid, standing, ...(input.certifies !== undefined ? { certifies: input.certifies } : {}), ...(input.mayGiveUp !== undefined ? { mayGiveUp: input.mayGiveUp } : {}) })
+        const record = this.runtime.evaluate(domain, { segment: { from: segment.from, until: segment.until, bindings: certifying.get(segment)! }, held, ceiling: input.ceiling, isVoid: input.isVoid, ...(rules === undefined ? { standing } : { settled: batch => this.bindings([rules.settled(batch)], input.resolve), stays: rules.stays }), ...(input.certifies !== undefined ? { certifies: input.certifies } : {}), ...(input.mayGiveUp !== undefined ? { mayGiveUp: input.mayGiveUp } : {}) })
         // It went back, maybe into an earlier segment
-        if (record.wentBack === true) return this.decide(domain, input)
+        if (record.wentBack === true) return this.decide(domain, rules === undefined ? input : { ...input, segments: [rules.back()] })
         const end = record.ends.get(segment.until)
         const settled = record.order.slice(taken, end)
         cuts.push(...record.cuts.slice(taken, end))
@@ -216,7 +170,7 @@ export class SessionLanes {
         waitingOn = []
         // Every fact dated before the floor is decided, and none before it comes in any more. Never past
         // the authority cut the batches name: whoever starts there must be able to check who may write
-        const reached = end !== undefined ? segment.until : Math.min(record.chain.floorMs - 1, record.chain.authorityMs, segment.until)
+        const reached = end !== undefined ? segment.until : rules !== undefined ? record.chain.atMs : Math.min(record.chain.floorMs - 1, record.chain.authorityMs, segment.until)
         if (Number.isFinite(reached)) through = Math.max(through ?? reached, reached)
         last = record
         if (end === undefined) break
@@ -224,7 +178,7 @@ export class SessionLanes {
     }
     const record: LaneRecord = {
       decisions, finalThroughMs: through, waitingOn, order, cuts, times, floors, chain: this.runtime.position(domain).chain,
-      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null, step: last?.active?.step ?? NO_STEP, begun: last?.begun ?? true,
+      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, rulesMs: last?.active?.rulesMs ?? last?.active?.policy.windowMs ?? 0, epoch: last?.active?.from ?? null, step: last?.active?.step ?? NO_STEP, begun: last?.begun ?? true,
     }
     this.#records.set(domain, record)
     return record
@@ -236,5 +190,3 @@ export class SessionLanes {
     return chain.height === 0 || bindingRef === null || record === undefined ? null : { ...chain, binding: bindingRef, throughMs: record.waiting === null ? null : record.finalThroughMs }
   }
 }
-
-export type { SequenceCertificate, SettledBatch }

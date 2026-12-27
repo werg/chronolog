@@ -23,7 +23,7 @@ const open = (address: string) => window.open(address, 'approval')
 const object = async (what: ApprovalObject) => ('git' in what ? objects.get(what.sha) ?? null : null)
 
 /** Whether the seal holds for what this page asked, or for `claims` in its place, by a key that the window named. */
-async function signed(approval: ApprovalWindow, draft: EntryDraft, domain = 'app', claims = draft): Promise<string> {
+async function signed(approval: ApprovalWindow, draft: EntryDraft, domain = '/', claims = draft): Promise<string> {
   const { publicKey, askedFrom, seal } = await approval.ask({ log: LOG, creator: CREATOR, domain, draft }), at = Date.now(), seed = crypto.getRandomValues(new Uint8Array(32))
   const { signatures: [signature] } = await seal({ at, seed, sealing: null })
   const id = entryId({ log: hexToBytes(LOG), domain, by: principalIdSync(publicKey), at }, entryRoot(seed, draftParts({ ...claims, approved: { from: askedFrom } }, seed)))
@@ -38,7 +38,7 @@ let passkey: string | undefined
 /** A log of this page whose main version only that passkey changes: by itself the page, with the owner's device, gets nothing in, and with the window it does. */
 async function inLog(approved: ApprovalWindow): Promise<unknown> {
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() })
-  const genesis = await createLog(host, { creator: owner, signers: { proofs: { [passkey!]: 'passkey' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(host, { creator: owner, signers: { proofs: { [passkey!]: 'passkey' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }) })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const route = () => app.routes()['default'] ?? null
   try {

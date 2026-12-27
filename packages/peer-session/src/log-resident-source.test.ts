@@ -17,7 +17,7 @@ interface Commit { readonly sha: string; readonly raw: string; readonly parents:
 async function page(sealed = false) {
   const group = 'a1'.repeat(32), key = generateEpochKey()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc', 'source', 'db'], ...(sealed ? { privacy: { content: { group } } } : {}) }],
+  const genesis = await createLog(host, { creator: owner, settings: { '/': { ...(sealed ? { readers: { group } } : {}) } },
     ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}) })
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -34,7 +34,7 @@ async function page(sealed = false) {
     program: await putWasmContinuationProgram(app.cas, program, 'public'),
   })
   await app.session.publishContent([descriptor.slice(11)])
-  const bind = (topic: string, name: string, more: object) => app.session.bindTopic({ domain: 'os', topic, module: std[`chronolog/${name}`]!, imports: std, ...more })
+  const bind = (topic: string, name: string, more: object) => app.session.bindTopic({ topic, module: std[`chronolog/${name}`]!, imports: std, ...more })
   expect(await bind('source', 'source', { exportName: 'sourceRepo', config: { takesFrom: ['proc'] } })).toMatchObject({ ok: true })
   expect(await bind('db', 'sql', { config: { takesFrom: ['proc'] } })).toMatchObject({ ok: true })
   expect(await bind('proc', 'proc-tree', { config: { derive: { descriptors: [descriptor] } } })).toMatchObject({ ok: true })

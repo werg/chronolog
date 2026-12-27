@@ -37,7 +37,6 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
     const writer = createLogIdentity()
     const genesis = await createLog(bootstrapHost, {
       creator: owner,
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(bootstrapHost, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
 
@@ -46,12 +45,12 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
       logId: genesis.logId,
       identity: owner,
       host: bootstrapHost,
-      domains: genesis.domains,
+      genesis,
       modules: { cas: setupCas, sandbox: new QuickJsSandbox() },
     })
     await setup.bootFromHost()
     const modRef = `cas:sha256-${await setupCas.put(new TextEncoder().encode(NOTES_PROGRAM), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module: modRef, initialState: { items: [] } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'notes', module: modRef, initialState: { items: [] } })).ok).toBe(true)
 
     const storeA = new MemoryBytesStore()
     const storeB = new MemoryBytesStore()
@@ -136,8 +135,8 @@ describe('serverless out-of-band WebRTC handshake & peer mesh attach', () => {
     const owner = createLogIdentity()
     const writer = createLogIdentity()
     const outsider = createLogIdentity()
-    const genesis1 = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
-    const genesis2 = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis1 = await createLog(host, { creator: owner })
+    const genesis2 = await createLog(host, { creator: owner })
     await admitPrincipal(host, genesis1.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
 
     const a = await LogApplicationSession.open({ genesis: genesis1, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

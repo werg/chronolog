@@ -15,8 +15,14 @@ export interface BatchBindingConfig {
   /** In hex. */
   readonly program: string
   readonly limits: BatchLimits
+  /**
+   * The name that the program stands below, where that isn't the root. It names topics from its commands' bytes alone, as if it stood at the root: its host puts
+   * this before each name that it gives, and takes it from each that it is told. All that it is bound to lies below this name.
+   */
+  readonly below?: string
 }
-export const batchConfig = (program: Uint8Array, limits: BatchLimits = BATCH_LIMITS): BatchBindingConfig => ({ program: bytesToHex(program), limits: { ...limits } })
+export const batchConfig = (program: Uint8Array, limits: BatchLimits = BATCH_LIMITS, below?: string): BatchBindingConfig =>
+  ({ program: bytesToHex(program), limits: { ...limits }, ...(below === undefined ? {} : { below }) })
 
 /** Stores what a program begins with, for `initialState` of its binding. */
 export const putGenesis = async (cas: ContentAddressedStore, genesis: Uint8Array): Promise<string> => `cas:sha256-${(await putBlobDag(cas, genesis)).hash}`

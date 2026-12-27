@@ -35,7 +35,6 @@ const host = new LogService()          // an in-memory service; in production, a
 const identity = createLogIdentity()   // this device's signing and encryption keys
 const genesis = await createLog(host, {
   creator: identity,
-  domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
 })
 const app = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore() })
 
@@ -125,7 +124,7 @@ Most applications need only `@chronolog/peer-session`. The other packages are it
 | [`@chronolog/materializer`](packages/materializer/README.md) | The kernel's sandboxes (QuickJS-NG, WebAssembly), fuel and stack limits, standard modules |
 | [`chronolog-db`](packages/sqlite-cas/README.md) | Merkle-paged SQLite with full-text and vector search |
 | [`@chronolog/kernel`](packages/kernel/src/index.ts) | Signed entries, settlement clocks, fuel metering, Negentropy set reconciliation |
-| [`@chronolog/datalog`](packages/datalog/src/index.ts) | The Datalog authority language ([specification](docs/DATALOG_SPEC.md)) |
+| [`@chronolog/datalog`](packages/datalog/src/index.ts) | The rule language that rights are written in ([what it can say](docs/DATALOG_SPEC.md)) |
 | [`@chronolog/prolly`](packages/prolly/src/index.ts) | Prolly trees with diffs and inclusion/absence proofs |
 | [`@chronolog/state-tree`](packages/state-tree/README.md) | Binary Merkle state tree (`tree.wasm`), single-place proofs, seats, `shown` and authority trees (not on npm; exported via `@chronolog/peer-session/shown`) |
 | [`@chronolog/home-identity`](packages/home-identity/README.md) | Faceted Home identity, keyless ZK pseudonyms, device delegation matrix, `MembershipRoll`, and Sign in with Home (exported via `@chronolog/peer-session/home-identity`) |

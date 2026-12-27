@@ -1,408 +1,91 @@
-# Chronolog Datalog Formal Specification (Phase 1)
+# The rule language
 
-> Status: Phase 1 normative specification for `@chronolog/datalog`.
-> Companion implementation: [packages/datalog/src/](../packages/datalog/src/index.ts).
-> Architecture context: [ARCHITECTURE.md](ARCHITECTURE.md).
+`@chronolog/datalog` ([packages/datalog/src](../packages/datalog/src/index.ts)) is a small Datalog: rules say which rows follow from others. Who may do what in a log is written in it
+([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md)): the standard rules are [`standard-authority.ts`](../packages/datalog/src/standard-authority.ts), and a page may bind rules of its own (`authority_rules`).
 
-## 1. Purpose and Equivalence Contract
+- **What rules come to is a function of the rows given,** whatever came first and whatever was taken back on the way. Every device has the same rows, so rights need no vote.
+- **Every program ends.** One that might not is refused before it runs.
+- **There is one engine** (`IncrementalDatalogViews`). It keeps what is derived up with what changes. Beside it stands `evaluateReference`, a few lines that say what a program means by trying everything again until nothing new comes. No product calls it:
+  tests compare the engine with it.
 
-Chronolog's authority subsystem expresses membership, capabilities, settlement verification,
-publishing rules, builder trust, sovereign fuel budgets and ingress rate limits in **one deterministic, terminating, stratifiable
-Datalog language**.
+## Values
 
-Two evaluators implement this specification:
+| Kind | | Written |
+| --- | --- | --- |
+| `null` | | `null` |
+| `bool` | | `true`, `false` |
+| `int` | of any size | `42` |
+| `float` | 64 bits. `-0.0` is `0.0`, and there is one `NaN` | `1.5`, `2e3` |
+| `string` | well-formed Unicode | `"text"`, or a bare name in small letters: `write` |
+| `bytes` | | `hex:00ff` |
+| `record` | fields by name | `{ kind: "a", n: 1 }` |
 
-1. **Reference Interpreter** (`@chronolog/datalog`, Phase 1): direct executable semantics.
-2. **SQL/DBSP + DRed Evaluator** (Phase 2): compiles arbitrary rule sets to fuel-metered SQLite-CAS
-   with incremental Z-set maintenance and recursive deletion.
+Two values are equal when kind and content are: `1` is not `1.0`. `<`, `<=`, `>`, `>=`, `min` and `max` compare numbers of one kind, texts or bytes. Of anything else, and of `NaN`, they are not true. All values together have one order (`compareValues`): by kind
+as in the table, texts by their UTF-8 bytes, records by their sorted fields. Rows come out of a lookup in that order. `encodeTuple` writes a row as canonical CBOR, which is what `hash(...)` and ties in `rank` go by.
 
-**Normative Parity Law.** For every well-formed program $P$, input fact store $F$, imported/view
-cuts $(I, V)$, hook oracle $H$, clock time $\tau$, `CostSchedule` $W$, and fuel cap $B$:
+## Programs
 
-- Either both evaluators terminate with identical canonical tuple sets for every relation and
-  bit-identical canonical prolly-tree `authorityRoot`s, OR both abort with
-  `FuelExhaustedError` (`vm:fuel_exhausted`) at the same logical `UsageVector` boundary (see §7 for
-  which evaluators currently meet the fuel half of this law).
-- An accelerator that cannot reproduce the reference for a program or input MUST refuse with a
-  deterministic error rather than return a different answer; callers then use the reference.
-- Provenance proofs are **never** stored inside hashed relation state; they are reconstructed on
-  demand by deterministic top-down search over materialized relations.
+```
+relation member(group, who) base;
+relation inside(group, who) derived ingress;
 
----
+member("staff", "ada").
 
-## 2. Value Universe and Canonical Encoding
-
-### 2.1 Value Domain $\mathcal{V}$
-
-Every Datalog term evaluates to a value $v \in \mathcal{V}$ drawn from seven disjoint kinds:
-
-| Tag | Kind | Mathematical Domain | Normalization |
-| --- | --- | --- | --- |
-| `0` | `null` | $\{\mathsf{null}\}$ | unique singleton |
-| `1` | `bool` | $\{\mathsf{false}, \mathsf{true}\}$ | — |
-| `2` | `int` | $\mathbb{Z}$ (arbitrary-precision signed integer) | exact `bigint` |
-| `3` | `float` | IEEE-754 binary64 | `-0.0` normalized to `+0.0`; any `NaN` canonicalized to quiet NaN `0x7ff8000000000000` |
-| `4` | `string` | Valid UTF-8 scalar sequences | rejects unpaired UTF-16 surrogates |
-| `5` | `bytes` | Finite byte sequences $\{0..255\}^*$ | immutable copy |
-| `6` | `record` | Finite map $\mathsf{string} \rightharpoonup \mathcal{V}$ | keys sorted in UTF-8 byte order; canonical CBOR record |
-
-Typed field access on records is total-safe:
-$$\mathsf{field}(v, k) = \begin{cases} m(k) & \text{if } v = \mathsf{record}(m) \land k \in \mathrm{dom}(m) \\ \bot & \text{otherwise} \end{cases}$$
-
-### 2.2 Canonical CBOR Encoding $\mathrm{enc}(v)$
-
-Values encode deterministically via `@chronolog/canonical`'s canonical CBOR profile (RFC 8949
-preferred serialization, shortest integers, length-first canonical map keys) as tagged 1- or
-2-element CBOR arrays:
-
-- $\mathrm{enc}(\mathsf{null}) = \mathrm{cbor}([0])$
-- $\mathrm{enc}(\mathsf{bool}(b)) = \mathrm{cbor}([1, b])$
-- $\mathrm{enc}(\mathsf{int}(z)) = \mathrm{cbor}([2, z])$
-- $\mathrm{enc}(\mathsf{float}(f)) = \mathrm{cbor}([3, \mathrm{be64}(\mathrm{norm}(f))])$ (8-byte big-endian IEEE-754 bytes; avoids CBOR float major-type incompatibilities)
-- $\mathrm{enc}(\mathsf{string}(s)) = \mathrm{cbor}([4, s])$
-- $\mathrm{enc}(\mathsf{bytes}(b)) = \mathrm{cbor}([5, b])$
-- $\mathrm{enc}(\mathsf{record}(m)) = \mathrm{cbor}([6, \{ k \mapsto \mathrm{enc\_cbor}(m(k)) \mid k \in \mathrm{dom}(m) \}])$
-
-A tuple $\vec{t} = (v_0, \dots, v_{n-1})$ encodes as $\mathrm{enc}(\vec{t}) = \mathrm{cbor}([\mathrm{enc\_cbor}(v_0), \dots, \mathrm{enc\_cbor}(v_{n-1})])$.
-
-### 2.3 Deterministic Total Order $\prec$ and Typed Ordering $<_{\mathrm{ord}}$
-
-- **Structural Equality ($=$):** $u = v \iff \mathrm{enc}(u) = \mathrm{enc}(v)$. Note that `int(1) != float(1.0)`, `-0.0 == +0.0`, and canonical `NaN == NaN` under set identity.
-- **Canonical Total Order ($\prec$):** Used for canonical relation iteration, `rank` tie-breaking,
-  and deterministic proof selection:
-  1. Compare kind tag: $\mathsf{null} \prec \mathsf{bool} \prec \mathsf{int} \prec \mathsf{float} \prec \mathsf{string} \prec \mathsf{bytes} \prec \mathsf{record}$.
-  2. Within the same kind:
-     - `bool`: $\mathsf{false} \prec \mathsf{true}$.
-     - `int`: standard integer order.
-     - `float`: standard numeric order with $-\infty \prec \dots \prec +\infty \prec \mathsf{NaN}$.
-     - `string`: lexicographic **UTF-8 byte order** (identical to SQLite `BINARY` and Rust `str::cmp`).
-     - `bytes`: lexicographic unsigned byte order.
-     - `record`: lexicographic over UTF-8-sorted `(key, value)` entries, then entry count.
-- **Typed Relational Comparison ($<_{\mathrm{ord}}$):** Used for `<`, `<=`, `>`, `>=`, `min`, `max`,
-  `min_val`, `max_val`. Defined only when both operands share the same ordered kind
-  (`int`, `float`, `string`, or `bytes`) and neither is `NaN`; otherwise returns $\bot$ (the literal
-  does not match).
-
-### 2.4 Prolly-Tree Proof Keys
-
-Each proof-relevant relation declares a `proof_key(mode: c_0, ..., c_{m-1})` with mode:
-
-- **`hash-keyed`** (default for exact-match & privacy-sensitive relations such as `revoke`,
-  `revoked_device`, `lockbox`):
-  $$\mathrm{key}_{\mathrm{hash}}(\vec{k}) = \mathrm{SHA256}(\mathrm{u32be}(|\mathrm{sep}|) \mathbin{\|} \mathrm{sep} \mathbin{\|} \mathtt{0x00} \mathbin{\|} \mathrm{enc}(\vec{k}))$$
-  where default $\mathrm{sep} = \text{"chronolog/prolly/rel/<name>/v1"}$. Absence proofs bracket two
-  opaque 256-bit hashes, disclosing zero plaintext identifiers.
-- **`order-keyed`** (for relations intentionally supporting range queries such as `release(Branch, Height)`):
-  keyed directly by $\mathrm{enc}(\vec{k})$ in canonical sort order.
-
----
-
-## 3. Surface Syntax (Biscuit-Style)
-
-```ebnf
-Program      ::= (RelationDecl | FactStmt | RuleStmt | CheckStmt)*
-Terminator   ::= '.' | ';'
-
-RelationDecl ::= 'relation' Ident '(' ColList? ')' RelMod* Terminator
-RelMod       ::= '@'?( 'base' | 'derived' | 'imported'
-                     | 'ingress'
-                     | 'enforcement' '(' ('cryptographic' | 'service') ')'
-                     | 'proof_key' '(' ('hash-keyed' | 'order-keyed') (':' | ',') ColRefList ')'
-                     | 'window' '(' ColRef ',' Int (',' Int)? ')' )
-
-FactStmt     ::= Ident '(' ExprList? ')' Terminator
-
-RuleStmt     ::= RuleAnn* Ident '(' ExprList? ')' (':-' | '<-') BodyList Terminator
-RuleAnn      ::= '@' 'ingress' | '@' 'enforcement' '(' ('cryptographic' | 'service') ')'
-
-CheckStmt    ::= ('check' String? ('if' | 'all') | 'reject' String? 'if') BodyList Terminator
-
-BodyList     ::= BodyLiteral (',' BodyLiteral)*
-BodyLiteral  ::= Atom
-               | ('not' | 'NOT' | '!') (Atom | BuiltinCall)
-               | Var '=' Aggregate
-               | Aggregate CompareOp Expr
-               | Var '=' Expr
-               | 'rank' '(' Expr ',' Expr ',' Var (':' BodyList)? ')'
-               | BuiltinCall
-               | Expr CompareOp Expr
-
-Atom         ::= 'imported' '(' Expr ',' Ident '(' ExprList? ')' ')'
-               | 'view'     '(' Expr ',' Ident '(' ExprList? ')' ')'
-               | Ident '(' ExprList? ')'
-
-Aggregate    ::= ('count' | 'min' | 'max' | 'sum') '(' ExprList ':' BodyList ')'
-BuiltinCall  ::= ('attests' | 'derives' | 'field' | 'suite_check' | 'predicate') '(' ExprList? ')'
-CompareOp    ::= '==' | '!=' | '<' | '<=' | '>' | '>='
-
-Expr         ::= Expr ('+' | '-') Term | Term
-Term         ::= Term ('*' | '/' | '%') Unary | Unary
-Unary        ::= '-' Unary | Postfix
-Postfix      ::= Primary ('.' Ident)*
-Primary      ::= Var | '_' | Int | Float | String | 'hex:' HexBytes | 'true' | 'false' | 'null'
-               | Ident                                           (* bare lowercase symbol -> string *)
-               | '{' (FieldKey ':' Expr (',' FieldKey ':' Expr)*)? '}'
-               | '(' Expr (',' Expr)+ ')'                        (* composite tuple for rank *)
-               | '(' Expr ')'
-               | 'bucket' '(' Expr ',' Expr ')'
-               | 'field'  '(' Expr ',' String ')'
-               | ('min_val' | 'max_val' | 'hash' | 'len' | 'concat') '(' ExprList? ')'
+inside(G, W) :- member(G, W).
+inside(G, W) :- member(G, H), inside(H, W), not barred(W).
 ```
 
----
+A program is declarations, facts and rules, each ended by `.` or `;`. Comments are `//` and `/* */`. Names with a capital are variables, `_` is anything. `:-` may be written `<-`.
 
-**Nesting limit.** Parenthesised, unary, binary-chain and field-chain expressions and nested
-aggregate / rank bodies may nest at most `MAX_PARSE_DEPTH = 256` levels (a left-associative chain
-`a + b + c` counts one level per operator). Deeper programs fail with `DatalogParseError` on every
-platform, independent of the host's stack size.
+- **`relation name(columns) base`**: its rows are given from outside. `derived`: rules make them. `ingress`: it has to be kept up by what changes (below). Declaring is optional, and a relation that no rule makes is given.
+- **A body** is a list of these, all of which have to hold:
 
-## 4. Static Well-Formedness and Stratification
+| | |
+| --- | --- |
+| `edge(X, Y)` | a row |
+| `not edge(X, Y)`, `! edge(X, Y)` | no such row |
+| `X = expression`, `X == Y`, `!=`, `<`, `<=`, `>`, `>=` | |
+| `N = count(X : body)`, also `sum`, `min`, `max` | over all ways to fill in the inner body. `count` counts different rows. `sum` of nothing is 0, `min` and `max` of nothing hold for nothing |
+| `count(X : body) >= 2` | the same, compared at once |
+| `rank(Key, Order, N)`, `rank(Key, Order, N : body)` | `N` is the place from 1 among those with the same key, by `Order`, then by the canonical bytes of everything bound |
 
-### 4.1 Range Restriction (Safety)
+- **Expressions**: `+ - * / %` on numbers of one kind (a division by zero has no value), `R.field`, `field(R, "name")`, `bucket(Time, Window)` (the time divided by the window, rounded down), `min_val`, `max_val`, `hash`, `len`, `concat`, records and tuples. Where an
+  expression has no value, the rule finds nothing.
 
-Let $\mathrm{Bound}(B)$ be the smallest set of variables closed under:
-- Every variable appearing in a positive `Atom` of $B$.
-- $X$ in `X = e` or `X == e` / `e == X` when $\mathrm{Vars}(e) \subseteq \mathrm{Bound}(B)$.
-- $X$ in `X = agg(...)` or `rank(..., X)`.
-- $X$ in `field(r, k, X)` when $\mathrm{Vars}(r) \cup \mathrm{Vars}(k) \subseteq \mathrm{Bound}(B)$ (and output var of `predicate(..., X)`).
+Nesting goes 256 deep at most (`MAX_PARSE_DEPTH`), on every device. Rules ask the host nothing: `attests`, `derives`, `suite_check` and `predicate` can't be names of relations, so nobody takes an empty relation for a check.
 
-A program is **safe** iff:
-1. Every relation has consistent arity across all declarations, facts, rule heads, and body atoms.
-2. Every base fact is ground (contains no variables or `_`).
-3. Every rule head contains no `_` wildcard and $\mathrm{Vars}(\text{head}) \subseteq \mathrm{Bound}(\text{body})$.
-4. Every variable in a negated atom `not A`, comparison, builtin input, aggregate outer reference,
-   or `rank` key/order expression is in $\mathrm{Bound}(\text{body})$ (or bound locally within an
-   aggregate/scoped-rank subbody).
+## What is refused before it runs
 
-### 4.2 Stratification Judgment
+`analyzeProgram` throws, and binding such rules in a log is refused:
 
-Construct the directed dependency graph $G = (R, E)$ over all relations $R$ with weighted edges:
+- **A variable that nothing binds** in a head, a `not`, a comparison or an aggregate (`SafetyError`), and a relation used with two numbers of columns, declared twice, or declared `base` with a rule that makes rows of it (`BASE_WITH_RULE`).
+- **Recursion through `not`, an aggregate or `rank`** (`StratificationError`). What these say depends on a relation being complete. The message names the circle: `odd -> even -> odd`.
+- **Recursion that makes new values** (`UNBOUNDED_RECURSION`). A rule that reads its own layer may only pass on what an atom gives it. So there are finitely many rows, and every program ends.
 
-- Positive atom $p$ in a rule for $h$ (not under `rank`): $(p \to h, w = 0)$.
-- Negated atom `not p` in a rule for $h$: $(p \to h, w = 1)$.
-- Any atom $p$ inside an aggregate in a rule for $h$: $(p \to h, w = 1)$.
-- Any atom $p$ in a rule containing rule-level `rank(...)` (or inside scoped `rank(... : sub)`):
-  $(p \to h, w = 1)$, because `rank` is non-monotone in its input set.
+**Layers.** Relations that need each other are one layer, and each layer comes after those it reads. `layersOf` does it, for relations and for anything else with arrows between names: `topicLayers` asks the same of topics that send to one another, where a family
+(`procs/*`) and every name that fits it are one place, and an arrow within one place is a circle (`CircleError`, which names it).
 
-**Stratifiability Condition.** $P$ is **stratifiable** iff no strongly connected component of $G$
-contains an edge of weight $w = 1$. Otherwise compilation MUST fail with `StratificationError`.
+**`ingress`.** Such a relation, and whatever it is made of, can't have a rule for which a small change means a walk through a whole relation: atoms that share no variable (`CARTESIAN_JOIN`), a `not` with an open argument (`UNKEYED_NEGATION`), an aggregate over all of a
+relation (`SCANNING_AGGREGATE`), or a window that slides with the time instead of a `bucket` (`UNBOUNDED_WINDOW_SCAN`). `ingressValid` and `ingressViolations` say so, and the rights of a log refuse rules that aren't.
 
-When stratifiable, assign each relation $r \in R$ its minimal stratum:
-$$\mathrm{stratum}(r) = \max\bigl(\{0\} \cup \{ \mathrm{stratum}(p) + w \mid (p \to r, w) \in E \}\bigr)$$
+## How it is kept up
 
-### 4.3 Enforcement Taint Propagation
+`applyDeltaSync({ retractions, inserts })` changes given rows, first out, then in, and gives what every relation gained and lost. For each layer whose relations changed below:
 
-Each relation carries an enforcement kind $\mathrm{enf}(r) \in \{\mathsf{cryptographic}, \mathsf{service}\}$:
-- Default is $\mathsf{cryptographic}$.
-- Any relation declared `enforcement(service)` or derived by a rule annotated `@enforcement(service)`
-  or depending (transitively) on a $\mathsf{service}$ relation has $\mathrm{enf}(r) = \mathsf{service}$.
+1. Rows that may have lost their ground are found and taken out: those that a rule made with a row that is gone, or because a row was missing that has come.
+2. Those that some rule still makes are put back.
+3. What new rows lead to is added, by joining only new rows with the rest, until nothing new comes.
 
----
+A layer with an aggregate or `rank` is made anew when something it reads changed, and only the difference goes on. All other layers aren't touched. Relations that didn't change are the same objects as before, and so is what a lookup gave whose rows didn't change.
 
-## 5. Ingress-Profile Classifier
+A change that fails leaves everything as it was. With `maxRows`, a relation that would have more rows fails so (`TooManyRowsError`), and whether it does depends on the rows given alone.
 
-Rules reachable backwards from any `ingress`-declared relation or `@ingress`-annotated rule are
-classified as either **`incremental`** or **`scanning`**. Under `enforceIngressProfile: true`, any
-ingress-reachable rule classified as `scanning` is rejected with `IngressProfileError`.
+**What it costs can't be charged.** `work` counts the rows that the engine looked at, made and took out. The engine's way depends on what it had before, so this differs between devices with the same rows: it is for tests and benchmarks. What can be charged is what
+two devices agree on, the rows that a change adds and takes away and the rows that a lookup gives ([DERIVED_TABLES.md](DERIVED_TABLES.md)).
 
-A rule $r$ is `incremental` iff all five conditions hold:
+## Checked by
 
-1. **Connected Indexed Join (`CARTESIAN_JOIN`):** Let $\mathcal{A}^+$ be the rule's positive atoms.
-   Every atom $a \in \mathcal{A}^+$ must be reachable from the join seed either by sharing an
-   equijoin variable (including through `=` / `==` / `field` equivalence chains) OR by being
-   **key-bound** (all arguments bound/constant, or all declared `proof_key` columns of $a$'s
-   relation bound/constant). Disconnected Cartesian joins and inequality-only cross-joins are
-   classified `scanning`.
-2. **Exact-Key or Projected `NOT EXISTS` (`UNKEYED_NEGATION`):** For every negated atom
-   `not R(a_0, ..., a_{k-1})` (including inside aggregates):
-   - If $R$ declares `proof_key(mode: c_0, ..., c_{m-1})`, every column $a_{c_j}$ MUST be bound by
-     constants or positively-bound variables (never `_` or unbound). Non-key columns may be `_`
-     (projected exact-key absence proof against $R$'s prolly tree) or bound.
-   - If $R$ declares no `proof_key`, ALL arguments $a_i$ MUST be bound (zero wildcards).
-3. **Anchored Aggregates (`SCANNING_AGGREGATE`):** Every aggregate subbody's positive atoms must
-   connect to at least one bound outer variable or key-bound lookup (no unanchored full-table
-   aggregate scan per outer tuple).
-4. **Tumbling Rate Windows (`UNBOUNDED_WINDOW_SCAN`):** Aggregates must not filter time streams via
-   unbounded sliding-range arithmetic (`T >= Now - W`) without a tumbling `bucket(Time, WindowMs)`
-   key.
-5. **Predicate Program Restriction (`PREDICATE_PROGRAM_IN_INGRESS`):** External `predicate(...)`
-   hooks are rejected in strict ingress rules unless `allowPredicateProgramsInIngress: true`.
-
----
-
-## 6. Operational Semantics
-
-### 6.1 Tumbling Windows and Deterministic Bucket GC
-
-The pure bucket function maps a timestamp $t \in \mathbb{Z}$ and positive window duration $w > 0$
-to its mathematical floor bucket:
-$$\mathrm{bucket}(t, w) = \left\lfloor \frac{t}{w} \right\rfloor = \begin{cases}
-t \operatorname{div} w & \text{if } t \bmod w = 0 \text{ or } t \ge 0 \\
-(t \operatorname{div} w) - 1 & \text{otherwise}
-\end{cases}$$
-
-Before stratum evaluation at clock time $\tau$, for every base relation $R$ declaring
-`window(timeCol, w, retainBuckets)`:
-- Compute $b_{\mathrm{now}} = \mathrm{bucket}(\tau, w)$.
-- Evict every tuple $\vec{t} \in R$ with $\vec{t}[\text{timeCol}] = \mathsf{int}(t)$ and
-  $\mathrm{bucket}(t, w) < b_{\mathrm{now}} - \mathrm{retainBuckets}$.
-
-This keeps rate-limiting state strictly $O(\text{active window})$ rather than $O(\text{all history})$.
-
-### 6.2 Stratum Fixpoint Evaluation
-
-Given initial relations $M_0$ (base facts + imported cuts + domain view cuts, after bucket GC),
-evaluate strata $s = 0, 1, \dots, s_{\max}$ sequentially:
-
-$$M_{s+1} = \mathrm{lfp}\bigl(T_s,\; M_s\bigr)$$
-
-where $T_s$ is the immediate consequence operator of stratum $s$'s rules, computed via **semi-naive
-evaluation** until $\Delta = \emptyset$. Every evaluator runs this one algorithm
-(`evaluateStratum` in `reference.ts`):
-
-1. **Pass 0.** Every rule fires once against $\mathrm{total}$; its new head tuples form $\Delta$
-   and are merged into $\mathrm{total}$ after the pass. A recursive stratum also seeds $\Delta$
-   with the asserted facts (program and input facts) of its relations.
-2. **Rounds.** While $\Delta \neq \emptyset$, every rule fires once per positive atom $k$ (in body
-   order) whose relation belongs to the stratum and has a non-empty $\Delta$: atom $k$ reads
-   $\Delta_k$, atoms before it read $\mathrm{prev} = \mathrm{total} \setminus \Delta$ (the delta's
-   tuples are skipped, never copied out) and atoms after it read $\mathrm{total}$. Atom $k$ joins
-   first when all its arguments are variables, wildcards or literals; otherwise the body keeps its
-   order. The round's new tuples are merged after it and become the next $\Delta$.
-3. **Bodies.** Positive atoms join first in body order, then the other literals as their variables
-   become bound (aggregates and scoped `rank` last). A body with a positive atom whose relation
-   (its $\Delta$ for atom $k$) is empty yields nothing and runs no literal.
-4. **Atom matching.** Under a binding, an atom's *ground* positions are the arguments that evaluate
-   to a value (a wildcard never does). A fully ground atom is one membership lookup. Otherwise the
-   ground positions select one bucket of a hash index on those columns of the relation (built on
-   first use, maintained on every insertion; with no ground position, the whole relation), visited
-   in canonical tuple order ($\prec$), and only the open positions are pattern-matched.
-
-So a join probes its partner relation per binding instead of scanning it, and a delegation chain of
-$|E|$ edges deriving $|\mathit{can}|$ tuples costs $O(|E| + |\mathit{can}|)$ steps.
-
-Termination is guaranteed because:
-- Base, imported, and view domains are finite.
-- Arithmetic/expressions only execute in well-founded order; standard rules without unbounded
-  value-creating recursion terminate in finitely many steps, and `FuelMeter` strictly bounds all
-  executions.
-
-### 6.3 Negation, Aggregates, and Ordered `rank`
-
-- **Stratified Negation (`not A`):** Under substitution $\sigma$, `not A` holds iff no tuple in
-  $M[A]$ matches $\sigma(A)$.
-- **Stratified Aggregates (`agg(Target : Body)`):** Under outer substitution $\sigma$, let $S_\sigma$
-  be the set of all distinct bindings extending $\sigma$ that satisfy `Body`:
-  - `count(e_1, ..., e_k : Body)`: returns $\mathsf{int}(|\{ (\llbracket e_1 \rrbracket_\theta, \dots, \llbracket e_k \rrbracket_\theta) \mid \theta \in S_\sigma \}|)$. Empty $S_\sigma \implies \mathsf{int}(0)$.
-  - `sum(e : Body)`: sums $\llbracket e \rrbracket_\theta$ over all distinct $\theta \in S_\sigma$. Empty $S_\sigma \implies \mathsf{int}(0)$.
-  - `min(e : Body)` / `max(e : Body)`: extreme value under $<_{\mathrm{ord}}$ over $S_\sigma$. Empty $S_\sigma \implies \bot$ (no match).
-- **Ordered `rank(Key, OrderExpr, RankVar)`:**
-  - Evaluate all pre-rank body literals (not referencing `RankVar`) to obtain deduplicated candidate
-    bindings $C$.
-  - Partition $C$ by $\llbracket \text{Key} \rrbracket_\theta$.
-  - Within each partition, sort candidates deterministically by
-    $(\llbracket \text{OrderExpr} \rrbracket_\theta,\; \mathrm{canonicalKey}(\theta))$: the order value
-    under $\prec$, then $\mathrm{canonicalKey}(\theta)$, the bytes of
-    $\mathrm{enc}((\mathsf{string}(x_1), \theta(x_1), \dots, \mathsf{string}(x_n), \theta(x_n)))$ over the
-    variables bound in $\theta$ sorted by name, compared lexicographically as unsigned bytes. (So ties
-    follow canonical CBOR order — shorter strings first, non-negative before negative integers — not $\prec$.)
-  - Assign 1-based `int` ranks $1, 2, \dots, |P|$ to `RankVar`, then filter with post-rank literals
-    (e.g. `Rank <= MaxUses`).
-
-### 6.4 Builtin Hooks
-
-- `attests(Issuer, Payload, ...)`: verifies external attestation via hook $H.\mathrm{attests}$.
-- `derives(Drv, Output)`: verifies memoized derivation match via hook $H.\mathrm{derives}$.
-- `field(Rec, Key, Val)`: unifies `Val` with $\mathsf{field}(\text{Rec}, \text{Key})$.
-- `suite_check(SuiteHash, ...)`: dispatches pinned crypto-suite verification (e.g. group-key commit /
-  exclusion checks) to $H.\mathrm{suiteCheck}$.
-- `predicate(ProgHash, In..., Out?)`: invokes pinned pure predicate program via $H.\mathrm{predicate}$
-  and taints the result with `usedPredicateProgram = true`.
-
-### 6.5 Biscuit Checks
-
-Evaluated against final materialized state $M$:
-- `check if B`: passes iff $\exists \theta$ satisfying $B$.
-- `reject if B`: passes iff $\neg \exists \theta$ satisfying $B$.
-- `check all B`: let $B = B_{\text{pos}} \cup B_{\text{cond}}$; passes iff for every $\theta$
-  satisfying positive atoms $B_{\text{pos}}$, $\theta$ satisfies all remaining constraints $B_{\text{cond}}$.
-
----
-
-## 7. Logical `UsageVector` Metering
-
-Every evaluator tracks the fixed deterministic `UsageVector` ([ARCHITECTURE.md](ARCHITECTURE.md)):
-
-```text
-UsageVector = { wasmOps, jsTicks, sqlSteps, pageReads, pageWrites, casBytes, bytesHashed, sigVerifies }
-```
-
-Given an integer `CostSchedule` $W$:
-$$\mathrm{totalFuel}(U, W) = \sum_{k} U_k \cdot W_k$$
-
-Logical charges in the Reference Interpreter, over the algorithm of §6.2:
-- Expression evaluation / pattern match step: `jsTicks += 1` (including evaluating each
-  non-wildcard atom argument to find the ground positions)
-- Atom probe (one per atom and binding; one for a body cut short by an empty relation):
-  `pageReads += 1`
-- Candidate tuple: `sqlSteps += 1` per tuple of the probed index bucket (the whole relation when no
-  position is ground; tuples of `total` skipped as members of $\Delta$ count too), exactly 1 for a
-  fully ground atom over a non-empty relation, and 0 for an empty relation. A negated atom probes
-  the same way and counts its whole bucket; every aggregate row and rule-level `rank` entry also
-  costs `sqlSteps += 1`
-- New canonical tuple materialized: `pageWrites += 1`, `casBytes += |enc(tuple)|`
-- Cryptographic hash (`hash(...)`): `bytesHashed += |enc(value)|`
-- Hook verification (`attests`, `derives`, `suite_check`): `sigVerifies += 1`
-- External predicate program (`predicate`): `wasmOps += 10`
-
-Whenever $\mathrm{totalFuel}(U, W) > \mathrm{maxFuel}$, evaluation aborts immediately with
-`FuelExhaustedError` carrying the exact $(U, \mathrm{totalFuel}, \mathrm{maxFuel})$.
-
-**Normative counter.** The `UsageVector` of evaluating $(P, F)$ is the one the Reference Interpreter
-charges for a from-scratch evaluation (input loading, every stratum through `evaluateStratum`, then
-checks through `evaluateChecks`); since `totalFuel` only grows, "aborts at the same boundary" means
-"aborts iff this total exceeds `maxFuel`".
-
-- `IncrementalDatalogViews` evaluates every literal, recomputed stratum and check with the reference's
-  own functions. Its first apply (a from-scratch materialization) runs whole strata and charges
-  exactly the normative `UsageVector`, so it exhausts at exactly the same `maxFuel`. Later applies
-  maintain each stratum per strongly connected component of its rules, in dependency order (DRed
-  for components of Horn / stratified-negation rules, recomputation for components with aggregates,
-  `rank` or hook builtins, each only when its inputs changed), and charge the work they perform
-  under the same schedule; `maxFuel` bounds that step, and an exhausted (or otherwise failing) apply
-  is rolled back atomically.
-
----
-
-## 8. On-Demand Top-Down Provenance Proof Search
-
-Materialized relations store **pure canonical tuple sets only** — zero provenance columns enter
-`authorityRoot`. Given a query `prove(R, t)` with $t \in M[R]$:
-
-1. **Base case:** If $(R, t)$ is a base, imported, or view fact, return a leaf node with fact-set
-   size 1 and depth 0.
-2. **Recursive case:** Guard against cycles with a `visiting` set of active `(R, enc(t))` goals.
-   For every rule $r$ with head $R$ and every ground body substitution $\sigma$ in $M$ yielding $t$:
-   - Recursively prove each positive body atom (and aggregate/rank witness tuples).
-   - For each negated atom `not Q(args)`, emit a `NegatedAtomObligation` carrying $Q$'s `proof_key`
-     mode (`hash-keyed` with `H(domain_sep || enc(key))`, or `order-keyed` with `enc(key)`).
-   - Record every verified hook invocation (`attests`, `derives`, `suite_check`, `predicate`).
-3. **Minimal deterministic selection:** Among all acyclic derivation trees found for $(R, t)$,
-   select the unique minimum by lexicographic key:
-   $$(|\text{distinct supporting base facts}|,\; \text{tree depth},\; \mathrm{sorted}(\text{base fact keys}))$$
-
-The `can(principal, action, resource)` query returns:
-`{ allowed, principal, action, resource, enforcement, provenance, usedPredicateProgram }`.
-
----
-
-## 9. Standard Rule Sets
-
-One program runs in production. It is validated against this specification, passes
-stratification and passes strict `enforceIngressProfile: true` classification: the standard
-authority rule set, `STANDARD_AUTHORITY_RULES` (`packages/datalog/src/standard-authority.ts`, ref
-`STANDARD_AUTHORITY_RULES_REF`). It derives `subject_cap(Subject, Cap, Target, Until)` from
-grants, roles, group membership and accounts; the evaluator in `@chronolog/authority` answers
-`can`, `holders` and dominance over it. A page may bind its own rule set (`authority_rules`),
-analyzed by the same stratifier with the boundedness check (`UNBOUNDED_RECURSION`). The
-authority model, with every capability and guard, is `docs/AUTHORITY_MODEL.md`.
+- [`datalog.test.ts`](../packages/datalog/src/datalog.test.ts): the language, every refusal, layers and circles, and that the work of a change goes by the change.
+- [`datalog-incremental-differential.test.ts`](../packages/verify/src/datalog-incremental-differential.test.ts): random programs with random changes, after each of which the engine has exactly the rows of `evaluateReference`.
+- [`authority-incremental.property.test.ts`](../packages/verify/src/authority-incremental.property.test.ts): the same for the rights of a log.
+- `npx tsx bench/datalog.bench.ts`: what rights and tables cost.

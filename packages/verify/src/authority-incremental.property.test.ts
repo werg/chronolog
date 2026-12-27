@@ -2,13 +2,13 @@
  * Layer 3: page-log authority (`evaluateAuthority`) is maintained incrementally: per strongly
  * connected component of the admission rules, DRed for the Horn parts, from a raw-value diff of the
  * registers. After every random admission, revocation, grant change and account grant, every relation
- * must equal a from-scratch `evaluateProgram` over the same base facts. The rules read who shares a
+ * must equal `evaluateReference` over the same base facts. The rules read who shares a
  * set of grants, never who the members are, so letting one more in charges them nothing.
  */
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { evaluateProgram, tupleKeyHex } from '@chronolog/datalog'
+import { evaluateReference, tupleKey } from '@chronolog/datalog'
 import {
   genesisSigners,
   STANDARD_AUTHORITY_RULES_REF,
@@ -118,9 +118,9 @@ describe('page-log authority: incremental evaluation', () => {
           }
           const incremental = evaluateAuthority(log.genesis, log.regs())
           const input = authorityEvaluationInput(log.genesis, log.regs())
-          const oracle = evaluateProgram(input.program, { facts: input.facts })
-          for (const rel of new Set([...oracle.relationNames(), ...incremental.relationNames()])) {
-            expect(incremental.query(rel).map(tupleKeyHex), rel).toEqual(oracle.query(rel).map(tupleKeyHex))
+          const oracle = evaluateReference(input.program, input.facts)
+          for (const rel of new Set([...oracle.keys(), ...incremental.relationNames()])) {
+            expect(incremental.query(rel).map(tupleKey).sort(), rel).toEqual([...oracle.get(rel)?.keys() ?? []].sort())
           }
         }
       }),
@@ -137,7 +137,7 @@ describe('page-log authority: incremental evaluation', () => {
         expect(log.submit(batch).ok).toBe(true)
       }
       return [log.submit(admitAs(deviceHex(`fuel:${members}:new`), 'writer')), log.submit([{ relation: 'grant', subject: 'grp:crew', role: 'writer', target: 'page' }])]
-        .map(res => { expect(res.ok).toBe(true); return res.ok ? res.evaluation.totalFuel : -1 })
+        .map(res => { expect(res.ok).toBe(true); return res.ok ? res.evaluation.work : -1 })
     }
     const small = fuel(10)
     // Somebody's own role is read where it stands: only a role given to a set of people is a row of the rules

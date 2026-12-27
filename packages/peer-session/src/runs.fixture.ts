@@ -94,13 +94,13 @@ export default {
 
 /**
  * A private domain with a repository and programs that write files into it. `drive`: also with a drive, and a process that stays (`EDITOR`). `more`: other
- * topics of its own, for the test to bind. `open`: the domain is public. `maxFuel`: the most instructions a run may take. `beside`: topics of a public domain `open` beside it.
+ * topics of its own, for the test to bind. `open`: the domain is public. `maxFuel`: the most instructions a run may take. `beside`: public topics beside it, each a domain of its own.
  */
 export async function page(derive: OpenLogApplicationOptions['derive'], programs: readonly Uint8Array[] = [writes('/src/new', 'a new file')], drive = false, { more = [], beside = [], open: isPublic = false, maxFuel = 50_000_000 }: { readonly more?: readonly string[]; readonly beside?: readonly string[]; readonly open?: boolean; readonly maxFuel?: number } = {}) {
   const clock = { t: Date.now() }, host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t }), owner = createLogIdentity(), member = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { quietMs: 50, intervalMs: 0 }),
-    domains: [{ domain: 'os', ...(isPublic ? {} : { privacy: { content: { group: GROUP } } }), isDefaultDomain: true, topics: ['source', 'tool', ...drive ? ['vfs', 'proc', 'db'] : [], ...more] }, ...beside.length > 0 ? [{ domain: 'open', topics: beside }] : []], initialGroups: [groupEpoch(GROUP, KEYS[0]!)],
+    settings: { ...isPublic ? {} : { '/': { readers: { group: GROUP } } }, ...Object.fromEntries(beside.map(name => [name, { readers: 'public' as const }])) }, initialGroups: [groupEpoch(GROUP, KEYS[0]!)],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', accountId: 'member' })
   const open = async (identity: LogPrincipalIdentity, epochs = 1, own = derive, checkpoints: OpenLogApplicationOptions['checkpoints'] = {}, from: OpenLogApplicationOptions['host'] = host) => {
@@ -115,14 +115,14 @@ export async function page(derive: OpenLogApplicationOptions['derive'], programs
   const descriptors: string[] = []
   for (const bytes of programs) descriptors.push(await describe(casRef((await putBlobDag(a.cas, bytes, 'public')).hash)))
   const module = casRef(await a.cas.put(utf8(REDUCER), [], 'public'))
-  const bind = async (topic: string, of: string, more: object) => { expect(await a.session.bindTopic({ domain: 'os', topic, module: std[`chronolog/${of}`]!, imports: std, ...more })).toMatchObject({ ok: true }) }
+  const bind = async (topic: string, of: string, more: object) => { expect(await a.session.bindTopic({ topic, module: std[`chronolog/${of}`]!, imports: std, ...more })).toMatchObject({ ok: true }) }
   await bind('source', 'source', { exportName: 'sourceRepo', config: { takesFrom: ['tool', ...drive ? ['proc'] : [], ...more] } })
   if (drive) {
     await bind('vfs', 'vfs', { config: { takesFrom: ['tool'] } })
     await bind('db', 'sql', { config: { takesFrom: ['proc'] } })
     await bind('proc', 'proc-tree', { config: { derive: { descriptors: [await describe(await putWasmContinuationProgram(a.cas, await compileWasmContinuation(EDITOR, { ...limits, allowWasi: true }), 'public'))] } } })
   }
-  expect(await a.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { drive, derive: { descriptors } } })).toMatchObject({ ok: true })
+  expect(await a.session.bindTopic({ topic: 'tool', module, config: { drive, derive: { descriptors } } })).toMatchObject({ ok: true })
   await a.sync()
   const run = async (app: LogApplicationSession, input: { readonly commit?: boolean; readonly program?: number } = {}) => {
     clock.t += 1_000

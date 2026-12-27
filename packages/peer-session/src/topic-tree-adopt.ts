@@ -43,8 +43,8 @@ export async function followBindings(engine: DomainFoldEngine, binding: BindRegi
 async function takeOver(engine: DomainFoldEngine, step: BindRegister, next: BatchBinding, held: BatchBinding | undefined, beginnings: readonly BindRegister[]): Promise<string | null> {
   const trees = held === undefined ? [] : (await engine.batchTopics()).filter(([topic]) => engine.programAt(topic) === held.hash)
   // One that never began, since it can't run or doesn't take what it was to begin with, leaves nothing to go on from
-  if (held === undefined || trees.length === 0 && (await Promise.all(beginnings.map(b => held.first(b.initialState, b.sinceMs)))).every(first => 'refused' in first)) {
-    const first = await next.first(step.initialState, step.sinceMs)
+  if (held === undefined || trees.length === 0 && (await Promise.all(beginnings.map(b => held.first(b)))).every(first => 'refused' in first)) {
+    const first = await next.first(step)
     engine.bindBatch(step.topics, next.hash, 'refused' in first ? [] : first.map(([topic, state]) => [topic, new TopicTree(state)] as const))
     return null
   }

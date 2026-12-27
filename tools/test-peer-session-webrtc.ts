@@ -132,7 +132,7 @@ try {
   const owner = createLogIdentity(), key = generateEpochKey(), group = 'c3'.repeat(32)
   const genesis = await createLog(service.service, {
     creator: owner,
-    domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['messages'] }],
+    settings: { '/': { readers: { group } } },
     // The group's keys go to whoever reads the page: here the owner and the browser
     initialAuthority: admitAs(browserKey, 'writer'),
     initialGroups: [groupEpoch(group, key)],
@@ -188,19 +188,19 @@ try {
   const first = await connect()
   assert(signalSockets.stats.relayed > 0)
   const original = await publish('first', 'first connection')
-  await waitFor(async () => owned.session.knownFact('app', original) !== undefined, 'first encrypted fact')
+  await waitFor(async () => owned.session.knownFact('/', original) !== undefined, 'first encrypted fact')
   passed('worker-native-authenticated-webrtc')
 
   phase = 'authenticated-reconnect'
   await call('reopen')
   await waitFor(async () => first.signal.aborted, 'first connection retires')
   const saved = await publish('offline-original', 'saved without a route')
-  assert(owned.session.knownFact('app', saved) === undefined)
+  assert(owned.session.knownFact('/', saved) === undefined)
   const began = performance.now()
   await connect()
   const reconnectElapsedMs = performance.now() - began
   assert.equal(await publish('offline-original', 'saved without a route'), saved)
-  await waitFor(async () => owned.session.knownFact('app', saved) !== undefined, 'reconnected fact exchange')
+  await waitFor(async () => owned.session.knownFact('/', saved) !== undefined, 'reconnected fact exchange')
   passed('immutable-original-operation-survives-rtc-reconnect')
 
   phase = 'host-offline-data-plane'

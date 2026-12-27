@@ -32,7 +32,7 @@ export default {
 };`
 
 const bindings = async (cas: ContentAddressedStore, partition: CasPartition) => ({
-  domain: 'os', topic: 'box', module: casRef(await cas.put(utf8(BOX), [], partition)),
+  topic: 'box', module: casRef(await cas.put(utf8(BOX), [], partition)),
   config: { derive: { descriptors: [await putWasiProcV3Descriptor(cas, {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, TOOL, partition)).hash), maxMemoryBytes: 16 << 20, maxFuel: 400_000_000,
   }, partition)] } },
@@ -93,7 +93,7 @@ it.each([['the writes', false], ['a checkpoint', true]])('a device that is let i
   await p.rotate(2, p.a, app)
   await say(p, app, { args: ['tool', 'echo', 'after the change'] })
   await p.settle(p.a, app)
-  if (checkpoint) expect(await app.publishCheckpoint('os')).not.toBeNull()
+  if (checkpoint) expect(await app.publishCheckpoint('/')).not.toBeNull()
   const later = await p.join(2)
   await caught(later)
   expect(await say(p, later, RUN)).toMatchObject({ outcome: 'accepted' })
@@ -165,7 +165,7 @@ it('is refused at once where it would have to go out openly, or isn\'t here, and
     await expect(open.app.submit(way)).rejects.toThrow(reason)
     await expect(open.app.simulate(way)).rejects.toThrow(reason)
   }
-  await expect(open.app.session.bindTopic({ domain: 'os', topic: 'box', module: made.ref })).rejects.toThrow(reason)
+  await expect(open.app.session.bindTopic({ topic: 'box', module: made.ref })).rejects.toThrow(reason)
   expect(open.app.session.pendingCount).toBe(0)
   expect(open.app.session.ownChanges()).toEqual(before)
   expect(await box(open.app)).toBeNull()
@@ -175,7 +175,7 @@ it('is refused at once where it would have to go out openly, or isn\'t here, and
     await expect(p.app.submit({ updates: [{ topic: 'box', input: { args: ['tool', 'echo'] } }], content: [root] })).rejects.toThrow(`CONTENT_MISSING:${away}`)
   }
   await expect(p.app.simulate({ updates: [{ topic: 'box', input: { args: ['tool', 'echo'] } }], content: [away] })).rejects.toThrow(`CONTENT_MISSING:${away}`)
-  await expect(p.app.session.bindTopic({ domain: 'os', topic: 'box', module: casRef(away) })).rejects.toThrow(`CONTENT_MISSING:${away}`)
+  await expect(p.app.session.bindTopic({ topic: 'box', module: casRef(away) })).rejects.toThrow(`CONTENT_MISSING:${away}`)
   expect(p.app.session.pendingCount).toBe(0)
   expect(p.heard([away, partly])).toEqual([])
 })
@@ -236,7 +236,7 @@ it.each(['public', 'private'])('public content that names private content is ref
   const input = { args: ['tool', 'echo', 'one'] }, reason = new RegExp(`^CONTENT_UNAVAILABLE:${leaf}: .* and public content names it$`, 'u'), before = app.session.ownChanges()
   for (const root of [top, middle]) await expect(app.submit({ updates: [{ topic: 'box', input }], content: [root] })).rejects.toThrow(reason)
   if (label === 'public') await expect(app.simulate({ updates: [{ topic: 'box', input }], content: [top] })).rejects.toThrow(reason)
-  await expect(app.session.bindTopic({ domain: 'os', topic: 'box', module: casRef(top) })).rejects.toThrow(reason)
+  await expect(app.session.bindTopic({ topic: 'box', module: casRef(top) })).rejects.toThrow(reason)
   expect(app.session.pendingCount).toBe(0)
   expect(app.session.ownChanges()).toEqual(before)
   expect(p.heard([top, middle, leaf], SECRET)).toEqual([])
@@ -314,8 +314,8 @@ it('a checkpoint names the copies of a private program, and a new device gets th
   await app.sync()
   expect(await say(p, app, { args: ['tool', 'echo', SECRET] })).toMatchObject({ outcome: 'accepted' })
   await p.settle(p.a, app)
-  expect(await app.publishCheckpoint('os')).toHaveLength(1)
-  const { programs = [], first = [] } = (await service.getLatestCheckpoint(p.genesis.logId, 'os', app.session.reader('os')))!.bundle!
+  expect(await app.publishCheckpoint('/')).toHaveLength(1)
+  const { programs = [], first = [] } = (await service.getLatestCheckpoint(p.genesis.logId, '/', app.session.reader('/')))!.bundle!
   // What the binding says to anybody is the copies' names, and those stand here too
   const { module, config } = [...app.session.authority!.bindings(Number.MAX_SAFE_INTEGER).values()].find(b => b.topics.includes('box'))!
   const bound = new Set(JSON.stringify([module, config]).match(/[0-9a-f]{64}/gu)), copies = programs.filter(hash => bound.has(hash))
@@ -324,7 +324,7 @@ it('a checkpoint names the copies of a private program, and a new device gets th
   expect([...programs, ...first].filter(hash => all.includes(hash))).toEqual([])
   const boot = vi.spyOn(service, 'boot'), content = vi.spyOn(service, 'getContent'), later = await p.join()
   await caught(later)
-  expect(later.session.checkpointBaseOf('os')).toBeDefined()
+  expect(later.session.checkpointBaseOf('/')).toBeDefined()
   expect(await box(later)).toMatchObject({ out: `${SECRET}\n` })
   const came = (await Promise.all(boot.mock.results.map(({ value }) => value as ReturnType<typeof service.boot>))).flatMap(answer => answer.content.map(node => node.hash))
   expect(came).toEqual(expect.arrayContaining([...programs, ...first]))
@@ -353,7 +353,7 @@ it('a package of many files goes out and comes in with a few requests', async ()
   await caught(member)
   expect(await box(member)).toMatchObject({ tool: made.ref })
   expect(count()).toBeLessThanOrEqual(16)
-  expect(await app.publishCheckpoint('os')).not.toBeNull()
+  expect(await app.publishCheckpoint('/')).not.toBeNull()
   const other = await p.open(p.member, 1, EXECUTE, {}, host)
   await caught(other)
   count()

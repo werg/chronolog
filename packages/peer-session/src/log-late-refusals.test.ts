@@ -25,14 +25,13 @@ async function notesLog(clock?: { t: number }) {
     finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }),
     creator: owner,
     ...(clock !== undefined ? { createdAtMs: clock.t } : {}),
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, ...time })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, ...time })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NOTES), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
   const store = new MemoryBytesStore()
   const open = (s = store) => LogApplicationSession.open({ genesis, identity: owner, host, store: s, syncIntervalMs: 0, ...time })
   const a = await open()
@@ -93,7 +92,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     const listed = await a.refusals()
     expect(listed).toHaveLength(1)
     expect(listed[0]).toMatchObject({
-      operationId: 'note.three', opId: stale.id, domain: 'notes', code: 'ASSUMPTION_FAILED:notes', late: true, rebased: [],
+      operationId: 'note.three', opId: stale.id, domain: '/', code: 'ASSUMPTION_FAILED:notes', late: true, rebased: [],
       updates: [{ topic: 'notes', command: 'update', input: 'three' }],
     })
     expect(seen.map(r => [r.operationId, r.late])).toEqual([['note.three', true]])
@@ -158,8 +157,8 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     await back.recheckOwnWrites()
     // The later one is in; the early one would now come after it
     expect(await b.query('notes', null)).toEqual(['first', 'theirs', 'later'])
-    expect(back.session.factStatus('notes', later.id)).toBe('final')
-    const named = [{ opId: early.id, domain: 'notes', code: 'late', final: true, updates: [{ topic: 'notes', command: 'add', input: 'early' }] }]
+    expect(back.session.factStatus('/', later.id)).toBe('final')
+    const named = [{ opId: early.id, domain: '/', code: 'late', final: true, updates: [{ topic: 'notes', command: 'add', input: 'early' }] }]
     expect(await back.refusals()).toMatchObject(named)
     expect(seen.map(r => [r.opId, r.code])).toEqual([[early.id, 'late']])
     expect(await ended).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
@@ -206,7 +205,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     expect(inspected.revisions).toEqual([{ factId: stale.id, code: 'ASSUMPTION_FAILED:notes' }])
     expect(inspected.opId).not.toBe(stale.id)
     // The same request: signed under the same command id, so programs see one operation
-    const requests = [stale.id, inspected.opId].map(id => a.session.knownFact('notes', id)?.request)
+    const requests = [stale.id, inspected.opId].map(id => a.session.knownFact('/', id)?.request)
     expect(requests[1]).toEqual({ id: 'input.three', ends: expect.any(Number) as number })
     expect(requests[0]).toEqual(requests[1])
     expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })

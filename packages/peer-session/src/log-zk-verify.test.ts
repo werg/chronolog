@@ -58,42 +58,42 @@ describe('verifying a process proof inside a reducer', () => {
       }, 'public')
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['shell', 'forged'] }] })
+      const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner' })
       const replica = (who: string) => new LogSession({
-        logId: genesis.logId, identity: who === 'owner' ? owner : createLogIdentity(), host, domains: genesis.domains,
+        logId: genesis.logId, identity: who === 'owner' ? owner : createLogIdentity(), host, genesis,
         modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } },
       })
       const writer = replica('owner')
       await writer.bootFromHost()
       for (const topic of ['shell', 'forged']) {
-        expect((await writer.bindTopic({ domain: 'os', topic, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+        expect((await writer.bindTopic({ topic, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       }
       expect(chunk.asked, 'nothing loads it before a run asks').toBe(0)
 
       // It can't be loaded: nothing is decided, and the fold goes on by itself once it can
       chunk.reachable = false
-      const written = writer.authorCommand({ domain: 'os', topic: 'shell', command: 'verify', input: { treeRoot: good } }).catch(() => undefined)
+      const written = writer.authorCommand({ topic: 'shell', command: 'verify', input: { treeRoot: good } }).catch(() => undefined)
       await vi.waitFor(() => { expect(chunk.asked).toBeGreaterThan(0) }, 60_000)
       await written
-      expect(await writer.query('os', 'shell', null)).toBeNull()
-      expect(writer.interruptedFolds.get('os')).toMatchObject({ reason: 'host-fault' })
-      expect(writer.interruptedFolds.get('os')?.message).toContain('the verifier of process proofs did not load')
+      expect(await writer.query('shell', null)).toBeNull()
+      expect(writer.interruptedFolds.get('/')).toMatchObject({ reason: 'host-fault' })
+      expect(writer.interruptedFolds.get('/')?.message).toContain('the verifier of process proofs did not load')
       chunk.reachable = true
-      await vi.waitFor(async () => { expect(await writer.query('os', 'shell', null)).toMatchObject({ exitCode: 0 }) }, { timeout: 60_000, interval: 200 })
-      const verdict = await writer.query('os', 'shell', null) as { stdout: string }
+      await vi.waitFor(async () => { expect(await writer.query('shell', null)).toMatchObject({ exitCode: 0 }) }, { timeout: 60_000, interval: 200 })
+      const verdict = await writer.query('shell', null) as { stdout: string }
       expect(verdict.stdout).toMatch(/^verified [0-9a-f]{64}\n/u)
 
-      const refused = await writer.authorCommand({ domain: 'os', topic: 'forged', command: 'verify', input: { treeRoot: bad } })
+      const refused = await writer.authorCommand({ topic: 'forged', command: 'verify', input: { treeRoot: bad } })
       expect(refused.provisionalOutcome?.status).toBe('accepted')
-      const no = await writer.query('os', 'forged', null)
+      const no = await writer.query('forged', null)
       expect(no).toMatchObject({ exitCode: 1, stderr: 'zk: receipt does not verify\n' })
       await writer.syncWithHost()
 
       const other = replica('reader')
       await other.bootFromHost()
       expect(other.interruptedFolds.size).toBe(0)
-      expect(await other.query('os', 'shell', null)).toEqual(verdict)
-      expect(await other.query('os', 'forged', null)).toEqual(no)
+      expect(await other.query('shell', null)).toEqual(verdict)
+      expect(await other.query('forged', null)).toEqual(no)
     } finally { sandbox.dispose() }
   }, 300_000)
 })

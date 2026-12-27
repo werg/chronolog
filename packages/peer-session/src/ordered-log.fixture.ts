@@ -25,19 +25,19 @@ export async function orderedLog(authority: (keys: Keys) => SettlementPolicy) {
   const [owner, writer, orderer, next, second] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const { genesis, entries: facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: clock.t, finality: authority({ orderer: orderer.publicKeyHex, owner: owner.publicKeyHex, second: second.publicKeyHex }),
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(orderer).publicKeyHex, BATCHES) }],
+    settings: { '/': { order: sequencerPolicy(orderingKeyOf(orderer).publicKeyHex, BATCHES) } },
     initialAuthority: [writer, orderer, next, second].flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })
   const settings = (identity: ReturnType<typeof createLogIdentity>, options: Partial<LogSessionOptions> = {}): LogSessionOptions => ({
-    logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), domains: genesis.domains, programs: [LIST],
-    initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }], now: () => clock.t, gatherMs: 0, ...options,
+    logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), programs: [LIST],
+    initialBindings: [{ topic: 'list', programHash: LIST.hash, initialState: [] }], now: () => clock.t, gatherMs: 0, ...options,
   })
   const open = (...of: Parameters<typeof settings>) => new LogSession(settings(...of))
   /** A device that comes back to its own store. */
   const reopen = (...of: Parameters<typeof settings>) => LogSession.open(settings(...of))
   const [a, w, q, n, s2] = [open(owner), open(writer), open(orderer), open(next), open(second)]
   await give(a, AUTHORITY_DOMAIN, facts)
-  const write = async (s: LogSession, text: string) => (await s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: text })).factId
+  const write = async (s: LogSession, text: string) => (await s.authorCommand({ topic: 'list', command: 'add', input: text })).factId
   clock.t += 10
   const gossip = async (...on: LogSession[]) => { for (const [i, x] of on.entries()) for (const y of on.slice(i + 1)) await reconcilePeerSessions(x, y) }
   const settle = async (...on: LogSession[]) => {
@@ -53,12 +53,12 @@ export async function orderedLog(authority: (keys: Keys) => SettlementPolicy) {
   /** The owner's device and passkey name `next` for the batches, and with `closes` for the authority. */
   const replace = async (closes: boolean) => {
     clock.t += 10
-    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(next).publicKeyHex, BATCHES)) }, clock.t,
-      closes ? [{ relation: 'domain_finality', domain: AUTHORITY_DOMAIN, verifier: anchorBinding(notaryPolicy(next.publicKeyHex, TIMES)) }] : [])
+    await nameOrderers(a, { '/': finalityBinding(sequencerPolicy(orderingKeyOf(next).publicKeyHex, BATCHES)) }, clock.t,
+      closes ? [{ relation: 'settings', topic: AUTHORITY_DOMAIN, order: anchorBinding(notaryPolicy(next.publicKeyHex, TIMES)) }] : [])
   }
   return { clock, facts, open, reopen, ids: { owner, writer, orderer, next, second }, a, w, q, n, s2, write, gossip, settle, replace }
 }
 
 
 /** The texts that are final at `s`, in their order. */
-export const finalTexts = (s: LogSession): unknown[] => s.finalCommands('notes', { limit: 100 }).map(c => (c.parts[0] as { input: unknown }).input)
+export const finalTexts = (s: LogSession): unknown[] => s.finalCommands('/', { limit: 100 }).map(c => (c.parts[0] as { input: unknown }).input)

@@ -26,16 +26,27 @@ export function compareAuthored(a: { readonly t: number; readonly id: string }, 
   return a.t - b.t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
 }
 
+/** A change of the rules, and from when on it counts. */
+export interface PlacedChange { readonly entry: LogEntry; readonly t: number }
 /**
- * Fold the authority's entries in authored order (`(time, id)`), each checked against the state
+ * Where changes count that come in this order after all that stands up to `closedMs`: each from its own date, but never before
+ * the rules are open again, and never before one that stands ahead of it (docs/ONE_TREE.md, "Who orders the rules").
+ */
+export function placedAfter(closedMs: number, entries: readonly LogEntry[]): PlacedChange[] {
+  let t = closedMs + 1
+  return entries.map(entry => ({ entry, t: t = Math.max(t, entry.head.at!) }))
+}
+export const inAuthoredOrder = (entries: Iterable<LogEntry>): LogEntry[] => [...entries].sort((a, b) => compareAuthored({ t: a.head.at!, id: a.id }, { t: b.head.at!, id: b.id }))
+
+/**
+ * Fold changes of the rules in their order, each checked against the state
  * before it at its time; rejected ones change nothing. Snapshots are keyed by time
  * (the state after every entry at that millisecond). Their signatures were checked when they were taken.
  */
 /** Internal helper returning the live `AuthorityFoldSession` so `LogAuthorityView.#extend` reuses it. */
 export function foldLogAuthority(
   genesis: DomainLogGenesis,
-  entries: readonly LogEntry[],
-  atTimeMs?: number,
+  rows: readonly PlacedChange[],
   base?: { readonly throughMs: number; readonly registers: AuthorityRegisters },
   check?: AuthorityCheck,
 ) {
@@ -48,12 +59,10 @@ export function foldLogAuthority(
   const snapshots = new Map<number, AuthorityRegisters>()
   if (base) snapshots.set(base.throughMs, registers)
   const seen = new Set<string>()
-  const rows = entries.map(entry => ({ entry, id: entry.id, t: entry.head.at! })).sort(compareAuthored)
-  for (const { entry, id, t } of rows) {
+  for (const { entry, t } of rows) {
     if (base && t <= base.throughMs) continue
-    if (atTimeMs !== undefined && t > atTimeMs) break
-    if (seen.has(id)) continue
-    seen.add(id)
+    if (seen.has(entry.id)) continue
+    seen.add(entry.id)
     latestTimeMs = Math.max(latestTimeMs, t)
     const result = applyAuthorityEntry(rules, registers, placeholder, entry, t, fold, check)
     if (result.ok) registers = result.registers
@@ -62,8 +71,8 @@ export function foldLogAuthority(
   return { registers, evaluation: fold.snapshot(), latestTimeMs, snapshots, fold }
 }
 
-export function evaluateLogAuthority(genesis: DomainLogGenesis, entries: readonly LogEntry[], atTimeMs?: number, check?: AuthorityCheck) {
-  const { registers, evaluation, latestTimeMs, snapshots } = foldLogAuthority(genesis, entries, atTimeMs, undefined, check)
+export function evaluateLogAuthority(genesis: DomainLogGenesis, entries: readonly LogEntry[], check?: AuthorityCheck) {
+  const { registers, evaluation, latestTimeMs, snapshots } = foldLogAuthority(genesis, placedAfter(Number.NEGATIVE_INFINITY, inAuthoredOrder(entries)), undefined, check)
   return { registers, evaluation, latestTimeMs, snapshots }
 }
 

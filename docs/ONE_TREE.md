@@ -1,19 +1,20 @@
 # One tree
 
-A plan, written 2026-12-27. Nothing here is built yet unless it says so. [TOPIC_TREE.md](TOPIC_TREE.md) says what is there today.
+A plan, written 2026-12-27. Step 1 is built, and step 2 but for the order of the rules. [TOPIC_TREE.md](TOPIC_TREE.md) says what is there today.
 
 **There is one kind of thing, a topic.** It has a name, which is its place in the tree, a reducer, a state, settings for what is below it, and topics below it. A log is the topic at the root. Domains, the authority and the page's
 settings are no things of their own any more.
 
 ## What a topic can set for what is below it
 
-| Setting | Says | Today |
+| Setting | Says | |
 | --- | --- | --- |
-| `order` | What is below has a history of its own: who orders and signs it, and when it is final | a domain's `finality` |
-| `readers` | What is below is sealed for a group. It has a history of its own too, since who can't read it can't fold it | `privacy.content` |
-| `limits` | Fuel for a command, what guests may send | `factFuel`, `domain_guest_limits` |
-| `allows` | Which interpreters and verifiers may be used | `uses` |
-| `guards` | Programs that each command below passes before its own reducer sees it | none |
+| `order` | What is below has a history of its own: who orders and signs it, and when it is final | built |
+| `readers` | What is below is sealed for a group. It has a history of its own too, since who can't read it can't fold it | built |
+| `limits` | Fuel for a command, what guests may send | built |
+| `allows` | Which interpreters and verifiers may be used | built |
+| `rulesMs` | How old the rules can be that a branch with an order goes by | built |
+| `guards` | Programs that each command below passes before its own reducer sees it | not yet |
 
 Rights go down the tree already. A setting that is missing is that of the nearest topic above. `limits`, `allows` and `guards` can only become tighter on the way down.
 
@@ -27,36 +28,38 @@ takes that guard away without asking it.
 ## Names
 
 - **A topic has one name, from the root on,** in calls, in programs and in what is stored. Nothing is ever converted.
-- **Everything is found by its name.** `ledger/account/7f…` is in the domain `ledger` because that is the nearest name above it that sets an order. That is one lookup, in the rules alone. There are three today, which don't agree on names that
-  nobody bound.
-- **A name is in one domain,** so nobody can introduce the same one twice. Today two domains can each have it (found by reading, not tested).
+- **Everything is found by its name.** `ledger/account/7f…` is in the domain `ledger` because that is the nearest name above it that sets an order. That is one lookup, in the rules alone (`domainOf`).
+- **A name is in one domain,** so nobody can introduce the same one twice.
 - **A topic can have an order of its own:** a game with its own sequencer is the topic `game/7`, which sets `order`, and with a setting on `game/*` each game has one.
 - **A batch program stands anywhere.** It names topics from its command's bytes alone, so its binding says below which name it stands (`below: 'ledger'`), and its host puts that before the names. The ledger's kernel and its proofs stay as they are.
 - **Stored bytes stay:** `[2, log, domain, by, at]` in an entry's head, `votes/<domain>`, marks, sequences, the keys of states. `authority` and `votes` are names that no topic can have.
 
 ## Who orders the rules
 
-The rules can have only a notary or a committee today, whose votes say up to when nothing more comes in. They get every kind of order that a branch can have: one who orders, several that tolerate failures, or several that tolerate liars.
-`settings.authority.order` takes the same values as any other.
+Built. The rules have a notary or a committee, whose votes say up to when nothing more comes in, or any kind of order that a branch can have: one who orders, several that tolerate failures, or several that tolerate liars.
+`settings.authority.order` takes the same values as any other. Whether voters close the rules or somebody orders them is chosen with the log. Who that is can change at any time.
 
 **A change counts from its position.** That is its own date, but never before the end of the batch below it, and never before a change ahead of it in the chain. So:
 
 - Positions go up along the chain, and every device finds the same ones. What asks for the rules "as of" a time goes on asking that way, whoever orders them.
 - A batch dated T says that no change will ever count from T or earlier. That is what the voters say with a closing.
-- Who is let in needn't wait for the batch. What they write right away counts, since the change counts from its own date. A change that comes too late for that counts a little later. Today it is refused and has to be made again.
+- Who is let in needn't wait for the batch. What they write right away counts, since the change counts from its own date. A change that comes too late for that counts a little later, and with voters it is refused and has to be made again.
+  One older than the window of the order is refused here too.
 - A removal counts from the end of the batch below it at the latest.
+- Who judges the next batch stands in the batches below it, so a device takes them one by one.
 
-**Whoever orders the rules can't keep their own replacement out.** The log's signers replace them by a step, which its keys prove and no batch has to hold. It names the batch it goes on from. What the former orderer adds after that doesn't count,
-and a device that had called it final takes it back and says so, as today where a committee has lost too many voters.
+**Whoever orders the rules can't keep their own replacement out.** The log's signers replace them by a step, which its keys prove and no batch has to hold. It names the batch it goes on from (`goesOn`, [authority model](AUTHORITY_MODEL.md#211-who-signs-for-the-log)) and is judged by the rules as that batch left them.
+What the former orderer adds after that doesn't count. A device that had called it final takes it back at once and says so, in the rules and in the branches that went by it, as where a committee has lost too many voters. The changes themselves
+are not lost: the new orderer's first batch begins with the step and takes them in again. A signer who said yes to such a step takes no more batches of the one it replaces.
 
 **The clock.** Where a right ends or a wait is over, whoever orders makes a batch without a change in it, and also when a branch asks for one. Nothing is made where nobody waits.
 
-[OrderedRules.tla](../specs/tla/OrderedRules.tla) is the model: what a branch called final never changes, whatever the orderer places later.
+[OrderedRules.tla](../specs/tla/OrderedRules.tla) is the model: what a branch called final never changes, whatever the orderer places later, and only such a step takes back what was final. `ordered-rules.ts` is the code, which a page loads only for such a log.
 
 ### When a branch waits for the rules
 
 - **A branch with an order of its own hardly waits,** today already. Each of its batches names the position up to which it goes by the rules. It waits only if a change is on its way that would make one of the waiting entries come out otherwise, and not for long.
-  If the rules stop altogether, it goes on for as long as its window (ten minutes), and then stops, so that nobody orders by rights from long ago. That time becomes a setting, `rulesMs`, apart from the window for late entries. A branch that has to
+  If the rules stop altogether, it goes on for as long as `rulesMs` says (the window of its order where nothing is said, ten minutes), and then stops, so that nobody orders by rights from long ago. A branch that has to
   outlive its root sets it high, and then a removal may reach it that much later.
 - **A branch in its authors' order waits for each closing of the rules.** An entry there is judged by the rules at its date, so somebody has to say that no other change of that date will come. Its own voters can't say it for the rules. If each named
   the rules they know, two majorities could name different ones, and devices would differ in what is final. To agree on one is what an order does. So who wants a branch of this kind to stand alone gives it one who orders, which takes one signature
@@ -65,9 +68,13 @@ and a device that had called it final takes it back and says so, as today where 
 
 ## Domains that begin later
 
-Domains are fixed when a log is made today. One can begin at any time: whoever may introduce topics below a name, and holds `order` there, introduces a topic with these settings. The rules record it, since every device and every signer has to
-know of it before it counts something there. It begins empty and stays where it is. Who orders it and who reads it can change. Whether it has an order of its own can't: what counted once there would otherwise count again elsewhere.
-Whoever wants topics elsewhere begins new ones with the state of the old.
+Built. A domain can begin at any time ([TOPIC_TREE.md](TOPIC_TREE.md#domains-that-begin-later)). The rules record it, since every device and every signer has to know of it before it counts something there. It begins empty and stays where it is.
+Who orders it and who reads it can change. Whether it has an order of its own can't: what counted once there would otherwise count again elsewhere. Whoever wants topics elsewhere begins new ones with the state of the old.
+
+The rules don't see a topic that a command made in a branch, so they can't refuse a name because of one. Beginning a domain waits for nobody all the same. **The position of the setting decides:** from there on the domain above takes nothing at or below that name.
+What it took before counts as it did, on every device, in whatever order things arrive. A topic that was made there just before stays where it is. It can be read, but no longer written to, and whoever wants to go on with it makes a new one in the new domain.
+
+[DomainBegins.tla](../specs/tla/DomainBegins.tla) is the model: no entry counts in two domains, devices with the same entries agree, and only a race leaves a topic behind.
 
 ## Seeing and sending
 
@@ -81,6 +88,8 @@ Two domains of one log and two logs are the same case: topics whose orders are n
 `guards: [{ module, config }]`. A guard is a program with `guard(command, ctx)`. It is told the topic, the command, its input, its author and what the author may do, and says yes, or no with a reason. It changes nothing, so commands below one guard still
 run side by side. It may read topics of its domain, and then a command waits for what the guard read, like for its own reads. It runs on the command's fuel. A guard that has to count (so many a day in all) keeps its count in a topic that the guarded
 command must write to, which puts these commands in one row, and that shows in the setting.
+
+It also sees what is shown with the command, and of each row the log and the domain that it is from. So a guard can say from which domains of its own log a proof is taken here, and refuse the others.
 
 All guards above a topic are put together once, when a rule changes. A topic without any costs one lookup.
 
@@ -96,11 +105,7 @@ step deep: it writes.
 
 ## What goes
 
-- In a genesis: `domains` with their lists of topics, `isDefaultDomain`, `domainRefs`, `authorityFinality`, `signals`, and `privacy.author`, `hostView` and `disclosure`, which nothing reads today. `settings` by topic is what is left.
-- In the authority: `domain_finality`, `domain_privacy`, `domain_uses`, `domain_guest_limits` and the target `domain:<name>`. One relation is left, `settings { topic, … }`, and
-  what needs more voices or has to wait names a setting where it named a relation (`settings.order`), so a change of `order` can still need more than a tighter `limits`.
-- In every call: the `domain`. A call names a topic. What is about a domain (`finality`, `finalState`, checkpoints) takes any name in it.
-- The two extra ways to find a topic's domain, `CROSS_DOMAIN_*` as a set of its own, and the outbox's own form of address.
+- `CROSS_DOMAIN_*` as a set of its own, and the outbox's own form of address.
 - `AUTHORITY_DOMAIN` as a special case wherever the rules are just another domain. What stays special: Chronolog folds them itself, and everything else goes by them.
 - In Chronolog OS `resolveTopicDomain` and each `domain` parameter; in Tendriller the domains it makes of topics and of key groups; in the ledger the domain it declares. Its `domainId` is the name of the topic it stands at.
 
@@ -114,11 +119,11 @@ step deep: it writes.
 
 Each lands on main by itself, with its tests, documents and models, and leaves nothing of the old beside it.
 
-1. **Names.** Settings by topic in the genesis, one lookup, calls without a domain. Everything in Chronolog moves at once.
-2. **Rules.** The relation `settings`, domains that begin later, any order for the rules, and `rulesMs`.
+1. **Names.** Built. Settings by topic in the genesis, one lookup, calls without a domain, and batch programs below a name.
+2. **Rules.** Built. The relation `settings`, `rulesMs`, domains that begin later, and any order for the rules.
 3. **Seeing and sending** by one address.
-4. **Guards,** those before the rules included.
+4. **Guards,** those before the rules included. One has to be able to limit from which domains of the same log a proof is taken, since nothing else says that.
 5. **Asking another topic,** then the ledger's contracts as topics and process trees with an account.
 6. **Chronolog OS, Tendriller and the ledger** follow after steps 1 and 2 with one pin, and take up guards and asking after 4 and 5.
 
-TLA: the models of one domain stay as they are. New are OrderedRules (written, it holds) and one of a domain that begins while others write, and what a device does that hears of its entries before it hears of the setting.
+TLA: the models of one domain stay as they are. New are OrderedRules and DomainBegins, a domain that begins while others write, with devices that hear of its entries before they hear of the setting. Both hold.

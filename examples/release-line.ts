@@ -21,8 +21,8 @@ try {
   await release('1.0.0', notes(''))
 
   // A page that follows it, from the release that is out now
-  const page = await openLog(await newLog(owner, ['notes']), owner), first = (await channel.streamEntries(stream))[0]![1]
-  await page.setSource('desk', { logId: releases.logId, domain: 'release', topics: ['releases'] })
+  const page = await openLog(await newLog(owner), owner), first = (await channel.streamEntries(stream))[0]![1]
+  await page.setSource('desk', { logId: releases.logId, domain: '/', topics: ['releases'] })
   await bind(page, 'notes', notes(''), {
     follows: { source: 'desk', path: ['topic', 'releases', 'streams', stream, 'pkg/notes'], seq: first.seq, stateSchemaVersion: first.stateSchemaVersion ?? null },
   })

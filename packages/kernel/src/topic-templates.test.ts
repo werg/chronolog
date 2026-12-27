@@ -25,7 +25,7 @@ const adds = (hash: string, by: number, instanceCommands?: readonly string[]): D
 })
 
 function engine(): DomainFoldEngine {
-  const e = new DomainFoldEngine({ domain: 'd', label: 'public', topics: ['list'], logId: LOG_ID })
+  const e = new DomainFoldEngine({ domain: 'd', label: 'public', logId: LOG_ID })
   for (const p of [adds(OLD, 1, ['add', 'pay', 'refuse', 'applyFrom']), adds(NEW, 100, ['add']), adds(PLAIN, 1)]) e.registerProgram(p)
   e.bindInitial('list', PLAIN, {})
   e.bindTemplate('account/*', OLD)
@@ -41,8 +41,8 @@ const fold = async (e: DomainFoldEngine, ...facts: LogEntry[]) => (await e.fold(
 
 describe('topics made by their first command', () => {
   it('fit the binding that has as many parts, all but the first `*`', () => {
-    expect(['account/7f', 'totals/7f/2a', 'a/b/c/d'].map(templateOf)).toEqual(['account/*', 'totals/*/*', 'a/*/*/*'])
-    expect(['account', 'account/', '/x', 'account//x', 'account/*', 'account/..', 'account/a b', `account/${'x'.repeat(65)}`, `a/${'x'.repeat(64)}/${'x'.repeat(64)}/${'x'.repeat(64)}`].map(templateOf)).toEqual(Array(9).fill(undefined))
+    expect(['account/7f', 'totals/7f/2a', 'a/b/c/d'].map(topic => templateOf(topic, '/'))).toEqual(['account/*', 'totals/*/*', 'a/*/*/*'])
+    expect(['account', 'account/', '/x', 'account//x', 'account/*', 'account/..', 'account/a b', `account/${'x'.repeat(65)}`, `a/${'x'.repeat(64)}/${'x'.repeat(64)}/${'x'.repeat(64)}`].map(topic => templateOf(topic, '/'))).toEqual(Array(9).fill(undefined))
   })
 
   it('are there from the first accepted command on, at any depth, and only by a command that may make them', async () => {
@@ -52,9 +52,46 @@ describe('topics made by their first command', () => {
     expect(e.getTopicState('account/ada')).toEqual({ n: 2 })
     expect(await fold(e, fact('account/ben', 'names'), fact('account/house', 'add'), fact('account/ada/eur', 'add'), fact('totals/ada', 'add'), fact('account/*', 'add'), fact('other', 'add'))).toEqual([
       'UNAUTHORIZED_DYNAMIC_TOPIC_BIND:account/ben', 'UNAUTHORIZED_DYNAMIC_TOPIC_BIND:account/house',
-      'UNKNOWN_TOPIC_IN_DOMAIN:account/ada/eur', 'UNKNOWN_TOPIC_IN_DOMAIN:totals/ada', 'UNKNOWN_TOPIC_IN_DOMAIN:account/*', 'UNKNOWN_TOPIC_IN_DOMAIN:other',
+      'TOPIC_UNBOUND_AT_TIME:account/ada/eur', 'TOPIC_UNBOUND_AT_TIME:totals/ada', 'TOPIC_UNBOUND_AT_TIME:account/*', 'TOPIC_UNBOUND_AT_TIME:other',
     ])
     expect(e.topics.size).toBe(3)
+  })
+
+  it('fit the template of the domain they are in, and are nowhere in another: before a domain began its names were in the one above, and from there on they are only in it', async () => {
+    // `team/ledger` begins at 5,000
+    const domainOf = (name: string, position: number): string => (position >= 5_000 && `${name}/`.startsWith('team/ledger/') ? 'team/ledger' : '/')
+    const open = (domain: string, ...templates: string[]): DomainFoldEngine => {
+      const e = new DomainFoldEngine({ domain, label: 'public', logId: LOG_ID })
+      e.registerProgram(adds(OLD, 1, ['add', 'applyFrom']))
+      e.registerProgram(adds(NEW, 1))
+      for (const template of templates) e.bindTemplate(template, OLD)
+      return e
+    }
+    const run = async (e: DomainFoldEngine, ...facts: LogEntry[]) => (await e.fold(facts.map(f => ({ entry: f, authority: { ...authority, domainOf }, authorityPosition: f.head.at! })))).map(o => o.reason ?? o.status)
+    const old = open('/', 'team/*/*'), begun = open('team/ledger', 'team/ledger/*')
+    const early = fact('team/ledger/x', 'add', null, {}, 4_999), first = fact('team/ledger/x', 'add', null, {}, 5_000), beside = fact('team/plans/x', 'add', null, {}, 5_001)
+    expect(await run(old, early, first, beside)).toEqual(['accepted', 'TOPIC_IN_DOMAIN:team/ledger/x:team/ledger', 'accepted'])
+    expect(await run(begun, early, first, beside)).toEqual(['TOPIC_IN_DOMAIN:team/ledger/x:/', 'accepted', 'TOPIC_IN_DOMAIN:team/plans/x:/'])
+    // What was made there before stays readable where it was
+    expect([old.getTopicState('team/ledger/x'), begun.getTopicState('team/ledger/x')]).toEqual([{ n: 1 }, { n: 1 }])
+    // Nor does another command reach there
+    const paying = open('/', 'team/*/*')
+    paying.bindInitial('account/ada', NEW, {})
+    expect(await run(paying, fact('account/ada', 'pay', 'team/plans/x', {}, 5_002), fact('account/ada', 'pay', 'team/ledger/x', {}, 5_003))).toEqual(['accepted', 'TOPIC_IN_DOMAIN:team/ledger/x:team/ledger'])
+  })
+
+  it('are refused alike before they are bound, whether a device knows of the later binding or not; one that has not read the rules or lacks the program can not say', async () => {
+    const late = fact('ledger/ada', 'add', null, {}, 500), knows = engine(), other = engine()
+    knows.setBoundSince('ledger/*', 600)
+    knows.setBoundSince('book', 600)
+    expect([await fold(knows, late), await fold(other, late)]).toEqual([['TOPIC_UNBOUND_AT_TIME:ledger/ada'], ['TOPIC_UNBOUND_AT_TIME:ledger/ada']])
+    expect(await fold(knows, fact('book', 'add', null, {}, 501))).toEqual(['TOPIC_UNBOUND_AT_TIME:book'])
+    // Bound by then, without a program here: that is this device's lack and no answer
+    await expect(fold(knows, fact('ledger/ada', 'add', null, {}, 700))).rejects.toThrow('TOPIC_PROGRAM_MISSING:ledger/ada@unbound')
+    await expect(fold(knows, fact('book', 'add', null, {}, 701))).rejects.toThrow('TOPIC_PROGRAM_MISSING:book@unbound')
+    const early = fact('book', 'add', null, {}, 702)
+    await expect(other.fold([{ ...row(early), authority: { ...authority, unread: true } }])).rejects.toThrow('TOPIC_PROGRAM_MISSING:book@unbound')
+    expect([...knows.topics, ...other.topics].sort()).toEqual(['list', 'list'])
   })
 
   it('leave nothing behind when the first command is refused, alone or with others in its fact', async () => {

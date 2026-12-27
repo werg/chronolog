@@ -47,9 +47,7 @@ async function page(context: TestContext) {
   const now = () => ms
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
-  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), domains: [
-    { domain: 'd', isDefaultDomain: true, topics: ['calc', 'plain', 'files'] },
-  ] })
+  const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }) }), { logId } = genesis
   const sandboxes: QuickJsSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device: its own content store, sandbox (its machine runs counted) and, optionally, local store. */
@@ -69,7 +67,7 @@ async function page(context: TestContext) {
       return run(input)
     })
     const cas = store?.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const session = await LogSession.open({ logId, domains, identity, host, now, modules: { cas, sandbox, derive },
+    const session = await LogSession.open({ logId, genesis, identity, host, now, modules: { cas, sandbox, derive },
       ...(store !== undefined ? { store: store.bytes } : {}) })
     await session.bootFromHost()
     await session.syncWithHost()
@@ -93,14 +91,14 @@ async function page(context: TestContext) {
     files: { 'index.mjs': REDUCER }, builtins: ['chronolog:derive'] }, 'public')
   // Two programs (their configs differ), so each topic has its own derivation table
   for (const topic of ['calc', 'plain']) {
-    expect((await a.session.bindTopic({ domain: 'd', topic, module: reducer.ref, imports: {}, config: { topic, derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+    expect((await a.session.bindTopic({ topic, module: reducer.ref, imports: {}, config: { topic, derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   }
   const files = await putPackageDag(a.cas, { name: 'test/lazy-files', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' },
     files: { 'index.mjs': FILES }, builtins: ['chronolog:cas'] }, 'public')
-  expect((await a.session.bindTopic({ domain: 'd', topic: 'files', module: files.ref, imports: {} })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'files', module: files.ref, imports: {} })).ok).toBe(true)
   await a.session.syncWithHost()
   const write = async (s: LogSession, topic: string, key: string, n: number, attest = false) => {
-    const { factId } = await s.authorCommand({ domain: 'd', topic, command: 'run', input: { key, n }, attest })
+    const { factId } = await s.authorCommand({ topic, command: 'run', input: { key, n }, attest })
     await s.syncWithHost()
     return factId
   }
@@ -111,7 +109,7 @@ async function page(context: TestContext) {
     await host.vote(logId)
     for (const s of sessions) await s.syncWithHost()
   }
-  const states = async (s: LogSession) => [await s.query('d', 'calc', null), await s.query('d', 'plain', null)]
+  const states = async (s: LogSession) => [await s.query('calc', null), await s.query('plain', null)]
   const advance = (byMs: number) => { ms += byMs }
   return { host, logId, a, device, writer, write, settle, states, advance, descriptor, finish }
 }
@@ -124,7 +122,7 @@ describe('lazy replicas', () => {
     const { a, device, writer, write, states, finish, advance } = await page(context)
     // It joins the log while the run lasts, as far as the first device knows, and waits for what that claims
     const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: 10_000 })
-    const plain = (s: LogSession) => s.query('d', 'plain', null)
+    const plain = (s: LogSession) => s.query('plain', null)
     let done = false
     const long = write(a.session, 'calc', 'x', LONG, true).then(id => { done = true; return id })
     await vi.waitFor(() => expect(inputs(a.runs)).toContainEqual(run(LONG, 0)))
@@ -136,7 +134,7 @@ describe('lazy replicas', () => {
     expect(await plain(a.session)).toEqual({ k1: 12, k2: 3 })
     // The run is known to everybody, and nobody else runs it
     await b.session.syncWithHost()
-    expect(b.session.pendingDerivations('d').length).toBeGreaterThan(0)
+    expect(b.session.pendingDerivations().length).toBeGreaterThan(0)
     expect(inputs(b.runs)).not.toContainEqual(run(LONG, 0))
     expect(done).toBe(false)
     finish()
@@ -160,16 +158,16 @@ describe('lazy replicas', () => {
     finish()
     await slow
     const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
-    expect(b.session.pendingDerivations('d')).toHaveLength(1)
+    expect(b.session.pendingDerivations()).toHaveLength(1)
     // A write, signed or not, and a simulation of one
     await write(b.session, 'plain', 'y', 4)
     await write(b.session, 'plain', 'y', 5, true)
     advance(100)
-    await b.session.simulateCommand({ domain: 'd', parts: [{ topic: 'plain', command: 'run', input: { key: 'y', n: 6 } }] })
+    await b.session.simulateCommand({ parts: [{ topic: 'plain', command: 'run', input: { key: 'y', n: 6 } }] })
     // (The first runs twice: once more with the program it fetched)
     expect(inputs(b.runs)).toEqual([run(4, 0), run(4, 0), run(5, 4), run(6, 45)])
     expect(await states(b.session)).toEqual([null, { y: 45 }])
-    expect(b.session.pendingDerivations('d')).toHaveLength(1)
+    expect(b.session.pendingDerivations()).toHaveLength(1)
     // Acting on the other topic runs its step
     await write(b.session, 'calc', 'x', 1)
     expect(inputs(b.runs)).toContainEqual(run(LONG, 0))
@@ -182,16 +180,16 @@ describe('lazy replicas', () => {
     const { a, device, writer, write, advance } = await page(context)
     const reads = await putPackageDag(a.cas, { name: 'test/lazy-reads', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' }, builtins: [],
       files: { 'index.mjs': `export default { reduce(state, tx, ctx) { return { ok: true, state: { ...(state ?? {}), [tx.payload.key]: ctx.topic('calc') } }; } };` } }, 'public')
-    expect((await a.session.bindTopic({ domain: 'd', topic: 'files', module: reads.ref, imports: {} })).ok).toBe(true)
+    expect((await a.session.bindTopic({ topic: 'files', module: reads.ref, imports: {} })).ok).toBe(true)
     await write(a.session, 'calc', 'x', 7)
     const open = async () => device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
     const [writes, simulates] = [await open(), await open()]
-    for (const d of [writes, simulates]) expect([d.session.pendingDerivations('d').length, d.runs.length]).toEqual([1, 0])
-    const written = await writes.session.authorCommand({ domain: 'd', topic: 'files', command: 'copy', input: { key: 'c' } })
+    for (const d of [writes, simulates]) expect([d.session.pendingDerivations().length, d.runs.length]).toEqual([1, 0])
+    const written = await writes.session.authorCommand({ topic: 'files', command: 'copy', input: { key: 'c' } })
     expect(written.provisionalOutcome).toMatchObject({ status: 'accepted' })
-    expect(writes.session.getEngine('d').getTopicState('files')).toEqual({ c: { x: 7 } })
+    expect(writes.session.getEngine().getTopicState('files')).toEqual({ c: { x: 7 } })
     advance(100)
-    const { topicStates } = await simulates.session.simulateCommand({ domain: 'd', parts: [{ topic: 'files', command: 'copy', input: { key: 'c' } }] })
+    const { topicStates } = await simulates.session.simulateCommand({ parts: [{ topic: 'files', command: 'copy', input: { key: 'c' } }] })
     expect(topicStates).toEqual({ files: { c: { x: 7 } } })
     for (const d of [writes, simulates]) expect(inputs(d.runs)).toEqual([run(7, 0)])
   }, 30_000)
@@ -210,11 +208,11 @@ describe('lazy replicas', () => {
     const b = await device(bob, { policy: TRUST, attest: 'all', deferUnclaimedMs: Infinity }, bStore)
     expect(b.runs).toEqual([])
     expect(await states(b.session)).toEqual([null, null])
-    const stop = b.session.interruptedFolds.get('d')
+    const stop = b.session.interruptedFolds.get('/')
     expect(stop).toMatchObject({ reason: 'derivation-pending', factId: x1, missing: [] })
     // The other topic's step waits for nothing but its own claim
-    expect(b.session.pendingDerivations('d')).toHaveLength(2)
-    expect(b.session.pendingDerivations('d')).toContain(stop!.derivation)
+    expect(b.session.pendingDerivations()).toHaveLength(2)
+    expect(b.session.pendingDerivations()).toContain(stop!.derivation)
 
     // C executes everything and claims it: B takes the claims and folds on, running nothing
     const c = await device(await writer(), { policy: { mode: 'execute' }, attest: 'all' })
@@ -222,40 +220,40 @@ describe('lazy replicas', () => {
     await b.session.syncWithHost()
     await vi.waitFor(async () => expect(await states(b.session)).toEqual([{ x: 12 }, { y: 5 }]))
     expect(b.runs).toEqual([])
-    expect(b.session.interruptedFolds.has('d')).toBe(false)
-    expect(b.session.pendingDerivations('d')).toEqual([])
+    expect(b.session.interruptedFolds.has('/')).toBe(false)
+    expect(b.session.pendingDerivations()).toEqual([])
 
     // A later unclaimed step: B stops before it; the claim that arrives folds on from that fact,
     // never again from the start of the domain
     advance(100)
     const y2 = await write(a.session, 'plain', 'y', 6)
     await b.session.syncWithHost()
-    expect(b.session.interruptedFolds.get('d')).toMatchObject({ reason: 'derivation-pending', factId: y2 })
+    expect(b.session.interruptedFolds.get('/')).toMatchObject({ reason: 'derivation-pending', factId: y2 })
     const before = b.reduced.length
     advance(100) // C's claims come after the step they claim (a device's clock runs ahead of `ms` by its own writes)
     await c.session.syncWithHost()
     await b.session.syncWithHost()
-    await vi.waitFor(async () => expect(await b.session.query('d', 'plain', null)).toEqual({ y: 56 }))
+    await vi.waitFor(async () => expect(await b.session.query('plain', null)).toEqual({ y: 56 }))
     expect(b.runs).toEqual([])
     expect(b.reduced.slice(before).filter(id => id !== y2)).toEqual([])
 
     // B acts on the topic (a simulation, as before a write): the step it waits on runs first
     await write(a.session, 'calc', 'x', 3)
     await b.session.syncWithHost()
-    expect(b.session.interruptedFolds.get('d')?.reason).toBe('derivation-pending')
-    const simulation = b.session.simulateCommand({ domain: 'd', parts: [{ topic: 'calc', command: 'run', input: { key: 'w', n: 9 } }] })
+    expect(b.session.interruptedFolds.get('/')?.reason).toBe('derivation-pending')
+    const simulation = b.session.simulateCommand({ parts: [{ topic: 'calc', command: 'run', input: { key: 'w', n: 9 } }] })
     await expect(simulation.then(r => r.topicStates)).resolves.toEqual({ calc: { x: 123, w: 9 } })
     expect(inputs(b.runs)).toEqual([run(3, 12), run(9, 0)])
-    expect(b.session.interruptedFolds.has('d')).toBe(false)
+    expect(b.session.interruptedFolds.has('/')).toBe(false)
 
     // A later step again, and B's own write: it runs that step first, then its own
     await write(a.session, 'calc', 'x', 5)
     await b.session.syncWithHost()
-    expect(b.session.interruptedFolds.get('d')?.reason).toBe('derivation-pending')
+    expect(b.session.interruptedFolds.get('/')?.reason).toBe('derivation-pending')
     await expect(write(b.session, 'calc', 'z', 4, true)).resolves.toEqual(expect.any(String))
     expect(inputs(b.runs)).toEqual([run(3, 12), run(9, 0), run(5, 123), run(4, 0)])
     expect(await states(b.session)).toEqual([{ x: 1235, z: 4 }, { y: 56 }])
-    expect(b.session.interruptedFolds.has('d')).toBe(false)
+    expect(b.session.interruptedFolds.has('/')).toBe(false)
 
     // Every replica ends in one state: the author, the lazy one, the attesting one, a fresh executing
     // one, and the lazy one reopened from its own store
@@ -282,9 +280,9 @@ describe('lazy replicas', () => {
     // A final read leaves the replica: what it rests on runs first
     await settle(a.session, b.session)
     expect(b.runs).toEqual([])
-    expect(await b.session.queryFinal('d', 'plain', null)).toMatchObject({ kind: 'final', value: { y: 5, z: 7 } })
+    expect(await b.session.queryFinal('plain', null)).toMatchObject({ kind: 'final', value: { y: 5, z: 7 } })
     expect(inputs(b.runs)).toEqual([run(5, 0), run(7, 0)])
-    expect(b.session.pendingDerivations('d')).toEqual([])
+    expect(b.session.pendingDerivations()).toEqual([])
     expect(await states(b.session)).toEqual(await states(a.session))
 
     // Without a release, each step waits out the grace from when the fold met it, then a sync runs it
@@ -307,30 +305,30 @@ describe('lazy replicas', () => {
     const attester = await device(await writer(), { policy: { mode: 'execute' }, attest: 'all' })
     for (let n = 1; n <= 6; n++) await write(attester.session, 'plain', `k${n}`, n, true)
     await settle(a.session, attester.session)
-    const expected = await a.session.queryFinal('d', 'plain', null)
+    const expected = await a.session.queryFinal('plain', null)
     expect(expected).toMatchObject({ kind: 'final' })
     const value = (expected as { value: unknown }).value
 
     // A checkpoint is lazy; a final read (what effects are released from) runs every claimed answer
     const lazy = await device(createLogIdentity(), { policy: TRUST })
-    expect((await rowsIn((await lazy.session.exportCheckpoint('d'))!)).states.get('plain')).toEqual(value)
+    expect((await rowsIn((await lazy.session.exportCheckpoint('/'))!)).states.get('plain')).toEqual(value)
     expect(lazy.runs).toEqual([])
-    expect(await lazy.session.queryFinal('d', 'plain', null)).toEqual(expected)
+    expect(await lazy.session.queryFinal('plain', null)).toEqual(expected)
     expect(lazy.runs).toHaveLength(6)
 
     const trusting = await device(createLogIdentity(), { policy: TRUST, verify: 'never' })
-    expect(await trusting.session.queryFinal('d', 'plain', null)).toEqual(expected)
+    expect(await trusting.session.queryFinal('plain', null)).toEqual(expected)
     expect(trusting.runs).toEqual([])
 
-    const thisTopic = await device(createLogIdentity(), { policy: TRUST, verify: { default: 'never', domains: { d: 'never' }, topics: { plain: 'always' } } })
-    expect(await thisTopic.session.queryFinal('d', 'plain', null)).toEqual(expected)
+    const thisTopic = await device(createLogIdentity(), { policy: TRUST, verify: { default: 'never', domains: { '/': 'never' }, topics: { plain: 'always' } } })
+    expect(await thisTopic.session.queryFinal('plain', null)).toEqual(expected)
     expect(thisTopic.runs).toHaveLength(6)
-    const checked = await device(createLogIdentity(), { policy: TRUST, verify: { domains: { d: 'always' } } })
-    expect(await checked.session.exportCheckpoint('d')).not.toBeNull()
+    const checked = await device(createLogIdentity(), { policy: TRUST, verify: { domains: { '/': 'always' } } })
+    expect(await checked.session.exportCheckpoint('/')).not.toBeNull()
     expect(checked.runs).toHaveLength(6)
 
     const sampling = await device(createLogIdentity(), { policy: TRUST, verify: { sample: 2, seed: 'audit' } })
-    expect(await sampling.session.queryFinal('d', 'plain', null)).toEqual(expected)
+    expect(await sampling.session.queryFinal('plain', null)).toEqual(expected)
     const drvHashes = sampling.session.derivationAnswers().map(answer => answer.keys.drvHash)
     expect(drvHashes).toHaveLength(6)
     expect(sampling.runs).toHaveLength(drvHashes.filter(h => sampled('audit', h, 2)).length)
@@ -345,13 +343,13 @@ describe('lazy replicas', () => {
     const two = await a.cas.put(utf8('two'.repeat(2000)), [], 'public')
     await a.session.publishContent([one, two])
     for (const [name, hash] of [['one', one], ['two', two]] as const) {
-      await a.session.authorCommand({ domain: 'd', topic: 'files', command: 'put', input: { name, ref: casRef(hash) } })
+      await a.session.authorCommand({ topic: 'files', command: 'put', input: { name, ref: casRef(hash) } })
     }
     await a.session.syncWithHost()
     const b = await device(createLogIdentity(), { policy: TRUST })
-    expect(await b.session.query('d', 'files', null)).toEqual({ one: casRef(one), two: casRef(two) })
+    expect(await b.session.query('files', null)).toEqual({ one: casRef(one), two: casRef(two) })
     expect([await b.cas.get(one, 'public'), await b.cas.get(two, 'public')]).toEqual([null, null])
-    const result = b.session.query('d', 'files', 'one')
+    const result = b.session.query('files', 'one')
     await expect(result).resolves.toEqual(expect.any(String))
     const read = JSON.parse(await result as string) as { bytesHex: string }
     expect(read.bytesHex).toBe(Buffer.from('one'.repeat(2000)).toString('hex'))
@@ -372,17 +370,17 @@ describe('lazy replicas', () => {
     })
     context.onTestFinished(() => spy.mockRestore())
     const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
-    const pending = b.session.pendingDerivations('d')
+    const pending = b.session.pendingDerivations()
     expect(pending).toHaveLength(1)
     // The run stops for the missing module: the step stays pending, to be asked again
-    await expect(b.session.resolvePending('d')).rejects.toThrow()
-    expect(b.session.pendingDerivations('d')).toEqual(pending)
+    await expect(b.session.resolvePending('/')).rejects.toThrow()
+    expect(b.session.pendingDerivations()).toEqual(pending)
     withhold = false
     const before = b.runs.length
-    expect(await b.session.resolvePending('d')).toBe(1)
+    expect(await b.session.resolvePending('/')).toBe(1)
     // One run: the descriptor's nodes came before it, so it did not restart to fault them in
     expect(b.runs.length - before).toBe(1)
-    expect(b.session.pendingDerivations('d')).toEqual([])
+    expect(b.session.pendingDerivations()).toEqual([])
     expect(await states(b.session)).toEqual(await states(a.session))
   }, 60_000)
 
@@ -405,7 +403,7 @@ describe('lazy replicas', () => {
     const { a, device, writer, write, states } = await page(context)
     await write(a.session, 'plain', 'y', 5)
     const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
-    expect(b.session.pendingDerivations('d')).toHaveLength(1)
+    expect(b.session.pendingDerivations()).toHaveLength(1)
     // Observing runs nothing
     const lease = b.session.demand.observe({ topic: 'plain' })
     await b.session.syncWithHost()
@@ -414,7 +412,7 @@ describe('lazy replicas', () => {
     // Acting runs what the topic rests on now
     await lease.act()
     expect(inputs(b.runs)).toEqual([run(5, 0)])
-    expect(b.session.pendingDerivations('d')).toEqual([])
+    expect(b.session.pendingDerivations()).toEqual([])
     // While it acts, a new step on the topic runs at once, ahead of an earlier step of another
     // topic, which goes on waiting
     const acting = b.session.costs()
@@ -430,11 +428,11 @@ describe('lazy replicas', () => {
     await write(a.session, 'plain', 'z', 7)
     await b.session.syncWithHost()
     expect(b.runs).toHaveLength(2)
-    expect(b.session.pendingDerivations('d')).toHaveLength(2)
+    expect(b.session.pendingDerivations()).toHaveLength(2)
     lease.release()
     expect(b.session.demand.held()).toEqual([])
     // Acting through `demand.act` on the domain answers what waits there
-    const domainLease = await b.session.demand.act({ domain: 'd' })
+    const domainLease = await b.session.demand.act({ domain: '/' })
     expect(inputs(b.runs)).toEqual([run(5, 0), run(6, 5), run(1, 0), run(7, 0)])
     expect(await states(b.session)).toEqual(await states(a.session))
     domainLease.release()
@@ -452,7 +450,7 @@ describe('lazy replicas', () => {
     const after = await write(a.session, 'calc', 'k4', 4)
     const b = await device(createLogIdentity(), { policy: TRUST, deferUnclaimedMs: Infinity })
     expect(b.runs).toEqual([])
-    expect(b.session.factAttestation(first)).toMatchObject({ factId: first, domain: 'd', basis: 'claimed', claimers: [carol.id], steps: [{ basis: 'claimed' }] })
+    expect(b.session.factAttestation(first)).toMatchObject({ factId: first, domain: '/', basis: 'claimed', claimers: [carol.id], steps: [{ basis: 'claimed' }] })
     expect(b.session.factAttestation(second)?.basis).toBe('claimed')
     expect(b.session.factAttestation(unclaimed)).toMatchObject({ basis: 'pending', claimers: [], steps: [{ basis: 'pending' }] })
     // So does one of another topic behind it, for its own step

@@ -321,9 +321,7 @@ it('replicates identical wasi_ext outputs, fuel and state roots on independent e
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity(), bob = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice', domains: [
-    { domain: 'd', isDefaultDomain: true, topics: ['tool'] },
-  ] })
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice' })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, accountId: 'bob', role: 'writer' })
   const open = async (identity: typeof alice) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
@@ -340,7 +338,7 @@ it('replicates identical wasi_ext outputs, fuel and state roots on independent e
       return { ok: true, state: out };
     }, query(state) { return state; } }`
   const module = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
-  expect((await writer.session.bindTopic({ topic: 'tool', domain: 'd', module, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  expect((await writer.session.bindTopic({ topic: 'tool', module, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await writer.sync()
   const op = await writer.submit({ updates: [{ topic: 'tool', command: 'run', input: {} }] })
   expect((await op.finalized()).outcome).toBe('accepted')

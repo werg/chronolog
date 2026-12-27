@@ -21,7 +21,7 @@ async function page(held: ReadonlySet<string> = new Set()) {
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 2_500, intervalMs: 0 }), creator: owner, creatorAccountId: 'acct:owner', trustedIssuers: [service.publicKeyHex],
     grants: [{ subject: `acct:${ANN}`, role: 'writer', target: 'page' }, { subject: `acct:${BEN}`, role: 'writer', target: 'page' }],
-    domains: [{ domain: 'app', privacy: { content: { group: TEAM } }, isDefaultDomain: true, topics: ['notes', 'plans'] }], initialGroups: [groupEpoch(TEAM, key)],
+    settings: { '/': { readers: { group: TEAM } } }, initialGroups: [groupEpoch(TEAM, key)],
   })
   const all: LogApplicationSession[] = []
   const open = async (identity: LogPrincipalIdentity) => {
@@ -40,7 +40,7 @@ async function page(held: ReadonlySet<string> = new Set()) {
   }
   const boss = await open(owner)
   const module = 'cas:sha256-' + await boss.cas.put(utf8(NOTES), [], 'public')
-  for (const topic of ['notes', 'plans']) { const bound = await boss.session.bindTopic({ domain: 'app', topic, module, initialState: [] }); if (!bound.ok) throw new Error(bound.code) }
+  for (const topic of ['notes', 'plans']) { const bound = await boss.session.bindTopic({ topic, module, initialState: [] }); if (!bound.ok) throw new Error(bound.code) }
   await boss.sync()
   const sync = async (...apps: LogApplicationSession[]) => { for (let i = 0; i < 2; i++) for (const app of apps) await app.sync() }
   return { host, genesis, boss, open, signIn, sync, close: async () => { for (const app of all) await app.close() } }

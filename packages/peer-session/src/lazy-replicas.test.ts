@@ -56,9 +56,7 @@ export default {
 async function pageLog(context: TestContext, reducer: string, descriptorOf: (app: LogApplicationSession) => Promise<string>, ownerSandbox?: QuickJsSandbox) {
   const host = new LogService({ origins: ['https://example.test'], identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
-    { domain: 'os', isDefaultDomain: true, topics: ['process'] },
-  ] })
+  const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner' })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
     derive: { ...EXECUTE, attest: 'all' }, ...(ownerSandbox === undefined ? {} : { sandbox: ownerSandbox }) })
   context.onTestFinished(() => app.close())
@@ -68,7 +66,7 @@ async function pageLog(context: TestContext, reducer: string, descriptorOf: (app
     name: 'test/lazy-replicas', version: '1.0.0', runtime: 'esm-quickjs',
     files: { 'index.mjs': reducer }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'],
   }, 'public')
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'process', module: module.ref, imports: {},
+  expect((await app.session.bindTopic({ topic: 'process', module: module.ref, imports: {},
     config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await app.sync()
   const open = (derive: typeof TRUST | typeof EXECUTE, identity = createLogIdentity()) => async (store: BytesStore) => {
@@ -239,7 +237,7 @@ describe('lazy against eager replicas', () => {
     expect(run.overBudget).toEqual({})
     expect(run.forced).toMatchObject({ verified: 2, overturned: 1 })
     expect(run.mismatch).toBeNull()
-    expect(JSON.parse(run.lazy.domains['os']!)).toMatchObject({ topics: [['process', expect.any(String), [1, 2]]] })
+    expect(JSON.parse(run.lazy.domains['/']!)).toMatchObject({ topics: [['process', expect.any(String), [1, 2]]] })
   }, 60_000)
 
   it('a lazy replica that overturned a claim keeps the disproof, so neither a sibling tab nor a reopened replica shows the false answer again', async context => {
@@ -286,15 +284,15 @@ describe('lazy against eager replicas', () => {
     const observed: unknown[] = []
     const importing = vi.spyOn(persistence, 'syncFromStore').mockImplementationOnce(session =>
       sync({ ...session, dropFolds(domain) {
-        if (domain === 'os') observed.push(held!.table.answer(held!.request))
+        if (domain === '/') observed.push(held!.table.answer(held!.request))
         session.dropFolds(domain)
       } }))
-    try { expect(await sibling.session.syncFromStore()).toContain('os') } finally { importing.mockRestore() }
+    try { expect(await sibling.session.syncFromStore()).toContain('/') } finally { importing.mockRestore() }
     expect(observed).toEqual([undefined])
     expect(await sibling.query('process', null)).toEqual([1, 2])
     // Discard the optional fold cache so recovery must read the persisted disproof.
     await sibling.close()
-    for (const key of await store.keys()) if (key.endsWith('/fs/os')) await store.delete(key)
+    for (const key of await store.keys()) if (key.endsWith('/fs/%2F')) await store.delete(key)
     // Reopened from its store: the disproved claim is not taken again, so the step runs here
     const reopened = await open(TRUST)(store)
     context.onTestFinished(() => reopened.close())
@@ -313,9 +311,7 @@ describe('lazy against eager replicas', () => {
   it('a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
-      { domain: 'os', isDefaultDomain: true, topics: ['files'] },
-    ] })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner' })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
     // 5 MiB: 80 chunks of 64 KiB under a root and two branches
@@ -351,16 +347,13 @@ describe('lazy against eager replicas', () => {
   it('a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
-      { domain: 'os', isDefaultDomain: true, topics: ['chat', 'pipe'] },
-      { domain: 'misc', isDefaultDomain: false, topics: ['other'] },
-    ] })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', settings: { other: { readers: 'public' } } })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
     await app.sync()
     const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
-    for (const [domain, topic] of [['os', 'chat'], ['os', 'pipe'], ['misc', 'other']] as const) {
-      expect((await app.session.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+    for (const topic of ['chat', 'pipe', 'other']) {
+      expect((await app.session.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
     }
     await app.sync()
     const write = async (topic: string, n: number) => {
@@ -375,15 +368,15 @@ describe('lazy against eager replicas', () => {
     expect(await app.history({ topics: ['chat'], tail: true, limit: 50 })).toMatchObject({ more: false, commands: { length: 5 } })
     expect((await app.history({ topics: ['chat'], cursor: tail.next })).commands).toEqual([])
     // Final commands are found by bisection: a page past a place, before one, or the last few
-    await app.whenFinal('os')
-    const finals = app.session.finalCommands('os', { limit: 100 })
+    await app.whenFinal()
+    const finals = app.session.finalCommands('/', { limit: 100 })
     expect(finals).toHaveLength(10)
     const place = (i: number) => ({ authorTimeMs: finals[i]!.authorTimeMs ?? 0, factId: finals[i]!.factId })
     const ids = (commands: readonly { readonly factId: string }[]) => commands.map(c => c.factId)
-    expect(ids(app.session.finalCommands('os', { last: true, limit: 2 }))).toEqual(ids(finals.slice(8)))
-    expect(ids(app.session.finalCommands('os', { after: place(3), limit: 2 }))).toEqual(ids(finals.slice(4, 6)))
-    expect(ids(app.session.finalCommands('os', { after: place(3), before: place(7), last: true, limit: 2 }))).toEqual(ids(finals.slice(5, 7)))
-    expect(ids(app.session.finalCommands('os', { after: place(9) }))).toEqual([])
+    expect(ids(app.session.finalCommands('/', { last: true, limit: 2 }))).toEqual(ids(finals.slice(8)))
+    expect(ids(app.session.finalCommands('/', { after: place(3), limit: 2 }))).toEqual(ids(finals.slice(4, 6)))
+    expect(ids(app.session.finalCommands('/', { after: place(3), before: place(7), last: true, limit: 2 }))).toEqual(ids(finals.slice(5, 7)))
+    expect(ids(app.session.finalCommands('/', { after: place(9) }))).toEqual([])
 
     // A change wakes a listener for its own topics only, and hashes the state only when read
     const woke: string[][] = []
@@ -432,26 +425,24 @@ describe('lazy against eager replicas', () => {
   it('a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
-      { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
-    ] })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner' })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
     await app.sync()
     const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'windows', module, initialState: [] })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'windows', module, initialState: [] })).ok).toBe(true)
     await app.sync()
     const thumbnail = new Uint8Array(1000).map((_, i) => i & 0xff)
     await (await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'notes' } }], preview: { bytes: thumbnail, mediaType: 'image/webp' } })).materialized()
     await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'plain' } }] })
     await expect(app.submit({ updates: [{ topic: 'windows', command: 'open', input: {} }], preview: { bytes: new Uint8Array(PREVIEW_MAX_BYTES + 1), mediaType: 'image/webp' } }))
       .rejects.toThrow('PREVIEW_TOO_LARGE')
-    await expect(app.session.authorCommand({ domain: 'os', topic: 'windows', command: 'open', input: {}, previews: [{ topic: 'other', ref: `cas:sha256-${'a'.repeat(64)}`, bytes: 1, mediaType: 'image/png' }] }))
+    await expect(app.session.authorCommand({ topic: 'windows', command: 'open', input: {}, previews: [{ topic: 'other', ref: `cas:sha256-${'a'.repeat(64)}`, bytes: 1, mediaType: 'image/png' }] }))
       .rejects.toThrow('PREVIEW_TOPIC_NOT_WRITTEN')
     // A preview that names something other than a leaf of its declared size reads as nothing
     const wrong = await app.cas.put(utf8('twelve bytes'), [], 'public')
     await app.session.publishContent([wrong])
-    await app.session.authorCommand({ domain: 'os', topic: 'windows', command: 'open', input: { title: 'forged' }, previews: [{ topic: 'windows', ref: `cas:sha256-${wrong}`, bytes: 99, mediaType: 'image/png' }] })
+    await app.session.authorCommand({ topic: 'windows', command: 'open', input: { title: 'forged' }, previews: [{ topic: 'windows', ref: `cas:sha256-${wrong}`, bytes: 99, mediaType: 'image/png' }] })
     await app.sync()
 
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
@@ -462,7 +453,7 @@ describe('lazy against eager replicas', () => {
     const listed = reader.previews.list('windows')
     expect(listed.map(p => p.bytes)).toEqual([1000, 99])
     const latest = reader.previews.list('windows', { author: owner.id })[0]!
-    expect(latest).toMatchObject({ topic: 'windows', mediaType: 'image/webp', bytes: 1000, authorHex: owner.id, domain: 'os' })
+    expect(latest).toMatchObject({ topic: 'windows', mediaType: 'image/webp', bytes: 1000, authorHex: owner.id, domain: '/' })
     expect(await reader.cas.get(latest.ref.slice('cas:sha256-'.length), 'public')).toBeNull()
     expect(reader.costs().since(before).nodes).toBe(0)
     // Shown: one node, fetched alone
@@ -475,7 +466,7 @@ describe('lazy against eager replicas', () => {
     // A reader takes at most one well-formed preview per topic the fact writes, and ignores the rest
     const ref = `cas:sha256-${'b'.repeat(64)}`
     const note = (topic: string, bytes: number) => ({ relation: 'preview', value: { topic, ref, bytes, mediaType: 'image/png' } })
-    expect(previewsOf(written(owner, { logId: genesis.logId, domain: 'os', at: 1, commands: [{ topic: 'windows', command: 'open', input: {} }],
+    expect(previewsOf(written(owner, { logId: genesis.logId, domain: '/', at: 1, commands: [{ topic: 'windows', command: 'open', input: {} }],
       notes: [note('elsewhere', 10), { relation: 'other', value: note('windows', 10).value }, note('windows', PREVIEW_MAX_BYTES + 1), note('windows', 10), note('windows', 11)] }).said))
       .toEqual([{ topic: 'windows', ref, bytes: 10, mediaType: 'image/png' }])
   }, 60_000)
@@ -483,14 +474,12 @@ describe('lazy against eager replicas', () => {
   it('a write for the fork family carries its preview itself', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
-      { domain: 'os', isDefaultDomain: true, topics: ['windows', 'other', 'third'] },
-    ] })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner' })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
     context.onTestFinished(() => app.close())
     await app.sync()
     const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
-    for (const topic of ['windows', 'other', 'third']) expect((await app.session.bindTopic({ domain: 'os', topic, module, initialState: [] })).ok).toBe(true)
+    for (const topic of ['windows', 'other', 'third']) expect((await app.session.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
     await app.sync()
     const thumbnail = new Uint8Array(900).map((_, i) => (i * 7) & 0xff)
     const pushes = vi.spyOn(host, 'submitEntries')
@@ -500,19 +489,19 @@ describe('lazy against eager replicas', () => {
     const op = await pending
     expect((await op.materialized()).outcome).toBe('accepted')
     await app.sync()
-    expect(pushes.mock.calls.filter(([, p]) => p.domain === 'os').map(([, p]) => p.items.length)).toEqual([1])
+    expect(pushes.mock.calls.filter(([, p]) => p.domain === '/').map(([, p]) => p.items.length)).toEqual([1])
     pushes.mockRestore()
 
-    const held = app.session.heldEntries('os')!
+    const held = app.session.heldEntries('/')!
     // It goes along in the entry with the write, a note beside what the write asks
     expect(held.map(e => e.said.commands.length)).toEqual([2])
     const write = held[0]!.said, { ref } = previewsOf(write)[0]!
     expect(write.family).not.toBeNull()
     expect(write.notes).toEqual([previewNote({ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp' })])
     // One for a topic that the write doesn't command shows nothing
-    const forged = written(owner, { logId: app.session.logId, domain: 'os', at: Date.now(), commands: [{ topic: 'third', command: 'open', input: { title: 'x' } }],
+    const forged = written(owner, { logId: app.session.logId, domain: '/', at: Date.now(), commands: [{ topic: 'third', command: 'open', input: { title: 'x' } }],
       notes: [previewNote({ topic: 'other', ref, bytes: 900, mediaType: 'image/webp' })] })
-    expect(await host.submitEntries(app.session.logId, { domain: 'os', items: [forged] })).toMatchObject([{ ok: true }])
+    expect(await host.submitEntries(app.session.logId, { domain: '/', items: [forged] })).toMatchObject([{ ok: true }])
 
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false })
     context.onTestFinished(() => reader.close())
@@ -521,7 +510,7 @@ describe('lazy against eager replicas', () => {
     expect(reader.previews.list('other')).toEqual([])
     expect(reader.previews.list('third')).toEqual([])
     const listed = reader.previews.list('windows')
-    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: write.id, authorHex: owner.id, authorTimeMs: write.head.at }])
+    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: '/', factId: write.id, authorHex: owner.id, authorTimeMs: write.head.at }])
     expect(reader.costs().since(before).nodes).toBe(0)
     expect(await reader.previews.read(listed[0]!)).toEqual(thumbnail)
     // Never state
@@ -533,9 +522,7 @@ describe('lazy against eager replicas', () => {
   it('writes a late edit again beside newer writes to other records, and before a newer one of its own to the same record', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
-      { domain: 'os', isDefaultDomain: true, topics: ['notes'] },
-    ] })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner })
     const store = new MemoryBytesStore()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
     const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
@@ -546,7 +533,7 @@ describe('lazy against eager replicas', () => {
       if (text === null) { if (!(id in notes)) return { ok: false, code: 'unknown_note' }; delete notes[id] } else notes[id] = text
       return { ok: true, state: notes }
     }, query(s) { return s ?? {} } }`), [], 'public')}`
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'notes', module, initialState: {} })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'notes', module, initialState: {} })).ok).toBe(true)
     await app.sync()
     await other.sync()
     const put = (from: LogApplicationSession, id: string, text: string | null) => from.submit({ updates: [{ topic: 'notes', command: 'put', input: { id, text } }] })
@@ -579,16 +566,14 @@ describe('lazy against eager replicas', () => {
   it('rewrites late offline commands in author order after reopening a hash-keyed store', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
-      { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
-    ] })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner' })
     const store = new MemoryBytesStore()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
     const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
     context.onTestFinished(async () => { await app.close(); await other.close() })
     await app.sync()
     const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'windows', module, initialState: [] })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'windows', module, initialState: [] })).ok).toBe(true)
     await app.sync()
     await other.sync()
     // Written offline, delivered after the owner's other device closed its window
@@ -660,11 +645,11 @@ describe('lazy against eager replicas', () => {
     expect(await remote.previews.read(shown!)).toEqual(new Uint8Array([2, 2, 2]))
     // Leases live in the owner while the client holds them, and go with it
     const observing = await remote.demand.observe({ topic: 'process' })
-    const acting = await remote.demand.act({ domain: 'os' })
+    const acting = await remote.demand.act({ domain: '/' })
     expect(acting.acting).toBe(true)
-    expect(lazy.demand.held()).toEqual([{ domain: 'os', topic: 'process', acting: false }, { domain: 'os', topic: undefined, acting: true }])
+    expect(lazy.demand.held()).toEqual([{ domain: '/', topic: 'process', acting: false }, { domain: '/', topic: undefined, acting: true }])
     await observing.release()
-    expect(lazy.demand.held()).toEqual([{ domain: 'os', topic: undefined, acting: true }])
+    expect(lazy.demand.held()).toEqual([{ domain: '/', topic: undefined, acting: true }])
     await expect(remote.demand.observe({ topic: 'nope' })).rejects.toThrow('DEMAND_UNKNOWN_TARGET')
     // Idle prefetch through the client: a handle, cancelled with it (this replica prefetches nothing)
     const prefetching = remote.prefetch({ topic: 'process' }, { priority: 'idle' })
