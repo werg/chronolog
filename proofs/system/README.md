@@ -9,7 +9,7 @@ What a `wasi-proc-v3` run does and how it is stated, in Rust. The Wasm-native sy
 
 ## Files of packages and of the drive
 
-A run reads the files of the packages that its statement names: `/pkg`, and with `processes` also `/bin` and `/usr` (`packages.rs`, the runtime's `PackageMounts`). A prover hands over the nodes of the store that the run opened, each with the hash it claims (`content.rs`). A node is hashed when it is first looked at, and never twice. So of a package only its own node counts, a library's list once a path below `lib` is asked for, and of a long file the 64 KiB parts that were read. Files of the drive in pages are read the same way.
+A run reads the files of the packages that its statement names: `/pkg`, and with `processes` also `/bin` and `/usr` (`packages.rs`, the runtime's `PackageMounts`). A prover hands over the nodes of the store that the run opened, each with the hash it claims (`content.rs`). A node is hashed when it is first looked at, and never twice. So of a package only its own node counts, a library's list once a path below `lib` is asked for, and of a long file the 64 KiB parts that were read. Files of the drive are read the same way, in pages or as a blob (`ref`), and an entry's digest binds the time that a program gave it (`mtimeNs`).
 
 | What a prover hands over | What happens |
 | --- | --- |
