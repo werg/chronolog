@@ -614,7 +614,7 @@ Measured with earlier guests, whose instruction counts were up to 13% lower.
   Lean 4 `ChronologCore.lean` (`chain_telescope`, `chain_append_valid`, `revocation_monotone`,
   `compile_binding_authorizes`, verified by `nanoda-lean4.wasm`), and `.github/workflows/process-proof.yml`
   (`sp1-guests` two-path ELF reproducibility matrix via `node tools/build-sp1-guests.mjs --guest all --check`).
-- **In-OS `zk verify`**: Verifies `chronolog-wasi-process-proof/v2` (`risc0-wasi/v1` + `sp1-rv64-wasi/v1`),
-  `chronolog-wasi-process-batch-proof/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
+- **In-OS `zk verify`**: Verifies `chronolog-wasi-process-proof/v3` (`risc0-wasi/v1` + `sp1-rv64-wasi/v1`),
+  `chronolog-wasi-process-batch-proof/v2`, `chronolog-wasi-sp1-compile-proof/v1`, and
   `chronolog-wasi-process-chain-proof/v1` (`--step-vk`, `--compiler-vk`, `--aggregator-vk`). The aggregator folds the proofs of
   any key, so a batch with others than the reference's is refused unless `--vk` names each (with commas between), and a chain unless its steps are by the pinned quantum guest or by `--step-vk`.
