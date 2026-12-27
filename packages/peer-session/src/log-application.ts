@@ -4781,6 +4781,8 @@ export class LogApplicationSession {
    * Boot from the host, starting each empty domain it can read from the answer's checkpoint
    * (every boot of the application does: a joining device's first one included).
    */
+  #lastBootAtMs = 0
+
   #bootFromHost(): ReturnType<LogSession['bootFromHost']> {
     const authenticated = this.#openOptions.bootAuthenticated !== false || this.isMember() || !isOpen(this.genesis)
     return this.session.bootFromHost({
@@ -4804,6 +4806,7 @@ export class LogApplicationSession {
       .then(answer => {
         // The service answered: its checkpoints were tried, the held domains read on from it
         this.#serviceAnswered = true
+        this.#lastBootAtMs = Date.now()
         this.#due.drop('service')
         return answer
       }, (error: unknown) => {
@@ -6362,6 +6365,23 @@ export class LogApplicationSession {
     })
   }
 
+  /**
+   * True when the recent boot answer already holds checkpoint offers / first-page deltas for every
+   * newly readable held domain (e.g. right after `unlockWith(keyring)`), avoiding a redundant full
+   * `/boot` round trip and re-download of all authority entries and reducer modules.
+   */
+  #canReuseLastBootForCheckpoints(): BootResponse | null {
+    const last = this.session.lastBootResponse
+    if (last === null || this.#lastBootAtMs === 0 || Date.now() - this.#lastBootAtMs > 60_000) return null
+    const due = this.session.peerDomains().map(spec => spec.domain)
+      .filter(domain => this.session.heldForCheckpoint(domain) && this.#takes(domain))
+    if (due.length === 0) return null
+    for (const domain of due) {
+      if (!Object.hasOwn(last.bestCheckpoints, domain)) return null
+    }
+    return last
+  }
+
   async #runSync(boot: boolean): Promise<void> {
     // Manual syncs, queued writes and reconnect kicks must respect the same deadline as timers.
     while (!this.#closed && this.#retryAt > Date.now()) {
@@ -6393,9 +6413,21 @@ export class LogApplicationSession {
       // explicit syncs and timer polls must still discover writes without a notice.
       let afterBoot: BootResponse | undefined
       if (boot) {
-        const { response } = await this.#bootFromHost()
-        afterBoot = response
-        this.#needsBoot = false
+        const reused = !this.#needsBoot ? this.#canReuseLastBootForCheckpoints() : null
+        if (reused !== null) {
+          // Install checkpoints / first-page deltas from the recent boot without re-fetching `/boot`,
+          // leaving `afterBoot` undefined so `syncWithHost` below still pulls any entries written since.
+          const due = this.session.peerDomains().map(spec => spec.domain)
+            .filter(domain => this.session.heldForCheckpoint(domain) && this.#takes(domain))
+          const res = await this.#startFromBootCheckpoints(reused)
+          if (res?.installing === undefined) {
+            await Promise.all(due.filter(domain => !this.session.heldForCheckpoint(domain)).map(domain => this.session.catchUpFromBoot(reused, domain)))
+          }
+        } else {
+          const { response } = await this.#bootFromHost()
+          afterBoot = response
+          this.#needsBoot = false
+        }
       }
       const waited = this.#waitingFor()
       await this.#hearFirst()

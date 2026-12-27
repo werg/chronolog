@@ -2295,10 +2295,11 @@ export class LogService {
       const roots = [...(request.pictures === true ? offered.flatMap(({ picture }) => picture === undefined ? [] : [contentRootOf(picture)]) : []), ...offered.flatMap(({ bundle }) => bundle?.roots ?? [])]
       // Who comes back has the programs from when it was here
       const has = new Set(Array.isArray(request.has) ? request.has : []), parts = domainResults.flatMap(({ best, known, back }) => (known === undefined && best?.bundle !== undefined ? [...best.bundle.first ?? [], ...back ? [] : best.bundle.programs ?? []] : [])).filter(hash => !has.has(hash))
-      // On a cold boot of an uncheckpointed domain (e.g. a fresh small page before its first
-      // checkpoint), bring its bound public reducer modules along in the boot answer so the new
-      // device does not pay an extra serial `getContent` round trip before it can fold.
-      const coldDomains = new Set(domainResults.filter(({ best, known, back }) => known === undefined && !back && best === null).map(({ domain }) => domain))
+      // On a cold boot of an uncheckpointed domain with entries (e.g. a fresh small page before its
+      // first checkpoint), bring its active bound public reducer modules along in the boot answer so
+      // the new device does not pay an extra serial `getContent` round trip before it can fold.
+      // Skip lazy OS/source/system topics (`source`, `vfs`, `procs`, `$*`) that don't fold on open.
+      const coldDomains = new Set(domainResults.filter(({ best, known, back, page }) => known === undefined && !back && best === null && page.entries.length > 0).map(({ domain }) => domain))
       const coldPrograms: string[] = []
       if (coldDomains.size > 0) {
         const seen = new Set<string>([...has, ...parts])
@@ -2309,8 +2310,9 @@ export class LogService {
             if (!seen.has(hash)) { seen.add(hash); coldPrograms.push(hash) }
           } catch { /* ignore malformed ref */ }
         }
-        for (const binding of log.authority.bindings.values()) {
+        for (const [topic, binding] of log.authority.bindings.entries()) {
           if (!coldDomains.has(binding.domain)) continue
+          if (topic === 'source' || topic === 'vfs' || topic === 'procs' || topic.startsWith('$')) continue
           addRef(binding.module)
           for (const ref of Object.values(binding.imports)) addRef(ref)
         }

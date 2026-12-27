@@ -156,7 +156,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
 
   // Who asks without a name takes the answer that a cache has for everybody
-  const has = wantAuth && options?.checkpoints !== false && Object.keys(cursors).length === 0 ? await session.standardHere() : []
+  const has = wantAuth && options?.checkpoints !== false ? await session.standardHere() : []
   const bootOnce = (): Promise<BootResponse> => {
     const reader = wantAuth ? session.readRequest() : undefined
     return session.host!.boot({
