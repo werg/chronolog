@@ -5666,7 +5666,7 @@ export class LogApplicationSession {
       online: this.session.online,
       network: this.#paused ? 'paused' : this.session.online ? 'online' : 'offline',
       links: this.#mesh?.list().length ?? 0,
-      signalStream: this.#pushed,
+      signalStream: this.#pushed && !this.#paused,
       pendingOperations: this.session.pendingCount + this.session.rewritesDue,
       outbox: { pending: outboxPlan?.pendingCount ?? 0, ackDue: outboxPlan?.ackCount ?? 0, lastError: this.#lastOutboxError },
       lastSyncAtMs: this.#lastSyncAtMs,
@@ -7390,6 +7390,8 @@ export class LogApplicationSession {
       let openedAt = 0
       try {
         await this.session.watchSignals({ ring, after }, batch => {
+          // Ended on this side: what still arrives comes again from the cursor
+          if (stop.signal.aborted) return
           if (openedAt === 0) {
             openedAt = Date.now()
             void this.session.takeOffers(true).catch(() => undefined)
