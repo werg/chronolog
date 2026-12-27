@@ -131,6 +131,30 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(fs.stat(`/sys/cas/${secret.hash}`)).toBeNull()
   })
 
+  it('has in /proc the processes that the OS lists, and reads nothing of them for any other name', () => {
+    const asked: string[] = [], game = { pid: 'life-1', argv: ['life', '--seats', '4'], stdout: 'hi\n', status: 'waiting' }
+    const fs = new ChronologFs({
+      cas: createMemoryCas(), partition: 'public', timeMs: 1_700_000_000_000, queriesLog: true, osTopic: 'os/desktop',
+      askTopic: (topic, query) => {
+        const q = query as { query?: string; trees?: string[]; arguments?: { pid: string } } | null
+        asked.push(topic + (q?.query === undefined ? '' : ` ${q.query}`))
+        if (topic === '$topics') return { value: ['os/desktop', 'proc-tree/life-1', 'proc-tree/old', 'procs', 'vfs'] }
+        if (topic === 'os/desktop') return { value: q!.trees!.join() === 'proc-tree/life-1,proc-tree/old,procs' ? [{ number: 1234567, topic: 'proc-tree/life-1', pid: 'life-1' }, { number: 'x' }, null] : [] }
+        return topic === 'proc-tree/life-1' && q?.arguments?.pid === 'life-1' ? { value: game } : { error: 'nobody asked for it' }
+      },
+      canWrite: () => false, stageWrites: () => 0, charge: () => {}, isAdmittedCas: () => false,
+    })
+    const text = (path: string): string => decodeUtf8(fs.stat(path)!.bytes!)
+    expect([fs.stat('/proc/meminfo'), fs.stat('/proc/cpuinfo'), fs.stat('/proc/1234567/maps'), fs.stat('/proc/self')?.kind, asked]).toEqual([null, null, null, 'dir', []])
+    expect(fs.readdir('/proc')!.map(entry => entry.name)).toEqual(['self', '1234567'])
+    expect(asked).toEqual(['$topics', 'os/desktop processes'])
+    expect([text('/proc/1234567/cmdline'), text('/proc/1234567/stdout')]).toEqual(['life\0--seats\x004\0', 'hi\n'])
+    expect(JSON.parse(text('/proc/1234567/status.json'))).toEqual({ topic: 'proc-tree/life-1', ...game })
+    expect([fs.stat('/proc/life-1'), fs.stat('/proc/7'), fs.readdir('/proc/7')]).toEqual([null, null, null])
+    // The list once, and of the trees only that of the process whose file it is
+    expect(asked.slice(2)).toEqual(Array<string>(3).fill('proc-tree/life-1 get'))
+  })
+
   it('integrates into executeWasiProcV3 with full validateWasiProcV3Reads parity', async () => {
     const cas = createMemoryCas()
     // Minimal WASI module that opens `/sys/topics/wm.json` via path_open and exits with its byte length (low byte)

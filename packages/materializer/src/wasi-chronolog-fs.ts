@@ -48,6 +48,8 @@ const ERRNO_ROFS = 69
 const SOURCE_TREE_MEDIA_TYPE = 'application/vnd.chronolog.source-tree+json'
 const HEX64_RE = /^[0-9a-f]{64}$/u
 const SHA1_RE = /^[0-9a-f]{40}$/u
+/** The number of a process, and what `/proc` has of one. */
+const PROCESS_RE = /^[1-9][0-9]{0,9}$/u, PROCESS_FILES: readonly string[] = ['cmdline', 'status.json', 'stdout']
 const CAS_REF_RE = /^cas:sha256-([0-9a-f]{64})$/u
 
 /** Synchronous SHA-1 (used for Git blob/tree/commit hashes in `/src`). */
@@ -406,6 +408,7 @@ export class ChronologFs {
   readonly #host: ChronologFsHost
   readonly #store: PagedFileStore
   #topicsCache: string[] | null = null
+  #processCache: ReadonlyMap<string, { readonly topic: string; readonly pid: string }> | null = null
   #sourceTopicCache: string | null | undefined = undefined
   readonly #sourceTrees = new Map<string, ReadonlyMap<string, SourceTreeEntry>>()
   readonly #sealedFiles = new Map<string, StoredFile>()
@@ -1089,75 +1092,51 @@ export class ChronologFs {
     return this.#readdirWwwTree(this.#wwwDefaultTreeRoot(), sub, '/www', extra)
   }
 
-  // ---- /proc (proc-tree & OS processes) ---------------------------------------------------------
+  // ---- /proc (the processes of the OS) ------------------------------------------------------------
 
-  #allProcs(): Map<string, { topic: string; proc: Record<string, JsonValue> }> {
-    const out = new Map<string, { topic: string; proc: Record<string, JsonValue> }>()
-    const topics = this.#listTopics().filter(t => t === 'proc-tree' || t === 'procs' || t.startsWith('proc-tree/'))
-    for (const topic of topics) {
-      const state = this.#askValue(topic, null)
-      const procs = isRecord(state) && isRecord(state.procs) ? state.procs : null
-      if (!procs) continue
-      for (const [pid, val] of Object.entries(procs)) {
-        if (isRecord(val)) out.set(pid, { topic, proc: val })
-      }
+  /**
+   * Where each process of the OS stands, by its number: the list that the OS topic makes of its trees (`{ query: 'processes' }`), which holds no ended one.
+   * Whoever opens `/proc/meminfo` asks for no process, and reads nothing of them.
+   */
+  #processes(): ReadonlyMap<string, { readonly topic: string; readonly pid: string }> {
+    if (this.#processCache !== null) return this.#processCache
+    const { osTopic } = this.#host, found = new Map<string, { readonly topic: string; readonly pid: string }>()
+    const trees = osTopic === undefined ? [] : this.#listTopics().filter(t => t === 'procs' || t.startsWith('procs/') || t.startsWith('proc-tree/'))
+    const list = trees.length === 0 ? null : this.#askValue(osTopic!, { query: 'processes', trees })
+    for (const row of Array.isArray(list) ? list : []) {
+      if (isRecord(row) && typeof row.number === 'number' && Number.isSafeInteger(row.number) && typeof row.topic === 'string' && typeof row.pid === 'string') found.set(String(row.number), { topic: row.topic, pid: row.pid })
     }
-    return out
+    return (this.#processCache = found)
   }
 
   #statProc(sub: string): ChronologFsStat | null {
-    if (sub === '/') return { kind: 'dir', ino: stableIno('/proc'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
-    if (sub === '/self') return { kind: 'dir', ino: stableIno('/proc/self'), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
+    const dir = (): ChronologFsStat => ({ kind: 'dir', ino: stableIno(sub === '/' ? '/proc' : '/proc' + sub), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true })
+    const file = (text: string): ChronologFsStat => {
+      const bytes = utf8(text)
+      return { kind: 'file', ino: stableIno('/proc' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+    }
+    if (sub === '/' || sub === '/self') return dir()
     if (sub === '/self/info.json') {
-      const info = { osTopic: this.#host.osTopic ?? null, sourceTopic: this.#resolveSourceTopic(), dbTopics: this.#listDbTopics(), timeMs: this.#host.timeMs }
-      const bytes = utf8(JSON.stringify(info, null, 2) + '\n')
-      return { kind: 'file', ino: stableIno('/proc/self/info.json'), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
+      return file(JSON.stringify({ osTopic: this.#host.osTopic ?? null, sourceTopic: this.#resolveSourceTopic(), dbTopics: this.#listDbTopics(), timeMs: this.#host.timeMs }, null, 2) + '\n')
     }
-    const segs = sub.slice(1).split('/')
-    const pid = segs[0]!
-    const entry = this.#allProcs().get(pid)
-    if (!entry) return null
-    if (segs.length === 1) return { kind: 'dir', ino: stableIno('/proc/' + pid), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
-    if (segs.length !== 2) return null
-    const file = segs[1]!
-    if (file === 'status.json') {
-      const bytes = utf8(JSON.stringify({ topic: entry.topic, ...entry.proc }, null, 2) + '\n')
-      return { kind: 'file', ino: stableIno('/proc' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
-    }
-    if (file === 'cmdline') {
-      const args = Array.isArray(entry.proc.args)
-        ? entry.proc.args.map(String).join(' ')
-        : (typeof entry.proc.command === 'string' ? entry.proc.command : '')
-      const bytes = utf8(args + '\n')
-      return { kind: 'file', ino: stableIno('/proc' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
-    }
-    if (file === 'stdout') {
-      const stdout = typeof entry.proc.stdout === 'string' ? entry.proc.stdout : ''
-      const bytes = utf8(stdout)
-      return { kind: 'file', ino: stableIno('/proc' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
-    }
-    return null
+    const [number, name, ...more] = sub.slice(1).split('/')
+    if (!PROCESS_RE.test(number!) || more.length > 0 || (name !== undefined && !PROCESS_FILES.includes(name))) return null
+    const at = this.#processes().get(number!)
+    if (at === undefined) return null
+    if (name === undefined) return dir()
+    const proc = this.#askValue(at.topic, { query: 'get', arguments: { pid: at.pid } })
+    if (!isRecord(proc)) return null
+    if (name === 'status.json') return file(JSON.stringify({ topic: at.topic, ...proc }, null, 2) + '\n')
+    if (name === 'stdout') return file(typeof proc.stdout === 'string' ? proc.stdout : '')
+    // As on Linux, each argument ends with a NUL
+    return file(Array.isArray(proc.argv) ? proc.argv.map(arg => String(arg) + '\0').join('') : '')
   }
 
   #readdirProc(sub: string): ChronologFsDirEntry[] | null {
-    if (sub === '/') {
-      const entries: ChronologFsDirEntry[] = [{ name: 'self', kind: 'dir', ino: stableIno('/proc/self') }]
-      for (const pid of [...this.#allProcs().keys()].sort()) {
-        entries.push({ name: pid, kind: 'dir', ino: stableIno('/proc/' + pid) })
-      }
-      return entries
-    }
+    if (sub === '/') return ['self', ...this.#processes().keys()].map(name => ({ name, kind: 'dir', ino: stableIno('/proc/' + name) }))
     if (sub === '/self') return [{ name: 'info.json', kind: 'file', ino: stableIno('/proc/self/info.json') }]
-    const segs = sub.slice(1).split('/')
-    if (segs.length === 1 && this.#allProcs().has(segs[0]!)) {
-      const pid = segs[0]!
-      return [
-        { name: 'cmdline', kind: 'file', ino: stableIno(`/proc/${pid}/cmdline`) },
-        { name: 'status.json', kind: 'file', ino: stableIno(`/proc/${pid}/status.json`) },
-        { name: 'stdout', kind: 'file', ino: stableIno(`/proc/${pid}/stdout`) },
-      ]
-    }
-    return null
+    if (!PROCESS_RE.test(sub.slice(1)) || !this.#processes().has(sub.slice(1))) return null
+    return PROCESS_FILES.map(name => ({ name, kind: 'file', ino: stableIno(`/proc${sub}/${name}`) }))
   }
 
   // ---- /sys (Plan 9 topic & CAS introspection + control) ----------------------------------------
