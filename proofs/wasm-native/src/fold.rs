@@ -507,7 +507,6 @@ impl Program {
         Boundary {
             push: side(1),
             pull: side(1 + n),
-            lines: vec![],
         }
     }
 

@@ -12,9 +12,7 @@ const PUBLIC: &str = "private-balance-public";
 const HIDDEN_RUN: &str = "private-balance-hidden-run";
 const HIDDEN_PROGRAM: &str = "private-balance-hidden-program";
 const NOTES: &str = "private-notes-public";
-const DRIVE: &str = "drive-cat-system";
-const FILES: &str = "package-files-system";
-const ALL: [&str; 6] = [PUBLIC, HIDDEN_RUN, HIDDEN_PROGRAM, NOTES, DRIVE, FILES];
+const ALL: [&str; 4] = [PUBLIC, HIDDEN_RUN, HIDDEN_PROGRAM, NOTES];
 
 struct Fixture {
     proof: Vec<u8>,
@@ -30,11 +28,7 @@ fn fixture(name: &str) -> Fixture {
         proof: file("proof.bin").unwrap(),
         run: file("run.bin").unwrap(),
         program: file("program.bin").ok().map(|p| p.try_into().unwrap()),
-        module: match name {
-            DRIVE => std::fs::read(here.join("../../wasi/fixtures/tool.wasm")).unwrap(),
-            FILES => std::fs::read(here.join("../../wasi/fixtures/wat/look.wasm")).unwrap(),
-            _ => module(&name[..name.find("-public").or(name.find("-hidden")).unwrap()]),
-        },
+        module: module(&name[..name.find("-public").or(name.find("-hidden")).unwrap()]),
     }
 }
 fn module(name: &str) -> Vec<u8> {
@@ -95,8 +89,8 @@ fn none_holds_for_another_run_or_another_program() {
             assert!(!takes(&f.proof, run, f.by()));
         }
     }
-    let [public, hidden_run, _, notes, drive, files] = &all;
-    for f in [public, hidden_run, drive, files] {
+    let [public, hidden_run, _, notes] = &all;
+    for f in [public, hidden_run] {
         assert!(!takes(&f.proof, &f.run, By::Module(&notes.module)));
         // The same code with something behind it that never runs is another program, too
         let other = [&f.module[..], &[0, 2, 1, b'x']].concat();
@@ -154,21 +148,14 @@ fn a_known_program_is_not_shown_as_a_hidden_one_nor_the_reverse() {
 
 /// Which module of ours a proof is made with is in the open, and nobody can take one for the other.
 #[test]
-fn a_run_with_files_is_not_shown_as_one_without_nor_the_reverse() {
+fn a_proof_with_the_system_is_not_taken() {
     quiet();
     for name in ALL {
         let f = fixture(name);
         let (with, shards) = wire::read(&f.proof).unwrap();
-        let other = match with {
-            With::Names => With::System,
-            With::System => With::Names,
-        };
-        assert!(!takes(&wire::write(other, &shards), &f.run, f.by()), "{name}");
-        if with == With::System {
-            for by in [[0; 32], f.run.clone().try_into().unwrap()] {
-                assert!(!takes(&f.proof, &f.run, By::Hidden(by)), "{name}");
-            }
-        }
+        assert_eq!(with, With::Names);
+        let other = wire::write(With::System, &shards);
+        assert!(!takes(&other, &f.run, f.by()), "{name}");
     }
 }
 
@@ -180,8 +167,6 @@ fn no_byte_can_be_changed() {
         (HIDDEN_RUN, 24),
         (HIDDEN_PROGRAM, 48),
         (NOTES, 16),
-        (DRIVE, 24),
-        (FILES, 16),
     ] {
         let f = fixture(name);
         let (_, shards) = wire::read(&f.proof).unwrap();
@@ -210,7 +195,7 @@ fn no_byte_can_be_changed() {
 #[test]
 fn no_bytes_can_be_missing_or_more() {
     quiet();
-    for name in [PUBLIC, HIDDEN_PROGRAM, DRIVE] {
+    for name in [PUBLIC, HIDDEN_PROGRAM] {
         let f = fixture(name);
         let n = f.proof.len();
         for cut in [0, 1, 14, 15, 16, 17, 60, 64, n / 2, n - 16, n - 1] {

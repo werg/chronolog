@@ -2632,7 +2632,7 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
         Role::System => (FRAME, OWN_FRAMES * FRAME),
     };
     Ok(Unit {
-        lines: out.lines.into(),
+        lines: out.lines,
         first_line: out.first,
         stack,
         globals,

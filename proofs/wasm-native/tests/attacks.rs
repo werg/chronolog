@@ -100,9 +100,9 @@ fn every_tag_has_one_length() {
     let p = five();
     let run = p.run(&[], 10).unwrap();
     let b = p.boundary(&run.shown);
-    for side in [0, 1] {
-        b.each(side, |tag, words| put(tag, words.len(), "the boundary"));
-        }
+    for (tag, words) in b.push.iter().chain(&b.pull) {
+        put(*tag, words.len(), "the boundary");
+    }
     for program in [
         chronolog_wasm_native::stated::hidden(),
         chronolog_wasm_native::stated::translation(),
@@ -112,8 +112,8 @@ fn every_tag_has_one_length() {
             ..program
         };
         let b = program.boundary(&run.shown);
-        for side in [0, 1] {
-            b.each(side, |tag, words| put(tag, words.len(), "a boundary of our own modules"));
+        for (tag, words) in b.push.iter().chain(&b.pull) {
+            put(*tag, words.len(), "a boundary of our own modules");
         }
     }
 }

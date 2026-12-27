@@ -22,11 +22,7 @@ use binius_math::{FieldBuffer, multilinear::eq::eq_ind_partial_eval_scalars};
 use binius_verifier::config::B128;
 use rayon::prelude::*;
 
-use crate::{
-    chip::{Chip, Columns, Flush},
-    lower::program::Lines,
-    machine::{TAKEN, tag},
-};
+use crate::chip::{Chip, Columns, Flush};
 
 use crate::{Error, Outcome};
 
@@ -35,8 +31,6 @@ use crate::{Error, Outcome};
 pub struct Boundary {
     pub push: Vec<(u64, Vec<u64>)>,
     pub pull: Vec<(u64, Vec<u64>)>,
-    /// Lines of programs, each with the number of the first: pushed as nobody has read them, and pulled as they are at the end.
-    pub lines: Vec<(u32, Lines)>,
 }
 
 #[inline]
@@ -90,8 +84,10 @@ pub fn leftovers(
     let mut add = |push: bool, tag: u64, words: Vec<u64>| {
         *all.entry((tag, words)).or_insert(0) += if push { 1 } else { -1 };
     };
-    for side in [0, 1] {
-        boundary.each(side, |tag, words| add(side == 0, tag, words.to_vec()));
+    for (push, tuples) in [(true, &boundary.push), (false, &boundary.pull)] {
+        tuples
+            .iter()
+            .for_each(|(tag, words)| add(push, *tag, words.clone()));
     }
     for (chip, columns) in chips {
         for f in &chip.flushes {
@@ -178,44 +174,26 @@ pub fn block_eq<E: FieldOps>(at: usize, log_block: usize, point: &[E]) -> E {
 pub type Tuples<E> = Vec<(u64, Vec<E>)>;
 
 impl Boundary {
-    fn sides(&self) -> [&Vec<(u64, Vec<u64>)>; 2] {
-        [&self.push, &self.pull]
-    }
-    /// How many tuples are pushed, and how many pulled.
-    fn tuples(&self) -> [usize; 2] {
-        let lines: usize = self.lines.iter().map(|(_, lines)| lines.len()).sum();
-        self.sides().map(|side| side.len() + lines)
-    }
-    /// All that is pushed (`side` 0) or pulled (1), with its tag. A program with the system has some hundred thousand lines, so nobody holds all of it.
-    pub fn each(&self, side: usize, mut to: impl FnMut(u64, &[u64])) {
-        for (tag, words) in self.sides()[side] {
-            to(*tag, words);
-        }
-        for (first, lines) in &self.lines {
-            for (line, i) in (*first..).zip(lines) {
-                to(tag::ROM, &i.tuple(line, [0, TAKEN][side]));
-            }
-        }
-    }
     /// What is pushed, and what is pulled.
     pub fn numbers<E>(&self, mut number: impl FnMut(B128) -> E) -> [Tuples<E>; 2] {
-        [0, 1].map(|side| {
-            let mut all = vec![];
-            self.each(side, |tag, words| {
-                all.push((tag, words.iter().map(|w| number(elem(*w))).collect()));
-            });
-            all
+        [&self.push, &self.pull].map(|side| {
+            let side = side.iter();
+            side.map(|(tag, words)| (*tag, words.iter().map(|w| number(elem(*w))).collect()))
+                .collect()
         })
     }
 }
 
-/// What a tuple is worth.
-fn worth_of<E>(tag: u64, words: impl Iterator<Item = E>, beta: &E, gammas: &[E]) -> E
+fn product_of<E>(tuples: &Tuples<E>, beta: &E, gammas: &[E]) -> E
 where
     E: FieldOps<Scalar = B128> + From<B128>,
 {
-    let words = words.zip(&gammas[1..]).map(|(w, g)| g.clone() * w).sum::<E>();
-    beta.clone() + gammas[0].clone() * E::from(elem(tag)) + words
+    let all = tuples.iter().map(|(tag, words)| {
+        let each = words.iter().zip(&gammas[1..]);
+        let words = each.map(|(w, g)| g.clone() * w.clone()).sum::<E>();
+        beta.clone() + gammas[0].clone() * E::from(elem(*tag)) + words
+    });
+    all.product()
 }
 
 fn power<E: FieldOps>(base: &E, n: usize) -> E {
@@ -308,19 +286,11 @@ pub fn balanced(
     gammas: &[B128],
     ratios: &[B128],
 ) -> Result<(), Error> {
-    let mut longest = 0;
-    let worth = [0, 1].map(|side| {
-        let mut all = B128::ONE;
-        boundary.each(side, |tag, words| {
-            longest = longest.max(words.len());
-            all *= worth_of(tag, words.iter().map(|w| elem(*w)), &beta, gammas);
-        });
-        all
-    });
-    if longest >= n_gammas(chips) {
+    let mut all = boundary.push.iter().chain(&boundary.pull);
+    if all.any(|(_, words)| words.len() >= n_gammas(chips)) {
         return Err("a tuple that no chip could take".into());
     }
-    if left(chips, boundary.tuples(), worth, &beta, ratios) == B128::ZERO {
+    if excess(chips, &boundary.numbers(|n| n), &beta, gammas, ratios) == B128::ZERO {
         Ok(())
     } else {
         Err("the proof is not about this program and this output".into())
@@ -330,7 +300,7 @@ pub fn balanced(
 /// Zero if all shards together with the boundary push what they pull.
 pub fn excess<E>(
     chips: &[(&Chip, usize)],
-    boundary: &[Tuples<E>; 2],
+    [push, pull]: &[Tuples<E>; 2],
     beta: &E,
     gammas: &[E],
     ratios: &[E],
@@ -338,26 +308,12 @@ pub fn excess<E>(
 where
     E: FieldOps<Scalar = B128> + From<B128>,
 {
-    let sides = boundary.each_ref();
-    let worth = sides.map(|side| {
-        let all = side.iter();
-        all.map(|(tag, words)| worth_of(*tag, words.iter().cloned(), beta, gammas))
-            .product()
-    });
-    left(chips, sides.map(Vec::len), worth, beta, ratios)
-}
-
-/// The same by what the boundary's tuples of each side come to, and how many there are.
-fn left<E: FieldOps>(
-    chips: &[(&Chip, usize)],
-    [n_push, n_pull]: [usize; 2],
-    [push, pull]: [E; 2],
-    beta: &E,
-    ratios: &[E],
-) -> E {
     let stack = Stack::new(chips);
-    let pushed = stack.tuples[0] * ratios.len() + n_push;
-    let pulled = stack.tuples[1] * ratios.len() + n_pull;
+    let [pushed, pulled] = [
+        stack.tuples[0] * ratios.len() + push.len(),
+        stack.tuples[1] * ratios.len() + pull.len(),
+    ];
+    let [push, pull] = [push, pull].map(|side| product_of(side, beta, gammas));
     let push = push * power(beta, pulled.saturating_sub(pushed));
     let pull = pull * power(beta, pushed.saturating_sub(pulled));
     push - pull * ratios.iter().cloned().product::<E>()

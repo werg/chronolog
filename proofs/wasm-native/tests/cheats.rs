@@ -25,7 +25,7 @@ fn inst(class: Class, a: u32, d: u32, b: u32, next: u32, c: [u64; 3]) -> Inst {
 }
 fn program(lines: Vec<Inst>, memory_pages: u32) -> Program {
     let first = Unit {
-        lines: lines.into(),
+        lines,
         stack: (0, 2 * FRAME),
         memory_pages,
         max_pages: memory_pages,

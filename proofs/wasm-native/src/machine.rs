@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// What a tuple is about.
-pub(crate) mod tag {
+mod tag {
     pub const STATE: u64 = 1; // pc, frame, time
     pub const ROM: u64 = 2; // line, class, fields, three constants, how often it was read
     pub const MEM: u64 = 3; // cell, value, time
@@ -846,7 +846,7 @@ fn pages() -> Chip {
 }
 
 /// What a line's tuple has in place of how often it was read when it leaves for [`lines`]. No run reads a line so often.
-pub(crate) const TAKEN: u64 = 1 << 63;
+const TAKEN: u64 = 1 << 63;
 
 /// Every line that a run reads, with how often it was read. Inputs: on, line, class, fields, three constants, reads.
 ///
@@ -1756,9 +1756,11 @@ impl Runs for Program {
         };
         b.push.push((tag::STATE, vec![line as u64, frame, TICK]));
         b.pull.push((tag::END, vec![]));
-        if !self.pinned {
-            let lines = known.iter().map(|u| (u.first_line, u.lines.clone()));
-            b.lines.extend(lines);
+        for unit in known.iter().filter(|_| !self.pinned) {
+            for (line, i) in (unit.first_line..).zip(&unit.lines) {
+                b.push.push((tag::ROM, i.tuple(line, 0)));
+                b.pull.push((tag::ROM, i.tuple(line, TAKEN)));
+            }
         }
         for s in self.spaces() {
             b.push.push((tag::CHAIN, vec![s.start - 1, 0]));

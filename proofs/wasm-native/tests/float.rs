@@ -502,10 +502,7 @@ fn holds(tables: &[Vec<u64>; 2], change: impl Fn(&mut [Columns]), hiding: bool) 
         let there = (0..1 << 3).filter(|i| t.eval(&f.on, *i) == 1);
         pull.extend(there.map(|i| (1, f.words.iter().map(|w| t.eval(w, i)).collect())));
     }
-    let boundary = Boundary {
-        pull,
-        ..Default::default()
-    };
+    let boundary = Boundary { push: vec![], pull };
     let system = System::new(chips.map(|c| (c, 3)).into(), 1, hiding, 1);
     let proof = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         system.prove(&[], &boundary, |_| columns.clone(), rng())

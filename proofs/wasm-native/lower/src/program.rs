@@ -1,10 +1,5 @@
 //! What a program of the machine is made of.
 
-use std::{
-    ops::{Deref, DerefMut},
-    sync::Arc,
-};
-
 pub const FRAME: u64 = 4096;
 /// The slot of a frame that has the return address.
 pub const RETURN: u32 = 4095;
@@ -178,8 +173,8 @@ impl Inst {
         let to = (self.b as u64) << 24 | (self.next as u64) << 36;
         self.a as u64 | (self.d as u64) << 12 | to | self.fuel << 60
     }
-    pub fn tuple(&self, line: u32, reads: u64) -> [u64; 7] {
-        [
+    pub fn tuple(&self, line: u32, reads: u64) -> Vec<u64> {
+        vec![
             line as u64,
             self.class as u64,
             self.fields(),
@@ -262,44 +257,10 @@ pub mod floats {
     }
 }
 
-/// The lines of a program. Copies share them until one is changed: the system has over 300,000.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Lines(Arc<Vec<Inst>>);
-impl From<Vec<Inst>> for Lines {
-    fn from(lines: Vec<Inst>) -> Self {
-        Self(Arc::new(lines))
-    }
-}
-impl Deref for Lines {
-    type Target = Vec<Inst>;
-    fn deref(&self) -> &Vec<Inst> {
-        &self.0
-    }
-}
-impl DerefMut for Lines {
-    fn deref_mut(&mut self) -> &mut Vec<Inst> {
-        Arc::make_mut(&mut self.0)
-    }
-}
-impl<'a> IntoIterator for &'a Lines {
-    type Item = &'a Inst;
-    type IntoIter = std::slice::Iter<'a, Inst>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-impl<'a> IntoIterator for &'a mut Lines {
-    type Item = &'a mut Inst;
-    type IntoIter = std::slice::IterMut<'a, Inst>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter_mut()
-    }
-}
-
 /// What a lowered module is: what a verifier has to know of it, or whoever hides it has to commit to.
 #[derive(Clone, Debug, Default)]
 pub struct Unit {
-    pub lines: Lines,
+    pub lines: Vec<Inst>,
     pub first_line: u32,
     /// Where its frames can be, from and to: what lies further is too deep.
     pub stack: (u64, u64),

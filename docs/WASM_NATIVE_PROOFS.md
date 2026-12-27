@@ -20,8 +20,7 @@ With both, a name is about a real module, though nobody but the prover knows whi
 
 A run may also trap, run out of fuel, or have too many calls in each other. Its name then says which of these it was and all that it had cost (its limit, if the fuel ran out in an instruction or a call), and has no output, as by the reference. How much of the fuel was for instructions only an exit says.
 
-**Runs with files** are proved with the reference's own system as a second trusted module ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)): the drive, packages and whatever else a program calls, as long as it starts no other. A device compares what the run read with the files as they are for it.
-If one has changed, the proof answers nothing (`WASI_PROCESS_READS_STALE`). Such a proof can be of a hidden run, not yet of a hidden program.
+**Runs with files** have proofs ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)) that no device checks yet: a check takes about 200 MB as WebAssembly, and a Worker has 128. Such a proof is refused by name (`WASI_PROCESS_PROOF_WITH_FILES`).
 
 What has no proof yet is refused, and never proved differently: instructions that change a table, and, without that system, every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
@@ -50,7 +49,7 @@ What programs with private state need and don't have yet:
 2. **Translations of hidden programs in a certificate**, folded to the size of one proof. Until then a hidden program is taken only by who checked its translation elsewhere. Programs that all may know, with hidden runs, don't need it.
 3. **Proofs inside of runs** (`given`). `private-history` checks another proof, and has no proof here. It needs folding, and `zk_verify` for this profile (next point).
 4. **`zk verify` in the OS.** `chronolog_proc.zk_verify` takes at most 1 MiB and an image of 32 bytes, and these proofs have 1.1 to 1.3 MB and need the module. It needs a call with the module's bytes, a larger limit, `zk` built again, and the same in the other provers' guests, which say what a run was told.
-5. **Runs that start other programs.**
+5. **Checks of runs with files**, and proofs of runs that start other programs.
 6. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it.
 
 ## How it works

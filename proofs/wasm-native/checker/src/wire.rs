@@ -10,6 +10,7 @@ const NONE: u8 = u8::MAX;
 
 /// Which module of ours a proof is made with: the one that only names a run, or the system, which answers whatever a program calls (`stated::process`). A proof says so itself. That decides nothing about
 /// what it shows: either way the run is one of the program that the checker was given, and has the name that it was given.
+/// The checker doesn't take the second kind yet: its check needs too much memory as WebAssembly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum With {
     Names = 0,
