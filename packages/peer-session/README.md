@@ -307,7 +307,7 @@ The main entry also reads content lists and blobs (`contentListNodes`, `contentR
 | `/short-number` | Four-digit ZRTP-style short authentication string exchange (`NumberCommitment`, `NumberAnswer`, `NumberOpening`, `NumberError`) for out-of-band device verification |
 | `/passkey` | Ask for or make a passkey, and derive, lock and unlock with it for a named purpose |
 | `/entrance` | Join a log, or come back to it with helpers, before a page is open: `LogEntrance`, `RecoveryNumbers`, guardians (`createGuardians`, `openRecoveryShare`, `deriveRecoveryKeyring`). A session loads it when it needs it |
-| `/proofs` | Explicit proof/receipt verifier helpers (`installReceiptVerifierModule`, `RECEIPT_VERIFIER_CAS_REF`, `SP1_RECEIPT_VERIFIER_CAS_REF`, `ReceiptProof`, `ReceiptLimits`) |
+| `/proofs` | Explicit proof/receipt verifier helpers (`installReceiptVerifierModule`, `RECEIPT_VERIFIER_CAS_REF`, `SP1_RECEIPT_VERIFIER_CAS_REF`, `WASM_NATIVE_CHECKER_CAS_REF`, `ReceiptProof`, `ReceiptLimits`) |
 | `/committee` | A committee member's seat (`joinCommittee`, `createCommitteeEngine`) and the journal of what a key signed (`ProtocolStepJournal`) |
 | `/native` | Node devices, built-in SQLite storage, IPC, reducer workers, native protocol engines and the committee engine (`loadCommitteeEngine`) |
 | `/sandbox` | `QuickJsSandbox`, for a page that makes its own sandbox. It comes without what runs processes, which `/kernel` loads too |
@@ -330,5 +330,5 @@ When installed from the published `@chronolog/peer-session` package (`pnpm packa
 | `/mldsa65.wasm` | FIPS 204 ML-DSA-65 signing and verification module |
 | `/state-tree.wasm`, `/tree-check.wasm` | `@chronolog/state-tree` prover/builder (`installStateTree`) and lightweight proof verifier (`installTreeCheck`) |
 | `/engine.wasm` | Raft and Malachite WASI reactor bytes for `createCommitteeEngine` |
-| `/receipt-verifier-metered.wasm`, `/sp1-receipt-verifier-metered.wasm` | Metered RISC Zero and SP1 WASI process receipt verifiers for `installReceiptVerifierModule` |
+| `/receipt-verifier-metered.wasm`, `/sp1-receipt-verifier-metered.wasm`, `/wasm-native-checker-metered.wasm` | Metered checkers of process proofs by RISC Zero, SP1 and our own prover, for `installReceiptVerifierModule` |
 | `/zk-seat.wasm` | Plonky3 BLAKE3 STARK seat prover and verifier for `installZkSeatWasm` |

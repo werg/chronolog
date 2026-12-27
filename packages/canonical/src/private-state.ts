@@ -81,7 +81,7 @@ const ENDS = ['exit', 'signal', 'trapped', 'fuel_exhausted', 'stack_exhausted', 
 export interface SeenRun {
   readonly run: string
   readonly place: string
-  readonly opened: { readonly program?: string; readonly args?: readonly string[]; readonly outcome?: { readonly end: string; readonly code: number; readonly signal: number }; readonly stdout?: string }
+  readonly opened: { readonly program?: string; readonly rules?: string; readonly args?: readonly string[]; readonly outcome?: { readonly end: string; readonly code: number; readonly signal: number }; readonly stdout?: string }
 }
 /** `takeRun` without its imports, for a program that goes by what a run was asked and what it said. Null: it has another form, something in it isn't of this run, or `place` is closed. */
 export function seeRun(sha256: Sha256Hex, bytes: Uint8Array): SeenRun | null {
@@ -105,13 +105,13 @@ export function seeRun(sha256: Sha256Hex, bytes: Uint8Array): SeenRun | null {
     at = end
     from = field + 1
   }
-  const [program, args, place, outcome, stdout] = [0, 2, 7, 8, 9].map(field => open.get(field))
+  const [program, rules, args, place, outcome, stdout] = [0, 1, 2, 7, 8, 9].map(field => open.get(field))
   if (at !== bytes.length || place === undefined) return null
   const half = (of: number): Uint8Array => bytesOf(sha256(bytes.subarray(256 * of, 256 * of + 256)))
   return {
     run: sha256(join(half(0), half(1))), place: hex(place),
     opened: {
-      ...(program === undefined ? {} : { program: `cas:sha256-${hex(program)}` }), ...(args === undefined ? {} : { args: textOf(args).split('\0').slice(0, -1) }),
+      ...(program === undefined ? {} : { program: `cas:sha256-${hex(program)}` }), ...(rules === undefined ? {} : { rules: textOf(rules) }), ...(args === undefined ? {} : { args: textOf(args).split('\0').slice(0, -1) }),
       ...(outcome === undefined ? {} : { outcome: { end: ENDS[outcome[0]!] ?? '', code: outcome[1]! | (outcome[2]! << 8) | (outcome[3]! << 16) | (outcome[4]! << 24), signal: outcome[5]! } }),
       ...(stdout === undefined ? {} : { stdout: textOf(stdout) }),
     },

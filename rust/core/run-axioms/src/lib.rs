@@ -4,10 +4,10 @@ extern crate alloc;
 
 pub mod axioms;
 // JSON as the proof guest reads it: what `JSON.parse` reads, with whole numbers only
-#[path = "../../../../proofs/wasi/core/src/json.rs"]
+#[path = "../../../../proofs/system/core/src/json.rs"]
 #[allow(dead_code, clippy::inherent_to_string)]
 pub mod json;
 // The fields of a run as `zk verify --json` has them
-#[path = "../../../../proofs/wasi/core/src/view.rs"]
+#[path = "../../../../proofs/system/core/src/view.rs"]
 pub mod view;
 pub mod run;

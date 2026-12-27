@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { expect, it } from 'vitest'
-import { PROCESS_RULES, PUBLIC_RUN, handOverRun, openRun, runArgs, runEnvironment, runFuel, runJournal, runKey, runLimits, runOutcome, stateRun, takeRun } from './run-statement.js'
+import { PROCESS_RULES, PUBLIC_RUN, handOverRun, openRun, runArgs, runEnvironment, runFuel, runJournal, runKey, readOutcome, runLimits, runOutcome, SLICE_ENDS, sliceOutcome, RUN_ENDS, stateRun, takeRun } from './run-statement.js'
 
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex')
 const bytes = (text: string): Uint8Array => new Uint8Array(Buffer.from(text))
@@ -21,11 +21,23 @@ const salt = new Uint8Array(32).fill(3)
 it('gives a run the name that all give it', () => {
   const open = stateRun(PUBLIC_RUN, fields)
   expect([open.question, open.answer, open.run, stateRun(salt, fields).run].map(hex)).toEqual([
-    'ec9ee512759c519fd9b03ae0750df9dab990fce765af1ba8d8babe66eebcd360',
+    'dfc9515e64cd4ee74f51d0b9100b942729404ec7f2f58ca5e3e71187b40a8119',
     '0587b01695b7c0e66319714650aaab70d5f3a39075ec2e087fc0b3a39f5e8f4a',
-    '4c6a904300c0e7512af8cf71f2d01d958d7ebac4c9c09e7544d8a19f40f1fdb1',
-    '6d2f729fe520fdd508a42662efdbb4067e618796b176692801569101d8fad885',
+    '3bd4ac90082916073bed3d18c20c43399a615db92ce34956019a6bce1b8357dd',
+    '37e8633e3e1a179dd4b91f530bf923488da5922d6b30779e109a7d6f87c38239',
   ])
+})
+
+it('says of a slice that it is one, whatever it ended with', () => {
+  const ends = [...RUN_ENDS.map(end => runOutcome(end)), ...SLICE_ENDS.map(end => sliceOutcome(end))].map(hex)
+  expect(ends).toEqual(['00', '01', '02', '03', '04', '05', '06', '80', '81', '82', '83', '84', '85', '86', '87'].map(end => `${end}0000000000`))
+  expect(hex(stateRun(salt, { ...fields, rules: bytes('a slice'), outcome: sliceOutcome('exit', -2) }).run)).toBe('af542f7cdb227a132396cea0438977556af050d7c66ac64d8ecbde85335de5f6')
+  expect(hex(stateRun(salt, { ...fields, rules: bytes('a slice'), outcome: sliceOutcome('suspended', 1) }).run)).toBe('7669309dfe65820396edb08a3fc17b22765271bfb766f7a3abda513f22a4b4c7')
+  expect(readOutcome(sliceOutcome('suspended', 1))).toEqual({ slice: true, end: 'suspended', code: 1, signal: 0 })
+  expect(readOutcome(sliceOutcome('exit', -2, 9))).toEqual({ slice: true, end: 'exit', code: -2, signal: 9 })
+  expect(readOutcome(runOutcome('exit', -2))).toEqual({ slice: false, end: 'exit', code: -2, signal: 0 })
+  // `suspended` without the mark of a slice, an end that there isn't, and other lengths
+  for (const no of ['070000000000', '880000000000', 'ff0000000000', '8000000000', '80000000000000', '']) expect(readOutcome(Uint8Array.from(Buffer.from(no, 'hex')))).toBeNull()
 })
 
 it('opens single fields of a run, and none that it did not have', () => {
@@ -49,7 +61,7 @@ it('hands a run over with the fields that are open', () => {
   const { leaves, run } = stateRun(salt, fields)
   const open = { stdout: { key: runKey(salt, 'stdout'), bytes: fields.stdout }, stderr: { key: runKey(salt, 'stderr'), bytes: new Uint8Array() } }
   const all = handOverRun(leaves, open)
-  expect(hex(new Uint8Array(createHash('sha256').update(all).digest()))).toBe('436ddabe60568f3116373334a9ca87c503c1aa965ebd068819281c284c841b93')
+  expect(hex(new Uint8Array(createHash('sha256').update(all).digest()))).toBe('fdf660fbdb834e96fd65410649201c772c3c3a249b3be659afb479cf0624dda5')
   expect(takeRun(all)).toMatchObject({ leaves, run, open })
   for (let at = 0; at < all.length; at++) {
     const other = all.slice()

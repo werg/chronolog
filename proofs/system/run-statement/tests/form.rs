@@ -39,10 +39,10 @@ fn a_run_has_the_name_that_all_give_it() {
     assert_eq!(
         [public.question, public.answer, public.run, sealed.run].map(|d| hex(&d)),
         [
-            "ec9ee512759c519fd9b03ae0750df9dab990fce765af1ba8d8babe66eebcd360",
+            "dfc9515e64cd4ee74f51d0b9100b942729404ec7f2f58ca5e3e71187b40a8119",
             "0587b01695b7c0e66319714650aaab70d5f3a39075ec2e087fc0b3a39f5e8f4a",
-            "4c6a904300c0e7512af8cf71f2d01d958d7ebac4c9c09e7544d8a19f40f1fdb1",
-            "6d2f729fe520fdd508a42662efdbb4067e618796b176692801569101d8fad885",
+            "3bd4ac90082916073bed3d18c20c43399a615db92ce34956019a6bce1b8357dd",
+            "37e8633e3e1a179dd4b91f530bf923488da5922d6b30779e109a7d6f87c38239",
         ]
     );
 }
@@ -66,7 +66,7 @@ fn a_run_is_handed_over_with_the_fields_that_are_open() {
     assert_eq!(fuel(9, 7), FUEL);
     assert_eq!(
         hex(&hash(&[&all])),
-        "436ddabe60568f3116373334a9ca87c503c1aa965ebd068819281c284c841b93"
+        "fdf660fbdb834e96fd65410649201c772c3c3a249b3be659afb479cf0624dda5"
     );
     let read = OpenRun::read(hash, &all).unwrap();
     assert_eq!(read.names, names(hash, &leaves));
