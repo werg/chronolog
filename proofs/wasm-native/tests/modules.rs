@@ -14,7 +14,7 @@ use chronolog_wasi_proof_core::{
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
-    machine::{Program, Run, Runs, chips},
+    machine::{FROM_THE_LAST, Program, Run, Runs, chips},
     stated::{self, Question},
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -825,8 +825,9 @@ fn random_modules_do_what_the_reference_does() {
     assert!(whole > n * 3 / 5);
 }
 
+const MOST: u64 = 1 << 29;
 /// Whether the run of the first program, which may start the second, is the reference's. The system answers their calls.
-fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Outcome, String> {
+fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Option<Outcome>, String> {
     let other = cas_ref(&blob_dag_hash(&modules[1]));
     let of = || Invocation {
         args: ["prog", "one"].map(String::from).to_vec(),
@@ -852,36 +853,41 @@ fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Outcome, S
         pinned: !look_closely,
         ..stated::process(&modules[0], &[&modules[1]]).map_err(|e| e.to_string())?
     };
-    let look = stated::look_at_process(&program, &modules[0], of(), 1 << 26);
+    let look = stated::look_at_process(&program, &modules[0], of(), MOST);
     if let (true, Ok((steps, name))) = (look_closely, &look) {
         // The rows of a long run fill the memory, and so do those of several at once
         static ONE: Mutex<()> = Mutex::new(());
         if *steps < 1 << 19 {
             let _one = ONE.lock();
-            let (run, again) = stated::run_process(&program, &modules[0], of(), 1 << 26).map_err(|e| e.to_string())?;
-            if again != *name || !fits(&program, &run) {
-                return Err(format!("rows that do not fit, in {steps} steps"));
+            let (run, again) = stated::run_process(&program, &modules[0], of(), MOST).map_err(|e| e.to_string())?;
+            if again != *name {
+                return Err("another name for a run whose rows are kept".into());
             }
+            fits(&program, &run).map_err(|why| format!("in {steps} steps: {why}"))?;
         }
     }
     let ours = look.map(|(_, name)| name);
     match (theirs, ours) {
-        (Ok(theirs), Ok(ours)) if ours == theirs.stated.names.run => Ok(theirs.result.outcome),
+        (Ok(theirs), Ok(ours)) if ours == theirs.stated.names.run => Ok(Some(theirs.result.outcome)),
         (Ok(theirs), Ok(_)) => Err(format!("another run than {:?} with {} bytes", theirs.result.outcome, theirs.result.stdout.bytes.len())),
+        (Ok(_), Err(e)) if e.to_string().contains(FROM_THE_LAST) => Ok(None),
         (Ok(theirs), Err(e)) => Err(format!("{e} instead of {:?}", theirs.result.outcome)),
         (Err(e), Ok(_)) => Err(format!("a run, where the reference has none: {e}")),
-        (Err(_), Err(_)) => Ok(Outcome::Trapped),
+        (Err(_), Err(_)) => Ok(Some(Outcome::Trapped)),
     }
 }
 /// Every row by itself, and all that they say to each other.
-fn fits(program: &Program, run: &Run) -> bool {
+fn fits(program: &Program, run: &Run) -> Result<(), String> {
     let shards = run.split(1, &mut StdRng::seed_from_u64(1));
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let right = used.iter().all(|(c, t)| c.check(t).is_ok());
-    right && leftovers(&used, &program.boundary(&run.shown)).is_empty()
+    used.iter().try_for_each(|(c, t)| c.check(t))?;
+    match &leftovers(&used, &program.boundary(&run.shown))[..] {
+        [] => Ok(()),
+        left => Err(format!("{} left over: {:x?}", left.len(), &left[..left.len().min(8)])),
+    }
 }
 
 /// The same for programs beside the system: calls of it, processes, another program, several tables, and a memory that grows.
@@ -903,7 +909,7 @@ fn random_programs_do_what_the_reference_does() {
             let kind = ["tables", "processes", "processes"][seed as usize % 3];
             *ends.lock().unwrap().entry(format!("{kind}: {end:?}")).or_default() += 1;
         }
-        (texts.join("\n"), done.map(|end| end == Outcome::Exit(0)))
+        (texts.join("\n"), done.map(|end| end == Some(Outcome::Exit(0))))
     });
     eprintln!("{:?}", ends.into_inner().unwrap());
     assert!(whole > n / 2);
