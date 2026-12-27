@@ -33,6 +33,7 @@ import {
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
+import type { WasiProcessProofProfile } from './wasi-process-verifier.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
@@ -2235,7 +2236,7 @@ export interface WasiProcV3Observer {
   /** Optional import wrapper (used by process-proof capture to guard unprovable imports on scheduled runs too). */
   readonly wrapImports?: (imports: WebAssembly.Imports, isRoot: boolean) => WebAssembly.Imports
   /** A proof that the run checked itself (`chronolog_proc.zk_verify`), and what it was told: 1 that it holds. */
-  readonly proofChecked?: (proof: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
+  readonly proofChecked?: (proof: { readonly profile: WasiProcessProofProfile; readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
   /** The store that the run's files are read from, those of its packages and of the drive, in place of the run's own. */
   readonly filesFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
   /** Remaining fuel of the run right before conclusion (used by process-proof capture). */

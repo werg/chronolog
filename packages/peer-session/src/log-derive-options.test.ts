@@ -9,7 +9,7 @@ const all: { readonly [name in keyof Options]-?: NonNullable<Options[name]> } = 
   policy: { mode: 'trust', trustedSigners: signers, threshold: 1 }, attest: 'own',
   processProofs: { trustedJetImages: images, vkWords: [], trustedVkSigners: vkSigners, vkThreshold: 1, compileProofs: [], trustedVkBindings: vkBindings },
   verify,
-  deferUnclaimedMs: 5, claimAnySize: true, runLane: { run: () => Promise.reject(new Error('not called')), close: () => undefined },
+  deferUnclaimedMs: 5, claimAnySize: true, runLane: { run: () => Promise.reject(new Error('not called')), prove: () => Promise.reject(new Error('not called')), close: () => undefined },
   sp1Prover,
 }
 
