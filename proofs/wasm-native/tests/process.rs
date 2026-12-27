@@ -7,15 +7,16 @@ use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, CLAIMED, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
+    machine::{ALONE, CLAIMED, Class, GLOBALS, Keep, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
     stated,
     system::System,
 };
 use lower::program::{Border, CALL, OWNER, Unit, WINDOW};
-use rand::rng;
+use rand::{SeedableRng, rng, rngs::StdRng};
 use serde_json::Value;
 
 const MOST: u64 = 1 << 24;
+const KEPT: Keep = Keep { rows: usize::MAX, snaps: 1 };
 
 fn module(items: &str, body: &str) -> Vec<u8> {
     wat::parse_str(format!(
@@ -253,11 +254,23 @@ fn sizes_past_4_gib_are_the_runtimes() {
     let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
     for name in ["shared-from-4-gib", "far-sums", "folder-of-a-child"] {
-        let (module, of) = case(name);
-        let (_, said) = stated::run_process(&program(&module, &of), &module, of, MOST).unwrap();
-        let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["journal"].as_str().unwrap();
-        assert_eq!(said.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
+        named_by_the_runtime(&cases, name);
     }
+}
+/// The log as files and asked much, a job's devices, and pipes that are full.
+#[test]
+fn folders_of_the_log_are_the_runtimes() {
+    let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
+    let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
+    for name in ["log-in-the-root", "log-source", "log-source-branches", "log-site", "log-database", "log-topics", "own-pipe", "own-pipe-stops", "job-devices", "asks-300", "asks-long"] {
+        named_by_the_runtime(&cases, name);
+    }
+}
+fn named_by_the_runtime(cases: &[Value], name: &str) {
+    let (module, of) = case(name);
+    let (_, said) = stated::run_process(&program(&module, &of), &module, of, MOST).unwrap();
+    let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["journal"].as_str().unwrap();
+    assert_eq!(said.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
 }
 
 /// The limit may be as large as the rules let it be: only what was used has to fit into the time.
@@ -330,6 +343,16 @@ fn a_child_begins_as_its_parent_was() {
     let asked = request_of(&module, of);
     let honest = program.run(&asked, MOST).unwrap();
     assert!(sound(&program, &honest));
+    // A long run makes the same rows again
+    let tables = |run: &Run| -> Vec<Vec<u64>> {
+        let shards = run.split(3, &mut StdRng::seed_from_u64(1)).of(&program);
+        let all = (0..3).flat_map(|i| shards.columns(i));
+        all.map(|c| c.words).collect()
+    };
+    for snaps in [512, 1] {
+        let long = program.passes(&asked, MOST, u64::MAX, None, Keep { rows: 0, snaps }).unwrap();
+        assert!(tables(&honest) == tables(&long));
+    }
     let name = |run: &Run| lower::output(&run.shown, 0);
     assert_eq!(name(&honest), theirs.stated.names.run);
     assert_eq!(accepted(&program, &honest), [Some(true); 2]);
@@ -345,7 +368,7 @@ fn a_child_begins_as_its_parent_was() {
     const CHAIN: u64 = 4;
     const BIRTH: u64 = 14;
     for (lie, stops) in [(Lie::Late(cell), BIRTH), (Lie::Fresh(cell), CHAIN)] {
-        let run = program.passes(&asked, MOST, u64::MAX, Some(lie)).unwrap();
+        let run = program.passes(&asked, MOST, u64::MAX, Some(lie), KEPT).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
         assert_eq!(uneven(&program, &run), [stops].into(), "{lie:?}");
         // Each row is right by itself, so there is a proof, and it is the verifier that refuses it
@@ -461,7 +484,7 @@ fn a_turn_ends_where_it_is_over() {
     const STATE: u64 = 1;
     let mut others = 0;
     for n in 0..places {
-        let run = program.passes(&request, MOST, u64::MAX, Some(Lie::Turn(n))).unwrap();
+        let run = program.passes(&request, MOST, u64::MAX, Some(Lie::Turn(n)), KEPT).unwrap();
         assert_eq!(uneven(&program, &run), [STATE].into(), "place {n}");
         if [0, places - 1].contains(&n) {
             assert_eq!(accepted(&program, &run), [Some(false); 2], "place {n}");
@@ -573,7 +596,11 @@ fn a_program_without_a_proof_is_not_started() {
     let (known, run) = start(child("(call $exit (i32.const 3))"));
     assert_eq!(known, 1);
     run.unwrap();
-    let (known, run) = start(child("(table.set (i32.const 0) (ref.func $exit)) (call $exit (i32.const 3))"));
+    let writes = child("(table.set (i32.const 0) (ref.func $exit)) (call $exit (i32.const 3))");
+    let (known, run) = start(writes.clone());
     assert_eq!(known, 0);
     assert!(run.is_err());
+    // As the first program it is refused by what it does. `modules.rs` makes none for that reason
+    let why = stated::process(&writes, &[]).err().unwrap().to_string();
+    assert!(why.contains("writes to a table"), "{why}");
 }

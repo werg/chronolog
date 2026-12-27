@@ -19,10 +19,12 @@ mod float;
 #[cfg(test)]
 mod passes;
 pub mod program;
+pub mod slices;
 mod slots;
 mod tables;
 mod vector;
 use program::*;
+use slices::{Mark, Slices};
 
 pub type Reg = u32;
 
@@ -135,11 +137,15 @@ enum I {
     Frame(Reg, u64),
     /// Goes to the system, and goes on here.
     Settle,
+    /// The number of the line where a block begins.
+    Line(Reg, Block),
 }
 
 #[derive(Clone, Debug)]
 enum End {
     Jump(Block),
+    /// Goes on there after a call, which ends the block. While that is under way the program may stop, and then the other one is what reads the slots.
+    Site(Block, Block),
     Br(Cc, bool, V, V, Block, Block),
     /// By a comparison of floating point: its flags as those of `I::Float`.
     BrFloat(u64, V, V, Block, Block),
@@ -180,7 +186,7 @@ impl I {
                 f(b);
             }
             I::Select(_, a, b, c) | I::Blake(a, b, c) | I::Bear(a, b, c) => [a, b, c].into_iter().for_each(f),
-            I::Get(..) | I::Call(_) | I::Fuel(_) | I::Settle | I::Time(_) | I::Frame(..) => {}
+            I::Get(..) | I::Call(_) | I::Fuel(_) | I::Settle | I::Time(_) | I::Frame(..) | I::Line(..) => {}
         }
     }
     fn def(&mut self) -> Option<&mut Reg> {
@@ -195,6 +201,7 @@ impl I {
             | I::Select(d, ..)
             | I::Load { d, .. }
             | I::Get(d, _)
+            | I::Line(d, _)
             | I::Time(d)
             | I::Frame(d, _) => Some(d),
             _ => None,
@@ -216,7 +223,7 @@ impl End {
     fn to(&self) -> [Option<Block>; 2] {
         match self {
             End::Jump(a) => [Some(*a), None],
-            End::Br(.., a, b) | End::BrFloat(.., a, b) | End::Due(a, b) => [Some(*a), Some(*b)],
+            End::Br(.., a, b) | End::BrFloat(.., a, b) | End::Due(a, b) | End::Site(a, b) => [Some(*a), Some(*b)],
             _ => [None; 2],
         }
     }
@@ -233,6 +240,8 @@ struct Fun {
     /// How much deeper its frame is than its caller's.
     step: u64,
     place: Place,
+    /// Blocks whose lines somebody has to find. They have some of their own.
+    marks: Vec<(Block, Mark)>,
     /// The first slot that isn't its own.
     top: Reg,
     /// For each of the compiler's slots the one of its upper half, if it holds vectors. Empty in a function without any.
@@ -316,6 +325,7 @@ impl Fun {
             results: 0,
             step,
             place,
+            marks: vec![],
             top: BRIDGE,
             high: vec![],
         }
@@ -808,6 +818,7 @@ struct Lower<'m> {
     data: Vec<Option<(u64, u32)>>,
     /// The number of its first own global.
     globals: u32,
+    slices: Option<Slices<'m>>,
 }
 
 /// Where the number of a memory begins in that of a page: an address has 16 bits less there.
@@ -835,7 +846,11 @@ impl Lower<'_> {
         }
     }
 
-    fn function(&self, f: &CompiledFunc) -> Result<Fun, String> {
+    fn function(&self, number: u32, f: &CompiledFunc) -> Result<Fun, String> {
+        let stops = match &self.slices {
+            Some(all) => all.of(number, f)?,
+            None => BTreeMap::new(),
+        };
         let mut starts = vec![false; f.ops.len() + 1];
         starts[0] = true;
         for (i, op) in f.ops.iter().enumerate() {
@@ -889,7 +904,27 @@ impl Lower<'_> {
             if !open {
                 continue;
             }
+            let site = stops.get(&(i as u32));
+            if let (Some(site), Op::ChargeFuel(n)) = (site, op) {
+                g.between(f, number, site, *n as u64);
+                continue;
+            }
             open = self.op(f, &mut g, op, &|t| block_of[t as usize], i as u32)?;
+            if let Some(site) = site {
+                let step = match op {
+                    Op::CallDirect { func, .. } => self.step(*func),
+                    Op::CallIndirect { table, .. } => self.table_steps[*table as usize],
+                    _ => return Err("a stop at what is no call".into()),
+                };
+                // What comes back is read by whoever goes on
+                let is = &mut g.blocks[g.at].0;
+                let call = is
+                    .iter()
+                    .rposition(|i| matches!(i, I::Call(_) | I::CallR(..)));
+                let results = is.split_off(call.ok_or("a call without its line")? + 1);
+                g.after_call(f, number, site, step);
+                g.blocks[g.at].0 = results;
+            }
         }
         Ok(g)
     }
@@ -1859,6 +1894,8 @@ struct Out {
     missing: Vec<(u32, String)>,
     /// The index of the first function of the program, if its traps have a proof.
     traps: Option<usize>,
+    /// Where the lines of [`Fun::marks`] are.
+    marks: Vec<(Mark, u32)>,
     /// Lines whose next one is the start of a function or a block.
     fuel: u64,
 }
@@ -1923,15 +1960,20 @@ impl Out {
         {
             return Err(format!("slot {r} is read before it is written"));
         }
+        if !f.marks.is_empty() {
+            f.frames_are_whole()?;
+        }
         // Slots in the order of their use, after the parameters and results
         let spare = pack(f, self.room)?;
-        // Blocks that only go on to another one have no line, unless they cost fuel
+        // Blocks that only go on to another one have no line, unless they cost fuel or are looked for
         let mut alias: Vec<Block> = (0..f.blocks.len()).collect();
+        let mut marked = vec![false; f.blocks.len()];
+        f.marks.iter().for_each(|(b, _)| marked[*b] = true);
         for b in 0..alias.len() {
             let mut t = b;
             for _ in 0..alias.len() {
                 match &f.blocks[t] {
-                    (is, End::Jump(n)) if is.is_empty() => t = *n,
+                    (is, End::Jump(n)) if is.is_empty() && !marked[t] => t = *n,
                     _ => break,
                 }
             }
@@ -1939,7 +1981,8 @@ impl Out {
         }
         let mut reached = vec![false; f.blocks.len()];
         let mut order = vec![];
-        let mut work = vec![alias[0]];
+        let mut work: Vec<Block> = f.marks.iter().map(|(b, _)| *b).collect();
+        work.push(alias[0]);
         while let Some(b) = work.pop() {
             if !std::mem::replace(&mut reached[b], true) {
                 order.push(b);
@@ -1947,15 +1990,22 @@ impl Out {
             }
         }
         let base = self.lines.len();
+        let mut lines_of = vec![];
         let mut place = vec![0u32; f.blocks.len()];
         for b in order {
             place[b] = self.here();
             let (is, end) = f.blocks[b].clone();
+            let to = |t: Block| UNPLACED | alias[t] as u32;
             for i in is {
+                if let I::Line(d, t) = i {
+                    self.put(Class::Li, 0, d, 0, [to(t) as u64, 0, 0]);
+                    lines_of.push(self.lines.len() - 1);
+                    continue;
+                }
                 self.line(i, spare, calls, steps);
             }
-            let to = |t: Block| UNPLACED | alias[t] as u32;
             match end {
+                End::Site(t, _) => self.go_on(to(t)),
                 End::Jump(t) => {
                     if self.fuel > 0 || self.here() == place[b] {
                         self.put(Class::Li, 0, spare, 0, [0; 3]);
@@ -2004,7 +2054,8 @@ impl Out {
                     self.settle();
                 }
                 End::Trap(_) if self.traps.is_some() => {
-                    if self.fuel > 0 {
+                    // All traps are one line, and a block that somebody has to find needs one of its own
+                    if self.fuel > 0 || marked[b] && self.here() == place[b] {
                         self.put(Class::Li, 0, spare, 0, [0; 3]);
                     }
                     let to = Ended::Trapped.line();
@@ -2028,14 +2079,19 @@ impl Out {
                 }
             }
         }
+        let find = |t: u32| {
+            if t & UNPLACED != 0 {
+                place[(t & !UNPLACED) as usize]
+            } else {
+                t
+            }
+        };
+        for i in lines_of {
+            let line = &mut self.lines[i].c[0];
+            *line = find(*line as u32) as u64;
+        }
+        (self.marks).extend(f.marks.iter().map(|(b, m)| (*m, place[*b])));
         for i in &mut self.lines[base..] {
-            let find = |t: u32| {
-                if t & UNPLACED != 0 {
-                    place[(t & !UNPLACED) as usize]
-                } else {
-                    t
-                }
-            };
             i.next = find(i.next);
             if matches!(i.class, Class::BrI | Class::BrR | Class::Due) {
                 i.c[1] = (find(i.c[1] as u32) ^ i.next) as u64;
@@ -2053,7 +2109,7 @@ impl Out {
     }
 
     /// A way into a function that is `step` away, for a caller that knows it only to be in the next frame: takes the arguments there and brings the results back.
-    fn bridge(&mut self, entry: u32, step: u64, of: &FuncSig) -> u32 {
+    fn bridge(&mut self, entry: u32, step: u64, of: &FuncSig) -> (u32, u32) {
         let upper = vector::upper(of);
         let [params, results] = [of.params.len(), of.results.len()].map(|n| 0..n as Reg);
         let at = self.here();
@@ -2064,6 +2120,7 @@ impl Out {
         }
         self.call(Class::Call, 0, d, b, step - FRAME);
         self.lines.last_mut().unwrap().next = entry;
+        let back = self.here();
         // The function goes back by all of its step, so this is the caller's frame, and only one slot of it is free
         for i in results.chain(upper[1].iter().copied()) {
             self.put(Class::Get, 0, BRIDGE, 0, frame(step, i));
@@ -2071,7 +2128,7 @@ impl Out {
         }
         self.put(Class::Get, 0, BRIDGE, 0, frame(FRAME, RETURN));
         self.put(Class::Ret, BRIDGE, 0, 0, [0; 3]);
-        at
+        (at, back)
     }
 
     /// The fields `d` and `b` of a line that begins a call.
@@ -2153,6 +2210,7 @@ impl Out {
             Far::OfMemory(g) => [GLOBALS + g as u64, MEMORY_MASK, 0],
         };
         match i {
+            I::Line(..) => unreachable!("its place is known when all lines are there"),
             I::Fuel(n) => self.fuel += n,
             I::Pay(v) => {
                 let v = self.reg(v, spare);
@@ -2430,7 +2488,7 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
 /// The same, and the values of a function share their slots from `room` slots on. Everybody has to take the same number: this one is for tests, where small functions share too.
 #[doc(hidden)]
 pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, String> {
-    placed(m, role, room, At::default())
+    build(m, role, room, At::default(), None)
 }
 
 /// Where a program stands among those of a run.
@@ -2453,10 +2511,10 @@ pub const fn who(number: u64) -> u64 {
 
 /// The same for a program that isn't the first one of a run.
 pub fn beside(m: &CompiledModule, at: At) -> Result<Unit, String> {
-    placed(m, Role::Run, BRIDGE, at)
+    build(m, Role::Run, BRIDGE, at, None)
 }
 
-fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, String> {
+fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Option<Slices<'m>>) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
         Role::Guest | Role::Run => Place { who: who(at.number), entries: at.entries, ..GUEST },
@@ -2543,6 +2601,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         lists,
         data,
         globals: place.globals + FIRST_GLOBAL + LENGTHS + lengths.len() as u32,
+        slices,
     };
     let of_system = |f: &u32| (*f as usize) < m.imports.len();
     l.table_deep = (0..m.tables.len() as u32)
@@ -2624,8 +2683,11 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
             }
         });
     }
-    for f in &m.funcs {
-        all.push(l.function(f)?);
+    for (n, f) in (0..).zip(&m.funcs) {
+        all.push(l.function(n, f)?);
+    }
+    if l.slices.is_some() {
+        all.push(l.between_slices(start)?);
     }
 
     let steps: Vec<u64> = all.iter().map(|f| f.step).collect();
@@ -2667,6 +2729,8 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         let shift = (at & 7) * 8;
         *cell = *cell & !(0xff << shift) | (byte as u64) << shift;
     };
+    // From where to where its memory may have something else than zeros at first
+    let mut data_at = (u64::MAX, 0);
     for (d, place_of) in m.data_segments.iter().zip(&l.data) {
         let Some(at) = &d.offset else {
             if let Some((first, _)) = place_of {
@@ -2677,8 +2741,12 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
             continue;
         };
         let at = constant(at, &own)?;
-        if at + d.bytes.len() as u64 > pages as u64 * 65536 {
+        let end = at + d.bytes.len() as u64;
+        if end > pages as u64 * 65536 {
             return Err("data outside of the memory".into());
+        }
+        if end > at {
+            data_at = (data_at.0.min(at), data_at.1.max(end));
         }
         d.bytes
             .iter()
@@ -2696,7 +2764,13 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
             entry
         } else {
             let of = &m.types[type_of];
-            *(bridges.entry((entry, step))).or_insert_with(|| out.bridge(entry, step, of))
+            *bridges.entry((entry, step)).or_insert_with(|| {
+                let (at, back) = out.bridge(entry, step, of);
+                if l.slices.is_some() {
+                    out.bridge_between_slices(f - m.imports.len() as u32, step, back);
+                }
+                at
+            })
         };
         if far >> 24 != 0 {
             return Err("a function with too large a frame".to_string());
@@ -2732,6 +2806,10 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
             put_cell(first + f as u64 + 1, entry_of(t as u32, f)?);
         }
     }
+    let mut image: Vec<_> = image.into_iter().filter(|(_, v)| *v != 0).collect();
+    if l.slices.is_some() {
+        image.extend(l.table_of_sites(start, &out.marks, data_at)?);
+    }
     // Every number of a line has one meaning
     let lines = NOWHERE as usize - out.missing.len();
     let most_globals = if guest { GUEST_ROOM } else { GUEST_GLOBALS } as usize;
@@ -2765,7 +2843,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         memory_pages: pages,
         max_pages: most,
         table_len,
-        image: image.into_iter().filter(|(_, v)| *v != 0).collect(),
+        image,
         missing: out.missing,
     })
 }
@@ -2869,6 +2947,13 @@ fn system_import(name: &str, place: Place) -> Option<Fun> {
             f = Fun::new(4, 4, FRAME, place);
             f.i(I::Put(R(0), GUEST.of_memory(MOST)));
             f.i(I::Get(0, GUEST.of_memory(PAGES)));
+            f.end(End::Return);
+        }
+        // pay(fuel, _, _): so much more is in the time
+        "sha1" => {
+            f = Fun::new(3, 3, FRAME, place);
+            f.i(I::Pay(R(0)));
+            f.mov(0, K(0));
             f.end(End::Return);
         }
         // see(number, _, _, _): from now on the upper half of its addresses is the memory with this number. It is part of the word of every frame, and whoever goes back from here takes it along

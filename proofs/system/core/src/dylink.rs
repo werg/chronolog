@@ -129,14 +129,14 @@ pub fn normal_path(path: &str) -> Option<String> {
     Some(out)
 }
 
-struct Section<'a> {
-    id: u8,
-    body: &'a [u8],
+pub(crate) struct Section<'a> {
+    pub(crate) id: u8,
+    pub(crate) body: &'a [u8],
     start: usize,
     end: usize,
 }
 
-fn read_sections(bytes: &[u8]) -> Result<Vec<Section<'_>>, String> {
+pub(crate) fn read_sections(bytes: &[u8]) -> Result<Vec<Section<'_>>, String> {
     if bytes.len() < 8 || &bytes[0..8] != b"\0asm\x01\0\0\0" {
         return Err("not a WebAssembly module".into());
     }
@@ -647,6 +647,28 @@ pub fn side_segments_fit(prepared: &[u8], table_len: u64, global_vals: &[Option<
     true
 }
 
+/// Why a library is not loaded.
+#[derive(Debug)]
+pub enum Unloadable {
+    /// The runtime refuses it for this: `dlopen` answers 0, and `dlerror` says `<path>: refused (<this>)`.
+    Refused(String),
+    /// The runtime may load it, or refuse it in other words: the run has no proof.
+    Unlike(String),
+}
+
+/// What the runtime meters of a library (`sideBuild` in `wasi-proc-v3.ts`): `prepared` without its atomic instructions. `exceptions`:
+/// whether the program has the global by which functions say that they threw.
+pub fn lower_side(prepared: &[u8], exceptions: bool) -> Result<Vec<u8>, Unloadable> {
+    let plain = if exceptions { lower_side_exceptions(prepared).map_err(Unloadable::Unlike)? } else { prepared.to_vec() };
+    crate::side_atomics::lower_side_atomics(plain).map_err(|why| {
+        // The runtime lowers exceptions first for every program, and may have refused it there
+        match (why, lower_side_exceptions(prepared)) {
+            (Unloadable::Refused(why), Err(_)) => Unloadable::Unlike(why),
+            (why, _) => why,
+        }
+    })
+}
+
 /// Lower a plain (exception-free) `dylink.0` side module identically to
 /// `lowerWasmExceptions(prepared, 'side')` in `packages/materializer/src/wasm-exception-lowering.ts`:
 /// imports `(import "env" "__chronolog_exn" (global (mut i64)))` after the last global import,
@@ -771,7 +793,7 @@ pub fn lower_side_exceptions(prepared: &[u8]) -> Result<Vec<u8>, String> {
                     throws = true;
                 }
                 _ => {
-                    crate::meter::skip_immediates(&mut r, op).map_err(|Rejected(why)| why)?;
+                    crate::side_atomics::skip_any(&mut r, op).map_err(|Rejected(why)| why)?;
                 }
             }
         }
@@ -923,7 +945,7 @@ pub fn lower_side_exceptions(prepared: &[u8]) -> Result<Vec<u8>, String> {
                         let op = r.byte().map_err(|_| String::from("malformed module"))?;
                         match op {
                             0x02..=0x04 => {
-                                crate::meter::skip_immediates(&mut r, op).map_err(|Rejected(why)| why)?;
+                                crate::side_atomics::skip_any(&mut r, op).map_err(|Rejected(why)| why)?;
                                 code_out.extend_from_slice(&body[start..r.pos]);
                                 depth += 1;
                             }
@@ -941,7 +963,9 @@ pub fn lower_side_exceptions(prepared: &[u8]) -> Result<Vec<u8>, String> {
                             }
                             0x10 => {
                                 let callee = r.u32().map_err(|_| String::from("malformed module"))?;
-                                code_out.extend_from_slice(&body[start..r.pos]);
+                                // The linker leaves long numbers, and the runtime's pass writes short ones
+                                code_out.push(op);
+                                encode_u32(&mut code_out, callee);
                                 if may_throw.contains(&callee) || env_functions.contains(&callee) {
                                     code_out.push(0x23);
                                     code_out.extend_from_slice(&exn_global_leb);
@@ -958,7 +982,7 @@ pub fn lower_side_exceptions(prepared: &[u8]) -> Result<Vec<u8>, String> {
                                 }
                             }
                             0x11 => {
-                                crate::meter::skip_immediates(&mut r, op).map_err(|Rejected(why)| why)?;
+                                crate::side_atomics::skip_any(&mut r, op).map_err(|Rejected(why)| why)?;
                                 code_out.extend_from_slice(&body[start..r.pos]);
                                 code_out.push(0x23);
                                 code_out.extend_from_slice(&exn_global_leb);
@@ -979,7 +1003,7 @@ pub fn lower_side_exceptions(prepared: &[u8]) -> Result<Vec<u8>, String> {
                                 encode_u32(&mut code_out, if idx >= imported_globals { idx + 1 } else { idx });
                             }
                             _ => {
-                                crate::meter::skip_immediates(&mut r, op).map_err(|Rejected(why)| why)?;
+                                crate::side_atomics::skip_any(&mut r, op).map_err(|Rejected(why)| why)?;
                                 code_out.extend_from_slice(&body[start..r.pos]);
                             }
                         }
@@ -1010,7 +1034,7 @@ pub fn lower_side_exceptions(prepared: &[u8]) -> Result<Vec<u8>, String> {
 pub fn admit_side_module(bytes: &[u8], max_memory_bytes: u64) -> Result<(SideModule, Vec<u8>), String> {
     let side = parse_side_module(bytes)?;
     let metered = crate::meter::instrument_with(
-        &side.prepared,
+        &lower_side(&side.prepared, false).map_err(|why| format!("{why:?}"))?,
         max_memory_bytes,
         crate::meter::LinkingMode::Side,
         crate::meter::validate,
@@ -1869,20 +1893,16 @@ pub(crate) mod runtime {
         let engine = caller.data().dl_engine();
         let use_exn_lowering = dl.exn_global.is_some();
         for p in &mut plan {
-            let lowered_buf;
-            let to_meter: &[u8] = if use_exn_lowering {
-                match lower_side_exceptions(&p.side.prepared) {
-                    Ok(b) => {
-                        lowered_buf = b;
-                        &lowered_buf
-                    }
-                    Err(why) => {
-                        caller.data_mut().dl_put_state(sh, proc, dl);
-                        return Err(unlike::<T>(&p.path, &why));
-                    }
+            let to_meter: &[u8] = &match lower_side(&p.side.prepared, use_exn_lowering) {
+                Ok(lowered) => lowered,
+                Err(Unloadable::Refused(why)) => {
+                    let v = dl.fail(format!("{}: refused ({why})", p.path));
+                    return Ok((v, sh, proc, dl));
                 }
-            } else {
-                &p.side.prepared
+                Err(Unloadable::Unlike(why)) => {
+                    caller.data_mut().dl_put_state(sh, proc, dl);
+                    return Err(unlike::<T>(&p.path, &why));
+                }
             };
             let metered = match crate::meter::instrument_with(
                 to_meter,

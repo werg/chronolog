@@ -313,6 +313,8 @@ impl LiveInstance {
             }
             let depth = match why {
                 Why::Returned => return Err(End::Returned),
+                #[cfg(feature = "slices")]
+                Why::Saved => no(),
                 // It goes on right behind that place
                 Why::Asked if host.turn_over(self) => return Ok(Some(Turn::After)),
                 Why::Asked => continue,
@@ -380,6 +382,8 @@ impl LiveInstance {
                 let from = 8 * Border::Arguments as u32;
                 Why::Call(import, (0..params as u32).map(|i| number(Space::Border, from + 8 * i)).collect())
             }
+            #[cfg(feature = "slices")]
+            chronolog_wasm_lower::slices::SAVED => Why::Saved,
             _ => Why::Ended(Ended::ALL.into_iter().find(|e| *e as u64 == why).unwrap_or_else(|| no())),
         }
     }
@@ -391,10 +395,15 @@ enum Why {
     Asked,
     Ended(Ended),
     Call(usize, Vec<u64>),
+    /// It stands at one of its stops, for a slice is over.
+    #[cfg(feature = "slices")]
+    Saved,
 }
 
 include!(concat!(env!("OUT_DIR"), "/job.rs"));
 
+#[cfg(feature = "slices")]
+mod slices;
 /// The run has a proof of another one, if that is folded into its own. A run says so by its name, and nothing else counts as one here.
 fn proven(_: &[u8], journal: &[u8], image: &[u8; 32]) -> bool {
     let Ok(name) = journal.try_into() else { return false };
@@ -404,6 +413,14 @@ fn proven(_: &[u8], journal: &[u8], image: &[u8; 32]) -> bool {
 
 #[no_mangle]
 pub extern "C" fn _start() {
+    #[cfg(feature = "slices")]
+    slices::main();
+    #[cfg(not(feature = "slices"))]
+    whole();
+}
+/// A whole run, with all that the reference has for it.
+#[cfg_attr(feature = "slices", allow(dead_code))]
+fn whole() {
     let mut facts = Facts(0);
     let known: Vec<Known> = (0..facts.word()).map(|_| facts.known()).collect();
     // SAFETY: there is one thread
@@ -437,8 +454,12 @@ pub extern "C" fn _start() {
     };
     // What the reference has no result for has no proof
     let Ok(finished) = finished else { no() };
+    close(finished.stated.names.run);
+}
+/// Says the run's name, after which nothing comes.
+fn close(name: Digest) {
     // Births come in the order of their numbers, and this says that there are no more
     let [from, to] = LAST_NUMBERS;
     bear(from as u32, to as u32, None);
-    say(finished.stated.names.run.to_vec());
+    say(name.to_vec());
 }

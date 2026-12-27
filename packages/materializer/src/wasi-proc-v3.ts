@@ -41,7 +41,7 @@ import {
 import { watchedCalls } from './wasi-watch.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU } from './process-signals.js'
-import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
+import { PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet, type RunMount } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
@@ -216,8 +216,6 @@ const POSIX_HELD_MEMORY_BYTES = 1024 * 1024 * 1024
  * worker's, holds 3000 of the largest (those of functions with many locals), Firefox's and WebKit's over 8000.
  */
 const MAX_STACKED_UNITS = 1024, HOST_FRAME_UNITS = 8
-/** What a pipe takes from a process that cannot stop until it is read: the unpacked archive it writes before `tar` starts. */
-const UNSTOPPED_PIPE_BYTES = 64 * 1024 * 1024
 /** The processes of a job that have an instance at one time. */
 const MAX_LIVE_INSTANCES = 32
 /** A run's stdout or stderr past this refuses it (`wasi:output_too_large`). */
@@ -660,9 +658,10 @@ const callsProcesses = (bytes: Uint8Array): boolean => importsFunction(bytes, (m
 
 /**
  * What a program is run for: `child`, one that another started, always stops where it waits; `root` does if it has the calls to
- * wait for another process; `plain`, in a resident process's step, never does.
+ * wait for another process, and is alone in its job if not. So whoever is in a job with others runs in the form that stops, unless
+ * its program has none on any device (`runsWhole`).
  */
-type ProgramUse = 'plain' | 'root' | 'child'
+type ProgramUse = 'root' | 'child'
 
 /**
  * Up to this size a program is compiled where it is started (`posix-processes-v1`). Stopping to
@@ -1027,13 +1026,13 @@ const inHand = (bytes: Uint8Array): ProgramSource => ({ held: () => true, read: 
 function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes: number, asked: ProgramUse, builds?: RunBuilds, own = false): CompiledV3Module {
   const plainKey = `${source}:${maxMemoryBytes}`, stoppingKey = `${plainKey}:stopping`, use = deepPrograms.has(plainKey) ? 'child' : asked
   const fits = (mod: CompiledV3Module | undefined): mod is CompiledV3Module => mod !== undefined &&
-    (mod.dynamic || mod.runsWhole === true || (use === 'plain' ? mod.stoppable === undefined : (use === 'child' || mod.coop) === (mod.stoppable !== undefined)))
+    (mod.dynamic || mod.runsWhole === true || (use === 'child' || mod.coop) === (mod.stoppable !== undefined))
   if (own || program.held()) for (const key of use === 'child' ? [stoppingKey, plainKey] : [plainKey, stoppingKey]) {
     const hit = (own ? ownV3Cache : compiledV3Cache).get(key)
     if (fits(hit)) return hit
   }
   // A build kept beyond one run is taken instead of lowering and metering the source again.
-  if (!own) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : use === 'plain' ? [ANY_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
+  if (!own) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
     const stored = builds?.takeMain(source, maxMemoryBytes, lowerings) ?? null
     if (stored === null) break
     let taken = takenV3Cache.get(`${stored.lowering}:${stored.root}`)
@@ -1046,7 +1045,7 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
     if (use !== 'child' && taken.stoppable !== undefined || fits(taken)) return taken
   }
   const bytes = program.read()
-  const lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || use === 'root' && callsProcesses(bytes) ? 'stopping' : 'static'
+  const lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || callsProcesses(bytes) ? 'stopping' : 'static'
   const build = mainBuild(bytes, maxMemoryBytes, lowering, own)
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
@@ -2692,10 +2691,9 @@ function buildProcessHost(
     chargeOps(WASI_PROC_V3_PROCESS_START_FUEL)
     syncFuelToWasm()
   }
-  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. The proof guest shows none. */
+  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. */
   const deviceAt = (full: string) => {
-    const { schedule, signals, halts } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
-    if (node !== undefined) halts?.(full)
+    const { schedule, signals } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
     return node === undefined ? null : { ...node, size: 0, mode: node.kind === 'dir' ? 0o755 : 0o666, updatedAtMs: 0, readOnly: false }
   }
   const ext = new WasiExt(table, {
@@ -2724,9 +2722,8 @@ function buildProcessHost(
 
   /** What the directory at `path` has. */
   const directory = (path: string): ReturnType<DemandVfs['readdir']> => {
-    const { schedule, signals, halts } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
+    const { schedule, signals } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
     if (signals === undefined || items === null || (path !== '/dev' && path !== '/dev/pts')) return items
-    halts?.(path)
     return [...items, ...table.net.devicesIn(path, schedule.placeOf(table.pid)!.session)].sort((a, b) => (a.name < b.name ? -1 : 1))
   }
 
@@ -3544,7 +3541,9 @@ function* runJob(
     const turn: ProcessTurn = {
       stop: null, over: -1n, fork: null, inside: own.mod.stoppable === undefined ? 1 : 0,
       scheduler: {
-        schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
+        schedule, stop,
+        // Not where a proof is asked for: writing on would hide a wait, which no such program may have there
+        stays: own.mod.runsWhole === true && !shared.exactTraps,
         time: shared.time,
         signalled: () => state.pending.length > 0,
         tables: () => [...procs.values()].map(p => p.state.table),
@@ -4539,7 +4538,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         if (descriptor.queriesLog === true) {
           const cfsHints = isRecord(inputs.chronologFs) ? inputs.chronologFs : {}
           vfs.setChronologFs(new ChronologFs({
-            cas,
+            cas: shared.cas,
             partition: readPart,
             content,
             charge: bytes => { shared.charge(bytes) },
