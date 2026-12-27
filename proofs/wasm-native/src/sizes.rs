@@ -146,7 +146,9 @@ mod tests {
                     let lens = tables.filter_map(|((_, cs), log)| {
                         Some(BatchCommitLayout::for_constraint_system(cs, log?).n_witness_elems)
                     });
-                    let words = 2usize << Shape::new(lens.collect(), 1).log_len();
+                    let lens: Vec<usize> = lens.collect();
+                    let none = vec![(0, 0); lens.len()];
+                    let words = 2usize << Shape::new(lens, none, 1).log_len();
                     assert_eq!(words, 1 << class, "{kind:?} {class} {shards}");
                 }
             }

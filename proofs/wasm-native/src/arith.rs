@@ -13,7 +13,7 @@ use binius_core::{
 use binius_field::{Field, PackedField, Rijndael8b, field::FieldOps};
 use binius_iop::channel::IOPVerifierChannel;
 use binius_iop_prover::channel::IOPProverChannel;
-use binius_ip::channel::WordIPVerifierChannel;
+use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel};
 use binius_ip_prover::channel::IPProverChannel;
 use binius_m4_prover::OperandColumns;
 use binius_math::{
@@ -23,7 +23,7 @@ use binius_math::{
 use binius_prover::{
     fold_word::{BitAxisFolder, FoldedWord, WordAxisFolder},
     protocols::{
-        bitand, intmul,
+        binmul, bitand, intmul,
         rerand::OperandWitness,
         shift::{
             KeyCollection, KeySegment, OperandClaims, PreparedOperandClaims, ShiftChallengePoint,
@@ -77,14 +77,14 @@ impl<'a, E> Known<'a, E> {
     }
 }
 
-impl Known<'_, B128> {
-    pub fn check(self) -> Result<(), Error> {
-        if evaluate_words_mle::<B128, B128>(self.constants, &self.r_j, &self.r_y)
-            != self.constants_eval
-        {
-            return Err("other constants".into());
-        }
-        Ok(self.wiring.check_native()?)
+impl<E: FieldOps<Scalar = B128> + From<B128>> Known<'_, E> {
+    pub fn check<C>(self, channel: &mut C) -> Result<(), Error>
+    where
+        C: IPVerifierChannel<B128, Elem = E>,
+    {
+        let constants = evaluate_words_mle::<B128, E>(self.constants, &self.r_j, &self.r_y);
+        channel.assert_zero(constants - self.constants_eval)?;
+        Ok(self.wiring.check_symbolic(channel)?)
     }
 }
 
@@ -173,14 +173,20 @@ impl Setup {
                 .expect("columns of the same length");
             (columns, out)
         });
-        assert!(cs.bmul_constraints.is_empty());
-        let operands: Vec<_> = mul
-            .iter()
-            .map(|(columns, out)| OperandWitness {
-                words: columns.as_slices().into(),
-                claims: out.operand_claims(),
-            })
-            .collect();
+        let field = (!cs.bmul_constraints.is_empty()).then(|| {
+            let columns = OperandColumns::build(table, &cs.constants, &cs.bmul_constraints, alloc);
+            let out = binmul::prove::<_, B128, P, _>(columns.as_slices(), channel, alloc);
+            (columns, out)
+        });
+        let integers = mul.as_ref().map(|(columns, out)| OperandWitness {
+            words: columns.as_slices().into(),
+            claims: out.operand_claims(),
+        });
+        let fields = field.as_ref().map(|(columns, out)| OperandWitness {
+            words: columns.as_slices().into(),
+            claims: out.operand_claims(),
+        });
+        let operands: Vec<_> = integers.into_iter().chain(fields).collect();
         let AndCheckOutput {
             z_challenge,
             rerand,

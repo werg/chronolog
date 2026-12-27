@@ -13,6 +13,7 @@ use binius_iop::{
     basefold::compiler::BaseFoldVerifierCompiler,
     channel::{
         IOPVerifierChannel,
+        grinding::GrindingVerifierChannel,
         oracle_setup::{DummyElem, OracleSetupChannel},
     },
     fri::calculate_n_test_queries,
@@ -45,9 +46,9 @@ use sha2::{Digest, Sha256};
 use crate::{
     Error, arith,
     bus::{self, Boundary, Known},
-    chip::{Chip, Columns},
+    chip::{Chip, Columns, field},
     opening,
-    wide::{At, Committed, Shape},
+    wide::{At, Committed, KnownRoots, Pinned, Root, Shape, hashes},
 };
 
 pub type Packed = binius_field::arch::OptimalPackedB128;
@@ -58,6 +59,8 @@ pub struct System {
     setups: Vec<(arith::Setup, BatchCommitLayout)>,
     keys: Vec<KeyCollection>,
     wide: Shape,
+    /// The root of the pinned columns, if the chips have some.
+    root: Option<Root>,
     /// How many proofs of this kind make one.
     shards: usize,
     compiler: BaseFoldVerifierCompiler<B128>,
@@ -69,6 +72,8 @@ struct Outer {
     verifier: binius_spartan_verifier::IOPVerifier<B128>,
     layout: Arc<WitnessLayout<B128>>,
 }
+
+type Checked<C, E> = Result<(C, Vec<E>, E), Error>;
 
 /// What is left to check about values that everybody knows.
 struct Open<'a, E> {
@@ -101,8 +106,13 @@ impl System {
             hiding,
             roots: (shards > 1).then_some([0; 4]),
         };
-        let lens = setups.iter().map(|(_, layout)| layout.n_witness_elems);
-        let wide = Shape::new(lens.collect(), log_inverse_rate);
+        // Two words make an element
+        let lens = chips.iter().map(|(c, n)| c.n_committed() << (n - 1));
+        let pins = chips.iter().map(|(c, n)| {
+            let (len, begin) = c.pinned_words();
+            (len << (n - 1), begin << (n - 1))
+        });
+        let wide = Shape::new(lens.collect(), pins.collect(), log_inverse_rate);
         let mut dry = OracleSetupChannel::new(hiding);
         let outer = hiding.then(|| {
             let mut builder = IronSpartanBuilderChannel::new();
@@ -161,10 +171,36 @@ impl System {
             setups,
             keys,
             wide,
+            root: None,
             shards,
             compiler,
             outer,
         }
+    }
+
+    /// The commitment to the pinned columns: `pins` has for each chip those of one row after the other. Whoever makes it from the same words gets the same root.
+    pub fn pin(&self, pins: &[Vec<u64>]) -> Pinned<Packed> {
+        assert_eq!(pins.len(), self.chips.len());
+        let columns: Vec<Vec<B128>> = (self.chips.iter().zip(pins))
+            .map(|((chip, n), pins)| {
+                let words = chip.fill_pins(pins, *n);
+                let two = words.as_chunks::<2>().0.par_iter();
+                two.map(|[lo, hi]| field(*lo, *hi)).collect()
+            })
+            .collect();
+        self.wide.pin(&columns, &self.code(self.wide.log_domain()))
+    }
+
+    /// Proofs are only of rows with these pinned columns.
+    pub fn with_root(mut self, root: Root) -> Self {
+        assert!(self.wide.log_pin_lanes().is_some(), "nothing to pin");
+        self.root = Some(root);
+        self
+    }
+
+    fn code(&self, log_domain: usize) -> NeighborsLastMultiThread<GaoMateerPreExpanded<B128>> {
+        let domain = GaoMateerPreExpanded::generate(log_domain);
+        NeighborsLastMultiThread::new(domain, rayon::current_num_threads().ilog2() as usize)
     }
 
     /// How many words the commitment to all tables has room for. It is a power of two, and all of it costs.
@@ -193,6 +229,15 @@ impl System {
             put(&chip.name.bytes().map(u64::from).collect::<Vec<_>>());
             put(&[*log_rows as u64]);
         }
+        put(&match self.root {
+            Some(root) => root
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|w| u64::from_le_bytes(*w))
+                .collect(),
+            None => vec![],
+        });
         put(statement);
         for side in [&boundary.push, &boundary.pull] {
             put(&[side.len() as u64]);
@@ -260,17 +305,16 @@ impl System {
     /// That one shard's rows are right. Returns `beta` and the `gammas`, and the ratio of its products.
     fn verify_one(&self, about: About, proof: &[u8]) -> Result<(Vec<B128>, B128), Error> {
         let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof.to_vec());
-        let commitment = self.wide.receive(&mut transcript)?;
-        let mut channel = self
-            .compiler
-            .create_channel_from_transcript::<StdHashSuite, _, _>(&mut transcript);
-        let Open { chips, bus, tables } = match &self.outer {
+        let shown = match &self.outer {
             None => {
-                let open = verify_iop(&self.chips, &self.setups, &self.wide, about, &mut channel)?;
-                channel.finish()?;
-                open
+                let (_, first, ratio) = self.check(about, hashes(&mut transcript))?;
+                (first, ratio)
             }
             Some(outer) => {
+                let commitment = self.wide.receive(&mut hashes(&mut transcript))?;
+                let channel = self
+                    .compiler
+                    .create_channel_from_transcript::<StdHashSuite, _, _>(&mut transcript);
                 let mut channel =
                     ZKWrappedVerifierChannel::new(channel, &outer.verifier, outer.layout.clone())?;
                 let open = time("inner", || {
@@ -292,22 +336,61 @@ impl System {
                     .collect::<Option<_>>();
                 let tables = open.tables.open(value);
                 time("wrapped", || channel.finish())?;
-                chips
+                let open = chips
                     .zip(bus)
                     .zip(tables)
                     .map(|((chips, bus), tables)| Open { chips, bus, tables })
-                    .ok_or("a value that should be in the open is hidden")?
+                    .ok_or("a value that should be in the open is hidden")?;
+                self.check_open(open, commitment, &mut hashes(&mut transcript))?
             }
         };
-        bus.check(&self.chips())?;
-        for known in chips {
-            known.check()?;
-        }
-        time("tables", || tables.check(&self.wide))?;
-        time("open", || {
-            self.wide.verify(commitment, &tables.at, &mut transcript)
-        })?;
         transcript.finalize()?;
+        Ok(shown)
+    }
+
+    /// All of the check of one shard that doesn't hide, but for whether the bus is balanced: returns `beta` and the `gammas`, and the ratio of the shard's products. The channel can be a proof's bytes,
+    /// or whatever writes down what a check does.
+    pub(crate) fn check<C>(&self, about: About, mut channel: C) -> Checked<C, C::Elem>
+    where
+        C: KnownRoots + GrindingVerifierChannel,
+        C::Elem: FieldOps<Scalar = B128> + From<B128> + 'static,
+    {
+        assert!(self.outer.is_none(), "a proof that hides");
+        let commitment = self.wide.receive(&mut channel)?;
+        let mut channel = self.compiler.create_channel(channel);
+        let open = verify_iop(&self.chips, &self.setups, &self.wide, about, &mut channel)?;
+        let mut channel = channel.finish()?;
+        let (first, ratio) = self.check_open(open, commitment, &mut channel)?;
+        Ok((channel, first, ratio))
+    }
+
+    /// What is left of a check when all that it depends on is in the open.
+    fn check_open<C>(
+        &self,
+        open: Open<'_, C::Elem>,
+        commitment: C::Commitment,
+        channel: &mut C,
+    ) -> Result<(Vec<C::Elem>, C::Elem), Error>
+    where
+        C: KnownRoots,
+        C::Elem: FieldOps<Scalar = B128> + From<B128>,
+    {
+        let Open { chips, bus, tables } = open;
+        time("bus", || bus.check(&self.chips(), channel))?;
+        time("wiring", || {
+            chips.into_iter().try_for_each(|known| known.check(channel))
+        })?;
+        time("tables", || tables.check(&self.wide, channel))?;
+        let pinned = match (self.root, self.wide.log_pin_lanes()) {
+            (None, None) => None,
+            (Some(root), Some(log)) => {
+                Some(channel.known_root(root, 1 << log, self.wide.log_domain()))
+            }
+            _ => return Err("pinned columns, and no root to know them by".into()),
+        };
+        time("open", || {
+            self.wide.verify(commitment, pinned, &tables.at, channel)
+        })?;
         let n = 1 + bus::n_gammas(&self.chips());
         Ok((bus.drawn[..n].to_vec(), bus.ratio))
     }
@@ -321,13 +404,22 @@ impl System {
         statement: &[u64],
         boundary: &Boundary,
         columns: impl Fn(usize) -> Vec<Columns>,
+        rng: impl CryptoRng,
+    ) -> Vec<Vec<u8>> {
+        self.prove_pinned(None, statement, boundary, columns, rng)
+    }
+
+    /// `prove` for chips with pinned columns: `pinned` is what `pin` made.
+    pub fn prove_pinned(
+        &self,
+        pinned: Option<&Pinned<Packed>>,
+        statement: &[u64],
+        boundary: &Boundary,
+        columns: impl Fn(usize) -> Vec<Columns>,
         mut rng: impl CryptoRng,
     ) -> Vec<Vec<u8>> {
-        let domain = GaoMateerPreExpanded::generate(
-            (self.compiler.max_log_domain_size()).max(self.wide.log_domain()),
-        );
-        let ntt =
-            NeighborsLastMultiThread::new(domain, rayon::current_num_threads().ilog2() as usize);
+        assert_eq!(pinned.map(|p| p.root), self.root, "the columns that are pinned");
+        let ntt = self.code((self.compiler.max_log_domain_size()).max(self.wide.log_domain()));
         let compiler = Compiler::from_verifier_compiler(&self.compiler, ntt);
         let all = self.about(statement, boundary);
         let about = |shard| all.of(shard, None);
@@ -335,7 +427,7 @@ impl System {
         let pool = BufferPool::new();
         if self.shards == 1 {
             let go_on = Some(None);
-            return vec![self.prove_one(&compiler, about(0), &columns(0), go_on, &pool, &mut rng)];
+            return vec![self.prove_one(&compiler, pinned, about(0), &columns(0), go_on, &pool, &mut rng)];
         }
         let seeds: Vec<[u8; 32]> = (0..self.shards)
             .map(|_| {
@@ -347,7 +439,7 @@ impl System {
         let one = |shard: usize, go_on: Option<Option<&[B128]>>, about: About| {
             // The same numbers hide a table both times that it is committed
             let mut rng = StdRng::from_seed(seeds[shard]);
-            self.prove_one(&compiler, about, &columns(shard), go_on, &pool, &mut rng)
+            self.prove_one(&compiler, pinned, about, &columns(shard), go_on, &pool, &mut rng)
         };
         let roots: Vec<Vec<u8>> = (0..self.shards).map(|i| one(i, None, about(i))).collect();
         assert!(roots.iter().all(|r| r.len() == ROOT), "one commitment");
@@ -366,6 +458,7 @@ impl System {
     fn prove_one(
         &self,
         compiler: &Compiler,
+        pinned: Option<&Pinned<Packed>>,
         about: About,
         columns: &[Columns],
         go_on: Option<Option<&[B128]>>,
@@ -406,6 +499,7 @@ impl System {
             tables: &tables,
             packed: &views,
             committed: &committed,
+            pinned,
             about,
             shared,
         };
@@ -451,7 +545,7 @@ impl System {
             }
         };
         time("open", || {
-            committed.open(&self.wide, &at, &mut transcript, ntt, &alloc)
+            committed.open(&self.wide, pinned, &at, &mut transcript, ntt, &alloc)
         });
         transcript.finalize()
     }
@@ -466,7 +560,7 @@ type Compiler =
 
 /// What a shard's random numbers depend on besides its own tables.
 #[derive(Clone, Copy)]
-struct About {
+pub(crate) struct About {
     all: [u64; 4],
     hiding: bool,
     /// Of the tables of all shards, if there are several.
@@ -526,6 +620,7 @@ struct Proving<'a, 'p> {
     tables: &'a [ValueTable<&'a [Word]>],
     packed: &'a [FieldSlice<'a, Packed>],
     committed: &'a Committed<Packed, &'p BufferPool>,
+    pinned: Option<&'a Pinned<Packed>>,
     about: About,
     shared: Option<&'a [B128]>,
 }
@@ -564,6 +659,7 @@ impl<'p> Proving<'_, 'p> {
                 self.packed,
                 &self.system.wide,
                 self.committed,
+                self.pinned,
                 channel,
                 alloc,
             )
