@@ -1437,9 +1437,19 @@ pub struct Shards<'a> {
 /// The smallest table.
 const LEAST: usize = 3;
 
+fn words(chips: &[Chip], sizes: &[Option<usize>]) -> usize {
+    let each = chips.iter().zip(sizes);
+    each.map(|(c, log)| log.map_or(0, |log| c.n_words() << log))
+        .sum()
+}
+
 impl Shards<'_> {
     pub fn count(&self) -> usize {
         self.blinds.len().max(1)
+    }
+    /// Of the tables of each.
+    pub fn words(&self) -> usize {
+        words(&chips(), &self.sizes)
     }
     pub fn columns(&self, shard: usize) -> Vec<Columns> {
         let n = self.count();
@@ -1476,17 +1486,13 @@ impl Run {
         }
     }
 
-    /// As few shards as there can be with at most so many committed words in each.
+    /// As few shards as there can be with at most so many words in the tables of each.
     pub fn shards(&self, most: usize, rng: &mut impl CryptoRng) -> Shards<'_> {
         let chips = chips();
-        let words = |n: usize| -> usize {
-            let sizes = self.sizes(n);
-            let each = chips.iter().zip(sizes);
-            each.map(|(c, log)| log.map_or(0, |log| c.n_words() << log))
-                .sum()
-        };
         // At some point only the smallest tables are left
-        let n = (1..1 << 16).find(|n| words(*n) <= most).unwrap_or(1 << 16);
+        let n = (1..1 << 16)
+            .find(|n| words(&chips, &self.sizes(*n)) <= most)
+            .unwrap_or(1 << 16);
         self.split(n, rng)
     }
 

@@ -5,7 +5,7 @@ use chronolog_wasm_native::machine::{
     Class, FRAME, Inst, Program, Run, Runs, Shards, Shown, Space, Unit, chips,
 };
 use chronolog_wasm_native::system::System;
-use rand::rng;
+use rand::{SeedableRng, rng, rngs::StdRng};
 
 /// Inputs of a row of `cells`.
 const CELL: usize = 9;
@@ -184,7 +184,9 @@ fn the_end_of_a_space_is_not_a_cell_of_it() {
 fn what_is_drawn_depends_on_what_is_shown() {
     let (p, run) = (five(), five().run(&[], 10).unwrap());
     let system = System::new(used(&run), 1, false, 1);
-    let prove = |shown: &Shown| system.prove(&[], &p.boundary(shown), |_| run.columns(), rng());
+    // The same mask each time, so that only what is claimed can make a difference
+    let same = || StdRng::seed_from_u64(1);
+    let prove = |shown: &Shown| system.prove(&[], &p.boundary(shown), |_| run.columns(), same());
     let proof = prove(&run.shown);
     assert!(proof == prove(&run.shown));
     assert!(

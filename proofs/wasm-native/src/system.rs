@@ -5,9 +5,9 @@
 
 use std::sync::Arc;
 
-use binius_alloc::{Allocator, BufferPool};
-use binius_core::{Word, constraint_system::InoutSegment};
-use binius_field::{PackedField, WideMul};
+use binius_alloc::BufferPool;
+use binius_core::{ValueTable, Word, constraint_system::InoutSegment};
+use binius_field::field::FieldOps;
 use binius_hash::StdHashSuite;
 use binius_iop::{
     basefold::compiler::BaseFoldVerifierCompiler,
@@ -22,7 +22,10 @@ use binius_ip::channel::WordIPVerifierChannel;
 use binius_ip_prover::channel::WordIPProverChannel;
 use binius_m4_prover::pack_table;
 use binius_m4_verifier::BatchCommitLayout;
-use binius_math::ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded};
+use binius_math::{
+    FieldBuffer, FieldSlice,
+    ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
+};
 use binius_prover::protocols::shift::KeyCollection;
 use binius_spartan_frontend::{compiler::compile, constraint_system::WitnessLayout};
 use binius_spartan_prover::wrapper::{ReplayChannel, ZKWrappedProverChannel};
@@ -44,6 +47,7 @@ use crate::{
     bus::{self, Boundary, Known},
     chip::{Chip, Columns},
     opening,
+    wide::{At, Committed, Shape},
 };
 
 pub type Packed = binius_field::arch::OptimalPackedB128;
@@ -53,6 +57,7 @@ pub struct System {
     chips: Vec<(Chip, usize)>,
     setups: Vec<(arith::Setup, BatchCommitLayout)>,
     keys: Vec<KeyCollection>,
+    wide: Shape,
     /// How many proofs of this kind make one.
     shards: usize,
     compiler: BaseFoldVerifierCompiler<B128>,
@@ -69,6 +74,7 @@ struct Outer {
 struct Open<'a, E> {
     chips: Vec<arith::Known<'a, E>>,
     bus: Known<E>,
+    tables: opening::Known<E>,
 }
 
 impl System {
@@ -92,13 +98,16 @@ impl System {
             .unzip();
         let about = About {
             all: [0; 4],
+            hiding,
             roots: (shards > 1).then_some([0; 4]),
         };
+        let lens = setups.iter().map(|(_, layout)| layout.n_witness_elems);
+        let wide = Shape::new(lens.collect(), log_inverse_rate);
         let mut dry = OracleSetupChannel::new(hiding);
         let outer = hiding.then(|| {
             let mut builder = IronSpartanBuilderChannel::new();
             drop(
-                verify_iop(&chips, &setups, about, &mut builder)
+                verify_iop(&chips, &setups, &wide, about, &mut builder)
                     .expect("a dry run accepts everything"),
             );
             let (cs, layout) = compile(builder.finish());
@@ -127,7 +136,10 @@ impl System {
             )
             .expect("a dry run");
         }
-        drop(verify_iop(&chips, &setups, about, &mut dry).expect("a dry run accepts everything"));
+        drop(
+            verify_iop(&chips, &setups, &wide, about, &mut dry)
+                .expect("a dry run accepts everything"),
+        );
         if let Some(o) = &outer {
             let _ = o.verifier.verify(
                 (),
@@ -148,10 +160,16 @@ impl System {
             chips,
             setups,
             keys,
+            wide,
             shards,
             compiler,
             outer,
         }
+    }
+
+    /// How many words the commitment to all tables has room for. It is a power of two, and all of it costs.
+    pub fn committed_words(&self) -> usize {
+        2 << self.wide.log_len()
     }
 
     fn chips(&self) -> Vec<(&Chip, usize)> {
@@ -159,7 +177,7 @@ impl System {
     }
 
     /// All that a proof is about. The random numbers are drawn after it, so nobody can look for a claim that fits to them.
-    fn about(&self, statement: &[u64], boundary: &Boundary) -> [u64; 4] {
+    fn about(&self, statement: &[u64], boundary: &Boundary) -> About {
         let mut h = Sha256::new();
         let mut put = |words: &[u64]| {
             h.update((words.len() as u64).to_le_bytes());
@@ -183,14 +201,18 @@ impl System {
                 put(words);
             }
         }
-        words(h)
+        About {
+            all: words(h),
+            hiding: self.outer.is_some(),
+            roots: None,
+        }
     }
 
     /// The first random numbers of all shards, by the commitments of all.
-    fn shared(&self, about: [u64; 4], roots: &[&[u8]]) -> ([u64; 4], Vec<B128>) {
+    fn shared(&self, about: About, roots: &[&[u8]]) -> ([u64; 4], Vec<B128>) {
         let mut h = Sha256::new();
         h.update(b"wasm/v0 shards\0");
-        about.iter().for_each(|w| h.update(w.to_le_bytes()));
+        about.all.iter().for_each(|w| h.update(w.to_le_bytes()));
         roots.iter().for_each(|r| h.update(r));
         let all = words(h);
         let numbers = (0..1 + bus::n_gammas(&self.chips()) as u64).map(|i| {
@@ -220,7 +242,7 @@ impl System {
         let roots: Vec<_> = proof.iter().map(|p| &p[..ROOT]).collect();
         let (roots, numbers) = self.shared(all, &roots);
         let many = self.shards > 1;
-        let about = |shard: usize| About::of(all, shard, many.then_some(roots));
+        let about = |shard: usize| all.of(shard, many.then_some(roots));
         let shown = proof
             .par_iter()
             .enumerate()
@@ -238,12 +260,13 @@ impl System {
     /// That one shard's rows are right. Returns `beta` and the `gammas`, and the ratio of its products.
     fn verify_one(&self, about: About, proof: &[u8]) -> Result<(Vec<B128>, B128), Error> {
         let mut transcript = VerifierTranscript::new(StdChallenger::default(), proof.to_vec());
+        let commitment = self.wide.receive(&mut transcript)?;
         let mut channel = self
             .compiler
             .create_channel_from_transcript::<StdHashSuite, _, _>(&mut transcript);
-        let Open { chips, bus } = match &self.outer {
+        let Open { chips, bus, tables } = match &self.outer {
             None => {
-                let open = verify_iop(&self.chips, &self.setups, about, &mut channel)?;
+                let open = verify_iop(&self.chips, &self.setups, &self.wide, about, &mut channel)?;
                 channel.finish()?;
                 open
             }
@@ -251,7 +274,7 @@ impl System {
                 let mut channel =
                     ZKWrappedVerifierChannel::new(channel, &outer.verifier, outer.layout.clone())?;
                 let open = time("inner", || {
-                    verify_iop(&self.chips, &self.setups, about, &mut channel)
+                    verify_iop(&self.chips, &self.setups, &self.wide, about, &mut channel)
                 })?;
                 let value = |e: &_| channel.public_value(e);
                 let values = |all: &[_]| all.iter().map(value).collect::<Option<Vec<_>>>();
@@ -267,10 +290,12 @@ impl System {
                     .into_iter()
                     .map(|c| c.open(value))
                     .collect::<Option<_>>();
-                time("open", || channel.finish())?;
+                let tables = open.tables.open(value);
+                time("wrapped", || channel.finish())?;
                 chips
                     .zip(bus)
-                    .map(|(chips, bus)| Open { chips, bus })
+                    .zip(tables)
+                    .map(|((chips, bus), tables)| Open { chips, bus, tables })
                     .ok_or("a value that should be in the open is hidden")?
             }
         };
@@ -278,6 +303,10 @@ impl System {
         for known in chips {
             known.check()?;
         }
+        time("tables", || tables.check(&self.wide))?;
+        time("open", || {
+            self.wide.verify(commitment, &tables.at, &mut transcript)
+        })?;
         transcript.finalize()?;
         let n = 1 + bus::n_gammas(&self.chips());
         Ok((bus.drawn[..n].to_vec(), bus.ratio))
@@ -294,14 +323,19 @@ impl System {
         columns: impl Fn(usize) -> Vec<Columns>,
         mut rng: impl CryptoRng,
     ) -> Vec<Vec<u8>> {
-        let domain = GaoMateerPreExpanded::generate(self.compiler.max_log_domain_size());
+        let domain = GaoMateerPreExpanded::generate(
+            (self.compiler.max_log_domain_size()).max(self.wide.log_domain()),
+        );
         let ntt =
             NeighborsLastMultiThread::new(domain, rayon::current_num_threads().ilog2() as usize);
         let compiler = Compiler::from_verifier_compiler(&self.compiler, ntt);
         let all = self.about(statement, boundary);
-        let about = |shard| About::of(all, shard, None);
+        let about = |shard| all.of(shard, None);
+        // Buffers are used again from shard to shard
+        let pool = BufferPool::new();
         if self.shards == 1 {
-            return vec![self.prove_one(&compiler, about(0), &columns(0), Some(None), &mut rng)];
+            let go_on = Some(None);
+            return vec![self.prove_one(&compiler, about(0), &columns(0), go_on, &pool, &mut rng)];
         }
         let seeds: Vec<[u8; 32]> = (0..self.shards)
             .map(|_| {
@@ -313,7 +347,7 @@ impl System {
         let one = |shard: usize, go_on: Option<Option<&[B128]>>, about: About| {
             // The same numbers hide a table both times that it is committed
             let mut rng = StdRng::from_seed(seeds[shard]);
-            self.prove_one(&compiler, about, &columns(shard), go_on, &mut rng)
+            self.prove_one(&compiler, about, &columns(shard), go_on, &pool, &mut rng)
         };
         let roots: Vec<Vec<u8>> = (0..self.shards).map(|i| one(i, None, about(i))).collect();
         assert!(roots.iter().all(|r| r.len() == ROOT), "one commitment");
@@ -321,7 +355,7 @@ impl System {
             self.shared(all, &roots.iter().map(|r| &r[..]).collect::<Vec<_>>());
         (0..self.shards)
             .map(|i| {
-                let proof = one(i, Some(Some(&numbers)), About::of(all, i, Some(by_roots)));
+                let proof = one(i, Some(Some(&numbers)), all.of(i, Some(by_roots)));
                 assert_eq!(proof[..ROOT], roots[i], "the same tables again");
                 proof
             })
@@ -335,6 +369,7 @@ impl System {
         about: About,
         columns: &[Columns],
         go_on: Option<Option<&[B128]>>,
+        alloc: &BufferPool,
         rng: &mut impl CryptoRng,
     ) -> Vec<u8> {
         let chips = self.chips();
@@ -347,20 +382,43 @@ impl System {
                 c.name
             )
         });
-        let pool = BufferPool::new();
-        let alloc = &pool;
         let mut transcript = ProverTranscript::new(StdChallenger::default());
-        match &self.outer {
+        let tables: Vec<_> = chips
+            .iter()
+            .zip(columns)
+            .map(|((chip, _), c)| chip.table(c))
+            .collect();
+        let packed: Vec<_> = tables
+            .iter()
+            .map(|t| pack_table::<Packed, _, _>(t, &alloc))
+            .collect();
+        let views: Vec<_> = packed.iter().map(|t| t.as_view()).collect();
+        let ntt = compiler.ntt();
+        let committed = time("commit", || {
+            (self.wide).commit(&views, &mut transcript, ntt, &mut *rng, &alloc)
+        });
+        let Some(shared) = go_on else {
+            return transcript.finalize();
+        };
+        let run = Proving {
+            system: self,
+            columns,
+            tables: &tables,
+            packed: &views,
+            committed: &committed,
+            about,
+            shared,
+        };
+        let at = match &self.outer {
             None => {
                 let mut channel = compiler
                     .create_channel_without_zk_from_transcript::<StdHashSuite, _, _, _>(
                         &mut transcript,
                         alloc,
                     );
-                prove_iop::<Packed, _, _>(self, columns, about, go_on, &mut channel, &alloc);
-                if go_on.is_some() {
-                    time("open", || channel.finish());
-                }
+                let at = run.prove(&mut channel, &alloc);
+                channel.finish();
+                at
             }
             Some(outer) => {
                 let prover = binius_spartan_prover::IOPProver::new(
@@ -373,7 +431,7 @@ impl System {
                 );
                 let replay = |channel: &mut ReplayChannel<B128>| {
                     drop(
-                        verify_iop(&self.chips, &self.setups, about, channel)
+                        verify_iop(&self.chips, &self.setups, &self.wide, about, channel)
                             .expect("the prover's own proof"),
                     )
                 };
@@ -387,17 +445,20 @@ impl System {
                         replay,
                     )
                 });
-                prove_iop::<Packed, _, _>(self, columns, about, go_on, &mut channel, &alloc);
-                if go_on.is_some() {
-                    time("wrap and open", || channel.finish(&mut *rng))
-                        .expect("a proof of an own proof");
-                }
+                let at = run.prove(&mut channel, &alloc);
+                time("wrap", || channel.finish(&mut *rng)).expect("a proof of an own proof");
+                at
             }
-        }
+        };
+        time("open", || {
+            committed.open(&self.wide, &at, &mut transcript, ntt, &alloc)
+        });
         transcript.finalize()
     }
 }
 
+/// Upstream's openings want something to open, and without the numbers that hide there may be nothing but the tables.
+const NOTHING: usize = 128;
 /// Bytes of a commitment.
 const ROOT: usize = 32;
 type Compiler =
@@ -407,13 +468,19 @@ type Compiler =
 #[derive(Clone, Copy)]
 struct About {
     all: [u64; 4],
+    hiding: bool,
     /// Of the tables of all shards, if there are several.
     roots: Option<[u64; 4]>,
 }
 impl About {
-    fn of(mut all: [u64; 4], shard: usize, roots: Option<[u64; 4]>) -> Self {
+    fn of(&self, shard: usize, roots: Option<[u64; 4]>) -> Self {
+        let mut all = self.all;
         all[3] ^= shard as u64;
-        Self { all, roots }
+        Self {
+            all,
+            roots,
+            ..*self
+        }
     }
 }
 
@@ -452,85 +519,73 @@ pub fn time<T>(what: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
-fn prove_iop<P, A, C>(
-    system: &System,
-    columns: &[Columns],
+/// What the prover has of one shard when its tables are committed.
+struct Proving<'a, 'p> {
+    system: &'a System,
+    columns: &'a [Columns],
+    tables: &'a [ValueTable<&'a [Word]>],
+    packed: &'a [FieldSlice<'a, Packed>],
+    committed: &'a Committed<Packed, &'p BufferPool>,
     about: About,
-    go_on: Option<Option<&[B128]>>,
-    channel: &mut C,
-    alloc: &A,
-) where
-    P: PackedField<Scalar = B128> + WideMul,
-    <P as WideMul>::Output: Send,
-    A: Allocator,
-    C: IOPProverChannel<P, A> + WordIPProverChannel<B128, Word = Word>,
-{
-    let chips = system.chips();
-    channel.observe_words(&about.all.map(Word));
-    let tables: Vec<_> = chips
-        .iter()
-        .zip(columns)
-        .map(|((chip, _), c)| chip.table(c))
-        .collect();
-    let packed: Vec<_> = tables
-        .iter()
-        .map(|t| pack_table::<P, _, _>(t, alloc))
-        .collect();
-    let oracles: Vec<_> = time("commit", || {
-        packed
-            .iter()
-            .map(|p| channel.send_oracle(p.as_view()))
-            .collect()
-    });
-    let Some(shared) = go_on else { return };
-    if let Some(roots) = about.roots {
-        channel.observe_words(&roots.map(Word));
+    shared: Option<&'a [B128]>,
+}
+impl<'p> Proving<'_, 'p> {
+    /// All but the opening of the tables. Returns where that is to be.
+    fn prove<C>(&self, channel: &mut C, alloc: &&'p BufferPool) -> At<B128>
+    where
+        C: IOPProverChannel<Packed, &'p BufferPool> + WordIPProverChannel<B128, Word = Word>,
+    {
+        let chips = self.system.chips();
+        channel.observe_words(&self.about.all.map(Word));
+        if !self.about.hiding {
+            channel.send_oracle(FieldBuffer::<Packed>::zeros(NOTHING.ilog2() as usize).as_view());
+        }
+        if let Some(roots) = self.about.roots {
+            channel.observe_words(&roots.map(Word));
+        }
+        let mut claims = time("bus", || {
+            bus::prove::<Packed, _, _>(
+                &chips,
+                &self.columns.iter().collect::<Vec<_>>(),
+                self.shared,
+                channel,
+                alloc,
+            )
+        });
+        for (i, ((setup, _), keys)) in self.system.setups.iter().zip(&self.system.keys).enumerate()
+        {
+            claims.push(time(chips[i].0.name, || {
+                setup.prove::<Packed, _, _>(i, keys, &self.tables[i], channel, alloc)
+            }));
+        }
+        time("claims", || {
+            opening::prove(
+                &claims,
+                self.packed,
+                &self.system.wide,
+                self.committed,
+                channel,
+                alloc,
+            )
+        })
     }
-
-    let mut claims = time("bus", || {
-        bus::prove::<P, _, _>(
-            &chips,
-            &columns.iter().collect::<Vec<_>>(),
-            shared,
-            channel,
-            alloc,
-        )
-    });
-    for (i, ((setup, _), keys)) in system.setups.iter().zip(&system.keys).enumerate() {
-        claims.push(time(chips[i].0.name, || {
-            setup.prove::<P, _, _>(i, keys, &tables[i], channel, alloc)
-        }));
-    }
-    time("claims", || {
-        let tables: Vec<_> = packed
-            .iter()
-            .zip(&system.setups)
-            .zip(oracles)
-            .map(|((p, (_, layout)), oracle)| (p.as_view(), layout.n_witness_elems, oracle))
-            .collect();
-        opening::prove::<P, _, _>(&claims, &tables, channel, alloc)
-    });
 }
 
 fn verify_iop<'a, C>(
     chips: &[(Chip, usize)],
     setups: &'a [(arith::Setup, BatchCommitLayout)],
+    wide: &Shape,
     about: About,
     channel: &mut C,
 ) -> Result<Open<'a, C::Elem>, Error>
 where
-    C: IOPVerifierChannel<B128, Elem: opening::Number> + WordIPVerifierChannel<B128>,
+    C: IOPVerifierChannel<B128> + WordIPVerifierChannel<B128>,
+    C::Elem: FieldOps<Scalar = B128> + From<B128>,
 {
     channel.observe_words(&about.all.map(Word));
-    let tables = setups
-        .iter()
-        .map(|(_, layout)| {
-            Ok((
-                layout.n_witness_elems,
-                channel.recv_oracle(layout.n_witness_elems, true)?,
-            ))
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+    if !about.hiding {
+        channel.recv_oracle(NOTHING, false)?;
+    }
     if let Some(roots) = about.roots {
         channel.observe_words(&roots.map(Word));
     }
@@ -545,6 +600,9 @@ where
         claims.push(claim);
         open.push(known);
     }
-    opening::verify(claims, &tables, channel)?;
-    Ok(Open { chips: open, bus })
+    Ok(Open {
+        chips: open,
+        bus,
+        tables: opening::verify(claims, wide, channel)?,
+    })
 }

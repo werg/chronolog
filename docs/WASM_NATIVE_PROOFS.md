@@ -36,8 +36,9 @@ Still missing before it can stand where the others do:
 - **Memory.** Slots, globals, linear memory, input and output are cells of one memory. An access takes the cell's last value and time and puts new ones; a time must be earlier than the access. Each cell is opened and closed once: the cells of a space form a chain in rising order between ends that the verifier gives. This is also the check of bounds. Memory that was added knows since when it is there.
 - **The name.** Where the program ends, a second module begins (`seal/`, built into `seal.wasm`), which makes the run's name, as WebAssembly in the same machine. It has a memory, a table and frames of its own, costs no fuel, and reads what the machine kept of the run. It checks that the arguments are a list as a caller gives it, and that the run stayed within its limits. Only the name is shown. The machine has one instruction more for it: a block of SHA-256.
 - **A hidden program.** What the verifier would put on the bus for a program that it knows (lines, first values, where memory and tables end) three more chips put there, row by row, each together with the words of the file that it is. Those words are cells of the memory too, and the closing module reads and hashes all of them. Each cell has one first value, so the lines that ran are those that were hashed. Lines of the closing module come first and never depend on the program.
-- **Opening.** Every chip ends in claims on its table. A sumcheck over the seven coordinates within a field element brings all of them together, so one opening serves them all (`opening.rs`).
-- **Shards.** A run too large for the prover's memory is spread over several proofs of the same kind. The bus connects them all, so any row can be in any shard. First all shards are committed to, then the numbers for the products are drawn from all of these commitments, and then each is proved by itself. A shard shows only how its own two products differ, and all of these together must come out even. Random numbers that each shard sends to the next hide that. With 16 shards `private-notes` takes 0.5 GB of memory instead of 3.3, but three to five times as long, and 0.9 MB for each shard.
+- **The commitment** (`wide.rs`). All tables lie in one array with 16 numbers in each row. Each of these 16 lanes is encoded by itself, and a leaf of the hash tree holds one position of all lanes and of a mask, which is one more lane of random numbers. Upstream hides an array under a mask as long as the array, with two numbers to a leaf. That took 28 times the memory of the tables; this takes about 7 times, with a fifth of the hashing.
+- **Opening** (`opening.rs`). Every chip ends in claims on its table. A sumcheck over the seven coordinates within a field element brings all of them together, and one over the whole array leaves a single point. There the prover says, hidden, what each lane has. Random weights then bring lanes and mask together into one polynomial that is as random as the mask, and upstream's BaseFold opens that in the open. Where it reads the codeword, the leaf of the tables is opened and brought together by the same weights.
+- **Shards.** The size of a shard is chosen so that the array, with the random rows that hide what queries see, just fits a power of two. A run too large for the prover's memory is spread over several proofs of the same kind. The bus connects them all, so any row can be in any shard. First all shards are committed to, then the numbers for the products are drawn from all of these commitments, and then each is proved by itself. A shard shows only how its own two products differ, and all of these together must come out even. Random numbers that each shard sends to the next hide that. In 7 shards `private-notes` takes 0.5 GB of memory instead of 1.4, but twice as long, and 1.1 MB for each shard.
 - **Hiding.** The prover hides each number that it says under a random one, the tables are masked, and a small proof (Iron Spartan, of Binius64) shows that the check would accept what is hidden. What
   follows from the program and from what is shown is computed outside of that proof, so it doesn't grow with the program.
 - **Fuel** is a line's cost times how often it was read, added up over the program and not over the steps.
@@ -45,32 +46,28 @@ Still missing before it can stand where the others do:
 
 ## Checks
 
-`cargo test --release` in `proofs/wasm-native`. A proof takes 1 to 3 GB of memory, so the tests run one after the other:
+`cargo test --release` in `proofs/wasm-native`. Format with `cargo fmt -p chronolog-wasm-native -p chronolog-wasm-lower`: `--all` rewrites `proofs/wasi` and `rust/core` too. A proof takes 1 to 3 GB of memory, so the tests run one after the other:
 
 - `tests/reference.rs`: every integer instruction with awkward operands, memory at every offset and size, growth, tables, branches and calls, and two of the sealed programs give the same output, exit code and fuel as the reference interpreter, and have a proof that holds. What traps there has none here.
 - `tests/stated.rs`: names are those that the reference's results have, also with refused input, with just enough fuel and in too little memory. A proof holds for its name and for no other. A list of arguments that nobody can give has no proof. Hidden programs: the translation gives the commitment that native code gives, and a line, a cell or an end that the file doesn't have breaks the proof.
+- `src/wide.rs`: what was committed opens. Another array, other leaves, another point, other weights or another value don't.
 - `tests/cheats.rs`, `tests/bus.rs`: rows that a prover could make up, open and hiding.
 
-An independent reading of the code (2026-12-27) and our own found seven ways to prove something false, all closed: a cell with two histories, the end of a space used as a cell, random numbers that didn't depend on what is claimed, impossible lists of arguments, calls without a memory, a table's segment that reaches into the next table, and calls known only by half of their name. Each has a test, but for the last, which the compiler refuses before. The wrapper that hides, the rounds of SHA-256, shards and hidden programs weren't part of that reading.
+An independent reading of the code (2026-12-27) and our own found seven ways to prove something false, all closed: a cell with two histories, the end of a space used as a cell, random numbers that didn't depend on what is claimed, impossible lists of arguments, calls without a memory, a table's segment that reaches into the next table, and calls known only by half of their name. Each has a test, but for the last, which the compiler refuses before. The wrapper that hides, the commitment, the rounds of SHA-256, shards and hidden programs weren't part of that reading.
 
 ## Measured
 
 On a laptop (i7-1360P, 6 to 8 threads) that was busy with other work, 2026-12-27. Times on it vary by a factor of two or more.
 
-| Run | Fuel | Proof | Prove | Verify | Size |
-| --- | --- | --- | --- | --- | --- |
-| `filter-count` | 5,035 | open | 0.18 s | 20 ms | 584 KB |
-| | | hiding | 0.35 s | 37 ms | 803 KB |
-| `private-balance` | 31,674 | hiding, with the run's name | 0.59 s | 0.11 s | 0.95 MB |
-| | | the program hidden as well | 1.5 s | 0.12 s | 1.06 MB |
-| `private-notes` (spends a private note) | 590,983 | open | 1.5 s | 20 ms | 833 KB |
-| | | hiding | 3.3 s | 82 ms | 1.09 MB |
-| | | hiding, with the run's name | 2.6 s | 0.13 s | 1.10 MB |
-| | | the program hidden as well | 2.7 s | 0.12 s | 1.11 MB |
+| Run | Fuel | Proof | Prove | Verify | Size | Memory |
+| --- | --- | --- | --- | --- | --- | --- |
+| `private-balance` | 31,674 | hiding, with the run's name | 0.66 s | 0.16 s | 1.12 MB | |
+| `private-notes` (spends a private note) | 590,983 | hiding, with the run's name | 1.8 s | 0.14 s | 1.24 MB | 1.4 GB |
+| | | the program hidden as well | 2.1 s | 0.14 s | 1.25 MB | |
+| | | in 2 shards | 2.4 s | 0.19 s | 2.4 MB | 0.8 GB |
+| | | in 7 shards | 4.0 s | 0.23 s | 7.8 MB | 0.5 GB |
 
-The rows with a name were measured later than those above them, on a quieter computer.
-
-A translation is proved once for a program. That of `private-balance` took 500 s with 3 cores of the ARM server: 11 shards of 32 Mi words, 13.3 MB together, 12.7 GB of memory. It is checked in 0.70 s.
+A translation is proved once for a program. With upstream's commitment and 3 cores of the ARM server, that of `private-balance` took 500 s (11 shards, 13.3 MB together, 12.7 GB of memory) and that of `private-notes` 628 s (14 shards, 16.9 MB, 13.1 GB). They are checked in 0.7 and 1.0 s.
 
 RISC Zero's fastest way, a guest translated ahead of time for one program, makes the older sealed journals of `private-notes` in 23 minutes and of `private-balance` in 8, on GitHub's runners and with starting up included. Its verifier doesn't need the program, and its proof is folded into 225 KB, which is part of what that time buys.
 

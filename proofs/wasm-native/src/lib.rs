@@ -5,6 +5,7 @@ pub mod machine;
 pub mod opening;
 pub mod stated;
 pub mod system;
+pub mod wide;
 
 pub use chronolog_wasm_lower as lower;
 
