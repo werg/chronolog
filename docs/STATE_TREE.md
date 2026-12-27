@@ -268,7 +268,7 @@ parts begin. It has the *keys* of its entries, not only their hashes, or nobody 
 ```js
 const pkg = await putPackageDag(app.cas, { runtime: 'wasi-proc-v3', files, wasm, tool }, 'private')
 await app.submit({ updates: [{ topic: 'os/dev', command: 'installPackage', input: { name, ref: pkg.ref } }], content: [pkg.hash] })
-await app.session.bindTopic({ domain, topic, module: casRef(await app.cas.put(source, [], 'private')) })
+await app.session.bindTopic({ topic, module: casRef(await app.cas.put(source, [], 'private')) })
 ```
 
 - **Name it by its own hash.** The programs of all members do too. In the clear part of the write, and in the binding, stands the name of its sealed copy.

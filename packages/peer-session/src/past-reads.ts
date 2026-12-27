@@ -17,7 +17,7 @@ import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms } from '
 import type { LogBase, LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import { type FoldItem, itemOf, LIVE_KEEP_EVERY, type LogRow, positionOf } from './log-session-fold-snapshot.js'
-import type { LaneRecord } from './log-session-lane.js'
+import type { LaneRecord } from './lane-records.js'
 import type { DomainStates } from './log-session-states.js'
 import type { DomainReadEvidence, DomainRecord, FoldedCut, ForkBase, LogMomentPending, LogMomentSnapshot, LogMomentTarget, LogSessionOptions, LogSessionSnapshot, SettledCommandRecord } from './log-session-types.js'
 import type { FoldBasis, FoldRowsOptions, LogSession } from './log-session.js'
@@ -66,7 +66,7 @@ export interface PastReadsAccess {
   registerStatePrograms(engine: DomainFoldEngine, domain: string, programs?: ModulePrograms | null): Promise<void>
   foldRows(engine: DomainFoldEngine, domain: string, rows: readonly LogRow[], options?: FoldRowsOptions): Promise<readonly CommandOutcomeRecord[]>
   evidenceOf(domain: string, folded: Pick<FoldedCut, 'settledCount' | 'provisional' | 'decided'>, refused: number): DomainReadEvidence
-  commitmentParts(engines: ReadonlyMap<string, DomainFoldEngine>, grantsAtMs: number, withViews: boolean): Pick<LogSessionSnapshot, 'authorityRoot' | 'bindingsRoot' | 'viewRoots' | 'stateRoot'>
+  commitmentParts(engines: ReadonlyMap<string, DomainFoldEngine>, grantsAtMs: number): Pick<LogSessionSnapshot, 'authorityRoot' | 'bindingsRoot' | 'stateRoot'>
 }
 
 /** A branch's base at a past moment (`LogSession.branchBaseAt`). */
@@ -308,7 +308,7 @@ export class PastReads {
         if (entry !== undefined) { targetDomain = domain; return { t: entry.head.at!, id } }
       }
       const authorityFact = view?.entries().get(id)
-      if (authorityFact !== undefined) return { t: authorityFact.head.at!, id }
+      if (authorityFact !== undefined) return { t: view!.positionOf(authorityFact), id }
       throw timeTravelError('TIME_TRAVEL_UNKNOWN_FACT', `this device holds no entry ${id}`)
     })()
     const createdAtMs = this.#at.createdAtMs()
@@ -369,7 +369,7 @@ export class PastReads {
       const engine = at.engine
       const topicPrograms = engine.topicPrograms(), modules = this.#at.programs
       const programOf = (topic: string) => {
-        const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic) ?? '')
+        const hash = topicPrograms.get(topic) ?? topicPrograms.get(templateOf(topic, domain) ?? '')
         // The past program for the topic's binding (created by the fold, or now for a binding it reused)
         const binding = hash === undefined ? undefined : (past?.get(hash, domain) ?? modules?.get(hash, domain))?.binding
         return binding === undefined ? undefined : past?.forBinding(binding)
@@ -384,7 +384,7 @@ export class PastReads {
       const evidence = this.#at.evidenceOf(domain, at.folded, refused)
       domains.set(domain, { label: engine.label, stateRoot: bytesToHex(this.#at.states.root(domain, foldRows, cut.t)), states: engine.topicStates(true), topicPrograms, programOf, topicRoots: this.#at.states.topicRoots(domain, foldRows, cut.t), foldHeads: engine.foldHeads(), results: engine.topicResults(), folded: at.folded, evidence })
     }
-    const parts = this.#at.commitmentParts(engines, cut.t, false)
+    const parts = this.#at.commitmentParts(engines, cut.t)
     const rawGrants = view?.grants(cut.t)
     const snapshot: LogSessionSnapshot = {
       // Never pinned: it holds no local view roots
@@ -392,8 +392,6 @@ export class PastReads {
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
-      viewRoots: parts.viewRoots,
-      domainOf: topic => [...domains].findLast(([, { states }]) => states.has(topic))?.[0],
       domains,
       authorityGrants: rawGrants === undefined ? undefined : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])]))),
       declaredCapabilities: view?.declaredCapabilities(cut.t),

@@ -20,7 +20,7 @@ it('a long run is waited for, by a device with the program too', async () => {
   const before = steps(other), quiet = silent(p.a)
   await p.run(p.a, { program: 1, commit: false })
   await other.sync()
-  expect(other.session.pendingDerivations('os')).toHaveLength(1)
+  expect(other.session.pendingDerivations()).toHaveLength(1)
   expect(steps(other)).toEqual(before)
   quiet.mockRestore()
   await p.a.sync()
@@ -36,7 +36,7 @@ it('a long run whose author went away is made here once its time passed, without
   silent(p.a)
   await p.run(p.a, { program: 1, commit: false })
   await other.sync()
-  expect(other.session.pendingDerivations('os')).toHaveLength(1)
+  expect(other.session.pendingDerivations()).toHaveLength(1)
   p.clock.t += 60_000
   await vi.waitFor(() => { expect(steps(other)).toEqual({ ...before, executedSteps: before.executedSteps + 1 }) }, { timeout: 15_000, interval: 50 })
   await vi.waitFor(async () => { expect(await other.query('tool', null)).toEqual({ runs: 2 }) })
@@ -74,7 +74,7 @@ it('a run that was announced as long is claimed whatever it wrote, one that was 
     const p = await page(OWN, [first, fills('/src/f', 16, 60 * 1024)], false, { ...LONG, open: true })
     await p.run(p.a, { program: 0, commit: false })
     await p.a.sync()
-    const claims = () => p.a.session.heldEntries('os')!.filter(({ said }) => said.notes.some(note => note.relation === 'claim')).length, before = claims()
+    const claims = () => p.a.session.heldEntries('/')!.filter(({ said }) => said.notes.some(note => note.relation === 'claim')).length, before = claims()
     await p.run(p.a, { program: 1, commit: false })
     await p.a.sync()
     expect(claims() - before).toBe(claimed)
@@ -85,9 +85,9 @@ it('nobody is told to wait for a claim where the last result was not worth sendi
   const p = await page(OWN, [writes('/src/a', 'a'), fills('/src/f', 16, 60 * 1024), writes('/src/b', 'b')], false, { ...LONG, open: true })
   const announced: boolean[] = []
   for (const program of [0, 1, 2, 0]) {
-    const known = new Set(p.a.session.heldEntries('os')!.map(({ said }) => said.id))
+    const known = new Set(p.a.session.heldEntries('/')!.map(({ said }) => said.id))
     await p.run(p.a, { program, commit: false })
-    const written = p.a.session.heldEntries('os')!.find(({ said }) => !known.has(said.id) && said.commands.length > 0)!
+    const written = p.a.session.heldEntries('/')!.find(({ said }) => !known.has(said.id) && said.commands.length > 0)!
     announced.push(written.said.notes.some(note => note.relation === 'runs'))
     await p.a.sync()
   }

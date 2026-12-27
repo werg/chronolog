@@ -28,11 +28,11 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
   const key = generateEpochKey()
   const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['t'] }],
+    settings: { '/': { readers: { group } } },
     initialGroups: [groupEpoch(group, key)],
   })
   const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   await bind(setup, setupCas)
   const open = async () => {
@@ -56,7 +56,7 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
     try {
       expect(reader.status.interruptedFolds).toEqual([])
       expect(writer.status.interruptedFolds).toEqual([])
-      expect(stateRootOf(reader.session.getEngine('app'))).toBe(stateRootOf(writer.session.getEngine('app')))
+      expect(stateRootOf(reader.session.getEngine())).toBe(stateRootOf(writer.session.getEngine()))
       return await reader.query<unknown>('t', query)
     } finally {
       await reader.close()
@@ -74,12 +74,12 @@ async function privatePage(bind: (setup: LogSession, cas: ContentAddressedStore)
 
 const bindSource = async (setup: LogSession, cas: ContentAddressedStore) => {
   const imports = await seedStandardModules(cas)
-  expect((await setup.bindTopic({ domain: 'app', topic: 't', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 't', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
 }
 
 const bindModule = (source: string) => async (setup: LogSession, cas: ContentAddressedStore) => {
   const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 't', module, initialState: null })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 't', module, initialState: null })).ok).toBe(true)
 }
 
 function commit(parents: readonly string[], timestampSec: number, message: string, tree: string) {

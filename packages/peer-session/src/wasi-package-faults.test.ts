@@ -52,8 +52,7 @@ async function packageLog(context: { onTestFinished(fn: () => unknown): void }, 
   { write = true, drives = {} }: { readonly write?: boolean; readonly drives?: Readonly<Record<string, Readonly<Record<string, string>>>> } = {}) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice',
-    domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }] })
+  const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice' })
   const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
     derive: { policy: { mode: 'execute' }, attest: false } })
   context.onTestFinished(() => writer.close())
@@ -101,7 +100,7 @@ export default {
   const modRef = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
   const drive = Object.fromEntries(Object.entries(drives).map(([name, files]) => [name, putDrive(writer.cas, files)]))
   const config = { derive: { descriptors: [descRef] }, image, drives: Object.fromEntries(Object.entries(drive).map(([name, d]) => [name, d.treeRoot])) }
-  expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: modRef, config })).ok).toBe(true)
+  expect((await writer.session.bindTopic({ topic: 'tool', module: modRef, config })).ok).toBe(true)
   await writer.session.syncWithHost()
   // Without the write the log only binds the topic: a run happens where a scratchpad submits one
   if (write) expect((await (await writer.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
@@ -166,7 +165,7 @@ async function claimedRun(context: { onTestFinished(fn: () => unknown): void }) 
   expect(await (await writer.submit({ updates: [{ topic: 'tool', command: 'run', input: { drive: 'first' } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
   // Another derivation than the claimed one, of the same descriptor: no claim answers it
   const submission = { updates: [{ topic: 'tool', command: 'run', input: { drive: 'second', n: 2 } }] }
-  const warm = await writer.branch({ domain: 'os', follow: false, scratchpad: true })
+  const warm = await writer.branch({ follow: false, scratchpad: true })
   context.onTestFinished(() => warm.close())
   expect(await warm.submit(submission)).toMatchObject({ accepted: true })
   const expected = await warm.query('tool', null)
@@ -177,7 +176,7 @@ async function claimedRun(context: { onTestFinished(fn: () => unknown): void }) 
   const file = drive.second!.pageRoots['/notes.txt']!
   for (const h of [program, image, file, ...roots]) expect(await reader.cas.get(h, 'public')).toBeNull()
   log.requests.length = 0
-  const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
+  const scratch = await reader.branch({ follow: false, scratchpad: true })
   context.onTestFinished(() => scratch.close())
   return { ...log, reader, scratch, submission, expected, roots, file }
 }
@@ -276,7 +275,7 @@ describe('a run\'s package faults', () => {
       expect(counters['wasi-proc-v3.fault-fetch']).toBeGreaterThanOrEqual(1)
     }
     await once(async () => {
-      const scratch = await trial.branch({ domain: 'os', follow: false, scratchpad: true })
+      const scratch = await trial.branch({ follow: false, scratchpad: true })
       context.onTestFinished(() => scratch.close())
       expect(await scratch.submit(submission)).toMatchObject({ accepted: true })
       expect(await scratch.query('tool', null)).toEqual(expected)
@@ -330,7 +329,7 @@ describe('a run\'s package faults', () => {
       names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])], { write: false })
     const submission = { updates: [{ topic: 'tool', command: 'run', input: {} }] }
     // What the run gives where everything is held
-    const warm = await writer.branch({ domain: 'os', follow: false, scratchpad: true })
+    const warm = await writer.branch({ follow: false, scratchpad: true })
     context.onTestFinished(() => warm.close())
     expect(await warm.submit(submission)).toMatchObject({ accepted: true })
     const expected = await warm.query('tool', null)
@@ -338,7 +337,7 @@ describe('a run\'s package faults', () => {
     // A replica that holds the log's bindings and none of the image runs it in a scratchpad
     const reader = await cold()
     requests.length = 0
-    const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
+    const scratch = await reader.branch({ follow: false, scratchpad: true })
     context.onTestFinished(() => scratch.close())
     await expect(scratch.submit(submission)).resolves.toMatchObject({ accepted: true })
     expect(await scratch.query('tool', null)).toEqual(expected)

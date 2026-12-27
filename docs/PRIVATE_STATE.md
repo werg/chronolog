@@ -14,7 +14,7 @@ says so ([Without a proof](#without-a-proof)).
 ## In a log
 
 ```js
-await app.session.bindTopic({ domain, topic: 'purse', module: STANDARD_MODULE_IMPORTS['chronolog/private-state'],
+await app.session.bindTopic({ topic: 'purse', module: STANDARD_MODULE_IMPORTS['chronolog/private-state'],
   initialState: { head: privateHead(key, state) },              // notes: {}
   config: { program: PRIVATE_BALANCE_REF, checker, adds: 'publisher', derive: { descriptors: [checker] } } })   // checker: the descriptor of `zk`
 ```

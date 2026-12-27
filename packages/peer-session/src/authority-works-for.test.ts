@@ -7,14 +7,10 @@ import { HOUR, LOG, START, accept, expectReplay, grant, lend, member, only, page
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 
 const keys = (n: number): LogPrincipalIdentity[] => Array.from({ length: n }, createLogIdentity)
-const TEAM = 'a'.repeat(64)
+const TEAM = 'a'.repeat(64), order = { verifier: 'none', policy: 'none' } as const
 const SIGNED_IN_WRITES: Partial<AuthorityGenesis> = {
   grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }],
-  domains: [
-    { domain: 'open', lane: 'authored-order', privacy: { content: 'public' }, topics: ['notes'], isDefaultDomain: true },
-    { domain: 'team', lane: 'authored-order', privacy: { content: { group: TEAM } }, topics: ['plans'] },
-    { domain: 'talk', lane: 'authored-order', privacy: { content: { group: TEAM } }, topics: ['talk'] },
-  ].map(d => ({ finality: { verifier: 'none', policy: 'none' }, uses: [], ...d })) as unknown as NonNullable<AuthorityGenesis['domains']>,
+  settings: { authority: { order }, '/': { order }, team: { readers: { group: TEAM } }, talk: { readers: { group: TEAM } } },
 }
 const caps = (state: AuthorityState, who: string, target: string, at: number): string => ['read', 'write', 'moderate', 'admit', 'govern', 'bind'].filter(cap => can(state, who, cap, target, at)).join()
 
@@ -26,7 +22,7 @@ describe('a key that works for a person', () => {
     const has = (target: string) => caps(p.state(), pid(key), target, p.now())
     // Ann lets it in by herself, though she may let nobody in
     p.ok(phone, lend(key, 'ann', ['reader'], ['writer', 'topic:notes', START + 9 * HOUR]))
-    expect([has(PAGE), has('topic:notes'), has('topic:plans')]).toEqual(['read', 'read,write', 'read'])
+    expect([has(PAGE), has('topic:notes'), has('topic:team/plans')]).toEqual(['read', 'read,write', 'read'])
     expect(p.regs().worksFor.get(pid(key))).toEqual({ person: 'ann', by: phone.id, page: 'choir.example' })
     // It has no seat of its own and is none of her devices
     expect([p.seat(pid(key)), seatDevices(p.regs(), 'acct:ann'), p.state().accountOf(pid(key))]).toEqual([undefined, [pid(phone)], undefined])
@@ -67,9 +63,9 @@ describe('a key that works for a person', () => {
     const p = page(SIGNED_IN_WRITES), [phone, one, all] = keys(3) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     p.join(phone, 'ann')
     // `talk` is encrypted to the same group: with its key it would read that too
-    expect(p.submit(phone, lend(one, 'ann', ['reader', 'domain:team']))).toMatchObject({ ok: false, code: 'AUTHORITY_WORKS_FOR' })
-    p.ok(phone, lend(all, 'ann', ['reader', 'domain:team'], ['reader', 'domain:talk']))
-    expect([can(p.state(), pid(all), 'read', `keys:${TEAM}`, p.now()), can(p.state(), pid(all), 'read', 'domain:open', p.now())]).toEqual([true, false])
+    expect(p.submit(phone, lend(one, 'ann', ['reader', 'topic:team']))).toMatchObject({ ok: false, code: 'AUTHORITY_WORKS_FOR' })
+    p.ok(phone, lend(all, 'ann', ['reader', 'topic:team'], ['reader', 'topic:talk']))
+    expect([can(p.state(), pid(all), 'read', `keys:${TEAM}`, p.now()), can(p.state(), pid(all), 'read', 'topic:/', p.now())]).toEqual([true, false])
   })
 
   it('goes when its person says so, or whoever may remove people', () => {

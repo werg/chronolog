@@ -47,7 +47,7 @@ to know of it gets its values with a short proof:
 
 ```ts
 const notes = ['topic', 'releases', 'streams', 'channel/production', 'std/notes']
-const shown = await releases.show('release', ['pkgRef', 'revoked', 'seq', 'version'].map(field => ({ path: [...notes, field], taker: null })))
+const shown = await releases.show('/', ['pkgRef', 'revoked', 'seq', 'version'].map(field => ({ path: [...notes, field], taker: null })))
 ```
 
 The reader believes the signers of the release log's states, and nobody who hands the
@@ -63,8 +63,8 @@ deployment checks.
 ## The log and its streams
 
 One canonical `openRead` Chronolog log (pinned by genesis `logId`) places four coordinated topics
-inside **one shared domain** (`domain: 'release'`, public on public channels; one shared private
-key-group domain on private org channels). Sharing a domain is required so one
+inside **one shared domain**, the log's root (public on public channels; read by one key group on
+private org channels). Sharing a domain is required so one
 write can read and change all four topics in a single settled fact:
 
 1. **`source` (`chronolog/source`):**

@@ -134,9 +134,6 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
-      '@chronolog/prolly':
-        specifier: workspace:*
-        version: link:../prolly
 
   packages/derivations:
     dependencies:
@@ -191,9 +188,6 @@ importers:
       '@chronolog/crypto':
         specifier: workspace:*
         version: link:../crypto
-      '@chronolog/datalog':
-        specifier: workspace:*
-        version: link:../datalog
       '@chronolog/derivations':
         specifier: workspace:*
         version: link:../derivations
@@ -352,9 +346,6 @@ importers:
         specifier: workspace:*
         version: link:../kernel
     devDependencies:
-      '@chronolog/datalog':
-        specifier: workspace:*
-        version: link:../datalog
       '@noble/hashes':
         specifier: 1.8.0
         version: 1.8.0

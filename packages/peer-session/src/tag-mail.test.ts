@@ -18,14 +18,14 @@ async function log(n: number) {
   const owner = createLogIdentity(), voters = Array.from({ length: n }, () => createLogIdentity()), ids = voters.map(v => v.publicKeyHex)
   const genesis = await createLog(service, {
     creator: owner,
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['one'], finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
+    settings: { '/': { order: committeePolicy(ids, 'majority', { settles: 'topics' }) } },
     initialAuthority: voters.flatMap((v, i) => [...admitAs(v.publicKeyHex, 'writer', `voter-${i}`), { relation: 'member_wrap_key' as const, principalHex: v.publicKeyHex, wrapKeyHex: bytesToHex(v.wrapPublicKey) }]),
     finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 500 }),
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
-  expect((await setup.bindTopic({ domain: 'notes', topic: 'one', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: [] })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'one', module: `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`, initialState: [] })).ok).toBe(true)
   await setup.close()
   return { service, genesis, voters }
 }
@@ -35,15 +35,15 @@ it('gives each its own part of what the relay carries, and takes a frame only by
   service.signalListener = (_log, signal: RelayedSignal) => { for (const [id, got] of heard) void service.signalFor(logId, id, signal).then(seen => { if (seen?.topic === 'chronolog:votes' && seen.to === null) got.push([...openTagMail((seen.payload as { m: unknown }).m)]) }) }
   const frames: Uint8Array[] = [], mailer = new TagMailer({ logId, identity: ann!, now: () => Date.now(), relay: async (frame, to) => { frames.push(frame); await service.relaySignalFrame(logId, frame, to, [['ml-dsa-65', ann!.publicKey]]) } })
   const tag = (id: string, byte: number) => concatBytes(hexToBytes(id).subarray(0, 8), new Uint8Array(16).fill(byte)), entry = utf8('a vote')
-  mailer.send([{ domain: 'notes', entry, tags: concatBytes(tag(bob!.id, 1), tag(eve!.id, 2)) }, { from: ann!.id, to: eve!.id, box: utf8('half'), confirms: null, waits: true }])
+  mailer.send([{ domain: '/', entry, tags: concatBytes(tag(bob!.id, 1), tag(eve!.id, 2)) }, { from: ann!.id, to: eve!.id, box: utf8('half'), confirms: null, waits: true }])
   await mailer.settled()
   await vi.waitFor(() => { expect(heard.get(eve!.id)).toHaveLength(1) })
   expect(heard.get(ann!.id)).toEqual([])
-  expect(heard.get(bob!.id)).toEqual([[{ domain: 'notes', entry, tags: tag(bob!.id, 1) }]])
-  expect(heard.get(eve!.id)).toEqual([[{ domain: 'notes', entry, tags: tag(eve!.id, 2) }, { from: ann!.id, to: eve!.id, box: utf8('half'), confirms: null, waits: true }]])
+  expect(heard.get(bob!.id)).toEqual([[{ domain: '/', entry, tags: tag(bob!.id, 1) }]])
+  expect(heard.get(eve!.id)).toEqual([[{ domain: '/', entry, tags: tag(eve!.id, 2) }, { from: ann!.id, to: eve!.id, box: utf8('half'), confirms: null, waits: true }]])
 
   // One signature, for the chain. The next frame is far smaller, and neither goes twice
-  mailer.send([{ domain: 'notes', entry, tags: tag(bob!.id, 3) }])
+  mailer.send([{ domain: '/', entry, tags: tag(bob!.id, 3) }])
   await mailer.settled()
   expect(frames.map(f => f.length > 3_309)).toEqual([true, false, false])
   await expect(service.relaySignalFrame(logId, frames[2]!)).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')
@@ -62,8 +62,8 @@ it('sorts what one frame holds by recipient', () => {
   const sorted = sortTagMail([{ domain: 'd', entry, tags }, { domain: 'd', entry, tags: tags.subarray(ONE_TAG) }])
   expect([...sorted].map(([place, mail]) => [place, mail.length])).toEqual([[a, 1], [b, 2]])
   const from = '11'.repeat(32) as PrincipalId, to = '22'.repeat(32) as PrincipalId, fact = new Uint8Array(32).fill(7), tag = new Uint8Array(16).fill(9)
-  const ask: TagMail = { domain: 'notes', from, to, fact, reply: null }
-  const reply: TagMail = { domain: 'notes', from: to, to: from, fact, reply: { status: 'final', tag } }
+  const ask: TagMail = { domain: '/', from, to, fact, reply: null }
+  const reply: TagMail = { domain: '/', from: to, to: from, fact, reply: { status: 'final', tag } }
   const packed = openTagMail(packTagMail([ask, reply]))
   expect(packed).toEqual([ask, reply])
   expect(packTagMail([ask]).byteLength).toBeLessThan(120)
@@ -79,11 +79,11 @@ it('settles by tag among voters whom only the service connects', async () => {
   try {
     const settled = async (text: string): Promise<void> => {
       const { id: factId } = await apps[0]!.submit({ updates: [{ topic: 'one', command: 'add', input: text }] })
-      await vi.waitFor(() => { for (const { session } of apps) expect(session.factStatus('notes', factId)).toMatch(/accepted|final/u) }, { timeout: 20_000, interval: 20 })
+      await vi.waitFor(() => { for (const { session } of apps) expect(session.factStatus('/', factId)).toMatch(/accepted|final/u) }, { timeout: 20_000, interval: 20 })
     }
     // Who settles nothing makes no keys: they come with the first writes, which are settled by signatures
-    for (let n = 0; n < 20 && apps.some(({ session }) => session.tags?.reaches('notes').length !== 3); n++) { await settled(`early ${n}`); await new Promise(resolve => setTimeout(resolve, 500)) }
-    expect(apps.map(({ session }) => session.tags?.reaches('notes').length)).toEqual([3, 3, 3, 3])
+    for (let n = 0; n < 20 && apps.some(({ session }) => session.tags?.reaches('/').length !== 3); n++) { await settled(`early ${n}`); await new Promise(resolve => setTimeout(resolve, 500)) }
+    expect(apps.map(({ session }) => session.tags?.reaches('/').length)).toEqual([3, 3, 3, 3])
     mail.sent = 0
     await settled('by tag')
     expect(mail.sent).toBeGreaterThanOrEqual(3)

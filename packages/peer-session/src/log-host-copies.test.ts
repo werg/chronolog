@@ -28,7 +28,7 @@ async function page(copies: readonly string[] = ['two']) {
   p.clock.t += 10
   await ada.write('a', 'add', 'open 1'); await ben.write('b', 'add', 'secret 1')
   await ada.sync(); await ben.sync(); await ada.sync()
-  const { logId } = p.genesis, domains = [AUTHORITY_DOMAIN, 'open', 'team'].flatMap(d => [d, votesDomain(d)])
+  const { logId } = p.genesis, domains = [AUTHORITY_DOMAIN, '/', 'b'].flatMap(d => [d, votesDomain(d)])
   /** All copies that a host has, by name. */
   const held = async (host: TestHost): Promise<string[]> => {
     const reader = signHostRequest({ to: host.service.address, action: 'read', logId, body: null, issuedAtMs: p.now(), signer: p.owner }), names: string[] = []
@@ -66,6 +66,30 @@ it('a host that is added fetches the page by itself, with its keys and all conte
   await settle(cy)
   // The owner's device goes there as well, and hands on the key of the list
   await expect.poll(async () => { await p.ada.sync(); await cy.sync(); return [cy.topic('a'), cy.topic('b')] }, SOON).toEqual([['open 1'], ['secret 1']])
+}, 90_000)
+
+it('a domain that begins later goes to both hosts, one that has begun before the second is there and one that begins after', async () => {
+  const p = await page(), module = `cas:sha256-${await p.ada.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...s, tx.payload] } }, query(s) { return s } }'), [], 'public')}`
+  const begin = async (topic: string) => {
+    p.clock.t += 10
+    await p.ada.setReducer({ topic, module, state: [], settings: { readers: 'public' }, then: [{ topic, command: 'add', input: `first in ${topic}` }] })
+    await settle(p.ada)
+  }
+  await begin('early')
+  expect(await p.ada.addHost(p.two.listed.address)).toBeNull()
+  await p.equal()
+  await p.ben.sync()
+  await begin('later')
+  const at = (host: TestHost) => Promise.all(['early', 'later'].map(async domain => {
+    const reader = signHostRequest({ to: host.service.address, action: 'read', logId: p.logId, body: null, issuedAtMs: p.now(), signer: p.owner })
+    return (await host.service.pullAfter(p.logId, domain, '', { reader })).entries.map(e => e.copy)
+  }))
+  const there = await at(p.one)
+  expect(there.map(copies => copies.length)).toEqual([1, 1])
+  await expect.poll(() => at(p.two).catch(() => []), SOON).toEqual(there)
+  // The second alone is enough
+  p.one.out = 'refuses'
+  await expect.poll(async () => { await p.ben.sync(); return [p.ben.topic('early'), p.ben.topic('later')] }, SOON).toEqual([['first in early'], ['first in later']])
 }, 90_000)
 
 describe.each<[Out]>([['refuses'], ['hangs']])('the first host %s for an hour', out => {
@@ -209,7 +233,7 @@ it('a page whose program runs jobs from an image goes on at the second host: a n
   const image = await putWasiImage(cas, { data: (await putTreeDag(cas, { 'info.txt': utf8('from the image') }, 'public')).ref })
   const descriptor = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(await cas.put(catWasm('/pkg/data/info.txt'), [], 'public')), image, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 })
   await session.publishContent([image.slice('cas:sha256-'.length)])
-  expect((await session.bindTopic({ domain: 'open', topic: 'jobs', module: casRef(await cas.put(utf8(RUNNER), [], 'public')), config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  expect((await session.bindTopic({ topic: 'jobs', module: casRef(await cas.put(utf8(RUNNER), [], 'public')), config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await p.ada.sync()
   await p.ada.addHost(p.two.listed.address)
   const { token } = await p.ada.createInvite({ role: 'writer' })

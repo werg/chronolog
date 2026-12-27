@@ -36,7 +36,6 @@ const identity = createLogIdentity()
 const genesis = await createLog(host, {
   creator: identity,
   finality: notaryPolicy(host.info().voterId, { quietMs: 1000, intervalMs: 0 }),
-  domains: [{ domain: 'app', isDefaultDomain: true, topics: ['items', 'effects'] }],
 })
 const source = `import { openDb } from 'chronolog:sqlite'
 export default {
@@ -133,10 +132,10 @@ try {
       assert.deepEqual(await sink.readState(), [])
       assert.equal((await supervisor.execute({ release: result.release })).status, 'completed')
       assert.deepEqual(await sink.readState(), [{ id: 'a' }])
-      const listed = session.session.votesOn('app').some(vote =>
+      const listed = session.session.votesOn('/').some(vote =>
         vote.parts.some(([name, copy]) => name.startsWith('list/') && Buffer.from(copy as Uint8Array).toString('hex') === request.id))
       assert.equal(listed, true)
-      const [checkpoint] = await session.publishCheckpoint('app')
+      const [checkpoint] = await session.publishCheckpoint('/')
       assert(checkpoint)
       assert.ok((rootNamed(checkpoint.votes)?.cut.throughMs ?? -1) >= checkpoint.throughMs)
       return op.id

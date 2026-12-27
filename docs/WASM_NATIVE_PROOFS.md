@@ -20,11 +20,13 @@ With both, a name is about a real module, though nobody but the prover knows whi
 
 A run may also trap, run out of fuel, or have too many calls in each other. Its name then says which of these it was and all that it had cost (its limit, if the fuel ran out in an instruction or a call), and has no output, as by the reference. How much of the fuel was for instructions only an exit says.
 
-What has no proof yet is refused, and never proved differently: vectors, instructions that change a table, and every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
+**Runs with files** have proofs ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)) that no device checks yet: a check takes about 200 MB as WebAssembly, and a Worker has 128. Such a proof is refused by name (`WASI_PROCESS_PROOF_WITH_FILES`).
+
+What has no proof yet is refused, and never proved differently: `table.get` and `table.set`, programs of more than 16.7 million lines (of ours only clang and llvm, with 22.6 and 19.4 million), and, without the system, every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
 ## Checking one
 
-`packages/materializer/assets/wasm-native-checker.wasm` is the checker: WebAssembly without imports, metered like the other two, pinned by its hash and by that of its sources (`node tools/build-wasm-native-checker.ts`). `verifyWasiProcessProof`, `adoptWasiProcessProof` and a derivation table use it
+`packages/materializer/assets/wasm-native-checker.wasm` is the checker: WebAssembly without imports, metered like the other two, pinned by its hash and by that of its sources. `node tools/build-wasm-native.ts` is the one command after a change: it builds the modules inside of proofs, the checker, its pins and the example proofs, and runs their tests. `verifyWasiProcessProof`, `adoptWasiProcessProof` and a derivation table use it
 through the same functions and options as for the other profiles. A Worker gives it to `installReceiptVerifierModule(module, 'wasm-native/v1')`, from `@chronolog/peer-session/wasm-native-checker-metered.wasm`.
 
 - **A known program** (`engine: 'program'`). The run has to open `program`. The device reads the module by that hash, at most 2 MiB, and the checker lowers it itself. So a proof answers a derivation for a device that was told nothing, as long as the module that was proved is there: for a program that
@@ -34,10 +36,10 @@ through the same functions and options as for the other profiles. A Worker gives
 - **Nothing in a proof or its certificate chooses what is trusted.** The closing module, the chips, the classes of sizes, the rate and the number of queries are in the checker. A proof says only how large its tables are.
 - **The verdict** says `hiding: 'own-claim'`: we say why it hides, and nobody else has checked that.
 
-The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof. A proof of another version is refused.
+The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof, and with whether the system is a part of it. A proof of another version is refused.
 
-**What a check takes.** The module has 1.9 MB, or 2.8 MB metered and 0.7 MB packed; a page loads it with the first such proof. The four fixtures, on one thread of a busy laptop: 0.7 to 0.9 s once the engine has compiled the module (up to 1.5 s for the first), 423,000 to 438,000 of the
-4,000,000 units of fuel that one check may use (`ZK_VERIFY_BUDGET`), and 67 to 69 MB of memory, at most 96. A Worker has 128 MB for everything: one check at a time fits, two don't.
+**What a check takes.** The module has 2.3 MB, or 3.2 MB metered; a page loads it with the first such proof. The four fixtures, on one thread of a busy laptop: 1 to 1.5 s, about 440,000 of the 4,000,000 units of fuel that one check may use (`ZK_VERIFY_BUDGET`), and 80 MB of memory, at most 96. A Worker has
+128 MB for everything: one check at a time fits, two don't. The lines of the program aren't pinned in these proofs: the checker keeps nothing from one check to the next and would make the commitment to them each time, for more than twice the memory.
 
 ## Left before it is the default for private state
 
@@ -47,8 +49,8 @@ What programs with private state need and don't have yet:
 2. **Translations of hidden programs in a certificate**, folded to the size of one proof. Until then a hidden program is taken only by who checked its translation elsewhere. Programs that all may know, with hidden runs, don't need it.
 3. **Proofs inside of runs** (`given`). `private-history` checks another proof, and has no proof here. It needs folding, and `zk_verify` for this profile (next point).
 4. **`zk verify` in the OS.** `chronolog_proc.zk_verify` takes at most 1 MiB and an image of 32 bytes, and these proofs have 1.1 to 1.3 MB and need the module. It needs a call with the module's bytes, a larger limit, `zk` built again, and the same in the other provers' guests, which say what a run was told.
-5. **Runs with a drive, or that start other programs**, floating point and vectors.
-6. **A stable form.** Folding and floating point change the proof. Each change is a new version, and old proofs aren't taken after it.
+5. **Checks of runs with files**, and proofs of runs that start other programs.
+6. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it.
 
 ## How it works
 
@@ -74,6 +76,7 @@ What programs with private state need and don't have yet:
 - **No fuel left.** A run can be stopped anywhere, and the closing module then takes it only if it had cost more than its limit by that point. Fuel only grows, so the rules had ended it there or before, and where exactly shows in nothing that the name says. As by the reference, a trap with no fuel left is an end of the fuel.
 - **`memory.init`.** The bytes of such a segment lie behind the program's tables, and a global says how many it still has: none after `data.drop`.
 
+- **Vectors** (`lower/src/vector.rs`) are two halves of 64 bits, each a value like any other, and there is no chip for them. Lanes are computed within a half, all at once for sums, comparisons, shifts and masks, and one by one for products, `swizzle` and floating point, which takes the same rows as single numbers. A store of 16 bytes does the upper half first, so that one beyond the memory writes nothing.
 - **Large functions** (`lower/src/slots.rs`). A line names a slot with 12 bits. In a function with more values than that, values that live within one block share slots; all others keep one for themselves. A function that fits is lowered as if this weren't there.
 
 ## Checks
@@ -84,9 +87,11 @@ What programs with private state need and don't have yet:
 - `tests/ends.rs`: traps of every kind, at the last byte that is there and at the next one, calls at the greatest depth and one deeper, and four programs with every amount of fuel from none to more than enough have the reference's names. Proofs of a trap, of the end of the fuel and of too many calls hold, also of a hidden program, and look like that of an exit. Rows of an end that didn't come don't pass, nor does fuel of instructions that is said to be of calls, or the other way round.
 - `tests/floats.rs`: every instruction of floating point, with awkward operands and with random ones, also such whose rounding hangs on a single bit at any place, gives the reference's bits; conversions trap where it does; and proofs hold for these results, of a hidden program too, and for no other result, width, rounding or NaN. `tests/float.rs` does the same with single rows, by many more operands, and has a search for ways around the constraints: it changes something that the prover brings along and then whatever else breaks fewer of them. Both print the seed of what is random (`SEED`).
 - `tests/stated.rs`: a run has the name that the other provers give it, also with refused input, with just enough fuel and in too little memory. A proof holds for its name and for no other. A list of arguments that nobody can give has no proof. Hidden programs: the translation gives the commitment that native code gives, and a line, a cell or an end that the file doesn't have breaks the proof.
-- `tests/slots.rs`: random functions with many locals, deep stacks, calls, branches and loops end as by the reference, with shared slots and without; functions too large to do without them have a proof. In builds with debug assertions a second, independent check follows every value from where it is written to where it is read.
+- `tests/vectors.rs`: every instruction on vectors gives what the reference gives, for lanes at their limits and random ones, and for floats of every kind, with operands that are known before the run and others, and for memory at the last place that there is and the next one.
+- `tests/slots.rs`: random functions with many locals, deep stacks, calls, branches, loops and vectors end as by the reference, with shared slots and without; functions too large to do without them have a proof. In builds with debug assertions a second, independent check follows every value from where it is written to where it is read.
 - `src/sizes.rs`: every class commits to just as much as it says, and has room for the rows. In `tests/stated.rs`, proofs of two runs that did different things have the same sizes and lengths.
 - `src/wide.rs`: what was committed opens. Another array, other leaves, another point, other weights or another value don't.
+- `examples/begins` proves the longest run of a real program that has a proof, which is mostly all of it, and compares its name with the reference. `lower/examples/refused` lists what a module has that is refused.
 - `examples/count` proves nothing by itself and says how many rows, words and tuples of each kind a run and its translation have, and how much of them is padding. With `PROVE=1` and `WASM_NATIVE_TIMES=1` it gives the time of each phase and the memory. Counts don't depend on what else the computer does.
 - `tests/cheats.rs`, `tests/bus.rs`: rows that a prover could make up, open and hiding.
 

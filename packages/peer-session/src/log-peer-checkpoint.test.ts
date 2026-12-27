@@ -64,28 +64,28 @@ describe('checkpoints from peers', () => {
     const owner = page.apps[0]!
     await write(owner, 'feed', 40, 'before')
     await write(owner, 'notes', 10, 'before')
-    await finalAt(owner, 'feed', 40)
-    await finalAt(owner, 'secret', 10)
-    expect((await owner.publishCheckpoint()).map(c => c.domain).sort()).toEqual(['authority', 'feed', 'secret'])
+    await finalAt(owner, '/', 40)
+    await finalAt(owner, 'notes', 10)
+    expect((await owner.publishCheckpoint()).map(c => c.domain).sort()).toEqual(['/', 'authority', 'notes'])
     await write(owner, 'feed', 5, 'after')
     await write(owner, 'notes', 5, 'after')
-    await finalAt(owner, 'feed', 45)
-    await finalAt(owner, 'secret', 15)
-    const roots = { feed: stateRootOf(owner.session.getEngine('feed')), secret: stateRootOf(owner.session.getEngine('secret')) }
+    await finalAt(owner, '/', 45)
+    await finalAt(owner, 'notes', 15)
+    const roots = { feed: stateRootOf(owner.session.getEngine()), secret: stateRootOf(owner.session.getEngine('notes')) }
 
     const votes = vi.spyOn(LogSession.prototype, 'ingestPeerVotes')
     const joiner = await coldJoin(page)
     // Its boot was refused: whatever it holds came over the link
     expect(page.gates[1]!.refused).toBeGreaterThan(0)
-    await vi.waitFor(() => expect(joiner.session.checkpointBaseOf('feed') !== undefined && joiner.session.checkpointBaseOf('secret') !== undefined).toBe(true), { timeout: 30_000, interval: 100 })
+    await vi.waitFor(() => expect(joiner.session.checkpointBaseOf('/') !== undefined && joiner.session.checkpointBaseOf('notes') !== undefined).toBe(true), { timeout: 30_000, interval: 100 })
     expect([...joiner.checkpointNotes]).toEqual([])
-    expect(joiner.session.checkpointBaseOf('feed')?.entryCount).toBe(40)
-    expect(joiner.session.checkpointBaseOf('secret')?.entryCount).toBe(10)
+    expect(joiner.session.checkpointBaseOf('/')?.entryCount).toBe(40)
+    expect(joiner.session.checkpointBaseOf('notes')?.entryCount).toBe(10)
     // Released at once from the checkpoint, the tail comes from the peer
     await vi.waitFor(async () => expect([(await query(joiner, 'feed')).length, (await query(joiner, 'notes')).length]).toEqual([45, 15]), { timeout: 30_000, interval: 100 })
-    expect(joiner.session.heldForCheckpoint('feed') || joiner.session.heldForCheckpoint('secret')).toBe(false)
-    expect(stateRootOf(joiner.session.getEngine('feed'))).toBe(roots.feed)
-    expect(stateRootOf(joiner.session.getEngine('secret'))).toBe(roots.secret)
+    expect(joiner.session.heldForCheckpoint('/') || joiner.session.heldForCheckpoint('notes')).toBe(false)
+    expect(stateRootOf(joiner.session.getEngine())).toBe(roots.feed)
+    expect(stateRootOf(joiner.session.getEngine('notes'))).toBe(roots.secret)
     expect(joiner.peers.list()[0]!.facts.checkpointBytesReceived).toBeGreaterThan(0)
     // The tail's work, not the history's (55 facts from the genesis): the ten tail facts fold
     // provisionally as the link brings them and once more as the votes on them follow (a link
@@ -98,34 +98,34 @@ describe('checkpoints from peers', () => {
     // Each came once
     expect(new Set(came.map(bytesToHex)).size).toBe(came.length)
     // The votes that show a checkpoint's root come with it, and then needn't come again by themselves
-    const shown = (await Promise.all(['authority', 'feed', 'secret'].map(domain => joiner.session.peerCheckpoint(domain, 1 << 30)))).flatMap(offered => offered?.checkpoint.votes ?? [])
+    const shown = (await Promise.all(['authority', '/', 'notes'].map(domain => joiner.session.peerCheckpoint(domain, 1 << 30)))).flatMap(offered => offered?.checkpoint.votes ?? [])
     expect(counted('chronolog/entries/v2')).toBeLessThanOrEqual(joiner.session.authority!.size + 5 + 5 + new Set([...came.map(decodeAnyEntry), ...shown].flatMap(({ seal }) => seal === null ? [] : [bytesToHex(seal.signatures[0]!)])).size)
     // What it started from, it offers its own peers
-    expect((await joiner.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(joiner.session.checkpointBaseOf('feed')!.throughMs)
+    expect((await joiner.session.peerCheckpoint('/', 1 << 30))?.checkpoint.throughMs).toBe(joiner.session.checkpointBaseOf('/')!.throughMs)
 
     // Reopened from its store, still cut off: the checkpoint and the tail come back, nothing is folded again
     await joiner.session.flush()
     await joiner.close()
     resetPerfCounters()
     const again = await page.open(1, false)
-    expect(again.session.checkpointBaseOf('feed')?.entryCount).toBe(40)
+    expect(again.session.checkpointBaseOf('/')?.entryCount).toBe(40)
     expect((await query(again, 'feed')).length).toBe(45)
     expect((await query(again, 'notes')).length).toBe(15)
-    expect(stateRootOf(again.session.getEngine('feed'))).toBe(roots.feed)
-    expect(stateRootOf(again.session.getEngine('secret'))).toBe(roots.secret)
+    expect(stateRootOf(again.session.getEngine())).toBe(roots.feed)
+    expect(stateRootOf(again.session.getEngine('notes'))).toBe(roots.secret)
     expect(reduces()).toBeLessThanOrEqual(10 + 3)
-    expect((await again.session.peerCheckpoint('feed', 1 << 30))?.checkpoint.throughMs).toBe(again.session.checkpointBaseOf('feed')!.throughMs)
+    expect((await again.session.peerCheckpoint('/', 1 << 30))?.checkpoint.throughMs).toBe(again.session.checkpointBaseOf('/')!.throughMs)
   }, 240_000)
 
   it('refuses a peer\'s checkpoint whose state is not the one that was signed, and reads the domain from the genesis once the wait is over', async () => {
     const page = await page2()
     const owner = page.apps[0]!
     await write(owner, 'feed', 20, 'one')
-    await finalAt(owner, 'feed', 20)
-    await owner.publishCheckpoint('feed')
-    const real = (await owner.session.peerCheckpoint('feed', 1 << 30))!
+    await finalAt(owner, '/', 20)
+    await owner.publishCheckpoint('/')
+    const real = (await owner.session.peerCheckpoint('/', 1 << 30))!
     await write(owner, 'feed', 5, 'two')
-    await finalAt(owner, 'feed', 25)
+    await finalAt(owner, '/', 25)
     // A peer offering the owner's genuine root over a bundle of its own making: the same cut and
     // content, one entry of the state changed
     const parts: Uint8Array[] = []
@@ -138,16 +138,16 @@ describe('checkpoints from peers', () => {
     const forgedNodes: { hash: string; encoded: Uint8Array; partition: 'public' }[] = []
     for (const hash of await owner.cas.reachableExcept([root], new Set())) forgedNodes.push({ hash, encoded: (await owner.cas.getTransferBody(hash, 'none'))!.body, partition: 'public' })
     const lies = lie.first.map(encoded => ({ hash: hashCasNode(encoded), encoded, partition: 'public' as const }))
-    owner.session.peerCheckpoint = async domain => domain === 'feed' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref], first: lies.map(({ hash }) => hash) } }, keys: real.keys, nodes: [...forgedNodes, ...lies] } : null
+    owner.session.peerCheckpoint = async domain => domain === '/' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref], first: lies.map(({ hash }) => hash) } }, keys: real.keys, nodes: [...forgedNodes, ...lies] } : null
 
     const joiner = await coldJoin(page, { serviceWaitMs: 1_500 })
-    await vi.waitFor(() => expect(joiner.checkpointNotes.get('feed')).toBe('CHECKPOINT_STATE_INVALID'), { timeout: 30_000, interval: 100 })
-    expect(joiner.session.checkpointBaseOf('feed')).toBeUndefined()
+    await vi.waitFor(() => expect(joiner.checkpointNotes.get('/')).toBe('CHECKPOINT_STATE_INVALID'), { timeout: 30_000, interval: 100 })
+    expect(joiner.session.checkpointBaseOf('/')).toBeUndefined()
     // No other source answers: past the wait the domain reads from the peer, from the genesis
     await vi.waitFor(async () => expect((await query(joiner, 'feed')).length).toBe(25), { timeout: 30_000, interval: 100 })
     expect(await query(joiner, 'feed')).not.toContain('one X')
-    expect(joiner.session.checkpointBaseOf('feed')).toBeUndefined()
-    expect(stateRootOf(joiner.session.getEngine('feed'))).toBe(stateRootOf(owner.session.getEngine('feed')))
+    expect(joiner.session.checkpointBaseOf('/')).toBeUndefined()
+    expect(stateRootOf(joiner.session.getEngine())).toBe(stateRootOf(owner.session.getEngine()))
     expect(reduces()).toBeGreaterThanOrEqual(25)
   }, 240_000)
 })
@@ -172,17 +172,17 @@ describe('checkpoints on a link', () => {
       return { link: l, violations }
     }
     const checkpoint = {
-      ...await said(b, 'feed'),
+      ...await said(b, '/'),
       bundle: { roots: ['cd'.repeat(32)], refs: [{ hash: 'cd'.repeat(32) }] },
     }
     {
       const [mine, theirs] = memoryFrameLanePair()
       const client = link(mine)
-      const fetched = client.link.fetchCheckpoint('feed')
-      expect(await next(theirs)).toEqual({ t: 'ckpt-want', d: 'feed' })
-      await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
+      const fetched = client.link.fetchCheckpoint('/')
+      expect(await next(theirs)).toEqual({ t: 'ckpt-want', d: '/' })
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: '/', cp: checkpoint, count: 1 }))
       const bytes = new Uint8Array([1, 2, 3, 4])
-      await theirs.send(encodePeerFactMessage({ t: 'ckpt-nodes', d: 'feed', nodes: [{ hash: 'ee'.repeat(32), at: 0, total: bytes.byteLength, bytes }] }))
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt-nodes', d: '/', nodes: [{ hash: 'ee'.repeat(32), at: 0, total: bytes.byteLength, bytes }] }))
       expect(await fetched).toBeNull()
       await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_CHECKPOINT_MISMATCH'])
       expect(await b.cas.get('ee'.repeat(32), 'public')).toBeNull()
@@ -190,7 +190,7 @@ describe('checkpoints on a link', () => {
     {
       const [mine, theirs] = memoryFrameLanePair()
       const client = link(mine)
-      await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: '/', cp: checkpoint, count: 1 }))
       await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_CHECKPOINT_UNASKED'])
     }
     stop.abort()
@@ -207,18 +207,18 @@ describe('checkpoints on a link', () => {
         bundle: { roots: [root], refs: [{ hash: root }] },
       })
     }
-    await offer('feed')
-    await offer('secret')
+    await offer('/')
+    await offer('notes')
     const stop = new AbortController()
     const [left, right] = memoryFrameLanePair()
     // The asker may read the public domain only
-    const server = new PeerFactLink({ session: a.session, lane: left, peerMayRead: d => d !== 'secret', selfReads: () => true, initiator: false, signal: stop.signal })
+    const server = new PeerFactLink({ session: a.session, lane: left, peerMayRead: d => d !== 'notes', selfReads: () => true, initiator: false, signal: stop.signal })
     const client = new PeerFactLink({ session: b.session, lane: right, peerMayRead: () => true, selfReads: () => true, initiator: true, signal: stop.signal })
     server.start()
     client.start()
-    expect(await client.fetchCheckpoint('secret', { idleMs: 600_000 })).toBeNull()
+    expect(await client.fetchCheckpoint('notes', { idleMs: 600_000 })).toBeNull()
     expect(server.stats.checkpointBytesSent).toBe(0)
-    expect((await client.fetchCheckpoint('feed'))?.bundle?.roots).toEqual([root])
+    expect((await client.fetchCheckpoint('/'))?.bundle?.roots).toEqual([root])
     expect(await b.cas.get(root, 'public')).not.toBeNull()
     expect(await b.cas.get(leaf, 'public')).not.toBeNull()
     expect(client.stats.checkpointBytesReceived).toBe(server.stats.checkpointBytesSent)

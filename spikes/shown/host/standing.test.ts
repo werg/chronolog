@@ -46,7 +46,7 @@ async function privateLog() {
   const { logId } = await createLog(host, {
     creator: owner,
     creatorAccountId: 'acct:owner',
-    domains: [{ domain: 'team', isDefaultDomain: true, topics: ['notes'], privacy: { content: { group: GROUP }, authorTime: 'sealed', author: 'pseudonym' } }],
+    settings: { '/': { readers: { group: GROUP }, authorTime: 'sealed' } },
     initialGroups: [groupEpoch(GROUP, key, 1, pseudonyms())],
   })
   for (const who of [member, removed]) {

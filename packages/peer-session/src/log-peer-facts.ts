@@ -65,7 +65,7 @@ import { decodeKernelCbor, encodeKernelCbor, decodeAnyEntry } from '@chronolog/k
 import { NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel/negentropy'
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
-import { outerEntry } from './entry-log.js'
+import { outerEntry, votedOn } from './entry-log.js'
 import type { ConfirmStatus, ConfirmVote, PairHalf, TagLink } from './log-session-tags.js'
 import type { LogSession, PeerEarlier } from './log-session.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
@@ -84,7 +84,8 @@ const BATCH_ITEMS = 256
 const BATCH_BYTES = 512 * 1024
 const MAX_WANT_IDS = 4096
 const MAX_PRESENCE_FRAMES = 512
-const MAX_DOMAIN_CHARS = 128
+/** `votes/` and a topic's name. */
+const MAX_DOMAIN_CHARS = 262
 /** Rounds one reconciliation runs at most; the next link open continues past it. */
 const MAX_ROUNDS = 64
 const FACT_ID = /^[0-9a-f]{64}$/u
@@ -140,7 +141,7 @@ const ITEM_SETS: readonly unknown[] = ['f', 'v'] satisfies ItemSet[]
 interface PeerSpan { readonly from: number; readonly need: number; readonly reach: number; readonly again?: true }
 /** Most domains a `seats` message names, and the length of a name. */
 const MAX_SEATS = 256
-const MAX_SEAT_CHARS = 128
+const MAX_SEAT_CHARS = MAX_DOMAIN_CHARS
 export type PeerFactMessage =
   /** The next `bytes` of a message too large to go in one, of `total` in all. Its parts follow each other with nothing between. */
   | { readonly t: 'part'; readonly total: number; readonly bytes: Uint8Array }
@@ -791,6 +792,8 @@ export class PeerFactLink {
     }
     const detachInterests = this.#o.session.interests.onChange(sendInterests)
     const detachAsk = this.#o.session.onAsk((domain, through, own) => { if (own && this.#accepts(domain)) this.#send({ t: 'ask', d: domain, through }) })
+    // One that began since the link did, once the rules say so here
+    const detachDomains = this.#o.session.onDomain(domain => { if (!this.#closed) this.reconcile(domain) })
     const detachCommittee = this.#o.session.attachCommitteeLink(this), { peer } = this.#o
     const tags = this.#tags = peer === undefined ? null : {
       peer, sendTagged: ({ domain, entry, tags }) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'tagged', d: domain, entry, tags }) },
@@ -801,7 +804,7 @@ export class PeerFactLink {
       want: (domain, copies) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'want', d: domain, s: 'v', ids: [...copies] }) },
     }
     if (tags !== null) { this.#o.session.tagLinks.add(tags); this.#o.session.hereLinks?.tell() }
-    const detach = () => { detachBody(); detachAsk(); detachInterests(); detachCommittee(); if (tags !== null) this.#o.session.tagLinks.delete(tags) }
+    const detach = () => { detachBody(); detachAsk(); detachInterests(); detachDomains(); detachCommittee(); if (tags !== null) this.#o.session.tagLinks.delete(tags) }
     this.#o.signal.addEventListener('abort', detach, { once: true })
     void this.#read().finally(detach)
     if (this.#o.session.interests.mode === 'focused') sendInterests()
@@ -822,7 +825,7 @@ export class PeerFactLink {
   /** Tell the peer how far this device's certificates reach, unless it was told so already. */
   #askCertificates(domain: string, again = false, from = this.#o.session.certificateReach(domain)): void {
     const { session } = this.#o
-    if (domain === AUTHORITY_DOMAIN || (!again && !session.onSequenceLane(domain))) return
+    if (!again && !session.onSequenceLane(domain)) return
     const { height, head } = from
     const reach = `${height}:${head}`
     if (this.#asked.get(domain) === reach) return
@@ -1258,6 +1261,9 @@ export class PeerFactLink {
     }
   }
 
+  /** Domains that the peer sent entries of before the rules held here named them, for which it was asked for the rules. */
+  readonly #rulesAskedFor = new Set<string>()
+
   /** A domain the peer may legitimately send here: one this device reads that the log lets the peer read. */
   #accepts(domain: string): boolean {
     return this.#o.session.peerDomain(domain) !== undefined && this.#o.selfReads(domain) && this.#o.peerMayRead(domain)
@@ -1400,7 +1406,7 @@ export class PeerFactLink {
       }
       case 'sequence': {
         const { d, height, head } = message
-        if (!this.#accepts(d) || d === AUTHORITY_DOMAIN) return
+        if (!this.#accepts(d)) return
         this.#peerReach.set(d, { height, head })
         // It asks for everything past here, so whatever went before did not arrive or did not stand
         for (const { digest } of session.certificatesAfter(d, { height, head })) this.#peerHas.delete(`s:${digest}`)
@@ -1414,7 +1420,7 @@ export class PeerFactLink {
       }
       case 'certificates': {
         const { d } = message
-        if (!this.#accepts(d) || d === AUTHORITY_DOMAIN) return
+        if (!this.#accepts(d)) return
         const certificates: SequenceCertificate[] = []
         for (const c of message.certificates) {
           try { certificates.push(unpackCertificate(session.logId, d, c)) } catch { this.#reject(1) }
@@ -1453,7 +1459,13 @@ export class PeerFactLink {
         if (this.#accepts(message.d)) session.receiveCommitteeFrame(message.d, message.frame, this)
         return
       case 'entries': {
-        if (!this.#accepts(message.d)) return
+        if (!this.#accepts(message.d)) {
+          // The rules held here name no such domain: they wait for the rules, which the peer has
+          if (session.peerDomain(message.d) !== undefined || votedOn(message.d) !== null) return
+          this.#reject((await session.ingestPeerEntries(message.d, message.entries, { from: this, ...(message.keys === undefined ? {} : { keys: message.keys }) })).rejected)
+          if (!this.#rulesAskedFor.has(message.d)) { this.#rulesAskedFor.add(message.d); this.reconcile(AUTHORITY_DOMAIN) }
+          return
+        }
         for (const node of message.results ?? []) {
           this.#bodyBytesReceived += node.bytes.length
           this.#notePeerNode(node.hash)

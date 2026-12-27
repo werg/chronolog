@@ -56,11 +56,7 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
       creator: owner,
       finality: pol,
       trustedIssuers: [service.publicKeyHex],
-      domains: [
-        { domain: 'team', finality: pol, privacy: { content: { group: TEAM } }, topics: ['billing', 'untrusted'] },
-        { domain: 'public_fulfill', finality: pol, isDefaultDomain: true, topics: ['inbox'] },
-        { domain: 'exec', finality: pol, privacy: { content: { group: EXEC } }, topics: ['audit'] },
-      ],
+      settings: { team: { readers: { group: TEAM } }, audit: { readers: { group: EXEC } } },
       initialGroups: [groupEpoch(TEAM, teamKey), groupEpoch(EXEC, execKey)],
     })
 
@@ -73,27 +69,27 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
     const senderMod = 'cas:sha256-' + await app.cas.put(utf8(SENDER_PROGRAM), [], 'public')
     const receiverMod = 'cas:sha256-' + await app.cas.put(utf8(RECEIVER_PROGRAM), [], 'public')
 
-    expect(await app.session.bindTopic({ domain: 'team', topic: 'billing', module: senderMod, initialState: {} })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'team', topic: 'untrusted', module: senderMod, initialState: {} })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'public_fulfill', topic: 'inbox', module: receiverMod, initialState: {}, config: { takesOutboxFrom: ['self:team/billing'] } })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'exec', topic: 'audit', module: receiverMod, initialState: {}, config: { takesOutboxFrom: ['self:team/*'] } })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'team/billing', module: senderMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'team/untrusted', module: senderMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'inbox', module: receiverMod, initialState: {}, config: { takesOutboxFrom: ['self:team/team/billing'] } })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'audit', module: receiverMod, initialState: {}, config: { takesOutboxFrom: ['self:team/*'] } })).toMatchObject({ ok: true })
     await app.sync()
 
-    // Emit 2 outbox messages from private `team/billing` -> public `public_fulfill/inbox` AND 1 -> private `exec/audit`
-    await app.write('billing', 'charge', {
+    // Emit 2 outbox messages from private `team/billing` -> public the public `inbox` AND 1 -> private `audit`
+    await app.write('team/billing', 'charge', {
       messages: [
-        { toDomain: 'public_fulfill', toTopic: 'inbox', slot: 'inv-1', body: { orderId: 101, paid: true }, amount: 500, kind: 7, asset: 3 },
-        { toDomain: 'public_fulfill', toTopic: 'inbox', slot: 'inv-2', body: { orderId: 102, paid: true }, amount: 750, kind: 7, asset: 3 },
-        { toDomain: 'exec', toTopic: 'audit', slot: 'aud-1', body: { event: 'settled', total: 1250 }, amount: 1250, kind: 9, asset: 1 },
+        { toDomain: '/', toTopic: 'inbox', slot: 'inv-1', body: { orderId: 101, paid: true }, amount: 500, kind: 7, asset: 3 },
+        { toDomain: '/', toTopic: 'inbox', slot: 'inv-2', body: { orderId: 102, paid: true }, amount: 750, kind: 7, asset: 3 },
+        { toDomain: 'audit', toTopic: 'audit', slot: 'aud-1', body: { event: 'settled', total: 1250 }, amount: 1250, kind: 9, asset: 1 },
       ],
     })
-    // Also emit from `team/untrusted` -> `public_fulfill/inbox` (NOT in takesOutboxFrom!)
-    await app.write('untrusted', 'spoof', { toDomain: 'public_fulfill', toTopic: 'inbox', slot: 'bad-1', body: { forged: true } })
+    // Also emit from `team/untrusted` -> the public `inbox` (NOT in takesOutboxFrom!)
+    await app.write('team/untrusted', 'spoof', { toDomain: '/', toTopic: 'inbox', slot: 'bad-1', body: { forged: true } })
 
     await expect.poll(async () => { await app.sync(); return app.session.finality('team').finalCount }, { timeout: 30_000, interval: 100 }).toBe(2)
 
     // Verify the 64-byte `head` K_record layout in `team`'s state tree
-    const pubRecvKey = outboxReceiverKey({ domain: 'public_fulfill', topic: 'inbox' })
+    const pubRecvKey = outboxReceiverKey({ domain: '/', topic: 'inbox' })
     const outRows = [...app.session.settledEngine('team')!.outboxRows().get(pubRecvKey)!.values()]
     const inv1 = outRows.find(r => r.entry.slot === 'inv-1')!
     expect(inv1.head.length).toBe(64)
@@ -113,7 +109,7 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
     expect((await unverifiedOp.materialized()).rejectionCode).toBe('OUTBOX_UNVERIFIED:inbox')
 
     // Delivery from `team/untrusted` MUST be refused (`OUTBOX_NOT_TAKEN:inbox`)
-    const badRow = outRows.find(r => r.source === 'untrusted')!
+    const badRow = outRows.find(r => r.source === 'team/untrusted')!
     const badShown = (await app.show('team', [
       { path: ['out', pubRecvKey, badRow.id], taker: ['topic', 'inbox'] },
       { path: ['out', pubRecvKey, badRow.id, 'source'], taker: null },
@@ -122,8 +118,8 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
     const badOp = await app.submit({ updates: [{ topic: 'inbox', command: APPLY_OUTBOX, input: { items: [{ id: badRow.id, payload: badRow.payload }] } }], shown: badShown })
     expect((await badOp.materialized()).rejectionCode).toContain('OUTBOX_NOT_TAKEN:inbox')
 
-    // Misrouted target: showing `exec/audit`'s outbox row to `public_fulfill/inbox` MUST fail (`OUTBOX_TARGET_MISMATCH:inbox`)!
-    const execRecvKeyEarly = outboxReceiverKey({ domain: 'exec', topic: 'audit' })
+    // Misrouted target: showing `audit`'s outbox row to the public `inbox` MUST fail (`OUTBOX_TARGET_MISMATCH:inbox`)!
+    const execRecvKeyEarly = outboxReceiverKey({ domain: 'audit', topic: 'audit' })
     const execRow = [...app.session.settledEngine('team')!.outboxRows().get(execRecvKeyEarly)!.values()][0]!
     const misroutedShown = (await app.show('team', [
       { path: ['out', execRecvKeyEarly, execRow.id], taker: ['topic', 'inbox'] },
@@ -135,11 +131,11 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
 
     // Now test the legit courier delivery for `billing` rows (batched!)
     // First test that `ackOutbox` BEFORE delivery MUST fail (`OUTBOX_ACK_UNVERIFIED`)
-    const badAck = await app.submit({ updates: [{ topic: 'billing', command: ACK_OUTBOX, input: { items: [{ receiver: pubRecvKey, id: inv1.id }] } }] })
+    const badAck = await app.submit({ updates: [{ topic: 'team/billing', command: ACK_OUTBOX, input: { items: [{ receiver: pubRecvKey, id: inv1.id }] } }] })
     expect((await badAck.materialized()).rejectionCode).toContain('OUTBOX_ACK_UNVERIFIED')
 
-    // Deliver the authorized `billing` messages to `public_fulfill/inbox` (batched into 1 entry!) and `exec/audit`
-    const billingPubRows = outRows.filter(r => r.source === 'billing')
+    // Deliver the authorized `billing` messages to the public `inbox` (batched into 1 entry!) and `audit`
+    const billingPubRows = outRows.filter(r => r.source === 'team/billing')
     const batchShowRows = billingPubRows.flatMap(r => [
       { path: ['out', pubRecvKey, r.id], taker: ['topic', 'inbox'] as const },
       { path: ['out', pubRecvKey, r.id, 'source'], taker: null },
@@ -174,7 +170,7 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
     })
     expect((await dupOp.materialized()).rejectionCode).toBe('shown:taken')
 
-    // Auto-courier delivers the remaining `exec/audit` message (and skips already-delivered `inbox` rows!)
+    // Auto-courier delivers the remaining `audit` message (and skips already-delivered `inbox` rows!)
     const courierRes = await deliverPendingOutbox(app)
     expect(courierRes.delivered).toBe(1)
     expect(courierRes.batches).toBe(1)
@@ -187,8 +183,8 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
     })
 
     // Wait for finality on `public_fulfill` and `exec`, then run GC `ackDeliveredOutbox`!
-    await expect.poll(async () => { await app.sync(); return app.session.finality('public_fulfill').finalCount }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(4)
-    await expect.poll(async () => { await app.sync(); return app.session.finality('exec').finalCount }, { timeout: 30_000, interval: 100 }).toBe(1)
+    await expect.poll(async () => { await app.sync(); return app.session.finality().finalCount }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(4)
+    await expect.poll(async () => { await app.sync(); return app.session.finality('audit').finalCount }, { timeout: 30_000, interval: 100 }).toBe(1)
 
     const ackRes = await ackDeliveredOutbox(app)
     expect(ackRes.acked).toBe(3)
@@ -196,8 +192,8 @@ describe('Phase 3C: cross-domain outbox (64-byte head, takesOutboxFrom, courier 
     // Verify all 3 delivered `billing` rows were pruned from `team`'s live `out` map (only the undelivered `untrusted` row remains!)
     const remainingPub = app.session.getEngine('team').outboxRows().get(pubRecvKey)
     expect(remainingPub?.size).toBe(1)
-    expect([...remainingPub!.values()][0]!.source).toBe('untrusted')
-    const execRecvKey = outboxReceiverKey({ domain: 'exec', topic: 'audit' })
+    expect([...remainingPub!.values()][0]!.source).toBe('team/untrusted')
+    const execRecvKey = outboxReceiverKey({ domain: 'audit', topic: 'audit' })
     expect(app.session.getEngine('team').outboxRows().has(execRecvKey)).toBe(false)
 
     // Blind/public-only replica reads the public `inbox` domain identically without holding TEAM or EXEC keys!

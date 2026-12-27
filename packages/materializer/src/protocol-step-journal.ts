@@ -1,4 +1,4 @@
-import { bytesToHex, equalBytes, hexToBytes, NO_STEP, sameStep, sha256Sync, type StepName } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, hexToBytes, NO_STEP, sameStep, sha256Sync, type StepName, nameInKey } from '@chronolog/canonical'
 import { canonicalJson, interpretationCommitment, type JsonValue } from '@chronolog/protocol'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore, type BytesStoreMutation } from '@chronolog/records'
 import { applyProtocolPersistence, type ProtocolPersistenceEffect } from './protocol-delta.js'
@@ -37,7 +37,7 @@ interface PlaceRecord extends Omit<LastSigned, 'bytes'> { readonly bytes: string
 /** The last place under a step before that of the `PlaceRecord`. */
 interface LeftRecord { readonly n: number; readonly id: string }
 /** By the step's hash: of two steps with one number the log can go over from one to the other. */
-const leftKey = ({ domain, step }: Extract<SigningPlace, { kind: 'batch' }>): string => `left/${step.hash}/${domain}`
+const leftKey = ({ domain, step }: Extract<SigningPlace, { kind: 'batch' }>): string => `left/${step.hash}/${nameInKey(domain)}`
 const stepOf = (place: SigningPlace): StepName => place.kind === 'batch' ? place.step : NO_STEP
 
 /**
@@ -187,8 +187,8 @@ export class ProtocolStepJournal {
   }
   #at<T>(place: SigningPlace, act: (key: string, last: LastSigned | null, left: LeftRecord | null) => Promise<T>): Promise<T> {
     const { number, hash } = stepOf(place)
-    if (place.domain.length === 0 || place.domain.length > 256 || !Number.isSafeInteger(place.n) || place.n < 0 || !Number.isSafeInteger(number) || !/^[0-9a-f]{64}$/u.test(hash)) return Promise.reject(new Error('CONSENSUS_PLACE_INVALID'))
-    const key = `place/${place.kind}/${place.domain}`
+    if (place.domain.length === 0 || place.domain.length > 262 || !Number.isSafeInteger(place.n) || place.n < 0 || !Number.isSafeInteger(number) || !/^[0-9a-f]{64}$/u.test(hash)) return Promise.reject(new Error('CONSENSUS_PLACE_INVALID'))
+    const key = `place/${place.kind}/${nameInKey(place.domain)}`
     const run = (this.#placing.get(key) ?? Promise.resolve()).then(async () => {
       // After a write whose outcome is unknown nothing here can be trusted until it is opened again
       await this.assertCurrent()

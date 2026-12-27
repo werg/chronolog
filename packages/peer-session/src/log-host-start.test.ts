@@ -39,11 +39,11 @@ async function page(copies: readonly string[] = [], checkpoints: OpenLogApplicat
   await early.close()
   for (const n of [4, 5]) { await ada.write('a', 'add', `open ${n}`); await ada.write('b', 'add', `secret ${n}`); p.clock.t++ }
   await settle(ada, third)
-  for (const domain of ['open', 'team', AUTHORITY_DOMAIN]) { expect(await ada.publishCheckpoint(domain)).toHaveLength(1); p.clock.t++ }
+  for (const domain of ['/', 'b', AUTHORITY_DOMAIN]) { expect(await ada.publishCheckpoint(domain)).toHaveLength(1); p.clock.t++ }
   await ada.sync()
   const app = await open(ben, bens, { checkpoints: { ...checkpoints, checkAfterMs: 0, checkEntries: 1 } })
   await app.caughtUp()
-  expect(app.session.startsAfter('open')).toBeGreaterThan(0)
+  expect(app.session.startsAfter('/')).toBeGreaterThan(0)
   await ada.write('a', 'add', 'open 6'); await ada.write('b', 'add', 'secret 6')
   await settle(ada, third, app)
   const { logId } = p.genesis
@@ -71,14 +71,14 @@ it('a device that started from a signed state gives the page back: new devices s
   const p = await page()
   await p.lose()
   const since = await p.since(p.one)
-  expect(since).toEqual({ open: p.ben.session.startsAfter('open'), team: p.ben.session.startsAfter('team') })
+  expect(since).toEqual({ '/': p.ben.session.startsAfter('/'), b: p.ben.session.startsAfter('b') })
   const cy = await p.open(p.cy)
   await cy.caughtUp()
   expect(p.shown(cy)).toEqual(p.upTo(6))
   await cy.write('a', 'add', 'open 7'); await cy.write('b', 'add', 'secret 7')
   await p.settle(cy, p.ben, p.dan)
   expect([p.shown(cy), p.shown(p.ben)]).toEqual([p.upTo(7), p.upTo(7)])
-  expect(cy.session.finality('open').finalThroughMs).toBeGreaterThan(since['open']!)
+  expect(cy.session.finality().finalThroughMs).toBeGreaterThan(since['/']!)
   expect(await p.ben.hostStates()).toMatchObject([{ whole: true, since }])
 }, 90_000)
 
@@ -103,7 +103,7 @@ it('whoever has the page from its beginning gives the rest, and then anybody can
   expect(await p.since(p.one)).toEqual({})
   const cy = await p.open(p.cy, new MemoryBytesStore(), { checkpoints: { trust: 'none' } })
   await cy.caughtUp()
-  expect(cy.session.startsAfter('open')).toBe(-1)
+  expect(cy.session.startsAfter('/')).toBe(-1)
   expect(p.shown(cy)).toEqual(p.upTo(6))
 }, 90_000)
 
@@ -134,9 +134,9 @@ it('where others sign its states now, the old ones start nobody: who signs makes
   await p.settle(p.ada, p.ben, p.dan)
   expect(p.ben.session.authority!.latest().registers.signers.step.number).toBe(1)
   await p.lose()
-  const made = async () => (await p.one.service.getLatestCheckpoint(logId, 'open', p.ben.session.reader('open')))?.throughMs ?? null
+  const made = async () => (await p.one.service.getLatestCheckpoint(logId, '/', p.ben.session.reader('/')))?.throughMs ?? null
   await p.settle(p.ben, p.dan)
-  expect(await made()).toBeGreaterThanOrEqual((await p.since(p.one))['open']!)
+  expect(await made()).toBeGreaterThanOrEqual((await p.since(p.one))['/']!)
   const cy = await p.open(p.cy)
   await cy.caughtUp()
   expect(p.shown(cy)).toEqual(p.upTo(6))

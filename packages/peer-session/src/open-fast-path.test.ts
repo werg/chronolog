@@ -26,7 +26,7 @@ describe('open fast-path optimizations', () => {
     const genesis = await createLog(service, {
       creator: owner,
       creatorAccountId: 'acct:owner',
-      domains: [{ domain: 'private', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
+      settings: { '/': { readers: { group } } },
       initialGroups: [groupEpoch(group, generateEpochKey())],
     })
 
@@ -61,7 +61,7 @@ describe('open fast-path optimizations', () => {
     const genesis = await createLog(service, {
       creator: owner,
       creatorAccountId: 'acct:owner',
-      domains: [{ domain: 'private', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
+      settings: { '/': { readers: { group } } },
       initialGroups: [groupEpoch(group, key)],
     })
 

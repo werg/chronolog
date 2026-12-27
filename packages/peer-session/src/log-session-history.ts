@@ -1,11 +1,12 @@
+import { DEFAULT_DOMAIN_PRIVACY, settingsProblem } from './domain-records.js'
 import { checkedEntry, type CheckedEntry } from './log-entries.js'
-import { entryRow, openEntry, votedOn, votesStanding } from './entry-log.js'
+import { entryRow, openEntry, votedOn, votesRecord, votesStanding } from './entry-log.js'
 import { keysBeside, type WholeKey } from './log-keys.js'
-import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, isTopicName, ROOT_TOPIC, type PrincipalId } from '@chronolog/canonical'
 import { throwHostFault } from '@chronolog/crypto'
 import { decodeAnyEntry, type LogEntry } from '@chronolog/kernel'
-import { familyAdmission, genesisRecordOf } from './log-session-genesis.js'
-import type { DomainLogGenesis, StoredLogEntry } from './log-session-types.js'
+import { familyAdmission, domainRecordOf } from './log-session-genesis.js'
+import type { DomainLogGenesis, DomainPrivacy, DomainRecord, StoredLogEntry } from './log-session-types.js'
 import { isGenesisOf } from './genesis-parts.js'
 
 export const LOG_HISTORY_FORMAT = 'chronolog-log-history/v3' as const
@@ -44,6 +45,8 @@ export interface LogHistoryExport {
   /** One run per domain (the authority's under `authority`). */
   readonly runs: readonly LogHistoryRun[]
   readonly facts: readonly LogHistoryFact[]
+  /** Who reads each domain in it that began after the genesis, as its maker says: what is sealed there shows its group by itself. */
+  readonly readers?: Readonly<Record<string, DomainPrivacy['content']>>
   /** The whole keys of those who signed what is in it and voted, each once. */
   readonly keys: readonly WholeKey[]
   /** The votes the device holds on the exported domains, so a reader can decide finality itself. */
@@ -131,7 +134,16 @@ export async function verifyLogHistory(
   const genesis = h.genesis
   const { logId } = options
   if (!isGenesisOf(genesis, logId)) throw historyFailure('genesis', `the genesis is not that of log ${logId}`)
-  const runs = new Set<string>()
+  const runs = new Set<string>(), readers: unknown = h.readers ?? {}
+  if (typeof readers !== 'object' || readers === null) throw historyFailure('format', 'who reads its domains is no record')
+  const later = (domain: string): DomainRecord | undefined => {
+    const content = Object.hasOwn(readers, domain) && isTopicName(domain) ? (readers as NonNullable<LogHistoryExport['readers']>)[domain] : undefined
+    return content !== undefined && settingsProblem({ readers: content }) === null ? { ...domainRecordOf(genesis, ROOT_TOPIC)!, domain, privacy: { ...DEFAULT_DOMAIN_PRIVACY, content } } : undefined
+  }
+  const recordOf = (domain: string): DomainRecord | undefined => {
+    const on = votedOn(domain), record = domainRecordOf(genesis, on ?? domain) ?? later(on ?? domain)
+    return on === null || record === undefined ? record : votesRecord(record)
+  }
   const { keys } = h, keyOf = keysBeside(keys)
   const verified: VerifiedLogEntry[] = [], seen = new Set<string>()
   /** Whom to find a named entry with: by the id its readers know it by, and by the one everybody does. */
@@ -144,7 +156,7 @@ export async function verifyLogHistory(
     return opened.entry
   }
   for (const { domain, entries } of h.runs) {
-    const spec = genesisRecordOf(genesis, domain)
+    const spec = recordOf(domain)
     if (!spec || runs.has(domain) || !isList(entries)) throw historyFailure('format','invalid domain run')
     runs.add(domain)
     for (const e of entries) {
@@ -169,7 +181,7 @@ export async function verifyLogHistory(
   for (const item of h.facts) {
     const f = item as Partial<LogHistoryFact> | null
     if (f === null || typeof f !== 'object' || typeof f.domain !== 'string' || !(f.entry instanceof Uint8Array)) throw historyFailure('format', 'a named entry is not a domain and an entry')
-    const { domain } = f, record = genesis.domains.find(d => d.domain === domain)
+    const { domain } = f, record = votedOn(domain) === null ? recordOf(domain) : undefined
     // One shown in clear out of a private domain stood inside another: its author hid
     const checked = record === undefined ? null : checkedEntry(genesis, record, f.entry, keyOf) ?? checkedEntry(genesis, { ...record, privacy: { ...record.privacy, content: 'public' } }, f.entry, keyOf)
     const entry = checked === null ? null : await read(checked, domain, f.contents).catch(() => null)
@@ -177,7 +189,7 @@ export async function verifyLogHistory(
     facts.push({ factId: entry.id, domain, entry, author: entry.by, authorTimeMs: entry.head.at, operationId: entry.request!.id, settlement: byId.get(`${domain}@${entry.id}`) ?? null })
   }
 
-  const given = (isList(h.votes) ? h.votes : []).flatMap(vote => givenVote(genesis, vote) ?? []), standing = votesStanding(given.map(({ outer }) => outer), keyOf)
+  const given = (isList(h.votes) ? h.votes : []).flatMap(vote => givenVote(genesis.logId, recordOf, vote) ?? []), standing = votesStanding(given.map(({ outer }) => outer), keyOf)
   const votes = given.flatMap(({ row, outer }) => (standing.has(outer) ? [row] : []))
   return {
     logId,
@@ -189,10 +201,10 @@ export async function verifyLogHistory(
 }
 
 /** A vote of this log, or null for anything else. Its signature is not looked at. */
-function givenVote(genesis: DomainLogGenesis, entry: Uint8Array): ReturnType<typeof entryRow> | null {
+function givenVote(logId: string, recordOf: (domain: string) => DomainRecord | undefined, entry: Uint8Array): ReturnType<typeof entryRow> | null {
   try {
-    const { domain } = decodeAnyEntry(entry).head, record = votedOn(domain) === null ? undefined : genesisRecordOf(genesis, domain)
-    return record === undefined ? null : entryRow(genesis.logId, record, entry)
+    const { domain } = decodeAnyEntry(entry).head, record = votedOn(domain) === null ? undefined : recordOf(domain)
+    return record === undefined ? null : entryRow(logId, record, entry)
   } catch (err) {
     throwHostFault(err)
     return null

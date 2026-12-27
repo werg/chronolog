@@ -19,15 +19,14 @@ async function notesLog(topics: readonly string[] = ['notes']) {
   const owner = createLogIdentity()
   const peer = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host),
-    creator: owner,
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: [...topics] }],
+    creator: owner, settings: { elsewhere: { readers: 'public' } },
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NOTES), [], 'public')}`
-  for (const topic of topics) expect((await setup.bindTopic({ domain: 'notes', topic, module, initialState: [] })).ok).toBe(true)
+  for (const topic of topics) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
   const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await a.sync()
@@ -168,7 +167,6 @@ describe('members name themselves', () => {
     const phone = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: laptop, creatorAccountId: 'user:ada',
-      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: laptop, principalHex: phone.id, role: 'writer', accountId: 'user:ada' })
     const a = await LogApplicationSession.open({ genesis, identity: laptop, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -183,7 +181,6 @@ describe('members name themselves', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
       trustedIssuers: [host.identity.publicKeyHex],
     })
     const open = (identity: ReturnType<typeof createLogIdentity>) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -217,15 +214,14 @@ async function sqlLog() {
   const peer = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['db'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const store = new MemoryBytesStore()
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
     modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const imports = await seedStandardModules(new ContentAddressedStore({ store }))
-  expect((await setup.bindTopic({ domain: 'app', topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
   const a = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await a.sync()
@@ -347,30 +343,30 @@ describe('SQL branches of a page log', () => {
 describe('what a program can read of another domain', () => {
   it('nothing, on a device that reads it: neither its topics by name nor what they answer, whatever they are called', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), owner = createLogIdentity()
-    const group = 'e'.repeat(64), key = generateEpochKey(), hidden = ['secret', '$builders', '$keys']
+    const group = 'e'.repeat(64), key = generateEpochKey(), hidden = ['closed/secret', 'closed/$builders', 'closed/$keys']
     const genesis = await createLog(host, {
       creator: owner, finality: quickFinality(host), initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'open', isDefaultDomain: true, topics: ['spy', 'beside'] }, { domain: 'closed', topics: hidden, privacy: { content: { group } } }],
+      settings: { closed: { readers: { group } } },
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), put = async (source: string) => `cas:sha256-${await cas.put(new TextEncoder().encode(source), [], 'public')}`
-    const session = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const session = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
     session.setGroupKey(group, key)
     await session.bootFromHost()
     const look = "const look = (ctx, names) => names.map(name => { const read = f => { try { return f() ?? null } catch (e) { return 'refused' } }; return [read(() => ctx.topic(name)), read(() => ctx.query(name, null)), read(() => ctx.topicLastOpId(name))] });"
     const spy = await put(`${look} export default { reduce(state, tx, ctx) { return { ok: true, state: look(ctx, tx.payload) } }, query(state, input, ctx) { return [state, look(ctx, input)] } }`), notes = await put(NOTES)
-    expect((await session.bindTopic({ domain: 'open', topic: 'spy', module: spy, initialState: null })).ok).toBe(true)
-    for (const [domain, topic] of [['open', 'beside'], ...hidden.map(name => ['closed', name])] as [string, string][]) {
-      expect((await session.bindTopic({ domain, topic, module: notes, initialState: [] })).ok).toBe(true)
-      await session.authorCommand({ domain, topic, command: 'add', input: `in ${topic}` })
+    expect((await session.bindTopic({ topic: 'spy', module: spy, initialState: null })).ok).toBe(true)
+    for (const topic of ['beside', ...hidden]) {
+      expect((await session.bindTopic({ topic, module: notes, initialState: [] })).ok).toBe(true)
+      await session.authorCommand({ topic, command: 'add', input: `in ${topic}` })
     }
     // The device itself reads them all
-    for (const topic of hidden) expect(await session.query('closed', topic, null)).toEqual([`in ${topic}`])
-    await session.authorCommand({ domain: 'open', topic: 'spy', command: 'look', input: ['beside', ...hidden] })
-    const [reduced, queried] = await session.query('open', 'spy', ['beside', ...hidden]) as unknown[][][]
+    for (const topic of hidden) expect(await session.query(topic, null)).toEqual([`in ${topic}`])
+    await session.authorCommand({ topic: 'spy', command: 'look', input: ['beside', ...hidden] })
+    const [reduced, queried] = await session.query('spy', ['beside', ...hidden]) as unknown[][][]
     for (const seen of [reduced!, queried!]) {
       expect(seen[0]!.slice(0, 2)).toEqual([['in beside'], ['in beside']])
       for (const row of seen.slice(1)) for (const value of row) expect([null, 'refused']).toContain(value)
-      expect(JSON.stringify(seen.slice(1))).not.toMatch(/in (secret|\$)/u)
+      expect(JSON.stringify(seen.slice(1))).not.toMatch(/in closed/u)
     }
     await session.close()
   }, 60_000)

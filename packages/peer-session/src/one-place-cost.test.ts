@@ -34,7 +34,7 @@ it('opening, writing, letting in, joining and removing', async () => {
     creator: owner, createdAtMs: clock.t, initialGroups: [groupEpoch(GROUP, KEY)],
     // Votes come by the real clock, whichever step is under way then: `bench:check` counts them
     finality: sharedPolicy(voter.id, { quietMs: 3_600_000, intervalMs: 3_600_000 }),
-    domains: [{ domain: 'open', isDefaultDomain: true, topics: ['a'] }, { domain: 'team', topics: ['b'], privacy: { content: { group: GROUP } } }],
+    settings: { b: { readers: { group: GROUP } } },
   })
   let calls: { method: string; up: number; down: number }[] = []
   const api = connectLogService('https://service.test/log', { signals: false, fetch: async (url, init) => {
@@ -43,11 +43,11 @@ it('opening, writing, letting in, joining and removing', async () => {
     return response
   } })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   setup.setGroupKey(GROUP, KEY)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
-  for (const [domain, topic] of [['open', 'a'], ['team', 'b']] as const) expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+  for (const topic of ['a', 'b']) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
   await setup.close()
   const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
     // Checkpoints come by time, whichever step is under way then: log-checkpoint.test.ts and `bench:check` count them

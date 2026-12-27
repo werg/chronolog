@@ -75,8 +75,8 @@ export interface PersistedBranchSummary {
 }
 
 export interface LogBranchOptions {
-  /** Domain to branch (defaults to the log's default domain). */
-  readonly domain?: string
+  /** A topic of the domain to branch; by default the root. */
+  readonly topic?: string
   /**
    * `false` (default): local in-memory branch over a clone of the real `DomainFoldEngine`
    * (zero host writes, zero RTT; real bindings, derivations, `applyFrom`, and claim policy).

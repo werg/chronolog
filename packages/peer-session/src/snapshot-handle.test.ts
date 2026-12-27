@@ -53,7 +53,6 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'alice',
-      domains: [{ domain: 'counter', isDefaultDomain: true, topics: ['counter', 'other'] }],
     })
 
     const setupStore = new MemoryBytesStore()
@@ -65,12 +64,11 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
       logId: genesis.logId,
       identity: owner,
       host,
-      domains: genesis.domains,
+      genesis,
       modules: { cas: setupCas, sandbox },
     })
     await setup.bootFromHost()
     for (const topic of ['counter', 'other', 'other/*']) expect((await setup.bindTopic({
-      domain: 'counter',
       topic,
       module: modRef,
       imports: { 'app/counter': modRef },
@@ -147,10 +145,10 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
       ] })
       expect((await atomic.materialized()).outcome).toBe('rejected')
       expect(app.topic('other/three')).toBeUndefined()
-      expect(app.session.domainOfTopic('other/one/nested')).toBeUndefined()
-      expect(app.session.domainOfTopic('counter/one')).toBeUndefined()
+      expect(app.session.hasTopic('other/one/nested')).toBe(false)
+      expect(app.session.hasTopic('counter/one')).toBe(false)
 
-      const privateBranch = await app.branch({ domain: 'counter', scratchpad: true, follow: false })
+      const privateBranch = await app.branch({ scratchpad: true, follow: false })
       try {
         expect((await privateBranch.write('other/private', 'add', { by: 4 })).accepted).toBe(true)
         expect(await privateBranch.query('other/private', { kind: 'sum' })).toEqual({ count: 4, len: 1 })

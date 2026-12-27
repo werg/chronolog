@@ -10,7 +10,7 @@ import type { WriteResult } from '@chronolog/kernel'
 import { branchWrite } from './branch-write.js'
 import { errorDetails, operationError, SessionError } from './operation-error.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
-import { assertKnownOptions, optionKeys, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
+import { assertKnownOptions, domainLookup, optionKeys, ROOT_TOPIC, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { grantsHeld } from './grants-held.js'
 import type { ApprovalRule, InviteRegister, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference } from './content.js'
@@ -183,8 +183,7 @@ const WRITE_METHODS = new Set(['submit', 'operation.retry', 'content.put', 'cont
 function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Record<string, string | null> {
   const out: Record<string, string | null> = {}
   for (const t of names) {
-    const domain = session.session.domainOfTopic(t)
-    if (domain && session.session.getEngine(domain).hasTopic(t)) setOwn(out, t, session.session.topicLastOp(t))
+    if (session.session.getEngine(t).hasTopic(t)) setOwn(out, t, session.session.topicLastOp(t))
   }
   return out
 }
@@ -293,10 +292,7 @@ export function serveLogApplication(
   /** Topic affinity leases this attachment joined (released when it detaches). */
   const interestJoins = new Map<string, number>()
   // postMessage copies these immutable values once across the port.
-  const topicValues = (names: readonly string[]) => Object.fromEntries(names.filter(name => session.session.mirrorsTopic(name)).map(name => {
-    const domain = session.session.domainOfTopic(name)
-    return [name, domain === undefined ? undefined : session.session.getEngine(domain).getTopicState(name) ?? null]
-  }))
+  const topicValues = (names: readonly string[]) => Object.fromEntries(names.filter(name => session.session.mirrorsTopic(name)).map(name => [name, session.session.getEngine(name).getTopicState(name) ?? null]))
   const openViews = new Map<number, LogReadView>()
   let nextViewId = 1
   const branches = new Map<number, LogSqlBranch<LogOperation>>()
@@ -441,12 +437,12 @@ export function serveLogApplication(
         applicationId: view.applicationId,
         sources,
         evidence,
+        begin: session.session.domains.flatMap(({ domain }) => domain === ROOT_TOPIC ? [] : [domain]),
         id,
         revision: view.revision,
         stateRoot: view.stateRoot,
         authorityRoot: view.authorityRoot,
         bindingsRoot: view.bindingsRoot,
-        viewRoots: view.viewRoots,
         topics: view.topics,
         states,
         reuse,
@@ -583,11 +579,11 @@ export function serveLogApplication(
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
     refusals: () => session.refusals(),
     'refusals.acknowledge': (operationId: string) => session.acknowledgeRefusal(operationId),
-    givenUp: (domain?: string) => session.givenUp(domain),
-    'givenUp.acknowledge': (domain?: string, factIds?: readonly string[]) => { session.acknowledgeGivenUp(domain, factIds) },
-    'writes.leftOut': (factId: string, domain?: string) => session.leftOut(factId, domain),
-    'orderer.toFollow': (domain?: string) => session.ordererToFollow(domain),
-    'orderer.follow': (domain?: string) => session.followOrderer(domain),
+    givenUp: (name?: string) => session.givenUp(name),
+    'givenUp.acknowledge': (name?: string, factIds?: readonly string[]) => { session.acknowledgeGivenUp(name, factIds) },
+    'writes.leftOut': (factId: string, name?: string) => session.leftOut(factId, name),
+    'orderer.toFollow': (name?: string) => session.ordererToFollow(name),
+    'orderer.follow': (name?: string) => session.followOrderer(name),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
     'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
     'operation.materialized': (operationId: string, _options?: unknown, token?: number) =>
@@ -904,11 +900,11 @@ export interface RemoteLogApplication {
   refusals(): Promise<readonly LogRefusal[]>
   acknowledgeRefusal(operationId: string): Promise<void>
   /** `LogApplicationSession.givenUp`, on the owner's device: read it again on each change. */
-  givenUp(domain?: string): Promise<ReturnType<LogApplicationSession['givenUp']>>
-  acknowledgeGivenUp(domain?: string, factIds?: readonly string[]): Promise<void>
-  leftOut(factId: string, domain?: string): Promise<ReturnType<LogApplicationSession['leftOut']>>
-  ordererToFollow(domain?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
-  followOrderer(domain?: string): Promise<void>
+  givenUp(name?: string): Promise<ReturnType<LogApplicationSession['givenUp']>>
+  acknowledgeGivenUp(name?: string, factIds?: readonly string[]): Promise<void>
+  leftOut(factId: string, name?: string): Promise<ReturnType<LogApplicationSession['leftOut']>>
+  ordererToFollow(name?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
+  followOrderer(name?: string): Promise<void>
   write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once' | 'authorTimeMs' | 'target' | 'refs' | 'shown'>): Promise<RemoteLogOperation>
   sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>>
   readonly operations: {
@@ -1426,11 +1422,12 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly applicationId: string
       readonly sources: Readonly<Record<string, ReadTopicSource>>
       readonly evidence: Readonly<Record<string, DomainReadEvidence>>
+      /** The names, but the root, that begin a domain. */
+      readonly begin: readonly string[]
       readonly revision: LogRevision
       readonly stateRoot: string
       readonly authorityRoot: string | null
       readonly bindingsRoot: string
-      readonly viewRoots: Readonly<Record<string, string>>
       readonly topics: readonly string[]
       readonly states: Readonly<Record<string, unknown>>
       readonly grants: Readonly<Record<string, readonly string[]>>
@@ -1445,7 +1442,6 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       stateRoot: opened.stateRoot,
       authorityRoot: opened.authorityRoot,
       bindingsRoot: opened.bindingsRoot,
-      viewRoots: opened.viewRoots,
       topics: capturedTopics,
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
@@ -1480,8 +1476,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         released
           ? Promise.reject(new Error('READ_VIEW_RELEASED'))
           : call<LogEvents>('readView.readEvents', opened.id, readOptions ?? {}),
-      evidenceForDomain: (domain: string) => {
+      evidenceForDomain: (name = ROOT_TOPIC) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
+        const domain = domainLookup(new Set(opened.begin))(name)
         return Object.hasOwn(opened.evidence, domain) ? opened.evidence[domain] : undefined
       },
       can: (capability: string, principalHex = first.publicKeyHex) => {
@@ -1545,11 +1542,11 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     submit,
     refusals: () => call<readonly LogRefusal[]>('refusals'),
     acknowledgeRefusal: async operationId => { await call('refusals.acknowledge', operationId) },
-    givenUp: domain => call('givenUp', domain),
-    acknowledgeGivenUp: async (domain, factIds) => { await call('givenUp.acknowledge', domain, factIds) },
-    leftOut: (factId, domain) => call('writes.leftOut', factId, domain),
-    ordererToFollow: domain => call('orderer.toFollow', domain),
-    followOrderer: async domain => { await call('orderer.follow', domain) },
+    givenUp: name => call('givenUp', name),
+    acknowledgeGivenUp: async (name, factIds) => { await call('givenUp.acknowledge', name, factIds) },
+    leftOut: (factId, name) => call('writes.leftOut', factId, name),
+    ordererToFollow: name => call('orderer.toFollow', name),
+    followOrderer: async name => { await call('orderer.follow', name) },
     write: async (topic, command, input, writeOptions) =>
       submit({
         updates: [{ topic, command, input }],

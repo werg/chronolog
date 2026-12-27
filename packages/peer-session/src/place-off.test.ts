@@ -55,7 +55,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
       await expect.poll(() => query(app, 'notes'), SOON).toHaveLength(1)
     }
     await silent(page)
-    await expect.poll(async () => { await tries(page); return page.apps[2]!.factStatus(id, 'secret') }, SOON).toBe('final')
+    await expect.poll(async () => { await tries(page); return page.apps[2]!.factStatus(id, 'notes') }, SOON).toBe('final')
   }, 60_000)
 
   it('somebody gets another role', async () => {
@@ -101,7 +101,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
 
   it('a program is bound to a new topic, and written to by the others', async () => {
     const page = await linked(), module = `cas:sha256-${await page.apps[0]!.cas.put(utf8(LIST), [], 'public')}` as const
-    await page.apps[0]!.bindTopic({ domain: 'feed', topic: 'more', module, initialState: [] })
+    await page.apps[0]!.bindTopic({ topic: 'more', module, initialState: [] })
     await expect.poll(() => registers(page.apps[1]!).bindingsOf(['more']).length, SOON).toBe(1)
     await page.apps[1]!.write('more', 'say', 'there')
     await expect.poll(() => query(page.apps[2]!, 'more').catch(() => []), SOON).toHaveLength(1)
@@ -130,7 +130,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
     // The third has no links any more: what it writes comes through the service alone
     for (const gate of page.gates) gate.off = false
     await writer.close()
-    const alone = await page.open(2, false), through = () => owner.finality('feed').finalThroughMs ?? 0
+    const alone = await page.open(2, false), through = () => owner.finality().finalThroughMs ?? 0
     await owner.sync()
     for (let i = 0; i < 4; i++) {
       const writtenMs = Date.now() + passed.ms, { id } = await alone.write('feed', 'say', `at the service ${i}`)
@@ -141,7 +141,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
       await owner.sync().catch(() => undefined)
       expect(through()).toBeLessThan(writtenMs)
       page.gates[0]!.off = false
-      await expect.poll(async () => { await owner.sync(); await alone.sync(); return alone.factStatus(id, 'feed') }, SOON).toBe('final')
+      await expect.poll(async () => { await owner.sync(); await alone.sync(); return alone.factStatus(id, '/') }, SOON).toBe('final')
       // An answer in between starts the count anew
       passed.ms += SERVICE_SILENT_MS - 5_000
     }
@@ -163,7 +163,7 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
     await writer.sync()
     for (let i = 0; i < 6; i++) { await owner.sync(); passed.ms += SERVICE_SILENT_MS / 3 }
     page.gates[0]!.off = false
-    await expect.poll(async () => { await owner.sync(); await writer.sync(); return writer.factStatus(id, 'feed') }, SOON).toBe('final')
+    await expect.poll(async () => { await owner.sync(); await writer.sync(); return writer.factStatus(id, '/') }, SOON).toBe('final')
   }, 60_000)
 
   it('what was changed meanwhile is at the service once it answers again', async () => {
@@ -171,6 +171,6 @@ describe.each([['refuses at once', 0], ['hangs', 2_200]])('no service, devices l
     const { id } = await page.apps[1]!.write('feed', 'say', 'hello')
     for (const gate of page.gates) gate.off = false
     await page.apps[1]!.sync()
-    expect((await page.service.entriesNamed(page.apps[1]!.logId, 'feed', [id])).entries).toHaveLength(1)
+    expect((await page.service.entriesNamed(page.apps[1]!.logId, '/', [id])).entries).toHaveLength(1)
   }, 60_000)
 })

@@ -49,12 +49,11 @@ async function ownerGone(grants: Grants, prepare?: (owner: LogApplicationSession
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     trustedIssuers: [host.identity.publicKeyHex], ...(grants !== undefined ? { grants } : {}) })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await app.sync()
   const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
-  expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
   const prepared = await prepare?.(app)
   await app.sync()
   await app.close()
@@ -66,14 +65,14 @@ async function sealedPage(grants: Grants, invites = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity(), key = generateEpochKey(), group = 'b2'.repeat(32)
   const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
-    domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
+    settings: { '/': { readers: { group } } },
     trustedIssuers: [host.identity.publicKeyHex], ...(grants !== undefined ? { grants } : {}),
     initialGroups: [groupEpoch(group, key)] })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   app.session.setGroupKey(group, key)
   await app.sync()
   const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
-  expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
   expect((await (await app.write('notes', 'add', { text: 'before you came' })).materialized()).outcome).toBe('accepted')
   await app.sync()
   const invite = invites ? (await app.createInvite({ role: 'owner' })).token : undefined
@@ -124,7 +123,7 @@ async function joinAlone(page: Awaited<ReturnType<typeof ownerGone>>, how: (iden
     expect(device.topic('notes')).toEqual([{ text: 'alone' }])
     const counted = [...calls]
     await device.sync()
-    const heldOnHost = (await page.host.pullAfter(page.genesis.logId, 'notes', '')).entries.length
+    const heldOnHost = (await page.host.pullAfter(page.genesis.logId, '/', '')).entries.length
     return { calls: counted, heldOnHost }
   } finally {
     await device.close()
@@ -189,7 +188,7 @@ describe('a device joins and writes with no other device online', () => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity(), key = generateEpochKey(), group = 'b2'.repeat(32)
       const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
-        domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
+        settings: { '/': { readers: { group } } },
         trustedIssuers: [host.identity.publicKeyHex], grants: [{ subject: SIGNED_IN, role: 'writer', target: 'page' }],
         initialGroups: [groupEpoch(group, key)] })
       const open = (identity: ReturnType<typeof createLogIdentity>, at: LogService) => LogApplicationSession.open({ genesis, identity, host: at, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -197,7 +196,7 @@ describe('a device joins and writes with no other device online', () => {
       app.session.setGroupKey(group, key)
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
-      expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+      expect((await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
       expect((await (await app.write('notes', 'add', { text: 'before you came' })).materialized()).outcome).toBe('accepted')
       if (approval) await app.session.submitAuthority([{ relation: 'admission_mode', mode: 'approval' }])
       const { token, inviteId } = await app.createInvite({ role, maxUses: 1 })
@@ -352,12 +351,12 @@ describe('a device joins and writes with no other device online', () => {
     const host = new LogService({ identity: hostIdentity, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(hostIdentity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner,
-      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }], grants: [{ subject: ANYONE, role: 'writer', target: 'page' }] })
+      grants: [{ subject: ANYONE, role: 'writer', target: 'page' }] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 20 } })
     context.onTestFinished(() => app.close())
     await app.sync()
     const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
-    expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
     for (let i = 0; i < 45; i++) await app.write('notes', 'add', { i })
     await app.caughtUp()
     await host.vote()
@@ -365,7 +364,7 @@ describe('a device joins and writes with no other device online', () => {
     await host.vote()
     await app.caughtUp()
     await app.caughtUp()
-    const bundle = (await host.getLatestCheckpoint(genesis.logId, 'notes'))!.bundle!.refs[0]
+    const bundle = (await host.getLatestCheckpoint(genesis.logId, '/'))!.bundle!.refs[0]
     await app.close()
 
     const { proxy, calls } = countedHost(host)
@@ -380,18 +379,18 @@ describe('a device joins and writes with no other device online', () => {
     await Promise.race([device.join({ open: true }), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('the join waited for the checkpoint')), 10_000) })])
     clearTimeout(timer)
     expect(device.isWriter()).toBe(true)
-    expect(device.session.heldForCheckpoint('notes')).toBe(true)
+    expect(device.session.heldForCheckpoint('/')).toBe(true)
     const op = await device.write('notes', 'add', { text: 'alone' })
     expect((await op.materialized()).outcome).toBe('accepted')
     const counted = [...calls]
     await device.sync()
-    expect((await host.pullAfter(genesis.logId, 'notes', '', { limit: 1000 })).entries.some(entry => entry.id === op.id)).toBe(true)
-    expect(device.session.heldForCheckpoint('notes')).toBe(true)
+    expect((await host.pullAfter(genesis.logId, '/', '', { limit: 1000 })).entries.some(entry => entry.id === op.id)).toBe(true)
+    expect(device.session.heldForCheckpoint('/')).toBe(true)
     // Once read: the checkpoint's 45 notes and the device's own
     release()
     await device.caughtUp()
-    expect(device.session.heldForCheckpoint('notes')).toBe(false)
-    expect(device.session.checkpointBaseOf('notes')).toBeDefined()
+    expect(device.session.heldForCheckpoint('/')).toBe(false)
+    expect(device.session.checkpointBaseOf('/')).toBeDefined()
     expect(device.topic('notes') as unknown[]).toHaveLength(46)
     expect(counted.length, counted.join(' ')).toBeLessThanOrEqual(SOLO_JOIN_HOST_REQUESTS)
   }, 120_000)

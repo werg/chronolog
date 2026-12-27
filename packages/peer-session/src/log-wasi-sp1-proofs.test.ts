@@ -152,12 +152,11 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         const owner = createLogIdentity()
         const genesis = await createLog(host, {
           creator: owner, creatorAccountId: 'owner',
-          domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }],
         })
         let resolveErr!: (e: unknown) => void
         const errPromise = new Promise<unknown>(resolve => { resolveErr = resolve })
         const writer = new LogSession({
-          logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+          logId: genesis.logId, identity: owner, host, genesis,
           modules: {
             cas: writerCas,
             sandbox,
@@ -172,14 +171,14 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
         await writer.bootFromHost()
         expect((await writer.bindTopic({
-          domain: 'os', topic: 'process', module: reducerPkg.ref, imports: {},
+          topic: 'process', module: reducerPkg.ref, imports: {},
           config: { derive: { descriptors: [st.fn] } },
         })).ok).toBe(true)
         const driveRoot = (st.context.drive as { readonly treeRoot: string }).treeRoot
         await writer.publishContent([parseCasRef(st.fn), parseCasRef(reducerPkg.ref), parseCasRef(driveRoot)])
 
         await writer.authorCommand({
-          domain: 'os', topic: 'process', command: 'run',
+          topic: 'process', command: 'run',
           input: { inputs: st.inputs, context: st.context },
           attest: false,
         })
@@ -193,7 +192,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         mode = 'hang'
         const closeErrors: unknown[] = []
         const writer2 = new LogSession({
-          logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+          logId: genesis.logId, identity: owner, host, genesis,
           modules: {
             cas: writerCas,
             sandbox,
@@ -208,7 +207,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
         await writer2.bootFromHost()
         await writer2.authorCommand({
-          domain: 'os', topic: 'process', command: 'run',
+          topic: 'process', command: 'run',
           input: { inputs: st.inputs, context: st.context },
           attest: false,
         })

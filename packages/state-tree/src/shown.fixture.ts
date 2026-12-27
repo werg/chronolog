@@ -10,7 +10,7 @@ import { pathsOf, wordValues, type SourceRule, type WordStart } from './shown.js
 /** A log whose genesis says who signs, so its id covers them. */
 export function source(...on: readonly (readonly [Person, number])[]) {
   const at = logSigners([['roots', usual(...on)]]), { step: _step, former: _former, ...now } = at.signers
-  const genesis: GenesisParts = { seed: fill(0x31), parts: GENESIS_PARTS.map(name => [name, name === 'start' ? hexToBytes(firstListsHash(listHashes(now, at.lists))) : name === 'domains' ? 0 : null]) }
+  const genesis: GenesisParts = { seed: fill(0x31), parts: GENESIS_PARTS.map(name => [name, name === 'start' ? hexToBytes(firstListsHash(listHashes(now, at.lists))) : name === 'settings' ? 0 : null]) }
   const log = genesisId(genesis), first: WordStart = { genesis: showGenesisPart(genesis, 'start')! }
   return { log, domain: 'app', of: [log, 'app'] as SourceOf, from: { ...at, log: bytesToHex(log) } as LogSigners, first }
 }

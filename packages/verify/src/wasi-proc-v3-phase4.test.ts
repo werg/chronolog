@@ -197,7 +197,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       // The service signs the anchors: writes are final SLACK_MS after their author time
       const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
         creator: alice, creatorAccountId: 'alice',
-        domains: [{ domain: 'd', isDefaultDomain: true, topics: ['tool'] }],
       })
       const app = await LogApplicationSession.open({
         genesis,
@@ -219,7 +218,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         maxFuel: 1_000_000,
       })
       const modRef = casRef(await app.cas.put(utf8(PURE_TOOL_REDUCER), [], 'public'))
-      expect((await app.session.bindTopic({ domain: 'd', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+      expect((await app.session.bindTopic({ topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
       await app.sync()
 
       const op = await app.submit({ updates: [{ topic: 'tool', command: 'run', input: {} }] })
@@ -248,7 +247,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     // The service signs the anchors: writes are final SLACK_MS after their author time
     const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc/p1', 'proc/p2'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
@@ -280,7 +278,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     })
 
     expect((await writer.session.bindTopic({
-      domain: 'os',
       topic: 'procs',
       module: std['chronolog/proc-tree']!,
       imports: std,
@@ -443,7 +440,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     // The service signs the anchors: writes are final SLACK_MS after their author time
     const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
@@ -477,8 +473,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       maxFuel: 100_000,
     })
 
-    expect((await aliceApp.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
-    expect((await aliceApp.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    expect((await aliceApp.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+    expect((await aliceApp.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
     await aliceApp.sync()
 
     // 1. Spawn resident WASI process in ONE fact with halt & per-process permissions
@@ -625,7 +621,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     // The service signs the anchors: writes are final SLACK_MS after their author time
     const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
     })
     const app = await LogApplicationSession.open({
       genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -643,10 +638,10 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       maxFuel: 2_000_000,
     })
     await app.session.bindTopic({
-      domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+      topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
       config: { derive: { descriptors: [desc] } },
     })
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
     await app.sync()
     const initial = await app.submit({ updates: [{ topic: 'vfs', input: {
       command: 'writeFile', arguments: { path: '/stream.log', text: 'old' },
@@ -750,7 +745,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     // The service signs the anchors: writes are final SLACK_MS after their author time
     const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
       creator: alice, creatorAccountId: 'alice-tty',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'procs'] }],
     })
     const app = await LogApplicationSession.open({
       genesis,
@@ -772,8 +766,8 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       maxMemoryBytes: 256 * 1024,
       maxFuel: 500_000,
     })
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
     await app.sync()
 
     // 1. Spawn interactive TTY process -> should auto-suspend on fd_read(0) with waitReason: 'stdin'

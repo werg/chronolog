@@ -146,6 +146,7 @@ const layersOf = <K>(of: Keyed<K>): Layers<K, unknown> | undefined =>
 export function keysChanged<K>(was: Keyed<K> | undefined, now: Keyed<K> | undefined): Iterable<K> {
   if (was === now) return []
   const [a, b] = [was && layersOf(was), now && layersOf(now)]
+  if (a !== undefined && a.name === b?.name) return []
   if (a !== undefined && b !== undefined && b.from === a.name) return b.changed
   return new Set([...(was?.keys() ?? []), ...(now?.keys() ?? [])])
 }

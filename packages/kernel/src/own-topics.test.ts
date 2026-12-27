@@ -10,7 +10,7 @@ const introducer: TopicIntroducer = {
   decide: () => ({ own: { programHash: PROGRAM, program: null, owner: 'ada', with: null, revision: 0, sealed: false, below: 'owner' }, state: 0 }),
   program: () => counter,
 }
-const engine = () => new DomainFoldEngine({ domain: 'app', label: 'public', topics: [], logId: 'b'.repeat(64), introducer })
+const engine = () => new DomainFoldEngine({ domain: 'app', label: 'public', logId: 'b'.repeat(64), introducer })
 const seed = new Uint8Array(32).fill(21)
 const row = (n: number, command: string): FoldRow => ({ entry: entryBy(seed, 1000 + n, { commands: [{ topic: 'duel', command, input: {} }] }), authority: oracle, authorityPosition: 0 })
 

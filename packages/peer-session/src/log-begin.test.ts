@@ -14,7 +14,7 @@ async function begin() {
   const { voterId, issuerPublicKeyHex } = one.service.service.info(), key = new Uint8Array(32).fill(9), ann = createLogIdentity()
   const { genesis, entries } = buildLogGenesis({
     creator: ann, createdAtMs: clock.t, initialGroups: [groupEpoch(GROUP, key)],
-    domains: [{ domain: 'open', isDefaultDomain: true, topics: ['a'] }, { domain: 'team', topics: ['b'], privacy: { content: { group: GROUP } } }],
+    settings: { b: { readers: { group: GROUP } } },
   }, { voterId, issuerPublicKeyHex })
   const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore(), options: Partial<OpenLogApplicationOptions> = {}) => {
     const app = await LogApplicationSession.open({ genesis, identity, host: reach(one.listed.address), store, syncIntervalMs: 0, now, hosts: { patienceMs: PATIENCE_MS }, ...options })
@@ -26,7 +26,7 @@ async function begin() {
   const make = async () => {
     const app = await open(ann, store, { begins: entries }), cas = new ContentAddressedStore({ store }), module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
     app.session.setGroupKey(GROUP, key)
-    for (const [domain, topic] of [['open', 'a'], ['team', 'b']] as const) expect(await app.session.bindTopic({ domain, topic, module, initialState: [] })).toMatchObject({ ok: true })
+    for (const topic of ['a', 'b']) expect(await app.session.bindTopic({ topic, module, initialState: [] })).toMatchObject({ ok: true })
     return app
   }
   return { one, clock, ann, key, genesis, entries, open, make, store }

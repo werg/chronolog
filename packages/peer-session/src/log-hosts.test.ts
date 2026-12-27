@@ -1,13 +1,13 @@
 /** A page that several hosts keep: a device goes to the next one where the first doesn't answer or doesn't have the page, and back. */
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { pageWithHosts, type Out, type TestHost } from './hosts.fixture.js'
 import { HOST_BACK_MS } from './log-host-choice.js'
 import type { LogApplicationSession } from './log-application.js'
 import { contentOf } from './log-programs.js'
 import { restoreLog } from './log-restore.js'
 import { createLogIdentity } from './log-session.js'
+import { domainsOf } from './domain-records.js'
 import { signHostRequest } from './datalog-authority.js'
 import { publicNames } from './public-name.js'
 
@@ -36,7 +36,7 @@ async function twice() {
 async function copy(p: Awaited<ReturnType<typeof pageWithHosts>>, from: TestHost, to: TestHost): Promise<void> {
   const signer = p.owner, logId = p.genesis.logId, reader = signHostRequest({ to: from.service.address, action: 'read', logId, body: null, issuedAtMs: p.now(), signer })
   const entries = [], votes = new Map<string, Uint8Array[]>(), keys = []
-  for (const domain of [AUTHORITY_DOMAIN, ...p.genesis.domains.map(d => d.domain)]) {
+  for (const { domain } of domainsOf(p.genesis).all) {
     const page = await from.service.pullAfter(logId, domain, '', { reader, votesAfter: '' })
     entries.push(...page.entries); keys.push(...page.keys); votes.set(domain, page.votes.map(v => v.entry!))
   }

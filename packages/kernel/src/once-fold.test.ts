@@ -17,7 +17,7 @@ const oracle: AuthorityOracle = {
 }
 function engine(parallel = true) {
   const e = new DomainFoldEngine({
-    domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG,
+    domain: 'app', label: 'public', logId: LOG,
     shown: { seated: () => false, source: () => null, take: ({ of, root, rows }, record) => ({ given: { of, root, by: null, rows: [] }, record, takes: rows.map(r => ({ place: 'other/app', mark: new Uint8Array(32).fill(Number(r.path[0])), ends: null })), ended: false }) },
   })
   const program: DomainProgram = { hash: PROG, parallel, reduce: async (state, command, _input, ctx) => {

@@ -12,18 +12,20 @@ import { programsRoot, type AuthorityRoots } from './authority-roots.js'
 import { AUTHORITY_DOMAIN, epochsByNumber, type AuthorityAssertion } from './datalog-authority.js'
 import type { DeclaredContent } from './declared-content.js'
 import type { EntryLogs } from './entry-log.js'
-import type { DomainDecisions, ResolvedSettlement } from './log-anchors.js'
+import type { DomainDecisions } from './log-anchors.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { compareAuthored } from './log-entries.js'
 import type { LogBase } from './log-session-checkpoint-format.js'
 import { commandTopics } from './log-session-derivations.js'
-import { awaitsBatch, batchPlace, stepPlace, type LaneRecord, type LaneSegment, type SessionLanes } from './log-session-lane.js'
+import { awaitsBatch, batchPlace, stepPlace, type LaneRecord, type LaneSegment } from './lane-records.js'
+import type { SessionLanes } from './log-session-lane.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { AppStateCut, DomainLogGenesis, DomainRecord, SequenceCut, SettledCommandRecord } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
-import type { ResolveRegistry } from './log-session-finality.js'
+import type { SequenceBinding } from './sequence-runtime.js'
+import type { VotePace } from './vote-due.js'
 import type { BatchVerdict } from './sequence-committee.js'
-import { MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
+import { MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, rulesTooOld, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 
 /** How long a device holds a new group key before it proposes to write a domain's state under it, and how long it waits after the first time in vain. */
 const STATE_KEY_SETTLE_MS = 60_000
@@ -60,13 +62,13 @@ export interface LogSessionOrderingAccess {
   readonly at: AtHost
   readonly store: LogSessionStore | null
   readonly closing: Promise<void> | null
-  readonly genesis: DomainLogGenesis | null
+  readonly genesis: DomainLogGenesis
   readonly authorityView: LogAuthorityView | null
   readonly authorityRoots: AuthorityRoots
-  authorityFinal(authority: DomainDecisions | null): number
+  authorityFinal(): number
   readonly decisions: ReadonlyMap<string, DomainDecisions>
   readonly domainSpecs: ReadonlyMap<string, DomainRecord>
-  domainOfTopic(topic: string): string | undefined
+  domainOf(topic: string): string
   readonly entries: EntryLogs
   readonly voidEntries: ReadonlyMap<string, ReadonlySet<string>>
   readonly checkpointBases: ReadonlyMap<string, LogBase>
@@ -79,8 +81,13 @@ export interface LogSessionOrderingAccess {
   laneSegments(domain: string): readonly LaneSegment[] | null
   boundSince(domain: string): number | null
   sameBindings(domain: string, a: number, b: number): boolean
-  readonly resolveRegistry: ResolveRegistry
-  settlement(domain: string): ResolvedSettlement | null
+  laneBindings(domain: string): readonly SequenceBinding[]
+  /** How quickly the rules are closed, by voters or whoever orders them; null: by nobody. */
+  rulesPace(): VotePace | null
+  /** When whoever orders the rules closes them next because somebody waits for it. */
+  rulesDueAt(): number | null
+  /** The domains that may have an order, the rules first: no other goes by them further than they are placed. */
+  orders(): Iterable<string>
   pageTurns(): readonly PageTurn[]
   writingNow(domain: string): readonly { readonly at: number }[]
   /** This device's place among a policy's members, and whether it certifies a domain blindly or alone. */
@@ -147,8 +154,8 @@ export class SessionOrdering {
   #standingAt(entry: LogEntry, placeMs: number): string | null {
     const view = this.#s.authorityView!, t = entry.head.at!, said: unknown[] = [view.grants(t, placeMs)[entry.by] ?? null, view.account(entry.by, t, placeMs) ?? null]
     for (const topic of new Set(entry.commands.map(c => c.topic))) {
-      const domain = this.#s.domainOfTopic(topic) ?? '', bound = view.boundSince(domain)
-      if ((bound.get(topic) ?? bound.get(templateOf(topic) ?? '') ?? placeMs) > placeMs) return null
+      const domain = this.#s.domainOf(topic), bound = view.boundSince(domain)
+      if ((bound.get(topic) ?? bound.get(templateOf(topic, domain) ?? '') ?? placeMs) > placeMs) return null
       const right = this.#rightOn(entry, topic, domain, placeMs)
       // Where a program decides itself what a key may do, everybody's entries stand
       if (right === null && !view.registersAt(placeMs).programsDecide(domain, [topic])) return null
@@ -164,7 +171,7 @@ export class SessionOrdering {
    */
   #wasInTime(domain: string, entry: LogEntry, placeMs: number): boolean {
     const view = this.#s.authorityView!, t = entry.head.at!, then = Math.max(t, view.startsAtMs)
-    return t >= view.latestTimeMs || commandTopics(entry).every(topic => view.registersAt(placeMs).programsDecide(domain, [topic]) || this.#rightOn(entry, topic, this.#s.domainOfTopic(topic) ?? '', then) !== null)
+    return t >= view.latestTimeMs || commandTopics(entry).every(topic => view.registersAt(placeMs).programsDecide(domain, [topic]) || this.#rightOn(entry, topic, this.#s.domainOf(topic), then) !== null)
   }
 
   /**
@@ -182,13 +189,13 @@ export class SessionOrdering {
   #looksAlike(domain: string, entries: readonly LogEntry[], a: number, b: number): boolean {
     const view = this.#s.authorityView!, registers = view.registersAt(b)
     if (view.registersAt(a) === registers || entries.every(entry => registers.programsDecide(domain, commandTopics(entry)))) return true
-    for (const { head: { at }, says } of view.entries().values()) if (at! > a && at! <= b && says.some(({ relation }) => !UNSEEN.has(relation))) return false
+    for (const entry of view.entries().values()) { const at = view.positionOf(entry); if (at > a && at <= b && entry.says.some(({ relation }) => !UNSEEN.has(relation))) return false }
     return true
   }
 
   /** For how long at most a batch waits for a change of the authority that came here and isn't final: as long as its voters take, and never so long that what waits would be late. */
   #holdMs(windowMs: number): number {
-    const by = this.#s.settlement(AUTHORITY_DOMAIN)
+    const by = this.#s.rulesPace()
     return Math.min(windowMs / 2, by === null ? 0 : by.intervalMs + 2 * by.quietMs)
   }
 
@@ -209,7 +216,7 @@ export class SessionOrdering {
     const held = this.#heldSince.get(domain), since = held?.height === height ? held.sinceMs : now
     if (now >= since + holdMs) return null
     const changes = new Map<number, LogEntry[]>()
-    for (const entry of view.entries().values()) { const t = entry.head.at!; if (t > authorityMs && t <= now) changes.set(t, [...changes.get(t) ?? [], entry]) }
+    for (const entry of view.entries().values()) { const t = view.positionOf(entry); if (t > authorityMs && t <= now) changes.set(t, [...changes.get(t) ?? [], entry]) }
     let until: number | null = null, before = authorityMs
     for (const t of [...changes.keys()].sort((a, b) => a - b)) {
       if (!this.#goesAlike(domain, due, before, t)) for (const { id, by } of changes.get(t)!) {
@@ -238,6 +245,7 @@ export class SessionOrdering {
    * name what the last one doesn't (`#owesState`).
    */
   #nextBatch(domain: string): Pick<SequenceBatch, 'height' | 'prev' | 'atMs' | 'authorityMs' | 'ids'> | null {
+    if (domain === AUTHORITY_DOMAIN) return this.#nextRules()
     const lane = this.#s.laneRecord(domain)
     const segments = this.#s.laneSegments(domain)
     if (lane === undefined || segments === null || lane.policy === null || !awaitsBatch(lane.waiting) || this.#s.certifiesBlind(domain)) return null
@@ -245,7 +253,7 @@ export class SessionOrdering {
     // The first batch under this step is out: the ones it goes on from are still to come here
     if (!lane.begun && this.#signedUnder(domain, lane.step)) return null
     if (this.#gathersUntil(domain) > this.#s.now()) return null
-    const ceiling = this.#s.authorityFinal(this.#s.decisions.get(AUTHORITY_DOMAIN) ?? null)
+    const ceiling = this.#s.authorityFinal()
     if (!Number.isFinite(ceiling)) return null
     const segment = segments.find(s => s.lane === 'settled-sequence' && s.until > chain.authorityMs && (s.until === Number.POSITIVE_INFINITY || !this.#s.lanes.runtime.ended(domain, s.until)))
     if (segment === undefined) return null
@@ -286,14 +294,14 @@ export class SessionOrdering {
       else ready.push(f)
     }
     ready.sort(compareAuthored)
-    // The latest it can be dated with nobody who is in time left behind, and the latest where it names entries: those go by an authority from within the window
+    // The latest it can be dated with nobody who is in time left behind, and the latest where it names entries: those go by rules from within `rulesMs`
     const latestMs = Math.max(last + 1, timely.reduce((ms, f) => Math.min(ms, f.t + policy.windowMs), this.#s.now()))
     this.#tooEarly.set(domain, tooEarlyMs + policy.windowMs + 1)
     if (tooEarlyMs < latestMs - policy.windowMs) expires = true
     this.#ahead.set(domain, ready.find(f => f.t > this.#s.now())?.t ?? 0)
-    const namingMs = Math.max(last + 1, Math.min(this.#s.now(), (ready[0]?.t ?? Number.POSITIVE_INFINITY) + policy.windowMs, authorityMs + policy.windowMs))
+    const namingMs = Math.max(last + 1, Math.min(this.#s.now(), (ready[0]?.t ?? Number.POSITIVE_INFINITY) + policy.windowMs, authorityMs + lane.rulesMs))
     // Those dated after a lane's end are for the next one, once this one ends
-    const due = namingMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
+    const due = rulesTooOld({ atMs: namingMs, authorityMs }, lane.rulesMs) ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
     // The voters of the authority may not know that an entry waits here: they may never hear of one that only this device has
     const asks = waits !== undefined ? this.#changeBefore(waits, authorityMs) : due.length === 0 && ready.length > 0 && ready[0]!.t > authorityMs && ready[0]!.t <= this.#s.now() ? ready[0]! : null
     if (asks !== null) this.#s.askThrough(AUTHORITY_DOMAIN, asks.id, asks.t)
@@ -308,11 +316,26 @@ export class SessionOrdering {
       const turns = !lane.begun || passes(segment.until) || segment.bindings.some((b, i) => i > 0 && sameStep(b.step, segment.bindings[i - 1]!.step) && passes(b.from - 1))
       const closes = Number.isFinite(lastSettled) && lastSettled >= chain.floorMs && atMs - policy.windowMs > lastSettled
       // Whoever was removed gets nothing in once a batch goes by that, whoever still hasn't heard of it. So it doesn't wait for the next entry
-      const since = Math.max(chain.authorityMs, bound, this.#s.genesis!.createdAtMs), ends = this.#s.pageTurns().some(({ t, votesOnly }) => !votesOnly && t > since && t <= authorityMs)
+      const since = Math.max(chain.authorityMs, bound, this.#s.genesis.createdAtMs), ends = this.#s.pageTurns().some(({ t, votesOnly }) => !votesOnly && t > since && t <= authorityMs)
       const shows = atMs >= chain.atMs + policy.quietMs && this.#owesState(domain, policy, chain, authorityMs)
       if (!turns && !ends && !closes && !expires && !shows) return null
     }
     return { height: chain.height + 1, prev: chain.head, atMs, authorityMs, ids }
+  }
+
+  /**
+   * The next batch of the rules: every change here that none has placed, in the order they count in already. Without one a batch is due where somebody waits
+   * for the rules to be closed: a branch, or the end of a right (`rulesDueAt`).
+   */
+  #nextRules(): Pick<SequenceBatch, 'height' | 'prev' | 'atMs' | 'authorityMs' | 'ids'> | null {
+    const lane = this.#s.laneRecord(AUTHORITY_DOMAIN), view = this.#s.authorityView, now = this.#s.now()
+    if (lane === undefined || lane.policy === null || view === null || !awaitsBatch(lane.waiting) || (!lane.begun && this.#signedUnder(AUTHORITY_DOMAIN, lane.step)) || this.#gathersUntil(AUTHORITY_DOMAIN) > now) return null
+    const { chain, policy } = lane, open = view.unplaced().flatMap(({ entry }) => (this.#s.contentHere(AUTHORITY_DOMAIN, entry) ? [{ id: entry.id, t: entry.head.at! }] : []))
+    const atMs = Math.max(chain.atMs + 1, lane.begun ? 0 : (lane.epoch ?? 0) - 1, open.reduce((ms, { t }) => Math.min(ms, t + policy.windowMs), now))
+    const ids = open.filter(({ t }) => t <= atMs && t >= atMs - policy.windowMs).slice(0, MAX_BATCH_FACTS).map(({ id }) => id)
+    if (ids.length === 0 && lane.begun && (this.#s.rulesDueAt() ?? Number.POSITIVE_INFINITY) > now) return null
+    this.#ahead.set(AUTHORITY_DOMAIN, open.reduce((ms, { t }) => (t > atMs ? Math.min(ms, t) : ms), Number.POSITIVE_INFINITY))
+    return { height: chain.height + 1, prev: chain.head, atMs, authorityMs: atMs, ids }
   }
 
   /** By domain, when the window of the first entry that came before its author's right has passed: a batch refuses it then. */
@@ -324,7 +347,7 @@ export class SessionOrdering {
   /** The latest change of the authority past `reached` that an entry which waits for one may wait for. */
   #changeBefore(waits: { readonly id: string; readonly t: number }, reached: number): { readonly id: string; readonly t: number } {
     let last: { readonly id: string; readonly t: number } | null = null
-    for (const { id, head: { at } } of this.#s.authorityView!.entries().values()) if (at! > reached && at! <= waits.t && (last === null || at! > last.t)) last = { id, t: at! }
+    for (const entry of this.#s.authorityView!.entries().values()) { const t = this.#s.authorityView!.positionOf(entry); if (t > reached && t <= waits.t && (last === null || t > last.t)) last = { id: entry.id, t } }
     return last ?? waits
   }
 
@@ -336,7 +359,7 @@ export class SessionOrdering {
     const lane = this.#s.laneRecord(domain)
     if (lane === undefined || lane.begun || lane.policy === null || this.#s.gatherMs === 0) return 0
     // A step that keeps it an orderer: it has what it made itself
-    const before = this.#s.lanes.bindings(this.#s.laneSegments(domain) ?? [], (name, position) => this.#s.resolveRegistry(name, position)).findLast(b => !sameStep(b.step, lane.step))
+    const before = this.#s.laneBindings(domain).findLast(b => !sameStep(b.step, lane.step))
     if (before === undefined || this.#s.seatIn(before.policy) >= 0) return 0
     const place = stepPlace(domain, lane.step)
     let named = this.#namedAt.get(place)
@@ -446,6 +469,15 @@ export class SessionOrdering {
     return key === last || this.#s.getGroupKey(group, epoch) !== null ? 'valid' : 'wait'
   }
 
+  /** What this device makes of another member's batch of the rules. */
+  #judgeRules(batch: SequenceBatch, chain: SequenceChain, { windowMs }: SequencePolicy, by: string | undefined): BatchVerdict {
+    const held = this.#s.authorityView!.entries(), missing = batch.ids.filter(id => !held.has(id)), named = batch.ids.flatMap(id => held.get(id) ?? [])
+    if (batch.authorityMs !== batch.atMs || batch.programs !== programsRoot(this.#s.authorityView!.latest().registers.bindings, AUTHORITY_DOMAIN)) return 'invalid'
+    if (named.some(({ head: { at } }) => at! < Math.max(chain.floorMs, batch.atMs - windowMs) || at! > batch.atMs)) return 'invalid'
+    if (missing.length > 0) this.#s.heedProposed(AUTHORITY_DOMAIN, missing, by)
+    return missing.length > 0 || named.some(entry => !this.#s.contentHere(AUTHORITY_DOMAIN, entry)) ? 'wait' : 'valid'
+  }
+
   /** What this device makes of another member's batch over `domain`'s chain (`SequenceCommitteeHost.validate`). */
   #judgeBatch(domain: string, batch: SequenceBatch, chain: SequenceChain, stands: boolean, by?: string): BatchVerdict {
     const lane = this.#s.laneRecord(domain)
@@ -455,16 +487,17 @@ export class SessionOrdering {
     // The entries that made its step may still be to come here, and a lower number is no sign of an earlier step (`StepName`)
     if (!sameStep(batch.step, lane.step)) return 'wait'
     // It names entries under an authority from too long ago, or one from before its own step
-    if ((batch.ids.length > 0 && batch.authorityMs < batch.atMs - policy.windowMs) || batch.authorityMs < (lane.epoch ?? 0) - 1) return 'invalid'
+    if ((batch.ids.length > 0 && rulesTooOld(batch, lane.rulesMs)) || batch.authorityMs < (lane.epoch ?? 0) - 1) return 'invalid'
     // What was final before the first batch stays so (`#start`)
     if (chain.height === 0 && batch.authorityMs < (this.#s.boundSince(domain) ?? Number.NEGATIVE_INFINITY)) return 'invalid'
+    if (domain === AUTHORITY_DOMAIN) return this.#judgeRules(batch, chain, policy, by)
     const quiet = this.#s.quietRoot(domain, policy.stateBefore)
     if (quiet !== null && batch.stateBefore?.root !== quiet) return 'invalid'
     const known = this.#s.entries.known.get(domain)
     const times = new Map<string, { readonly id: string; readonly t: number; readonly entry: LogEntry }>()
     for (const [id, entry] of known ?? []) for (const alias of [id, ...this.#s.entries.outerIds(domain, id)]) times.set(alias, { id, t: entry.head.at!, entry })
     const voided = this.#s.voidEntries.get(domain)
-    const ceiling = this.#s.authorityFinal(this.#s.decisions.get(AUTHORITY_DOMAIN) ?? null)
+    const ceiling = this.#s.authorityFinal()
     const floor = Math.max(chain.floorMs, batch.atMs - policy.windowMs)
     const placed = new Set(lane.order)
     let lacks = batch.authorityMs > ceiling || batch.authorityMs < this.#s.authorityView!.startsAtMs
@@ -507,7 +540,7 @@ export class SessionOrdering {
         return batch === null || batch === 'app-state' || (batch.height === chain.height + 1 && batch.prev === chain.head) ? batch : null
       },
       stateKeys: () => {
-        const { chain } = this.#s.lanes.runtime.position(domain), ceiling = this.#s.authorityFinal(this.#s.decisions.get(AUTHORITY_DOMAIN) ?? null)
+        const { chain } = this.#s.lanes.runtime.position(domain), ceiling = this.#s.authorityFinal()
         return Number.isFinite(ceiling) && ceiling >= this.#s.authorityView!.startsAtMs ? this.#newStateKeys(domain, chain, Math.max(chain.authorityMs, ceiling)) : []
       },
       proposed: batch => { this.#triedStateKey(domain, batch) },
@@ -535,7 +568,7 @@ export class SessionOrdering {
         e.again = false
         const at = this.#foldedCut(domain), policy = this.#s.laneRecord(domain)?.policy, format = policy?.stateBefore
         if (at === null || policy == null || format === undefined) return
-        const { chain } = this.#s.laneRecord(domain)!, ceiling = this.#s.authorityFinal(this.#s.decisions.get(AUTHORITY_DOMAIN) ?? null)
+        const { chain } = this.#s.laneRecord(domain)!, ceiling = this.#s.authorityFinal()
         const stateKey = this.#writtenKey(domain, chain, e.first?.head === at.head ? e.first.key : this.#nextStateKey(domain, chain, Number.isFinite(ceiling) ? Math.max(chain.authorityMs, ceiling) : this.#s.now()) ?? -1)
         // No key of the group here yet: whoever brings one asks again (`setGroupKey`)
         if (stateKey < 0 || (this.#s.appStateAt(domain, at.head, format) !== null && e.known!.key === stateKey)) return
@@ -586,7 +619,7 @@ export class SessionOrdering {
   /** `LogSession.publishBatches`. */
   async publishBatches(): Promise<readonly SequenceCertificate[]> {
     const signed: SequenceCertificate[] = []
-    for (const domain of this.#s.domainSpecs.keys()) {
+    for (const domain of this.#s.orders()) {
       const policy = this.#s.sequences(domain)
       if (policy === null || (this.#s.host !== null && !this.#s.at.certificates.has(domain))) continue
       if (this.#s.now() < this.#s.laneRecord(domain)!.chain.atMs + Math.max(1, policy.intervalMs) || this.#writingBehind(domain)) continue
@@ -694,7 +727,7 @@ export class SessionOrdering {
   /** When this device next owes a batch as a sequencer (its clock), or null. */
   nextBatchDueAt(): number | null {
     let next = Number.POSITIVE_INFINITY
-    for (const domain of this.#s.domainSpecs.keys()) if (this.#s.sequences(domain) !== null) next = Math.min(next, this.#batchDueAt(domain) ?? next)
+    for (const domain of this.#s.orders()) if (this.#s.sequences(domain) !== null) next = Math.min(next, this.#batchDueAt(domain) ?? next)
     return Number.isFinite(next) ? next : null
   }
 
@@ -703,6 +736,11 @@ export class SessionOrdering {
     const lane = this.#s.laneRecord(domain)
     if (lane === undefined || lane.policy === null) return null
     const { chain, order, policy } = lane
+    // The rules wait for nothing else
+    if (domain === AUTHORITY_DOMAIN && this.#gathersUntil(domain) <= this.#s.now()) {
+      const due = this.#nextBatch(domain) !== null ? 0 : Math.min(this.#s.rulesDueAt() ?? Number.POSITIVE_INFINITY, this.#ahead.get(domain) ?? Number.POSITIVE_INFINITY)
+      return Number.isFinite(due) ? Math.max(this.#s.now(), chain.atMs + Math.max(1, policy.intervalMs), due) : null
+    }
     const earliest = Math.max(this.#s.now(), chain.atMs + Math.max(1, policy.intervalMs)), gathers = this.#gathersUntil(domain)
     if (gathers > this.#s.now()) return Math.max(earliest, gathers)
     if (this.#nextBatch(domain) !== null) return earliest
@@ -713,7 +751,7 @@ export class SessionOrdering {
     let last = Number.NEGATIVE_INFINITY
     for (const id of order) last = Math.max(last, known?.get(id)?.head.at ?? Number.NEGATIVE_INFINITY)
     const closes = Number.isFinite(last) && last >= chain.floorMs ? last + policy.windowMs + 1 : Number.POSITIVE_INFINITY
-    const ceiling = this.#s.authorityFinal(this.#s.decisions.get(AUTHORITY_DOMAIN) ?? null)
+    const ceiling = this.#s.authorityFinal()
     const shows = Number.isFinite(ceiling) && this.#owesState(domain, policy, chain, Math.max(chain.authorityMs, ceiling)) ? chain.atMs + policy.quietMs : Number.POSITIVE_INFINITY
     const later = [this.#tooEarly.get(domain) ?? 0, this.#ahead.get(domain) ?? 0].filter(t => t > this.#s.now())
     const due = Math.min(closes, shows, ...later)

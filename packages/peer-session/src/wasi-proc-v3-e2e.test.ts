@@ -142,7 +142,6 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const bob = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: alice, creatorAccountId: 'alice',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
 
@@ -169,8 +168,8 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       maxFuel: 10_000_000,
     })
     const toolModRef = casRef(await writer.cas.put(utf8(TOOL_REDUCER), [], 'public'))
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: toolModRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ topic: 'tool', module: toolModRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
     await writer.sync()
 
     // Seed /in.txt on VFS
@@ -192,8 +191,8 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     // not at some point during the scratchpad's run below
     await reader.session.flush()
     const before = await readerStore.entries()
-    await expect(reader.branch({ domain: 'os', shared: true, scratchpad: true })).rejects.toThrow('BRANCH_SCRATCHPAD_LOCAL_ONLY')
-    const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
+    await expect(reader.branch({ shared: true, scratchpad: true })).rejects.toThrow('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+    const scratch = await reader.branch({ follow: false, scratchpad: true })
     const submission = { updates: [
       { topic: 'tool', command: 'run', input: {} },
     ] }
@@ -235,7 +234,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     expect(await readerStore.entries()).toEqual(before)
 
     // Preview on a local branch first: runs real wasi-proc-v3 and its drive without touching parent log!
-    const branch = await writer.branch({ domain: 'os' })
+    const branch = await writer.branch()
     context.onTestFinished(() => branch.close())
     const preview = await branch.submit({
       updates: [
@@ -264,7 +263,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
   it('runs a command once: neither the device that ran it nor one that trusts it runs it again, also after reopening', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity(), bob = createLogIdentity()
-    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool'] }] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice' })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
     const stores = new Map([[alice, new MemoryBytesStore()], [bob, new MemoryBytesStore()]])
     const ran = (): number => {
@@ -295,8 +294,8 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       const program = casRef(await app.cas.put(buildVfsCopyWasm(), [], 'public'))
       const descriptor = await putWasiProcV3Descriptor(app.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000 })
       const module = casRef(await app.cas.put(utf8(TOOL_REDUCER), [], 'public'))
-      expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
-      expect((await app.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+      expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
+      expect((await app.session.bindTopic({ topic: 'tool', module, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       await app.sync()
       expect((await (await app.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: 'live-prolly-input' } })).finalized()).outcome).toBe('accepted')
       expect((await (await app.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
@@ -310,7 +309,6 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }],
     })
     const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       derive: { policy: { mode: 'execute' }, attest: false } })
@@ -338,7 +336,7 @@ export default {
   query(state) { return state; },
 };`
     const modRef = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
     const op = await writer.write('tool', 'run', {})
     expect((await op.finalized()).outcome).toBe('accepted')
     const expected = { last: Object.values(files).join(''), exitCode: 0 }
@@ -373,7 +371,6 @@ export default {
     const alice = createLogIdentity()
     const bob = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool', 'plain'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
     const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
@@ -402,9 +399,9 @@ export default {
   },
   query(state) { return state; },
 };`
-    const bind = async (topic: string, reads: string) => expect((await writer.session.bindTopic({ domain: 'os', topic,
+    const bind = async (topic: string, reads: string) => expect((await writer.session.bindTopic({ topic,
       module: casRef(await writer.cas.put(utf8(reducer(reads)), [], 'public')), config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
     await bind('tool', ', reads: true')
     await bind('plain', ", reads: 'yes'")
     const write = async (topic: string, command: string, input: unknown) => expect(await (await writer.write(topic, command, input)).finalized()).toMatchObject({ outcome: 'accepted' })
@@ -452,7 +449,7 @@ export default {
     const genesis = await createLog(host, {
       creator: alice, creatorAccountId: 'alice',
       finality: quickFinality(host),
-      domains: [{ domain: 'os', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vfs', 'tool'] }],
+      settings: { '/': { readers: { group } } },
       initialGroups: [groupEpoch(group, epochKey)],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
@@ -503,8 +500,8 @@ export default {
   query(state) { return state; },
 };`
     const modRef = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['tool'] } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
 
     const secretInput = 'top-secret-payload-99182'
     const seedOp = await writer.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: secretInput } })
@@ -517,7 +514,7 @@ export default {
     expect(await writer.query('tool', null)).toBeNull()
 
     // 2. Isolated branch in private domain runs Wasm OS cleanly and discards on close
-    const branch = await writer.branch({ domain: 'os' })
+    const branch = await writer.branch()
     try {
       const bRun = await branch.submit({
         updates: [
@@ -568,7 +565,7 @@ export default {
     expect(hostGetHashes.has(vfsRootHash)).toBe(false)
 
     // 5. Encrypted checkpoint round-trip: cold peer boots from sealed checkpoint with private CAS intact
-    const ckpt = await writer.publishCheckpoint('os')
+    const ckpt = await writer.publishCheckpoint('/')
     expect(ckpt).toHaveLength(1)
     const cold = await open(bob)
     await cold.caughtUp()
@@ -589,9 +586,7 @@ export default {
     const genesis = await createLog(host, {
       creator: alice, creatorAccountId: 'alice',
       finality: quickFinality(host),
-      domains: [
-        { domain: 'osA', privacy: { content: { group: groupA } }, isDefaultDomain: true, topics: ['tool'] },
-      ],
+      settings: { '/': { readers: { group: groupA } } },
       initialGroups: [groupEpoch(groupA, keyA1)],
     })
 

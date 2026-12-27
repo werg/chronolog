@@ -38,7 +38,7 @@ function repository() {
   return { objects, tree, commit, file: (content: string) => put('blob', utf8(content)), object: async (what: ApprovalObject) => ('git' in what ? objects.get(what.sha) ?? null : null) }
 }
 const push = (from: string | null, to: string, more: object = {}) => ({ commands: [{ topic: 'source', command: 'push', input: { action: 'push', ref: 'refs/heads/main', newSha: to, expectedOldSha: from, expectedRevision: from === null ? null : 'b'.repeat(64), cas: true, ...more } }] })
-const show = (draft: Parameters<typeof draftParts>[0], object: (what: ApprovalObject) => Promise<Uint8Array | null>, domain = 'app') =>
+const show = (draft: Parameters<typeof draftParts>[0], object: (what: ApprovalObject) => Promise<Uint8Array | null>, domain = '/') =>
   kind.show({ origin: ORIGIN, of: [{ log: LOG, creator: CREATOR, domain, parts: encodeKernelCbor(draftParts(draft, NO_SEED)) }], object: checkedObjects(object) })
 
 it('shows every file that a merge changes, from the commits it names and nothing the page says', async () => {
@@ -69,13 +69,13 @@ it('shows every file that a merge changes, from the commits it names and nothing
     push(was, is, { force: true }), push(was, is, { cas: false }), push(was, is, { ref: 'main' }), push(was, is, { expectedRevision: null }), push(was, is, { commits: [] }), push(was, is, { surprise: 1 }),
     { commands: [...push(was, is).commands, ...push(was, is).commands] }, { ...push(was, is), notes: [{ relation: 'n', value: 1 }] }, { ...push(was, is), family: 'f'.repeat(64) },
     { commands: [{ topic: 'source', command: 'deleteRef', input: { action: 'deleteRef', ref: 'refs/heads/main' } }] }, { ...push(was, is), approved: { from: 'https://other.example' } },
-    { commands: [], says: [{ relation: 'domain_guest_limits', value: { domain: 'app', limits: null } }] },
+    { commands: [], says: [{ relation: 'settings', value: { topic: '/', limits: { guests: null } } }] },
   ]) await expect(show(draft, git.object), JSON.stringify(draft)).rejects.toThrow(NotShown)
 })
 
 it('signs what it showed, dated now, for the page the browser named, and each once', async () => {
   const git = repository(), was = git.commit(git.tree({ a: ['100644', git.file('a')] }), [], 'was'), is = git.commit(git.tree({ a: ['100644', git.file('b')] }), [was], 'is')
-  const parts = encodeKernelCbor(draftParts(push(was, is), NO_SEED)), of = { log: LOG, creator: CREATOR, domain: 'app', parts }, object = checkedObjects(git.object), entry = { at: Date.now(), seed: new Uint8Array(32).fill(3), sealing: null }
+  const parts = encodeKernelCbor(draftParts(push(was, is), NO_SEED)), of = { log: LOG, creator: CREATOR, domain: '/', parts }, object = checkedObjects(git.object), entry = { at: Date.now(), seed: new Uint8Array(32).fill(3), sealing: null }
   const asked = await kind.show({ origin: ORIGIN, of: [of, of], object })
   expect(asked.shown.yes).toBe('Approve all 2')
   // The page changes what it sent once it was shown
@@ -104,12 +104,12 @@ it('a page on a log gets a release, a program, a route and a change of who signs
   const { answer } = await (await keyKind.show({ origin: ORIGIN, of: { creator: owner.id }, object: () => Promise.reject(new Error()) })).yes(testPasskey(1))
   const passkey = createLogIdentity({ signingSeed: await testPasskey(1).derive(approvalPurpose(owner.id)) })
   expect(passkey.publicKey).toEqual(answer)
-  const genesis = await createLog(host, { creator: owner, signers: { proofs: { [passkey.id]: 'passkey' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(host, { creator: owner, signers: { proofs: { [passkey.id]: 'passkey' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), programs = ['1', '2'].map(n => `export default { reduce: (state, tx) => ({ ok: true, state: ${n} }), query: s => s }`)
   const modules = await Promise.all(programs.map(async source => `cas:sha256-${await cas.put(utf8(source), [], 'public')}`))
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
-  expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module: modules[0]!, exportName: 'default' })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'notes', module: modules[0]!, exportName: 'default' })).ok).toBe(true)
   await setup.publishContent(modules.map(m => m.slice('cas:sha256-'.length)))
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   const release = async (content: Record<string, string>) => {
@@ -205,13 +205,13 @@ it('shows whom a vote locks out and who comes in, with the step that does the sa
   // No button for a vote that names nobody, for a state of another time, or for a vote anywhere else
   const root = { ...vote.root, through: now + 3_600_000, authority: now + 3_600_000 }
   for (const bad of [vote, { ...out([phone]), root }, { ...out([phone]), root: { ...vote.root, authority: now - 1 } }]) await expect(asks({ vote: bad })).rejects.toThrow(NotShown)
-  for (const domain of ['votes/app', 'authority', 'app']) await expect(asks({ vote: out([phone]), domain })).rejects.toThrow(NotShown)
+  for (const domain of ['votes//', 'authority', '/']) await expect(asks({ vote: out([phone]), domain })).rejects.toThrow(NotShown)
 })
 
 it('where two keys are asked for, a window that has one of them gets nothing into the log that the other didn\'t sign', async () => {
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() }), owner = createLogIdentity()
   const [passkey, second] = await Promise.all([1, 2].map(async n => createLogIdentity({ signingSeed: await testPasskey(n).derive(approvalPurpose(owner.id)) }))) as [LogPrincipalIdentity, LogPrincipalIdentity]
-  const genesis = await createLog(host, { creator: owner, signers: { proofs: { [passkey.id]: 'passkey', [second.id]: 'passkey' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(host, { creator: owner, signers: { proofs: { [passkey.id]: 'passkey', [second.id]: 'passkey' } }, finality: notaryPolicy(service.publicKeyHex, { quietMs: 500, intervalMs: 0 }) })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   try {
     await app.setApproval({ origin: ORIGIN, on: ['branch:main'], need: 2 })

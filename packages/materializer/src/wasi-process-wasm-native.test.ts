@@ -85,7 +85,8 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: fixture(`${name}-hidden-run`).receipt })).proof, 'WASI_PROCESS_PROOF')
     await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: fixture('private-notes-public').receipt })).proof, 'WASI_PROCESS_PROOF')
     // Its bytes: the form's version, the kind of sizes, a table's size, the length, the commitment, the middle, the end
-    for (const i of [0, 13, 15, 17, 58, 70, receipt.length >> 1, receipt.length - 1]) await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: changed(receipt, i) })).proof, 'WASI_PROCESS_PROOF')
+    for (const i of [0, 13, 16, 18, 59, 70, receipt.length >> 1, receipt.length - 1]) await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: changed(receipt, i) })).proof, 'WASI_PROCESS_PROOF')
+    await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: changed(receipt, 15) })).proof, 'WASI_PROCESS_PROOF_WITH_FILES')
     for (const cut of [receipt.slice(0, 40), receipt.slice(0, -1), new Uint8Array([...receipt, 0])]) await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: cut })).proof, 'WASI_PROCESS_PROOF')
     // An answer to other inputs
     await expect(adoptWasiProcessProof(st.cas, 'public', st.descriptor, { ...st.inputs, args: ['private-state', 'b'.repeat(64), 'null'] }, proof)).rejects.toThrow('WASI_PROCESS_INVOCATION_MISMATCH')
@@ -102,8 +103,8 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     // As another prover's, and as another engine's
     await refuse({ engine: 'reference' }, 'WASI_PROCESS_PROOF_FORMAT')
     await refuse({ engine: 'jet' }, 'WASI_PROCESS_PROOF_FORMAT')
-    // RISC Zero's receipts have at most 1 MiB, and this has more
-    await refuse({ profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, verifierRef: RECEIPT_VERIFIER_CAS_REF }, 'PROOF_DAG_INVALID')
+    // As RISC Zero's it is none
+    await refuse({ profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, verifierRef: RECEIPT_VERIFIER_CAS_REF }, 'WASI_PROCESS_PROOF_INVALID')
     await expect(verifyWasiProcessProof(cas, { ...proof, by: WASI_PROCESS_REFERENCE_IMAGE_ID })).rejects.toThrow('WASI_PROCESS_REFERENCE_MISMATCH')
     // Without the program there is nothing to check a proof against
     const bare = new ContentAddressedStore({ store: new MemoryBytesStore() })

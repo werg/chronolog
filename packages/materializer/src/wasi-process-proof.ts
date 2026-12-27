@@ -327,6 +327,8 @@ export async function verifyWasiProcessReceipt(
 ): Promise<void> {
   assertKnownOptions(options, VERIFY_WASI_PROCESS_RECEIPT_OPTIONS, 'verifyWasiProcessReceipt')
   const profile = options.profile ?? 'risc0-wasi/v1'
+  // `With::System` in proofs/wasm-native/checker/src/wire.rs
+  if (profile === 'wasm-native/v1' && input.receipt[15] === 1) throw new Error('WASI_PROCESS_PROOF_WITH_FILES: no device checks proofs of runs with files yet')
   const verifier = await wasiProcessReceiptVerifier(profile)
   verifier.verify(input, {
     ...(options.fuel === undefined ? {} : { fuel: options.fuel }),

@@ -24,13 +24,13 @@ const NASTY = ['', '\u0000', 'a\u0000b', '\ufeff', '\ufeffa', '\ufeff\ufeff', '\
 async function log() {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(service.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
+  const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(service.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])
-  await setup.bindTopic({ domain: 'app', topic: 't', module: `cas:sha256-${root}`, initialState: null })
+  await setup.bindTopic({ topic: 't', module: `cas:sha256-${root}`, initialState: null })
   await setup.close()
   const open = async (identity: LogPrincipalIdentity = owner, trust?: 'none') => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0, ...(trust !== undefined ? { trust } : {}) } })
@@ -52,13 +52,13 @@ it('every text a reducer makes is folded, checkpointed, and read back the same b
     const [key, value] = writes.at(-1)!.map(s => s.toWellFormed()) as [string, string]
     expect(app.topic('t')).toMatchObject({ list: { length: 2 * writes.length } })
     expect(Object.entries((app.topic('t') as { last: object }).last)).toEqual([[key, value]])
-    expect(await app.publishCheckpoint('app')).toHaveLength(1)
-    const root = stateRootOf(app.session.getEngine('app'))
+    expect(await app.publishCheckpoint('/')).toHaveLength(1)
+    const root = stateRootOf(app.session.getEngine())
     for (const other of [await l.open(), await l.open(undefined, 'none')]) {
-      expect(stateRootOf(other.session.getEngine('app'))).toBe(root)
+      expect(stateRootOf(other.session.getEngine())).toBe(root)
       expect(other.topic('t')).toEqual(app.topic('t'))
       await other.close()
     }
-    expect((await l.open()).session.checkpointBaseOf('app')).toBeDefined()
+    expect((await l.open()).session.checkpointBaseOf('/')).toBeDefined()
   }), { numRuns: 12, examples: [[NASTY.map(s => [s, s] as [string, string])], [[['\ud800', '\ud800']]], [[['\ufeff', '\ufeff']]]] })
 }, 240_000)

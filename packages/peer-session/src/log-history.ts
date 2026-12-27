@@ -27,7 +27,7 @@ function decodeHistoryCursor(cursor: string | undefined): HistoryPlaces {
   return places
 }
 
-type HistoryLog = Pick<LogApplicationSession, 'genesis' | 'session'>
+type HistoryLog = Pick<LogApplicationSession, 'session'>
 
 export async function historyPage(log: HistoryLog, wanted: ReadonlySet<string> | null, { cursor, max, finalOnly, tail }: { readonly cursor: string | undefined; readonly max: number; readonly finalOnly: boolean; readonly tail: boolean }): Promise<LogHistoryPage> {
   if (tail) return historyTail(log, wanted, max, finalOnly)
@@ -37,7 +37,7 @@ export async function historyPage(log: HistoryLog, wanted: ReadonlySet<string> |
   const scanned: Record<string, { authorTimeMs: number; factId: string }> = {}
   const byPlace = (a: { readonly authorTimeMs: number | null; readonly factId: string }, b: { readonly authorTimeMs: number | null; readonly factId: string }) =>
     (a.authorTimeMs ?? 0) - (b.authorTimeMs ?? 0) || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0)
-  for (const { domain } of log.genesis.domains) {
+  for (const { domain } of log.session.domains) {
     let after = places[domain]
     let taken = 0
     if ((after?.authorTimeMs ?? 0) <= log.session.startsAfter(domain)) await log.session.holdEarlier(domain)
@@ -80,7 +80,7 @@ async function historyTail(log: HistoryLog, wanted: ReadonlySet<string> | null, 
   const matches = (c: SettledCommand) => wanted === null || c.parts.some(part => wanted.has(part.topic))
   const found: LogHistoryCommand[] = []
   const ends: HistoryPlaces = {}
-  for (const { domain } of log.genesis.domains) {
+  for (const { domain } of log.session.domains) {
     // Newest first: provisional commands sort after the final ones of their domain
     const mine: LogHistoryCommand[] = []
     if (!finalOnly) {
@@ -108,7 +108,7 @@ async function historyTail(log: HistoryLog, wanted: ReadonlySet<string> | null, 
   return { commands: found.slice(-max), next: encodeHistoryCursor(ends), more: found.length > max }
 }
 
-export async function withdrawBy(log: Pick<LogApplicationSession, 'genesis' | 'session' | 'withdraw' | 'hide'>, who: string, options: { readonly sinceMs?: number; readonly provisional?: boolean }): Promise<readonly string[]> {
+export async function withdrawBy(log: Pick<LogApplicationSession, 'session' | 'withdraw' | 'hide'>, who: string, options: { readonly sinceMs?: number; readonly provisional?: boolean }): Promise<readonly string[]> {
   const account = who.startsWith('acct:') ? who.slice('acct:'.length) : null
   if (account === null && !who.startsWith('pid:')) throw new Error('WITHDRAW_SUBJECT_INVALID: a key, its id or acct:<id>')
   const since = options.sinceMs ?? Number.NEGATIVE_INFINITY
@@ -117,7 +117,7 @@ export async function withdrawBy(log: Pick<LogApplicationSession, 'genesis' | 's
     if (c.hidden === true || (c.authorTimeMs ?? 0) < since) return
     if (account !== null ? c.credentialAccount === account : `pid:${c.authorHex}` === who) (log.session.settlesBatches(c.domain) ? hidden : withdrawn).add(c.factId)
   }
-  for (const { domain } of log.genesis.domains) {
+  for (const { domain } of log.session.domains) {
     if (since <= log.session.startsAfter(domain)) await log.session.holdEarlier(domain)
     let after: { authorTimeMs: number; factId: string } | undefined
     for (;;) {

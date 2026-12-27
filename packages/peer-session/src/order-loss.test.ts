@@ -12,10 +12,10 @@ describe('the one machine that orders a log is gone', () => {
     const before = await write(w, 'before')
     await gossip(a, w, q, n)
     await settle(a, w, q, n)
-    expect([a, w, n].map(s => s.factStatus('notes', before))).toEqual(['final', 'final', 'final'])
+    expect([a, w, n].map(s => s.factStatus('/', before))).toEqual(['final', 'final', 'final'])
 
     // The orderer is lost here
-    const cut = a.finality(AUTHORITY_DOMAIN).finalThroughMs, { height } = a.finality('notes').sequence!
+    const cut = a.finality(AUTHORITY_DOMAIN).finalThroughMs, { height } = a.finality().sequence!
     await replace(true)
     const after = await write(w, 'after')
     await gossip(a, w, n)
@@ -24,8 +24,8 @@ describe('the one machine that orders a log is gone', () => {
     await settle(a, w, n)
     for (const s of [a, w, n]) {
       expect(s.finality(AUTHORITY_DOMAIN).finalThroughMs).toBe(cut)
-      expect(s.finality('notes').sequence!.height).toBe(height)
-      expect(s.factStatus('notes', after)).toBe('provisional')
+      expect(s.finality().sequence!.height).toBe(height)
+      expect(s.factStatus('/', after)).toBe('provisional')
     }
   }, 120_000)
 
@@ -34,12 +34,12 @@ describe('the one machine that orders a log is gone', () => {
     const before = await write(w, 'before')
     await gossip(a, w, q, n)
     await settle(a, w, q, n)
-    expect(a.factStatus('notes', before)).toBe('final')
+    expect(a.factStatus('/', before)).toBe('final')
     await replace(false)
     const after = await write(w, 'after')
     await gossip(a, w, n)
     await settle(a, w, n)
-    expect([a, w, n].map(s => s.factStatus('notes', after))).toEqual(['final', 'final', 'final'])
+    expect([a, w, n].map(s => s.factStatus('/', after))).toEqual(['final', 'final', 'final'])
   }, 120_000)
 
   it('and the owner alone makes the authority final: while the owner is away, nothing turns final', async () => {
@@ -47,10 +47,10 @@ describe('the one machine that orders a log is gone', () => {
     const payment = await write(w, 'payment')
     await gossip(w, q)
     await settle(w, q)
-    expect(q.factStatus('notes', payment)).toBe('provisional')
+    expect(q.factStatus('/', payment)).toBe('provisional')
     await gossip(a, w, q)
     await settle(a, w, q)
-    expect([a, w, q].map(s => s.factStatus('notes', payment))).toEqual(['final', 'final', 'final'])
+    expect([a, w, q].map(s => s.factStatus('/', payment))).toEqual(['final', 'final', 'final'])
   }, 120_000)
 
   it('and two of three close the authority: it runs without the owner, and is saved without the orderer', async () => {
@@ -58,7 +58,7 @@ describe('the one machine that orders a log is gone', () => {
     const before = await write(w, 'before')
     await gossip(w, q, s2)
     await settle(w, q, s2)
-    expect([w, q, s2].map(s => s.factStatus('notes', before))).toEqual(['final', 'final', 'final'])
+    expect([w, q, s2].map(s => s.factStatus('/', before))).toEqual(['final', 'final', 'final'])
 
     // The orderer is lost here; the owner comes back
     await gossip(a, w, n, s2)
@@ -67,7 +67,7 @@ describe('the one machine that orders a log is gone', () => {
     const after = await write(w, 'after')
     await gossip(a, w, n, s2)
     await settle(a, w, n, s2)
-    expect([a, w, n, s2].map(s => s.factStatus('notes', after))).toEqual(['final', 'final', 'final', 'final'])
+    expect([a, w, n, s2].map(s => s.factStatus('/', after))).toEqual(['final', 'final', 'final', 'final'])
   }, 120_000)
 
   it('and a thief went on with it: the next orderer goes on from the newest batch it is shown, and whoever holds a later one goes back', async () => {
@@ -76,7 +76,7 @@ describe('the one machine that orders a log is gone', () => {
       await write(w, 'before')
       await gossip(a, w, q, n)
       await settle(a, w, q, n)
-      const { height } = a.finality('notes').sequence!
+      const { height } = a.finality().sequence!
 
       // Only the writer sees what the stolen key orders now; from the owner both have the closings alone
       const stolen = await write(w, 'stolen')
@@ -87,8 +87,8 @@ describe('the one machine that orders a log is gone', () => {
       await gossip(w, q)
       await q.publishBatches()
       await gossip(w, q)
-      expect(w.factStatus('notes', stolen)).toBe('final')
-      expect(w.finality('notes').sequence!.height).toBeGreaterThan(height)
+      expect(w.factStatus('/', stolen)).toBe('final')
+      expect(w.finality().sequence!.height).toBeGreaterThan(height)
 
       if (shown) await gossip(w, n)
       await replace(false)

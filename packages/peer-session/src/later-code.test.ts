@@ -20,7 +20,7 @@ describe('code that loads with its first use', () => {
   it('is here for a first write that is made after the connection went', async context => {
     const { LogApplicationSession } = await import('./log-application.js')
     const identity = createLogIdentity(), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const genesis = await createLog(host, { creator: identity, domains: [{ domain: 'app', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(host, { creator: identity })
     expect(loaded.authoring).toBe(0)
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())

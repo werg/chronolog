@@ -2,7 +2,7 @@
  * Read-only cross-domain SQLite join over pinned committed snapshots (`LogReadView.sqlJoin`,
  * `docs/CROSS_DOMAIN.md §3.1`).
  *
- * Mounts each requested `(domain, topic)` committed SQLite-CAS DB (`{ dbRoot }`) into an
+ * Mounts each requested topic's committed SQLite-CAS DB (`{ dbRoot }`) into an
  * ephemeral in-memory `sqlite-cas` instance under `"<alias>__<table>"` and rewrites unquoted
  * `<alias>.<table>` table references outside SQL literals before running the query strictly in
  * `mode: 'readonly'`. Runs portably on Node, Browsers, and Cloudflare Workers with zero write-path
@@ -14,7 +14,8 @@ import type { LogSessionSnapshot } from './log-session-types.js'
 
 const ALIAS_RE = /^[A-Za-z][A-Za-z0-9_]*$/u
 
-export type SqlJoinSources = Readonly<Record<string, readonly [domain: string, topic: string]>>
+/** The topics to join, each under the alias that the statement has for it. */
+export type SqlJoinSources = Readonly<Record<string, string>>
 
 export interface SqlJoinResult<T = Record<string, unknown>> {
   readonly columns: readonly string[]
@@ -39,7 +40,7 @@ const MAX_SQL_JOIN_CACHE_ENTRIES = 8
 
 /**
  * Bounded LRU cache of ephemeral read-only joined SQLite-CAS instances keyed by the exact sorted
- * `(alias, domain, topic, dbRoot)` tuple. Keeps repeated reactive `createLiveView` / dashboard
+ * `(alias, topic, dbRoot)` tuple. Keeps repeated reactive `createLiveView` / dashboard
  * cross-domain joins sub-millisecond while snapshots are unchanged.
  */
 export class SqlJoinCache {
@@ -157,6 +158,7 @@ function rewriteQualifiedRefs(sql: string, pairs: ReadonlyMap<string, ReadonlySe
 export async function executeReadOnlySqlJoin<T = Record<string, unknown>>(
   cas: ContentAddressedStore,
   snapshot: LogSessionSnapshot,
+  domainOf: (topic: string) => string,
   domainPartition: (domain: string) => CasPartition,
   sources: SqlJoinSources,
   sql: string,
@@ -166,15 +168,13 @@ export async function executeReadOnlySqlJoin<T = Record<string, unknown>>(
   const entries = Object.entries(sources)
   if (entries.length === 0) throw new Error('SQL_JOIN_EMPTY_SOURCES')
 
-  // Validate aliases, domains, and extract immutable `dbRoot` refs first so cache lookups do zero WASM work.
+  // Validate aliases, and extract immutable `dbRoot` refs first so cache lookups do zero WASM work.
   const resolved: Array<{ readonly alias: string; readonly domain: string; readonly topic: string; readonly rawDbRoot: string }> = []
-  for (const [alias, [domain, topic]] of entries) {
+  for (const [alias, topic] of entries) {
     if (!ALIAS_RE.test(alias)) throw new Error(`SQL_JOIN_INVALID_ALIAS:${alias}`)
-    const domSnap = snapshot.domains.get(domain)
-    if (domSnap === undefined) throw new Error(`SQL_JOIN_UNKNOWN_DOMAIN:${domain}`)
-    const topicState = domSnap.states.get(topic)
+    const domain = domainOf(topic), topicState = snapshot.domains.get(domain)?.states.get(topic) ?? null
     if (topicState === null || typeof topicState !== 'object' || typeof (topicState as { dbRoot?: unknown }).dbRoot !== 'string') {
-      throw new Error(`SQL_JOIN_NOT_SQLITE:${domain}/${topic}`)
+      throw new Error(`SQL_JOIN_NOT_SQLITE:${topic}`)
     }
     resolved.push({ alias, domain, topic, rawDbRoot: (topicState as { readonly dbRoot: string }).dbRoot })
   }
@@ -191,7 +191,7 @@ export async function executeReadOnlySqlJoin<T = Record<string, unknown>>(
   }
 
   const cacheKey = resolved
-    .map(r => `${r.alias}=${r.domain}/${r.topic}@${r.rawDbRoot}`)
+    .map(r => `${r.alias}=${r.topic}@${r.rawDbRoot}`)
     .sort()
     .join('\0')
   const cached = cache?.get(cacheKey)

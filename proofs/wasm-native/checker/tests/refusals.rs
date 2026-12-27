@@ -3,7 +3,10 @@
 use std::{panic::AssertUnwindSafe, path::Path};
 
 use chronolog_wasm_native::{sizes::Sizes, stated::Shards};
-use chronolog_wasm_native_checker::{By, holds, wire};
+use chronolog_wasm_native_checker::{
+    By, holds,
+    wire::{self, With},
+};
 
 const PUBLIC: &str = "private-balance-public";
 const HIDDEN_RUN: &str = "private-balance-hidden-run";
@@ -121,15 +124,10 @@ fn a_known_program_is_not_shown_as_a_hidden_one_nor_the_reverse() {
         }
     }
     // The other kind of sizes, so that the sizes alone don't decide it
-    let (a, b) = (
-        wire::read(&known.proof).unwrap(),
-        wire::read(&hidden.proof).unwrap(),
-    );
+    let [(_, a), (_, b)] = [&known, &hidden].map(|f| wire::read(&f.proof).unwrap());
     let swapped = |sizes: &Sizes, proofs: &Shards| {
-        wire::write(&Shards {
-            sizes: sizes.clone(),
-            proofs: proofs.proofs.clone(),
-        })
+        let (sizes, proofs) = (sizes.clone(), proofs.proofs.clone());
+        wire::write(With::Names, &Shards { sizes, proofs })
     };
     assert!(!takes(
         &swapped(&b.sizes, &a),
@@ -148,6 +146,19 @@ fn a_known_program_is_not_shown_as_a_hidden_one_nor_the_reverse() {
     ));
 }
 
+/// Which module of ours a proof is made with is in the open, and nobody can take one for the other.
+#[test]
+fn a_proof_with_the_system_is_not_taken() {
+    quiet();
+    for name in ALL {
+        let f = fixture(name);
+        let (with, shards) = wire::read(&f.proof).unwrap();
+        assert_eq!(with, With::Names);
+        let other = wire::write(With::System, &shards);
+        assert!(!takes(&other, &f.run, f.by()), "{name}");
+    }
+}
+
 #[test]
 fn no_byte_can_be_changed() {
     quiet();
@@ -158,7 +169,7 @@ fn no_byte_can_be_changed() {
         (NOTES, 16),
     ] {
         let f = fixture(name);
-        let shards = wire::read(&f.proof).unwrap();
+        let (_, shards) = wire::read(&f.proof).unwrap();
         let head = f.proof.len() - shards.proofs[0].len();
         // All of what stands before the proof itself, its first bytes and its last ones, and places all over it
         let body = f.proof.len() - head;
@@ -197,17 +208,17 @@ fn no_bytes_can_be_missing_or_more() {
             assert!(!takes(&[&f.proof[..], more].concat(), &f.run, f.by()));
         }
         // More bytes that the length counts
-        let mut shards = wire::read(&f.proof).unwrap();
+        let (with, mut shards) = wire::read(&f.proof).unwrap();
         for more in [1, 16, 32] {
             let mut longer = shards.clone();
             longer.proofs[0].resize(shards.proofs[0].len() + more, 0);
-            assert!(!takes(&wire::write(&longer), &f.run, f.by()), "{more} more");
+            assert!(!takes(&wire::write(with, &longer), &f.run, f.by()), "{more} more");
         }
         // Another number of shards, also with the same proof twice
         let one = shards.proofs[0].clone();
         for proofs in [vec![], vec![one.clone(), one.clone()], vec![one, vec![]]] {
             shards.proofs = proofs;
-            assert!(!takes(&wire::write(&shards), &f.run, f.by()));
+            assert!(!takes(&wire::write(with, &shards), &f.run, f.by()));
         }
     }
 }
@@ -228,11 +239,8 @@ fn a_proof_in_another_form_is_not_read() {
     // What is read is written in the same way: there is one form of each proof
     for name in ALL {
         let f = fixture(name);
-        assert_eq!(
-            wire::write(&wire::read(&f.proof).unwrap()),
-            f.proof,
-            "{name}"
-        );
+        let (with, shards) = wire::read(&f.proof).unwrap();
+        assert_eq!(wire::write(with, &shards), f.proof, "{name}");
     }
     assert!(wire::read(&[&f.proof[..], &vec![0; wire::MAX_BYTES]].concat()).is_none());
 }
@@ -241,13 +249,13 @@ fn a_proof_in_another_form_is_not_read() {
 fn a_table_of_another_size_is_refused() {
     quiet();
     let f = fixture(PUBLIC);
-    let shards = wire::read(&f.proof).unwrap();
+    let (with, shards) = wire::read(&f.proof).unwrap();
     let Sizes::Each(each) = &shards.sizes else {
         panic!("a public run has each table's size")
     };
     let with = |sizes: Sizes| {
         let proofs = shards.proofs.clone();
-        takes(&wire::write(&Shards { sizes, proofs }), &f.run, f.by())
+        takes(&wire::write(with, &Shards { sizes, proofs }), &f.run, f.by())
     };
     assert!(with(shards.sizes.clone()));
     for k in 0..each.len() {
@@ -270,7 +278,7 @@ fn a_table_of_another_size_is_refused() {
         assert!(!with(Sizes::Each(sizes)));
     }
     let f = fixture(HIDDEN_PROGRAM);
-    let shards = wire::read(&f.proof).unwrap();
+    let (with, shards) = wire::read(&f.proof).unwrap();
     let Sizes::Class(class) = shards.sizes else {
         panic!("a hidden run has a class")
     };
@@ -278,7 +286,7 @@ fn a_table_of_another_size_is_refused() {
         let sizes = Sizes::Class(other);
         let proofs = shards.proofs.clone();
         assert!(
-            !takes(&wire::write(&Shards { sizes, proofs }), &f.run, f.by()),
+            !takes(&wire::write(with, &Shards { sizes, proofs }), &f.run, f.by()),
             "{other}"
         );
     }

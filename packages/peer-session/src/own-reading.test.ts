@@ -21,7 +21,7 @@ function link(p: Page) {
     const value = Reflect.get(target, name, target) as unknown
     if (typeof value !== 'function') return value
     return async (...args: unknown[]) => {
-      const app = name === 'pullAfter' && args[1] === 'app'
+      const app = name === 'pullAfter' && args[1] === '/'
       if (state.down || (app && state.pulls.length >= state.most)) throw new Error('OFFLINE')
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
       if (app) state.pulls.push((answer as PullAfterResponse).entries.length)
@@ -32,7 +32,7 @@ function link(p: Page) {
 }
 
 /** A page with four votes that the voter's device has read, and `missed` more since, under a state that the owner signed. */
-async function away(sealed: boolean, missed: number, sign = async (p: Page, owner: LogApplicationSession): Promise<unknown> => { p.clock.t++; return owner.publishCheckpoint('app') }, since = 0) {
+async function away(sealed: boolean, missed: number, sign = async (p: Page, owner: LogApplicationSession): Promise<unknown> => { p.clock.t++; return owner.publishCheckpoint('/') }, since = 0) {
   const p = await tallyPage(sealed), owner = await p.open(p.owner), store = new MemoryBytesStore(), { state, host, other } = link(p)
   const mine = await p.open(p.voter, 60_000, store, { host })
   for (let i = 0; i < 4; i++) await mine.write('tally', 'vote', 'before')
@@ -74,7 +74,7 @@ for (const sealed of [false, true]) it(`far behind: it goes over from what it ha
   expect([app.status.wrongRoots, app.session.holdsHistory, await tally(app)]).toEqual([[], true, now])
   expect(await rows('gap/')).toEqual([])
   await p.settle(app)
-  expect((await app.session.exportHistory({ domain: 'app' })).runs.find(run => run.domain === 'app')!.entries).toHaveLength(4 + FAR + 1)
+  expect((await app.session.exportHistory({ domain: '/' })).runs.find(run => run.domain === '/')!.entries).toHaveLength(4 + FAR + 1)
   await app.close()
   // Kept: the next opening reads none of it again, and finds nothing to check
   state.pulls.length = 0
@@ -143,7 +143,7 @@ it('a false state is named with who signed it, and the device goes back to what 
   const app = await open(300)
   await app.write('tally', 'vote', 'mine')
   expect(await tally(app)).toEqual({ after: 1, lie: 99, mine: 1 })
-  await vi.waitFor(() => { expect(app.status.wrongRoots).toMatchObject([{ domain: 'app', stateRoot: root, signedBy: [p.owner.id] }]) }, { timeout: 20_000 })
+  await vi.waitFor(() => { expect(app.status.wrongRoots).toMatchObject([{ domain: '/', stateRoot: root, signedBy: [p.owner.id] }]) }, { timeout: 20_000 })
   await vi.waitFor(async () => { expect(await tally(app)).toEqual({ before: 4, after: FAR, mine: 1 }) }, { timeout: 20_000 })
   await app.close()
   const again = await open(300)
@@ -156,7 +156,7 @@ it('a device with little room checks the state all the same, and keeps no histor
   await app.write('tally', 'vote', 'mine')
   await checked(app)
   expect([app.status.wrongRoots, app.session.holdsHistory, await tally(app)]).toEqual([[], false, { before: 4, after: missed, mine: 1 }])
-  expect((await rows(`le/${p.genesis.logId}/app/`)).filter(key => key.includes('/e/')).length).toBeLessThan(300)
+  expect((await rows(`le/${p.genesis.logId}/%2F/`)).filter(key => key.includes('/e/')).length).toBeLessThan(300)
   await app.close()
   const again = await open(60_000)
   expect([await tally(again), again.session.entriesUnchecked(), again.session.pendingCount]).toEqual([{ before: 4, after: missed, mine: 1 }, 0, 0])

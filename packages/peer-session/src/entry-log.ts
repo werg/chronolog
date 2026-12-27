@@ -21,14 +21,14 @@ import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, GivenEntry, JointEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
 
 const VOTES = 'votes/'
-/** The domain that holds the votes on `domain`. No domain of a genesis can have such a name. */
+/** The domain that holds the votes on `domain`. No topic can have such a name. */
 export const votesDomain = (domain: string): string => VOTES + domain
 const VOTES_ON_AUTHORITY = votesDomain('authority')
 /** The domain whose votes `domain` holds, or null for any other. Nobody votes on votes. */
 export const votedOn = (domain: string): string | null => domain.startsWith(VOTES) && !domain.startsWith(VOTES + VOTES) ? domain.slice(VOTES.length) : null
 /** The record of the votes on `record`'s domain: the same people read them. Who votes and when is always shown, since every reader counts them. */
 export const votesRecord = (record: DomainRecord): DomainRecord =>
-  ({ ...record, domain: votesDomain(record.domain), topics: [], isDefaultDomain: false, privacy: { ...record.privacy, author: 'shown', authorTime: 'shown' }, uses: [] })
+  ({ ...record, domain: votesDomain(record.domain), privacy: { ...record.privacy, authorTime: 'shown' }, uses: [] })
 
 /**
  * An entry opened for somebody who lacks the group's key: its encoding in clear, and for one that was sealed the digest of its
@@ -335,8 +335,8 @@ export function keptEntry(row: KeptEntry): LogEntry | null {
 
 export interface EntryLogHost {
   readonly logId: string
-  /** The record of a domain that holds entries. */
-  record(domain: string): DomainRecord
+  /** The record of a domain that holds entries; none where the rules held here name no such domain (yet). */
+  record(domain: string): DomainRecord | undefined
   /** The whole key behind an author's id, or null where this device doesn't know it (yet). */
   readonly keyOf: KeyOf
   /** What these signed is held from now on, and their signatures held with the keys of `keyOf`. `there`: the service has it too. */
@@ -589,7 +589,7 @@ export class EntryLogs {
 
   /** These entries of `domain`, as `opened` gives those held here. One whose key isn't here is left out. */
   async open(domain: string, entries: readonly Uint8Array[]): Promise<OpenedEntry[]> {
-    const record = this.#host.record(domain), keyOf = this.#keysOf(record, false), out: OpenedEntry[] = []
+    const record = this.#host.record(domain)!, keyOf = this.#keysOf(record, false), out: OpenedEntry[] = []
     for (const entry of entries) {
       const { entry: sent, id } = entryRow(this.#host.logId, record, entry).outer
       if (!('sealing' in sent)) { out.push({ entry, sealing: null }); continue }
@@ -643,10 +643,13 @@ export class EntryLogs {
 
   /**
    * Takes entries. One that doesn't belong here or is not signed by its author is left out and counted
-   * (`rejected`): nobody's junk stops the others. One whose author's key isn't known here waits.
+   * (`rejected`): nobody's junk stops the others. One whose author's key isn't known here waits, and so do those of a domain that
+   * the rules held here don't name: its beginning may only be on its way.
    */
   async take(domain: string, given: readonly IncomingEntry[], source: EntrySource, options: TakeOptions = {}): Promise<TakenEntries> {
-    const { keys = [] } = options, { logId } = this.#host, record = this.#host.record(domain), held = this.#of(domain), accepted: string[] = [], added: string[] = [], readable: LogEntry[] = [], stood: LogEntry[] = []
+    const record = this.#host.record(domain)
+    if (record === undefined) return this.#awaitRules(domain, given, source, options)
+    const { keys = [] } = options, { logId } = this.#host, held = this.#of(domain), accepted: string[] = [], added: string[] = [], readable: LogEntry[] = [], stood: LogEntry[] = []
     const groupKey = this.#keysOf(record, source !== 'store'), keyOf = keysBeside(keys, this.#host.keyOf)
     const coming: { readonly one: IncomingEntry; readonly row: StoredLogEntry; readonly outer: OuterEntry; readonly checks: Checks | 'stored' }[] = []
     let rejected = 0, broken = 0
@@ -747,6 +750,20 @@ export class EntryLogs {
     return { accepted, added, rejected, broken }
   }
 
+  /** Entries of a domain that the rules held here don't name wait for the rules, as they came. */
+  #awaitRules(domain: string, given: readonly IncomingEntry[], source: EntrySource, { from }: TakeOptions): TakenEntries {
+    let rejected = 0
+    for (const { entry: bytes, unsent } of given) {
+      let outer: OuterEntry
+      try { outer = outerEntry(bytes!) } catch (err) { throwHostFault(err); rejected++; continue }
+      const { head } = outer.entry
+      if (bytesToHex(head.log) !== this.#host.logId || head.domain !== domain) { rejected++; continue }
+      // Under whose key it is sealed shows once the domain is known: `take` places it then
+      this.#wait({ domain, label: 'public', id: bytesToHex(outer.id), copy: bytesToHex(outer.copy), at: head.at ?? 0, entry: bytes!, unchecked: true, ...unsent === true ? { unsent } : {} }, source, from)
+    }
+    return { accepted: [], added: [], rejected, broken: 0 }
+  }
+
   /** Votes on other domains that these on the authority are signed for too: those here that only this device could tell until now, and those that waited. */
   async #signedElsewhere(signed: readonly LogEntry[], source: EntrySource): Promise<void> {
     const copies = signed.flatMap(vote => signsOf(vote).map(bytesToHex))
@@ -786,7 +803,7 @@ export class EntryLogs {
 
   /** An entry of this device's own. It is durable here before anybody gets it, also when it is given again. */
   async give(domain: string, bytes: Uint8Array): Promise<void> {
-    const { row, outer } = entryRow(this.#host.logId, this.#host.record(domain), bytes), tagged = votedOn(domain) !== null && outer.entry.seal === null ? { tagged: true as const } : {}
+    const { row, outer } = entryRow(this.#host.logId, this.#host.record(domain)!, bytes), tagged = votedOn(domain) !== null && outer.entry.seal === null ? { tagged: true as const } : {}
     const { accepted } = await this.take(domain, [{ entry: bytes, unsent: true, ...tagged }], 'author')
     if (accepted.length === 0) { if (this.#waiting.has(row.copy)) this.#leave(row); throw new Error('ENTRY_NOT_TAKEN: its signature is wrong, its author is unknown here, or it is dated too far ahead') }
   }
@@ -837,7 +854,7 @@ export class EntryLogs {
     const more = await this.takeWaiting()
     if (this.#unread.size === 0) return more
     for (const domain of new Set([...this.#unread.values()].map(({ domain }) => domain))) {
-      const readable: LogEntry[] = [], record = this.#host.record(domain), groupKey = this.#keysOf(record, ask), held = this.#of(domain)
+      const readable: LogEntry[] = [], record = this.#host.record(domain)!, groupKey = this.#keysOf(record, ask), held = this.#of(domain)
       for (const [copy, of] of [...this.#unread]) {
         const one = of.domain === domain ? held.get(copy) : undefined
         if (one === undefined) continue

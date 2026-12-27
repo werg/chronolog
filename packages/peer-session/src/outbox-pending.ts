@@ -50,7 +50,7 @@ export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCour
   let pendingCount = 0
   let ackCount = 0
 
-  for (const spec of app.genesis.domains) {
+  for (const spec of app.session.domains) {
     const sourceDomain = spec.domain
     const sourceEngine = app.session.settledEngine(sourceDomain)
     if (sourceEngine === undefined) continue
@@ -61,7 +61,7 @@ export function hasPendingOutbox(app: LogApplicationSession, options: OutboxCour
       if (rowsById.size === 0) continue
       const target = parseOutboxReceiverKey(receiverKey)
       if (target === null || target.logId !== undefined) continue
-      if (!app.genesis.domains.some(d => d.domain === target.domain)) continue
+      if (app.session.peerDomain(target.domain) === undefined) continue
       const targetEngine = app.session.getEngine(target.domain)
       const targetMarks = targetEngine.onceMarks()
       const targetSettled = wantAck ? app.session.settledEngine(target.domain) : undefined

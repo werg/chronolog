@@ -67,7 +67,7 @@ async function fixture(context: TestContext, onStart?: () => void) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }],
+    creator: identity, creatorAccountId: 'owner',
   })
   // Count the runs on the lane, and the workers it starts and terminates.
   let started = 0, ended = 0, spawned = 0, terminated = 0
@@ -102,7 +102,7 @@ async function fixture(context: TestContext, onStart?: () => void) {
   // there is: optimized code spends 20e9 fuel in under a second, so a smaller one could end before the abort.
   const descriptors = [await descriptor(SPIN, Number.MAX_SAFE_INTEGER), await descriptor(HELLO, 1_000_000), await descriptor(SPIN, 1_000_000)]
   const module = casRef(await app.cas.put(utf8(REDUCER), [], 'public'))
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { derive: { descriptors } } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'tool', module, config: { derive: { descriptors } } })).ok).toBe(true)
   await app.sync()
   const updates = (key: string, which: number) => [{ topic: 'tool', command: 'run', input: { key, which } }]
   const preview = (key: string, which: number, signal: AbortSignal) => app.simulate({ updates: updates(key, which), signal })
@@ -272,7 +272,7 @@ describe('aborting a one-shot run on a run lane, before it is written', () => {
     expect(lanes()).toEqual({ started: 2, ended: 2 })
     expect(workers()).toEqual({ spawned: 2, terminated: 2 })
     await app.sync()
-    expect(await app.session.query('os', 'tool', null)).toBeNull()
+    expect(await app.session.query('tool', null)).toBeNull()
     expect(app.session.interruptedFolds.size).toBe(0)
     expect(await content()).toEqual(before)
 
@@ -291,12 +291,12 @@ describe('aborting a one-shot run on a run lane, before it is written', () => {
     expect(lanes()).toEqual({ started: 4, ended: 4 })
     expect(workers()).toEqual({ spawned: 3, terminated: 2 })
     await app.sync()
-    const state = await app.session.query('os', 'tool', null) as Record<string, JsonValue>
+    const state = await app.session.query('tool', null) as Record<string, JsonValue>
     expect(state.lane).toMatchObject({ exitCode: 0, stdout: 'hi\n' })
     expect(state.lane).toEqual(state.thread)
     expect(state['short-lane']).toEqual(state['short-thread'])
     expect(state['short-lane']).not.toEqual(state.lane)
     // A replica that runs every write itself, on its own thread, folds the same state and never saw the aborted one.
-    expect(await (await reopen()).session.query('os', 'tool', null)).toEqual(state)
+    expect(await (await reopen()).session.query('tool', null)).toEqual(state)
   })
 })

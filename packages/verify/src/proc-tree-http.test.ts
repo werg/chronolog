@@ -67,7 +67,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   const identity = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'observer', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+    creator: identity, creatorAccountId: 'observer',
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -80,9 +80,9 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
     program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: memory.maxMemoryBytes, maxFuel: options.maxFuel ?? 100_000,
   })
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({
-    domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+    topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptor] }, ...limits },
   })).ok).toBe(true)
   await app.sync()
@@ -204,7 +204,7 @@ describe('proc-tree observations', () => {
     // Once final, the outcome and the state are the provisional ones
     expect(await delivered.finalized()).toMatchObject({ outcome: provisional.outcome, rejectionCode: provisional.rejectionCode })
     const provisionalTree = await app.query('procs', { query: 'tree', arguments: {} })
-    await app.whenFinal('os')
+    await app.whenFinal()
     expect(await app.query('procs', { query: 'tree', arguments: {} })).toEqual(provisionalTree)
   })
 
@@ -458,7 +458,7 @@ describe('process capability attenuation', () => {
       expect(await get(pid)).toMatchObject({ exitCode: code })
     }
     // Granted: its write goes to the topic, which this log does not have
-    expect(await send('spawn', { ...run, pid: 'db', args: [320, 6, 0] })).toMatchObject({ outcome: 'rejected', rejectionCode: 'UNKNOWN_TOPIC_IN_DOMAIN:db/bot' })
+    expect(await send('spawn', { ...run, pid: 'db', args: [320, 6, 0] })).toMatchObject({ outcome: 'rejected', rejectionCode: 'TOPIC_UNBOUND_AT_TIME:db/bot' })
     expect(await send('spawn', { ...run, pid: 'none', capabilities: { topicWrites: [] }, args: [320, 6, 0] })).toMatchObject({ outcome: 'accepted' })
     expect(await get('none')).toMatchObject({ exitCode: -3 })
     for (const capabilities of [
@@ -522,7 +522,7 @@ describe('proc-tree dynamic linking', () => {
     const file = (name: string) => new Uint8Array(readFileSync(new URL(`../../materializer/src/fixtures/dynamic-linking/${name}`, import.meta.url)))
     const { app, get, send, reopen } = await fixture(context, file('main.wasm'), {}, { maxMemoryBytes: 1024 * 1024 })
     const std = await seedStandardModules(app.cas)
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
     await app.sync()
     const input = (data: string, pid = 'a') => send('deliver', { pid, kind: 'stdin', data, step: true })
     expect(await send('spawn', {
