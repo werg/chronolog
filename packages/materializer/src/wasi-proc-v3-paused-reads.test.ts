@@ -317,3 +317,42 @@ it('a program that loads libraries pauses in each dlopen for a build it lacks, a
     expect(again).toMatchObject({ pauses: 0, restarts: 2 })
   }
 })
+
+it('a step that begins with a file of a library open looks up its size alone, and later steps know that before they begin', async () => {
+  const d = await device()
+  const size = 5 * CAS_BLOB_CHUNK_BYTES, large = new Uint8Array(size).map((_, i) => Math.imul(i, 2_654_435_761) >>> 24), one = text(3)
+  const lib = (await putTreeDag(d.cas, { 'data/one': one, 'other/large': large }, 'public')).ref
+  const tool = (await putPackageDag(d.cas, { name: 'tool', version: '1', files: { bin: text(4) }, tool: { libRoot: lib } }, 'public')).ref
+  // Opens the file, computes for longer than a step, and writes the file's first bytes
+  const program = await putWasmContinuationProgram(d.cas, await compileWasmContinuation(wat(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 100) "pkg/tool/lib/data/one")
+    (func $ok (param $errno i32) (if (local.get $errno) (then (unreachable))))
+    (func (export "_start") (local $i i32)
+      (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 21) (i32.const 0) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)))
+      (loop $on (br_if $on (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 1000000))))
+      (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const 16))
+      (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
+      (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 28)))))`), { ...LIMITS, allowWasi: true, polls: 'io+fuel' }), 'public')
+  const unread = new Set((await d.cas.reachable([computeBlobDagHash(large)])).keys())
+  const read: string[] = [], restarts: number[] = []
+  let output: Record<string, JsonValue> = {}
+  do {
+    clearPureWasiProcV3Memo()
+    resetPerfCounters()
+    // Each step on a device that holds nothing in memory
+    const get = (key: string) => { read.push(key.slice(-64)); return d.bytes.get(key) }
+    const store: BytesStore = { get, getMany: keys => Promise.all(keys.map(get)), put: (key, value) => d.bytes.put(key, value) }
+    output = (await executeWasiProcV3({ cas: new ContentAddressedStore({ store }), partition: 'public', context: {},
+      inputs: { quantum: { entry: '_start', quantumFuel: 1_500_000, ...(output.checkpointRoot === undefined ? {} : { checkpointRoot: output.checkpointRoot }) } },
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { tool }, program, maxMemoryBytes: LIMITS.maxMemoryBytes, maxFuel: 500_000_000 } })).output as Record<string, JsonValue>
+    restarts.push(perfCounters()['wasi-proc-v3.fault-restart'] ?? 0)
+  } while (output.status === 'suspended' && restarts.length < 20)
+  expect(output).toMatchObject({ status: 'exited', exitCode: 0, stdout: new TextDecoder().decode(one.subarray(0, 16)) })
+  expect(restarts.length).toBeGreaterThan(3)
+  expect(restarts.slice(2)).toEqual(restarts.slice(2).map(() => 0))
+  expect(read.filter(hash => unread.has(hash))).toEqual([])
+})
