@@ -446,9 +446,8 @@ fn calls_at_the_greatest_depth() {
 #[test]
 fn a_program_without_a_proof_is_not_started() {
     let child = |body: &str| module("(table 1 funcref) (elem declare func $exit)", body);
-    let (tool, of) = case("spawn-json");
     let start = |child: Vec<u8>| {
-        let mut of = of.clone();
+        let (tool, mut of) = case("spawn-json");
         of.executables.iter_mut().for_each(|e| e.module = child.clone());
         let program = program(&tool, &of);
         (program.others.len(), program.run(&request_of(&tool, of), MOST).map(|run| run.steps))
