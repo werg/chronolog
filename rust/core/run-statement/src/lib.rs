@@ -141,6 +141,11 @@ pub fn limits(fuel: u64, memory: u64) -> [u8; 16] {
     out
 }
 
+/// `fuel`: all that a run took, and how much of that was for its instructions. The latter is zero for a run that did not exit.
+pub fn fuel(all: u64, instructions: u64) -> [u8; 16] {
+    limits(all, instructions)
+}
+
 /// How a run ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -157,4 +162,84 @@ pub enum End {
 pub fn outcome(end: End, code: i32, signal: u8) -> [u8; 6] {
     let c = code.to_le_bytes();
     [end as u8, c[0], c[1], c[2], c[3], signal]
+}
+
+/// What a proof of a run shows: its name. If the run could take other proofs for shown, then the image by which it did follows, since no program knows its own.
+pub fn journal(run: &Digest, by: &Digest) -> Vec<u8> {
+    let mut out = run.to_vec();
+    if *by != [0; 32] {
+        out.extend_from_slice(by);
+    }
+    out
+}
+/// Whether a journal is one of a run that took other proofs by no other image than `by`. All who check a proof ask this, also a run that takes one.
+pub fn stands_by(journal: &[u8], by: &Digest) -> bool {
+    journal.len() == 32 || *by != [0; 32] && journal.len() == 64 && journal[32..] == by[..]
+}
+
+/// A run as one hands it to another: all leaves, and the fields that are open. How many these are, then for each its number, key, length and bytes, in the order of the
+/// numbers. Numbers have 4 bytes, lowest first.
+pub struct OpenRun<'a> {
+    pub names: Names,
+    pub leaves: [Digest; 16],
+    open: [Option<&'a [u8]>; 16],
+}
+impl<'a> OpenRun<'a> {
+    /// None: it has another form, or something in it isn't of this run.
+    pub fn read(hash: impl Fn(&[&[u8]]) -> Digest, mut bytes: &'a [u8]) -> Option<Self> {
+        let mut take = |n: usize| {
+            let (now, rest) = (bytes.get(..n)?, bytes.get(n..)?);
+            bytes = rest;
+            Some(now)
+        };
+        let number = |b: &[u8]| Some(u32::from_le_bytes(b.try_into().ok()?) as usize);
+        let mut leaves = [[0; 32]; 16];
+        for l in &mut leaves {
+            l.copy_from_slice(take(32)?);
+        }
+        let mut open = [None; 16];
+        let mut from = 0;
+        for _ in 0..number(take(4)?)? {
+            let at = number(take(4)?)?;
+            let field = *FIELDS.get(at).filter(|_| at >= from)?;
+            let key: Digest = take(32)?.try_into().ok()?;
+            let len = number(take(4)?)?;
+            let value = take(len)?;
+            if leaf(&hash, &key, field, value) != leaves[at] {
+                return None;
+            }
+            open[at] = Some(value);
+            from = at + 1;
+        }
+        bytes.is_empty().then(|| OpenRun {
+            names: names(hash, &leaves),
+            leaves,
+            open,
+        })
+    }
+    /// None: it isn't open.
+    pub fn field(&self, field: Field) -> Option<&'a [u8]> {
+        self.open[field as usize]
+    }
+}
+/// What `OpenRun::read` reads. `bytes`: of each field, or None to keep it closed.
+pub fn hand_over<'a>(
+    hash: impl Fn(&[&[u8]]) -> Digest,
+    salt: &Digest,
+    leaves: &[Digest; 16],
+    bytes: impl Fn(Field) -> Option<&'a [u8]>,
+) -> Vec<u8> {
+    let mut out = leaves.concat();
+    let open: Vec<_> = FIELDS
+        .iter()
+        .filter_map(|f| Some((*f, bytes(*f)?)))
+        .collect();
+    out.extend_from_slice(&(open.len() as u32).to_le_bytes());
+    for (field, bytes) in open {
+        out.extend_from_slice(&(field as u32).to_le_bytes());
+        out.extend_from_slice(&key(&hash, salt, field));
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    out
 }

@@ -54,6 +54,42 @@ export function stateRun(salt: Uint8Array, fields: Readonly<Partial<Record<RunFi
   return { leaves, ...namesOf(leaves) }
 }
 
+const number = (value: number): Uint8Array => {
+  const out = new Uint8Array(4)
+  new DataView(out.buffer).setUint32(0, value, true)
+  return out
+}
+/** A run as one hands it to another: all leaves, and the fields that are open. How many these are, then for each its number, key, length and bytes, in the order of the numbers. */
+export function handOverRun(leaves: readonly Uint8Array[], open: Readonly<Partial<Record<RunField, OpenField>>>): Uint8Array {
+  const fields = RUN_FIELDS.flatMap((field, i) => {
+    const opened = open[field]
+    return opened === undefined ? [] : [number(i), opened.key, number(opened.bytes.length), opened.bytes]
+  })
+  return concat([...leaves, number(fields.length / 4), ...fields])
+}
+export interface HandedRun extends StatedRun { readonly open: Readonly<Partial<Record<RunField, OpenField>>> }
+/** Null: it has another form, or something in it isn't of this run. The fields are parts of `bytes`. */
+export function takeRun(bytes: Uint8Array): HandedRun | null {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+  if (bytes.length < 516) return null
+  const leaves = RUN_FIELDS.map((_, i) => bytes.slice(32 * i, 32 * i + 32)), open: Partial<Record<RunField, OpenField>> = {}
+  let at = 516, from = 0
+  for (let n = view.getUint32(512, true); n > 0; n--) {
+    if (bytes.length < at + 40) return null
+    const i = view.getUint32(at, true), end = at + 40 + view.getUint32(at + 36, true), field = RUN_FIELDS[i]
+    if (field === undefined || i < from || end > bytes.length) return null
+    const opened = { key: bytes.slice(at + 4, at + 36), bytes: bytes.subarray(at + 40, end) }
+    if (!same(leafOf(field, opened), leaves[i]!)) return null
+    open[field] = opened
+    at = end
+    from = i + 1
+  }
+  return at === bytes.length ? { leaves, ...namesOf(leaves), open } : null
+}
+
+/** What a proof of a run shows: its name. If the run could take other proofs for shown, then the image by which it did follows, since no program knows its own. */
+export const runJournal = (run: Uint8Array, by?: Uint8Array): Uint8Array => by === undefined || by.every(byte => byte === 0) ? run : concat([run, by])
+
 /** The fields that are opened, if they are those of `run`. Null: something here isn't. */
 export function openRun(run: Uint8Array, leaves: readonly Uint8Array[], open: Readonly<Partial<Record<RunField, OpenField>>>): Partial<Record<RunField, Uint8Array>> | null {
   if (leaves.length !== 16 || leaves.some(leaf => leaf.length !== 32) || !same(namesOf(leaves).run, run)) return null
@@ -84,7 +120,8 @@ export function runEnvironment(timeMs: number, id: string, folder: string, varia
   return concat([u64(timeMs), text(id), text(folder), ...sorted.map(v => v.all)])
 }
 export const runLimits = (fuel: number, memoryBytes: number): Uint8Array => u64(fuel, memoryBytes)
-export const runFuel = (fuel: number): Uint8Array => u64(fuel)
+/** `fuel`: all that a run took, and how much of that was for its instructions. The latter is zero for a run that did not exit. */
+export const runFuel = (all: number, instructions: number): Uint8Array => u64(all, instructions)
 
 /** How a run ended, by its number. */
 export const RUN_ENDS = ['exit', 'signal', 'trapped', 'fuel_exhausted', 'stack_exhausted', 'module_rejected', 'deadlock'] as const
