@@ -30,7 +30,7 @@ pub const CLASSES: std::ops::RangeInclusive<usize> = 20..=30;
 /// The class that the lists are for. Each table has twice the rows in the next one.
 const LISTED: usize = 24;
 /// Rows as a power of two, in a run and in a translation. Of what happens once there are always the fewest.
-const ROWS: [(&str, usize, usize); 40] = [
+const ROWS: [(&str, usize, usize); 42] = [
     ("alu imm", 16, 17),
     ("alu", 16, 16),
     ("branch imm", 16, 16),
@@ -57,6 +57,8 @@ const ROWS: [(&str, usize, usize); 40] = [
     ("blake3", 13, 7),
     ("settle", ONCE, ONCE),
     ("halt", ONCE, ONCE),
+    ("float sum", 10, 3),
+    ("float product", 9, 3),
     ("hidden lines", 14, 0),
     ("hidden cells", 13, 0),
     ("hidden ends", ONCE, 0),
@@ -146,7 +148,9 @@ mod tests {
                     let lens = tables.filter_map(|((_, cs), log)| {
                         Some(BatchCommitLayout::for_constraint_system(cs, log?).n_witness_elems)
                     });
-                    let words = 2usize << Shape::new(lens.collect(), 1).log_len();
+                    let lens: Vec<usize> = lens.collect();
+                    let none = vec![(0, 0); lens.len()];
+                    let words = 2usize << Shape::new(lens, none, 1).log_len();
                     assert_eq!(words, 1 << class, "{kind:?} {class} {shards}");
                 }
             }

@@ -1,6 +1,7 @@
 pub mod arith;
 pub mod bus;
 pub mod chip;
+pub mod float;
 pub mod machine;
 pub mod opening;
 pub mod sizes;
