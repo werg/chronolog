@@ -2,7 +2,7 @@
  * Values as the tree reads them: canonical CBOR, and a number that is no safe whole one as a double (rust/core/tree/src/cbor.rs).
  * An object and a `Map` with the same members are the same value. `undefined` as an object's member is none; in a list or a `Map` it is null.
  */
-import { encodeCanonicalCbor, keyText, stepBytes, type Path, type Step } from '@chronolog/canonical'
+import { AMOUNT, AMOUNTS, encodeCanonicalCbor, isPlainStep, keyText, stepBytes, type Path, type PlainStep, type Step } from '@chronolog/canonical'
 
 export type { Path, Step }
 export type Plain = null | boolean | number | bigint | string | Uint8Array
@@ -119,7 +119,7 @@ export class Bytes {
   #map(value: ReadonlyMap<Step, unknown>, depth: number): void {
     const scratch = new Bytes()
     const members = [...value].map(([key, v]) => {
-      stepBytes(key)
+      if (!isPlainStep(key)) throw new Error('STATE_TREE_KEY: a value has no amounts in it, since each is written by itself')
       const from = scratch.size
       scratch.value(key)
       return [scratch.done().slice(from), v] as const
@@ -226,7 +226,10 @@ export function decodeValue(bytes: Uint8Array): unknown {
       const n = size(), members: [Step, unknown][] = []
       let texts = true
       for (let i = 0; i < n; i++) {
-        const key = next() as Step
+        // An amount's key has a mark before it (rust/core/tree/src/cbor.rs). Nobody can write a map with such keys
+        const mark = bytes[at] === 0xc8 ? AMOUNT : bytes[at] === 0xc9 ? AMOUNTS : null
+        if (mark !== null) at++
+        const inner = next() as PlainStep, key: Step = mark === null ? inner : [mark, inner]
         texts &&= typeof key === 'string'
         members.push([key, next()])
       }

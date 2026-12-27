@@ -9,7 +9,7 @@ const fields = {
   rules: bytes(PROCESS_RULES),
   args: runArgs(['add', 'ü']),
   input: Uint8Array.of(0, 255),
-  environment: runEnvironment(1_700_000_000_000, 'id', '/', { B: '2', A: '1=1' }),
+  environment: runEnvironment(1_700_000_000_000, 'id', { B: '2', A: '1=1' }),
   limits: runLimits(2 ** 40, 2 ** 26),
   outcome: runOutcome('exit', -2),
   stdout: bytes('done\n'),
@@ -21,18 +21,18 @@ const salt = new Uint8Array(32).fill(3)
 it('gives a run the name that all give it', () => {
   const open = stateRun(PUBLIC_RUN, fields)
   expect([open.question, open.answer, open.run, stateRun(salt, fields).run].map(hex)).toEqual([
-    'dfc9515e64cd4ee74f51d0b9100b942729404ec7f2f58ca5e3e71187b40a8119',
+    '65c96aad9ee02b997cd75e3713f6d963987fa903fb662c6926e6acb4b8c3bbd6',
     '0587b01695b7c0e66319714650aaab70d5f3a39075ec2e087fc0b3a39f5e8f4a',
-    '3bd4ac90082916073bed3d18c20c43399a615db92ce34956019a6bce1b8357dd',
-    '37e8633e3e1a179dd4b91f530bf923488da5922d6b30779e109a7d6f87c38239',
+    '406ed63f82b5094433ec207bff536b4792a14411d544b918566663987d9830bc',
+    '0159b08bff7c36c51b5460c1963188b596fcb4c4aec9b138e920d44602f06d93',
   ])
 })
 
 it('says of a slice that it is one, whatever it ended with', () => {
   const ends = [...RUN_ENDS.map(end => runOutcome(end)), ...SLICE_ENDS.map(end => sliceOutcome(end))].map(hex)
   expect(ends).toEqual(['00', '01', '02', '03', '04', '05', '06', '80', '81', '82', '83', '84', '85', '86', '87'].map(end => `${end}0000000000`))
-  expect(hex(stateRun(salt, { ...fields, rules: bytes('a slice'), outcome: sliceOutcome('exit', -2) }).run)).toBe('af542f7cdb227a132396cea0438977556af050d7c66ac64d8ecbde85335de5f6')
-  expect(hex(stateRun(salt, { ...fields, rules: bytes('a slice'), outcome: sliceOutcome('suspended', 1) }).run)).toBe('7669309dfe65820396edb08a3fc17b22765271bfb766f7a3abda513f22a4b4c7')
+  expect(hex(stateRun(salt, { ...fields, rules: bytes('a slice'), outcome: sliceOutcome('exit', -2) }).run)).toBe('4ebd72ffcefbcb13fb84624797eab22a598cfdce7fc2e5fae1fc355c694810ac')
+  expect(hex(stateRun(salt, { ...fields, rules: bytes('a slice'), outcome: sliceOutcome('suspended', 1) }).run)).toBe('55d84bf47b03e44c71d9a6ca1e02f502304afba1486aeee4c402493b93eb8c38')
   expect(readOutcome(sliceOutcome('suspended', 1))).toEqual({ slice: true, end: 'suspended', code: 1, signal: 0 })
   expect(readOutcome(sliceOutcome('exit', -2, 9))).toEqual({ slice: true, end: 'exit', code: -2, signal: 9 })
   expect(readOutcome(runOutcome('exit', -2))).toEqual({ slice: false, end: 'exit', code: -2, signal: 0 })
@@ -51,17 +51,17 @@ it('opens single fields of a run, and none that it did not have', () => {
 })
 
 it('orders variables by their bytes, and refuses what no program can get', () => {
-  const list = (variables: Record<string, string>): string => Buffer.from(runEnvironment(0, '', '', variables).slice(10)).toString()
+  const list = (variables: Record<string, string>): string => Buffer.from(runEnvironment(0, '', variables).slice(9)).toString()
   expect(list({ '\u{10000}': 'c', '\uffff': 'b', AB: '', A: '' })).toBe('A=\0AB=\0\uffff=b\0\u{10000}=c\0')
   expect(() => runArgs(['a\0b'])).toThrow('zero')
-  expect(() => runEnvironment(0, '', '', { 'A=': '1' })).toThrow('=')
+  expect(() => runEnvironment(0, '', { 'A=': '1' })).toThrow('=')
 })
 
 it('hands a run over with the fields that are open', () => {
   const { leaves, run } = stateRun(salt, fields)
   const open = { stdout: { key: runKey(salt, 'stdout'), bytes: fields.stdout }, stderr: { key: runKey(salt, 'stderr'), bytes: new Uint8Array() } }
   const all = handOverRun(leaves, open)
-  expect(hex(new Uint8Array(createHash('sha256').update(all).digest()))).toBe('fdf660fbdb834e96fd65410649201c772c3c3a249b3be659afb479cf0624dda5')
+  expect(hex(new Uint8Array(createHash('sha256').update(all).digest()))).toBe('f9feb790a73e1e8d8552e2d654b09793a37920dee389fdd1784e09f3ee26f380')
   expect(takeRun(all)).toMatchObject({ leaves, run, open })
   for (let at = 0; at < all.length; at++) {
     const other = all.slice()

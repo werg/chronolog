@@ -203,6 +203,9 @@ importers:
       '@chronolog/records':
         specifier: workspace:*
         version: link:../records
+      '@chronolog/state-tree':
+        specifier: workspace:*
+        version: link:../state-tree
       binaryen:
         specifier: 123.0.0
         version: 123.0.0

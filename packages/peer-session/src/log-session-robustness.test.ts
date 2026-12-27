@@ -418,12 +418,12 @@ describe('log session robustness', () => {
 
   it('works from a device whose clock is off, or jumps: every signed request resyncs once', async () => {
     const { member, genesis, host } = await teamLog()
+    let offset = 60 * 60_000
     const skewed = new LogSession({
       logId: genesis.logId, identity: member, host, genesis, programs: [notes],
       initialBindings: [{ topic: 'notes', programHash: notes.hash, initialState: [] }],
       now: () => Date.now() + offset,
     })
-    let offset = 60 * 60_000
     await skewed.bootFromHost()
     // The device clock jumps after boot (sleep, manual change): requests go stale until resynced
     offset = 0

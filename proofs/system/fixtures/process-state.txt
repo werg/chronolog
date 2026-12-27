@@ -1,0 +1,138 @@
+first: in /
+a directory: done
+chdir: done
+then: in /tmp/process-state
+mkdir a: done, chdir a: done
+open f: done
+f has 644
+../a has 755
+umask was 022, then 027
+mkdir b: done
+open g: done
+b has 750
+g has 640
+f has 644
+chdir 'f': NOTDIR
+chdir 'f/x': NOTDIR
+chdir 'nowhere': NOENT
+chdir '': NOENT
+chdir 'nowhere/x': NOENT
+open f/x: NOTDIR
+open f/x/y: NOTDIR
+open f/: NOTDIR
+open nowhere/x: NOENT
+fchdir to a file: NOTDIR, to none: BADF
+too little room: Err("RANGE")
+still: in /tmp/process-state/a
+rename: done
+renamed: in /tmp/process-state/c
+open f: done
+copy: in /tmp/process-state/c
+chdir b: done
+copy: in /tmp/process-state/c/b
+a copy that goes away: ended with 0
+the first one: in /tmp/process-state/c
+chdir b: done, rmdir: done
+removed: in NOENT
+open x: NOENT
+open x: NOENT
+fchdir: done
+back: in /tmp/process-state
+caught: 10, then 0
+block: before 0
+block 9 and 19: before 4200
+blocked are 4200
+no such way: Err("INVAL")
+blocked: 0, waiting 200
+the copy blocks 4200, and has 0 waiting
+nor now: 0
+it goes on with TERM blocked
+a copy: ended by signal 15
+let through: 10
+still here
+waiting 4800
+waiting 4000
+and still
+one that ignores: ended by signal 15
+20 and 21: done, done
+parent: in /tmp/process-state
+parent: umask 022, blocks 800, PWD=/given
+parent: 20 is open
+parent: 21 is open and closes
+run written, done
+mkdir d: done
+child: told 'told  this much'
+child: told 'run'
+child: told 'one'
+child: told 'two words'
+child: in /tmp/process-state
+child: umask 022, blocks 800, PWD=/given
+child: 20 is open
+child: 21 is BADF
+child: TERM is ignored
+run: ended with 5
+child: told 'told  this much'
+child: told '../run'
+child: in /tmp/process-state/d
+child: umask 022, blocks 800, PWD=/given
+child: 20 is open
+child: 21 is BADF
+child: TERM is ignored
+run in d: ended with 3
+child: told 'told  this much'
+child: told './run'
+child: told 'three'
+child: in /tmp/process-state
+child: umask 022, blocks 800, PWD=/given
+child: 20 is open
+child: 21 is BADF
+child: TERM is ignored
+exec: ended with 4
+parent: in /tmp/process-state
+return written, done
+none written, done
+two written, done
+blanks written, done
+text written, done
+empty written, done
+no-right written, done
+missing written, done
+directory written, done
+unusable written, done
+s1 written, done
+s2 written, done
+s3 written, done
+s4 written, done
+s5 written, done
+return: NOENT
+none: NOEXEC
+two: ACCES
+blanks: NOEXEC
+text: NOEXEC
+empty: NOEXEC
+no-right: ACCES
+missing: NOENT
+directory: ACCES
+unusable: ACCES
+child: told 'told  this much'
+child: told 'run'
+child: told 'by s1'
+child: told 's1'
+child: told 'by s2'
+child: told 's2'
+child: told 's3'
+child: told 's4'
+child: told 'end'
+child: in /tmp/process-state
+child: umask 022, blocks 800, PWD=/given
+child: 20 is open
+child: 21 is BADF
+child: TERM is ignored
+s4: ended with 10
+s5: LOOP
+d: ACCES
+run/x: NOTDIR
+nowhere: NOENT
+in no directory: NOENT
+in a file: NOTDIR
+end

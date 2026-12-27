@@ -14,7 +14,7 @@ use chronolog_tree::{seat, Answer, Error, Limits, Result, Store};
 #[cfg(feature = "change")]
 use chronolog_tree::{Edit, EditKeys, Key, Keys, StateKeys, What};
 #[cfg(feature = "change")]
-use chronolog_tree::nodes::{Link, Nodes, Whole};
+use chronolog_tree::nodes::{Differ, Link, Listed, Node, Nodes, Whole};
 
 struct State {
     store: Store,
@@ -267,11 +267,11 @@ mod change {
 
     pub(super) type Change<'a> = (Vec<Vec<u8>>, What<'a>);
 
-    enum Given {
+    pub(super) enum Given {
         State(StateKeys),
         Edit(EditKeys),
     }
-    fn keys(given: &Option<Given>) -> Option<Keys<'_>> {
+    pub(super) fn keys(given: &Option<Given>) -> Option<Keys<'_>> {
         given.as_ref().map(|given| match given { Given::State(keys) => Keys::State(keys), Given::Edit(keys) => Keys::Edit(keys) })
     }
 
@@ -284,7 +284,7 @@ mod change {
             StateKeys::new(&(0..count).map(|_| self.key()).collect::<Result<Vec<_>>>()?)
         }
         /// `0`, `1 ‖ the state keys` or `2 ‖ size (4) ‖ the keys of the edit (EditKeys::bytes)`; then the edits.
-        fn keys_and_edits(&mut self) -> Result<(Option<Given>, Vec<Change<'a>>)> {
+        pub(super) fn keys_and_edits(&mut self) -> Result<(Option<Given>, Vec<Change<'a>>)> {
             let given = match self.take(1)?[0] {
                 0 => None,
                 1 => Some(Given::State(self.state_keys()?)),
@@ -400,7 +400,7 @@ mod change {
 /// States in nodes (`chronolog_tree::nodes`). A `nodes` is a number too, and its trees are given back with `nodes_release` and not with `release`.
 #[cfg(feature = "change")]
 mod parts {
-    use super::change::edits;
+    use super::change::{edits, keys};
     use super::*;
 
     fn at(nodes: u32) -> Result<&'static mut Nodes> {
@@ -498,6 +498,55 @@ mod parts {
     pub extern "C" fn nodes_edit(nodes: u32, tree: u32, size: usize) -> i32 {
         call(size, |args| args.edits(), |store, all, _| Ok(at(nodes)?.edit(store, tree, &edits(&all))? as i32))
     }
+    /// Keys and edits, for a tree from a witness that these nodes know the names in (`nodes_told`): the tree after them. It is given back with `release`.
+    #[no_mangle]
+    pub extern "C" fn nodes_edit_with(nodes: u32, tree: u32, size: usize) -> i32 {
+        call(size, |args| args.keys_and_edits(), |store, (given, all), _| Ok(at(nodes)?.edit_with(store, tree, &edits(&all), keys(&given))? as i32))
+    }
+    /// `value`: the names in it, and the pieces of what is long.
+    #[no_mangle]
+    pub extern "C" fn nodes_told(nodes: u32, size: usize) -> i32 {
+        call(size, |args| Ok(args.rest()), |_, value, _| at(nodes)?.told(value).map(|()| 0))
+    }
+    /// Whether the bytes are one value as the tree takes it, at `depth` steps from the root at least.
+    #[no_mangle]
+    pub extern "C" fn whole_value(depth: u32, size: usize) -> i32 {
+        call(size, |args| Ok(args.rest()), |_, value, _| Ok(chronolog_tree::cbor::whole(value, 60usize.saturating_sub(depth as usize)).is_ok() as i32))
+    }
+    impl<'a> Args<'a> {
+        /// `path ‖ most (4) ‖ [the key to go on after]`
+        #[allow(clippy::type_complexity)]
+        fn from_there(&mut self) -> Result<(Vec<Vec<u8>>, usize, Option<&'a [u8]>)> {
+            let (path, most) = (self.path()?, self.size()?);
+            Ok((path, most, Some(self.rest()).filter(|after| !after.is_empty())))
+        }
+    }
+    fn steps<'a>(keys: impl Iterator<Item = &'a [u8]>, out: &mut Vec<u8>) {
+        for key in keys {
+            out.extend((key.len() as u32).to_le_bytes());
+            out.extend(key);
+        }
+    }
+    /// `path ‖ most (4) ‖ after`: 0 no map, 1 and up to so many of its keys, each with its length (4) before it, or 2 and the digests of the parts to load first.
+    #[no_mangle]
+    pub extern "C" fn nodes_list(nodes: u32, tree: u32, size: usize) -> i32 {
+        call(size, |args| args.from_there(), |store, (path, most, after), out| Ok(match at(nodes)?.list(store, tree, &path, after, most)? {
+            Listed::Nothing => 0,
+            Listed::Keys(keys) => { steps(keys.iter().map(|key| &key[..]), out); 1 }
+            Listed::Lacking(digests) => { out.extend(digests.iter().flatten()); 2 }
+        }))
+    }
+    /// The same for the keys under which something else stands in `tree` than in `was`, whichever of the two has one there.
+    #[no_mangle]
+    pub extern "C" fn nodes_differ(nodes: u32, was: u32, tree: u32, size: usize) -> i32 {
+        call(size, |args| args.from_there(), |store, (path, most, after), out| {
+            let (was, is) = (store.place(was, &path)?, store.place(tree, &path)?);
+            Ok(match at(nodes)?.differ(store, was, is, after.map(chronolog_tree::layout::place).as_ref(), most.max(1))? {
+                Differ::Changes { changes, .. } => { steps(changes.iter().map(|change| &change.step[..]), out); 1 }
+                Differ::Lacking(digests) => { out.extend(digests.iter().flatten()); 2 }
+            })
+        })
+    }
     /// `path`: 0 nothing, 1 and the value in CBOR, or 2 and the digests of the parts to load first.
     #[no_mangle]
     pub extern "C" fn nodes_whole(nodes: u32, tree: u32, size: usize) -> i32 {
@@ -537,9 +586,17 @@ mod parts {
     /// of what it names, and where that is found: `0 ‖ number (4)`, `1 ‖ node (32) ‖ link (4)` or `2`.
     #[no_mangle]
     pub extern "C" fn nodes_write(nodes: u32, tree: u32) -> i32 {
+        put_nodes(nodes, |nodes, store| nodes.write(store, tree))
+    }
+    /// Those that `before` doesn't have at the same place, or all if that is the greatest number.
+    #[no_mangle]
+    pub extern "C" fn nodes_write_after(nodes: u32, tree: u32, before: u32) -> i32 {
+        put_nodes(nodes, |nodes, store| nodes.write_after(store, tree, Some(before).filter(|before| *before != u32::MAX)))
+    }
+    fn put_nodes(nodes: u32, make: impl FnOnce(&mut Nodes, &Store) -> Result<Vec<Node>>) -> i32 {
         call(0, |_| Ok(()), |store, (), out| {
             let nodes = at(nodes)?;
-            let made = nodes.write(store, tree)?;
+            let made = make(nodes, store)?;
             for node in &made {
                 out.extend(node.digest);
                 out.push(node.level);

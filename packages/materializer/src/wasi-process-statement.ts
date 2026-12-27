@@ -33,7 +33,6 @@ export interface WasiProcessInvocation {
   readonly args: readonly string[]
   /** Effective environment, after tool defaults. */
   readonly env: Readonly<Record<string, string>>
-  readonly cwd: string
   readonly stdin: Uint8Array
   readonly timeMs: number
   readonly intentId: string
@@ -99,7 +98,6 @@ export function normalizeWasiProcessInvocation(
   return {
     args: Array.isArray(inputs.args) ? inputs.args.map(String) : [],
     env: { ...(options.toolEnv ?? {}), ...env },
-    cwd: typeof inputs.cwd === 'string' && inputs.cwd.startsWith('/') ? inputs.cwd : '/mnt',
     stdin,
     timeMs: typeof inputs.timeMs === 'number' && Number.isSafeInteger(inputs.timeMs) ? inputs.timeMs : 0,
     intentId: typeof inputs.intentId === 'string' ? inputs.intentId : '0'.repeat(64),
@@ -118,9 +116,9 @@ export function normalizeWasiProcessInvocation(
   }
 }
 
-/** The sorted `K=V` environment the guest receives (`PWD` first set from `cwd`). */
-export function wasiProcessEnvList(inv: Pick<WasiProcessInvocation, 'cwd' | 'env'>): string[] {
-  return Object.entries({ PWD: inv.cwd, ...inv.env })
+/** The sorted `K=V` environment the guest receives. */
+export function wasiProcessEnvList(inv: Pick<WasiProcessInvocation, 'env'>): string[] {
+  return Object.entries(inv.env)
     .sort(([a], [b]) => jsCompare(a, b))
     .map(([k, v]) => `${k}=${v}`)
 }
@@ -154,11 +152,10 @@ const some = (doc: Record<string, JsonValue>): Uint8Array => Object.keys(doc).le
 type QuestionField = 'program' | 'rules' | 'args' | 'input' | 'environment' | 'grants' | 'limits' | 'place'
 /** The fields of the question: whoever adopts an answer makes them from what they asked themselves. */
 export function wasiProcessQuestion(module: string, inv: WasiProcessInvocation, place: Uint8Array): Record<QuestionField, Uint8Array> {
-  const variables = { PWD: inv.cwd, ...inv.env }
   let args: Uint8Array, environment: Uint8Array
   try {
     args = runArgs(inv.args)
-    environment = runEnvironment(inv.timeMs, inv.intentId, inv.cwd, variables)
+    environment = runEnvironment(inv.timeMs, inv.intentId, inv.env)
   } catch (error) { throw new Error('WASI_PROCESS_NOT_PROVABLE:unstated', { cause: error }) }
   return { program: hexToBytes(parseCasRef(module)), rules: utf8(PROCESS_RULES), args, input: inv.stdin, environment, grants: grants(inv), limits: runLimits(inv.maxFuel, inv.maxMemoryBytes), place }
 }

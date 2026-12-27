@@ -32,7 +32,6 @@ fn module(items: &str, body: &str) -> Vec<u8> {
 fn asked() -> Invocation {
     Invocation {
         args: ["prog", "one"].map(String::from).to_vec(),
-        cwd: "/".into(),
         time_ms: 1_765_584_000_000,
         intent_id: "42".repeat(32),
         max_fuel: 1 << 20,
@@ -171,11 +170,15 @@ fn a_call_is_answered_by_the_system() {
 /// The first word that the system keeps for itself.
 const SYSTEM_CELL: u64 = lower::program::SYSTEM_MEMORY / 8 + 200;
 
+/// A program from `proofs`.
+fn wasm(name: &str) -> Vec<u8> {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../{name}.wasm"))).unwrap()
+}
+
 /// Wherever a program writes or reads, it is in its own frames, globals, tables and memory, and nowhere does it go on but in its own lines. Only imports and ends reach the border.
 #[test]
 fn lines_of_a_program_name_only_what_is_its_own() {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
-    let modules = ["tool", "pipeline", "sum", "notes", "filter"].map(|n| std::fs::read(here.join(format!("{n}.wasm"))).unwrap());
+    let modules = ["system/fixtures/tool", "system/fixtures/pipeline", "wasi/fixtures/sum", "wasi/fixtures/notes", "wasi/fixtures/filter"].map(wasm);
     let far = module("", "(drop (i64.load offset=4294967295 (i32.const -1))) (i64.store offset=4294967295 (i32.const -1) (i64.const 1))");
     for module in modules.iter().chain([&far]) {
         let program = stated::process(module, &[]).unwrap();
@@ -253,7 +256,7 @@ fn files_are_those_under_the_root() {
 fn sizes_past_4_gib_are_the_runtimes() {
     let cases = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/cases.json")).unwrap();
     let cases: Vec<Value> = serde_json::from_slice(&cases).unwrap();
-    for name in ["shared-from-4-gib", "far-sums", "folder-of-a-child"] {
+    for name in ["shared-from-4-gib", "far-sums", "carries-pwd"] {
         named_by_the_runtime(&cases, name);
     }
 }
@@ -543,10 +546,8 @@ fn a_proof_in_a_run_is_for_who_folds_it() {
 /// A module's lines are the same wherever it stands among those of a run, so one table of them serves every run that may start it.
 #[test]
 fn lines_say_nothing_of_their_modules_place() {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
-    for name in ["tool", "filter"] {
-        let module = std::fs::read(here.join(format!("{name}.wasm"))).unwrap();
-        let module = compile_module(&module, 1 << 32, true, TargetArch::PortableIr).unwrap();
+    for name in ["system/fixtures/tool", "wasi/fixtures/filter"] {
+        let module = compile_module(&wasm(name), 1 << 32, true, TargetArch::PortableIr).unwrap();
         let [first, other] = [1, 77].map(|number| lower::beside(&module, lower::At { number, entries: 0 }).unwrap());
         assert_eq!(first.lines, other.lines, "{name}");
         assert_ne!(first.first_line(), other.first_line());

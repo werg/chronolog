@@ -72,4 +72,4 @@ function members(value: object): ReadonlyMap<string, readonly [Step, unknown]> {
   return new Map(all.map(([key, v]): [string, readonly [Step, unknown]] => [nameOf(key), [key, v]]))
 }
 
-const nameOf = (step: Step): string => (typeof step === 'string' ? `t${step}` : step instanceof Uint8Array ? `b${String(step)}` : `n${step}`)
+const nameOf = (step: Step): string => Array.isArray(step) ? `a${step[0]}${nameOf(step[1] as Step)}` : typeof step === 'string' ? `t${step}` : step instanceof Uint8Array ? `b${String(step)}` : `n${step as number}`

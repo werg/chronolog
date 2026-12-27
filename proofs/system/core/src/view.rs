@@ -40,9 +40,9 @@ pub fn view(field: Field, bytes: &[u8]) -> Option<Json> {
         Field::Environment => {
             let time = number(bytes.get(..8)?)?;
             let all = texts(&bytes[8..])?;
-            let [id, folder, variables @ ..] = &all[..] else { return None };
+            let [id, variables @ ..] = &all[..] else { return None };
             let variables = variables.iter().map(|v| v.split_once('=').map(|(name, value)| (name, Json::Str(value.into())))).collect::<Option<_>>()?;
-            object(alloc::vec![("timeMs", time), ("id", Json::Str((*id).into())), ("folder", Json::Str((*folder).into())), ("variables", object(variables))])
+            object(alloc::vec![("timeMs", time), ("id", Json::Str((*id).into())), ("variables", object(variables))])
         }
         Field::Grants | Field::Effects | Field::Reads if bytes.is_empty() => Json::Object(Vec::new()),
         Field::Grants | Field::Effects | Field::Reads => parse(decode_utf8(bytes)?).ok()?,

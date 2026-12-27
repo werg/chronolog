@@ -9,6 +9,8 @@ pub enum V {
     L(Vec<V>),
     M(BTreeMap<Name, V>),
     Is(bool),
+    /// A whole number that isn't in `u64`, as it is written.
+    Other(Vec<u8>),
     Null,
 }
 /// A key of a map. The canonical order is the shorter first.
@@ -76,6 +78,7 @@ impl V {
                 }
             }
             V::Is(b) => out.push(0xf4 + *b as u8),
+            V::Other(b) => out.extend(b),
             V::Null => out.push(0xf6),
         }
     }
@@ -119,6 +122,7 @@ fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     Some(some)
 }
 fn value(rest: &mut &[u8]) -> Option<V> {
+    let all = *rest;
     let first = take(rest, 1)?[0];
     let n = match first & 31 {
         n @ 0..=23 => n as u64,
@@ -127,6 +131,11 @@ fn value(rest: &mut &[u8]) -> Option<V> {
     };
     Some(match first >> 5 {
         0 => V::U(n),
+        1 => V::Other(all[..all.len() - rest.len()].into()),
+        6 if n == 2 || n == 3 => {
+            value(rest)?.b()?;
+            V::Other(all[..all.len() - rest.len()].into())
+        }
         2 => V::B(take(rest, n as usize)?.into()),
         3 => V::T(std::str::from_utf8(take(rest, n as usize)?).ok()?.into()),
         4 => V::L((0..n).map(|_| value(rest)).collect::<Option<_>>()?),

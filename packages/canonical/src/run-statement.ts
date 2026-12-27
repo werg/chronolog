@@ -110,8 +110,8 @@ function text(value: string): Uint8Array {
 }
 /** `args`, as a program gets them. */
 export const runArgs = (args: readonly string[]): Uint8Array => concat(args.map(text))
-/** `environment`: the time, then the id that random numbers come from, the folder, and each variable, all with a zero after them. The names are in the order of their bytes. */
-export function runEnvironment(timeMs: number, id: string, folder: string, variables: Readonly<Record<string, string>>): Uint8Array {
+/** `environment`: the time, then the id that random numbers come from, and each variable, all with a zero after them. The names are in the order of their bytes. */
+export function runEnvironment(timeMs: number, id: string, variables: Readonly<Record<string, string>>): Uint8Array {
   const sorted = Object.entries(variables).map(([name, value]) => {
     if (name.includes('=')) throw new CanonicalError('INVALID_RUN', 'A variable has no = in its name')
     return { name: utf8(name), all: text(`${name}=${value}`) }
@@ -119,7 +119,7 @@ export function runEnvironment(timeMs: number, id: string, folder: string, varia
     const at = a.name.findIndex((byte, i) => byte !== b.name[i])
     return at < 0 ? a.name.length - b.name.length : a.name[at]! - (b.name[at] ?? -1)
   })
-  return concat([u64(timeMs), text(id), text(folder), ...sorted.map(v => v.all)])
+  return concat([u64(timeMs), text(id), ...sorted.map(v => v.all)])
 }
 export const runLimits = (fuel: number, memoryBytes: number): Uint8Array => u64(fuel, memoryBytes)
 /** `fuel`: all that a run took, and how much of that was for its instructions. The latter is zero for a run that did not exit. */

@@ -40,6 +40,21 @@ function magnitudeBytes(value: bigint): Uint8Array {
 
 function isMap(value: CborValue): value is ReadonlyMap<CborMapKey, CborValue> { return value instanceof Map }
 
+/** The keys in canonical order if all are short texts of ASCII, else null: then the shorter one comes first, and of two as long the one that a comparison of texts puts first. */
+function shortNames(map: ReadonlyMap<CborMapKey, CborValue>): readonly string[] | null {
+  const names: string[] = []
+  let sorted = true
+  for (const key of map.keys()) {
+    if (typeof key !== 'string' || key.length > 64) return null
+    for (let i = 0; i < key.length; i++) if (key.charCodeAt(i) >= 0x80) return null
+    const last = names.at(-1)
+    if (last !== undefined && !isBefore(last, key)) sorted = false
+    names.push(key)
+  }
+  return sorted ? names : names.sort((a, b) => isBefore(a, b) ? -1 : 1)
+}
+const isBefore = (a: string, b: string): boolean => a.length === b.length ? a < b : a.length < b.length
+
 class CborWriter {
   #buf: Uint8Array
   #len = 0
@@ -204,6 +219,14 @@ class CborWriter {
         }
         return
       }
+      const names = shortNames(value)
+      if (names !== null) {
+        for (const name of names) {
+          this.writeValue(name, depth + 1)
+          this.writeValue(value.get(name)!, depth + 1)
+        }
+        return
+      }
       const entries: { readonly key: Uint8Array; readonly value: CborValue }[] = []
       for (const [key, item] of value) {
         const kw = new CborWriter(64)
@@ -255,15 +278,26 @@ class Decoder {
     canonicalInvariant(Number.isSafeInteger(size) && size >= 0 && this.offset + size <= this.input.length, 'CBOR_INVALID', 'Invalid or truncated CBOR byte range')
     const value = this.input.slice(this.offset, this.offset + size); this.offset += size; return value
   }
-  private argument(additional: number): bigint {
-    if (additional < 24) return BigInt(additional)
-    const read = (size: number): bigint => { const bytes = this.bytes(size); const view = new DataView(bytes.buffer, bytes.byteOffset, size); return size === 1 ? BigInt(bytes[0]!) : size === 2 ? BigInt(view.getUint16(0, false)) : size === 4 ? BigInt(view.getUint32(0, false)) : view.getBigUint64(0, false) }
-    if (additional === 24) { const v = read(1); canonicalInvariant(v >= 24n, 'CBOR_NON_CANONICAL', 'Non-shortest CBOR integer'); return v }
-    if (additional === 25) { const v = read(2); canonicalInvariant(v > 0xffn, 'CBOR_NON_CANONICAL', 'Non-shortest CBOR integer'); return v }
-    if (additional === 26) { const v = read(4); canonicalInvariant(v > 0xffffn, 'CBOR_NON_CANONICAL', 'Non-shortest CBOR integer'); return v }
-    if (additional === 27) { const v = read(8); canonicalInvariant(v > 0xffff_ffffn, 'CBOR_NON_CANONICAL', 'Non-shortest CBOR integer'); return v }
-    if (additional === 31) throw new CanonicalError('CBOR_NON_CANONICAL', 'Indefinite-length CBOR is prohibited')
-    throw new CanonicalError('CBOR_INVALID', 'Reserved CBOR additional information')
+  /** The number in a head. One of 64 bits is a `bigint`. */
+  private argument(additional: number): number | bigint {
+    if (additional < 24) return additional
+    if (additional > 27) {
+      if (additional === 31) throw new CanonicalError('CBOR_NON_CANONICAL', 'Indefinite-length CBOR is prohibited')
+      throw new CanonicalError('CBOR_INVALID', 'Reserved CBOR additional information')
+    }
+    const size = 1 << (additional - 24), at = this.offset, { input } = this
+    canonicalInvariant(at + size <= input.length, 'CBOR_INVALID', 'Invalid or truncated CBOR byte range')
+    this.offset += size
+    let n = 0
+    for (let i = 0; i < Math.min(size, 4); i++) n = n * 256 + input[at + i]!
+    if (size < 8) {
+      canonicalInvariant(size === 1 ? n >= 24 : n >= 2 ** (4 * size), 'CBOR_NON_CANONICAL', 'Non-shortest CBOR integer')
+      return n
+    }
+    canonicalInvariant(n > 0, 'CBOR_NON_CANONICAL', 'Non-shortest CBOR integer')
+    let low = 0
+    for (let i = 4; i < 8; i++) low = low * 256 + input[at + i]!
+    return BigInt(n) << 32n | BigInt(low)
   }
   private bignum(tag: bigint, depth: number): bigint {
     canonicalInvariant(tag === POSITIVE_BIGNUM_TAG || tag === NEGATIVE_BIGNUM_TAG, 'CBOR_INVALID', 'Unsupported CBOR tag')
@@ -271,7 +305,7 @@ class Decoder {
     const initial = this.byte(), major = initial >> 5, additional = initial & 31
     canonicalInvariant(major === 2, 'CBOR_INVALID', 'CBOR bignum payload must be a byte string')
     const argument = this.argument(additional)
-    canonicalInvariant(argument <= BigInt(Number.MAX_SAFE_INTEGER), 'CBOR_LIMIT_EXCEEDED', 'CBOR bignum is too large')
+    canonicalInvariant(argument <= Number.MAX_SAFE_INTEGER, 'CBOR_LIMIT_EXCEEDED', 'CBOR bignum is too large')
     const size = Number(argument)
     const maxBignumBytes = Math.min(this.limits.maxBlobBytes, this.limits.maxBignumBytes ?? DEFAULT_MAX_BIGNUM_BYTES)
     canonicalInvariant(size <= maxBignumBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR bignum exceeds byte limit')
@@ -281,6 +315,11 @@ class Decoder {
     canonicalInvariant(magnitude > MAX_UINT64, 'CBOR_NON_CANONICAL', 'CBOR bignum must use the ordinary integer representation')
     return tag === POSITIVE_BIGNUM_TAG ? magnitude : -1n - magnitude
   }
+  /** Whether of two pieces of the input that are as long the first comes before the other. */
+  private isBefore(a: number, b: number, size: number): boolean {
+    for (let i = 0; i < size; i++) if (this.input[a + i] !== this.input[b + i]) return this.input[a + i]! < this.input[b + i]!
+    return false
+  }
   private value(depth: number): CborValue {
     canonicalInvariant(depth <= this.limits.maxDepth, 'CBOR_LIMIT_EXCEEDED', 'CBOR nesting exceeds limit')
     const initial = this.byte(), major = initial >> 5, additional = initial & 31
@@ -289,10 +328,10 @@ class Decoder {
       throw new CanonicalError('CBOR_INVALID', 'Floating point and unsupported simple CBOR values are prohibited')
     }
     const argument = this.argument(additional)
-    if (major === 6) return this.bignum(argument, depth + 1)
-    if (major === 0) return argument
-    if (major === 1) return -1n - argument
-    canonicalInvariant(argument <= BigInt(Number.MAX_SAFE_INTEGER), 'CBOR_LIMIT_EXCEEDED', 'CBOR collection is too large')
+    if (major === 6) return this.bignum(BigInt(argument), depth + 1)
+    if (major === 0) return BigInt(argument)
+    if (major === 1) return -1n - BigInt(argument)
+    canonicalInvariant(argument <= Number.MAX_SAFE_INTEGER, 'CBOR_LIMIT_EXCEEDED', 'CBOR collection is too large')
     const size = Number(argument)
     if (major === 2) { canonicalInvariant(size <= this.limits.maxBlobBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR blob exceeds limit'); return this.bytes(size) }
     if (major === 3) { canonicalInvariant(size <= this.limits.maxTextBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR text exceeds limit'); return decodeUtf8(this.bytes(size)) }
@@ -306,13 +345,13 @@ class Decoder {
     if (major === 5) {
       canonicalInvariant(size <= this.limits.maxMapItems, 'CBOR_LIMIT_EXCEEDED', 'CBOR map exceeds item limit')
       canonicalInvariant(size * 2 <= this.input.length - this.offset, 'CBOR_INVALID', 'Truncated CBOR map')
-      const map = new Map<CborMapKey, CborValue>(); let previous: Uint8Array | undefined
+      const map = new Map<CborMapKey, CborValue>(); let last = -1, lastSize = 0
       for (let index = 0; index < size; index += 1) {
         const start = this.offset, key = this.value(depth + 1)
         canonicalInvariant(typeof key === 'bigint' || typeof key === 'string' || key instanceof Uint8Array, 'CBOR_INVALID', 'Unsupported CBOR map key')
-        const encoded = this.input.slice(start, this.offset)
-        if (previous !== undefined) canonicalInvariant(previous.length === encoded.length ? compareBytes(previous, encoded) < 0 : previous.length < encoded.length, 'CBOR_NON_CANONICAL', 'CBOR map keys are duplicate or incorrectly ordered')
-        previous = encoded; map.set(key, this.value(depth + 1))
+        const keySize = this.offset - start
+        if (last >= 0) canonicalInvariant(lastSize === keySize ? this.isBefore(last, start, keySize) : lastSize < keySize, 'CBOR_NON_CANONICAL', 'CBOR map keys are duplicate or incorrectly ordered')
+        last = start; lastSize = keySize; map.set(key, this.value(depth + 1))
       }
       return map
     }

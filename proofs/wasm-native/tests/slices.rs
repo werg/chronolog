@@ -19,7 +19,6 @@ const RUNTIMES_OWN: usize = 16;
 fn asked(stdin: &[u8]) -> Invocation {
     Invocation {
         args: vec!["job".into()],
-        cwd: "/".into(),
         stdin: stdin.to_vec(),
         max_fuel: ASKED_FUEL,
         max_memory_bytes: 1 << 20,
@@ -568,4 +567,75 @@ fn a_hidden_slice_is_proved() {
     let job = slices::verify(&program, &module, &of(), &[told.clone()]).unwrap();
     assert_eq!(job.now, Ok(kept.unwrap().name()));
     assert!(slices::verify(&program, &module, &asked(INPUT), &[told]).is_err());
+}
+
+/// A slice looks at the pages that it uses, and shows of all others that nobody opened them: of those that the module begins with in one chain, and of those that came later in the other.
+#[test]
+fn a_slice_shows_which_pages_it_leaves_alone() {
+    let module = wat::parse_str(JOB).unwrap();
+    let program = slices::program(&module).unwrap();
+    let all = Slices::of(&program, &module, INPUT, 1000);
+    let mut seen = std::collections::BTreeSet::new();
+    for (n, from) in all.from.iter().enumerate() {
+        let of = || asked(from.as_ref().map_or(INPUT, |was| &was.unread));
+        let slice = Slice { from: from.as_ref(), quantum: 1000, salt: [n as u8; 32] };
+        let looked = slices::looks(&program, &module, &of(), &slice, MOST).unwrap();
+        let run = |looked: &std::collections::BTreeSet<u32>| slices::run_looking(&program, &module, of(), &slice, looked, MOST);
+        let (mut rows, name, came, kept) = run(&looked).unwrap();
+        assert_eq!((name, &came), (all.names[n], &all.came[n].1));
+        // Its one page of 64 KiB at first, and the one that it adds
+        let pages = 16 * kept.as_ref().or(from.as_ref()).map_or(1, |k| k.memory_pages);
+        let mut whose: Vec<u32> = looked.iter().copied().collect();
+        let chip = chronolog_wasm_native::machine::chips().into_iter().find(|c| c.name == "rest").unwrap();
+        for row in rows.rows_of("rest").chunks(chip.n_inputs) {
+            let page = |cell: u64| (cell - chronolog_wasm_native::machine::memory_of(chronolog_wasm_native::machine::ALONE)) as u32 / 512;
+            let (first, last) = (page(row[7]), page(row[9]));
+            assert_eq!((row[7] % 512, row[9] % 512), (0, 511));
+            assert_eq!((first >= 16, last >= 16), (row[11] == 1, row[11] == 1), "slice {n}: {first} to {last}");
+            whose.extend(first..=last);
+        }
+        whose.sort_unstable();
+        assert_eq!(whose, (0..pages).collect::<Vec<_>>(), "slice {n}");
+        // Without any one of them there is no run, and with one more it is the same slice
+        for page in &looked {
+            let mut fewer = looked.clone();
+            fewer.remove(page);
+            assert!(run(&fewer).is_err(), "slice {n} without page {page}");
+            seen.insert(*page);
+        }
+        let more = (0..pages).find(|p| !looked.contains(p)).unwrap();
+        let more = looked.iter().copied().chain([more]).collect();
+        let (_, name, again, _) = run(&more).unwrap();
+        assert_eq!((name, &again), (all.names[n], &came));
+        // No page that there isn't
+        assert!(run(&looked.iter().copied().chain([pages]).collect()).is_err());
+    }
+    // Pages of both kinds are used
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 15, 17]);
+}
+
+/// The first slice says what a page has that the program itself begins with. It can't leave that to a page that nobody opened, and so it looks at every page between the first and the last one of these.
+#[test]
+fn a_first_slice_looks_at_what_the_program_begins_with() {
+    let module = wat::parse_str(
+        r#"(module (memory (export "memory") 1) (data (i32.const 1000) "a") (data (i32.const 9000) "b")
+        (func (export "_start") (local $i i32) (loop $l (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const 1000))))))"#,
+    )
+    .unwrap();
+    let program = slices::program(&module).unwrap();
+    let mut slice = Slice { from: None, quantum: 1000, salt: [1; 32] };
+    let looked = slices::looks(&program, &module, &asked(b""), &slice, MOST).unwrap();
+    assert_eq!(looked.iter().copied().collect::<Vec<_>>(), [0, 1, 2]);
+    let run = |slice: &Slice, looked: &[u32]| {
+        slices::run_looking(&program, &module, asked(b""), slice, &looked.iter().copied().collect(), MOST)
+    };
+    let (_, _, came, kept) = run(&slice, &[0, 1, 2]).unwrap();
+    assert!(came.state.is_some());
+    // The program's data has nothing on page 1, so nobody opens it. Only the system asks for it
+    let no = run(&slice, &[0, 2]).err().unwrap().to_string();
+    assert!(!no.contains("nobody was to open"), "{no}");
+    // The next slice has all of them from the state. It looks only at those that the verifier gives cells for
+    slice.from = kept.as_ref();
+    let looked = slices::looks(&program, &module, &asked(b""), &slice, MOST).unwrap();
+    assert_eq!(looked.into_iter().collect::<Vec<_>>(), [0, 2]);
 }

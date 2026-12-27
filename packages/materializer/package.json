@@ -32,6 +32,7 @@
     "./pinned-wasm": "./src/pinned-wasm.ts",
     "./pinned-wasm-compile": "./src/pinned-wasm-compile.ts",
     "./batch-program": "./src/batch-program.ts",
+    "./batch-messages": "./src/batch-messages.ts",
     "./state-node": "./src/state-node.ts",
     "./named-content": "./src/named-content.ts",
     "./fuel": "./src/fuel.ts",
@@ -49,6 +50,7 @@
     "@chronolog/prolly": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*",
+    "@chronolog/state-tree": "workspace:*",
     "binaryen": "123.0.0",
     "quickjs-emscripten-core": "0.32.0"
   }

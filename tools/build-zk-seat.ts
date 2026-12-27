@@ -44,6 +44,12 @@ async function sourceDigest(): Promise<{ readonly files: string[]; readonly sha2
   return { files, sha256: h.digest('hex') }
 }
 
+/** Where the module's hash stands in the code that loads or names it. */
+const PINS = [
+  { file: 'packages/zk-seat/src/index.ts', pin: /(ZK_SHOWN_WASM_SHA256 = ')([0-9a-f]{64})/u },
+  { file: 'packages/peer-session/src/program-registry.ts', pin: /(ZK_SHOWN_VERIFIER_REF = 'cas:sha256-)([0-9a-f]{64})/u },
+]
+
 if (process.argv.includes('--check')) {
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as { sourceSha256: string; wasmSha256: string }
   const src = await sourceDigest()
@@ -51,6 +57,7 @@ if (process.argv.includes('--check')) {
   const problems: string[] = []
   if (manifest.sourceSha256 !== src.sha256) problems.push('rust/zk-seat or rust/core/tree sources changed since zk-seat.wasm was built')
   if (manifest.wasmSha256 !== sha256(bytes)) problems.push('zk-seat.wasm does not match its manifest')
+  for (const { file, pin } of PINS) if (pin.exec(await readFile(join(root, file), 'utf8'))?.[2] !== manifest.wasmSha256) problems.push(`${file} pins another zk-seat.wasm`)
   if (problems.length > 0) {
     console.error(`ZK_SEAT_WASM_STALE: ${problems.join('; ')}. Run: node tools/build-zk-seat.ts`)
     process.exit(1)
@@ -87,6 +94,7 @@ if (process.argv.includes('--check')) {
     wasmSha256: sha256(bytes),
   }
   await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+  for (const { file, pin } of PINS) await writeFile(join(root, file), (await readFile(join(root, file), 'utf8')).replace(pin, `$1${manifest.wasmSha256}`))
   console.log('zk-seat.wasm', bytes.length, manifest.wasmSha256)
   if (!builtHere) console.warn(NOT_TO_COMMIT)
 }

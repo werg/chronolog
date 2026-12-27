@@ -49,8 +49,3 @@ fn a_variable_given_twice_names_no_content() {
     let note = case("content-environment").0.env[0].1.clone();
     told_apart("content-environment", |inv| inv.env = env(&[("NOTE", "")]), |inv| inv.env = env(&[("NOTE", &note), ("NOTE", "")]));
 }
-#[test]
-fn a_child_elsewhere_has_the_folder_that_its_parent_was_given() {
-    let ask = |inv: &mut Invocation| inv.args = vec!["content".into(), "s:{\"package\":\"tool\",\"args\":[\"tool\",\"env\",\"PWD\"],\"cwd\":\"/tmp\",\"stdin\":\"\"}".into()];
-    told_apart("spawn-program", ask, |inv| { ask(inv); inv.env = env(&[("PWD", "/mnt")]) });
-}

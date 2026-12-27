@@ -1,5 +1,5 @@
 //! All that stands at a place, as one value, for whoever works with it as a value: a page's reducer gets a topic's state this way.
-use super::{Body, Digest, Error, Id, Kind, Nodes, Result, Store, Vec, NONE};
+use super::{cbor, layout, Body, Digest, Error, Id, Kind, Nodes, Result, Store, Vec, NONE};
 
 /// Deeper than a path leads nobody looks.
 const MAX_DEPTH: usize = 256;
@@ -23,7 +23,7 @@ fn head(out: &mut Vec<u8>, major: u8, n: u64) {
         _ => { out.push(major | 27); out.extend(n.to_be_bytes()) }
     }
 }
-/// A step of a path as the key of a map in CBOR: the way back from `cbor::key_step`.
+/// A step of a path as the key of a map in CBOR: the way back from `cbor::any_key`.
 fn key(step: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(step.len() + 8);
     match step.split_first() {
@@ -34,6 +34,10 @@ fn key(step: &[u8]) -> Result<Vec<u8>> {
         Some((3, rest)) => {
             let n = i64::from_le_bytes(rest.try_into().map_err(|_| Error::Edit("a step that is none"))?);
             if n < 0 { head(&mut out, 1, !n as u64) } else { head(&mut out, 0, n as u64) }
+        }
+        Some((&kind @ (layout::AMOUNT | layout::AMOUNTS), inner)) if matches!(inner.first(), Some(1..=3)) => {
+            out.push(if kind == layout::AMOUNT { cbor::AMOUNT_TAG } else { cbor::AMOUNTS_TAG });
+            out.extend(key(inner)?);
         }
         _ => return Err(Error::Edit("a step that is none")),
     }
@@ -67,9 +71,12 @@ impl Nodes {
             Body::Stub { .. } => lacking.push(store.digest(store.content(place))),
             &Body::Map { root, count } => {
                 head(&mut out, 4, count);
-                for id in parts(store, root, &mut lacking) {
+                for id in parts(store, root, &mut lacking)? {
                     let Body::Leaf { place, .. } = store.body(id) else { return Err(Error::Edit("not a part of a map")) };
-                    out.extend(key(self.steps.get(place).ok_or(Error::Edit("a key that nobody named"))?)?);
+                    match self.steps.get(place) {
+                        Some(step) => out.extend(key(step)?),
+                        None => lacking.push(*place),
+                    }
                 }
             }
             _ => return Err(Error::Edit("not a map")),
@@ -77,16 +84,25 @@ impl Nodes {
         Ok(if lacking.is_empty() { Whole::Value(out) } else { Whole::Lacking(lacking) })
     }
 
-    /// What the links of a node name that was made here (`write`), in their order.
+    /// What the links of a node name, in their order, if it was made here (`write`) or loaded.
     pub fn links_of(&self, node: &Digest) -> &[Digest] {
-        self.made.get(node).map_or(&[], |names| names)
+        self.made.get(node).or_else(|| self.loaded.get(node)).map_or(&[], |names| names)
     }
 
-    fn put(&self, store: &Store, place: Id, depth: usize, out: &mut Vec<u8>, lacking: &mut Vec<Digest>) -> Result<()> {
+    /// It looks into all of it with `Store::open`, so a witness recorded meanwhile shows it. What such a witness can't have is told apart (`Nodes::told`), and where
+    /// nobody did, that is lacking too: a key by its place, a long value by its root.
+    fn put(&self, store: &mut Store, place: Id, depth: usize, out: &mut Vec<u8>, lacking: &mut Vec<Digest>) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err(Error::Value("nested too deep"));
         }
         let content = store.content(place);
+        for id in [place, content] {
+            match store.open(id) {
+                // Told below
+                Ok(_) | Err(Error::Missing(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
         match store.body(content) {
             // A place that is closed itself, or a private one whose content is
             Body::Stub { .. } => lacking.push(store.digest(content)),
@@ -96,6 +112,7 @@ impl Nodes {
                 head(out, 2, 64);
                 out.extend(&**bytes);
             }
+            Body::Long(long) if !self.long.contains_key(&long.root) => lacking.push(long.root),
             Body::Long(long) => {
                 let pieces = self.pieces_lacking(store, place);
                 if pieces.is_empty() {
@@ -106,9 +123,12 @@ impl Nodes {
             }
             &Body::Map { root, count } => {
                 let mut members = Vec::new();
-                for id in parts(store, root, lacking) {
+                for id in parts(store, root, lacking)? {
                     let Body::Leaf { place, value } = store.body(id) else { return Err(Error::Edit("not a part of a map")) };
-                    members.push((key(self.steps.get(place).ok_or(Error::Edit("a key that nobody named"))?)?, *value));
+                    match self.steps.get(place) {
+                        Some(step) => members.push((key(step)?, *value)),
+                        None => lacking.push(*place),
+                    }
                 }
                 members.sort_unstable_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
                 head(out, 5, count);
@@ -119,7 +139,7 @@ impl Nodes {
             }
             &Body::List { root, count } => {
                 head(out, 4, count);
-                for id in parts(store, root, lacking) {
+                for id in parts(store, root, lacking)? {
                     self.put(store, id, depth + 1, out, lacking)?;
                 }
             }
@@ -140,17 +160,18 @@ impl Nodes {
 }
 
 /// The entries of a map or the items of a list, in the order of the tree. What is closed is noted instead.
-fn parts(store: &Store, root: Id, lacking: &mut Vec<Digest>) -> Vec<Id> {
+fn parts(store: &mut Store, root: Id, lacking: &mut Vec<Digest>) -> Result<Vec<Id>> {
     let (mut open, mut found) = (Vec::from([root]), Vec::new());
     while let Some(id) = open.pop() {
         if id == NONE {
             continue;
         }
-        match store.body(id) {
-            Body::MapInner { left, right } | Body::ListInner { left, right, .. } => open.extend([*right, *left]),
-            Body::Stub { .. } => lacking.push(store.digest(id)),
-            _ => found.push(id),
+        match store.open(id) {
+            Ok(Body::MapInner { left, right } | Body::ListInner { left, right, .. }) => open.extend([*right, *left]),
+            Ok(_) => found.push(id),
+            Err(Error::Missing(digest)) => lacking.push(digest),
+            Err(error) => return Err(error),
         }
     }
-    found
+    Ok(found)
 }

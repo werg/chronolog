@@ -302,6 +302,9 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       expect((await (await app.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: 'live-prolly-input' } })).finalized()).outcome).toBe('accepted')
       expect((await (await app.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
       await shown(app)
+      // By itself it does so after a quiet while
+      await app.session.publishAttestations()
+      await app.sync()
     })).toBe(1)
     expect([await visit(alice, shown), await visit(bob, shown), await visit(bob, shown)]).toEqual([0, 0, 0])
   }, 30_000)
@@ -317,7 +320,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     context.onTestFinished(() => writer.close())
     await writer.sync()
     // The proof fixture's tool (`cat` of each path) over a package of 40 files.
-    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+    const tool = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/tool.wasm', import.meta.url)))
     const files: Record<string, string> = {}
     for (let i = 0; i < 40; i++) files[`lib/m${String(i).padStart(2, '0')}.py`] = `module ${i}\n`
     const data = await putTreeDag(writer.cas, files, 'public')

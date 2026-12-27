@@ -13,7 +13,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
+use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGCHLD, SIGXCPU};
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
@@ -69,6 +69,9 @@ struct Header {
 /// The same with the memory that it may have.
 struct CompiledModule {
     header: Header,
+    /// How many pages its memory begins with, and how many it may have.
+    #[cfg_attr(not(feature = "slices"), allow(dead_code))]
+    first_pages: u64,
     most_pages: u64,
     begins: Option<[u64; 2]>,
     taken: Rc<Cell<bool>>,
@@ -138,6 +141,7 @@ impl CoreCtx {
         let whole = if child { of.whole_as_child } else { of.header.whole };
         Ok(Rc::new(CompiledModule {
             header: Header { whole, ..of.header.clone() },
+            first_pages: first,
             most_pages: most.min(limit),
             begins: of.begins,
             taken: of.taken.clone(),

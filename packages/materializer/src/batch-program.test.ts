@@ -1,21 +1,24 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { bytesToHex, encodeCanonicalCbor, hexToBytes, principalIdSync } from '@chronolog/canonical'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
+import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, hexToBytes, principalIdSync, type CborValue } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { beforeAll, describe, expect, it } from 'vitest'
-import { ABOUT, boundMessage, judgeMessage, readAnswer, verdictMessage } from './batch-messages.js'
+import binaryen from 'binaryen'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { ABOUT, factMessages, judgeMessage, readAnswer } from './batch-messages.js'
 import {
-  batchCounters, BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ADOPT_STEPS, PROGRAM_FAILED, resetBatchCounters, WORK_LIMIT, WrongNodeError,
-  type BatchAdopted, type BatchContext, type BatchFact, type BatchProgram, type BatchRefused, type BatchRow, type BatchRun, type BatchState, type BatchStep,
+  batchCounters, BatchFaultError, BatchInterruptedError, MAX_ADOPT_STEPS, PROGRAM_FAILED, resetBatchCounters, WORK_LIMIT, WrongNodeError,
+  type BatchAdopted, type BatchFact, type BatchProgram, type BatchRefused, type BatchRow, type BatchRun, type BatchState, type BatchStep,
 } from './batch-program.js'
 import {
-  amount, asking, bad, begin, chase, config, del, empty, fact, declaring, facts, genesis, get, give, id, inCuts, judged, key, LIMITS, load, many, MODULE, NOW, onto, over, own, pay, people, privately, PUBLIC, put,
-  random, read, recorded, rootsOf, run, seal, set, settle, signed, spin, Store, taken, topicOf, topsOf, unnamed, until, type Setting, type World,
+  added, amount, asking, bad, begin, cap, chase, del, empty, fact, declaring, facts, genesis, get, give, id, inCuts, judged, keep, key, LIMITS, load, many, MODULE, NOW, offer, onto, over, own, partName, pay, people, privately, PUBLIC, put,
+  random, read, recorded, rootsOf, rows, run, seal, set, settle, signed, spin, Store, taken, topicOf, topsOf, unnamed, until, withTables, type Setting, type World,
 } from './batch-program.test-support.js'
+import { TopicMemory } from './batch-state.js'
 import { atTheEndOfTheStack } from '../../canonical/src/stack-end.test-support.js'
-import { partName } from './batch-nodes.js'
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
 import { decodeStateNode, encodeStateNode, MAX_STATE_NODE_BYTES, MAX_STATE_PART_BYTES, type StatePart } from './state-node.js'
 
@@ -55,7 +58,7 @@ function thrown(call: () => unknown): unknown {
 it('is built from its sources', () => {
   const root = here('../../../')
   const manifest = JSON.parse(readFileSync(here('./fixtures/batch-program/manifest.json'), 'utf8')) as { sources: string[]; sourceSha256: string; wasmSha256: string }
-  const h = createHash('sha256').update('-C link-arg=--max-memory=1073741824')
+  const h = createHash('sha256').update('-C link-arg=--max-memory=1073741824 -C link-arg=-zstack-size=32768')
   for (const source of manifest.sources) h.update(`${source.replace('rust/batch-fixture/', '')}\0`).update(readFileSync(root + source)).update('\0')
   expect(h.update(readFileSync(`${root}rust-toolchain.toml`)).digest('hex')).toBe(manifest.sourceSha256)
   expect(createHash('sha256').update(WASM).digest('hex')).toBe(manifest.wasmSha256)
@@ -64,8 +67,8 @@ it('is built from its sources', () => {
 describe('a program', () => {
   it('says what it is', () => {
     expect(program.about).toEqual({
-      interfaces: ['fixture/read/1', 'fixture/rows/1'], guard: 2_000, approves: false,
-      adopts: [{ module: '11'.repeat(32), how: 'same' }, { module: '22'.repeat(32), how: 'converts' }],
+      interfaces: ['fixture/read/1', 'fixture/rows/1'], approves: false,
+      adopts: [{ module: '11'.repeat(32), how: 'same', moves: [] }, { module: '22'.repeat(32), how: 'converts', moves: [] }], amounts: ['money'],
     })
   })
 
@@ -110,7 +113,7 @@ describe('a program', () => {
     expect(none).toEqual([])
   })
 
-  it('says that a table was emptied, and what was put in since', () => {
+  it('says that a table was emptied, or what is in it since', () => {
     const { store, world } = begin(program, people(10))
     /** What somebody has who follows the tables, one part after the other. */
     const follow = (held: Map<string, string>, from: World | null, to: World): { listed: number; emptied: number } => {
@@ -136,7 +139,7 @@ describe('a program', () => {
     expect(follow(held, null, full)).toEqual({ listed: 1_510, emptied: 0 })
     // Put in, emptied and filled again in one batch, with some names as before and more than one part
     const after = step(full, [put('gone', 'x'), empty, ...fill(200, 'new')], 2_000)
-    expect(follow(held, full, after)).toEqual({ listed: 200, emptied: 1 })
+    expect(follow(held, full, after)).toEqual({ listed: 1_500, emptied: 0 })
     const afresh = new Map<string, string>()
     expect(follow(afresh, null, after)).toEqual({ listed: 210, emptied: 0 })
     expect(new Map([...held].sort())).toEqual(new Map([...afresh].sort()))
@@ -203,7 +206,7 @@ describe('topics', () => {
   it('are cut like one', () => {
     const { store, world } = begin(program, people(120), setting)
     const mix = mixed(200, 120, 17).map((p, i) => i % 5 === 0 ? give(`p${i % 120}`, `p${i * 7 % 120}`, i) : p)
-    const all = facts([...mix.slice(0, 90), bad('judge', 'trap', 0, 'p3'), ...mix.slice(90)])
+    const all = facts([...mix.slice(0, 90), bad('late', 'trap', 0, 'p3'), ...mix.slice(90)])
     const whole = recorded(inCuts(program, store.copy(), world, all, [], setting))
     for (const cuts of [all.map(() => 1), [3, 50, 1], [120]]) expect(recorded(inCuts(program, store.copy(), world, all, cuts, { ...setting, fresh: true }))).toEqual(whole)
   })
@@ -244,11 +247,11 @@ describe('topics', () => {
     expect(result.outcomes.map(o => o.code)).toEqual(['accepted', 'accepted', 'accepted', 'not_named'])
   })
 
-  it('change only as the facts said', () => {
+  it('are asked about and written only as the fact said, and with values that a tree has', () => {
     const { store, world } = begin(program, people(20))
-    for (const what of ['root', 'adds']) {
-      const result = run(program, world, facts([bad('done', what, 0, 'p1')]), store)
-      expect([result.outcomes[0]!.code, rootsOf(result.world)]).toEqual([WORK_LIMIT, rootsOf(world)])
+    for (const what of ['stranger', 'number', 'path', 'pointer', 'value', 'whole', 'below', 'map']) {
+      const result = run(program, world, facts([bad('late', what, 0, 'row'), get(key('row'))]), store)
+      expect([what, result.outcomes.map(o => o.code), result.outcomes[1]!.answer.length, rootsOf(result.world)]).toEqual([what, [WORK_LIMIT, 'accepted'], 0, rootsOf(world)])
     }
   })
 })
@@ -285,7 +288,7 @@ describe('what is only added', () => {
       program.forget()
       expect(merged(parts)).toBe(rootsOf(whole.world))
     }
-    expect(program.merge(setting, topicOf(setting, world, 't9'), [], store)).toEqual({ state: world.get('t9'), nodes: [], waiting: [] })
+    expect(program.merge(setting, topicOf(setting, world, 't9'), [], store)).toEqual({ state: world.get('t9'), nodes: [] })
   })
 
   it('is seen by a fact after it in the same call', () => {
@@ -307,6 +310,116 @@ describe('what is only added', () => {
     const apart = run(program, gone, all, store, { ...setting, unseen: true })
     expect(program.merge(setting, topicOf(setting, gone, 't9'), apart.adds.flat().map(a => a.add), store).state!.root).toEqual(whole.world.get('t9')!.root)
   })
+})
+
+describe('an amount that has to fit', () => {
+  it('goes up to 256 bits, and is refused past that and below zero', () => {
+    const { store, world } = begin(program, people(3)), largest = (1n << 256n) - 1n
+    const all = facts([cap('till', largest, largest - 5n), cap('till', largest, 6), cap('till', largest, 6, true), cap('till', largest, 5), cap('till', largest, 1), cap('new', largest, largest + 1n, true), cap('new', largest, -1, true)])
+    const whole = run(program, world, all, store)
+    expect(whole.outcomes.map(o => o.code)).toEqual(['accepted', 'full', WORK_LIMIT, 'accepted', 'full', WORK_LIMIT, WORK_LIMIT])
+    expect(read(program, settle(program, world, all, store).world, 'till', store)).toEqual(encodeCanonicalCbor(largest))
+    expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
+  })
+  it('is added while there is room, whoever else adds to the same', () => {
+    const { store, world } = begin(program, people(3))
+    const all = facts([cap('till', 10, 6), cap('till', 10, 5), cap('till', 10, 4), cap('till', 10, 1), get(key('till')), set(key('till'), key('text')), cap('till', 10, 1)])
+    const whole = run(program, world, all, store)
+    expect(whole.outcomes.map(o => o.code)).toEqual(['accepted', 'full', 'accepted', 'full', 'accepted', 'accepted', 'full'])
+    expect(whole.outcomes[4]!.answer).toEqual(amount(10))
+    expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
+  })
+})
+
+describe('an amount and a row', () => {
+  const setting = over(8)
+  const cold = (world: World, all: readonly BatchFact[], store: Store, options: Setting = PUBLIC) => recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...options, fresh: true }))
+
+  it('of the same name are two, and neither can stand in the place of the other: in both orders, across topics', () => {
+    const { store, world } = begin(program, people(200), setting)
+    const text = fact(1, set(key('note'), key('text'))), topic = program.bound(setting, [text])[0]!.uses[0]!.name
+    // Somebody who has nothing in the topic of the note
+    const payer = peopleOf(topic === 't1' ? 't2' : 't1', setting, 1)[0]!, paid = [fact(2, give(payer, 'note', 3)), fact(3, give(payer, 'note', 4))]
+    const only = settle(program, world, paid, store, setting)
+    const orders = [[text, ...paid], [...paid, text], [paid[0]!, text, paid[1]!]].map(all => {
+      const whole = settle(program, world, all, store, setting)
+      expect(whole.outcomes.map(o => o.code)).toEqual(all.map(() => 'accepted'))
+      expect(cold(world, all, store, setting)).toEqual(recorded(whole))
+      return whole
+    })
+    expect(new Set(orders.map(o => rootsOf(o.world))).size).toBe(1)
+    expect(read(program, orders[0]!.world, 'note', store, setting)).toEqual(amount(7))
+    // The text is there besides
+    expect(rootsOf(orders[0]!.world)).not.toBe(rootsOf(only.world))
+    // Nor does it matter when it is put in, by a device that didn't look at that topic
+    const apart = run(program, world, paid, store, { ...setting, unseen: true })
+    const later = settle(program, world, [text], store, setting).world, adds = apart.adds.flat().map(a => a.add)
+    for (const some of [adds, adds.toReversed()]) {
+      program.forget()
+      expect(program.merge(setting, topicOf(setting, later, topic), some, store).state!.root).toEqual(orders[0]!.world.get(topic)!.root)
+    }
+  })
+
+  it('are told apart by their names: whatever takes one for the other is refused, whatever stands there', () => {
+    const { store, world } = begin(program, people(20))
+    const kinds = ['plain', 'text', 'negative', 'offered', 'undeclared', 'unread', 'dropped', 'since', 'table', 'tableset', 'tableget', 'topicget', 'alone', 'beyond', 'within']
+    const after = settle(program, world, facts([set(key('x'), key('text')), set(key('row'), key('text'))]), store).world
+    for (const start of [world, after]) for (const what of kinds) {
+      const all = facts([bad('late', what, 0, 'row'), get(key('p1'))]), whole = run(program, start, all, store, { ...PUBLIC, trace: 'evidence' })
+      expect([what, whole.outcomes.map(o => o.code), rootsOf(whole.world)]).toEqual([what, [WORK_LIMIT, 'accepted'], rootsOf(start)])
+      expect(whole.outcomes[1]!.answer).toEqual(amount(1_000))
+      expect(cold(start, all, store)).toEqual(recorded(whole))
+      const root = start.get('t0')!.root, evidence = whole.traces![0]!.witness ?? encodeCanonicalCbor([])
+      expect(program.judge(PUBLIC, { fact: all[0]!, topics: [{ name: 't0', root }], evidence }, store)).toEqual({ says: 'outcome', ...whole.outcomes[0]!, roots: [root] })
+    }
+  })
+
+  it('an amount goes only with a look at all that was added before, and what is added after makes it anew', () => {
+    const { store, world } = begin(program, people(5))
+    const all = facts([give('p1', 'till', 3), del(key('till')), give('p1', 'till', 4), get(key('till')), set(key('till'), amount(9)), give('p1', 'till', 1), get(key('till')), get(key('p1'))])
+    const whole = run(program, world, all, store)
+    expect(whole.outcomes.map(o => o.code)).toEqual(all.map(() => 'accepted'))
+    expect([3, 6, 7].map(i => whole.outcomes[i]!.answer)).toEqual([amount(4), amount(10), amount(992)])
+    expect(cold(world, all, store)).toEqual(recorded(whole))
+  })
+
+  it('has no largest amount in a topic that is only added to, and is exact there', () => {
+    const { store, world } = begin(program, people(3)), largest = (1n << 256n) - 1n
+    const made = program.merge(PUBLIC, T0(world), [added('till', largest), added('till', largest)], store)
+    store.keep(made.nodes, [made.state!.top.hash])
+    const after: World = new Map([['t0', made.state!]])
+    expect(read(program, after, 'till', store)).toEqual(encodeCanonicalCbor(2n * largest))
+    expect(run(program, after, facts([cap('till', largest, 1), cap('till', largest, 0, true), give('p1', 'till', 1), del(key('till'))]), store).outcomes.map(o => o.code)).toEqual(['full', 'full', WORK_LIMIT, 'accepted'])
+  })
+
+  it('rows that are offered come to the same in any order, beside an amount of that name', () => {
+    const { store, world } = begin(program, people(200), setting)
+    const all = [offer('till', 'a'), offer('till', 'c'), offer('till', 'b')].map((payload, i) => fact(i, payload)), paid = settle(program, world, [fact(9, give('p1', 'till', 5))], store, setting).world
+    const ends = [all, all.toReversed()].map(facts => settle(program, paid, facts, store, setting).world)
+    expect(rootsOf(ends[0]!)).toBe(rootsOf(ends[1]!))
+    expect(rootsOf(ends[0]!)).toBe(rootsOf(settle(program, paid, [fact(1, offer('till', 'c'))], store, setting).world))
+    expect(read(program, ends[0]!, 'till', store, setting)).toEqual(amount(5))
+    const adds = run(program, paid, all, store, { ...setting, unseen: true }), topic = adds.names[0]!
+    expect(program.merge(setting, topicOf(setting, paid, topic), adds.adds.flat().map(a => a.add).toReversed(), store).state!.root).toEqual(ends[0]!.get(topic)!.root)
+  })
+})
+
+it('gives back the memory of its trees once nobody has it any more', async () => {
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc') as () => void, close = vi.spyOn(TopicMemory.prototype, 'close')
+  try {
+    // In a function of its own, so that nothing here still names the program
+    await (async () => {
+      const dropped = await load(WASM), { store, world } = begin(dropped, people(3))
+      expect(run(dropped, world, facts([get(key('p1'))]), store).outcomes[0]!.code).toBe('accepted')
+    })()
+    const before = close.mock.calls.length
+    for (let i = 0; i < 100 && close.mock.calls.length === before; i++) {
+      gc()
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(close.mock.calls.length).toBeGreaterThan(before)
+  } finally { close.mockRestore() }
 })
 
 describe('an entry of its own', () => {
@@ -334,12 +447,12 @@ const OLD = { module: '22'.repeat(32), config: key('old') }
 describe('following another program', () => {
   const from = (byte: string): typeof OLD => ({ ...OLD, module: byte.repeat(32) })
   /** Every step of one topic. */
-  function convert(world: World, store: Store, options: { readonly fresh?: boolean; readonly before?: typeof OLD; readonly setting?: Setting; readonly name?: string } = {}): (BatchAdopted | BatchRefused)[] {
-    const { fresh, before = OLD, setting = PUBLIC, name = 't0' } = options
+  function convert(world: World, store: Store, options: { readonly fresh?: boolean; readonly before?: typeof OLD; readonly setting?: Setting; readonly name?: string; readonly by?: BatchProgram } = {}): (BatchAdopted | BatchRefused)[] {
+    const { fresh, before = OLD, setting = PUBLIC, name = 't0', by = program } = options
     const steps: (BatchAdopted | BatchRefused)[] = []
     for (let so: BatchAdopted | undefined; ;) {
-      if (fresh === true) program.forget()
-      const next = program.adopt(setting, before, topicOf(setting, world, name), store, so)
+      if (fresh === true) by.forget()
+      const next = by.adopt(setting, before, topicOf(setting, world, name), store, so)
       steps.push(next)
       if ('refused' in next) return steps
       store.keep(next.nodes, next.state === null ? [] : [next.state.top.hash])
@@ -350,38 +463,87 @@ describe('following another program', () => {
   const last = (steps: readonly (BatchAdopted | BatchRefused)[]): BatchState => taken(steps.at(-1)!).state!
 
   it('says how, and whether it takes the config', () => {
-    expect(program.follows(PUBLIC, from('11'))).toBe('same')
-    expect(program.follows(PUBLIC, OLD)).toBe('converts')
-    expect(program.follows(PUBLIC, from('33'))).toEqual({ refused: 'module' })
-    expect(program.follows(PUBLIC, { module: MODULE, config: key('before') })).toBe('same')
-    for (const module of ['11', '22']) expect(program.follows({ ...PUBLIC, config: key('?') }, from(module))).toEqual({ refused: PROGRAM_FAILED })
+    const tables = ['money']
+    expect(program.follows(PUBLIC, from('11'), tables)).toBe('same')
+    expect(program.follows(PUBLIC, OLD, tables)).toBe('converts')
+    expect(program.follows(PUBLIC, from('33'), tables)).toEqual({ refused: 'module' })
+    expect(program.follows(PUBLIC, { module: MODULE, config: key('before') }, tables)).toBe('same')
+    for (const module of ['11', '22']) expect(program.follows({ ...PUBLIC, config: key('?') }, from(module), tables)).toEqual({ refused: PROGRAM_FAILED })
+  })
+
+  describe('with amounts', () => {
+    const paid = (...more: (readonly [string, number])[]): Uint8Array => genesis([...Array.from({ length: 150 }, (_, i) => [key(`p${i}`), amount(1_000)] as const), ...Array.from({ length: 70 }, (_, i) => [key(`n${i}`), key('row')] as const), ...more.map(([name, n]) => [key(name), amount(n)] as const)])
+
+    it('is refused if it has a table less and does not say that it moves it', async () => {
+      const [forgets, moves] = await Promise.all([load(withTables(WASM, 'funds'), {}, 'c2'.repeat(32)), load(withTables(WASM, 'funds', 'money'), {}, 'c3'.repeat(32))])
+      for (const module of ['11', '22']) expect(forgets.follows(PUBLIC, from(module), ['money'])).toEqual({ refused: 'amounts' })
+      expect(moves.follows(PUBLIC, OLD, ['money'])).toBe('converts')
+      // As its states are it moves nothing
+      expect(moves.follows(PUBLIC, from('11'), ['money'])).toEqual({ refused: 'amounts' })
+      expect(moves.follows(PUBLIC, OLD, ['money', 'fees'])).toEqual({ refused: 'amounts' })
+      expect(program.follows(PUBLIC, OLD, [])).toBe('converts')
+    })
+
+    it('keeps them, renames their table and adds up several, and nothing is lost', async () => {
+      const { store, world } = begin(program, paid(['+p1', 7], ['+new', 5])), moves = await load(withTables(WASM, 'funds', 'money'), {}, 'c3'.repeat(32))
+      const kept: World = new Map([['t0', last(convert(world, store))]])
+      expect(['p1', '+p1', '+new', 'new'].map(name => read(program, kept, name, store))).toEqual([amount(1_000), amount(7), amount(5), new Uint8Array(0)])
+      const steps = convert(world, store, { by: moves }), moved: World = new Map([['t0', last(steps)]])
+      expect(steps.length).toBeGreaterThan(3)
+      expect(['p1', 'p2', '+p1', '+new', 'new'].map(name => read(moves, moved, name, store))).toEqual([amount(1_007), amount(1_000), new Uint8Array(0), new Uint8Array(0), amount(5)])
+      // Nobody finds anything in the old table, which is gone
+      expect(read(program, moved, 'p1', store)).toEqual(new Uint8Array(0))
+      expect(rootsOf(new Map([['t0', last(convert(world, store.copy(), { by: moves, fresh: true }))]]))).toBe(rootsOf(moved))
+      // A judge sees that each step ended so
+      const root = one(world).root, T = T0(world)
+      for (let so: BatchAdopted | undefined; ;) {
+        const next = taken(moves.adopt(PUBLIC, OLD, T, store, so, 'evidence'))
+        store.keep(next.nodes, [next.state!.top.hash])
+        const step = { topics: [{ name: 't0', root }], before: OLD, evidence: next.trace!.witness!, ...(so === undefined ? {} : { so: { root: so.state!.root, ...so.next! } }) }
+        expect(moves.judge(PUBLIC, step, store)).toMatchObject({ says: 'outcome', code: 'accepted', roots: [next.state!.root] })
+        if (next.next === undefined) break
+        so = next
+      }
+    })
+
+    it('is refused if it forgets one, or makes something else of one', async () => {
+      const moves = await load(withTables(WASM, 'funds', 'money'), {}, 'c3'.repeat(32)), forgotten = begin(program, paid(['left', 3]))
+      const steps = convert(forgotten.world, forgotten.store, { by: moves })
+      expect(steps.length).toBeGreaterThan(3)
+      expect(steps.at(-1)).toEqual({ refused: PROGRAM_FAILED })
+      for (const what of ['mint', 'melt']) {
+        const { store, world } = begin(program, genesis([[key(what), key('row')], [key('p1'), amount(5)]]))
+        expect([what, convert(world, store).at(-1)]).toEqual([what, { refused: PROGRAM_FAILED }])
+      }
+    })
   })
 
   it('begins with a topic for each of many accounts, as far as they fit into its memory at once', async () => {
     const roomy = await load(WASM, { memoryBytes: 128 * 1024 * 1024 })
     expect(begin(roomy, people(40_000), over(100_000)).world.size).toBeGreaterThan(30_000)
-    expect(thrown(() => begin(program, people(40_000), over(100_000)))).toMatchObject({ code: 'BATCH_PROGRAM', fault: 'trap' })
+    const narrow = await load(WASM, { memoryBytes: 4 * 1024 * 1024 })
+    expect(thrown(() => begin(narrow, people(40_000), over(100_000)))).toMatchObject({ code: 'BATCH_PROGRAM', fault: 'trap' })
   }, 60_000)
 
   it('goes through a topic as large as anybody can make it, a step at a time', () => {
-    const { store, world } = begin(program, people(5_000))
+    const { store, world } = begin(program, rows(5_000))
     resetBatchCounters()
     const steps = convert(world, store)
     expect(steps.length).toBeGreaterThan(50)
     expect(batchCounters.memoryBytes).toBeLessThan(LIMITS.memoryBytes)
     const after: World = new Map([['t0', last(steps)]])
-    const old = new Uint8Array([...amount(1_000), ...key('old')])
-    for (const name of ['p0', 'p77', 'p4999']) expect(read(program, after, name, store)).toEqual(old)
-    let rows = 0
+    const old = key('rowold')
+    for (const name of ['n0', 'n77', 'n4999']) expect(read(program, after, name, store)).toEqual(old)
+    let count = 0
     program.changes(PUBLIC, null, T0(after), 'fixture/rows/1', store, part => {
       for (const row of part.rows) expect(row.value).toEqual(old)
-      rows += part.rows.length
+      count += part.rows.length
     })
-    expect(rows).toBe(5_000)
+    expect(count).toBe(5_000)
     // Again, on fresh instances, as on a device that was closed between any two steps
     expect(bytesToHex(last(convert(world, store.copy(), { fresh: true })).root)).toBe(bytesToHex(last(steps).root))
     // The state before is as it was
-    expect(read(program, world, 'p1', store)).toEqual(amount(1_000))
+    expect(read(program, world, 'n1', store)).toEqual(key('row'))
   }, 60_000)
 
   it('is the same made in advance or at the last moment, and private', () => {
@@ -399,10 +561,10 @@ describe('following another program', () => {
   })
 
   it('is refused by the program, or when that fails by itself, after any number of steps', () => {
-    const { store, world } = begin(program, people(400))
+    const { store, world } = begin(program, rows(400))
     expect(convert(world, store, { before: from('33') })).toEqual([{ refused: 'unknown' }])
-    // It traps, does not end, answers nonsense, fills its memory, or asks for one node for ever
-    for (const how of ['44', '45', '46', '47', '48']) {
+    // It traps, does not end, answers nonsense or fills its memory
+    for (const how of ['44', '45', '46', '47']) {
       const steps = convert(world, store, { before: from(how) })
       expect([how, steps.length, steps.at(-1)]).toEqual([how, 2, { refused: PROGRAM_FAILED }])
     }
@@ -415,7 +577,7 @@ describe('following another program', () => {
 
   it('can be shown to a judge, a step at a time', () => {
     for (const setting of [over(2), privately(over(2), [1])]) {
-      const { store, world } = begin(program, people(300), setting)
+      const { store, world } = begin(program, rows(300), setting)
       const root = world.get('t1')!.root
       const topic = topicOf(setting, world, 't1')
       let steps = 0
@@ -429,8 +591,17 @@ describe('following another program', () => {
         }
         const verdict = { says: 'outcome', code: 'accepted', stage: 'adopt', fuel: 0, answer: new Uint8Array(0), roots: [next.state!.root], ...(next.next === undefined ? {} : { next: next.next }) }
         expect(program.judge(setting, step, store)).toEqual(verdict)
-        expect(program.judge(setting, { ...step, evidence: encodeCanonicalCbor([]) }, store)).toEqual({ says: 'short' })
-        expect(program.judge(setting, { ...step, before: from('33') }, store)).toEqual({ says: 'none' })
+        expect(program.judge(setting, { ...step, evidence: encodeCanonicalCbor([]) }, store)).toEqual({ says: 'none' })
+        // Without the names of the rows
+        const untold = (decodeCanonicalCbor(witness!, DEFAULT_DECODE_LIMITS) as CborValue[][]).map(([tree]) => [tree!, []])
+        expect(program.judge(setting, { ...step, evidence: encodeCanonicalCbor(untold) }, store)).toEqual({ says: 'short' })
+        // With all but one: the list can't be shown without it, and is never one that has a row less
+        const short = (decodeCanonicalCbor(witness!, DEFAULT_DECODE_LIMITS) as CborValue[][]).map(([tree, told]) => [tree!, (told as Uint8Array[]).map(value => {
+          const names = decodeCanonicalCbor(value, DEFAULT_DECODE_LIMITS)
+          return names instanceof Map ? encodeCanonicalCbor(new Map([...names].filter((_, i) => i !== names.size >> 1))) : value
+        })])
+        expect(program.judge(setting, { ...step, evidence: encodeCanonicalCbor(short) }, store)).toEqual({ says: 'short' })
+        expect(program.judge(setting, { ...step, before: from('33') }, store)).toMatchObject({ says: 'outcome', code: 'unknown' })
         expect(program.judge(setting, { ...step, topics: [] }, store)).toEqual({ says: 'none' })
         if (so !== undefined) expect(program.judge(setting, { ...step, before: from('44') }, store)).toMatchObject({ says: 'outcome', code: PROGRAM_FAILED })
         if (next.next === undefined) break
@@ -441,7 +612,7 @@ describe('following another program', () => {
   })
 
   it('is no refusal where this device fails or lacks something', () => {
-    const { store, world } = begin(program, people(400))
+    const { store, world } = begin(program, rows(400))
     const failing = new HostFaultError('storage')
     program.forget()
     expect(thrown(() => program.adopt(PUBLIC, OLD, T0(world), { node: () => { throw failing } }))).toBe(failing)
@@ -504,7 +675,7 @@ describe('how facts are cut into batches', () => {
   it('says the states after each fact, which are those of a run that ends there', () => {
     for (const context of [PUBLIC, over(5)]) {
       const { store, world } = begin(program, people(60), context)
-      const all = facts([...mixed(25, 60, 5), bad('judge', 'trap'), give('p1', 'p2', 4), ...mixed(10, 60, 6)])
+      const all = facts([...mixed(25, 60, 5), bad('run', 'trap'), give('p1', 'p2', 4), ...mixed(10, 60, 6)])
       const whole = run(program, world, all, store, { ...context, each: true })
       expect(whole.each).toHaveLength(all.length)
       // An amount that is only added comes with the last states and in `adds`, so nothing may hide it here
@@ -523,9 +694,8 @@ describe('how facts are cut into batches', () => {
   })
 
   it('leaves out of the new nodes what no state needs', () => {
-    // Every fact that has to run alone ends a batch, and so makes a state between
     const { store, world } = begin(program, people(300))
-    const all = facts(Array.from({ length: 12 }, (_, i) => i % 3 === 1 ? bad('judge', 'trap') : pay('p1', 'p2', i + 1)))
+    const all = facts(Array.from({ length: 12 }, (_, i) => i % 3 === 1 ? bad('run', 'trap') : pay('p1', 'p2', i + 1)))
     const result = settle(program, world, all, store)
     const needed = new Set(store.under(...topsOf(result.world)))
     expect(result.nodes.every(n => needed.has(n.prepared.hash))).toBe(true)
@@ -545,18 +715,6 @@ describe('how facts are cut into batches', () => {
     expect(recorded(run(program, world, all, store))).toEqual(recorded(inCuts(program, store.copy(), world, all, [700, 1, 2_500], { ...PUBLIC, fresh: true })))
   }, 60_000)
 
-  it('stands crowded places, where rows share all but the last bits', () => {
-    const context: BatchContext = { ...PUBLIC, config: config({ chosen: true }) }
-    // Keys that are their own places: 40 that agree in the first 248 bits, and one beside each level
-    const crowd = Array.from({ length: 40 }, (_, i) => { const k = new Uint8Array(32); k[31] = i; return k })
-    const beside = Array.from({ length: 62 }, (_, i) => { const k = new Uint8Array(32); k[i >> 1] = i % 2 === 0 ? 0x10 : 0x01; return k })
-    const { store, world } = begin(program, genesis([...crowd, ...beside].map(k => [k, amount(1)] as const)), context)
-    expect(store.under(...topsOf(world)).length).toBeGreaterThan(62)
-    const all = facts([...crowd.slice(0, 30).map(del), set(crowd[0]!, key('back')), get(crowd[0]!), ...beside.map(del)])
-    const whole = recorded(inCuts(program, store.copy(), world, all, [], context))
-    expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...context, fresh: true }))).toEqual(whole)
-    expect(whole.outcomes.filter(o => o.startsWith('accepted'))).toHaveLength(all.length)
-  })
 })
 
 describe('the time that counts', () => {
@@ -612,9 +770,9 @@ describe('missing content', () => {
 
   it('is named wherever it is, and never an outcome', () => {
     for (const context of [PUBLIC, over(3)]) {
-      const { store, world } = begin(program, people(400), context)
+      const { store, world } = begin(program, people(5_000), context)
       const setup = settle(program, world, facts(Array.from({ length: 5 }, (_, i) => set(key(`note${i}`), key(`p${300 + i}`))), 1_000), store, context).world
-      const all = facts([...mixed(20, 60, 9), ...Array.from({ length: 5 }, (_, i) => chase(key(`note${i}`)))])
+      const all = facts([...mixed(20, 5_000, 9), ...Array.from({ length: 5 }, (_, i) => chase(key(`note${i}`)))])
       const whole = recorded(inCuts(program, store.copy(), setup, all, [], context))
       let named = 0
       for (const hash of store.under(...topsOf(setup))) {
@@ -629,7 +787,7 @@ describe('missing content', () => {
     }
   })
 
-  it('is asked for level by level, and what is finished is kept', () => {
+  it('is asked for by all facts of a batch at once, and what is finished is kept', () => {
     const { store, world } = begin(program, people(3_000))
     const notes = Array.from({ length: 40 }, (_, i) => i)
     const setup = settle(program, world, facts(notes.map(i => set(key(`note${i}`), key(`p${i * 70}`))), 1_000), store).world
@@ -639,9 +797,8 @@ describe('missing content', () => {
     program.forget()
     const result = finish(store, setup, all)
     expect({ roots: result.roots, outcomes: result.outcomes }).toEqual(whole)
-    // The rows that are named come at once, those they lead to one after another
-    expect(result.rounds).toBeLessThan(4 + 3 * notes.length)
-    expect(result.interrupted).toBeGreaterThan(5)
+    // The rows that are named come at once, and those they lead to: a round for each level
+    expect(result.rounds).toBeLessThan(12)
   })
 
   it('stops the other calls too', () => {
@@ -652,7 +809,102 @@ describe('missing content', () => {
     expect(thrown(() => read(program, world, 'p1', store))).toMatchObject(missing)
     expect(thrown(() => program.adopt(PUBLIC, OLD, T0(world), store))).toMatchObject(missing)
     expect(thrown(() => program.changes(PUBLIC, null, T0(world), 'fixture/rows/1', store, () => {}))).toMatchObject(missing)
-    expect(thrown(() => program.merge(PUBLIC, T0(world), [encodeCanonicalCbor([key('p1'), 1n])], store))).toMatchObject(missing)
+    expect(thrown(() => program.merge(PUBLIC, T0(world), [added('p1', 1)], store))).toMatchObject(missing)
+  })
+})
+
+describe('a device that has seen the state and one that has not', () => {
+  /** One fact on a device that has nothing in memory and fetches one part after the other. */
+  function cold(store: Store, world: World, one: BatchFact, setting: Setting): { outcomes: string[]; roots: string; lacked: number } {
+    const all = store.under(...topsOf(world)), some = store.copy()
+    for (const hash of all) some.away.add(hash)
+    program.forget()
+    for (let lacked = 0; ; lacked++) {
+      try { return { ...recorded(run(program, world, [one], some, setting)), lacked } } catch (error) {
+        if (!(error instanceof MissingContentNodesError)) throw error
+        for (const hash of error.nodes) expect(some.away.delete(hash)).toBe(true)
+        // Closed and opened again in between
+        if (lacked % 2 === 1) program.forget()
+      }
+    }
+  }
+  it('come to the same answers, refusals and fuel', () => {
+    for (const setting of [PUBLIC, over(3), privately(over(3), [1, 2])]) {
+      const { store, world: start } = begin(program, people(400), setting)
+      const world = settle(program, start, facts([set(key('note'), key('p7')), put('n', 'x'), set(key('row'), new Uint8Array(20_000).fill(7))], 900), store, setting).world
+      const payloads = [
+        pay('p1', 'p2', 5), pay('p3', 'p4', 5_000), pay('nobody', 'p4', 5), give('p5', 'p6', 5), chase(key('note')), get(key('row')), get(key('nobody')), del(key('p9')), del(key('nobody')), empty,
+        many('p', 50), cap('p1', 1_000, 1), cap('p1', 1_001, 1), spin(1_000, 100, 'p1'), keep(0, 'p1'), keep(2, 'p1'), bad('late', 'trap', 0, 'p1'), bad('late', 'spin', 0, 'p1'),
+      ]
+      let lacked = 0
+      for (const one of facts(payloads)) {
+        run(program, world, [one], store, setting)
+        const warm = recorded(run(program, world, [one], store, setting)), { lacked: n, ...then } = cold(store, world, one, setting)
+        expect(then).toEqual(warm)
+        lacked += n
+      }
+      expect(lacked).toBeGreaterThan(payloads.length)
+    }
+  })
+
+  it('need exactly the same fuel, and with one instruction less both refuse', async () => {
+    const { store, world } = begin(program, people(400)), limited = facts([spin(1_000_000, 50, 'p7')])
+    const codeAt = async (maxGuard: number, fresh: boolean): Promise<string> => {
+      const small = await load(WASM, { maxGuard })
+      if (!fresh) read(small, world, 'p7', store)
+      return recorded(run(small, world, limited, store)).outcomes[0]!.split('@')[0]!
+    }
+    const { fuel } = run(program, world, limited, store).outcomes[0]!
+    let [no, yes] = [(fuel - 1) * 10_000, fuel * 10_000]
+    while (yes - no > 1) { const middle = (no + yes) >> 1; if (await codeAt(middle, false) === 'accepted') yes = middle; else no = middle }
+    for (const fresh of [true, false]) expect([await codeAt(yes, fresh), await codeAt(yes - 1, fresh)]).toEqual(['accepted', WORK_LIMIT])
+    // Refused, it has taken all that it might
+    const refused = run(await load(WASM, { maxGuard: yes - 1 }), world, limited, store)
+    expect([refused.outcomes[0]!.fuel, rootsOf(refused.world)]).toEqual([1_000_000, rootsOf(world)])
+  })
+})
+
+it('fetches the ways to all that it said it will ask for side by side, and nothing beside them', () => {
+  const setting = over(4), { store, world } = begin(program, people(8_000), setting), [from, to] = [peopleOf('t1', setting, 1)[0]!, peopleOf('t2', setting, 1)[0]!]
+  /** How often a device that has nothing has to ask, and for how many nodes in all. */
+  const cold = (payload: Uint8Array): { readonly rounds: number; readonly nodes: number } => {
+    const some = store.copy()
+    for (const hash of store.nodes.keys()) some.away.add(hash)
+    program.forget()
+    for (let rounds = 0, nodes = 0; ; rounds++) {
+      try { run(program, world, [fact(1, payload)], some, { ...setting, each: true }); return { rounds, nodes } } catch (error) {
+        if (!(error instanceof MissingContentNodesError)) throw error
+        for (const hash of new Set(error.nodes)) { expect(some.away.delete(hash)).toBe(true); nodes++ }
+      }
+    }
+  }
+  const [one, other, both] = [get(key(from)), get(key(to)), pay(from, to, 3)].map(cold)
+  expect(one!.rounds).toBeGreaterThan(1)
+  expect(both!.rounds).toBe(Math.max(one!.rounds, other!.rounds))
+  // Each of the two rows it adds may lie elsewhere than the one it reads
+  expect(both!.nodes).toBeLessThanOrEqual(one!.nodes + other!.nodes + 2 * one!.rounds)
+})
+
+describe('a branch', () => {
+  it('and going back to an older state leave no trace in what comes after', () => {
+    for (const setting of [PUBLIC, privately(PUBLIC, [1])]) {
+      const { store, world } = begin(program, people(400), setting)
+      const [first, left, right] = [facts(mixed(40, 400, 51)), facts([...mixed(40, 400, 52), empty], 100), facts([...mixed(40, 400, 53), put('n', 'x')], 200)]
+      const base = settle(program, world, first, store, setting).world
+      const alone = [left, right].map(all => {
+        program.forget()
+        return recorded(run(program, base, all, store, setting))
+      })
+      program.forget()
+      for (let round = 0; round < 3; round++) {
+        for (const [i, all] of [left, right].entries()) {
+          // The nodes too: `keep` fails if one leads to something that only the other branch has
+          const mine = store.copy()
+          expect(recorded(settle(program, base, all, mine, setting))).toEqual(alone[i])
+          expect(recorded(settle(program, world, first, mine, setting)).roots).toBe(rootsOf(base))
+        }
+      }
+    }
   })
 })
 
@@ -679,7 +931,7 @@ describe('a node that is another', () => {
     }
     for (const [is, was] of [[some, other], [other, some]] as const) {
       // Each now stands under the name of the other
-      const [name] = [...bad.names].filter(n => n.startsWith(was!))
+      const [name] = [...bad.names].filter(n => n.includes(was!))
       bad.names.add(name!.replace(was!, is!))
     }
     const wrong: World = new Map([['t0', { root: one(world).root, top: top(one(world).top) }]])
@@ -716,6 +968,7 @@ describe('a node that is another', () => {
     ]
     for (const [bytes, links] of cases) {
       expect(decodeStateNode({ bytes, links })).toBeNull()
+      program.forget()
       expect(thrown(() => read(program, world, 'p1', { node: () => ({ bytes, links }) }))).toMatchObject({ code: 'BATCH_NODE_WRONG', digest: bytesToHex(one(world).root), parent: null })
     }
     const links = ['cc', 'aa', 'cc', 'bb'].map((b, i) => ({ hash: b.repeat(32), level: i, near: 0x1234 + i }))
@@ -736,6 +989,7 @@ describe('a node that is another', () => {
 describe('a content that a row names', () => {
   const content = (n: number): string => bytesToHex(id(6, n))
   const naming = (hash: string): Uint8Array => new Uint8Array([0xc0, ...hexToBytes(hash)])
+  const named = (hash: string): Uint8Array => key(`cas:sha256-${hash}`)
   /** The contents of every node of a state. */
   const all = (store: Store, world: World): string[] => store.under(...topsOf(world)).flatMap(h => store.nodes.has(h) ? decodeStateNode(store.nodes.get(h)!)?.content ?? [] : [])
 
@@ -746,7 +1000,7 @@ describe('a content that a row names', () => {
     const first = settle(program, world, facts(Array.from({ length: 41 }, (_, i) => set(key(`c${i}`), naming(content(i % 40))))), store)
     expect(new Set(all(store, first.world))).toEqual(new Set(Array.from({ length: 40 }, (_, i) => content(i))))
     program.forget()
-    expect(read(program, first.world, 'c7', store)).toEqual(naming(content(7)))
+    expect(read(program, first.world, 'c7', store)).toEqual(named(content(7)))
     const second = settle(program, first.world, facts(Array.from({ length: 40 }, (_, i) => del(key(`c${i}`))), 100), store)
     expect(all(store, second.world)).toEqual([content(0)])
     expect(all(store, settle(program, second.world, facts([del(key('c40'))], 200), store).world)).toEqual([])
@@ -758,7 +1012,7 @@ describe('a content that a row names', () => {
     expect(bytes.length).toBeGreaterThan(0)
     const after = settle(program, world, facts(links.map((l, i) => set(key(`c${i}`), naming(l.hash)))), store)
     program.forget()
-    for (const [i, l] of links.entries()) expect(read(program, after.world, `c${i}`, store)).toEqual(naming(l.hash))
+    for (const [i, l] of links.entries()) expect(read(program, after.world, `c${i}`, store)).toEqual(named(l.hash))
     for (let i = 0; i < 200; i++) expect(read(program, after.world, `p${i}`, store)).toEqual(amount(1_000))
   })
 
@@ -796,18 +1050,28 @@ describe('an instance', () => {
     settle(program, settled.world, second, store)
   })
 
-  it('is one for each place and set of keys', () => {
+  it('is used again by whoever comes next, unless its memory has grown', () => {
     const contexts: Setting[] = [PUBLIC, privately(PUBLIC, [1]), privately(PUBLIC, [1, 2])]
     const begun = contexts.map(context => begin(program, people(40), context))
     expect(new Set(begun.map(b => rootsOf(b.world))).size).toBe(3)
+    program.forget()
     resetBatchCounters()
     for (let round = 0; round < 2; round++) {
       begun.forEach(({ store, world }, i) => { expect(read(program, world, 'p1', store, contexts[i])).toEqual(amount(1_000)) })
     }
-    expect(batchCounters.instances).toBe(6)
-    resetBatchCounters()
-    for (let i = 0; i < 5; i++) read(program, begun[0]!.world, 'p1', begun[0]!.store)
     expect(batchCounters.instances).toBe(1)
+    run(program, begun[0]!.world, facts([keep(3), pay('p1', 'p2', 1)]), begun[0]!.store)
+    expect(batchCounters.instances).toBe(2)
+  })
+
+  it('knows nothing of the calls before', () => {
+    const { store, world } = begin(program, people(40)), all = facts([keep(0, 'p1'), keep(0, 'p1'), keep(3, 'p1'), keep(0, 'p1'), keep(3, 'p1')])
+    const whole = run(program, world, all, store), calls = whole.outcomes.map(o => o.answer[0])
+    expect(calls).toEqual([1, 1, 1, 1, 1])
+    // The size of its memory too
+    expect([whole.outcomes[1]!.answer, whole.outcomes[3]!.answer, whole.outcomes[4]!.answer]).toEqual([whole.outcomes[0]!.answer, whole.outcomes[0]!.answer, whole.outcomes[2]!.answer])
+    expect(whole.outcomes.map(o => o.fuel)).toEqual([0, 0, 2, 0, 2].map(i => whole.outcomes[i]!.fuel))
+    expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
   })
 })
 
@@ -823,7 +1087,7 @@ describe('a private state', () => {
     expect(error).toBeInstanceOf(BatchFaultError)
     expect(error).toMatchObject({ reason: 'key', what: bytesToHex(one(next).root) })
     // Without any of its keys it is another state
-    expect(thrown(() => read(program, world, 'p2', store))).toMatchObject({ reason: 'key' })
+    expect(thrown(() => read(program, world, 'p2', store))).toMatchObject({ code: 'BATCH_NODE_WRONG' })
   })
 
   it('has keys of its own for each topic', () => {
@@ -841,10 +1105,8 @@ describe('a private state', () => {
 })
 
 describe('the guard', () => {
-  // 2,000 instructions a unit; `spin` takes about 1,000 for each unit of work
-  const within = spin(1_000, 1_000)
-  const alone = spin(1_000, 3_300)
-  const beyond = spin(1_000, 20_000)
+  // 10,000 instructions a unit; `spin` takes about 1,000 for each unit of work
+  const within = spin(1_000, 1_000), beyond = spin(1_000, 20_000)
 
   it('refuses one entry in the middle of a batch, and the others go on unharmed', () => {
     const { store, world } = begin(program, people(200))
@@ -853,26 +1115,16 @@ describe('the guard', () => {
     const clean = recorded(run(program, world, mix(within), store))
     const result = run(program, world, mix(beyond), store)
     expect(recorded(result).roots).toBe(clean.roots)
-    expect(result.outcomes[30]).toEqual({ code: WORK_LIMIT, stage: 'program', fuel: 1_100 + beyond.length, answer: new Uint8Array(0) })
+    expect(result.outcomes[30]).toEqual({ code: WORK_LIMIT, stage: 'program', fuel: 1_000, answer: new Uint8Array(0) })
     expect(recorded(result).outcomes.toSpliced(30, 1)).toEqual(clean.outcomes.toSpliced(30, 1))
-  })
-
-  it('gives twice as much to a fact alone, so any cut agrees on those between', () => {
-    const { store, world } = begin(program, people(50))
-    const all = facts([within, alone, beyond, pay('p1', 'p2', 3), alone, alone, beyond, beyond, pay('p2', 'p1', 9), within])
-    resetBatchCounters()
-    const whole = run(program, world, all, store)
-    expect(batchCounters).toMatchObject({ alone: 6, workLimits: 3 })
-    expect(whole.outcomes.map(o => o.code === WORK_LIMIT)).toEqual([false, false, true, false, false, false, true, true, false, false])
-    for (const cuts of [all.map(() => 1), [3, 4], [5]]) {
-      expect(recorded(inCuts(program, store.copy(), world, all, cuts, { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
-    }
   })
 
   it('counts the work of a fact and not what the batch left over', () => {
     const { store, world } = begin(program, people(20))
     const all = facts([...Array.from({ length: 50 }, () => spin(100_000, 1)), beyond])
-    expect(run(program, world, all, store).outcomes.at(-1)!.code).toBe(WORK_LIMIT)
+    const { outcomes } = run(program, world, all, store)
+    expect(outcomes.at(-1)!.code).toBe(WORK_LIMIT)
+    expect(new Set(outcomes.slice(0, -1).map(o => o.fuel)).size).toBe(1)
   })
 
   it('has a greatest value of the host', async () => {
@@ -880,119 +1132,44 @@ describe('the guard', () => {
     const { store, world } = begin(small, people(20))
     expect(run(small, world, facts([spin(1_000_000, 3_000), spin(1_000_000, 20_000)]), store).outcomes.map(o => o.code)).toEqual(['accepted', WORK_LIMIT])
   })
-
-  it('makes many bad facts dear by themselves, and not the batch again and again', () => {
-    const { store, world } = begin(program, people(50))
-    const count = (n: number): number => {
-      const all = facts(Array.from({ length: n }, (_, i) => i % 2 === 0 ? spin(1, 100_000) : pay('p1', 'p2', 1)))
-      resetBatchCounters()
-      run(program, world, all, store)
-      return batchCounters.instructions
-    }
-    count(50)
-    expect(count(400) / count(100)).toBeLessThan(5)
-  })
 })
 
 describe('a program that misbehaves', () => {
   /** The same facts with one more in the middle: what comes of it, and that nothing else changes. */
-  function among(some: Uint8Array, cold = false): string {
-    const using = program
-    const { store, world } = begin(using, people(60))
-    const others = facts(mixed(8, 60, 31))
-    const all = [...others.slice(0, 4), fact(99, some), ...others.slice(4)]
-    const clean = recorded(run(using, world, others, store))
-    const get = (cuts: number[]): string => {
-      try {
-        const result = recorded(inCuts(using, store.copy(), world, all, cuts, { ...PUBLIC, fresh: cuts.length > 0 }))
-        expect(result.roots).toBe(clean.roots)
-        expect(result.outcomes.toSpliced(4, 1)).toEqual(clean.outcomes)
-        return result.outcomes[4]!.split('@')[0]!
-      } catch (error) {
-        if (!(error instanceof BatchProgramError)) throw error
-        return `stops: ${error.fault}`
-      }
-    }
-    // A module that is only asked for more where a node is not there yet has to miss some
-    if (cold) using.forget()
-    const whole = get([])
-    // In company or alone, it comes to the same
-    expect(get(all.map(() => 1))).toBe(whole)
+  function among(some: Uint8Array): string {
+    const { store, world } = begin(program, people(60))
+    const others = facts(mixed(8, 60, 31)), all = [...others.slice(0, 4), fact(99, some), ...others.slice(4)]
+    const clean = recorded(run(program, world, others, store)), whole = recorded(run(program, world, all, store))
+    expect(whole.roots).toBe(clean.roots)
+    expect(whole.outcomes.toSpliced(4, 1)).toEqual(clean.outcomes)
+    expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(whole)
     // And the program is as good as new
-    expect(recorded(run(using, world, others, store))).toEqual(clean)
-    return whole
+    expect(recorded(run(program, world, others, store))).toEqual(clean)
+    return whole.outcomes[4]!.split('@')[0]!
   }
 
   const ENDLESS = ['trap', 'spin', 'deep']
-  const NO_ANSWER = ['garbage', 'unknown', 'outside', 'nothing', 'stray', 'link', 'nowhere']
 
-  it('while it judges: the fact is refused', () => {
-    for (const what of [...ENDLESS, ...NO_ANSWER, 'huge']) expect([what, among(bad('judge', what, 0, 'p1'))]).toEqual([what, WORK_LIMIT])
-    for (const what of ['memory', 'room']) expect([what, among(bad('judge', what, 100))]).toEqual([what, WORK_LIMIT])
-  })
-
-  it('while it reads: the fact is refused', () => {
-    for (const row of [undefined, 'p1']) {
-      for (const what of [...ENDLESS, 'garbage']) expect([what, among(bad('read', what, 0, row))]).toEqual([what, WORK_LIMIT])
-      expect(among(bad('read', 'memory', 100, row))).toBe(WORK_LIMIT)
+  it('with a fact: that is refused', () => {
+    for (const what of [...ENDLESS, 'garbage', 'unknown', 'outside', 'huge']) {
+      expect([what, among(bad('run', what)), among(bad('late', what, 0, 'p1'))]).toEqual([what, WORK_LIMIT, WORK_LIMIT])
     }
+    expect(among(bad('late', 'memory', 100, 'p1'))).toBe(WORK_LIMIT)
   })
 
-  it('while it says how much a fact can count: the fact is refused, and whoever orders leaves it out', () => {
-    for (const what of [...ENDLESS, 'garbage']) {
+  it('while it says what a fact may take: the fact is refused, and whoever orders leaves it out', () => {
+    // It may ask nothing there
+    for (const what of [...ENDLESS, 'garbage', 'stranger']) {
       expect(program.bound(PUBLIC, facts([pay('p1', 'p2', 1), bad('bound', what), get(key('x'))])).map(b => b === null)).toEqual([false, true, false])
       expect(among(bad('bound', what))).toBe(WORK_LIMIT)
     }
     expect(program.bound(PUBLIC, facts([bad('bound', 'memory', 100)]))).toEqual([null])
   })
 
-  it('once it has nodes: the fact is refused, whatever it does', () => {
-    for (const what of ['trap', 'deep', ...NO_ANSWER]) expect([what, among(bad('more', what, 0, 'p1'), true)]).toEqual([what, WORK_LIMIT])
-    for (const what of ['trap', 'deep', 'garbage']) expect([what, among(bad('done', what, 0, 'p1'), true)]).toEqual([what, WORK_LIMIT])
-  })
-
-  it('once it has nodes and does not end: that costs four times what a batch may take, whatever else is in it', () => {
-    const { store, world } = begin(program, people(400))
-    const others = mixed(300, 400, 35)
-    const clean = recorded(run(program, world, facts(others), store))
-    const all = [...facts(others.slice(0, 150)), fact(999, bad('done', 'spin', 0, 'p399')), ...facts(others).slice(150)]
-    resetBatchCounters()
-    const result = run(program, world, all, store)
-    expect(result.outcomes[150]!.code).toBe(WORK_LIMIT)
-    expect(recorded(result).roots).toBe(clean.roots)
-    expect(batchCounters.instructions).toBeLessThan(4.5 * 2 ** 32)
-  }, 120_000)
-
-  it('fails only where it is handed nodes: devices may differ, and all come to the same once each fact is alone', () => {
-    const { store, world } = begin(program, people(400))
-    const others = mixed(12, 400, 36)
-    for (const what of ['trap', 'garbage']) {
-      const all = [...facts(others.slice(0, 6)), fact(999, bad('more', what, 0, 'p399')), fact(998, pay('p399', 'p1', 7)), ...facts(others).slice(6)]
-      // One device has seen all the rows and one has not
-      program.forget()
-      run(program, world, all.toSpliced(6, 1), store)
-      const warm = run(program, world, all, store)
-      const cold = inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true })
-      expect([warm.outcomes[6]!.code, cold.outcomes[6]!.code]).toEqual(['accepted', WORK_LIMIT])
-      const alone = recorded(run(program, world, all, store, { ...PUBLIC, alone: true }))
-      expect(alone.outcomes[6]).toMatch(WORK_LIMIT)
-      program.forget()
-      expect(recorded(run(program, world, all, store, { ...PUBLIC, alone: true }))).toEqual(alone)
-      expect(recorded(inCuts(program, store.copy(), world, all, [3, 5], { ...PUBLIC, alone: true, fresh: true }))).toEqual(alone)
-    }
-    // With facts that the program is good for it changes nothing
-    const good = facts(others)
-    expect(recorded(run(program, world, good, store, { ...PUBLIC, alone: true }))).toEqual(recorded(run(program, world, good, store)))
-  })
-
-  it('counts more than it said it could: the fact is refused', () => {
-    expect(among(encodeCanonicalCbor(['over']))).toBe(WORK_LIMIT)
-  })
-
   it('comes to the same for whoever asks for more, or has less', () => {
     const setting = over(8)
     const { store, world } = begin(program, people(200), setting)
-    const all = facts(mixed(40, 200, 33).flatMap((p, i) => i % 10 === 0 ? [p, bad('done', 'trap', 0, `p${i}`), give(`p${i}`, 'p7', 1), bad('judge', 'garbage', 0, 'p3')] : [p]))
+    const all = facts(mixed(40, 200, 33).flatMap((p, i) => i % 10 === 0 ? [p, bad('late', 'trap', 0, `p${i}`), give(`p${i}`, 'p7', 1), bad('late', 'garbage', 0, 'p3')] : [p]))
     const plain = run(program, world, all, store, setting)
     expect(plain.outcomes.filter(o => o.code === WORK_LIMIT).length).toBe(8)
     const each = run(program, world, all, store, { ...setting, each: true })
@@ -1010,52 +1187,12 @@ describe('a program that misbehaves', () => {
     expect(apart.adds.map(list => list.map(a => [apart.names[a.topic], a.add]))).toEqual(plain.adds.map(list => list.map(a => [plain.names[a.topic], a.add])))
   })
 
-  it('fails when it puts in what a fact added: the fact counts, the topic stays as it was, and what was added waits', () => {
-    const setting = over(8)
-    const { store, world } = begin(program, people(200), setting)
-    const all = facts([give('p1', 'p7', 1), give('p2', 'poison', 5), pay('p3', 'p4', 1), give('p5', 'poison', 6), give('p6', 'p7', 2)])
-    const whole = run(program, world, all, store, setting)
-    expect(whole.outcomes.map(o => o.code)).toEqual(all.map(() => 'accepted'))
-    expect(whole.waiting.map(w => [w.fact, whole.names[w.topic]])).toEqual([1, 3].map(fact => [fact, program.bound(setting, facts([get(key('poison'))]))[0]!.uses[0]!.name]))
-    expect(whole.waiting.map(w => w.add)).toEqual([1, 3].map(i => whole.adds[i]![0]!.add))
-    // Cut in any way, with the states after each, and by a device that does not have the topic and puts it in later
-    for (const cuts of [[1, 1, 1, 1], [2], [3, 1]]) expect(recorded(inCuts(program, store.copy(), world, all, cuts, { ...setting, fresh: true }))).toEqual(recorded(whole))
-    expect(recorded(run(program, world, all, store, { ...setting, each: true }))).toEqual(recorded(whole))
-    const later = store.copy()
-    const apart = settle(program, world, all, later, { ...setting, unseen: true })
-    expect(apart.outcomes).toEqual(whole.outcomes)
-    expect(apart.waiting).toEqual([])
-    const after = new Map(apart.world)
-    for (const [at, state] of apart.states.entries()) {
-      if (state !== 'unseen') continue
-      const name = apart.names[at]!, added = apart.adds.flat().filter(a => a.topic === at).map(a => a.add)
-      const into = program.merge(setting, topicOf(setting, after, name), added, later)
-      expect(into.waiting.map(i => added[i])).toEqual(whole.waiting.filter(w => whole.names[w.topic] === name).map(w => w.add))
-      if (into.state !== null) after.set(name, into.state)
-    }
-    expect(rootsOf(after)).toBe(rootsOf(whole.world))
-  })
-
-  it('fills its memory: an instance starts afresh, and each fact has room', () => {
+  it('fills its memory: each fact has room', () => {
     const { store, world } = begin(program, people(50))
-    // 32 MiB in company, and each keeps 5
-    const all = facts(Array.from({ length: 40 }, (_, i) => i % 4 === 0 ? bad('judge', 'memory', 5) : pay('p1', 'p2', 1)))
+    // 32 MiB, and each takes 20
+    const all = facts(Array.from({ length: 20 }, (_, i) => i % 4 === 0 ? bad('run', 'memory', 20) : pay('p1', 'p2', 1)))
     const whole = run(program, world, all, store)
     expect(whole.outcomes.every(o => o.code === 'accepted')).toBe(true)
-    expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
-  })
-
-  it('a fact that could need more than its share is refused, and the largest that is let in finds its room', () => {
-    // 32 MiB in company: 2 for any fact, and 16 KiB for each row
-    const { store, world } = begin(program, people(5_000)), most = 1_900
-    const [fits, large] = [many('p', most), many('p', 2_000)]
-    expect(program.bound(PUBLIC, facts([fits, large])).map(b => b === null)).toEqual([false, true])
-    resetBatchCounters()
-    program.forget()
-    const all = facts([pay('p1', 'p2', 1), fits, large, pay('p1', 'p2', 1)])
-    const whole = run(program, world, all, store)
-    expect(whole.outcomes.map(o => o.code)).toEqual(['accepted', 'accepted', WORK_LIMIT, 'accepted'])
-    expect(batchCounters.memoryBytes).toBeLessThan(LIMITS.memoryBytes)
     expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
   })
 
@@ -1068,8 +1205,34 @@ describe('a program that misbehaves', () => {
     expect(recorded(inCuts(roomy, store.copy(), world, all, [1, 1, 1], { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
   }, 60_000)
 
+  /** A module by hand that says what it is, and keeps in between what `kept` does. `more`: what else it has. */
+  function byHand(kept: string, more = ''): Uint8Array {
+    const said = encodeCanonicalCbor(new Map<string, CborValue>([['kind', 'about'], ['adopts', []], ['interfaces', []]])), text = [...said].map(byte => `\\${byte.toString(16).padStart(2, '0')}`).join('')
+    const module = binaryen.parseText(`(module ${more} (memory (export "memory") 1 2) (global $calls (mut i32) (i32.const 0)) (data (i32.const 1024) "${text}")
+      (func (export "alloc") (param i32) (result i32) (i32.const 4096))
+      (func (export "call") (param i32 i32) (result i64) ${kept} (i64.or (i64.shl (i64.const 1024) (i64.const 32)) (i64.const ${said.length}))))`)
+    try { module.setFeatures(binaryen.Features.All); return module.emitBinary() } finally { module.dispose() }
+  }
+
+  it('can keep nothing for the next call: not in its memory or a global, and what we could not take back is refused', async () => {
+    const again = (kept: string): string => `(if ${kept} (then (unreachable)))`
+    for (const [i, kept] of ['', `${again('(global.get $calls)')} (global.set $calls (i32.const 1))`, `${again('(i32.load (i32.const 8))')} (i32.store (i32.const 8) (i32.const 1))`, '(drop (memory.grow (i32.const 1)))'].entries()) {
+      const one = await load(byHand(kept), {}, `${i + 4}`.repeat(64)), reasons: string[] = []
+      for (let n = 0; n < 3; n++) one.bound(PUBLIC, facts([key('x')]), reason => { reasons.push(reason) })
+      // It says each time what it is, which is no answer here. Had it kept something, it would trap
+      expect(reasons).toEqual(['message', 'message', 'message'])
+    }
+    for (const [kept, more] of [
+      ['(table.set (i32.const 0) (table.get (i32.const 0)))', '(table 1 1 funcref)'], ['(data.drop $later)', '(data $later "abc")'], ['', '(import "env" "now" (func (result i64)))'], ['', '(import "state" "get" (func (param i32) (result i32)))'],
+    ] as const) await expect(load(byHand(kept, more), {}, '08'.repeat(32)), more).rejects.toMatchObject({ code: 'BATCH_PROGRAM', fault: 'module' })
+  })
+
   it('is refused if it is no such module', async () => {
     await expect(load(new Uint8Array([1, 2, 3]), {}, '01'.repeat(32))).rejects.toMatchObject({ code: 'BATCH_PROGRAM', fault: 'module' })
+    // It imports something that is no word
+    const other = WASM.slice(), name = new TextEncoder().encode('at_most'), at = other.findIndex((_, i) => name.every((b, j) => other[i + j] === b))
+    other[at] = 0x62
+    await expect(load(other, {}, '03'.repeat(32))).rejects.toMatchObject({ code: 'BATCH_PROGRAM', fault: 'module' })
     await expect(load(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), {}, '02'.repeat(32))).rejects.toMatchObject({ code: 'BATCH_PROGRAM', fault: 'module' })
   })
 })
@@ -1079,7 +1242,7 @@ describe('a device that fails', () => {
     const { setFlagsFromString } = await import('node:v8')
     const roomy = await load(WASM, { memoryBytes: 256 * 1024 * 1024 })
     const { store, world } = begin(roomy, people(20))
-    const all = facts([pay('p1', 'p2', 1), bad('judge', 'memory', 100), bad('judge', 'room', 100), bad('read', 'memory', 100)])
+    const all = facts([pay('p1', 'p2', 1), bad('run', 'memory', 100), bad('late', 'memory', 100, 'p1')])
     expect(run(roomy, world, all, store).outcomes.map(o => o.code)).toEqual(all.map(() => 'accepted'))
     // The engine now gives no memory more than 64 MiB, whatever the module may have
     setFlagsFromString('--wasm-max-mem-pages=1024')
@@ -1099,7 +1262,7 @@ describe('a device that fails', () => {
   it('has no more stack: no outcome', () => {
     const { store, world } = begin(program, people(20))
     const attempt = (): string => {
-      const { outcomes } = run(program, world, facts([pay('p1', 'p2', 1), bad('judge', 'deep', 900)]), store)
+      const { outcomes } = run(program, world, facts([pay('p1', 'p2', 1), bad('run', 'deep', 900)]), store)
       return outcomes.map(o => o.code).join()
     }
     const right = attempt()
@@ -1154,13 +1317,22 @@ describe('a judge', () => {
     ['public', PUBLIC], ['private', privately(PUBLIC, [1])], ['public, over four topics', over(4)], ['private, over four topics', privately(over(4), [1])],
   ]
   const none = encodeCanonicalCbor([])
+  /** What a program was told of another's step. */
+  function verdictIn(bytes: Uint8Array): Record<string, unknown> {
+    const all = Object.fromEntries(decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS) as Map<string, CborValue>), { kind, topics, fuel, ...rest } = all
+    if (kind !== 'verdict') throw new Error('it is no verdict')
+    return { ...rest, ...(fuel === undefined ? {} : { fuel: Number(fuel) }), ...(topics === undefined ? {} : { roots: (topics as Map<string, CborValue>[]).map(t => t.get('root') ?? null) }) }
+  }
   for (const [name, context] of contexts) {
     it(`comes to the outcome and the roots of each step, from its evidence alone (${name})`, () => {
       const { store, world: start } = begin(program, people(150), context)
-      const all = facts([...mixed(30, 150, 41), bad('judge', 'trap'), give('p1', 'p2', 3), give('p3', 'p4', 5_000), spin(10, 10_000), ...mixed(5, 150, 42)])
+      const all = facts([...mixed(30, 150, 41), bad('run', 'trap'), give('p1', 'p2', 3), give('p3', 'p4', 5_000), spin(10, 10_000), ...mixed(5, 150, 42)])
       const { config, place } = context
       let world = start
-      const whole = run(program, world, all, store, { ...context, trace: 'evidence' })
+      const whole = run(program, world, all, store, { ...context, trace: 'evidence', neighbours: true })
+      // A private state doesn't show the places of other rows unasked, as where one comes or goes
+      const unasked = (): unknown => run(program, world, all, store, { ...context, trace: 'evidence' })
+      if (context.has === undefined) unasked(); else expect(unasked).toThrow('BATCH_FAULT: neighbours')
       all.forEach((fact, i) => {
         const trace = whole.traces![i]!
         const uses = whole.bounds[i]!.uses.map(u => u.name)
@@ -1186,21 +1358,27 @@ describe('a judge', () => {
       const signed = { says: 'outcome', ...told!, roots: topics.map(t => t.root) }
       expect(verdict).toEqual(signed)
       expect(verdict).not.toEqual({ ...signed, answer: key('something else') })
-      // Another program is told it too
-      expect(readAnswer(verdictMessage(verdict))).toEqual({ kind: 'verdict', verdict: signed })
+      // What this evidence doesn't show is neither there nor absent, whether there is such a row or not
+      for (const other of ['p2', 'none']) {
+        expect(program.judge(PUBLIC, { topics, fact: fact(1, get(key(other))), evidence: traces![0]!.witness! }, store)).toEqual({ says: 'short' })
+      }
     }
   })
 
   it('says when evidence is none, shows too little, has other keys or is about other topics', () => {
     const context = privately(over(4), [1])
     const { store, world } = begin(program, people(150), context)
-    const fact1 = fact(1, pay(peopleOf('t1', context, 1)[0]!, peopleOf('t2', context, 1)[0]!, 3))
-    const { traces, bounds } = run(program, world, [fact1], store, { ...context, trace: 'evidence' })
+    const [mine, others] = [0, 1].map(i => fact(1, pay(peopleOf('t1', context, 2)[i]!, peopleOf('t2', context, 2)[i]!, 3))), fact1 = mine!
+    const { traces, bounds } = run(program, world, [fact1], store, { ...context, trace: 'evidence', neighbours: true })
+    const other = run(program, world, [others!], store, { ...context, trace: 'evidence', neighbours: true }).traces![0]!
     const [trace, topics] = [traces![0]!, bounds[0]!.uses.map(({ name }) => ({ name, root: world.get(name)!.root }))]
     const step = { topics, fact: fact1, evidence: trace.witness!, editKeys: trace.keys!, committed: trace.editKeys! }
     expect(program.judge(context, step, store).says).toBe('outcome')
     expect(program.judge(context, { ...step, evidence: key('?') }, store)).toEqual({ says: 'none' })
-    expect(program.judge(context, { ...step, evidence: none }, store)).toEqual({ says: 'short' })
+    expect(program.judge(context, { ...step, evidence: none }, store)).toEqual({ says: 'none' })
+    expect(program.judge(context, { ...step, evidence: other.witness!, editKeys: other.keys!, committed: other.editKeys! }, store)).toEqual({ says: 'short' })
+    // The keys of another edit, which the log signed all the same
+    expect(program.judge(context, { ...step, editKeys: other.keys!, committed: other.editKeys! }, store)).toEqual({ says: 'keys' })
     expect(program.judge(context, { ...step, committed: id(8, 8) }, store)).toEqual({ says: 'none' })
     expect(program.judge(context, { ...step, topics: topics.slice(1) }, store)).toEqual({ says: 'none' })
     expect(program.judge(context, { ...step, topics: topics.toReversed() }, store)).toEqual({ says: 'none' })
@@ -1208,7 +1386,7 @@ describe('a judge', () => {
 
   describe('a program that comes with the question', () => {
     // The program of these tests knows the same way to be called, and misbehaves as it is told. What it says is nothing but bytes here
-    const say = (...payloads: Uint8Array[]): Uint8Array => boundMessage(MODULE, PUBLIC, payloads.map(payload => ({ payload, seal: new Uint8Array(0) })))
+    const say = (payload: Uint8Array): Uint8Array => factMessages(MODULE, PUBLIC).bound({ payload, seal: new Uint8Array(0) })
     const MUCH = 50_000_000
     const codeOf = (home: BatchProgram, payload: Uint8Array): string => {
       const { world, store } = begin(home, people(5))
@@ -1221,18 +1399,9 @@ describe('a judge', () => {
       const { outcomes } = run(program, world, facts(payloads), store)
       expect(outcomes.map(o => o.code)).toEqual(['accepted', 'accepted', 'accepted'])
       expect(readAnswer(outcomes[0]!.answer)).toEqual({ kind: 'about', about: program.about })
-      expect(readAnswer(outcomes[1]!.answer)).toEqual({ kind: 'bounds', facts: program.bound(PUBLIC, [{ payload: pay('p1', 'p2', 3), seal: new Uint8Array(0) }]) })
+      expect(readAnswer(outcomes[1]!.answer)).toEqual({ kind: 'bound', bound: program.bound(PUBLIC, [{ payload: pay('p1', 'p2', 3), seal: new Uint8Array(0) }])[0] })
       expect(outcomes[2]!.answer).toEqual(outcomes[0]!.answer)
       expect(batchCounters.instances - before).toBeGreaterThanOrEqual(3)
-    })
-
-    it('is taken in once for a call, however many ask it', () => {
-      const { world, store } = begin(program, people(5)), before = { ...batchCounters }
-      // Taking it in for each would be more than a batch may do
-      const { outcomes } = run(program, world, facts(Array.from({ length: 60 }, () => asking(WASM, ABOUT, MUCH))), store)
-      expect(new Set(outcomes.map(o => o.code))).toEqual(new Set(['accepted']))
-      expect(batchCounters.alone - before.alone).toBe(0)
-      expect(batchCounters.instances - before.instances).toBeLessThanOrEqual(61)
     })
 
     it('has no answer if it runs out, traps, says too much or nowhere, or is no program', async () => {
@@ -1240,25 +1409,24 @@ describe('a judge', () => {
       none(ABOUT, 10)
       for (const what of ['trap', 'spin', 'deep', 'outside', 'huge']) none(say(bad('bound', what)))
       none(ABOUT, MUCH, key('no program'))
+      none(ABOUT, MUCH, new Uint8Array(0))
       none(ABOUT, MUCH, WASM.slice(0, -1))
       // Its own rules, and not what a batch program may take: 16 MiB
       none(say(bad('bound', 'memory', 20)))
     })
 
-    it('comes with its bytes and within what the fact may take, or the fact is refused', async () => {
-      expect(codeOf(program, asking(WASM, ABOUT, MUCH, false))).toBe(WORK_LIMIT)
-      expect(codeOf(program, asking(WASM, ABOUT, MUCH, true, 'c3'.repeat(32)))).toBe(WORK_LIMIT)
-      const small = await load(WASM, { maxGuard: MUCH })
-      // Alone it is twice as much
-      expect(codeOf(small, asking(WASM, ABOUT, 2 * MUCH))).toBe('accepted')
-      expect(codeOf(small, asking(WASM, ABOUT, 2 * MUCH + 1))).toBe(WORK_LIMIT)
+    it('costs what it may take, whether it takes that or not', async () => {
+      const cost = (instructions: number): number => { const { world, store } = begin(program, people(5)); return run(program, world, facts([asking(WASM, ABOUT, instructions)]), store).outcomes[0]!.fuel }
+      expect(cost(2 * MUCH) - cost(MUCH)).toBe(MUCH / 10_000)
+      const small = await load(WASM, { maxGuard: 4 * MUCH })
+      expect([codeOf(small, asking(WASM, ABOUT, MUCH)), codeOf(small, asking(WASM, ABOUT, 4 * MUCH))]).toEqual(['accepted', WORK_LIMIT])
     })
 
     it('says the same however the facts are cut, and to whoever judges the step, here or for another program', async () => {
       const { world, store } = begin(program, people(5)), OTHER = 'b2'.repeat(32), evidence = encodeCanonicalCbor([])
-      const all = facts([asking(WASM, ABOUT, MUCH), pay('p1', 'p2', 1), asking(WASM, say(bad('bound', 'trap')), MUCH), asking(WASM, ABOUT, 10), asking(WASM, ABOUT, MUCH, true, 'c3'.repeat(32)), asking(WASM, ABOUT, MUCH)])
+      const all = facts([asking(WASM, ABOUT, MUCH), pay('p1', 'p2', 1), asking(WASM, say(bad('bound', 'trap')), MUCH), asking(WASM, ABOUT, 10), asking(key('?'), ABOUT, MUCH), asking(WASM, ABOUT, MUCH)])
       const whole = run(program, world, all, store)
-      expect(whole.outcomes.map(o => o.code)).toEqual(['accepted', 'accepted', 'no_answer', 'no_answer', WORK_LIMIT, 'accepted'])
+      expect(whole.outcomes.map(o => o.code)).toEqual(['accepted', 'accepted', 'no_answer', 'no_answer', 'no_answer', 'accepted'])
       for (const cuts of [[1, 1, 1, 1, 1, 1], [2, 4], [5, 1]]) for (const fresh of [true, false]) {
         expect(recorded(inCuts(program, store.copy(), world, all, cuts, { ...PUBLIC, fresh }))).toEqual(recorded(whole))
       }
@@ -1268,7 +1436,7 @@ describe('a judge', () => {
         const step = { topics: [], fact: all[i]!, evidence }
         expect(program.judge(PUBLIC, step, store)).toMatchObject(whole.outcomes[i]!)
         const [told] = run(program, world, declaring(facts([judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, step))]), OTHER), store).outcomes
-        expect(readAnswer(told!.answer)).toMatchObject({ kind: 'verdict', verdict: whole.outcomes[i]! })
+        expect(verdictIn(told!.answer)).toMatchObject(whole.outcomes[i]!)
       }
     })
   })
@@ -1287,9 +1455,8 @@ describe('a judge', () => {
         const message = judgeMessage(OTHER, PUBLIC, { topics, fact: asked, evidence: trace.witness ?? encodeCanonicalCbor([]) })
         const [outcome] = run(home, here.world, declaring(facts([judged(hexToBytes(OTHER), change(message))]), OTHER), here.store).outcomes
         if (outcome!.code !== 'accepted') return outcome!.code
-        const answer = readAnswer(outcome!.answer)
-        if (answer.kind !== 'verdict') throw new Error(answer.kind)
-        return answer.verdict.says === 'outcome' ? answer.verdict.code : answer.verdict.says
+        const { says, code } = verdictIn(outcome!.answer)
+        return String(says === 'outcome' ? code : says)
       }
     }
 
@@ -1297,7 +1464,7 @@ describe('a judge', () => {
       const ask = await between()
       expect(ask(pay('p1', 'p2', 3))).toBe('accepted')
       expect(ask(pay('p1', 'p2', 3_000))).toBe('short')
-      expect(ask(bad('judge', 'trap'))).toBe(WORK_LIMIT)
+      expect(ask(bad('run', 'trap'))).toBe(WORK_LIMIT)
       expect(ask(spin(1_000, 20_000))).toBe(WORK_LIMIT)
     })
 
@@ -1307,7 +1474,7 @@ describe('a judge', () => {
       expect(ask(spin(1_000_000, 100_000))).toBe('no_verdict')
       expect(ask(pay('p1', 'p2', 3), () => key('nonsense'))).toBe('no_verdict')
       expect(ask(pay('p1', 'p2', 3), m => judgeMessage(MODULE, PUBLIC, { topics: [], fact: fact(1, m), evidence: m }))).toBe('no_verdict')
-      const garbage = judgeMessage(OTHER, PUBLIC, { topics: [], fact: fact(1, bad('judge', 'garbage')), evidence: encodeCanonicalCbor([]) })
+      const garbage = judgeMessage(OTHER, PUBLIC, { topics: [], fact: fact(1, bad('run', 'garbage')), evidence: encodeCanonicalCbor([]) })
       expect(ask(pay('p1', 'p2', 3), () => garbage)).toBe(WORK_LIMIT)
     })
 
@@ -1323,19 +1490,7 @@ describe('a judge', () => {
       expect(run(away, there.world, [asked], there.store).outcomes[0]!.code).toBe('accepted')
       expect(away.judge(PUBLIC, step, there.store)).toMatchObject({ says: 'outcome', code: 'accepted' })
       const [outcome] = run(home, here.world, declaring(facts([judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, step))]), OTHER), here.store).outcomes
-      expect(outcome!.code === 'accepted' ? readAnswer(outcome!.answer) : outcome!.code).toBe('no_verdict')
-    })
-
-    it('is asked for so many verdicts at most, also for those that this device has already', async () => {
-      const [home, away] = [await load(WASM), await load(WASM, {}, OTHER)]
-      const { store, world } = begin(home, people(5))
-      store.programs.set(OTHER, away)
-      const ask = (n: number): Uint8Array => judged(hexToBytes(OTHER), judgeMessage(OTHER, PUBLIC, { topics: [], fact: fact(1, key(`x${n}`)), evidence: encodeCanonicalCbor([]) }))
-      // Each of these asks for one. Together they are more than a batch may ask for
-      const all = declaring(facts(Array.from({ length: 30 }, (_, i) => ask(i % 20))), OTHER)
-      const whole = run(home, world, all, store)
-      expect(whole.outcomes.map(o => o.code)).toEqual(all.map(() => 'accepted'))
-      expect(recorded(inCuts(home, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
+      expect(outcome!.code === 'accepted' ? verdictIn(outcome!.answer) : outcome!.code).toBe('no_verdict')
     })
 
     it('is asked only by a fact that declares it, however the facts are cut', async () => {
@@ -1364,7 +1519,7 @@ describe('a judge', () => {
       const all = declaring(facts([judged(hexToBytes(OTHER), step, 'p1'), judged(hexToBytes(OTHER), step, 'p1', by), judged(hexToBytes(OTHER), step, 'p1'), judged(hexToBytes(OTHER), step, 'p1', id(9, 7))]), OTHER)
       const codes = ['no_verdict', 'accepted', 'no_verdict', 'no_verdict'], whole = run(home, world, all, store)
       expect(whole.outcomes.map(o => o.code)).toEqual(codes)
-      expect(readAnswer(whole.outcomes[1]!.answer)).toMatchObject({ verdict: { code: 'accepted' } })
+      expect(verdictIn(whole.outcomes[1]!.answer)).toMatchObject({ code: 'accepted' })
       for (const cuts of [[1, 1, 1, 1], [2, 2], [1, 3]]) for (const fresh of [true, false]) expect(recorded(inCuts(home, store.copy(), world, all, cuts, { ...PUBLIC, fresh }))).toEqual(recorded(whole))
     })
 

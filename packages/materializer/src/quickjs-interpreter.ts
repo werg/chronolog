@@ -21,8 +21,8 @@ import { newInstance, ownWasm, QUICKJS_MEMORY, type QuickJsEngine } from './quic
 import { DETERMINISM_PRELUDE } from './quickjs-prelude.js'
 import { HostFaultError, isHostStackOverflow, UnsupportedReducerRuntimeError } from './sandbox-errors.js'
 import { assertWasmCompilable } from './wasm-compile-budget.js'
-import { instrumentWasmModule, PROCESS_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
-import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_STACK_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
+import { instrumentWasmModule, isWasmStateGlobal, PROCESS_MAX_CALL_DEPTH } from './wasm-instrumentation.js'
+import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
 
 /** The custom section of an interpreter's body: the bridge's name, a line break, the prelude. */
 export const INTERPRETER_SECTION = 'chronolog.interpreter'
@@ -142,7 +142,7 @@ export async function startInterpreter(ref: string, bytes: Uint8Array): Promise<
           watch!.left.value = INSTRUCTIONS_BETWEEN_POLLS
           return true
         }) })
-        watch = { left: instance.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global, stack: instance.exports[WASM_STACK_GLOBAL_EXPORT] as WebAssembly.Global, depth: instance.exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global, ended: null }
+        watch = { left: instance.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global, stack: instance.exports[Object.keys(instance.exports).find(isWasmStateGlobal)!] as WebAssembly.Global, depth: instance.exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global, ended: null }
         const exports = watched(instance.exports, watch)
         done({ exports })
         return exports

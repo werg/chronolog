@@ -8,9 +8,6 @@ export const WASM_DEPTH_GLOBAL_EXPORT = '__chronolog_depth'
 /** Export name of the injected flag set when the host refused `memory.grow` below the maximum (reserved). */
 export const WASM_GROW_REFUSED_GLOBAL_EXPORT = '__chronolog_grow_refused'
 
-/** Export name of an interpreter's stack pointer (reserved; `WasmInstrumentationOptions.interpreter`). */
-export const WASM_STACK_GLOBAL_EXPORT = '__chronolog_stack'
-
 /** A module the deterministic WASM profile refuses (malformed, non-MVP feature, unmeterable construct). */
 export class WasmModuleRejectedError extends Error {
   readonly code = 'WASM_MODULE_REJECTED' as const

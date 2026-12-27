@@ -171,7 +171,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Due, Go, Bear, Claim, Settle, Halt, FSum, FMul
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Due, Go, Bear, Rest, Claim, Settle, Halt, FSum, FMul
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

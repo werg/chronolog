@@ -22,7 +22,7 @@ export {
   BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim,
 } from './program-builds.js'
 export { prefetchStartFiles, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
-export { readWasiProcV3Descriptor, wasiProcV3Needs, wasiProcV3Packages } from './wasi-proc-v3.js'
+export { readWasiProcV3Descriptor, wasiProcV3Needs, wasiProcV3Packages, wasiRunCommand, type WasiRunCommand } from './wasi-proc-v3.js'
 export type { MissingContent } from './derivation-job.js'
 export { clearWarmContinuationInstances, continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -1222,8 +1222,10 @@ export class DerivationTable implements DeriveHost {
       const inputRec = request.inputs !== null && typeof request.inputs === 'object' && !Array.isArray(request.inputs)
         ? request.inputs as Readonly<Record<string, JsonValue>> : {}
       const dirs: string[] = ['/']
-      if (typeof inputRec.cwd === 'string') {
-        const mapped = inputRec.cwd === '/mnt' ? '/' : inputRec.cwd.startsWith('/mnt/') ? inputRec.cwd.slice('/mnt'.length) : inputRec.cwd
+      // A shell goes there before anything else
+      const pwd = (inputRec.env as Readonly<Record<string, JsonValue>> | null | undefined)?.PWD
+      if (typeof pwd === 'string') {
+        const mapped = pwd === '/mnt' ? '/' : pwd.startsWith('/mnt/') ? pwd.slice('/mnt'.length) : pwd
         if (mapped.startsWith('/')) dirs.push(mapped)
       }
       await prefetchVfsDrive(cas, treeRoot, dirs, fetch, partition)

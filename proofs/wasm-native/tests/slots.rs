@@ -323,7 +323,6 @@ fn program(seed: u64, functions: u32, size: i32, deep: u32, vectors: bool) -> Ve
 
 fn asked() -> Question {
     let all = Invocation {
-        cwd: "/".into(),
         ..Default::default()
     }
     .env_list();
@@ -331,14 +330,13 @@ fn asked() -> Question {
     Question {
         max_fuel: 1 << 21,
         max_memory: 1 << 20,
-        environment: statement::environment(0, "", "/", &variables).unwrap(),
+        environment: statement::environment(0, "", &variables).unwrap(),
         ..Default::default()
     }
 }
 fn by_reference(module: &[u8]) -> Finished {
     let of = asked();
     let asked = Invocation {
-        cwd: "/".into(),
         max_fuel: of.max_fuel,
         max_memory_bytes: of.max_memory,
         ..Default::default()

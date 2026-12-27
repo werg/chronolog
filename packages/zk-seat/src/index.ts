@@ -18,7 +18,7 @@ export const NOT_ASKED = 0xffff_ffff
 /** Fixed inner row-map depth for `Shape::MapMessage` (`rust/zk-seat/src/plan.rs::ROW_MAP_DEPTH`). */
 export const ROW_MAP_DEPTH = 4
 /** Pinned SHA-256 hex digest of `packages/zk-seat/assets/zk-seat.wasm`. */
-export const ZK_SHOWN_WASM_SHA256 = '532913680c226968714d637e1ef538dc65b03929c327b2f46f252ab4dc92a9c7'
+export const ZK_SHOWN_WASM_SHA256 = '8659f4528ce7f6ef7a92e0c7cb204be65de5e5634e347394d3870520461ddb0d'
 /** Pinned CAS ref for the `zk-shown` proof registry entry (`docs/CROSS_DOMAIN.md §4`). */
 export const ZK_SHOWN_VERIFIER_REF = `cas:sha256-${ZK_SHOWN_WASM_SHA256}`
 

@@ -27,7 +27,6 @@ fn main() {
     let prove = std::env::var_os("PROVE").is_some();
     let of = || Invocation {
         args: arguments.split(' ').map(String::from).collect(),
-        cwd: "/".into(),
         stdin: input.clone(),
         max_fuel: number("FUEL", 1 << 24),
         max_memory_bytes: 1 << 24,

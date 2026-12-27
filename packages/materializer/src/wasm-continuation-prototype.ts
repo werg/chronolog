@@ -266,7 +266,7 @@ export const WASM_CONTINUATION_SPECULATION_PAGES = 4096
 export interface ContinuationLinking {
   /** A whole file of the process's view, or null. The host records the read. */
   readonly readFile: (path: string) => Uint8Array | null
-  readonly cwd: () => string
+  readonly cwd: () => string | null
   readonly libraryPath: () => readonly string[]
   /** Build a side module that `dlopen` loads, from its bytes and the main's profile. */
   readonly build: (side: SideModule) => WasmContinuationProgram

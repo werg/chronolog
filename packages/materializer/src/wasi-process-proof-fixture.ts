@@ -10,15 +10,15 @@
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { bytesToBase64, bytesToHex, hexToBytes, runJournal, type RunField, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, concatBytes, hexToBytes, runFuel, runJournal, type RunField, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { topicQueryKey } from './wasi-proc-v3-vfs.js'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
-import { casRef, contentListNodes, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, putTreeDag, type ChronologProgramLimits } from '@chronolog/records'
+import { casRef, computeBlobDagHash, contentListNodes, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, putTreeDag, type ChronologProgramLimits } from '@chronolog/records'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import { SOURCE_TREE_FORMAT } from './content-names.js'
 import { runWasiProcessForProof, wasiProcessSaltFromHex, type WasiProcessRun } from './wasi-process-run.js'
-import { wasiProcessFields } from './wasi-process-statement.js'
+import { wasiProcessFields, wasiProcessQuestion } from './wasi-process-statement.js'
 
 export const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), '../../../proofs/wasi/fixtures')
 /** The shared cases as this runtime runs them. `proofs/wasi/fixtures/cases.json` has those of the older guests, by the rules before. */
@@ -32,8 +32,19 @@ export function restated(run: WasiProcessRun, change: Partial<Record<RunField, U
   const fields = { ...run.fields, ...change }, stated = stateRun(run.invocation.salt, fields)
   return { ...run, fields, stated, journal: runJournal(stated.run) }
 }
-/** The rules that the receipts of RISC Zero's and SP1's guests go by (`proofs/wasi`). Nothing here takes a run by them any more. */
-export const EARLIER_RULES = utf8('wasi-proc-v3 chronolog-wasm-rules/v3')
+/**
+ * The run of the shared case `name` as RISC Zero's and SP1's guests prove it (`proofs/wasi`), given today's: by the rules before, which nothing here takes any more. A run had a
+ * folder then, which the environment names and `PWD` says again, and the program is the one beside their cases, which may make its calls with fewer arguments.
+ */
+export async function earlier(name: string, run: WasiProcessRun): Promise<WasiProcessRun> {
+  const { input } = (JSON.parse(await readFile(resolve(FIXTURES, 'cases.json'), 'utf8')) as { name: string; input: { module: string; packages: Record<string, string>; executables: WasiProcessRun['invocation']['executables'] } }[]).find(c => c.name === name)!
+  const ref = async (module: string) => casRef(computeBlobDagHash(new Uint8Array(await readFile(resolve(FIXTURES, module)))))
+  const executables = await Promise.all(input.executables.map(async e => ({ ...e, module: await ref(e.module) })))
+  // `pipe` had one argument: to give it another takes instructions
+  const all = new DataView(run.fields.fuel.slice().buffer), less = name === 'pipeline' ? 3 : 0, fuel = runFuel(Number(all.getBigUint64(0, true)) - less, Number(all.getBigUint64(8, true)) - less)
+  const { program, grants, environment } = wasiProcessQuestion(await ref(input.module), { ...run.invocation, packages: input.packages, executables }, run.fields.place)
+  return restated(run, { rules: utf8('wasi-proc-v3 chronolog-wasm-rules/v3'), program, grants, environment: concatBytes(environment, utf8('/mnt\0PWD=/mnt\0')), fuel })
+}
 
 /** A file's text, also a long one. */
 type FileText = string | { readonly text: string; readonly times: number; readonly end?: string }
@@ -44,7 +55,6 @@ export interface Scenario {
   readonly module: string
   readonly args: readonly string[]
   readonly env?: Readonly<Record<string, string>>
-  readonly cwd?: string
   readonly stdin?: string
   readonly stdinBase64?: string
   /** Give `stdin` by reference (`inputs.stdinRef`). */
@@ -218,7 +228,6 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
   }
   const inputs: Record<string, JsonValue> = { args: [...s.args], timeMs: s.timeMs, intentId: s.intentId }
   if (s.env !== undefined) inputs.env = { ...s.env }
-  if (s.cwd !== undefined) inputs.cwd = s.cwd
   Object.assign(inputs, s.unstated)
   if (s.stdinStored === true) inputs.stdinRef = casRef((await putBlobDag(cas, utf8(s.stdin!), 'public')).hash)
   else if (s.stdin !== undefined) inputs.stdin = s.stdin

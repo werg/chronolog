@@ -23,7 +23,6 @@ use rayon::prelude::*;
 /// What it said, or None if it trapped.
 fn agree(module: &[u8]) -> Result<Option<String>, String> {
     let of = Invocation {
-        cwd: "/".into(),
         max_fuel: 1 << 24,
         max_memory_bytes: 1 << 20,
         ..Default::default()
@@ -33,7 +32,7 @@ fn agree(module: &[u8]) -> Result<Option<String>, String> {
     let question = Question {
         max_fuel: 1 << 24,
         max_memory: 1 << 20,
-        environment: statement::environment(0, "", "/", &variables).unwrap(),
+        environment: statement::environment(0, "", &variables).unwrap(),
         ..Default::default()
     };
     let done = exec::run(of, module)?;
@@ -679,7 +678,7 @@ const CALLS: &str = r#"(import "wasi_snapshot_preview1" "fd_read" (func $read (p
 const PROCESS_CALLS: &str = r#"(import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
 (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
 (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
-(import "wasi_ext" "pipe" (func $pipe (param i32) (result i32)))
+(import "wasi_ext" "pipe" (func $pipe (param i32 i32) (result i32)))
 (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
 "#;
 const SAYS: &str = r#"(func $say (param i32 i32 i32) (result i32)
@@ -700,7 +699,7 @@ const PROCESSES: &str = r#"(global $born (mut i32) (i32.const 0)) (data (i32.con
   (global.set $born (i32.add (global.get $born) (i32.const 1)))
   (call $spawn (i32.const 1040) (i32.const 10) (i32.const 1056) (i32.const 17) (i32.const 0) (i32.const 0) (local.get 0)))
 (func $through (param i32 i32 i32) (result i32) (local i32)
-  (if (call $pipe (i32.const 1100)) (then (return (i32.const -1))))
+  (if (call $pipe (i32.const 1100) (i32.const 0)) (then (return (i32.const -1))))
   (local.set 3 (call $say (i32.load (i32.const 1104)) (local.get 0) (local.get 2)))
   (local.set 3 (i32.add (i32.shl (local.get 3) (i32.const 8)) (call $hear (i32.load (i32.const 1100)) (local.get 1) (local.get 2))))
   (drop (call $close (i32.load (i32.const 1100)))) (drop (call $close (i32.load (i32.const 1104))))
@@ -830,7 +829,6 @@ fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Outcome, S
     let other = cas_ref(&blob_dag_hash(&modules[1]));
     let of = || Invocation {
         args: ["prog", "one"].map(String::from).to_vec(),
-        cwd: "/".into(),
         stdin: b"what is written there for it to read".to_vec(),
         time_ms: 1_765_584_000_000,
         intent_id: "42".repeat(32),

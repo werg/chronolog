@@ -65,7 +65,7 @@ export default {
     const fn = ctx.config.derive.descriptors[0];
     const out = derive({
       fn,
-      inputs: { args: ['pure'], cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) },
+      inputs: { args: ['pure'], timeMs: 0, intentId: '0'.repeat(64) },
       context: {},
     });
     if (out.rejected) return { ok: false, code: out.rejected };

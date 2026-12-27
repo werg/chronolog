@@ -18,7 +18,7 @@ fn run(salt: &Digest) -> [Digest; 16] {
 fn run_with(salt: &Digest, rules: &str, outcome: &[u8; 6]) -> [Digest; 16] {
     let args = args([&b"add"[..], "ü".as_bytes()]).unwrap();
     let environment =
-        environment(1_700_000_000_000, "id", "/", &[("B", "2"), ("A", "1=1")]).unwrap();
+        environment(1_700_000_000_000, "id", &[("B", "2"), ("A", "1=1")]).unwrap();
     let limits = limits(1 << 40, 1 << 26);
     leaves(hash, salt, |f| match f {
         Field::Program => &[7; 32],
@@ -41,10 +41,10 @@ fn a_run_has_the_name_that_all_give_it() {
     assert_eq!(
         [public.question, public.answer, public.run, sealed.run].map(|d| hex(&d)),
         [
-            "dfc9515e64cd4ee74f51d0b9100b942729404ec7f2f58ca5e3e71187b40a8119",
+            "65c96aad9ee02b997cd75e3713f6d963987fa903fb662c6926e6acb4b8c3bbd6",
             "0587b01695b7c0e66319714650aaab70d5f3a39075ec2e087fc0b3a39f5e8f4a",
-            "3bd4ac90082916073bed3d18c20c43399a615db92ce34956019a6bce1b8357dd",
-            "37e8633e3e1a179dd4b91f530bf923488da5922d6b30779e109a7d6f87c38239",
+            "406ed63f82b5094433ec207bff536b4792a14411d544b918566663987d9830bc",
+            "0159b08bff7c36c51b5460c1963188b596fcb4c4aec9b138e920d44602f06d93",
         ]
     );
 }
@@ -72,8 +72,8 @@ fn a_slice_says_that_it_is_one_whatever_it_ended_with() {
     assert_eq!(
         [name(last), name(suspended(1))],
         [
-            "af542f7cdb227a132396cea0438977556af050d7c66ac64d8ecbde85335de5f6",
-            "7669309dfe65820396edb08a3fc17b22765271bfb766f7a3abda513f22a4b4c7"
+            "4ebd72ffcefbcb13fb84624797eab22a598cfdce7fc2e5fae1fc355c694810ac",
+            "55d84bf47b03e44c71d9a6ca1e02f502304afba1486aeee4c402493b93eb8c38"
         ]
     );
 }
@@ -81,8 +81,8 @@ fn a_slice_says_that_it_is_one_whatever_it_ended_with() {
 #[test]
 fn fields_that_no_run_can_have_are_refused() {
     assert_eq!(args([&b"a\0b"[..]]), None);
-    assert_eq!(environment(0, "", "", &[("A=", "1")]), None);
-    assert_eq!(environment(0, "", "", &[("A", "1"), ("A", "2")]), None);
+    assert_eq!(environment(0, "", &[("A=", "1")]), None);
+    assert_eq!(environment(0, "", &[("A", "1"), ("A", "2")]), None);
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn a_run_is_handed_over_with_the_fields_that_are_open() {
     assert_eq!(fuel(9, 7), FUEL);
     assert_eq!(
         hex(&hash(&[&all])),
-        "fdf660fbdb834e96fd65410649201c772c3c3a249b3be659afb479cf0624dda5"
+        "f9feb790a73e1e8d8552e2d654b09793a37920dee389fdd1784e09f3ee26f380"
     );
     let read = OpenRun::read(hash, &all).unwrap();
     assert_eq!(read.names, names(hash, &leaves));

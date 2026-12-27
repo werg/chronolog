@@ -68,7 +68,7 @@ function rowsOf(topics: Record<string, unknown>): DomainRows {
 const withTopic = (rows: DomainRows, topic: string, value: unknown): DomainRows => { const states = rows.states.snapshot(); states.set(topic, value); return { ...rows, states } }
 const seen = (rows: DomainRows, topic: string): unknown => {
   const held = rows.states.raw(topic)
-  return held instanceof TopicTree ? { root: held.digest, waiting: held.waiting } : held
+  return held instanceof TopicTree ? { root: held.digest } : held
 }
 
 function device() {
@@ -86,10 +86,10 @@ function device() {
   return { parts, nodes, tree, read, under }
 }
 
-it('a batch program\'s topic stands under a member of its own, and what waits beside it', async () => {
+it('a batch program\'s topic stands under a member of its own', async () => {
   const { nodes, tree: make, parts, under } = device(), maker = new Maker(nodes), tree = make()
-  const [, state] = maker.begin({ ...many(100), name: NAME }), add = new Uint8Array([7]), other = new Uint8Array([8])
-  const rows = rowsOf({ page: { n: 1 }, 'account/1': new TopicTree(state, [add, other]), 'account/2': new TopicTree(state), 'account/3': new TopicTree(null, [add]) })
+  const [, state] = maker.begin({ ...many(100), name: NAME })
+  const rows = rowsOf({ page: { n: 1 }, 'account/1': new TopicTree(state), 'account/2': new TopicTree(state) })
   const { ref, nodes: written } = tree.save(rows)
   // The lower ones come first, and nothing of it twice
   const there = new Set<string>()
@@ -99,7 +99,7 @@ it('a batch program\'s topic stands under a member of its own, and what waits be
   // Another device finds it all again
   const elsewhere = new TopicNodes(), reader = new DomainTree(undefined, { all: async hashes => (await parts.read(hashes)).map(node => node!), here: hashes => parts.read(hashes), bad: () => undefined }, storeOf(elsewhere))
   const opened = (await reader.open(ref)).rows
-  for (const topic of ['account/1', 'account/2', 'account/3']) expect(seen(opened, topic)).toEqual(seen(rows, topic))
+  for (const topic of ['account/1', 'account/2']) expect(seen(opened, topic)).toEqual(seen(rows, topic))
   expect([...opened.states.keys()].sort()).toEqual([...rows.states.keys()].sort())
   expect([...opened.topics.keys()]).toEqual(['page'])
   expect((opened.states.raw('account/1') as TopicTree).state!.top).toMatchObject({ hash: (state.top as StatePart).hash, level: (state.top as StatePart).level, near: (state.top as StatePart).near })
@@ -127,14 +127,12 @@ it('gives a witness for a row in a batch program\'s topic, with only the parts o
 it('each member has its place in the root', () => {
   const { nodes, tree: make } = device(), [, state] = new Maker(nodes).begin({ n: 1 })
   const root = (topics: Record<string, unknown>) => bytesToHex(make().root(rowsOf(topics)))
-  expect({ topic: root({ page: { n: 1 } }), tree: root({ 'account/1': new TopicTree(state) }), waiting: root({ 'account/1': new TopicTree(null, [new Uint8Array([7])]) }) }).toMatchInlineSnapshot(`
+  expect({ topic: root({ page: { n: 1 } }), tree: root({ 'account/1': new TopicTree(state) }) }).toMatchInlineSnapshot(`
     {
-      "topic": "021811df1e353393c6c36dd70176bf00f76c6622cd13caab236c8f79fa852e36",
-      "tree": "1c76b1a6bf3f805b08b70b36c3df88865c2c582f20757597f043dcc11715582c",
-      "waiting": "4c9c2c286d3c4dcc668cb8b370339fc7022d7baeb2d416389ae298a73f709271",
+      "topic": "c3c3ad0b7771a8a4800258c0e5d5cd5444052e570957b31ce888aeddfb4b9d05",
+      "tree": "9219bdedc596a4d6b21baed3f8a682e379d927211f74394941d275534d4fdaab",
     }
   `)
-  expect(root({ 'account/1': new TopicTree(state, [new Uint8Array([7])]) })).not.toBe(root({ 'account/1': new TopicTree(state) }))
 })
 
 it('the digest over all topics of batch programs is the root of a tree with these topics alone', () => {
@@ -146,14 +144,14 @@ it('the digest over all topics of batch programs is the root of a tree with thes
 
 it('a topic that changes its kind leaves the one member in the step that puts it into the other', async () => {
   const { nodes, tree: make, parts } = device(), [, state] = new Maker(nodes).begin({ n: 1 }), tree = make()
-  const plain = rowsOf({ 'account/1': { n: 1 }, page: 1 }), batch = withTopic({ ...plain, topics: new SharedSet(['page']) }, 'account/1', new TopicTree(state, [new Uint8Array([1])]))
-  const roots = [plain, batch, plain, withTopic(batch, 'account/1', new TopicTree(state)), withTopic(batch, 'account/1', new TopicTree(null, [new Uint8Array([1])])), batch].map(rows => {
+  const plain = rowsOf({ 'account/1': { n: 1 }, page: 1 }), batch = withTopic({ ...plain, topics: new SharedSet(['page']) }, 'account/1', new TopicTree(state))
+  const roots = [plain, batch, plain, batch].map(rows => {
     const saved = tree.save(rows)
     parts.put(saved.nodes)
     expect(saved.ref.root).toBe(bytesToHex(make().root(rows)))
     return saved.ref
   })
-  expect(new Set(roots.map(ref => ref.root)).size).toBe(4)
+  expect(new Set(roots.map(ref => ref.root)).size).toBe(2)
   for (const [i, rows] of [[0, plain], [1, batch]] as const) {
     const opened = (await make().open(roots[i]!)).rows
     if (i === 0) await (opened.states.raw('account/1') as TopicPage).hydrate()
@@ -163,16 +161,14 @@ it('a topic that changes its kind leaves the one member in the step that puts it
 })
 
 it('a state with one topic under two members is a damaged one', async () => {
-  for (const extra of [{ tree: { page: { n: 2 } } }, { waiting: { page: [new Uint8Array([1])] } }, { waiting: { other: [] } }, { waiting: { other: ['text'] } }]) {
-    const all = stateParts(), tree = all.of({ topic: { page: { n: 1 } }, tree: {}, waiting: {}, program: {}, write: {}, results: {}, last: {}, imported: {}, ...extra }), kept = new Map<string, StateNode>(), made: StatePart[] = []
-    for (const { bytes, links, near } of all.write(tree) as Exclude<ReturnType<StateParts['write']>, { found: string }> & readonly { bytes: Uint8Array; links: readonly PartLink[]; near: number }[]) {
-      const at = links.map(link => made[(link as { made: number }).made]!), node = encodeStateNode({ bytes, links: at, content: [] })
-      made.push({ hash: node.prepared.hash, level: at.reduce((most, p) => Math.max(most, p.level + 1), 0), near })
-      kept.set(node.prepared.hash, { ...node, hash: node.prepared.hash })
-    }
-    const read = async (hashes: readonly string[]) => hashes.map(hash => kept.get(hash)!)
-    await expect(new DomainTree(undefined, { all: read, here: read, bad: () => undefined }).open({ root: bytesToHex(tree.root), ...made.at(-1)! })).rejects.toThrow('DOMAIN_STATE_INVALID')
+  const all = stateParts(), tree = all.of({ topic: { page: { n: 1 } }, tree: { page: { n: 2 } }, program: {}, write: {}, results: {}, last: {}, imported: {} }), kept = new Map<string, StateNode>(), made: StatePart[] = []
+  for (const { bytes, links, near } of all.write(tree) as Exclude<ReturnType<StateParts['write']>, { found: string }> & readonly { bytes: Uint8Array; links: readonly PartLink[]; near: number }[]) {
+    const at = links.map(link => made[(link as { made: number }).made]!), node = encodeStateNode({ bytes, links: at, content: [] })
+    made.push({ hash: node.prepared.hash, level: at.reduce((most, p) => Math.max(most, p.level + 1), 0), near })
+    kept.set(node.prepared.hash, { ...node, hash: node.prepared.hash })
   }
+  const read = async (hashes: readonly string[]) => hashes.map(hash => kept.get(hash)!)
+  await expect(new DomainTree(undefined, { all: read, here: read, bad: () => undefined }).open({ root: bytesToHex(tree.root), ...made.at(-1)! })).rejects.toThrow('DOMAIN_STATE_INVALID')
 })
 
 it('writes what a kept state needs and nothing of those in between, and throws away only what no state here leads to', async () => {
