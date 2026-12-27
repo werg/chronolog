@@ -67,7 +67,7 @@ import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
 import { outerEntry } from './entry-log.js'
 import type { ConfirmStatus, ConfirmVote, PairHalf, TagLink } from './log-session-tags.js'
-import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
+import type { LogSession, PeerEarlier } from './log-session.js'
 import { LOG_BATCH_BYTES } from './log-session-wire-limits.js'
 import { reportFault } from './report-fault.js'
 import { packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
@@ -138,14 +138,12 @@ const ITEM_SETS: readonly unknown[] = ['f', 'v'] satisfies ItemSet[]
  * give (`LogSession.peerSpan`). The one that starts knows only its own side, so the other may say another `from` (`again`), and that one counts.
  */
 interface PeerSpan { readonly from: number; readonly need: number; readonly reach: number; readonly again?: true }
-const MAX_HINT_BYTES = 16 * 1024
 /** Most domains a `seats` message names, and the length of a name. */
 const MAX_SEATS = 256
 const MAX_SEAT_CHARS = 128
 export type PeerFactMessage =
   /** The next `bytes` of a message too large to go in one, of `total` in all. Its parts follow each other with nothing between. */
   | { readonly t: 'part'; readonly total: number; readonly bytes: Uint8Array }
-  | { readonly t: 'hint'; readonly d: string; readonly request: string; readonly commands: OperationHint['commands']; readonly expects: OperationHint['expects'] }
   /** Advertised topic affinity filter (`'*'` for all topics, or the peer's active topic set). */
   | { readonly t: 'interests'; readonly topics: readonly string[] | '*' }
   /** A Negentropy round; `m: null` ends the reconciliation (the sender found nothing more to compare). The first one says what is compared (`PeerSpan`). */
@@ -308,15 +306,6 @@ export function decodePeerFactMessage(bytes: Uint8Array, maxBytes = PEER_FACT_MA
       if (!domains.every(d => typeof d === 'string' && d.length > 0 && d.length <= MAX_SEAT_CHARS)) fail('PEER_FACT_SEQUENCE_INVALID')
       return { t: 'seats', domains: domains as string[] }
     }
-    case 'hint': {
-      const d = domain()
-      const commands = list('commands', 16)
-      const expects = list('expects', 64)
-      if (bytes.length > MAX_HINT_BYTES || typeof value.request !== 'string' || value.request.length === 0 || value.request.length > 128 ||
-        !commands.length || !commands.every(c => isRecord(c) && typeof c.topic === 'string' && typeof c.command === 'string') ||
-        !expects.every(e => isRecord(e) && typeof e.topic === 'string' && (e.entry === null || (typeof e.entry === 'string' && NODE_HASH.test(e.entry))))) fail('PEER_HINT_INVALID')
-      return { t: 'hint', d, request: value.request, commands: commands as OperationHint['commands'], expects: expects as unknown as OperationHint['expects'] }
-    }
     case 'interests': {
       if (value.topics === '*') return { t: 'interests', topics: '*' }
       const topics = list('topics', MAX_INTEREST_TOPICS)
@@ -428,8 +417,8 @@ function isLogCheckpoint(cp: unknown): cp is LogCheckpoint {
 const tooLarge = (bytes: number, most: number): never => fail(`PEER_FACT_MESSAGE_TOO_LARGE:${bytes}>${most}`)
 
 export function encodePeerFactMessage(message: PeerFactMessage): Uint8Array {
-  const bytes = encodeKernelCbor(message), most = message.t === 'hint' ? MAX_HINT_BYTES : PEER_FACT_MAX_MESSAGE_BYTES
-  if (bytes.byteLength > most) tooLarge(bytes.byteLength, most)
+  const bytes = encodeKernelCbor(message)
+  if (bytes.byteLength > PEER_FACT_MAX_MESSAGE_BYTES) tooLarge(bytes.byteLength, PEER_FACT_MAX_MESSAGE_BYTES)
   return bytes
 }
 
@@ -801,11 +790,6 @@ export class PeerFactLink {
       this.#send({ t: 'interests', topics: this.#o.session.interests.wireTopics() })
     }
     const detachInterests = this.#o.session.interests.onChange(sendInterests)
-    const detachHint = this.#o.session.onOperationHint(({ source, domain, request, commands, expects }) => {
-      if (source !== 'author' || !this.#accepts(domain) || domainLabel(this.#o.session.peerDomain(domain)) !== 'public') return
-      if (!peerInterestsMatch(this.#peerInterests, commands.map(c => c.topic))) return
-      this.#send({ t: 'hint', d: domain, request, commands, expects })
-    })
     const detachAsk = this.#o.session.onAsk((domain, through, own) => { if (own && this.#accepts(domain)) this.#send({ t: 'ask', d: domain, through }) })
     const detachCommittee = this.#o.session.attachCommitteeLink(this), { peer } = this.#o
     const tags = this.#tags = peer === undefined ? null : {
@@ -817,7 +801,7 @@ export class PeerFactLink {
       want: (domain, copies) => { if (!this.#closed && this.#accepts(domain)) this.#send({ t: 'want', d: domain, s: 'v', ids: [...copies] }) },
     }
     if (tags !== null) { this.#o.session.tagLinks.add(tags); this.#o.session.hereLinks?.tell() }
-    const detach = () => { detachBody(); detachAsk(); detachHint(); detachInterests(); detachCommittee(); if (tags !== null) this.#o.session.tagLinks.delete(tags) }
+    const detach = () => { detachBody(); detachAsk(); detachInterests(); detachCommittee(); if (tags !== null) this.#o.session.tagLinks.delete(tags) }
     this.#o.signal.addEventListener('abort', detach, { once: true })
     void this.#read().finally(detach)
     if (this.#o.session.interests.mode === 'focused') sendInterests()
@@ -1151,8 +1135,6 @@ export class PeerFactLink {
     if (this.#closed) return false
     let frames: Uint8Array[]
     try { frames = framesOf(message) } catch (error) {
-      // A hint only tells sooner what an entry says anyway
-      if (message.t === 'hint') return false
       const why = `${(error as Error).message}: '${message.t}'${'d' in message ? ` of the domain ${message.d}` : ''} can't go to ${this.#o.peer ?? 'the other device'} over their link`
       if (!this.#notCarried.has(why)) { this.#notCarried.add(why); reportFault(new Error(why)) }
       return false
@@ -1285,9 +1267,6 @@ export class PeerFactLink {
     const session = this.#o.session
     session.heardFrom()
     switch (message.t) {
-      case 'hint':
-        if (this.#accepts(message.d)) session.receiveOperationHint({ domain: message.d, request: message.request, commands: message.commands, expects: message.expects })
-        return
       case 'interests': {
         this.#peerInterests = message.topics === '*' ? '*' : new Set(message.topics)
         // Instant catch-up for any previously deferred facts touching the peer's newly focused topics.

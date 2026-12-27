@@ -955,16 +955,11 @@ export interface LogSessionOptions {
     readonly derive?: {
       readonly policy: DerivePolicy
       /**
-       * Attest what this device runs for others:
-       * - `'own'`: application submissions attach inline claims by default. Replaying a peer's
-       *   work does not enqueue a claim. Explicit per-write attestation options still win.
-       * - `true`: attach inline execution claims on authored facts (blocking preflight) AND publish
-       *   claims for any derivations executed while folding (`publishAttestations`).
-       * - `'deferred'`: fast path for shared machines — enqueue authored command intents immediately
-       *   without waiting for local execution, then publish execution claims asynchronously via
-       *   `publishAttestations()` once settled and folded in global order.
+       * Claim what this device runs, for others to take. The claims go in an entry of their own, some time after the write:
+       * - `'own'`: what it ran for its own writes. A write can say otherwise (`submit`'s `attest`).
+       * - `'all'`: also what it ran while it folded the writes of others.
        */
-      readonly attest?: boolean | 'deferred' | 'own'
+      readonly attest?: false | 'own' | 'all'
       /** Which jet images this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
       readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
       /**

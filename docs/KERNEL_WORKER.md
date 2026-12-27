@@ -382,11 +382,9 @@ thread, and everything below waits for it.
 
 - **Queries and writes in other domains** run on a free worker of the pool while the long call
   holds its own, so they answer and fold at once.
-- **Writes to the domain the long call folds** are signed at once, then wait for it: a domain
-  folds its facts in order under its lock (`withDomainLock`), and the write is folded onto the live
-  engine, stored and queued for upload when the lock frees. A write with `attest: 'deferred'` while
-  the service is online is stored and queued at once, without folding here; its outcome comes from
-  the settled fold.
+- **Writes to the domain the long call folds** are signed, stored and sent at once, to the service and
+  to whoever is linked. Their outcome waits for the call: a domain folds its facts in order under its
+  lock (`withDomainLock`).
 - **Receiving**: a pull from the service or a peer's delivery checks each fact and stores it
   (`putReceived`, `putFact`) before it folds the domain; the fold waits for the domain's lock. A fact
   that arrived during a long call is therefore durable at once and folded by the next fold of its

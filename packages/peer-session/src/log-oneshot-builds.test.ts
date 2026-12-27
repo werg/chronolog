@@ -35,7 +35,7 @@ export default {
   query(state) { return state ?? []; }
 };`
 
-type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*' | ReadonlySet<string>; threshold: number }; attest?: boolean; verify?: VerifySetting }
+type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*' | ReadonlySet<string>; threshold: number }; attest?: false | 'all'; verify?: VerifySetting }
 
 async function page(context: TestContext, pin?: Uint8Array) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -63,7 +63,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
     await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
     return identity
   }
-  const a = await device(owner, { policy: { mode: 'execute' }, attest: true })
+  const a = await device(owner, { policy: { mode: 'execute' }, attest: 'all' })
   // With `pin`, the program is a package that pins `pin` as its build: content of the host's, not
   // a link of the package.
   const pinned = pin === undefined ? undefined : casRef((await putBlobDag(a.cas, pin, 'public')).hash)
@@ -108,7 +108,7 @@ describe('one-shot program builds', () => {
     expect(first.taken).toBe(0)
     expect(await a.kept()).toEqual([KEY])
     // The same device reopened: its own build is taken, not built again
-    const again = await device(owner, { policy: { mode: 'execute' }, attest: true }, a.stores)
+    const again = await device(owner, { policy: { mode: 'execute' }, attest: 'all' }, a.stores)
     expect(await run(again.session, 'ab')).toEqual({ out: first.out, taken: 1 })
     expect(again.session.derivationEvidence).toEqual([])
   }, 120_000)
@@ -193,7 +193,7 @@ describe('one-shot program builds', () => {
     expect(await apply(await c.session.openBranch('d', { isolateCas: true }), 'ab')).toEqual({ out: first.out, taken: 0 })
 
     const plain = await page(context)
-    const d = await plain.device(await plain.writer(), { policy: { mode: 'execute' }, attest: true })
+    const d = await plain.device(await plain.writer(), { policy: { mode: 'execute' }, attest: 'all' })
     const branch = await d.session.openBranch('d', { isolateCas: true })
     expect(await apply(branch, 'ab')).toEqual({ out: first.out, taken: 0 })
     expect((await apply(branch, 'abc')).taken).toBe(1)

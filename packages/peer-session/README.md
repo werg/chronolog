@@ -111,9 +111,9 @@ try {
 ```
 
 For shared applications, set `derive: { policy, attest: 'own' }` on
-`LogApplicationSession.open` to attach execution claims to this device's submissions.
+`LogApplicationSession.open` to claim what this device's submissions came to. A write goes out before its programs run, and its claims follow.
 Readers can still execute unclaimed work without publishing a claim for each replay.
-A write can override this default with `attest: false`. Use `attest: true` on a
+A write can override this default with `attest: false`. Use `attest: 'all'` on a
 session that should also publish results it executes for other devices. The
 verification policy independently determines which results the device accepts.
 

@@ -1,8 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { sha256Sync, utf8 } from '@chronolog/canonical'
-import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
-import type { AuthorityOracle, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
+import type { AuthorityOracle, DomainFoldEngine, FoldInterruptedError, PendingStep, CommandOutcomeRecord, EntryDraft, EntryStatement, FoldRow, LogEntry } from '@chronolog/kernel'
 import type { GuestEntry } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type {
@@ -12,7 +11,6 @@ import type {
 } from '@chronolog/materializer/derivation-table'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 import type { ContentAddressedStore } from '@chronolog/records'
-import type * as Claims from './derivation-claims.js'
 import type { DomainStates } from './log-session-states.js'
 import type { DomainRecord } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
@@ -53,15 +51,12 @@ export interface LogSessionDerivationsAccess {
   readonly identity: LogSession['identity']
   derivations: DerivationModule | null
   readonly engines: Map<string, DomainFoldEngine>
-  /** How many facts the live fold holds, at rest; null while one goes on. */
-  foldedCount(domain: string): number | null
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
-  readonly derivationUses: Map<string, { answers: Map<string, DerivationAnswer>; tables: Map<string, DerivationTable> }>
   /** The writes this device prepares that an abort may stop, by fact id (`DerivationTableOptions.abortFor`). */
   readonly abortable: Map<string, AbortSignal>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
   makeAuthorityOracle(): AuthorityOracle
-  readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string }>
+  readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string; readonly promised?: boolean }>
   /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
   readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>
   readonly domainSpecs: Map<string, DomainRecord>
@@ -70,7 +65,9 @@ export interface LogSessionDerivationsAccess {
   /** Where what a claim names is on this device, and what the service gives anyone. */
   readonly claimed: { cas(): ContentAddressedStore | undefined; readonly states: DomainStates; readonly hostHolds: ReadonlySet<string> }
   readonly claimAnySize: boolean
-  commitAuthored(domain: string, draft: OwnDraft, options: { readonly attest: boolean | 'deferred' }): Promise<{
+  /** Per domain, how many bytes the runs were worth that nobody claimed since the last claim (`claimsFor`). */
+  readonly worthLeft: Map<string, number>
+  commitAuthored(domain: string, draft: OwnDraft, options: { readonly attest: boolean }): Promise<{
     readonly entry: LogEntry
     readonly factId: string
     readonly provisionalOutcome: CommandOutcomeRecord | undefined
@@ -132,82 +129,19 @@ export async function ensureDerivations(session: LogSessionDerivationsAccess): P
   session.derivationClaims = index
 }
 
-export interface PreparedFold {
-  readonly factId: string
-  readonly base: DomainFoldEngine
-  /** How many facts `base` held. */
-  readonly items: number
-  readonly engine: DomainFoldEngine
-  readonly authorityVersion: number
-  readonly result: readonly CommandOutcomeRecord[]
-  readonly folded: FoldedFact
-  readonly tables: Map<string, DerivationTable>
-}
-
-export interface AttestedFold {
-  readonly answers: Map<string, DerivationAnswer>
-  readonly prepared?: PreparedFold
-}
-
-/**
- * Fold `entry` on a copy of what this device shows, while the domain folds on, recording only
- * requests actually executed here. An answer taken from another writer is theirs. `known`: with what is known already; it rejects where something would have to run.
- */
-export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, entry: LogEntry, signal?: AbortSignal, known = false): Promise<AttestedFold> {
-  // The run that is stopped before it begins is the one nobody has an answer for
-  if (known) return attestNow(session, domain, entry, AbortSignal.abort())
-  for (;;) {
-    try { return await attestNow(session, domain, entry, signal) } catch (err) {
-      // It rests on a fact that is not folded yet: what it would compute without that one is not
-      // this device's to claim
-      if (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished') throw err
-      const move = session.nextFoldMove(domain)
-      if (move !== undefined) await move
-      else if (!await session.withDomainLock(domain, () => session.actOnPending(domain, once(commandTopics(entry))))) return { answers: new Map() }
-      signal?.throwIfAborted()
-    }
-  }
-}
-
-async function attestNow(session: LogSessionDerivationsAccess, domain: string, entry: LogEntry, signal?: AbortSignal): Promise<AttestedFold> {
-  const used = new Map<string, DerivationAnswer>()
-  const live = session.engines.get(domain)!
-  const view = session.authorityView
-  const authorityVersion = view?.version ?? -1
-  // Use exactly the live fold's authority position, including expiring grants.
-  // A backdated write must still be inserted in order by a rebuild.
-  const at = entry.head.at!
-  const current = at >= (view?.latestTimeMs ?? 0)
-  const position = current ? at : Number.MAX_SAFE_INTEGER
-  const items = session.foldedCount(domain)
-  const engine = live.trial()
+/** Whether what the programs of `entry` come to is known already: it folds on a copy of what this device shows with no run of its own. */
+export async function ranAlready(session: LogSessionDerivationsAccess, domain: string, entry: LogEntry): Promise<boolean> {
+  const view = session.authorityView, at = entry.head.at!
+  // The live fold's authority position, grants that end included
+  const position = at >= (view?.latestTimeMs ?? 0) ? at : Number.MAX_SAFE_INTEGER
+  const engine = session.engines.get(domain)!.trial()
   await session.syncBindings(engine, domain, position)
-  const factId = entry.id
-  const tables = new Map<string, DerivationTable>()
-  let result: readonly CommandOutcomeRecord[]
-  const folded: FoldedFact[] = []
-  session.derivationUses.set(factId, { answers: used, tables })
-  if (signal !== undefined) session.abortable.set(factId, signal)
+  // The run that is stopped before it begins is the one nobody has an answer for
+  session.abortable.set(entry.id, AbortSignal.abort())
   try {
-    // The isolated preflight demand-pages the same content as ordinary folding. A cold
-    // author may know a descriptor before its code; unavailable content still interrupts
-    // before any fact is authored, and advisory prefetch never determines correctness.
-    result = await session.fold(engine, [{
-      entry,
-      authorityPosition: position,
-      authority: session.makeAuthorityOracle(),
-      committed: one => { folded.push(one) },
-    }])
-  } finally {
-    session.derivationUses.delete(factId)
-    if (signal !== undefined) session.abortable.delete(factId)
-  }
-  for (const [key, answer] of used) if (answer.basis !== 'executed') used.delete(key)
-  // Claim ingestion may change a trusted answer. Only executed answers
-  // are stable across admission of this very fact.
-  return { answers: used, ...(current && items !== null && folded[0] !== undefined && tables.size === used.size && {
-    prepared: { factId, base: live, items, engine, result, folded: folded[0], tables, authorityVersion },
-  }) }
+    await session.fold(engine, [{ entry, authorityPosition: position, authority: session.makeAuthorityOracle() }])
+    return true
+  } catch { return false } finally { session.abortable.delete(entry.id) }
 }
 
 /** What a device acts on: the topics, and whether what it waits for there is folded (`actOnPending`). */
@@ -238,9 +172,6 @@ export const MAX_PENDING_PASSES = 64
 
 /** Loaded with the first step that this device ran and may claim. */
 const claiming = () => import('./derivation-claims.js')
-export async function claimsFor(session: Claims.Claiming, domain: string, answers: ReadonlyMap<string, DerivationAnswer>, atMs: number): Promise<readonly EntryStatement[]> {
-  return answers.size === 0 ? [] : (await claiming()).claimsFor(session, domain, answers.values(), atMs)
-}
 export async function publishAttestations(session: LogSessionDerivationsAccess): Promise<number> {
   return session.pendingAttestations.size + session.pendingBuildClaims.size === 0 ? 0 : (await claiming()).publishAttestations(session)
 }

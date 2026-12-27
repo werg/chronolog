@@ -45,7 +45,7 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-process-descriptor/v4`) is the primary Chronolog-native Wasm process and process-tree runtime:
 - Mounts `chronolog/vfs` demand-paged at `/mnt` with fine-grained path/directory read-set digests (`validateWasiProcV3Reads`), immutable CAS `/pkg/<name>` tool packages (`chronolog-pkg/v1`, `runtime: 'wasi-proc-v3'`, including lazy CAS `tool.libRoot` trees), and ephemeral `/tmp`.
 - Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports resumable continuations with 4 KiB Merkle pages inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
-- Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and non-blocking `attest: 'deferred'` execution claims for low-contention shared computers.
+- Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and execution claims that follow their write in an entry of their own.
 
 A reducer that needs to know what a run read asks for it:
 `derive({ fn, inputs, context, reads: true })` answers `{ output, reads }` instead of the output
@@ -236,12 +236,19 @@ Build receipts and audit receipts are both claims: there is one signer, one veri
 - **Bindings and packages:** a `bind` fact names a module ref (a package's outputRef). The package itself carries no provenance; a `chronolog/registry` release names its `derivation`, and builder claims bind that derivation to the package.
 - **Publications:** a `chronolog/publications` release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. The input is the source commit tree, salted when the source is private.
 - **Checkpoints:** an owner or admin device signs a checkpoint of a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
-- **Claims in entries:** `@chronolog/derivations` carries claims and challenges as notes in a page log's entries (`claimNote`, `challengeNote`). A claim about what a write ran stands in the write's own entry; another device's stands in an entry of its own.
-  - **When a write claims.** With `modules.derive.attest` a write says what its runs came to, wherever bringing that costs the others less than running it: what is new in it may
-    hold 64 KB, and 64 bytes more for each unit of fuel the runs computed for (10,000 instructions of WebAssembly). What they read and wrote doesn't count as work. One rule for public and private domains; `claimAnySize: true` claims all of it, for a log with devices that run nothing
+- **Claims in entries:** `@chronolog/derivations` carries claims and challenges as notes in a page log's entries (`claimNote`, `challengeNote`). They stand in an entry of their own and name the write whose run they are about.
+  - **A write goes out before its programs run**: to its peers and to the service, as soon as it is signed and stored. The others can run it meanwhile, and nobody else's write makes it run again.
+    What it came to follows, a run of many commands in one entry.
+  - **Who waits for a claim.** A write that will be claimed says so (`runs`), with the computing that its author expects: what the same program last took there. A device that trusts the author
+    leaves the step unexecuted for a while where that saves it something: all wait where a second of computing or more is expected (150 million instructions), for as long as a slow device would take
+    and at most two minutes, and one that would have to fetch the program first waits about four seconds. When nothing came by then it runs the step itself, as it does at once for everything else,
+    and for a topic that its user acts on. A long run that was announced is claimed whatever its content weighs.
+  - **What is claimed.** `modules.derive.attest` says of which runs a device claims the results: of its own writes (`'own'`), or of all it runs (`'all'`); `submit({ attest })` decides for one write.
+    It does so wherever bringing the result costs the others less than running it: what is new in it may
+    hold 64 KB, and 64 bytes more for each unit of fuel the runs computed for (10,000 instructions of WebAssembly). What they read and wrote doesn't count as work. Sending it brings along what runs before it left and nobody claimed, so what those were worth counts too. One rule for public and private domains; `claimAnySize: true` claims all of it, for a log with devices that run nothing
     themselves (claims-only). Where nothing is claimed the others run it.
     The build of a program is claimed up to 32 MiB. Making a larger one again takes seconds, less than most devices need to send it.
-  - **When its content is sent.** The claim only names things. If all of it is small (64 KB) it goes with the write in one request. Otherwise it goes after the write has landed, and nobody waits:
+  - **When its content is sent.** The claim only names things. If all of it is small (64 KB) it goes with the claim in one request. Otherwise it goes after the claim has landed, and nobody waits:
     whoever finds a claim without its content looks for it once and then runs the step. So it's no harm if the author leaves before it was sent.
   - **In a private domain** a run comes to the same as in a public one: it names the files and lists it writes by their own hashes, and nothing in its record depends on the group's key.
     The claim also says where the sealed copies lie (`context.sealed`), for the readers of the domain alone, since the claim is sealed too.

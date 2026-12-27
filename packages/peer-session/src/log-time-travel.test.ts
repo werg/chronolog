@@ -51,7 +51,7 @@ describe('reading the machine at a past moment', () => {
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'reader', accountId: 'bob' })
     type Policy = { readonly mode: 'execute' } | { readonly mode: 'claims-only'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
     const open = async (identity: typeof alice, policy: Policy, store = new MemoryBytesStore()) => {
-      const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, derive: { policy, attest: true } })
+      const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, derive: { policy, attest: 'all' } })
       context.onTestFinished(() => app.close())
       await app.sync()
       return app
@@ -98,10 +98,11 @@ describe('reading the machine at a past moment', () => {
       }
     }
     await expectMoments(writer)
-    // The latest moment goes on from the live fold; the first folds one write again
+    // The latest moment goes on from the live fold; the first folds one write again, unless the live fold kept its place
     // (four writes, and after them this device's claim on the program it compiled)
     expect((await writer.readViewAt({ atMs: Date.now() + 1000 })).cost).toEqual({ reused: 5, folded: 0 })
-    expect((await writer.readViewAt({ factId: moments[0]!.id })).cost).toEqual({ reused: 0, folded: 1 })
+    const { reused, folded } = (await writer.readViewAt({ factId: moments[0]!.id })).cost
+    expect(reused + folded).toBe(1)
     // A time between writes shows the last write at or before it
     const t1 = (await writer.readViewAt({ factId: moments[1]!.id })).at.authorTimeMs
     const between = await writer.readViewAt({ atMs: t1 })

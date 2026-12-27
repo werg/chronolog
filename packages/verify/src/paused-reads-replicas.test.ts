@@ -58,7 +58,7 @@ async function log(context: TestContext, names: string) {
     clearPureWasiProcV3Memo()
     resetPerfCounters()
     const app = await LogApplicationSession.open({ genesis, identity, host: from, store, syncIntervalMs: 0, prefetch: false,
-      derive: { policy: mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 }, attest: true } })
+      derive: { policy: mode === 'execute' ? { mode } : { mode, trustedSigners: '*', threshold: 1 }, attest: 'all' } })
     context.onTestFinished(() => app.close())
     return app
   }

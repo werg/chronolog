@@ -60,7 +60,7 @@ async function pageLog(context: TestContext, reducer: string, descriptorOf: (app
     { domain: 'os', isDefaultDomain: true, topics: ['process'] },
   ] })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-    derive: { ...EXECUTE, attest: true }, ...(ownerSandbox === undefined ? {} : { sandbox: ownerSandbox }) })
+    derive: { ...EXECUTE, attest: 'all' }, ...(ownerSandbox === undefined ? {} : { sandbox: ownerSandbox }) })
   context.onTestFinished(() => app.close())
   await app.sync()
   const descriptor = await descriptorOf(app)

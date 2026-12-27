@@ -10,7 +10,7 @@ async function lastCommit(app: LogApplicationSession): Promise<unknown> {
   return (await app.query<{ commits: unknown[] }>('source', { kind: 'commits', shas: [head] })).commits[0]
 }
 
-const EXECUTE = { policy: { mode: 'execute' } } as const, trusting = (...signers: LogPrincipalIdentity[]) => ({ policy: { mode: 'trust', trustedSigners: signers.length === 0 ? '*' : new Set(signers.map(s => s.id)), threshold: 1 }, attest: true }) as const
+const EXECUTE = { policy: { mode: 'execute' } } as const, trusting = (...signers: LogPrincipalIdentity[]) => ({ policy: { mode: 'trust', trustedSigners: signers.length === 0 ? '*' : new Set(signers.map(s => s.id)), threshold: 1 }, attest: 'all' }) as const
 
 it('can be tried before it is written, with the files it writes', async () => {
   const p = await page(EXECUTE)
@@ -48,7 +48,7 @@ it('is taken from whoever claims it, also when they had tried it before', async 
 })
 
 it('is claimed later where the write did not wait for it', async () => {
-  const p = await page({ ...trusting(), attest: 'deferred' })
+  const p = await page({ ...trusting(), attest: 'all' })
   await p.run(p.a)
   await p.a.sync()
   await p.a.sync()

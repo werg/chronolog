@@ -59,13 +59,12 @@ The descriptor links its program, so whoever keeps the descriptor keeps the code
 
 #### A run that takes long
 
-An entry is dated when it goes out, after its programs ran on the author's device. The clock that the run saw (`tx.clockMs`) stands beside the date, and may be as much older as the topic's
+An entry goes out, with its date, before its programs run, so a run may take as long as it likes. Where it ran before that, in a simulation that is then submitted or in a write that waited
+offline and is dated anew, the clock that the run saw (`tx.clockMs`) stands beside the date, and may be as much older as the topic's
 binding allows: `config: { clockBehindMs: 86_400_000 }` for a day. **Give each topic that runs programs this, and the drives they write to.** One without it is given the date as its clock, and
-doesn't hold up the others in the same write. Only if it runs something itself that goes by the time, the whole write keeps the date it began with: then a run that takes longer than its signers wait
-is refused as too late, and runs again.
+doesn't hold up the others in the same write. Only if it runs something itself that goes by the time does it run once more.
 
-- With it a run is made once, however long it takes, and whatever others write meanwhile. It runs again only if somebody changed what it read.
-- The same goes for a write that waited offline, and for a simulation that the person looked at for a while: `submit({ ...asked, from: trial })`.
+- With it such a run is made once, however long the person looked at the simulation (`submit({ ...asked, from: trial })`) or the write waited. It runs again only if somebody changed what it read.
 - `timeMs: tx.authorTimestampMs` makes the date part of what the run asks for, and each new date another run. Take `tx.clockMs`.
 - **Rules go by the date**, never by the clock, since the author picks the clock: `ctx.before(until)`, not `tx.clockMs < until`. A topic whose binding allows nothing gets the date as its
   `tx.clockMs`, also from a program that has an older one.
@@ -92,20 +91,13 @@ for another is not used, and one whose recorded reads are too large or too deep 
 executing replica then runs the program. `DerivationTable.verifyRequest(request)` checks one request
 without running anything for the others.
 
-Attested authoring decodes the canonical fact before preflight and keeps that
-preflight and the final local fold under one domain lock. Different domains can
-still progress concurrently: their claim collectors and cached program instances
-are separate, even when they bind identical code and configuration. Private
+A write goes out before its programs run here, to the service and to whoever is linked. It is folded at its place as on every other device, and
+what its runs came to is claimed in an entry of its own afterwards ([who waits for that](DERIVATIONS.md#where-derivations-appear)). Different
+domains progress concurrently: their cached program instances are separate, even when they bind identical code and configuration. Private
 bindings retain their own refusal boundary in either binding order.
 
-Use `tx.opId` for derivation inputs that identify an attested write: it is made from the command, its author and its request. Adding an
-execution claim changes `tx.factId`. The author checks the requests again on the
-final signed bytes, using memoized answers for unchanged requests. If an input,
-read set or output changes, submission fails with `ATTESTATION_REQUEST_CHANGED`
-before the write enters local state or the outbox. Its operation ID remains
-available. Concurrent simulations cannot contribute claims to the write.
-An attesting replica retains independently executed answers for ordinary
-publication if preflight fails. A matching same-fact claim suppresses duplicates.
+Use `tx.opId` for derivation inputs that identify a write: it is made from the command, its author and its request, so a simulation, the write
+made from it and one that is written again at a later date ask for the same run. `tx.factId` changes with each.
 
 A single valid CAS node can travel alone even if
 it exceeds the 2 MiB multi-node batch target. The default HTTP body limit for
@@ -132,10 +124,10 @@ acts on:
   `interruptedFolds` reports it with reason `derivation-pending` and the derivation hash, and
   `pendingDerivations(domain)` lists it. The reducer never sees it, the fact has no outcome yet and
   the domain shows what came before it. The fold goes on from that fact, never again from the
-  start, when a claim for the step arrives, when the grace passes (checked on sync), when this
-  device writes to or simulates on the domain (its own write runs the pending steps first and
-  claims nothing computed on a fold that still waits), on `resolvePending(domain)`, or before a
-  release. Omitted, a step runs at once; `Infinity` runs it only on need. It never applies to this
+  start, when a claim for the step arrives, when the grace passes, when this
+  device writes to or simulates on the domain (its own write is out by then, and the pending steps run before it folds), on `resolvePending(domain)`, or before a
+  release. Omitted, a step runs at once unless its author said that a claim follows and waiting for it
+  saves something ([who waits](DERIVATIONS.md#where-derivations-appear)); `Infinity` runs it only on need. It never applies to this
   device's own facts, to continuations or to a `claims-only` replica.
 - `verify` picks the claimed answers a replica runs itself before a final read or a checkpoint
   leaves it: `'never'`, `'always'` or `{ sample: n, seed? }` (about one in `n`, a fixed pick per
@@ -1113,17 +1105,17 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
   it acts at the call, by the target's [mask](#signals-between-processes).
 - **All processes of a job stop.** What it starts runs in the same slices and takes signals at the same
   boundaries ([a long-running job](#a-long-running-job)).
-- **A run this device prepares can be aborted.** `LogApplicationSession.submit` and `simulate`
-  (also through a page's owner port) take an `AbortSignal`. An abort while the device prepares
-  the write, including running its derivations before signing (`attest: true`), rejects with the
-  signal's reason and leaves no fact and no claim: nothing it computed is recorded, so nothing
-  needs to be deterministic about it. Once the write is stored the abort has no effect.
+- **A run can be aborted before it is written.** `simulate` (also a branch's, and through a page's owner
+  port) takes an `AbortSignal`: an abort rejects with the signal's reason and leaves no fact and no
+  claim, so nothing needs to be deterministic about it. For a command that a person may stop, simulate
+  it with a signal and submit it `from` that: it runs once. `submit` takes a signal too, which counts
+  until the write is stored. After that it is out, and others may be running it.
 - **A one-shot run stops at once on a run lane.** Wasm cannot be interrupted on its own thread,
   and compiling a large program (CPython) to stop at slices just to make it abortable costs more
   than it saves. So a session given a run lane (`derive.runLane`: `createNodeWasiRunLane`,
-  `createBrowserWasiRunLane`) runs each one-shot derivation of a write or preview prepared with
+  `createBrowserWasiRunLane`) runs each one-shot derivation of a simulation with
   a signal on a worker of its own, the same code on the same content. An abort terminates that
-  worker: the write rejects at once, and the run leaves nothing behind, since the worker writes
+  worker: the simulation rejects at once, and the run leaves nothing behind, since the worker writes
   to the session's store only when the run ends. The next run starts on a new worker. A run that
   ends gives its worker back, and the lane keeps one idle worker warm, its compiled programs
   cached and the content its runs loaded held and checked (up to the store's `maxCacheBytes`)

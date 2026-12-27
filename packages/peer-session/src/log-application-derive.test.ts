@@ -1,4 +1,4 @@
-import { handIn, said, written } from './entries.fixture.js'
+import { claimsAbout, handIn, said, written } from './entries.fixture.js'
 import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { deferred } from './content-test-fixture.js'
 import { isJoined } from './datalog-authority.js'
@@ -39,7 +39,7 @@ export default {
 };
 `
 
-async function setup(context: TestContext, publish: boolean | 'own' = false) {
+async function setup(context: TestContext, publish: false | 'own' | 'all' = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner', domains: [
@@ -86,7 +86,7 @@ const updates = (stdin: string, reject = false) => [
   { topic: 'publication', command: 'guard', input: { reject } },
 ]
 
-describe('application submissions with same-fact derivation claims', () => {
+describe('application submissions whose runs are claimed', () => {
   it('publishes while an unrelated pull is blocked and keeps the write pending until acknowledgement', async context => {
     const { app, host } = await setup(context, 'own')
     const gate = deferred<void>(), pulling = deferred<void>()
@@ -122,7 +122,8 @@ describe('application submissions with same-fact derivation claims', () => {
       gate.resolve()
       await sync
     }
-    expect(uploads).toHaveBeenCalledTimes(2)
+    // The second write, and what both came to
+    expect(uploads).toHaveBeenCalledTimes(3)
     expect(await app.query('process', null)).toMatchObject({ count: 2, text: 'echo\0next' })
   })
 
@@ -138,15 +139,15 @@ describe('application submissions with same-fact derivation claims', () => {
     const own = await app.submit({ operationId: 'own', updates: updates('local') })
     const plain = await app.submit({ operationId: 'plain', updates: updates('plain'), attest: false })
     await app.sync()
-    const claims = async (id: string) => claimsIn(said((await app.exportHistory({ factIds: [id] })).facts[0]!.entry))
-    expect(await claims(other.id)).toEqual([])
-    expect(await claims(own.id)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
-    expect(await claims(plain.id)).toEqual([])
+    const claims = (id: string) => claimsAbout(app.session, 'os', id)
+    expect(claims(other.id)).toEqual([])
+    expect(claims(own.id)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
+    expect(claims(plain.id)).toEqual([])
     expect(await app.session.publishAttestations()).toBe(0)
   })
 
   it('reuses one Wasm execution across a matching explicit simulation and attested submit', async context => {
-    const { app } = await setup(context, true)
+    const { app } = await setup(context, 'all')
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
     context.onTestFinished(() => { run.mockRestore() })
     const submission = { operationId: 'simulate-and-submit', authorTimeMs: Date.now(), updates: updates('once') }
@@ -158,8 +159,8 @@ describe('application submissions with same-fact derivation claims', () => {
     const write = await app.submit(submission)
     expect(await write.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await app.query('process', null)).toEqual(simulation.states['process'])
-    const fact = said((await app.exportHistory({ factIds: [write.id] })).facts[0]!.entry)
-    expect(claimsIn(fact)).toHaveLength(1)
+    await app.sync()
+    expect(claimsAbout(app.session, 'os', write.id)).toHaveLength(1)
     expect(run).toHaveBeenCalledTimes(1)
 
     // Each write gets a fresh author time: one dated before a closed window is refused as late
@@ -176,7 +177,7 @@ describe('application submissions with same-fact derivation claims', () => {
   })
 
   it('a simulation is submitted as itself: several may wait, whatever is written in between, and each that still holds runs nothing again', async context => {
-    const { app } = await setup(context, true)
+    const { app } = await setup(context, 'all')
     const run = vi.spyOn(wasi, 'executeWasiProcV3')
     context.onTestFinished(() => { run.mockRestore() })
     const one = { updates: updates('one') }, two = { updates: updates('two') }
@@ -199,25 +200,7 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(run).toHaveBeenCalledTimes(3)
   })
 
-  it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {
-    const { app } = await setup(context, true)
-    const submission = { operationId: 'stable-request', attest: true }
-    await expect(app.submit({ ...submission, updates: [
-      { topic: 'process', command: 'run', input: { stdin: 'abc', useFactId: true } },
-    ] })).rejects.toThrow('ATTESTATION_REQUEST_CHANGED')
-    expect(await app.operations.get(submission.operationId)).toBeNull()
-    expect(await app.query('process', null)).toBeNull()
-    // Both attempts executed. Neither is attested by the refused fact.
-    expect(await app.session.publishAttestations()).toBe(2)
-    expect(await app.session.publishAttestations()).toBe(0)
-    const retry = await app.submit({ ...submission, updates: updates('stable') })
-    expect(await app.session.publishAttestations()).toBe(0)
-    await app.sync()
-    expect(await retry.finalized()).toMatchObject({ outcome: 'accepted' })
-    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0stable' })
-  })
-
-  it('keeps same-domain simulation answers out of a preflight stalled on a cold program', async context => {
+  it('keeps same-domain simulation answers out of a write stalled on a cold program', async context => {
     const fixture = await setup(context)
     const app = await coldWriter(context, fixture)
     const candidate = await app.session.openCandidate('os')
@@ -228,7 +211,7 @@ describe('application submissions with same-fact derivation claims', () => {
     const hook = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
       if (hashes.includes(programHash)) programFetches++
       if (simulated === undefined && hashes.includes(programHash)) {
-        // A simulation while the preflight waits for the program: it waits on the same request
+        // A simulation while the write waits for the program: it waits on the same request
         simulated = candidate.simulate(updates('simulation')).then(run => run.topicState('process'))
         await new Promise(resolve => setTimeout(resolve, 10))
       }
@@ -239,12 +222,11 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await simulated).toMatchObject({ text: 'echo\0simulation' })
     expect(programFetches).toBe(1)
     await app.sync()
-    const fact = said((await app.exportHistory({ factIds: [operation.id] })).facts[0]!.entry)
-    expect(claimsIn(fact)).toHaveLength(1)
+    expect(claimsAbout(app.session, 'os', operation.id)).toHaveLength(1)
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0author' })
   })
 
-  it('authors nothing while a preflight program is unavailable, then retries once content returns', async context => {
+  it('sends a write whose program is unavailable here, and folds it once the content returns', async context => {
     const fixture = await setup(context)
     const app = await coldWriter(context, fixture)
     const { host, programHash } = fixture
@@ -256,22 +238,51 @@ describe('application submissions with same-fact derivation claims', () => {
     })
     context.onTestFinished(() => missing.mockRestore())
     const submission = { operationId: 'waiting-author', updates: updates('after recovery'), attest: true }
-    await expect(app.submit(submission)).rejects.toMatchObject({
-      code: 'FOLD_INTERRUPTED', reason: 'missing-content', missing: [programHash],
-    })
-    // Before the run, by the run while it waits, then for it with all its parts, then by itself: and no more
-    expect(missing.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => hash === programHash)).toHaveLength(4)
-    expect(await app.operations.get(submission.operationId)).toBeNull()
-    expect((await app.history({ topics: ['process'], limit: 32 })).commands).toEqual([])
+    const operation = await app.submit(submission)
+    expect((await operation.inspect()).materialized).toBeNull()
+    expect(app.session.interruptedFolds.get('os')).toMatchObject({ reason: 'missing-content' })
     expect(await app.query('process', null)).toBeNull()
-    expect(await app.query('publication', null)).toBeNull()
+    // Others can run it meanwhile
+    await vi.waitFor(async () => {
+      await fixture.app.sync()
+      expect(await fixture.app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0after recovery' })
+    }, { timeout: 5_000 })
     missing.mockRestore()
 
-    const operation = await app.submit(submission)
+    expect((await app.submit(submission)).id).toBe(operation.id)
     await app.sync()
     expect((await operation.finalized()).outcome).toBe('accepted')
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0after recovery' })
     expect((await app.history({ topics: ['process'], limit: 32 })).commands).toHaveLength(1)
+  })
+
+  it.for([true, false])('is with its peers and the service while its program still runs here (attest: %s)', async (attest, context) => {
+    const { app, host } = await setup(context), started = deferred<void>(), gate = deferred<void>(), given: string[] = []
+    const execute = wasi.executeWasiProcV3
+    const run = vi.spyOn(wasi, 'executeWasiProcV3').mockImplementation(async (...args) => { started.resolve(); await gate.promise; return execute(...args) })
+    const sent = vi.spyOn(host, 'submitEntries')
+    context.onTestFinished(() => { gate.resolve(); run.mockRestore(); sent.mockRestore() })
+    context.onTestFinished(app.session.onPeerFacts(event => { if (event.source === 'author' && event.domain === 'os') given.push(...event.copies) }))
+    // A sync is going on, as in a page that is open
+    const pull = host.pullAfter.bind(host), pulling = deferred<void>(), pulled = deferred<void>()
+    vi.spyOn(host, 'pullAfter').mockImplementationOnce(async (...args) => { pulling.resolve(); await pulled.promise; return pull(...args) })
+    const syncing = app.sync()
+    await pulling.promise
+    const submitting = app.submit({ operationId: 'at-once', updates: updates('at once'), attest })
+    await started.promise
+    await vi.waitFor(() => { expect(sent).toHaveBeenCalledTimes(1) })
+    expect(given).toHaveLength(1)
+    const stored = await pull(app.logId, 'os', '')
+    expect(stored.entries.map(e => said(e.entry!)).filter(e => e.commands.some(c => c.topic === 'process'))).toMatchObject([{ request: { id: 'at-once' }, notes: attest ? [{ relation: 'runs' }] : [] }])
+    gate.resolve()
+    const op = await submitting
+    // Who wrote it reads it as soon as `submit` answers
+    expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0at once' })
+    pulled.resolve()
+    await syncing
+    await app.sync()
+    expect(claimsAbout(app.session, 'os', op.id)).toHaveLength(attest ? 1 : 0)
+    expect(run).toHaveBeenCalledTimes(1)
   })
 
   it('attests once, finalizes both parts, and retains the original write across concurrent retries and reopen', async context => {
@@ -294,8 +305,8 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(app.session.finalCommand('os', first.id)?.parts.map(part => part.outcome)).toEqual(['accepted', 'accepted'])
     const original = said((await app.exportHistory({ factIds: [first.id] })).facts[0]!.entry)
     expect(original.commands).toHaveLength(2)
-    expect(claimsIn(original)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
-    expect(claimsIn(original)).toHaveLength(1)
+    expect(claimsIn(original)).toEqual([])
+    expect(claimsAbout(app.session, 'os', first.id)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
     const expected = await app.query('process', null)
 
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host,
@@ -369,30 +380,18 @@ describe('application submissions with same-fact derivation claims', () => {
     expect(await bob.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
 
-  it('attest: "deferred" enqueues command intents immediately without blocking on execution and publishes claims asynchronously', async context => {
-    const { app, genesis, host, owner, descriptor, programHash } = await setup(context, false)
-    // 1. Submit two concurrent shared-machine commands via the deferred fast path:
-    //    neither blocks on local derivation execution or carries inline execution claims.
-    const first = await app.submit({ operationId: 'deferred-1', updates: updates('first deferred'), attest: 'deferred' })
-    const second = await app.submit({ operationId: 'deferred-2', updates: updates('second deferred'), attest: 'deferred' })
-    // Neither has folded provisionally yet — zero local execution latency on submit()!
-    expect((await first.inspect()).materialized).toBeNull()
-    expect((await second.inspect()).materialized).toBeNull()
-    expect(await app.query('process', null)).toBeNull()
-
-    // 2. Sync sequences both intents immediately, folds once in final settled order, and
-    //    automatically publishes their execution claims via publishAttestations().
+  it('several writes go out one after another, and what each came to is claimed after them', async context => {
+    const { app, genesis, host, owner, descriptor, programHash } = await setup(context)
+    const first = await app.submit({ operationId: 'one', updates: updates('first'), attest: true })
+    const second = await app.submit({ operationId: 'two', updates: updates('second'), attest: true })
+    expect(await app.query('process', null)).toMatchObject({ count: 2, text: 'echo\0second' })
     await app.sync()
     expect((await first.finalized()).outcome).toBe('accepted')
     expect((await second.finalized()).outcome).toBe('accepted')
     const expected = await app.query('process', null)
-    expect(expected).toMatchObject({ count: 2, text: 'echo\0second deferred' })
+    expect(claimsIn(said((await app.exportHistory({ factIds: [first.id] })).facts[0]!.entry))).toEqual([])
 
-    // The original intent facts themselves carried ZERO inline claims (fast path!).
-    const firstFact = said((await app.exportHistory({ factIds: [first.id] })).facts[0]!.entry)
-    expect(claimsIn(firstFact)).toEqual([])
-
-    // 3. A cold claims-only trusting replica converges from the deferred claim fact with ZERO execution!
+    // A device that runs nothing takes the claims
     const reader = await LogApplicationSession.open({
       genesis,
       identity: createLogIdentity(),
@@ -413,7 +412,7 @@ describe('application submissions with same-fact derivation claims', () => {
 
 describe('who decides derivations: the decide capability', () => {
   it('a role without decide lets anonymous guests write but not decide, even under trustedSigners: "*"', async context => {
-    const { app, genesis, host, descriptor, programHash } = await setup(context, true)
+    const { app, genesis, host, descriptor, programHash } = await setup(context, 'all')
 
     // Allow anonymous guests to write commands to the log, WITHOUT decide: a role of read and write only
     await app.defineRole('poster', { label: 'Can post', caps: ['read', 'write'] })
@@ -427,7 +426,7 @@ describe('who decides derivations: the decide capability', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
+      derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     context.onTestFinished(() => anonApp.close())
     await anonApp.sync()
@@ -487,7 +486,7 @@ describe('who decides derivations: the decide capability', () => {
     // The visitor's first write joins the open page, and it attests its own command
     const visitorApp = await LogApplicationSession.open({
       genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
+      derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     context.onTestFinished(() => visitorApp.close())
     await visitorApp.sync()
@@ -521,7 +520,7 @@ describe('who decides derivations: the decide capability', () => {
   }, 30_000)
 
   it('a write for the family carries its execution claims itself', async context => {
-    const { genesis, host, owner, descriptor, programHash } = await setup(context, true)
+    const { genesis, host, owner, descriptor, programHash } = await setup(context, 'all')
 
     // Public pages default to writeTarget: 'family' so commands follow across forks.
     const device = new MemoryBytesStore()
@@ -532,7 +531,7 @@ describe('who decides derivations: the decide capability', () => {
       store: device,
       syncIntervalMs: 0,
       writeTarget: 'family',
-      derive: { policy: { mode: 'execute' }, attest: true },
+      derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     context.onTestFinished(() => familyApp.close())
     await familyApp.sync()
@@ -553,10 +552,9 @@ describe('who decides derivations: the decide capability', () => {
       submitError = err
     }
     expect(submitError).toBeNull()
-    // Its claims are queued with it, not left to the fold's later publication: a sync pushes both at once, so no reader sees the command without them
+    // It goes alone, and its claims follow
     stop()
-    expect(observed).toEqual([[2, 2]])
-    expect(familyApp.session.pendingCount).toBe(2)
+    expect(observed).toEqual([[1, 1]])
     await familyApp.sync()
     expect((await op!.finalized()).outcome).toBe('accepted')
     expect(await familyApp.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })

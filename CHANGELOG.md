@@ -8,6 +8,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A write goes out before its programs run**, to its peers and to the service, and always in the same way. It used to be held until its run had ended here, ran again whenever
+  somebody else wrote meanwhile, and could get lost with the tab. What it came to follows in an entry of its own (docs/DERIVATIONS.md).
+  - `submit({ attest })` is `true` or `false`; `'deferred'` is gone. For a session `modules.derive.attest` is `false`, `'own'` or `'all'` (`true` before).
+  - The `signal` of `submit` counts until the write is stored. For a run that a person may stop: `simulate` with the signal, then `submit({ ...asked, from })`, which runs once.
+  - `ATTESTATION_REQUEST_CHANGED` and `LogSession.onOperationHint` are gone, and a write whose program is missing here is sent all the same: it folds when the program came.
+- **A long run holds up nothing but what rests on it**: other writes, syncs, entries of others, and members admitted meanwhile are taken while it goes on, and it still runs once (docs/PARALLEL_FOLDS.md).
+- **Others wait for the result of a long run instead of all running it**, and so does a device that would have to fetch the program first. A write says what computing its author expects, by what the
+  program last took. Whoever trusts the author waits for a limited time and then runs it itself.
 - **A result is sent only where that is quicker than running it again.** The rule (64 KB, and 64 bytes for each unit of fuel) took an instruction of WebAssembly for a
   unit, which is 10,000, and what a run wrote for work, so everything was sent. `costs().fuel` counts in the same units as a budget now. `claimAnySize` sends all, as before.
 

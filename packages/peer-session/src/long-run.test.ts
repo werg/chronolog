@@ -1,14 +1,13 @@
 /**
- * An entry's date is when it goes out, and the clock its programs saw is a part of its own (docs/ENTRY_FORMAT.md, `clock`): a run may take longer than the voters
- * wait. It is made once, unless somebody changed what it read.
+ * An entry goes out before its programs run, so a run may take longer than the voters wait. One that was tried first is dated when it goes out, and the clock its
+ * programs saw is a part of its own (docs/ENTRY_FORMAT.md, `clock`). It is made once, unless somebody changed what it read.
  */
 import { casRef, MemoryBytesStore, putBlobDag, putPackageDag } from '@chronolog/records'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
-import { claimsIn } from '@chronolog/derivations'
 import { expect, it, onTestFinished, vi, type TestContext } from 'vitest'
 import * as wasi from '../../materializer/src/wasi-proc-v3.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
-import { handIn, held, written } from './entries.fixture.js'
+import { claimsAbout, handIn, held, written } from './entries.fixture.js'
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, type LogPrincipalIdentity } from './index.js'
 import { notaryPolicy } from './log-anchors.js'
 
@@ -42,7 +41,7 @@ async function page(context: TestContext, limit: { readonly clockBehindMs?: numb
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['proc', 'notes', 'bids', 'limit'] }] })
   const open = async (identity: LogPrincipalIdentity, attest = false) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 },
-      derive: { policy: attest ? { mode: 'execute' } : { mode: 'claims-only', trustedSigners: '*', threshold: 1 }, attest } })
+      derive: { policy: attest ? { mode: 'execute' } : { mode: 'claims-only', trustedSigners: '*', threshold: 1 }, attest: attest ? 'all' : false } })
     context.onTestFinished(() => app.close())
     await app.caughtUp()
     return app
@@ -80,23 +79,24 @@ async function page(context: TestContext, limit: { readonly clockBehindMs?: numb
   return { clock, now, host, genesis, ada, ben, A, open, run, settle, rows, entry }
 }
 
-it('a run three times as long as the voters wait lands once, dated when it goes out, and ran once', async context => {
+it('a run three times as long as the voters wait is in the log from its start, lands once and ran once', async context => {
   const { clock, A, ben, open, run, settle, rows, entry } = await page(context), B = await open(ben)
   await settle(A, B)
   const began = clock.t
   run.during = async () => {
     // Others go on meanwhile, and the voters close past the date the run began at
     for (let k = 0; k < 3; k++) { await B.write('notes', 'add', k); await settle(B) }
+    there = B.session.heldEntries('app')!.filter(({ said }) => said.commands.some(c => c.command === 'run')).length
   }
+  let there = 0
   const op = await A.write('proc', 'run', 'make')
   await settle(A, B)
   expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
-  expect(run.count).toBe(1)
-  const { head, clock: saw, notes } = entry(A, op.id)
-  expect(saw).toBeGreaterThanOrEqual(began)
-  expect(head.at! - saw!).toBeGreaterThan(3 * WINDOW)
-  expect(claimsIn({ notes } as never)).toHaveLength(1)
-  for (const app of [A, B]) expect(await rows(app)).toEqual([{ what: 'make', date: head.at, clock: saw, out: 'echo\0' + '0\0make\0' }])
+  expect([run.count, there]).toEqual([1, 1])
+  const { head, clock: saw } = entry(A, op.id)
+  expect([head.at! >= began, head.at! < began + WINDOW, saw]).toEqual([true, true, null])
+  expect(claimsAbout(A.session, 'app', op.id)).toHaveLength(1)
+  for (const app of [A, B]) expect(await rows(app)).toEqual([{ what: 'make', date: head.at, clock: head.at, out: 'echo\0' + '0\0make\0' }])
   expect(await A.refusals()).toEqual([])
 }, 120_000)
 
@@ -120,25 +120,26 @@ it('one that waited offline until its date was closed is written again with what
   expect(await A.refusals()).toEqual([])
 }, 120_000)
 
-it('where somebody changed what it read meanwhile it runs again, by the clock of then, and lands once', async context => {
+it('what somebody writes while it runs comes after it, and it runs again only where it went out too late', async context => {
   const { clock, A, ben, open, run, settle, rows } = await page(context), B = await open(ben)
   await settle(A, B)
   run.during = async () => {
     run.during = async () => undefined
+    // It is there before the voters close its date
+    await vi.waitFor(async () => { await B.caughtUp(); expect(B.session.heldEntries('app')!.some(({ said }) => said.commands.some(c => c.command === 'run'))).toBe(true) })
     clock.t += 3 * WINDOW
     await B.write('proc', 'note', 'mine')
-    await settle(A, B)
+    await settle(B)
   }
-  const began = clock.t, op = await A.write('proc', 'run', 'make')
+  const op = await A.write('proc', 'run', 'make')
   await settle(A, B)
   expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
-  expect(run.count).toBe(2)
-  const [mine, made, ...more] = await rows(A)
-  expect([mine!.what, made!.what, made!.out, more]).toEqual(['mine', 'make', 'echo\0' + '1\0make\0', []])
-  expect(made!.clock).toBeGreaterThan(began + 3 * WINDOW)
-  expect(await rows(B)).toEqual([mine, made])
+  expect(run.count).toBe(1)
+  const [made, mine, ...more] = await rows(A)
+  expect([made!.what, made!.out, mine!.what, more]).toEqual(['make', 'echo\0' + '0\0make\0', 'mine', []])
+  expect(await rows(B)).toEqual([made, mine])
 
-  // The same for one that was written already, and came too late
+  // This one comes too late, and somebody has changed what it read
   A.setOnline(false)
   await A.write('proc', 'run', 'again')
   clock.t += 20
@@ -148,7 +149,7 @@ it('where somebody changed what it read meanwhile it runs again, by the clock of
   await settle(A, B)
   const last = (await rows(A)).slice(2)
   expect(last.map(r => [r.what, r.out])).toEqual([['more', undefined], ['again', 'echo\0' + '3\0again\0']])
-  expect(run.count).toBe(4)
+  expect(run.count).toBe(3)
   expect(await rows(B)).toEqual(await rows(A))
 }, 120_000)
 
@@ -203,7 +204,7 @@ it('a topic that goes by the date is given no other clock, also by a program tha
   const { A, clock, run, settle, rows } = await page(context)
   await settle(A)
   run.during = async () => { clock.t += 3 * WINDOW }
-  const op = await A.write('proc', 'run', 'tell')
+  const asked = { updates: [{ topic: 'proc', command: 'run', input: 'tell' }] }, op = await A.submit({ ...asked, from: await A.simulate(asked) })
   await settle(A)
   expect(await op.finalized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
   const [[made], [bid]] = [await rows(A), await rows(A, 'bids')]
@@ -214,10 +215,13 @@ it('a topic that goes by the date is given no other clock, also by a program tha
 it.each([
   ['a program looks at the date before it runs anything', true, HOUR], ['only a later part goes by the limit', false, HOUR],
   ['a program looks at the date, and the topic of the limit allows no other clock', true, undefined], ['a later part does, and its topic allows no other clock', false, undefined],
-] as const)('a limit that passes during the run refuses the write with the program\'s own reason: %s', async (_, early, clockBehindMs) => {
+] as const)('a limit that passes while it is tried refuses the write with the program\'s own reason: %s', async (_, early, clockBehindMs) => {
   const { clock, A, run, settle, rows, entry } = await page({ onTestFinished } as unknown as TestContext, clockBehindMs === undefined ? {} : { clockBehindMs })
   await settle(A)
-  const until = clock.t + 30 * WINDOW, both = (input: unknown) => A.submit({ updates: [{ topic: 'proc', command: 'run', input }, { topic: 'limit', command: 'use', input: 'it' }] })
+  const until = clock.t + 30 * WINDOW, both = async (input: unknown) => {
+    const asked = { updates: [{ topic: 'proc', command: 'run', input }, { topic: 'limit', command: 'use', input: 'it' }] }
+    return A.submit({ ...asked, from: await A.simulate(asked) })
+  }
   await A.write('limit', 'until', until)
   await settle(A)
   // One that is done before the limit counts, dated when it goes out, and ran once
@@ -234,7 +238,7 @@ it.each([
   expect(await late.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'TOO_LATE' })
   expect(entry(A, late.id).head.at).toBeGreaterThanOrEqual(until)
   // Nothing is claimed for a run that nobody asks for any more
-  expect(claimsIn({ notes: entry(A, late.id).notes } as never)).toHaveLength(early ? 0 : 1)
+  expect(claimsAbout(A.session, 'app', late.id)).toHaveLength(early ? 0 : 1)
   expect([run.count, (await rows(A)).length, (await rows(A, 'limit')).length]).toEqual([2, 1, 2])
 }, 120_000)
 

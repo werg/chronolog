@@ -90,7 +90,7 @@ origin = `http://127.0.0.1:${address.port}`
 const seeds = { signingSeed: new Uint8Array(32).fill(7), wrapSeed: new Uint8Array(64).fill(8) }, identity = createLogIdentity(seeds)
 const genesis = await createLog(service.service, { finality: notaryPolicy(service.service.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }),
   creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs'] }] })
-const node = await LogApplicationSession.open({ genesis, identity, host: service.service, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: true } })
+const node = await LogApplicationSession.open({ genesis, identity, host: service.service, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: 'all' } })
 await node.sync()
 const descriptorRef = await bindReader(node, await compileWasmContinuation(wat(readerText()), { ...READER_LIMITS, allowWasi: true, polls: 'io+fuel' }))
 setup = encodeLogWire({ genesis, seeds, descriptorRef } satisfies PausedReadsLog)

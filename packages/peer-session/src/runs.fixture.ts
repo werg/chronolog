@@ -94,9 +94,9 @@ export default {
 
 /**
  * A private domain with a repository and programs that write files into it. `drive`: also with a drive, and a process that stays (`EDITOR`). `more`: other
- * topics of its own, for the test to bind. `open`: the domain is public. `beside`: topics of a public domain `open` beside it.
+ * topics of its own, for the test to bind. `open`: the domain is public. `maxFuel`: the most instructions a run may take. `beside`: topics of a public domain `open` beside it.
  */
-export async function page(derive: OpenLogApplicationOptions['derive'], programs: readonly Uint8Array[] = [writes('/src/new', 'a new file')], drive = false, { more = [], beside = [], open: isPublic = false }: { readonly more?: readonly string[]; readonly beside?: readonly string[]; readonly open?: boolean } = {}) {
+export async function page(derive: OpenLogApplicationOptions['derive'], programs: readonly Uint8Array[] = [writes('/src/new', 'a new file')], drive = false, { more = [], beside = [], open: isPublic = false, maxFuel = 50_000_000 }: { readonly more?: readonly string[]; readonly beside?: readonly string[]; readonly open?: boolean; readonly maxFuel?: number } = {}) {
   const clock = { t: Date.now() }, host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t }), owner = createLogIdentity(), member = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: notaryPolicy(host.info().voterId, { quietMs: 50, intervalMs: 0 }),
@@ -111,7 +111,7 @@ export async function page(derive: OpenLogApplicationOptions['derive'], programs
     return app
   }
   const a = await open(owner), std = await seedStandardModules(a.cas), limits = { maxMemoryBytes: 4 << 20, stackMemoryBytes: 64 * 1024 }
-  const describe = (program: string) => putWasiProcV3Descriptor(a.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 50_000_000, maxMemoryBytes: limits.maxMemoryBytes, queriesLog: true })
+  const describe = (program: string) => putWasiProcV3Descriptor(a.cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel, maxMemoryBytes: limits.maxMemoryBytes, queriesLog: true })
   const descriptors: string[] = []
   for (const bytes of programs) descriptors.push(await describe(casRef((await putBlobDag(a.cas, bytes, 'public')).hash)))
   const module = casRef(await a.cas.put(utf8(REDUCER), [], 'public'))

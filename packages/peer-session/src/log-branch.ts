@@ -167,9 +167,8 @@ export interface LogBranch {
    * Cherry-pick pending entries back onto the parent log (all entries, or the given indices).
    * Promotes any locally created overlay CAS nodes before submitting and removes each entry only
    * after the parent accepts it.
-   * Pass `attest: 'deferred'` to enqueue immediately without waiting for inline re-attestation.
    */
-  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean | 'deferred' }): Promise<readonly LogOperation[]>
+  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean }): Promise<readonly LogOperation[]>
   /**
    * Read-only bounded export of reachable public CAS nodes for explicit opt-in promotion (for
    * example, transferring a locally executed checkpoint DAG before `spawn({ initialCheckpointRoot })`).

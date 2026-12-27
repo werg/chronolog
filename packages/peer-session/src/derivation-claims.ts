@@ -9,7 +9,7 @@ import { domainLabel } from './domain-records.js'
 import { PUBLICATION_READS } from './log-content-probe.js'
 import { canIAttest, type LogSessionDerivationsAccess } from './log-session-derivations.js'
 
-export type Claiming = Pick<LogSessionDerivationsAccess, 'domainSpecs' | 'claimed' | 'claimAnySize'>
+export type Claiming = Pick<LogSessionDerivationsAccess, 'domainSpecs' | 'claimed' | 'claimAnySize' | 'worthLeft'>
 
 /** Where the readers of `domain` will find `roots`, of which at most `most` bytes may be new to them. Nothing is sent. In a private domain the sealed copies are made, under the key of `atMs`. */
 async function claimable(session: Claiming, domain: string, roots: readonly string[], most: number, atMs: number): Promise<readonly string[] | null> {
@@ -41,7 +41,8 @@ async function claimable(session: Claiming, domain: string, roots: readonly stri
 /**
  * So many bytes are worth sending for a claim, whatever its run took, and so many more for each fuel it computed for (10,000 instructions of WebAssembly): about
  * what a phone sends in the time it takes to run them. Beyond that it is quicker for everybody to run it. What a run wrote is no work here: it is what would be
- * sent, and would always pay for itself.
+ * sent, and would always pay for itself. What a claim names goes out whole, with what runs before it left that nobody claimed: so what those were worth counts too
+ * (`worthLeft`), and whoever takes it is spared all of them.
  */
 const CLAIM_BYTES = 64 * 1024, CLAIM_BYTES_PER_FUEL = 64
 /** The same for a build of a program. Making one takes seconds even of a compiler's 90 MB, and that build has 250 MB. */
@@ -51,15 +52,16 @@ const CLAIM_BUILD_BYTES = 32 * 1024 * 1024
  * The claims for `answers`, which this device executed as of `atMs`: what it says of each run besides the output is the read set (`reads`), for a machine run
  * the pages it touched (`hotPages`, advice a replica that runs the next step prefetches by; no claim key, output or read set commits to it:
  * docs/LAZY_MEMORY.md, D), and in a private domain where the sealed copies of output and read set lie (`sealed`). None for a run whose content is new to the
- * others and more than it is worth (`modules.derive.claimAnySize`).
+ * others and more than it is worth (`modules.derive.claimAnySize`), unless they wait for it (`promised`).
  */
-export async function claimsFor(session: Claiming, domain: string, answers: Iterable<DerivationAnswer>, atMs: number, of?: string): Promise<readonly EntryStatement[]> {
+export async function claimsFor(session: Claiming, domain: string, answers: Iterable<DerivationAnswer>, atMs: number, of?: string, promised = false): Promise<readonly EntryStatement[]> {
   const isPublic = domainLabel(session.domainSpecs.get(domain)) === 'public', claims: EntryStatement[] = []
   for (const a of answers) {
     const hotPages = isPublic ? a.hotPagesRef : undefined, roots = [a.outputRoot, a.readsRoot, ...hotPages === undefined ? [] : [hotPages]].map(parseCasRef)
-    const worth = session.claimAnySize ? Infinity : CLAIM_BYTES + CLAIM_BYTES_PER_FUEL * (a.usage === undefined ? 0 : computingFuel(meteredUsage(a.usage), DEFAULT_COST_SCHEDULE))
-    const lie = await claimable(session, domain, roots, worth, atMs)
-    if (lie === null) continue
+    const worth = (session.worthLeft.get(domain) ?? 0) + CLAIM_BYTES + CLAIM_BYTES_PER_FUEL * (a.usage === undefined ? 0 : computingFuel(meteredUsage(a.usage), DEFAULT_COST_SCHEDULE))
+    const lie = await claimable(session, domain, roots, session.claimAnySize || promised ? Infinity : worth, atMs)
+    if (lie === null) { session.worthLeft.set(domain, worth); continue }
+    session.worthLeft.delete(domain)
     claims.push(claimNote({
       kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot, runtime: a.profile,
       // `of`: which entry's command it ran. Who is no member claims only for their own (`#guestOf` in the service)
@@ -77,15 +79,14 @@ export async function claimsFor(session: Claiming, domain: string, answers: Iter
 export async function publishAttestations(session: LogSessionDerivationsAccess): Promise<number> {
   const mine = session.identity.id
   const byDomain = new Map<string, EntryStatement[]>()
-  for (const [key, { domain, answer: a, factId }] of session.pendingAttestations) {
-    if (session.derivationUses.has(domain)) continue
+  for (const [key, { domain, answer: a, factId, promised }] of session.pendingAttestations) {
     session.pendingAttestations.delete(key)
     const spec = session.domainSpecs.get(domain)
     if (spec === undefined) continue
     const label = domainLabel(spec)
     const claimed = session.derivationClaims?.claims(a.keys.drvHash, label).some(c => c.signerHex === mine && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
     if (claimed) continue
-    byDomain.set(domain, [...byDomain.get(domain) ?? [], ...await claimsFor(session, domain, [a], session.now(), factId)])
+    byDomain.set(domain, [...byDomain.get(domain) ?? [], ...await claimsFor(session, domain, [a], session.now(), factId, promised)])
   }
   // A build is a derivation too: its key, the program it gave, the build format
   for (const [key, { domain, programRef, format }] of session.pendingBuildClaims) {

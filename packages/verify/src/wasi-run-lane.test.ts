@@ -90,7 +90,7 @@ async function fixture(context: TestContext, onStart?: () => void) {
   const store = new MemoryBytesStore()
   const app = await LogApplicationSession.open({
     genesis, identity, host, store, syncIntervalMs: 0,
-    derive: { policy: { mode: 'execute' }, attest: true, runLane: counted },
+    derive: { policy: { mode: 'execute' }, attest: 'all', runLane: counted },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -104,8 +104,10 @@ async function fixture(context: TestContext, onStart?: () => void) {
   const module = casRef(await app.cas.put(utf8(REDUCER), [], 'public'))
   expect((await app.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { derive: { descriptors } } })).ok).toBe(true)
   await app.sync()
-  const run = (key: string, which: number, signal?: AbortSignal) =>
-    app.submit({ updates: [{ topic: 'tool', command: 'run', input: { key, which } }], attest: true, ...(signal === undefined ? {} : { signal }) })
+  const updates = (key: string, which: number) => [{ topic: 'tool', command: 'run', input: { key, which } }]
+  const preview = (key: string, which: number, signal: AbortSignal) => app.simulate({ updates: updates(key, which), signal })
+  const run = (key: string, which: number, from?: Awaited<ReturnType<typeof preview>>) =>
+    app.submit({ updates: updates(key, which), attest: true, ...(from === undefined ? {} : { from }) })
   const reopen = async () => {
     const replica = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       derive: { policy: { mode: 'execute' }, attest: false } })
@@ -113,7 +115,7 @@ async function fixture(context: TestContext, onStart?: () => void) {
     await replica.sync()
     return replica
   }
-  return { app, store, run, reopen, lanes: () => ({ started, ended }), workers: () => ({ spawned, terminated }) }
+  return { app, store, run, preview, reopen, lanes: () => ({ started, ended }), workers: () => ({ spawned, terminated }) }
 }
 
 describe('warm run lane lifetime', () => {
@@ -237,18 +239,18 @@ describe('warm run lane lifetime', () => {
   })
 })
 
-describe('aborting a one-shot run on a run lane', () => {
-  it('stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread', async context => {
+describe('aborting a one-shot run on a run lane, before it is written', () => {
+  it('stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread, once', async context => {
     // Exercise routing and worker termination with finite fuel first. A lost signal on
     // either path would otherwise strand the test in an uninterruptible spin.
     const stop = new AbortController()
     const probe = await fixture(context, () => stop.abort())
-    await expect(probe.run('probe', 2, stop.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(probe.preview('probe', 2, stop.signal)).rejects.toMatchObject({ name: 'AbortError' })
     expect(probe.workers()).toEqual({ spawned: 1, terminated: 1 })
     await probe.app.simulate({ updates: [{ topic: 'tool', command: 'run', input: { key: 'preview', which: 2 } }], signal: new AbortController().signal })
     expect(probe.lanes()).toEqual({ started: 2, ended: 2 })
 
-    const { app, store, run, reopen, lanes, workers } = await fixture(context)
+    const { app, store, run, preview, reopen, lanes, workers } = await fixture(context)
     const content = () => store.keys('cas/')
     const before = await content()
     expect(before.length).toBeGreaterThan(0)
@@ -264,9 +266,8 @@ describe('aborting a one-shot run on a run lane', () => {
       await expect(running).rejects.toMatchObject({ name: 'AbortError' })
       expect(Date.now() - aborted).toBeLessThan(2_000)
     }
-    await abortWhileRunning(signal => run('gone', 0, signal))
-    // A preview, the same.
-    await abortWhileRunning(signal => app.simulate({ updates: [{ topic: 'tool', command: 'run', input: { key: 'gone', which: 0 } }], signal }))
+    await abortWhileRunning(signal => preview('gone', 0, signal))
+    await abortWhileRunning(signal => preview('gone', 0, signal))
     // Each aborted run's worker was terminated.
     expect(lanes()).toEqual({ started: 2, ended: 2 })
     expect(workers()).toEqual({ spawned: 2, terminated: 2 })
@@ -278,10 +279,12 @@ describe('aborting a one-shot run on a run lane', () => {
     // The next run goes to a new worker, and later ones to the same; with no signal, a run goes to the
     // session's own thread. Both answer the same.
     const kept = new AbortController()
-    expect(await (await run('lane', 1, kept.signal)).materialized()).toMatchObject({ outcome: 'accepted' })
+    /** Tried where it can be stopped, and then written as what was tried. */
+    const tried = async (key: string, which: number) => run(key, which, await preview(key, which, kept.signal))
+    expect(await (await tried('lane', 1)).materialized()).toMatchObject({ outcome: 'accepted' })
     expect(await (await run('thread', 1)).materialized()).toMatchObject({ outcome: 'accepted' })
     // The nearest refusal: a run out of fuel fails the same way on its worker as on the thread.
-    expect(await (await run('short-lane', 2, kept.signal)).materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(await (await tried('short-lane', 2)).materialized()).toMatchObject({ outcome: 'accepted' })
     expect(await (await run('short-thread', 2)).materialized()).toMatchObject({ outcome: 'accepted' })
     kept.abort()
     // The next run started a new worker, and the runs after it reused it (warm).
