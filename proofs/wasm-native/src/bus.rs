@@ -3,11 +3,14 @@
 //! After the witness is committed the verifier draws `beta` and `gamma`, a tuple becomes `beta + tag*gamma_0 + sum gamma_j*word_j` in GF(2^128), and a GKR argument shows both grand products.
 //! Products and not sums of inverses: in a field of characteristic two a sum counts multiplicities only modulo two.
 //!
+//! A long run's rows can be in several proofs, the shards. Each shows only what its own two products are to each other, and all of these together have to come out even. Their `beta` and `gamma` are
+//! drawn from the commitments of all.
+//!
 //! All tuple columns of a side lie in one multilinear, the longest first, and what is left over is one. The argument ends in one evaluation of each side at a common point. Its low coordinates are a
 //! point over a chip's rows, so per chip one fold of the committed table over its rows and one small sumcheck lead to an evaluation of what was committed.
 
 use binius_alloc::{Allocator, VecLike};
-use binius_field::{Field, PackedField, WideMul, field::FieldOps};
+use binius_field::{Field, PackedField, WideMul, arithmetic_traits::InvertOrZero, field::FieldOps};
 use binius_ip::{MultilinearEvalClaim, channel::IPVerifierChannel, prodcheck};
 use binius_ip_prover::{
     channel::IPProverChannel,
@@ -71,7 +74,7 @@ fn side(chip: &Chip, push: bool) -> impl Iterator<Item = &Flush> {
 }
 
 /// Only the chips decide how many numbers are drawn.
-fn n_gammas(chips: &[(&Chip, usize)]) -> usize {
+pub fn n_gammas(chips: &[(&Chip, usize)]) -> usize {
     1 + chips
         .iter()
         .flat_map(|(c, _)| &c.flushes)
@@ -168,18 +171,32 @@ fn scales(
         .expect("two sides")
 }
 
-/// What both sides' products are multiplied with: the tuples of the boundary, and those that one side lacks. A tuple of zeros is worth `beta`. Rows that say nothing push and pull such tuples, not
-/// equally many of both.
-fn known_products(boundary: &Boundary, stack: &Stack, beta: B128, gammas: &[B128]) -> [B128; 2] {
+/// Whether all shards together with the boundary push what they pull. `ratios` has what each shard's pulled tuples come to, over its pushed ones. A tuple of zeros is worth `beta`: rows that say nothing
+/// push and pull such tuples, not equally many of both.
+pub fn balanced(
+    chips: &[(&Chip, usize)],
+    boundary: &Boundary,
+    beta: B128,
+    gammas: &[B128],
+    ratios: &[B128],
+) -> Result<(), Error> {
+    let mut all = boundary.push.iter().chain(&boundary.pull);
+    if all.any(|(_, words)| words.len() >= n_gammas(chips)) {
+        return Err("a tuple that no chip could take".into());
+    }
+    let stack = Stack::new(chips);
     let [push, pull] = boundary_products(boundary, &beta, gammas);
     let [pushed, pulled] = [
-        stack.tuples[0] + boundary.push.len(),
-        stack.tuples[1] + boundary.pull.len(),
+        stack.tuples[0] * ratios.len() + boundary.push.len(),
+        stack.tuples[1] * ratios.len() + boundary.pull.len(),
     ];
-    [
-        push * power(&beta, pulled.saturating_sub(pushed)),
-        pull * power(&beta, pushed.saturating_sub(pulled)),
-    ]
+    let push = push * power(&beta, pulled.saturating_sub(pushed));
+    let pull = pull * power(&beta, pushed.saturating_sub(pulled));
+    if push == pull * ratios.iter().copied().product::<B128>() {
+        Ok(())
+    } else {
+        Err("the proof is not about this program and this output".into())
+    }
 }
 
 /// What the claim at the point is made of beside the witness: the tuples' beta, constants, and the ones that no tuple covers.
@@ -204,21 +221,16 @@ fn known_rest(
 /// hiding) then doesn't grow with the program.
 #[must_use]
 pub struct Known<E> {
+    /// What the pulled tuples come to, over the pushed ones: for [`balanced`].
+    pub ratio: E,
+    /// `beta` and the `gammas` first.
     pub drawn: Vec<E>,
     pub claimed: Vec<E>,
 }
 
 impl Known<B128> {
-    pub fn check(&self, chips: &[(&Chip, usize)], boundary: &Boundary) -> Result<(), Error> {
+    pub fn check(&self, chips: &[(&Chip, usize)]) -> Result<(), Error> {
         let stack = Stack::new(chips);
-        if boundary
-            .push
-            .iter()
-            .chain(&boundary.pull)
-            .any(|(_, words)| words.len() >= n_gammas(chips))
-        {
-            return Err("a tuple that no chip could take".into());
-        }
         let mut drawn = self.drawn.as_slice();
         let mut take = |n: usize| {
             let (a, b) = drawn.split_at(n);
@@ -239,13 +251,12 @@ impl Known<B128> {
             .zip(&scales)
             .map(|((c, _), s)| weights(c, s, gammas))
             .collect();
-        let mut values = known_products(boundary, &stack, beta, gammas).to_vec();
-        values.push(known_rest(
+        let mut values = vec![known_rest(
             &scales,
             weights.iter().map(|w| w.1),
             beta,
             lambda,
-        ));
+        )];
         for (w, _) in &weights {
             let eq = eq_ind_partial_eval_scalars(take(w.len().ilog2() as usize));
             values.push(w.iter().zip(eq).map(|(w, e)| *w * e).sum());
@@ -268,7 +279,7 @@ pub struct Claim<E> {
 pub fn prove<P, A, C>(
     chips: &[(&Chip, usize)],
     columns: &[&Columns],
-    boundary: &Boundary,
+    shared: Option<&[B128]>,
     channel: &mut C,
     alloc: &A,
 ) -> Vec<Claim<B128>>
@@ -278,8 +289,14 @@ where
     A: Allocator,
     C: IPProverChannel<B128>,
 {
-    let beta = channel.sample();
-    let gammas = channel.sample_many(n_gammas(chips));
+    let first = match shared {
+        Some(numbers) => {
+            numbers.iter().for_each(|v| channel.send_public_claim(*v));
+            numbers.to_vec()
+        }
+        None => channel.sample_many(1 + n_gammas(chips)),
+    };
+    let (beta, gammas) = (first[0], first[1..].to_vec());
     let stack = Stack::new(chips);
 
     let provers_and_products = [true, false].map(|push| {
@@ -308,9 +325,7 @@ where
         (prover, product.get(0))
     });
     let [(push, product_push), (pull, product_pull)] = provers_and_products;
-    known_products(boundary, &stack, beta, &gammas)
-        .into_iter()
-        .for_each(|v| channel.send_public_claim(v));
+    channel.send_public_claim(product_pull * product_push.invert_or_zero());
     channel.send_many(&[product_push, product_pull]);
     let selector = channel.sample();
     let BatchProveOutput { eval_point, evals } = batch_prove(
@@ -387,25 +402,29 @@ where
         .collect()
 }
 
-/// Whoever calls it has to check what is `Known` too.
+/// Whoever calls it has to check what is `Known` too. `shared`: the first random numbers come from outside, and have to be compared with those.
 pub fn verify<C>(
     chips: &[(&Chip, usize)],
+    shared: bool,
     channel: &mut C,
 ) -> Outcome<Vec<Claim<C::Elem>>, Known<C::Elem>>
 where
     C: IPVerifierChannel<B128>,
     C::Elem: FieldOps<Scalar = B128> + From<B128>,
 {
-    let beta = channel.sample();
-    let gammas = channel.sample_many(n_gammas(chips));
+    let mut first = vec![];
+    for _ in 0..1 + n_gammas(chips) {
+        first.push(if shared {
+            channel.recv_public_claim()?
+        } else {
+            channel.sample()
+        });
+    }
     let stack = Stack::new(chips);
 
-    let known_push = channel.recv_public_claim()?;
-    let known_pull = channel.recv_public_claim()?;
+    let ratio = channel.recv_public_claim()?;
     let [product_push, product_pull] = channel.recv_array()?;
-    channel.assert_zero(
-        product_push.clone() * known_push.clone() - product_pull.clone() * known_pull.clone(),
-    )?;
+    channel.assert_zero(product_push.clone() * ratio.clone() - product_pull.clone())?;
     let selector = channel.sample();
     let mix = |a: C::Elem, b: C::Elem, r: &C::Elem| a.clone() + r.clone() * (a + b);
     let claim = MultilinearEvalClaim {
@@ -429,8 +448,9 @@ where
 
     let mut claims = vec![];
     let mut known = Known {
-        drawn: [&[beta], &gammas[..], point, &[lambda]].concat(),
-        claimed: vec![known_push, known_pull, rest],
+        ratio,
+        drawn: [&first[..], point, &[lambda]].concat(),
+        claimed: vec![rest],
     };
     for (i, mut sum) in sums.into_iter().enumerate() {
         let mut challenges = vec![];

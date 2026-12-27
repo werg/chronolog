@@ -1,7 +1,7 @@
 //! Runs that never happened, by whoever may choose every row freely: none has a proof.
 
 use chronolog_wasm_native::chip::Chip;
-use chronolog_wasm_native::machine::{Class, Inst, Program, Run, Shown, Space, chips};
+use chronolog_wasm_native::machine::{Class, Inst, Program, Run, Shards, Shown, Space, chips};
 use chronolog_wasm_native::system::System;
 use rand::rng;
 
@@ -35,14 +35,24 @@ fn used(run: &Run) -> Vec<(Chip, usize)> {
         .filter_map(|(c, log)| Some((c, (*log)?)))
         .collect()
 }
+fn sharded(run: &Run, n: usize, hiding: bool) -> (System, Shards<'_>) {
+    let shards = run.split(n, &mut rng());
+    let used = chips().into_iter().zip(&shards.sizes);
+    let used = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
+    (System::new(used, 1, hiding, n), shards)
+}
 fn holds(program: &Program, run: &Run, shown: &Shown) -> bool {
     let boundary = program.boundary(shown);
     let holds = |hiding| {
-        let system = System::new(used(run), 1, hiding);
-        let proof = system.prove(&[], &boundary, &run.columns(), rng());
+        let system = System::new(used(run), 1, hiding, 1);
+        let proof = system.prove(&[], &boundary, |_| run.columns(), rng());
         system.verify(&[], &boundary, &proof).is_ok()
     };
     let open = holds(false);
+    // The same rows in three proofs
+    let (system, shards) = sharded(run, 3, false);
+    let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
+    assert_eq!(open, system.verify(&[], &boundary, &proof).is_ok());
     // With hiding nobody gets a proof out of the honest prover if there is none
     assert_eq!(
         open,
@@ -167,8 +177,8 @@ fn the_end_of_a_space_is_not_a_cell_of_it() {
 #[test]
 fn what_is_drawn_depends_on_what_is_shown() {
     let (p, run) = (five(), five().run(&[], 10).unwrap());
-    let system = System::new(used(&run), 1, false);
-    let prove = |shown: &Shown| system.prove(&[], &p.boundary(shown), &run.columns(), rng());
+    let system = System::new(used(&run), 1, false, 1);
+    let prove = |shown: &Shown| system.prove(&[], &p.boundary(shown), |_| run.columns(), rng());
     let proof = prove(&run.shown);
     assert!(proof == prove(&run.shown));
     assert!(
@@ -184,10 +194,10 @@ fn what_is_drawn_depends_on_what_is_shown() {
 #[test]
 fn a_hiding_proof_is_another_one_each_time() {
     let (p, run) = (five(), five().run(&[], 10).unwrap());
-    let system = System::new(used(&run), 1, true);
+    let system = System::new(used(&run), 1, true, 1);
     let [a, b] =
-        [(); 2].map(|()| system.prove(&[], &p.boundary(&run.shown), &run.columns(), rng()));
-    assert_eq!(a.len(), b.len());
+        [(); 2].map(|()| system.prove(&[], &p.boundary(&run.shown), |_| run.columns(), rng()));
+    let (a, b) = (&a[0], &b[0]);
     let same = a
         .as_chunks::<8>()
         .0
@@ -269,4 +279,30 @@ fn a_block_is_hashed_and_not_otherwise() {
     // Another state to begin with, though the memory has this one
     run.rows_of("sha256")[8 + 16] ^= 1;
     assert!(!holds(&p, &run, &shown));
+}
+
+/// Every shard is one of its place in one proof, and no part of another.
+#[test]
+fn shards_belong_together() {
+    let p = five();
+    let run = p.run(&[], 10).unwrap();
+    let boundary = p.boundary(&run.shown);
+    for hiding in [false, true] {
+        let (system, shards) = sharded(&run, 3, hiding);
+        let [a, b] = [(); 2].map(|()| system.prove(&[], &boundary, |i| shards.columns(i), rng()));
+        system.verify(&[], &boundary, &a).unwrap();
+        let no = |proof: Vec<Vec<u8>>| assert!(system.verify(&[], &boundary, &proof).is_err());
+        no(a[..2].to_vec());
+        no(vec![a[1].clone(), a[0].clone(), a[2].clone()]);
+        no(vec![a[0].clone(), a[1].clone(), a[1].clone()]);
+        // The commitments of one, and the rest of another
+        let mut mixed = a.clone();
+        let blinds = run.split(3, &mut rng());
+        let other = system.prove(&[], &boundary, |i| blinds.columns(i), rng());
+        mixed[1] = other[1].clone();
+        no(mixed);
+        if hiding {
+            assert_ne!(a, b);
+        }
+    }
 }

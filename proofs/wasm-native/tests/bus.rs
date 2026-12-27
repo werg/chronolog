@@ -88,7 +88,7 @@ fn holds_in(
     let mut r = run(300);
     let end = r.end;
     change(&mut r);
-    let system = System::new(vec![(step(), 9), (product(), 10)], 1, hiding);
+    let system = System::new(vec![(step(), 9), (product(), 10)], 1, hiding, 1);
     let mut columns = vec![
         fill(&step(), &r.steps, 9),
         fill(&product(), &r.products, 10),
@@ -96,7 +96,7 @@ fn holds_in(
     tamper(&mut columns);
     let (steps, end) = claim(end);
     let (statement, boundary) = ([steps, end], boundary(steps, end));
-    let proof = system.prove(&statement, &boundary, &columns, rng());
+    let proof = system.prove(&statement, &boundary, |_| columns.clone(), rng());
     system.verify(&statement, &boundary, &proof).is_ok()
 }
 
@@ -151,17 +151,15 @@ fn a_changed_proof_does_not_hold() {
 }
 fn changed(hiding: bool) {
     let r = run(300);
-    let system = System::new(vec![(step(), 9), (product(), 10)], 1, hiding);
+    let system = System::new(vec![(step(), 9), (product(), 10)], 1, hiding, 1);
     let boundary = boundary(300, r.end);
-    let proof = system.prove(
-        &[1],
-        &boundary,
-        &[
+    let columns = |_| {
+        vec![
             fill(&step(), &r.steps, 9),
             fill(&product(), &r.products, 10),
-        ],
-        rng(),
-    );
+        ]
+    };
+    let proof = system.prove(&[1], &boundary, columns, rng());
     system.verify(&[1], &boundary, &proof).unwrap();
     assert!(system.verify(&[2], &boundary, &proof).is_err());
     assert!(
@@ -174,9 +172,10 @@ fn changed(hiding: bool) {
             .verify(&[1], &self::boundary(300, r.end ^ 1), &proof)
             .is_err()
     );
-    for at in [0, proof.len() / 3, proof.len() / 2, proof.len() - 1] {
+    let n = proof[0].len();
+    for at in [0, n / 3, n / 2, n - 1] {
         let mut other = proof.clone();
-        other[at] ^= 1;
+        other[0][at] ^= 1;
         assert!(system.verify(&[1], &boundary, &other).is_err(), "byte {at}");
     }
 }

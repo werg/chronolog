@@ -29,12 +29,15 @@ fn main() -> Result<(), chronolog_wasm_native::Error> {
     let start = Instant::now();
     let program = sealed::program(&wasm)?;
     println!("{} lines in {:?}", program.lines.len(), start.elapsed());
+    // In millions
+    let most = std::env::var("WORDS").map_or(32, |v| v.parse().expect("a number")) << 20;
     let start = Instant::now();
-    let proof = sealed::prove(&program, inv, 1 << 28, rng())?;
+    let proof = sealed::prove(&program, inv, 1 << 32, most, rng())?;
     println!(
-        "proved in {:?}: {} bytes",
+        "proved in {:?}, {} shards: {} bytes",
         start.elapsed(),
-        proof.proof.len()
+        proof.shards.len(),
+        proof.shards.iter().map(Vec::len).sum::<usize>()
     );
     let start = Instant::now();
     sealed::verify(&program, &proof)?;

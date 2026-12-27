@@ -3,6 +3,8 @@
 //! A function's stack slots are registers. Everything that keeps a value (slots, globals, linear memory, input and output) is one memory of 64-bit cells, and every access takes a cell's last value and
 //! time from the bus and puts the new ones there. A row says where the next instruction is, so there are no jumps, and an instruction's fuel is counted once per program line and not once per step.
 
+use rand::CryptoRng;
+
 use crate::{
     bus::Boundary,
     chip::{Chip, Columns, Lin},
@@ -22,6 +24,7 @@ mod tag {
     pub const GROWN: u64 = 10; // page, since when
     pub const BORN: u64 = 11; // page, since when, how often it was looked up
     pub const GROWN_CHAIN: u64 = 12; // cell, of memory that wasn't there at first
+    pub const BLIND: u64 = 13; // random numbers, from one shard to the next
 }
 
 pub const FRAME: u64 = 4096;
@@ -695,6 +698,18 @@ fn lines() -> Chip {
     c
 }
 
+/// What hides how a shard's products differ: random numbers that it pushes, and others that it pulls. Inputs: whether it does, the four to push, the four to pull.
+fn blind() -> Chip {
+    let mut c = Chip::new("blind");
+    let on = c.input();
+    c.assert_zero(&on.shr(1));
+    for push in [true, false] {
+        let words = (0..4).map(|_| c.input()).collect();
+        c.flush(push, tag::BLIND, &on, words);
+    }
+    c
+}
+
 /// What the prover brings along, cell by cell. Inputs: on, cell, value.
 fn brought() -> Chip {
     let mut c = Chip::new("input");
@@ -706,10 +721,11 @@ fn brought() -> Chip {
     c
 }
 
-const N_CHIPS: usize = Class::ALL.len() + 7;
-const CELLS: usize = N_CHIPS - 5;
+const N_CHIPS: usize = Class::ALL.len() + 8;
+const BLIND: usize = N_CHIPS - 8;
 const GROWN_CELLS: usize = N_CHIPS - 7;
 const PAGES: usize = N_CHIPS - 6;
+const CELLS: usize = N_CHIPS - 5;
 const LINES: usize = N_CHIPS - 4;
 const BROUGHT: usize = N_CHIPS - 3;
 const LOAD_OVER: usize = N_CHIPS - 2;
@@ -725,6 +741,7 @@ pub fn chips() -> Vec<Chip> {
         })
         .collect();
     out.extend([
+        blind(),
         grown_cells(),
         pages(),
         cells(),
@@ -1238,8 +1255,12 @@ impl Program {
             .iter()
             .zip(chips())
             .map(|(r, c)| {
-                (!r.is_empty())
-                    .then(|| (r.len() / c.n_inputs).next_power_of_two().ilog2().max(3) as usize)
+                (!r.is_empty()).then(|| {
+                    (r.len() / c.n_inputs)
+                        .next_power_of_two()
+                        .ilog2()
+                        .max(LEAST as u32) as usize
+                })
             })
             .collect();
         Ok(Run {
@@ -1333,7 +1354,83 @@ impl Program {
     }
 }
 
+/// A run's rows, spread over so many proofs of the same kind that each has room in memory.
+pub struct Shards<'a> {
+    run: &'a Run,
+    /// How many rows each chip has in every shard, as a power of two.
+    pub sizes: Vec<Option<usize>>,
+    /// The numbers that each shard pushes and the next one pulls.
+    blinds: Vec<[u64; 4]>,
+}
+
+/// The smallest table.
+const LEAST: usize = 3;
+
+impl Shards<'_> {
+    pub fn count(&self) -> usize {
+        self.blinds.len().max(1)
+    }
+    pub fn columns(&self, shard: usize) -> Vec<Columns> {
+        let n = self.count();
+        let parts = chips()
+            .into_iter()
+            .zip(&self.run.rows)
+            .zip(&self.sizes)
+            .enumerate();
+        parts
+            .filter_map(|(k, ((c, rows), log))| {
+                let log = (*log)?;
+                if k == BLIND {
+                    let mut row = vec![1];
+                    row.extend(self.blinds[shard]);
+                    row.extend(self.blinds[(shard + n - 1) % n]);
+                    return Some(c.fill(&row, log));
+                }
+                let each = rows.len().div_ceil(c.n_inputs).div_ceil(n) * c.n_inputs;
+                let from = (shard * each).min(rows.len());
+                Some(c.fill(&rows[from..(from + each).min(rows.len())], log))
+            })
+            .collect()
+    }
+}
+
 impl Run {
+    /// Which rows are in which shard says nothing about the run and needs no order: the bus connects them all.
+    pub fn split(&self, n: usize, rng: &mut impl CryptoRng) -> Shards<'_> {
+        let blind = |_| std::array::from_fn(|_| rng.next_u64());
+        Shards {
+            run: self,
+            sizes: self.sizes(n),
+            blinds: (0..if n > 1 { n } else { 0 }).map(blind).collect(),
+        }
+    }
+
+    /// As few shards as there can be with at most so many committed words in each.
+    pub fn shards(&self, most: usize, rng: &mut impl CryptoRng) -> Shards<'_> {
+        let chips = chips();
+        let words = |n: usize| -> usize {
+            let sizes = self.sizes(n);
+            let each = chips.iter().zip(sizes);
+            each.map(|(c, log)| log.map_or(0, |log| c.n_words() << log))
+                .sum()
+        };
+        // At some point only the smallest tables are left
+        let n = (1..1 << 16).find(|n| words(*n) <= most).unwrap_or(1 << 16);
+        self.split(n, rng)
+    }
+
+    /// How many rows each chip has in each of `n` shards, as a power of two.
+    fn sizes(&self, n: usize) -> Vec<Option<usize>> {
+        let log = |rows: usize| (rows.next_power_of_two().ilog2() as usize).max(LEAST);
+        let rows = self.rows.iter().zip(chips()).enumerate();
+        rows.map(|(k, (r, c))| match r.len() / c.n_inputs {
+            _ if k == BLIND => (n > 1).then_some(LEAST),
+            0 => None,
+            rows => Some(log(rows.div_ceil(n))),
+        })
+        .collect()
+    }
+
     pub fn columns(&self) -> Vec<Columns> {
         chips()
             .iter()

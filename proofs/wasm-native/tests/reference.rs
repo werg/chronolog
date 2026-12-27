@@ -73,8 +73,8 @@ fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
     }
     assert_eq!(run.shown.fuel + value(lower::SHOWN_FUEL), fuel);
     if prove {
-        let (system, boundary) = (System::new(used, 1, false), program.boundary(&run.shown));
-        let proof = system.prove(&[], &boundary, &columns, rng());
+        let (system, boundary) = (System::new(used, 1, false, 1), program.boundary(&run.shown));
+        let proof = system.prove(&[], &boundary, |_| columns.clone(), rng());
         system.verify(&[], &boundary, &proof).unwrap();
     }
 }

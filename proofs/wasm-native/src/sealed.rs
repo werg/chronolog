@@ -19,9 +19,9 @@ const ALL_MEMORY: u64 = 1 << 32;
 #[derive(Clone, Debug)]
 pub struct Proof {
     pub journal: Vec<u8>,
-    /// How many rows each chip has, as a power of two. It is in the open.
+    /// How many rows each chip has in every shard, as a power of two. It is in the open, and so is the number of shards.
     pub sizes: Vec<Option<usize>>,
-    pub proof: Vec<u8>,
+    pub shards: Vec<Vec<u8>>,
 }
 
 /// What a verifier has to know of a module.
@@ -37,9 +37,12 @@ pub fn program(module: &[u8]) -> Result<Program, Error> {
     )?)
 }
 
-fn system(sizes: &[Option<usize>]) -> Result<System, Error> {
+fn system(sizes: &[Option<usize>], shards: usize) -> Result<System, Error> {
     let all = chips();
-    if sizes.len() != all.len() || sizes.iter().flatten().any(|n| !(3..=30).contains(n)) {
+    if sizes.len() != all.len()
+        || sizes.iter().flatten().any(|n| !(3..=30).contains(n))
+        || !(1..=1 << 16).contains(&shards)
+    {
         return Err("sizes that no proof has".into());
     }
     Ok(System::new(
@@ -49,6 +52,7 @@ fn system(sizes: &[Option<usize>]) -> Result<System, Error> {
             .collect(),
         1,
         true,
+        shards,
     ))
 }
 
@@ -78,25 +82,34 @@ pub fn run(
     Ok((run, journal))
 }
 
+/// `most_words`: how much of a run goes into one shard. A shard takes about 200 bytes of memory for each of these words.
 pub fn prove(
     program: &Program,
     inv: Invocation,
     max_steps: u64,
-    rng: impl CryptoRng,
+    most_words: usize,
+    mut rng: impl CryptoRng,
 ) -> Result<Proof, Error> {
     let (run, journal) = run(program, inv, max_steps)?;
-    let proof = system(&run.logs)?.prove(&[], &program.boundary(&run.shown), &run.columns(), rng);
+    let shards = run.shards(most_words, &mut rng);
+    let system = system(&shards.sizes, shards.count())?;
+    let proofs = system.prove(
+        &[],
+        &program.boundary(&run.shown),
+        |i| shards.columns(i),
+        rng,
+    );
     Ok(Proof {
         journal,
-        sizes: run.logs,
-        proof,
+        sizes: shards.sizes,
+        shards: proofs,
     })
 }
 
 pub fn verify(program: &Program, proof: &Proof) -> Result<(), Error> {
-    system(&proof.sizes)?.verify(
+    system(&proof.sizes, proof.shards.len())?.verify(
         &[],
         &program.boundary(&lower::shown(&proof.journal)),
-        &proof.proof,
+        &proof.shards,
     )
 }

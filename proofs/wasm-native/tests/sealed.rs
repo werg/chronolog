@@ -91,7 +91,7 @@ fn a_journal_is_the_one_of_the_reference_and_has_a_proof() {
         run.steps,
         run.n_rows()
     );
-    let proof = sealed::prove(&program, inv, 1 << 24, rng()).unwrap();
+    let proof = sealed::prove(&program, inv, 1 << 24, 1 << 25, rng()).unwrap();
     assert_eq!(
         String::from_utf8(proof.journal.clone()).unwrap(),
         by_reference
