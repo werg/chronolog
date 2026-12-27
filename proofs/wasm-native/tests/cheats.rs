@@ -569,14 +569,14 @@ fn cells_at_rest_are_not_opened() {
     check(&[(at + 1, added, 0)], at, false);
     check(&[(at + 1, end - 1, 0)], at, false);
     check(&[(end, end + 7, 0)], at, false);
-    check(&[(added, end, 1)], at, true);
+    check(&[(added, end, 1)], at, false);
     check(&[(added, end + 1, 1)], at, false);
     // Two that share a cell
     check(&[(at + 1, at + 9, 0), (at + 9, at + 12, 0)], at, false);
     // Neither of the chains, and that of the other pages
     check(&[(at + 1, at + 9, 2)], at, false);
     check(&[(added, added + 6, 0)], new, false);
-    // This is true and says nothing: pages that were there at first aren't on that chain. Who takes the line has to know which they are. No page here lies before the first added one, so it's no part of its chain
+    // A page that was there at first isn't in the other chain. With a system that one begins where the memories do, and there this would hold and say nothing: whoever takes the line has to know
     check(&[(at, at, 1)], at, false);
     // Nor are there cells between nowhere and nowhere
     check(&[(at + 1, at, 0)], at, false);
