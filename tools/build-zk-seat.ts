@@ -10,7 +10,7 @@ import process from 'node:process'
 import console from 'node:console'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { builtHere, NOT_TO_COMMIT } from './lib/built-on.ts'
+import { anyFolder, builtHere, NOT_TO_COMMIT } from './lib/built-on.ts'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const crate = join(root, 'rust/zk-seat')
@@ -64,15 +64,16 @@ if (process.argv.includes('--check')) {
   }
   console.log('zk-seat.wasm is up to date', manifest.wasmSha256)
 } else {
+  const apart = anyFolder(root), targets = join(process.env.CARGO_TARGET_DIR ?? join(crate, 'target'), apart.target)
   const flags = `${FLAGS} --remap-path-prefix=${root}=/chronolog --remap-path-prefix=${process.env.CARGO_HOME ?? join(process.env.HOME ?? '', '.cargo')}=/cargo`
   const result = spawnSync(process.execPath, [
     'tools/protocol-cargo.ts', 'build', '--locked', '--release', '--lib',
     '--manifest-path', 'rust/zk-seat/Cargo.toml',
     '--target', TARGET, '--features', 'wasm-simd',
-  ], { cwd: root, stdio: 'inherit', env: { ...process.env, RUSTFLAGS: flags } })
+  ], { cwd: root, stdio: 'inherit', env: { ...process.env, ...apart.env, CARGO_TARGET_DIR: targets, RUSTFLAGS: flags } })
   if (result.error) throw result.error
   if (result.status !== 0) throw new Error('ZK_SEAT_WASM_BUILD_FAILED')
-  const builtPath = join(process.env.CARGO_TARGET_DIR ?? join(crate, 'target'), `${TARGET}/release/chronolog_zk_seat.wasm`)
+  const builtPath = join(targets, `${TARGET}/release/chronolog_zk_seat.wasm`)
   const bytes = await readFile(builtPath)
   const module = new globalThis.WebAssembly.Module(bytes)
   const exported = new Set(globalThis.WebAssembly.Module.exports(module).map(e => e.name))

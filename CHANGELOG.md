@@ -8,10 +8,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
-- **Wasm-native proofs of runs with files and with several programs are folded, too** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): such a run becomes one proof of 0.74 MB, whatever its length, and its check takes a fifth of a second.
-  A device takes it by the roots of its programs. It makes these itself for programs of up to 1 MB, once for each, and has those of larger ones from its list (`moduleRoots`).
-- **Breaking: Wasm-native proofs made with 0.11.0 aren't taken any more.** Make them again.
-
 ### On-log modules
 
 ## [0.11.0] - 2026-12-27
@@ -50,6 +46,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Folded proofs** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): a run of a program that uses only its arguments, input and output, or a translation, becomes one proof of 0.75 MB, whatever its length. A device checks it in the same memory and time as a small one.
 - **The checker takes slices of long jobs** by the root of the job's module (`slicesHold`).
 - **Breaking: Wasm-native proofs made with 0.10.0 aren't taken any more**, since the form changed. Make them again.
+- **Wasm-native proofs of runs with files and with several programs are folded, too** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): such a run becomes one proof of 0.74 MB, whatever its length, and its check takes a fifth of a second.
+  A device takes it by the roots of its programs. It makes these itself for programs of up to 1 MB, once for each, and has those of larger ones from its list (`moduleRoots`).
+- The programs that sealed proofs run (`BOUND_CODE_REF` and its like) and the check of a seat's hidden proof (`ZK_SHOWN_VERIFIER_REF`) have the same bytes in whatever folder they are built. Their refs are others than in 0.10.0.
 
 ### On-log modules
 
