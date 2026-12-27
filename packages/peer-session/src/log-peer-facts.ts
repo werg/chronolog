@@ -56,6 +56,7 @@
  */
 import { MAX_SIGNERS } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { DueWork } from './due-work.js'
 import { MAX_INTEREST_TOPICS, MAX_INTEREST_TOPIC_CHARS, peerInterestsMatch } from './log-topic-affinity.js'
 import { RESULT_BYTES, RESULT_COUNT, type ResultNode } from './log-result-nodes.js'
 import { bytesToHex, isPrincipalId, type PrincipalId } from '@chronolog/canonical'
@@ -555,7 +556,7 @@ export class PeerFactLink {
   #peerInterests: ReadonlySet<string> | '*' = '*'
   /** Non-interested facts queued for sparing background trickle per domain. */
   readonly #backgroundQueue = new Map<string, Set<string>>()
-  #backgroundTimer: ReturnType<typeof setTimeout> | null = null
+  readonly #due = new DueWork()
 
   /** Signers whose whole keys this link has brought the peer beside an entry, or that it has anyway. */
   readonly #keysSent = new Set<string>()
@@ -1019,13 +1020,7 @@ export class PeerFactLink {
     if (set === undefined) this.#backgroundQueue.set(domain, set = new Set())
     for (const id of ids) if (!this.#peerHas.has(`f:${id}`)) set.add(id)
     if (set.size === 0) { this.#backgroundQueue.delete(domain); return }
-    if (this.#backgroundTimer !== null || this.#closed) return
-    const delay = this.#o.session.interests.backgroundFlushMs
-    this.#backgroundTimer = setTimeout(() => {
-      this.#backgroundTimer = null
-      this.flushBackground()
-    }, delay)
-    ;(this.#backgroundTimer as { unref?: () => void }).unref?.()
+    if (!this.#closed) this.#due.in('background', this.#o.session.interests.backgroundFlushMs, () => { this.flushBackground() })
   }
 
   /** Flush all queued non-interested background facts now (or only those matching `onlyMatching`). */
@@ -1054,17 +1049,11 @@ export class PeerFactLink {
       }
       if (send.length > 0) void this.#sendItems(domain, 'f', send, true)
     }
-    if (this.#backgroundQueue.size === 0 && this.#backgroundTimer !== null) {
-      clearTimeout(this.#backgroundTimer)
-      this.#backgroundTimer = null
-    }
+    if (this.#backgroundQueue.size === 0) this.#due.drop('background')
   }
 
   #clearBackground(): void {
-    if (this.#backgroundTimer !== null) {
-      clearTimeout(this.#backgroundTimer)
-      this.#backgroundTimer = null
-    }
+    this.#due.drop('background')
     this.#backgroundQueue.clear()
   }
 

@@ -49,6 +49,7 @@ import { DEFAULT_SETTLEMENT, reckonsWithLiars, staticSignerSegments, type FactDe
 import { mayLie, voteWeights } from './vote-decision.js'
 import { ANCHOR_QUORUM_PROGRAM } from './finality-anchor-quorum.js'
 import { type OwnStanding, type OwnWrite, LATE_HOLD_MS, latestOut, writesFollowing } from './log-late-writes.js'
+import { DueWork } from './due-work.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, type Rush, rushed, voteDueAt, type VotePace } from './vote-due.js'
 import type { OrderedRules } from './ordered-rules.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
@@ -696,7 +697,6 @@ const DEADLINE_PATIENCE_MS = 2_000
 const ASK_AGAIN_MAX_MS = 600_000
 const MAX_ASKED = 256
 /** The longest a timer can wait. */
-const MAX_TIMER_MS = 2 ** 31 - 1
 /** How long a checkpoint that would replace a domain's base waits for this device's own writes behind its cut (`settleOwnWrites`). */
 const OWN_WRITES_WAIT_MS = 60_000
 /** Newer writes of this device a late one is tried against (`#undoesNewer`) before all of them move with it: with more, they do untried. */
@@ -1278,17 +1278,12 @@ export class LogSession {
     return this.#now() - entry!.head.at! < wait ? wait : 0
   }
 
-  readonly #dueTimers = new Set<ReturnType<typeof setTimeout>>()
+  readonly #due = new DueWork()
 
   /** Look again after `ms` whether a step that waits for its claim has to run here: no sync may come by then. */
   #whenDue(ms: number): void {
-    if (ms > MAX_TIMER_MS) return
-    const timer = setTimeout(() => {
-      this.#dueTimers.delete(timer)
-      if (this.#closing === null) void this.#whileOpen(() => this.#resolveDuePending()).catch(() => undefined)
-    }, ms + 1)
-    ;(timer as { unref?: () => void }).unref?.()
-    this.#dueTimers.add(timer)
+    // Each has its own time: the first look decides nothing for the others
+    this.#due.in(`step ${Math.ceil(this.#now() + ms)}`, ms + 1, () => { void this.#whileOpen(() => this.#resolveDuePending()).catch(() => undefined) })
   }
 
   /** `LogSessionAuthoringAccess.expectedRuns`. */
@@ -1683,7 +1678,6 @@ export class LogSession {
   readonly #residentTopics?: ReadonlySet<string>
   readonly interests: TopicAffinityController
   readonly #deferredFoldDomains = new Set<string>()
-  #deferredFoldTimer: ReturnType<typeof setTimeout> | null = null
   readonly #store: LogSessionStore | null
   /** What that writes to. */
   readonly #bytes: BytesStore | null
@@ -2487,13 +2481,7 @@ export class LogSession {
     this.#sp1ProverAbort?.abort()
     this.#declaredContent.close()
     this.#retries.close()
-    if (this.#deferredFoldTimer !== null) {
-      clearTimeout(this.#deferredFoldTimer)
-      this.#deferredFoldTimer = null
-    }
-    if (this.#compareTimer !== null) { clearTimeout(this.#compareTimer); this.#compareTimer = null }
-    if (this.#claimsTimer !== null) { clearTimeout(this.#claimsTimer.id); this.#claimsTimer = null }
-    for (const timer of this.#dueTimers) clearTimeout(timer)
+    this.#due.end()
     void this.#checking?.close()
     this.#deferredFoldDomains.clear()
     this.#completePublicTrees = new WeakMap()
@@ -6911,7 +6899,6 @@ export class LogSession {
     })
   }
 
-  #claimsTimer: { readonly atOnce: boolean; readonly id: ReturnType<typeof setTimeout> } | null = null
   readonly #claimedListeners = new Set<() => void>()
 
   /**
@@ -6922,16 +6909,10 @@ export class LogSession {
   #claimsDue(): void {
     if (this.#closing !== null || this.#pendingAttestations.size + this.#pendingBuildClaims.size === 0) return
     const atOnce = [...this.#pendingAttestations.values()].some(a => a.promised === true)
-    if (this.#claimsTimer !== null) {
-      if (!atOnce || this.#claimsTimer.atOnce) return
-      clearTimeout(this.#claimsTimer.id)
-    }
-    this.#claimsTimer = { atOnce, id: setTimeout(() => {
-      this.#claimsTimer = null
-      if (this.#closing !== null) return
+    this.#due.in('claims', atOnce ? 0 : CLAIMS_TOGETHER_MS, () => {
       // Where it fails they are owed on, and the next fold or sync tries again
       this.publishAttestations().then(claims => { if (claims > 0 && this.#closing === null) for (const tell of this.#claimedListeners) tell() }, () => undefined)
-    }, atOnce ? 0 : CLAIMS_TOGETHER_MS) }
+    }, { awaited: true })
   }
 
   /** `listener` hears each time claims went into the outbox by themselves: they go to the service with the next `publishPending` or sync. */
@@ -9371,8 +9352,6 @@ export class LogSession {
 
   /** By domain, the writes last found kept back, to be passed on once they are not. */
   readonly #heldBack = new Map<string, ReadonlySet<string>>()
-  #heldBackTimer: ReturnType<typeof setTimeout> | null = null
-  #heldBackDue = 0
 
   /** Since when this session knows a late write nothing is `out` behind: what it rests on may never fold here. */
   readonly #lateSince = new Map<string, number>()
@@ -9443,13 +9422,8 @@ export class LogSession {
     const held = this.#heldBackWrites(domain, t => { until = Math.min(until, t) })
     if (held.size > 0) this.#heldBack.set(domain, held)
     else this.#heldBack.delete(domain)
-    if (Number.isFinite(until) && this.#closing === null) {
-      // One domain's may be days away, another's soon
-      if (this.#heldBackTimer !== null) { clearTimeout(this.#heldBackTimer); until = Math.min(until, Math.max(this.#heldBackDue, this.#now())) }
-      this.#heldBackDue = until
-      this.#heldBackTimer = setTimeout(() => { this.#heldBackTimer = null; this.#scheduleRequeue() }, Math.min(MAX_TIMER_MS, Math.max(50, until - this.#now())))
-      ;(this.#heldBackTimer as { unref?: () => void }).unref?.()
-    }
+    // One domain's may be days away, another's soon
+    if (Number.isFinite(until)) this.#due.in('write again', Math.max(50, until - this.#now()), () => { this.#scheduleRequeue() })
     const free = [...before ?? []].filter(id => !held.has(id) && this.#pendingOutbox.some(item => item.factId === id))
     if (free.length > 0) this.#emitPeerFacts({ domain, copies: this.#copiesOf(domain, free), source: 'author' })
     return free.length > 0
@@ -9563,7 +9537,7 @@ export class LogSession {
     }
     for (const domain of [...alone.keys()]) await writeAlone(domain)
     // One whose withdrawal is open waits for the authority's signers instead (`#decideAuthority`)
-    if (waiting) setTimeout(() => this.#scheduleRequeue(), 250)
+    if (waiting) this.#due.in('write again', 250, () => { this.#scheduleRequeue() })
     // Refused for good now: it shows no more, is counted, and its outcome reads as refused
     for (const domain of superseded) {
       this.#sweepOwnWrites(domain)
@@ -11144,14 +11118,10 @@ export class LogSession {
       this.#askThrough(domain, null, passed)
     }
   }
-  #askTimer: { readonly at: number; readonly timer: ReturnType<typeof setTimeout> } | null = null
   /** Look at `at`, or a moment later. */
   #wakeForAsks(at: number, laterMs = 0): void {
-    if (this.#closing !== null || (this.#askTimer !== null && this.#askTimer.at <= at)) return
-    if (this.#askTimer !== null) clearTimeout(this.#askTimer.timer)
-    const timer = setTimeout(() => { this.#askTimer = null; if (this.#closing === null) this.#lookAtAsks() }, Math.min(MAX_TIMER_MS, Math.max(0, at + laterMs - this.#now())))
-    ;(timer as { unref?: () => void }).unref?.()
-    this.#askTimer = { at, timer }
+    const name = `ask ${at}`
+    if (!this.#due.has(name)) this.#due.in(name, at + laterMs - this.#now(), () => { this.#lookAtAsks() })
   }
 
   /** `askClosing` for the newest entry of `topic` that isn't final yet: who acts on a program's final state waits for that one. */
@@ -11320,7 +11290,6 @@ export class LogSession {
     }
   }
 
-  #compareTimer: ReturnType<typeof setTimeout> | null = null
   /** The roots that were compared with this device's own, and those that never can be. */
   readonly #compared = new Set<string>()
 
@@ -11330,13 +11299,10 @@ export class LogSession {
 
   /** Compare the roots that others signed with this device's own (`#compareRoots`), once nothing else goes on. */
   #compareSoon(): void {
-    if (this.#compareTimer !== null || this.#closing !== null) return
-    this.#compareTimer = setTimeout(() => {
-      this.#compareTimer = null
+    this.#due.in('compare', COMPARE_AFTER_MS, () => {
       // What it lacks today it may have at the next look
       void this.#whileRunning(() => this.#compareRoots()).catch((error: unknown) => { throwHostFault(error); perfCount('session.root.not-compared') })
-    }, COMPARE_AFTER_MS)
-    ;(this.#compareTimer as { unref?: () => void }).unref?.()
+    })
   }
 
   /**
@@ -11849,7 +11815,6 @@ export class LogSession {
   readonly #foldCaptures = new Set<string>()
   /** The digests last saved for each domain (`settled live`), so an unchanged fold is not written again. */
   readonly #foldSaved = new Map<string, string>()
-  #foldSaveTimer: ReturnType<typeof setTimeout> | null = null
   /** The parts with outcomes last written for each domain: of its final fold, and of the one shown. */
   readonly #keptOutcomes = new Map<string, readonly [ReturnType<typeof outcomeParts>['made'], ReturnType<typeof outcomeParts>['made']]>()
 
@@ -11929,10 +11894,7 @@ export class LogSession {
   #captureFold(domain: string): void {
     if (this.#store === null || this.#authorityView === null) return
     this.#foldCaptures.add(domain)
-    if (this.#foldSaveTimer === null) {
-      this.#foldSaveTimer = setTimeout(() => { this.#foldSaveTimer = null; this.#saveFolds() }, 1_000)
-      ;(this.#foldSaveTimer as { unref?: () => void }).unref?.()
-    }
+    this.#due.in('save', 1_000, () => { this.#saveFolds() })
   }
 
   /**
@@ -11941,7 +11903,7 @@ export class LogSession {
    * (a rebuild after an authority change captures again).
    */
   #saveFolds(): void {
-    if (this.#foldSaveTimer !== null) { clearTimeout(this.#foldSaveTimer); this.#foldSaveTimer = null }
+    this.#due.drop('save')
     const authority = this.#foldAuthority()
     for (const domain of this.#foldCaptures) {
       this.#foldCaptures.delete(domain)
@@ -12667,16 +12629,8 @@ export class LogSession {
 
   /** Tell the page what a fold still going on shows by now, a few times a second at most. */
   #showRun(domain: string, run: LiveRun): void {
-    if (this.#showing.has(domain)) return
-    const timer = setTimeout(() => {
-      this.#showing.delete(domain)
-      if (this.#closing === null && this.#runs.get(domain) === run) this.#notifyChange([domain])
-    }, SHOW_RUN_MS)
-    ;(timer as { unref?: () => void }).unref?.()
-    this.#showing.add(domain)
+    this.#due.in(`show ${domain}`, SHOW_RUN_MS, () => { if (this.#runs.get(domain) === run) this.#notifyChange([domain]) })
   }
-
-  readonly #showing = new Set<string>()
 
   /**
    * Give the fold going on more entries, each at its place in the log. False when it cannot take them:
@@ -13814,13 +13768,7 @@ export class LogSession {
   /** Schedule a coalesced sparing background fold for a domain whose new peer entries are outside active topic interests. */
   #scheduleDeferredFold(domain: string): void {
     this.#deferredFoldDomains.add(domain)
-    if (this.#deferredFoldTimer !== null || this.#closing !== null) return
-    const delay = this.interests.backgroundFoldMs
-    this.#deferredFoldTimer = setTimeout(() => {
-      this.#deferredFoldTimer = null
-      void this.flushDeferredFolds().catch(() => undefined)
-    }, delay)
-    ;(this.#deferredFoldTimer as { unref?: () => void }).unref?.()
+    this.#due.in('deferred', this.interests.backgroundFoldMs, () => { void this.flushDeferredFolds().catch(() => undefined) })
   }
 
   /** Fold any peer entries deferred under focused topic affinity (immediately before queries, views, sync, or focus changes). */
@@ -13831,10 +13779,7 @@ export class LogSession {
       : [...this.#deferredFoldDomains]
     if (targets.length === 0) return
     for (const d of targets) this.#deferredFoldDomains.delete(d)
-    if (this.#deferredFoldDomains.size === 0 && this.#deferredFoldTimer !== null) {
-      clearTimeout(this.#deferredFoldTimer)
-      this.#deferredFoldTimer = null
-    }
+    if (this.#deferredFoldDomains.size === 0) this.#due.drop('deferred')
     for (const d of targets) {
       if (this.#domainSpecs.has(d)) await this.#rebuildDomainEngine(d)
     }

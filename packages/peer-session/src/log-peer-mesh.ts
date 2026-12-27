@@ -24,6 +24,7 @@
  */
 import type { PrincipalId } from '@chronolog/canonical'
 import { backoffMs } from './backoff.js'
+import { DueWork } from './due-work.js'
 import { votedOn } from './entry-log.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { hostFaultIn } from '@chronolog/crypto'
@@ -200,7 +201,7 @@ export class LogPeerMesh {
   readonly #dialing = new Set<string>()
   readonly #queue: string[] = []
   readonly #failures = new Map<string, number>()
-  readonly #holds = new Map<string, ReturnType<typeof setTimeout>>()
+  readonly #holds = new DueWork()
   /** Members (device and session) held after a failure whose hello was already answered in this hold (one answer per hold). */
   readonly #answeredInHold = new Set<string>()
   /** Devices (each of their online sessions is wanted) and members asked for with `connect`, counted. */
@@ -296,7 +297,6 @@ export class LogPeerMesh {
     this.#pauseStop.abort(Object.assign(new Error('LOG_NETWORK_PAUSED'), { code: 'LOG_NETWORK_PAUSED' }))
     this.#wanted = new Map()
     this.#queue.length = 0
-    for (const timer of this.#holds.values()) clearTimeout(timer)
     this.#holds.clear()
     this.#answeredInHold.clear()
     this.#accepted.clear()
@@ -555,20 +555,11 @@ export class LogPeerMesh {
     return [...this.#wanted.keys()].sort((a, b) => requested(a) - requested(b) || distance(a) - distance(b) || (a < b ? -1 : 1))
   }
 
-  #recheck: ReturnType<typeof setTimeout> | null = null
-  #recheckAt = Infinity
+  readonly #recheck = new DueWork()
 
   /** Reconcile again in `ms` (an earlier recheck already set stands; a later one is brought forward). */
   #recheckIn(ms: number): void {
-    if (this.#stop.signal.aborted) return
-    const at = this.#host.now() + ms
-    if (this.#recheck !== null) {
-      if (this.#recheckAt <= at) return
-      clearTimeout(this.#recheck)
-    }
-    this.#recheckAt = at
-    this.#recheck = setTimeout(() => { this.#recheck = null; this.#recheckAt = Infinity; this.#reconcileSoon() }, ms + 1)
-    ;(this.#recheck as { unref?: () => void }).unref?.()
+    this.#recheck.in('look', ms + 1, () => { this.#reconcileSoon() })
   }
 
   #enqueue(peer: string): void {
@@ -658,13 +649,10 @@ export class LogPeerMesh {
     const failures = (this.#failures.get(peer) ?? 0) + 1
     this.#failures.set(peer, failures)
     const delay = Math.max(minimumMs, backoffMs(failures - 1, { baseMs: this.#retryBase, maxMs: this.#retryMax, jitter: 0.25 }))
-    const timer = setTimeout(() => {
-      this.#holds.delete(peer)
+    this.#holds.in(peer, delay, () => {
       this.#answeredInHold.delete(peer)
       this.#reconcileSoon()
-    }, delay)
-    ;(timer as { unref?: () => void }).unref?.()
-    this.#holds.set(peer, timer)
+    })
   }
 
   #open(device: PrincipalId, session: string, connection: LogPeerLinkConnection, accepted: boolean): void {
@@ -769,9 +757,8 @@ export class LogPeerMesh {
     const links = [...this.#links]
     this.#stop.abort(new Error('LOG_PEERS_CLOSED'))
     for (const off of this.#unsubscribe) off()
-    if (this.#recheck !== null) clearTimeout(this.#recheck)
-    for (const timer of this.#holds.values()) clearTimeout(timer)
-    this.#holds.clear()
+    this.#recheck.end()
+    this.#holds.end()
     this.#answeredInHold.clear()
     this.#links.clear()
     for (const [, link] of links) {

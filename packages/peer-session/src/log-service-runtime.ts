@@ -1,4 +1,5 @@
 import type { PublicName } from './public-name.js'
+import { DueWork } from './due-work.js'
 import { RUNS_RELATION } from './announced-runs.js'
 import { assertGenesisRecords, domainLabel, domainsOf, type LogDomains } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } from './log-entries.js'
@@ -605,8 +606,8 @@ export class LogService {
   readonly #autoVote: boolean
   /** What this service signed (`voteStore`); beside the logs it is written in the call's own step. */
   readonly #voteStore: BytesStore
-  /** The next voting pass scheduled per log (`#scheduleVote`). */
-  readonly #voteTimers = new Map<string, { readonly at: number; readonly timer: ReturnType<typeof setTimeout> }>()
+  /** By log, its next voting pass (`#wakeVote`). */
+  readonly #voteDue = new DueWork()
 
   constructor(options?: LogServiceOptions) {
     assertKnownOptions(options, LOG_SERVICE_OPTIONS, 'LogService')
@@ -3507,16 +3508,7 @@ export class LogService {
   }
 
   #wakeVote(logId: string, delayMs: number): void {
-    const at = this.#now() + Math.max(0, delayMs)
-    const pending = this.#voteTimers.get(logId)
-    if (pending !== undefined && pending.at <= at) return
-    if (pending !== undefined) clearTimeout(pending.timer)
-    const timer = setTimeout(() => {
-      this.#voteTimers.delete(logId)
-      void this.vote(logId).catch(() => undefined)
-    }, Math.min(Math.max(0, delayMs), 0x7fffffff)) // the longest a timer takes; the run then sets the next
-    ;(timer as { unref?: () => void }).unref?.()
-    this.#voteTimers.set(logId, { at, timer })
+    this.#voteDue.in(logId, delayMs, () => { void this.vote(logId).catch(() => undefined) })
   }
 
   /**

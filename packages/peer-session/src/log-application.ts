@@ -121,6 +121,7 @@ import type { LogHost } from './log-hosts.js'
 import type { HostState } from './log-host-list.js'
 import type { CopySize } from './log-service-runtime.js'
 import { backoffMs } from './backoff.js'
+import { DueWork } from './due-work.js'
 import type { FollowedLine } from './release-lines.js'
 import { unpackCertificate } from './settled-sequence.js'
 import type { AuthorityAt } from './log-authority-view.js'
@@ -1509,7 +1510,7 @@ export class LogApplicationSession {
   readonly #settleWaiters = new Set<() => void>()
   /** Callers awaiting a write's local outcome (`materialized`): woken by every change, never a sync. */
   readonly #foldWaiters = new Set<() => void>()
-  #timer: ReturnType<typeof setTimeout> | null = null
+  readonly #due = new DueWork()
   #syncing: Promise<void> | null = null
   #syncAgain = false
   #lastSyncAtMs: number | null = null
@@ -1548,8 +1549,6 @@ export class LogApplicationSession {
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
   readonly #outboxCourier: OutboxCourierOptions | null
-  #outboxTimer: ReturnType<typeof setTimeout> | null = null
-  #outboxDueAt = Number.POSITIVE_INFINITY
   #outboxRunning = false
   #lastOutboxError: string | null = null
   /** Made with the first join. */
@@ -4672,7 +4671,7 @@ export class LogApplicationSession {
       .then(answer => {
         // The service answered: its checkpoints were tried, the held domains read on from it
         this.#serviceAnswered = true
-        if (this.#serviceWaitTimer !== null) { clearTimeout(this.#serviceWaitTimer); this.#serviceWaitTimer = null }
+        this.#due.drop('service')
         return answer
       }, (error: unknown) => {
         // The service did not answer: linked peers may offer the checkpoints
@@ -4690,7 +4689,6 @@ export class LogApplicationSession {
   #serviceAnswered = false
   /** The service did not answer within `checkpoints.serviceWaitMs` of open. */
   #serviceWaitOver = false
-  #serviceWaitTimer: ReturnType<typeof setTimeout> | null = null
   #peerRun: Promise<void> | null = null
   #peerAgain = false
   /** Checkpoints peers offered, by domain, kept for a retry once the authority reaches their cuts (their nodes are in the CAS). */
@@ -4706,14 +4704,11 @@ export class LogApplicationSession {
    */
   #watchPeerCheckpoints(): void {
     if (this.#checkpointTrust === 'none' || !this.session.peerDomains().some(spec => this.session.heldForCheckpoint(spec.domain))) return
-    const timer = setTimeout(() => {
-      this.#serviceWaitTimer = null
+    this.#due.in('service', this.#checkpointServiceWaitMs, () => {
       if (this.#serviceAnswered) return
       this.#serviceWaitOver = true
       this.#startFromPeers()
-    }, this.#checkpointServiceWaitMs)
-    ;(timer as { unref?: () => void }).unref?.()
-    this.#serviceWaitTimer = timer
+    })
     const offs = [
       this.session.onPeerSource(() => this.#startFromPeers()),
       // A key a link brought makes a held private domain readable
@@ -4721,10 +4716,7 @@ export class LogApplicationSession {
       this.session.onPeerFacts(event => { if (event.domain === AUTHORITY_DOMAIN && this.#peerWaitsForAuthority) this.#startFromPeers() }),
       this.session.onEvidence(domains => { if (domains.includes(AUTHORITY_DOMAIN) && this.#peerWaitsForAuthority) this.#startFromPeers() }),
     ]
-    this.signal.addEventListener('abort', () => {
-      for (const off of offs) off()
-      if (this.#serviceWaitTimer !== null) clearTimeout(this.#serviceWaitTimer)
-    }, { once: true })
+    this.signal.addEventListener('abort', () => { for (const off of offs) off() }, { once: true })
   }
 
   /** Held domains this device reads now that hold nothing yet. */
@@ -5455,25 +5447,15 @@ export class LogApplicationSession {
   /** The first answer of the service is still to come and will bring what the log says; a service that gives none is waited for no longer. */
   get #awaitsBoot(): boolean { return this.#needsBoot && this.#silentSinceMs === null }
 
-  #keyLook: ReturnType<typeof setTimeout> | null = null
-  #keyLookAt = Number.POSITIVE_INFINITY
-
   /** After `delayMs` (or sooner, if a look is due sooner): do what this device has to do about keys by then. */
   #lookAgain(delayMs: number): void {
-    const at = Date.now() + delayMs
-    if (this.#closed || at >= this.#keyLookAt) return
-    if (this.#keyLook !== null) clearTimeout(this.#keyLook)
-    this.#keyLookAt = at
-    this.#keyLook = setTimeout(() => {
-      this.#keyLook = null
-      this.#keyLookAt = Number.POSITIVE_INFINITY
+    this.#due.in('keys', delayMs, () => {
       void this.#keysDue().then(due => {
         if (due === null) return
         if (due > Date.now()) this.#lookAgain(due - Date.now())
         else if (this.#pushed || this.#intervalMs > 0) this.#moved()
       }).catch(() => {})
-    }, delayMs)
-    ;(this.#keyLook as { unref?: () => void }).unref?.()
+    })
   }
 
   /** Look again when the next turn of this device comes for what it left to others when it looked, at `lookedMs`. That can be over by now. */
@@ -5682,7 +5664,7 @@ export class LogApplicationSession {
     if (this.#paused || this.#closed) return
     this.#paused = true
     this.session.setOnline(false)
-    if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null }
+    this.#due.drop('sync')
     this.#signalEngine?.setPaused(true)
     // Ends the open signal stream (or its retry wait); the loop does not start again while paused
     this.#signalWatchStop?.abort()
@@ -5816,10 +5798,7 @@ export class LogApplicationSession {
       this.#syncAgain = true
       return this.#syncing
     }
-    if (this.#timer !== null) {
-      clearTimeout(this.#timer)
-      this.#timer = null
-    }
+    this.#due.drop('sync')
     const boot = this.#needsBoot || this.#checkpointDue()
     this.#bootCycleRunning = boot && this.#needsBoot
     let end!: () => void
@@ -5862,8 +5841,6 @@ export class LogApplicationSession {
     return this.#syncing
   }
 
-  #voteTimer: ReturnType<typeof setTimeout> | null = null
-  #voteTimerAt = Number.POSITIVE_INFINITY
   /** Consecutive wakes that found the vote already overdue (backs the timer off). */
   #voteOverdue = 0
 
@@ -5882,9 +5859,7 @@ export class LogApplicationSession {
   #scheduleVoteDue(): void {
     const due = this.session.signsFinality ? this.session.nextVoteDueAt() : null
     if (due === null) {
-      if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
-      this.#voteTimer = null
-      this.#voteTimerAt = Number.POSITIVE_INFINITY
+      this.#due.drop('votes')
       this.#voteOverdue = 0
       return
     }
@@ -5892,16 +5867,7 @@ export class LogApplicationSession {
     const delay = wait > 0
       ? (this.#voteOverdue = 0, wait + 50)
       : backoffMs(Math.min(this.#voteOverdue++, 6), { baseMs: 1_000, maxMs: 60_000, jitter: 0 })
-    const at = Date.now() + delay
-    if (this.#voteTimer !== null && this.#voteTimerAt <= at) return
-    if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
-    this.#voteTimerAt = at
-    this.#voteTimer = setTimeout(() => {
-      this.#voteTimer = null
-      this.#voteTimerAt = Number.POSITIVE_INFINITY
-      void this.#giveVotes()
-    }, Math.min(2_147_483_647, delay))
-    ;(this.#voteTimer as { unref?: () => void }).unref?.()
+    this.#due.in('votes', delay, () => { void this.#giveVotes() })
   }
 
   /** Give the votes that are due now. A device that the service tells of every change has nothing to ask it before: the votes go out by themselves. Any other syncs, which gives them too. */
@@ -5942,15 +5908,11 @@ export class LogApplicationSession {
     const owed = this.session.owedCertificate(domain)
     if (this.#closed || owed === null || this.#given.get(domain) === owed.head) return
     this.#given.set(domain, owed.head)
-    const timer = setTimeout(() => {
+    this.#due.in(`batch ${owed.head}`, Math.min(owed.member, 10) * 100, () => {
       // The sync under way may give it
       void (this.#syncing ?? Promise.resolve()).then(() => { if (!this.#closed && this.session.owedCertificate(domain) !== null) this.#kick(0) }, () => undefined)
-    }, Math.min(owed.member, 10) * 100)
-    ;(timer as { unref?: () => void }).unref?.()
+    })
   }
-
-  #checkpointTimer: ReturnType<typeof setTimeout> | null = null
-  #checkpointTimerAt = Number.POSITIVE_INFINITY
 
   /**
    * A checkpoint this owner or admin device owes but `minIntervalMs` held back, or that waits for the domain to
@@ -5968,17 +5930,7 @@ export class LogApplicationSession {
         if (wait > 0) delay = Math.min(delay, wait + 50)
       }
     }
-    if (!Number.isFinite(delay)) return
-    const at = Date.now() + delay
-    if (this.#checkpointTimer !== null && this.#checkpointTimerAt <= at) return
-    if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
-    this.#checkpointTimerAt = at
-    this.#checkpointTimer = setTimeout(() => {
-      this.#checkpointTimer = null
-      this.#checkpointTimerAt = Number.POSITIVE_INFINITY
-      this.#kick(0)
-    }, Math.min(2_147_483_647, delay))
-    ;(this.#checkpointTimer as { unref?: () => void }).unref?.()
+    if (Number.isFinite(delay)) this.#due.in('checkpoint', delay, () => { this.#kick(0) })
   }
 
   /** How soon the log's voters answer whoever waits for an entry (null: nothing here is ever final). */
@@ -6165,7 +6117,7 @@ export class LogApplicationSession {
     this.#syncError = err instanceof Error ? err.message : String(err)
     if (!/^LOG_GONE\b/u.test(this.#syncError)) return
     this.#hostGone = true
-    if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null }
+    this.#due.drop('sync')
     this.#signalWatchStop?.abort()
     for (const w of [...this.#settleWaiters]) w()
   }
@@ -6187,9 +6139,8 @@ export class LogApplicationSession {
     else {
       // A hidden page may be ended at any moment
       void this.session.showVotes().catch(() => undefined)
-      if (!this.#pushed && !this.#waiting() && this.#timer !== null) {
-        clearTimeout(this.#timer)
-        this.#timer = null
+      if (!this.#pushed && !this.#waiting() && this.#due.has('sync')) {
+        this.#due.drop('sync')
         this.#kick(this.#fallbackDelay())
       }
     }
@@ -6237,12 +6188,9 @@ export class LogApplicationSession {
       if (delayMs === 0) this.#syncAgain = true
       return
     }
-    if (this.#timer !== null) {
-      if (delayMs > 0) return
-      clearTimeout(this.#timer)
-    }
-    this.#timer = setTimeout(() => {
-      this.#timer = null
+    if (delayMs > 0 && this.#due.has('sync')) return
+    this.#due.drop('sync')
+    this.#due.in('sync', Math.max(delayMs, this.#retryAt - Date.now()), () => {
       // Only a routine poll may yield. Pushes, reconnects, unsent writes,
       // explicit sync and settlement deadlines must keep making progress.
       if (delayMs > 0 && this.session.foregroundBusy && !this.#waiting() && !this.#settleWaiters.size) {
@@ -6250,27 +6198,27 @@ export class LogApplicationSession {
         if (Date.now() - since < 250) { this.#kick(25, since); return }
       }
       void this.#cycle()
-    }, Math.min(2_147_483_647, Math.max(delayMs, this.#retryAt - Date.now())))
+    }, { awaited: true })
   }
 
-  #checkTimer: ReturnType<typeof setTimeout> | null = null
+  #checking = false
   /** Whether it was looked once whether the device has room for the history (`LogSession.makeRoom`). */
   #roomMade = false
 
   /** Check the states taken on others' signatures (`LogSession.checkBases`), in a while and beside everything else. One that fails is tried again after a later sync. */
   #checkSoon(): void {
     const { checkAfterMs = CHECK_AFTER_MS } = this.#openOptions.checkpoints ?? {}
-    if (this.#checkTimer !== null || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0)) return
+    if (this.#checking || this.#closed || (this.#roomMade && this.session.entriesUnchecked() === 0)) return
     const check = async (): Promise<void> => {
       if (this.#closed) return
       this.#roomMade = true
       await this.session.makeRoom()
       if (this.session.online) await this.session.checkBases()
     }
-    this.#checkTimer = setTimeout(() => {
-      void check().catch(() => undefined).finally(() => { this.#checkTimer = null; if (!this.#closed) this.#emitStatus() })
-    }, checkAfterMs)
-    ;(this.#checkTimer as { unref?: () => void }).unref?.()
+    this.#checking = true
+    this.#due.in('check', checkAfterMs, () => {
+      void check().catch(() => undefined).finally(() => { this.#checking = false; if (!this.#closed) this.#emitStatus() })
+    })
   }
 
   async #runSync(boot: boolean): Promise<void> {
@@ -6501,7 +6449,7 @@ export class LogApplicationSession {
       } else {
         this.#scheduleVoteDue()
         this.#scheduleCheckpointDue()
-        if (this.#intervalMs > 0 && !this.#pushed && this.#syncing === null && this.#timer === null) {
+        if (this.#intervalMs > 0 && !this.#pushed && this.#syncing === null && !this.#due.has('sync')) {
           this.#kick(this.#fallbackDelay())
         }
       }
@@ -6764,7 +6712,6 @@ export class LogApplicationSession {
     return { throughMs, domain: held }
   }
 
-  #rightsTimer: ReturnType<typeof setTimeout> | null = null
   /** Whatever goes by this log's rights hears of a change as soon as it is final: enough of its signers sign that state (`LogSession.signRights`), and the others only if those don't. */
   async #signRights(): Promise<void> {
     // What it took from somebody it says early. The word of one who signs counts so by itself, where it takes more
@@ -6774,13 +6721,10 @@ export class LogApplicationSession {
     }
     const { need } = this.session.authority!.latest().registers.signerLists.get('roots')!, turn = Math.max(0, this.#stateSigners().indexOf(this.id) + 1 - need)
     const left = await this.session.signRights(Math.min(turn, MAX_RIGHTS_TURNS) * RIGHTS_TURN_MS).catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-signed'); return null })
-    if (left === null || this.#rightsTimer !== null) return
-    this.#rightsTimer = setTimeout(() => { this.#rightsTimer = null; void this.#cycle() }, left + 1)
-    ;(this.#rightsTimer as { unref?: () => void }).unref?.()
+    if (left !== null) this.#due.in('rights', left + 1, () => { void this.#cycle() })
   }
 
   readonly #beside = new Map<LogApplicationSession, { readonly stop: () => void; heard: readonly unknown[] }>()
-  #hearTimer: { readonly id: ReturnType<typeof setTimeout>; readonly due: number } | null = null
 
   /**
    * Go by `there` from now on while both are open here: this log goes by its authority (`source`), and hears from this device who
@@ -6797,15 +6741,9 @@ export class LogApplicationSession {
   }
 
   #hearSoon(afterMs = 0): void {
-    const due = performance.now() + afterMs + Math.random() * HEAR_SPREAD_MS
-    if (this.#beside.size === 0 || this.#closed || (this.#hearTimer !== null && this.#hearTimer.due <= due)) return
-    if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
-    const id = setTimeout(() => {
-      this.#hearTimer = null
+    if (this.#beside.size > 0) this.#due.in('hear', afterMs + Math.random() * HEAR_SPREAD_MS, () => {
       void this.#hearNow().catch((error: unknown) => { throwHostFault(error); perfCount('session.rights.not-heard') })
-    }, due - performance.now())
-    ;(id as { unref?: () => void }).unref?.()
-    this.#hearTimer = { id, due }
+    })
   }
 
   /**
@@ -6855,17 +6793,7 @@ export class LogApplicationSession {
     if (this.#closed || this.#outboxCourier === null || this.#outboxRunning) return
     const plan = hasPendingOutbox(this, this.#outboxCourier)
     if (!plan.ownDue && plan.otherDelayMs === null && !plan.ackDue) return
-    const delayMs = plan.ownDue ? 0 : (plan.otherDelayMs ?? 150)
-    const due = performance.now() + delayMs
-    if (this.#outboxTimer !== null && this.#outboxDueAt <= due) return
-    if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)
-    this.#outboxDueAt = due
-    this.#outboxTimer = setTimeout(() => {
-      this.#outboxTimer = null
-      this.#outboxDueAt = Number.POSITIVE_INFINITY
-      void this.#runOutboxPass()
-    }, delayMs)
-    ;(this.#outboxTimer as { unref?: () => void }).unref?.()
+    this.#due.in('outbox', plan.ownDue ? 0 : (plan.otherDelayMs ?? 150), () => { void this.#runOutboxPass() })
   }
 
   async #runOutboxPass(): Promise<void> {
@@ -7114,11 +7042,9 @@ export class LogApplicationSession {
     if (!this.#closed) this.#emitStatus()
     // Connected: catch up on what settled before the stream opened. Dropped: resume the timer.
     if (pushed) this.#kick(0)
-    else if (this.#intervalMs > 0 && this.#syncing === null && this.#timer === null) this.#kick(this.#fallbackDelay())
+    else if (this.#intervalMs > 0 && this.#syncing === null && !this.#due.has('sync')) this.#kick(this.#fallbackDelay())
   }
 
-  /** When the earliest change notice not yet acted on arrived (a member with links), and its check. */
-  #changeHeardAt: number | null = null
   /** What the notices heard since then name (`null`: one could not name them all). */
   #changeNamed: [string | null, string][] | null = []
   /** A notice since the grace began said the service stored votes, and how many this session held then. */
@@ -7149,10 +7075,8 @@ export class LogApplicationSession {
     if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
     else this.#changeNamed.push(...named)
     if (isRecordLike(notice) && notice.votes === true && this.#changeVotes === null) this.#changeVotes = this.session.votesTaken
-    if (this.#changeHeardAt !== null) return
-    this.#changeHeardAt = Date.now()
-    const check = setTimeout(() => {
-      this.#changeHeardAt = null
+    if (this.#due.has('change')) return
+    this.#due.in('change', this.session.signsFinality ? CHANGE_VOTER_GRACE_MS : CHANGE_LINK_GRACE_MS, () => {
       const entries = this.#changeNamed
       this.#changeNamed = []
       const votesBefore = this.#changeVotes
@@ -7165,8 +7089,7 @@ export class LogApplicationSession {
       // (a domain this member cannot read is not fetched by a sync either)
       if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#takes(domain)) && !this.session.holdsTag(tag))) { this.#moved(); return }
       this.#movedLater()
-    }, this.session.signsFinality ? CHANGE_VOTER_GRACE_MS : CHANGE_LINK_GRACE_MS)
-    ;(check as { unref?: () => void }).unref?.()
+    })
   }
 
   /** Whether the service stored a lockbox this device may wait for, for a group's key or its person's secrets (or more than its notice names). */
@@ -7494,14 +7417,7 @@ export class LogApplicationSession {
     this.#signalWatchStop?.abort()
     this.#detachAsk?.()
     this.#detachSequence?.()
-    if (this.#timer !== null) clearTimeout(this.#timer)
-    if (this.#keyLook !== null) clearTimeout(this.#keyLook)
-    if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
-    if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
-    if (this.#checkTimer !== null) clearTimeout(this.#checkTimer)
-    if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
-    if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
-    if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)
+    this.#due.end()
     this.#sqlJoinCache?.close()
     for (const { stop } of [...this.#beside.values()]) stop()
     // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
