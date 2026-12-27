@@ -990,11 +990,15 @@ impl KnownLines {
     /// Its columns in the first of a run's shards, and in the others, where no line is read.
     pub fn columns(&self, run: &Run, shard: usize) -> Columns {
         let mut read = vec![0; 1 << self.log_rows];
-        let lines = &run.rows[LINES];
-        for row in lines.chunks(8).filter(|row| shard == 0 && row[0] == 1) {
+        let lines = if shard == 0 {
+            run.lines_read()
+        } else {
+            vec![]
+        };
+        for line in lines {
             let mut before = 0;
             for (first, n) in &self.units {
-                let at = (row[1] as usize).wrapping_sub(*first as usize);
+                let at = (line as usize).wrapping_sub(*first as usize);
                 if at < *n {
                     let at = before + at;
                     read[at / PER_ROW] |= 1 << (at % PER_ROW);
@@ -1190,6 +1194,7 @@ struct Cell {
 const UNBORN: u32 = 1 << 31;
 
 /// A region that begins as another one was.
+#[derive(Clone)]
 struct Birth {
     from: u64,
     to: u64,
@@ -1200,7 +1205,7 @@ struct Birth {
 }
 
 /// Which cells are read for others, and when, in the order of time. A run finds out what it inherits as it goes, and then these reads belong to where it was before: so it runs twice.
-type Plan = Vec<(u64, Vec<u64>)>;
+type Plan = std::sync::Arc<Vec<(u64, Vec<u64>)>>;
 
 /// For tests: how a prover would begin one cell of a region, against what the region's line says. All else in its rows fits to that.
 #[doc(hidden)]
@@ -1220,13 +1225,54 @@ pub struct Run {
     pub steps: u64,
     /// What the time says that it cost.
     pub fuel: u64,
-    /// Inputs of the rows of every chip.
+    /// Inputs of the rows of every chip, of a run that isn't `long`.
     rows: Vec<Vec<u64>>,
+    long: Option<std::sync::Arc<Long>>,
     pub logs: Vec<Option<usize>>,
 }
 
+/// What is left of a run whose rows are too many to keep: enough to make any of them again.
+struct Long {
+    input: Vec<(u64, u64)>,
+    max_fuel: u64,
+    plan: Plan,
+    lie: Option<Lie>,
+    /// How many rows each chip had before every `PIECE` of steps, and before the rows of the end.
+    before: Vec<Vec<usize>>,
+    /// How many each has in all.
+    rows: Vec<usize>,
+    lines_read: Vec<u32>,
+    end: State,
+}
+/// So many steps are run at once before their rows are looked at.
+const PIECE: u64 = 1 << 16;
+/// So many numbers of rows are kept: 128 MB, of about a million steps.
+pub const KEPT: usize = 1 << 24;
+
+/// Where a run is.
+#[derive(Clone)]
+struct State {
+    m: Machine,
+    /// How often each line was read.
+    reads: Vec<Vec<u64>>,
+    /// Pages that were added, and when.
+    born: Vec<(u64, u64)>,
+    /// The rows of births. Each says how often it's looked up, which is known at the end, so none is made again.
+    bears: Vec<u64>,
+    shown: Shown,
+    unit: usize,
+    pc: u32,
+    frame: u64,
+    now: u64,
+    before: u64,
+    steps: u64,
+    /// Whether the program was stopped for what it cost.
+    stopped: bool,
+    ended: bool,
+}
+
 /// Every cell that was touched, by blocks: a frame uses few of its 4096 slots, and what a run touches lies far apart.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Machine {
     blocks: Vec<Box<[Cell; BLOCK]>>,
     /// Which block has the cells from 64 times a number on.
@@ -1248,7 +1294,7 @@ struct Machine {
     /// What others read, each with how many of its times are over, and which of them lie in a block.
     plan: Plan,
     over: Vec<usize>,
-    planned: std::collections::HashMap<u64, Vec<(usize, u32)>>,
+    planned: std::sync::Arc<std::collections::HashMap<u64, Vec<(usize, u32)>>>,
     /// The time before each of these reads.
     before: std::collections::HashMap<(u64, u64), u64>,
 }
@@ -1258,7 +1304,7 @@ const NEAR: usize = 1024;
 impl Machine {
     fn new(plan: Plan, lie: Option<Lie>) -> Self {
         let mut planned: std::collections::HashMap<u64, Vec<(usize, u32)>> = Default::default();
-        for (n, (cell, _)) in (1..).zip(&plan) {
+        for (n, (cell, _)) in (1..).zip(plan.iter()) {
             let of = planned.entry(cell / BLOCK as u64).or_default();
             of.push((*cell as usize % BLOCK, n));
         }
@@ -1266,7 +1312,7 @@ impl Machine {
             near: vec![(u64::MAX, 0); NEAR],
             over: vec![0; plan.len()],
             plan,
-            planned,
+            planned: planned.into(),
             lie,
             ..Default::default()
         }
@@ -1413,7 +1459,12 @@ impl Machine {
                 work.push((there, *which, self.births[*which].at));
             }
         }
-        all.into_iter().map(|(at, times)| (at, times.into_iter().collect())).collect()
+        let all = all.into_iter().map(|(at, times)| (at, times.into_iter().collect()));
+        all.collect::<Vec<_>>().into()
+    }
+    /// A cell that was touched, as it is.
+    fn seen(&self, at: u64) -> &Cell {
+        &self.blocks[self.places[&(at / BLOCK as u64)]][at as usize % BLOCK]
     }
     /// All cells of these blocks in order, touched or not.
     fn all(&self) -> Vec<(u64, &Cell)> {
@@ -1472,7 +1523,7 @@ pub trait Runs {
 
 impl Runs for Program {
     fn run_within(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64) -> Result<Run, Stop> {
-        self.passes(input, max_steps, max_fuel, None)
+        self.passes(input, max_steps, max_fuel, None, KEPT)
     }
 
     fn boundary(&self, shown: &Shown) -> Boundary {
@@ -1524,31 +1575,43 @@ impl Runs for Program {
 }
 
 pub trait Passes {
-    /// Runs the program where those cells are read for others too, and says which cells would have to be.
-    /// Without a plan it keeps no rows: the run says what it shows and how many steps it takes, and has no proof.
-    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Option<Plan>, lie: Option<Lie>) -> Result<(Run, Plan), Stop>;
+    /// Runs the program where those cells are read for others too, and says which cells would have to be. It keeps the rows only if they have at most about `kept` numbers.
+    /// Without a plan it keeps none: the run says what it shows and how many steps it takes, and has no proof.
+    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Option<Plan>, lie: Option<Lie>, kept: usize) -> Result<(Run, Plan), Stop>;
     /// Runs it, and once more if anything in it began as something else was.
-    fn passes(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, lie: Option<Lie>) -> Result<Run, Stop> {
-        let (run, plan) = self.pass(input, max_steps, max_fuel, Some(vec![]), lie)?;
+    fn passes(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, lie: Option<Lie>, kept: usize) -> Result<Run, Stop> {
+        let (run, plan) = self.pass(input, max_steps, max_fuel, Some(Plan::default()), lie, kept)?;
         if plan.is_empty() {
             return Ok(run);
         }
         drop(run);
-        Ok(self.pass(input, max_steps, max_fuel, Some(plan), lie)?.0)
+        Ok(self.pass(input, max_steps, max_fuel, Some(plan), lie, kept)?.0)
     }
 }
-impl Passes for Program {
-    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Option<Plan>, lie: Option<Lie>) -> Result<(Run, Plan), Stop> {
-        let units = self.units();
-        let mut rows: Vec<Vec<u64>> = vec![vec![]; N_CHIPS];
-        let quiet = plan.is_none();
-        let mut m = Machine::new(plan.unwrap_or_default(), lie);
-        m.lineage = self.lineages().map(|[first, _]| first);
-        // What isn't there at first or isn't zero, and where it is said
-        let mut image: Vec<(u64, u64)> = units.iter().flat_map(|u| u.cells()).collect();
+
+/// A program's run in parts. With the rows of each part gone they can be made again.
+trait Pieces {
+    fn image(&self, input: &[(u64, u64)]) -> Vec<(u64, u64)>;
+    fn begin(&self, input: &[(u64, u64)], plan: Plan, lie: Option<Lie>, rows: &mut [Vec<u64>]) -> State;
+    fn go_on(&self, state: &mut State, n: u64, max_fuel: u64, rows: &mut [Vec<u64>]) -> Result<(), Stop>;
+    fn end(&self, state: &State, input: &[(u64, u64)], lie: Option<Lie>, row: impl FnMut(usize, &[u64]));
+}
+impl Pieces for Program {
+    /// What isn't there at first or isn't zero, and where it is said.
+    fn image(&self, input: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut image: Vec<_> = self.units().iter().flat_map(|u| u.cells()).collect();
         image.extend(self.facts.iter().chain(input));
         if let (true, Some(guest)) = (self.hidden, &self.guest) {
             image.extend(file_cells(guest));
+        }
+        image
+    }
+
+    fn begin(&self, input: &[(u64, u64)], plan: Plan, lie: Option<Lie>, rows: &mut [Vec<u64>]) -> State {
+        let units = self.units();
+        let mut m = Machine::new(plan, lie);
+        m.lineage = self.lineages().map(|[first, _]| first);
+        if let (true, Some(guest)) = (self.hidden, &self.guest) {
             let lines: Vec<u64> = guest.file()[0].iter().flat_map(|b| b.0).collect();
             for (n, (at, v)) in guest.cells().enumerate() {
                 rows[HIDDEN_CELLS].extend([1, n as u64, at, v]);
@@ -1556,16 +1619,35 @@ impl Passes for Program {
             rows[HIDDEN_ENDS].push(1);
             rows[HIDDEN_ENDS].extend(&lines[..5]);
         }
-        for (at, v) in &image {
-            let c = m.cell(*at);
-            (c.value, c.first) = (*v, *v);
+        for (at, v) in self.image(input) {
+            let c = m.cell(at);
+            (c.value, c.first) = (v, v);
         }
         for (at, v) in input {
             rows[BROUGHT].extend([1, *at, *v]);
         }
-        let image: std::collections::HashSet<u64> = image.into_iter().map(|(at, _)| at).collect();
-        let mut born: Vec<(u64, u64)> = vec![];
-        let memory = self.memory();
+        let unit = if self.first.system.is_some() { 0 } else { units.len() - 1 };
+        let begin = units[unit];
+        State {
+            m,
+            reads: units.iter().map(|u| vec![0; u.lines.len()]).collect(),
+            born: vec![],
+            bears: vec![],
+            shown: Shown::default(),
+            unit,
+            pc: begin.system.unwrap_or(begin.first_line),
+            frame: begin.first_frame(),
+            now: START,
+            before: 0,
+            steps: 0,
+            stopped: false,
+            ended: false,
+        }
+    }
+
+    /// Goes on for up to `n` steps, and adds their rows.
+    fn go_on(&self, state: &mut State, n: u64, max_fuel: u64, rows: &mut [Vec<u64>]) -> Result<(), Stop> {
+        let units = self.units();
         let own_end = Space::OwnMemory.first_cell() + self.first.memory_pages as u64 * 8192;
         let pages_at = GLOBALS
             | if self.first.own {
@@ -1573,25 +1655,13 @@ impl Passes for Program {
             } else {
                 FIRST_GLOBAL
             } as u64;
-        let mut reads: Vec<Vec<u64>> = units.iter().map(|u| vec![0; u.lines.len()]).collect();
-        let mut shown = Shown::default();
         let system = self.first.system.is_some();
-        let mut unit = if system { 0 } else { units.len() - 1 };
-        let begin = units[unit];
-        let line = begin.system.unwrap_or(begin.first_line);
-        let (mut pc, mut frame, mut now, mut steps) = (line, begin.first_frame(), START, 0u64);
-        // Whether the program was stopped for what it cost
-        let mut stopped = false;
-        let mut before = 0;
-        loop {
-            if quiet && steps & 0xffff == 0 {
-                for (class, rows) in rows.iter_mut().enumerate() {
-                    // The numbers of births are those of its rows
-                    if class != Class::Bear as usize {
-                        rows.clear();
-                    }
-                }
-            }
+        let State { m, reads, born, bears, shown, ended, .. } = state;
+        let (mut unit, mut stopped) = (state.unit, state.stopped);
+        let (mut pc, mut frame, mut now) = (state.pc, state.frame, state.now);
+        let (mut before, mut steps) = (state.before, state.steps);
+        let max_steps = steps.saturating_add(n);
+        while !*ended && steps < max_steps {
             if now < std::mem::replace(&mut before, now) {
                 return Err(Stop::Trap("more fuel than there is room for".into()));
             }
@@ -1626,9 +1696,6 @@ impl Passes for Program {
                     .map_or("a trap", |(_, why)| why);
                 return Err(Stop::Trap(why.into()));
             };
-            if steps == max_steps {
-                return Err(Stop::OutOfSteps);
-            }
             steps += 1;
             let line = within(unit);
             let seen = reads[unit][line];
@@ -1918,9 +1985,10 @@ impl Passes for Program {
                     let (a, b) = (m.read(slot(i.a), now), m.read(slot(i.b), now + 1));
                     let at = m.read(slot(k0 as u32), now + 2);
                     let before = m.line_of(b[0])?;
-                    row!(class, [k0], a, b, at, [*before], [0]);
+                    bears.extend(head);
+                    bears.extend([k0, a[0], a[1], b[0], b[1], at[0], at[1], *before, 0]);
                     *before = b[0];
-                    m.bear(a[0], b[0], at[0], rows[class].len() - 1)?;
+                    m.bear(a[0], b[0], at[0], bears.len() - 1)?;
                 }
                 Class::Settle => {
                     row!(class, [0u64; 0]);
@@ -1931,7 +1999,8 @@ impl Passes for Program {
                 }
                 Class::Halt => {
                     row!(class, [0u64; 0]);
-                    break;
+                    *ended = true;
+                    continue;
                 }
                 Class::Load | Class::Store => {
                     let store = i.class == Class::Store;
@@ -1987,50 +2056,48 @@ impl Passes for Program {
             }
             (pc, frame, now) = (next, next_frame, later);
         }
+        (state.unit, state.stopped) = (unit, stopped);
+        (state.pc, state.frame, state.now) = (pc, frame, now);
+        (state.before, state.steps) = (before, steps);
+        Ok(())
+    }
 
-        for (k, (unit, reads)) in units.iter().zip(&reads).enumerate() {
+    /// The rows of the cells, lines and births that a run leaves: the chip of each, and what it's made from.
+    fn end(&self, state: &State, input: &[(u64, u64)], lie: Option<Lie>, mut row: impl FnMut(usize, &[u64])) {
+        let State { m, reads, born, bears, .. } = state;
+        let units = self.units();
+        let image: std::collections::HashSet<u64> = self.image(input).into_iter().map(|(at, _)| at).collect();
+        let memory = self.memory();
+        for (k, (unit, reads)) in units.iter().zip(reads).enumerate() {
             let hidden = self.hidden && k == 1;
             for (line, (i, reads)) in (unit.first_line..).zip(unit.lines.iter().zip(reads)) {
                 // Where the verifier gives the lines it takes all of them
                 if *reads > 0 || !(self.pinned || hidden) {
-                    rows[LINES].push(1);
-                    rows[LINES].extend(i.tuple(line, *reads));
+                    let mut words = [1; 8];
+                    words[1..].copy_from_slice(&i.tuple(line, *reads));
+                    row(LINES, &words);
                 }
             }
             if let (true, Some(guest)) = (hidden, &self.guest) {
                 let lines: Vec<u64> = guest.file()[0].iter().flat_map(|b| b.0).collect();
                 for ((n, words), reads) in (0..).zip(lines[HEADER..].chunks(LINE)).zip(reads) {
-                    rows[HIDDEN_LINES].extend([1, n]);
-                    rows[HIDDEN_LINES].extend(words);
-                    rows[HIDDEN_LINES].push((*reads > 0) as u64);
+                    row(HIDDEN_LINES, &[&[1, n][..], words, &[(*reads > 0) as u64]].concat());
                 }
             }
         }
-        // Who reads a cell for others after its last use, or though it never had one
-        for n in 0..m.plan.len() {
-            let at = m.plan[n].0;
-            m.used(at, u64::MAX);
-        }
-        for birth in &m.births {
-            rows[Class::Bear as usize][birth.counted] = birth.lookups;
-        }
+        bears.chunks(chips()[Class::Bear as usize].n_inputs).for_each(|r| row(Class::Bear as usize, r));
         let mut seen = vec![0; m.births.len()];
-        let wanted = m.wanted();
-        if quiet {
-            let logs = vec![None; N_CHIPS];
-            return Ok((Run { shown, steps, fuel: now >> FUEL_BIT, rows, logs }, wanted));
-        }
-        for (at, which, when) in std::mem::take(&mut m.begun) {
+        for (at, which, when) in m.begun.iter().copied() {
             let Birth { from, to, .. } = m.births[which];
-            let (c, there) = (*m.cell(at), at ^ to ^ from);
+            let (c, there) = (m.seen(at), at ^ to ^ from);
             // The first pass doesn't know it, and its rows are for nobody
             let before = m.before.get(&(there, when)).copied().unwrap_or(0);
-            rows[INHERITED].extend([1, from, to, when, at ^ to, c.first, before, c.value, c.time, seen[which]]);
+            row(INHERITED, &[1, from, to, when, at ^ to, c.first, before, c.value, c.time, seen[which]]);
             seen[which] += 1;
         }
         if let Some(Lie::Fresh(at)) = lie {
-            let c = *m.cell(at);
-            rows[CELLS].extend([1, 1, 0, at, at - 1, 0, c.value, c.time, 0]);
+            let c = m.seen(at);
+            row(CELLS, &[1, 1, 0, at, at - 1, 0, c.value, c.time, 0]);
         }
         let all = m.all();
         let within = |span: &Span| {
@@ -2043,12 +2110,12 @@ impl Passes for Program {
             for (at, c) in within(&span) {
                 let from_image = image.contains(at);
                 if c.time > 0 || from_image {
-                    rows[CELLS].extend([1, 1, from_image as u64, *at, last]);
-                    rows[CELLS].extend([c.first, c.value, c.time, last_used]);
+                    let words = [c.first, c.value, c.time, last_used];
+                    row(CELLS, &[&[1, 1, from_image as u64, *at, last][..], &words].concat());
                     (last, last_used) = (*at, 1);
                 }
             }
-            rows[CELLS].extend([1, 0, 0, end, last, 0, 0, 0, last_used]);
+            row(CELLS, &[1, 0, 0, end, last, 0, 0, 0, last_used]);
         }
         let mut lookups = vec![0; born.len()];
         if self.has_memory() {
@@ -2061,39 +2128,85 @@ impl Passes for Program {
                 };
                 let since = born[*n].1;
                 if c.time > since {
-                    let row = [1, 1, *at, last, c.value, c.time, since, lookups[*n]];
-                    rows[GROWN_CELLS].extend(row);
+                    let words = [1, 1, *at, last, c.value, c.time, since, lookups[*n]];
+                    row(GROWN_CELLS, &words);
                     lookups[*n] += 1;
                     last = *at;
                 }
             }
-            rows[GROWN_CELLS].extend([1, 0, memory.end, last, 0, 0, 0, 0]);
+            row(GROWN_CELLS, &[1, 0, memory.end, last, 0, 0, 0, 0]);
         }
         for ((page, since), lookups) in born.iter().zip(lookups) {
-            rows[PAGES].extend([1, *page, *since, lookups]);
+            row(PAGES, &[1, *page, *since, lookups]);
         }
-        let logs = rows
-            .iter()
-            .zip(chips())
-            .map(|(r, c)| {
-                (!r.is_empty()).then(|| {
-                    (r.len() / c.n_inputs)
-                        .next_power_of_two()
-                        .ilog2()
-                        .max(LEAST as u32) as usize
-                })
-            })
-            .collect();
-        let run = Run {
-            shown,
-            steps,
-            fuel: now >> FUEL_BIT,
-            rows,
-            logs,
-        };
-        Ok((run, wanted))
     }
+}
 
+impl Passes for Program {
+    fn pass(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64, plan: Option<Plan>, lie: Option<Lie>, kept: usize) -> Result<(Run, Plan), Stop> {
+        let mut rows: Vec<Vec<u64>> = vec![vec![]; N_CHIPS];
+        let quiet = plan.is_none();
+        let plan = plan.unwrap_or_default();
+        let inputs: Vec<usize> = chips().iter().map(|c| c.n_inputs).collect();
+        let count = |rows: &[Vec<u64>], gone: &[usize]| -> Vec<usize> {
+            let each = rows.iter().zip(&inputs).zip(gone);
+            each.map(|((r, n), gone)| gone + r.len() / n).collect()
+        };
+        let (mut gone, mut long) = (vec![0; N_CHIPS], quiet);
+        let mut before = vec![gone.clone()];
+        let mut state = self.begin(input, plan.clone(), lie, &mut rows);
+        while !state.ended {
+            if state.steps == max_steps {
+                return Err(Stop::OutOfSteps);
+            }
+            let n = PIECE.min(max_steps - state.steps);
+            self.go_on(&mut state, n, max_fuel, &mut rows)?;
+            let n = count(&rows, &gone);
+            long |= rows.iter().map(Vec::len).sum::<usize>() > kept;
+            if long {
+                gone.clone_from(&n);
+                rows.iter_mut().for_each(Vec::clear);
+            }
+            before.push(n);
+        }
+        let (m, bears) = (&mut state.m, &mut state.bears);
+        // Who reads a cell for others after its last use, or though it never had one
+        for n in 0..plan.len() {
+            m.used(plan[n].0, u64::MAX);
+        }
+        for birth in &m.births {
+            bears[birth.counted] = birth.lookups;
+        }
+        let wanted = m.wanted();
+        let (shown, steps, fuel) = (state.shown.clone(), state.steps, state.now >> FUEL_BIT);
+        if quiet {
+            let logs = vec![None; N_CHIPS];
+            return Ok((Run { shown, steps, fuel, rows, long: None, logs }, wanted));
+        }
+        let mut n = count(&rows, &gone);
+        let mut lines_read = vec![];
+        self.end(&state, input, lie, |chip, words| {
+            n[chip] += 1;
+            if !long {
+                rows[chip].extend(words);
+            } else if chip == LINES {
+                lines_read.push(words[1] as u32);
+            }
+        });
+        let logs = n.iter().map(|n| (*n > 0).then(|| log_room(*n))).collect();
+        let long = long.then(|| Long {
+            input: input.to_vec(),
+            max_fuel,
+            plan,
+            lie,
+            before,
+            rows: n,
+            lines_read,
+            end: state,
+        });
+        let long = long.map(Into::into);
+        Ok((Run { shown, steps, fuel, rows, long, logs }, wanted))
+    }
 }
 
 trait Spaces {
@@ -2198,6 +2311,9 @@ impl Spaces for Program {
 /// A run's rows, spread over so many proofs of the same kind that each has room in memory.
 pub struct Shards<'a> {
     run: &'a Run,
+    /// What makes the rows of a long run again, and how far it is: the state before a piece, by its number. Every shard has later rows of each chip than the one before.
+    program: Option<&'a Program>,
+    at: std::cell::RefCell<Option<(usize, State)>>,
     /// How many rows each chip has in every shard, as a power of two.
     pub sizes: Vec<Option<usize>>,
     /// Chips that have a second table, by their place, with its rows as a power of two.
@@ -2232,7 +2348,7 @@ fn log_room(rows: usize) -> usize {
     (rows.next_power_of_two().ilog2() as usize).max(LEAST)
 }
 
-impl Shards<'_> {
+impl<'a> Shards<'a> {
     pub fn count(&self) -> usize {
         self.blinds.len().max(1)
     }
@@ -2252,7 +2368,7 @@ impl Shards<'_> {
             if k == BLIND || log == LEAST || self.seconds.iter().any(|(of, _)| *of == k) {
                 continue;
             }
-            let rows = (self.run.rows[k].len() / chip.n_inputs).div_ceil(n);
+            let rows = self.run.count(k).div_ceil(n);
             let second = log_room(rows.saturating_sub(1 << (log - 1)));
             if second < log - 1 {
                 let saved = chip.n_words() * ((1 << (log - 1)) - (1 << second));
@@ -2274,17 +2390,31 @@ impl Shards<'_> {
         true
     }
 
+    /// For a long run, which has to be `program`'s.
+    pub fn of(self, program: &'a Program) -> Self {
+        Self {
+            program: Some(program),
+            ..self
+        }
+    }
+
     /// The tables of a shard: one for each chip that has some, and then the second ones.
     pub fn columns(&self, shard: usize) -> Vec<Columns> {
         let n = self.count();
+        let windows: Vec<_> = (0..N_CHIPS)
+            .map(|k| {
+                let rows = self.run.count(k);
+                let each = rows.div_ceil(n);
+                (shard * each).min(rows)..((shard + 1) * each).min(rows)
+            })
+            .collect();
+        let again = self.run.long.as_ref().map(|long| self.again(long, &windows));
         let mut seconds = vec![];
-        let parts = chips()
+        let mut all: Vec<_> = chips()
             .into_iter()
-            .zip(&self.run.rows)
             .zip(&self.sizes)
-            .enumerate();
-        let mut all: Vec<_> = parts
-            .filter_map(|(k, ((c, rows), log))| {
+            .enumerate()
+            .filter_map(|(k, (c, log))| {
                 let log = (*log)?;
                 if k == BLIND {
                     let mut row = vec![1];
@@ -2292,9 +2422,10 @@ impl Shards<'_> {
                     row.extend(self.blinds[(shard + n - 1) % n]);
                     return Some(c.fill(&row, log));
                 }
-                let each = rows.len().div_ceil(c.n_inputs).div_ceil(n) * c.n_inputs;
-                let from = (shard * each).min(rows.len());
-                let mut rows = &rows[from..(from + each).min(rows.len())];
+                let mut rows = match &again {
+                    Some(rows) => &rows[k][..],
+                    None => &self.run.rows[k][windows[k].start * c.n_inputs..windows[k].end * c.n_inputs],
+                };
                 if let Some((_, second)) = self.seconds.iter().find(|(of, _)| *of == k) {
                     let (first, rest) = rows.split_at(rows.len().min(c.n_inputs << log));
                     seconds.push(c.fill(rest, *second));
@@ -2306,8 +2437,58 @@ impl Shards<'_> {
         all.extend(seconds);
         all
     }
-}
 
+    /// These rows of each chip, by running the pieces that they come from once more.
+    fn again(&self, long: &Long, windows: &[std::ops::Range<usize>]) -> Vec<Vec<u64>> {
+        let program = self.program.expect("the program of a long run");
+        let n_inputs: Vec<usize> = chips().iter().map(|c| c.n_inputs).collect();
+        let mut out: Vec<Vec<u64>> = vec![vec![]; N_CHIPS];
+        let within = |i: &usize| {
+            let rows = long.before[*i].iter().zip(&long.before[i + 1]);
+            rows.zip(windows).any(|((from, to), w)| *from.max(&w.start) < *to.min(&w.end))
+        };
+        let pieces = 0..long.before.len() - 1;
+        let mut made: Vec<Vec<u64>> = vec![vec![]; N_CHIPS];
+        let go_on = |i: usize, state: &mut State, made: &mut Vec<Vec<u64>>| {
+            made.iter_mut().for_each(Vec::clear);
+            if i == 0 {
+                *state = program.begin(&long.input, long.plan.clone(), long.lie, made);
+            }
+            let is = program.go_on(state, PIECE, long.max_fuel, made);
+            is.expect("it went so far before");
+        };
+        if let (Some(first), Some(last)) = (pieces.clone().find(within), pieces.rev().find(within)) {
+            let mut at = self.at.borrow_mut();
+            if at.as_ref().is_none_or(|(at, _)| *at > first) {
+                *at = Some((0, program.begin(&long.input, long.plan.clone(), long.lie, &mut made)));
+            }
+            let (at, state) = at.as_mut().expect("set above");
+            while *at < first {
+                go_on(*at, state, &mut made);
+                *at += 1;
+            }
+            let mut ahead = state.clone();
+            for i in first..=last {
+                go_on(i, &mut ahead, &mut made);
+                for (k, w) in windows.iter().enumerate() {
+                    let (from, n) = (long.before[i][k], n_inputs[k]);
+                    let [start, end] = [w.start, w.end]
+                        .map(|at| (at.saturating_sub(from) * n).min(made[k].len()));
+                    out[k].extend(&made[k][start..end]);
+                }
+            }
+        }
+        let mut at = long.before[long.before.len() - 1].clone();
+        program.end(&long.end, &long.input, long.lie, |k, words| {
+            if windows[k].contains(&at[k]) {
+                out[k].extend(words);
+            }
+            at[k] += 1;
+        });
+        assert_eq!(at, long.rows, "the same run again");
+        out
+    }
+}
 impl Run {
     /// Which rows are in which shard says nothing about the run and needs no order: the bus connects them all.
     pub fn split(&self, n: usize, rng: &mut impl CryptoRng) -> Shards<'_> {
@@ -2324,6 +2505,8 @@ impl Run {
         let blind = |_| std::array::from_fn(|_| rng.next_u64());
         Shards {
             run: self,
+            program: None,
+            at: Default::default(),
             sizes,
             seconds: vec![],
             blinds: (0..if n > 1 { n } else { 0 }).map(blind).collect(),
@@ -2337,8 +2520,8 @@ impl Run {
         enough: impl Fn(&Shards) -> bool,
         rng: &mut impl CryptoRng,
     ) -> Shards<'_> {
-        let rows = chips().into_iter().zip(&self.rows);
-        let words: usize = rows.map(|(c, r)| c.n_words() * (r.len() / c.n_inputs)).sum();
+        let rows = chips().into_iter().zip((0..).map(|k| self.count(k)));
+        let words: usize = rows.map(|(c, r)| c.n_words() * r).sum();
         // At some point only the smallest tables are left
         for n in words.div_ceil(most.max(1)).max(1)..1 << 16 {
             let mut shards = self.split(n, rng);
@@ -2351,8 +2534,7 @@ impl Run {
 
     /// How many rows each chip has in each of `n` shards, as a power of two.
     fn sizes(&self, n: usize) -> Vec<Option<usize>> {
-        let rows = self.rows.iter().zip(chips()).enumerate();
-        rows.map(|(k, (r, c))| match r.len() / c.n_inputs {
+        (0..N_CHIPS).map(|k| match self.count(k) {
             _ if k == BLIND => (n > 1).then_some(LEAST),
             0 => None,
             rows => Some(log_room(rows.div_ceil(n))),
@@ -2360,7 +2542,25 @@ impl Run {
         .collect()
     }
 
+    fn count(&self, chip: usize) -> usize {
+        match &self.long {
+            Some(long) => long.rows[chip],
+            None => self.rows[chip].len() / chips()[chip].n_inputs,
+        }
+    }
+    fn lines_read(&self) -> Vec<u32> {
+        match &self.long {
+            Some(long) => long.lines_read.clone(),
+            None => {
+                let rows = self.rows[LINES].chunks(8);
+                rows.filter(|r| r[0] == 1).map(|r| r[1] as u32).collect()
+            }
+        }
+    }
+
+    /// All in one shard, of a run that isn't long.
     pub fn columns(&self) -> Vec<Columns> {
+        assert!(self.long.is_none(), "a run that is kept");
         chips()
             .iter()
             .zip(&self.rows)
@@ -2369,14 +2569,12 @@ impl Run {
             .collect()
     }
     pub fn n_rows(&self) -> Vec<(&'static str, usize)> {
-        chips()
-            .iter()
-            .zip(&self.rows)
-            .map(|(c, r)| (c.name, r.len() / c.n_inputs))
-            .collect()
+        let chips = chips().into_iter().enumerate();
+        chips.map(|(k, c)| (c.name, self.count(k))).collect()
     }
     /// For tests: rows of one chip, to change.
     pub fn rows_of(&mut self, name: &str) -> &mut Vec<u64> {
+        assert!(self.long.is_none(), "a run that is kept");
         let at = chips()
             .iter()
             .position(|c| c.name == name)
