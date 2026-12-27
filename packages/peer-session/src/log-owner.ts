@@ -8,7 +8,7 @@
  */
 import type { WriteResult } from '@chronolog/kernel'
 import { branchWrite } from './branch-write.js'
-import type { LogDraft, LogDraftsApi, LogDraftText } from './log-drafts.js'
+import type { LogDraft, LogDraftOptions, LogDraftsApi, LogDraftText } from './log-drafts.js'
 import { errorDetails, operationError, SessionError } from './operation-error.js'
 import { otherBuild, portProtocol } from './port-protocol.js'
 import { assertKnownOptions, bytesToHex, domainLookup, optionKeys, ROOT_TOPIC, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
@@ -310,6 +310,8 @@ export function serveLogApplication(
   }
   /** The drafts this attachment opened. One whose tab goes away ends like any that nobody changes. */
   const drafts = new Map<string, LogDraft<LogOperation>>()
+  /** Those among them that nobody else can finish: they go with the attachment. */
+  const unfinished = new Set<LogDraft<LogOperation>>()
   /** Topics this attachment joined (released when it detaches). */
   const joins = new Map<string, number>()
   /** Topic affinity leases this attachment joined (released when it detaches). */
@@ -611,11 +613,12 @@ export function serveLogApplication(
       return made.stored ? wire(made) : made
     }),
     // Answers when it has ended. What is done with it meanwhile names it
-    'draft.open': async (text: LogDraftText & { readonly operationId: string }) => {
+    'draft.open': async (text: LogDraftOptions & { readonly operationId: string }) => {
       if (drafts.has(text.operationId)) throw new SessionError('DRAFT_OPEN')
       const draft = session.draft(text)
       drafts.set(draft.operationId, draft)
-      try { return wire(await draft.ended) } finally { drafts.delete(draft.operationId) }
+      if (text.untilEnd === true) unfinished.add(draft)
+      try { return wire(await draft.ended) } finally { drafts.delete(draft.operationId); unfinished.delete(draft) }
     },
     'draft.amend': (operationId: string, text: LogDraftText) => drafts.get(operationId)?.amend(text) ?? false,
     'draft.end': (operationId: string) => { drafts.get(operationId)?.end().catch(() => undefined) },
@@ -827,6 +830,7 @@ export function serveLogApplication(
     stopPeers()
     for (const [topic, count] of joins) for (let i = 0; i < count; i++) session.signals.leave(topic)
     joins.clear()
+    for (const draft of unfinished) draft.drop()
     for (const [topic, count] of interestJoins) for (let i = 0; i < count; i++) session.interests.leave(topic)
     interestJoins.clear()
     for (const controller of aborts.values()) controller.abort()
@@ -904,7 +908,7 @@ export interface RemoteLogApplication extends Omit<PlainCalls, 'results' | 'crea
   write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once' | 'authorTimeMs' | 'target' | 'refs' | 'shown'>): Promise<RemoteLogOperation>
   sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>>
   /** `LogApplicationSession.draft`. Where the owner refuses it, `ended` says so. */
-  draft(draft: LogDraftText & { readonly operationId?: string }): LogDraft<RemoteLogOperation>
+  draft(draft: LogDraftOptions): LogDraft<RemoteLogOperation>
   readonly drafts: LogDraftsApi
   readonly operations: {
     get(operationId: string): Promise<RemoteLogOperation | null>
@@ -1544,7 +1548,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         end: async () => {
           call('draft.end', operationId).catch(() => undefined)
           const made = await ended
-          if (made === null) throw Object.assign(new Error('DRAFT_DROPPED'), { code: 'DRAFT_DROPPED' })
+          if (made === null) throw new SessionError('DRAFT_DROPPED')
           return made
         },
         drop: () => { call('draft.drop', operationId).catch(() => undefined) },
