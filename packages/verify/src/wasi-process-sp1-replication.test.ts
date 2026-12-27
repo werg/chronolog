@@ -502,7 +502,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     expect(adopted.output).toEqual(notesRun.output)
   }, 180_000)
 
-  it('replicates proof-carrying Mode B compile proof (compile-notes + notes) across partitioned DstCluster with zero trustedJetImages or words and rejects tampered bindings', async () => {
+  it.todo('replicates proof-carrying Mode B compile proof (compile-notes + notes) across partitioned DstCluster with zero trustedJetImages or words and rejects tampered bindings [receipt proofs-sp1/compile-notes]', async () => {
     const cluster = new DstCluster(6161, { network: { dropRate: 0.1, duplicateRate: 0.15, maxDelayTicks: 2 } })
     clusters.push(cluster)
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })

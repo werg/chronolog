@@ -286,12 +286,12 @@ executing replica runs it, and a claims-only replica waits.
 
 Process receipts verify with Chronolog's one receipt verifier, the import-free library the
 TypeScript runtime meters (`assets/receipt-verifier.wasm`, built from `proofs/wasi/verifier` by
-`tools/build-receipt-verifier.mjs`, its metered form and digests pinned in
+`tools/build-receipt-verifier.ts`, its metered form and digests pinned in
 `receipt-verifier-artifact.ts`). Every log's registry names it as `risc0`. It takes only
 journals of 32 bytes, or of 64 whose second half is the reference image. The reference image is compiled in
 (`proofs/wasi/verifier/src/image-id.rs`, `chronolog_zk_verify`), and `chronolog_zk_verify_image`
 takes an explicitly named jet image. `tools/build-wasi-process-proof.mjs` pins a new reference image
-and rebuilds the checker with it. `tools/test-receipt-verifier.mjs` checks the committed receipts
+and rebuilds the checker with it. `tools/test-receipt-verifier.ts` checks the committed receipts
 with the same fuel in Node, Chromium and workerd.
 
 `proofs/wasi/verifier` builds the `zk` WASI command Chronolog OS installs as `/pkg/zk`.
@@ -324,8 +324,8 @@ proofs it checks hold ([Runs that take other proofs](#runs-that-take-other-proof
 Cycle counts are exact. Times are upper bounds, since the computers ran other jobs too; those that name
 no computer are from one with 16 threads and 30 GB.
 
-**posix/v1 runs** (statement v2), with the reference image `9f1d6665…` and jets of the translator
-`1e71c1ba…`. Proved on 2026-12-26 with `r0vm` 3.1.0 on 4 threads of an x86-64 computer, without a
+**posix/v1 runs**, by the guests before the [run statement](RUN_STATEMENT.md) (reference image `9f1d6665…`,
+translator `1e71c1ba…`). Proved on 2026-12-26 with `r0vm` 3.1.0 on 4 threads of an x86-64 computer, without a
 graphics card and beside other work. Rows without a time were only executed.
 
 | Run | Fuel used | Engine | User / total cycles | Segments | In all |
@@ -341,9 +341,13 @@ graphics card and beside other work. Rows without a time were only executed.
 Nearly all of the time is the proof of the segments, and it grows with the total cycles. An ARM computer
 with 6 free cores took between a quarter and a sixth of these times for an earlier guest. Peak memory was 4.8 GB at
 po2 19 and 9.6 GB at po2 20, and every receipt is about 225 KB. The
-`drive-mv-dir` jet proves the one `move` a one-shot run stages for a directory rename. The committed
-receipts are `proofs/wasi/fixtures/proofs/notes-jet` and `drive-mv-dir-jet` (jets) and
-`proofs/wasi/fixtures/proofs/pipeline` (reference), each verified in `wasi-process-proof.test.ts`.
+`drive-mv-dir` jet proves the one `move` a one-shot run stages for a directory rename.
+
+By the present guests, on GitHub's computers with 4 threads: `notes` 5 min 36 s (268,843 user cycles),
+`drive-mv-dir` 11 min 58 s (518,494), `private-balance` 5 min 02 s (193,272) and `bound-code` 14 min 07 s
+(1,152,572), all jets and with receipts of 223 KB. The committed receipts are in `proofs/wasi/fixtures/proofs`.
+`tools/test-receipt-verifier.ts` names every one that there has to be, and those that the present guests have
+yet to prove (`TODO`). Tests that need one of these are `todo` and name it.
 
 **SP1 Hypercube `v6.10.0` RV64IM (`sp1-rv64-wasi/v1`)** — single-pass `#![no_std]` Wasm →
 RV64IM compiler (`proofs/wasi/compiler`, with 6-register basic-block operand cache, dead-temp
@@ -377,7 +381,7 @@ nothing else is signed. `DerivationClaimIndex` takes the words from the entries 
 `trustedVkSigners` and `vkThreshold` say whose count and how many it takes. Anybody can check one by
 stamping the program again. `LogSession` uses them
 alongside single and recursive batch proof notes (`wasiProcessProofClaimNote`,
-`wasiProcessBatchProofClaimNote`). Proved on 2026-12-26 on an ARM computer with 8 cores and no graphics
+`wasiProcessBatchProofClaimNote`). Proved on 2026-12-26 by the guests before the run statement, on an ARM computer with 8 cores and no graphics
 card, beside other work; peak memory was 15 GB, and 37 to 47 GB for the runs above 10 million instructions:
 
 | Run | Fuel used | RV64IM insns (SHA syscalls) | SP1 gas | In all | Receipt size (`CGZ1`) |
@@ -397,15 +401,17 @@ card, beside other work; peak memory was 15 GB, and 37 to 47 GB for the runs abo
 | `chain-3` (recursive 3-step quantum chain `ramRoot_0 -> ramRoot_3`) | — | — | — | 2 min 46 s | 809,759 B |
 | `batch-3` (recursive `wasi-sp1-aggregator` folding `notes` + `pipeline` + `call-fork`) | — | — | — | 2 min 57 s | 798,110 B |
 
-All 16 committed SP1 receipts live in `proofs/wasi/fixtures/proofs-sp1/` in deterministic `CGZ1`
-framing (`CGZ1 || u32_le(rawLen) || raw_deflate || u32_le(adler32)`, 794–823 KB vs 1,272,546 B
-raw, fitting within a single 1 MiB CAS leaf and the 1 MiB in-OS `chronolog_proc.zk_verify` buffer).
+By the present guests, those that are committed took 1 to 5 minutes. Memory depends on how many workers SP1 runs at
+once: with its defaults a single small proof reached 55 GB.
+
+The committed SP1 receipts are in `proofs/wasi/fixtures/proofs-sp1/` in deterministic `CGZ1`
+framing (`CGZ1 || u32_le(rawLen) || raw_deflate || u32_le(adler32)`, 800 to 815 KB in place of 1.27 MB, which
+fits in a single 1 MiB CAS leaf and in the 1 MiB buffer of `chronolog_proc.zk_verify`).
 They are verified by the pinned import-free `wasm32` checker `sp1-receipt-verifier-metered.wasm`
-(`592 KB` raw, `849 KB` metered, built by `tools/build-sp1-receipt-verifier.mjs`) in
+(built by `tools/build-sp1-receipt-verifier.ts`) in
 `wasi-process-sp1-proof.test.ts`, `log-wasi-sp1-proofs.test.ts`,
-`packages/verify/src/wasi-process-sp1-replication.test.ts`, and across Node, Chromium, and Cloudflare
-`workerd` in `tools/test-receipt-verifier.mjs` (all 18 receipts — 3 RISC Zero + 15 SP1 — verify with
-bit-exact identical fuel and 143/143 tamper/refusal checks). `proofs/wasi/sp1/prover` provides the
+`packages/verify/src/wasi-process-sp1-replication.test.ts`, and, with those of RISC Zero, in Node, Chromium and
+Cloudflare's `workerd` by `tools/test-receipt-verifier.ts`: the same answers, the same fuel, and changed receipts refused. `proofs/wasi/sp1/prover` provides the
 standalone CLI (`stamp`, trustless local CPU `vk`, `execute`, `prove` with `--deferred`,
 `prove-batch`, and warm HTTP `serve --aggregator` worker consumed by `createSp1ProverClient`).
 

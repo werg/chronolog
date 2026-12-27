@@ -32,6 +32,21 @@ await mkdir(output, { recursive: true })
 
 /** A run's journal is its name; a batch's or a chain's is text. */
 const journalOf = (dir: string) => readFile(`${dir}/${existsSync(`${dir}/journal.bin`) ? 'journal.bin' : 'journal.json'}`)
+/** Every receipt that there has to be. */
+const RECEIPTS = [
+  ...['bound-code-jet', 'drive-mv-dir-jet', 'notes-jet', 'pipeline', 'pipeline-sealed', 'posix-passing-bytes-jet', 'posix-passing-forked-jet', 'posix-shared-memory-jet', 'private-balance-jet', 'private-notes-jet'].map(n => `proofs/${n}`),
+  'proofs-folded/private-history-jet',
+  ...['batch-3', 'call-fork', 'chain-3', 'chain-aot-3', 'compile-notes', 'cxx-exceptions', 'drive-cat', 'drive-mv-dir', 'filter-upper', 'fuel-limits', 'heavy-sum-sort', 'notes', 'notes-ref', 'pipe', 'pipeline', 'zk-verify-smoke'].map(n => `proofs-sp1/${n}`),
+]
+/** Those that are still to be made with the present guests: whoever adds one takes it out here. */
+const TODO = new Set<string>([
+  'proofs/pipeline', 'proofs/pipeline-sealed', 'proofs/posix-passing-forked-jet', 'proofs/posix-shared-memory-jet', 'proofs-folded/private-history-jet',
+  'proofs-sp1/chain-aot-3', 'proofs-sp1/compile-notes', 'proofs-sp1/heavy-sum-sort', 'proofs-sp1/zk-verify-smoke',
+])
+const there = new Set((await Promise.all(['proofs', 'proofs-folded', 'proofs-sp1'].map(async of => (await readdir(`${root}proofs/wasi/fixtures/${of}`).catch(() => [])).map(n => `${of}/${n}`)))).flat())
+for (const name of RECEIPTS) assert(there.has(name) !== TODO.has(name), there.has(name) ? `${name} is there: take it out of TODO` : `no receipt ${name}`)
+for (const name of there) assert(RECEIPTS.includes(name), `unknown receipt ${name}`)
+for (const name of TODO) console.log(`todo: no receipt by the present guest yet for ${name}`)
 const risc0Proofs = await Promise.all((await readdir(fixtures)).sort().map(async name => {
   const proof = JSON.parse(await readFile(`${fixtures}/${name}/proof.json`, 'utf8')) as { engine?: string; image?: string }
   return {
@@ -49,7 +64,7 @@ const sp1Proofs = await Promise.all((await readdir(sp1Fixtures)).sort().map(asyn
   journal: (await journalOf(`${sp1Fixtures}/${name}`)).toString('base64'),
   image: (await readFile(`${sp1Fixtures}/${name}/vk.bin`)).toString('base64'),
 })))
-assert(risc0Proofs.some(p => p.image === undefined) && risc0Proofs.some(p => p.image !== undefined), 'a proof on the reference image and one on a jet')
+assert((TODO.has('proofs/pipeline') || risc0Proofs.some(p => p.image === undefined)) && risc0Proofs.some(p => p.image !== undefined), 'a proof on the reference image and one on a jet')
 assert(sp1Proofs.length > 0, 'at least one SP1 Mode B receipt')
 const proofs = [...risc0Proofs, ...sp1Proofs]
 const input = { proofs }

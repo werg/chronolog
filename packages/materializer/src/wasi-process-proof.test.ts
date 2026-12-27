@@ -434,7 +434,7 @@ async function provedCertificate(st: ScenarioStore, receipt = read('receipt.bin'
 }
 
 describe('a proved drive, pipe and child-process run', () => {
-  it('is not adopted, though its receipt holds, by a device that cannot load the program', async () => {
+  it.todo('is not adopted, though its receipt holds, by a device that cannot load the program [receipt proofs/pipeline]', async () => {
     const st = await scenarioStore(scenario('pipeline')), proof = await provedCertificate(st)
     const adopt = () => adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof)
     await expect(adopt()).resolves.toMatchObject({ output: { exitCode: 0 } })
@@ -444,7 +444,7 @@ describe('a proved drive, pipe and child-process run', () => {
     without.mockRestore()
   })
 
-  it('verifies with the pinned verifier and rejects a changed receipt', async () => {
+  it.todo('verifies with the pinned verifier and rejects a changed receipt [receipt proofs/pipeline]', async () => {
     const st = await scenarioStore(scenario('pipeline'))
     const proof = await provedCertificate(st)
     const verdict = await verifyWasiProcessProof(st.cas, proof)
@@ -477,7 +477,7 @@ describe('a proved drive, pipe and child-process run', () => {
     expect(replica.t.known(request)?.basis).toBe('executed')
   }, 120_000)
 
-  it('is adopted as a derivation answer while its reads hold, and run again when they do not', async () => {
+  it.todo('is adopted as a derivation answer while its reads hold, and run again when they do not [receipt proofs/pipeline]', async () => {
     const s = scenario('pipeline')
     const st = await scenarioStore(s)
     const proof = await provedCertificate(st)
@@ -540,7 +540,7 @@ describe('a proved drive, pipe and child-process run', () => {
     expect(() => resolveExecutableIdentity(cas, casRef(text.hash), 'public')).toThrow('PKG_NODE_INVALID')
   })
 
-  it('answers a derivation that verifies a proof in-process with the same verdict on every replica', async () => {
+  it.todo('answers a derivation that verifies a proof in-process with the same verdict on every replica [receipt proofs/pipeline]', async () => {
     const st = await scenarioStore(scenario('pipeline'))
     const bundle = JSON.stringify(await wasiProcessProofBundle(st.cas, await provedCertificate(st)))
     const zk = new Uint8Array(readFileSync(new URL('../assets/wasi-process-zk.wasm', import.meta.url)))
@@ -573,7 +573,7 @@ describe('a proved drive, pipe and child-process run', () => {
     expect(answers[1]).toMatchObject({ outputRoot: answers[0]!.outputRoot, readsRoot: answers[0]!.readsRoot })
   }, 300_000)
 
-  it('verifies inside a process within the default fuel through chronolog_proc.zk_verify', async () => {
+  it.todo('verifies inside a process within the default fuel through chronolog_proc.zk_verify [receipt proofs/pipeline]', async () => {
     const st = await scenarioStore(scenario('pipeline'))
     const bundle = JSON.stringify(await wasiProcessProofBundle(st.cas, await provedCertificate(st)))
     const zk = new Uint8Array(readFileSync(new URL('../assets/wasi-process-zk.wasm', import.meta.url)))
