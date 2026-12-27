@@ -4286,6 +4286,8 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
       }
       return removes(keyring, 'removing this key')
     }
+    /** Accounts whose roles on the page this run takes back. */
+    const unnamed = new Set<string>()
     for (const a of list) {
       switch (a.relation) {
         case 'admit': {
@@ -4467,7 +4469,10 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           if (!revoke && subjectKind(a.subject) === 'device' && !/^pid:[0-9a-f]{64}$/u.test(a.subject)) {
             return reject('AUTHORITY_MALFORMED', `not a device key: ${a.subject}`)
           }
-          if (revoke) next.grants.delete(key)
+          if (revoke) {
+            next.grants.delete(key)
+            if (a.target === PAGE && subjectKind(subject) === 'account') unnamed.add(subject)
+          }
           else { welcome(subject); putGrant(subject, a.role, a.target, a.relation === 'grant' ? a.untilMs : undefined) }
           break
         }
@@ -5551,6 +5556,15 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           break
         }
       }
+    }
+    // Everybody signed in has something on the page that whoever has a role there of their own hasn't (`naming`). By losing the last one they get it
+    const named = (subject: string): boolean => [...state.directOf(subject)].some(([cohort]) => { const g = directGrant(cohort); return g?.target === PAGE && next.grants.has(grantKey(subject, g.role, PAGE)) }) ||
+      [...keysChanged(regs.grants, next.grants)].some(key => { const g = next.grants.get(key); return g?.subject === subject && g.target === PAGE })
+    for (const subject of unnamed) if (!named(subject)) for (const [cap, until] of state.subjectCapsOn(SIGNED_IN, PAGE)) {
+      if (at > until || rightUntil(state, subject, cap, PAGE) >= until || (!isRuntimeCapability(cap) && holds('govern', PAGE))) continue
+      const what = `taking the last role on the page from ${subject}, who then has what everybody signed in has,`
+      const refused = need(cap, PAGE, what) ?? (rightUntil(state, me, cap, PAGE) >= until ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap} for as long as they have it`))
+      if (refused !== null) return refused
     }
     return null
   }

@@ -206,6 +206,8 @@ lends to what works for them (§2.13: it ends with what they have) take no more 
 **An account the page names has the role named there, and nothing beside it from `@signed-in`.** A grant to `acct:<id>` on the page
 names it. From then on what `@signed-in` is granted *on the page* no longer counts for that account. It goes by the grant, not by the clock:
 whoever was let in until Friday is no mere visitor from Saturday on. Three things follow:
+Taking back the last such grant gives the account what `@signed-in` has on the page, so whoever does it has each of those capabilities
+there themselves, for as long.
 
 - What `@signed-in` is granted on a topic, a branch or a domain is for every account, named or not. A group, an organization or another log (`from:…`) names nobody.
 - Naming an account that so far had more through `@signed-in` takes that away, so the granter has to hold it, as with a revocation.

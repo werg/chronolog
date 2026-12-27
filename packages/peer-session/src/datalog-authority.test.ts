@@ -1903,6 +1903,21 @@ describe('grants, cuts and seals', () => {
     expect(s.submit(head, [{ ...lift, inherit: false }, lift]).ok).toBe(true)
   })
 
+  it('takes the last role on the page from somebody only for who has what everybody signed in has there', () => {
+    const s = setup(), [helper, dan] = [createLogIdentity(), createLogIdentity()]
+    expect(s.submit(s.owner, [{ relation: 'role', name: 'helper', label: 'Helper', caps: ['admit', 'read'] }]).ok).toBe(true)
+    expect(s.submit(s.owner, [...admitAs(helper.id, null, 'acct:helper'), grant(account('acct:helper'), 'helper'), ...admitAs(dan.id, null, 'acct:dan'), grant(account('acct:dan'), 'reader')]).ok).toBe(true)
+    expect([s.can(helper, 'write'), s.can(dan, 'write')]).toEqual([false, false])
+    // Everybody signed in writes here (`setup`). The helper doesn't, so Dan doesn't get it by them
+    const back = revokeGrant(account('acct:dan'), 'reader')
+    expect(s.submit(helper, [back])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // One role for another leaves nobody without one
+    expect(s.submit(helper, [back, grant(account('acct:dan'), 'helper')]).ok).toBe(true)
+    expect(s.can(dan, 'write')).toBe(false)
+    expect(s.submit(s.owner, [revokeGrant(account('acct:dan'), 'helper')]).ok).toBe(true)
+    expect(s.can(dan, 'write')).toBe(true)
+  })
+
   it('protects the creator\'s owner grant: a co-owner may not touch it, the creator may', () => {
     const s = setup()
     const co = createLogIdentity()
