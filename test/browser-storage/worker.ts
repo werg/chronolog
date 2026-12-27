@@ -1,6 +1,6 @@
 import { encodeCanonicalCbor } from '@chronolog/canonical'
 import { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
-import { browserProfileDatabases, openBrowserDevice, probeBrowserCapabilities, wipeBrowserProfile } from '@chronolog/peer-session/worker'
+import { browserProfileDatabases, probeBrowserCapabilities, wipeBrowserProfile } from '@chronolog/peer-session/worker'
 import { profilePictures } from '@chronolog/peer-session/browser'
 import { ContentAddressedStore, encodeCasNode, hashCasNode, type BytesStore } from '@chronolog/records'
 
@@ -203,54 +203,47 @@ async function idbConformance(name: string): Promise<void> {
 }
 
 async function wipeProfile(name: string): Promise<void> {
-  const device = await openBrowserDevice({ name, create: true })
-  const storage = await device.openStorage()
-  await storage.store.put('history/test', Uint8Array.of(1))
+  const store = await IndexedDbBytesStore.open(name)
+  await store.put('history/test', Uint8Array.of(1))
   const pictures = profilePictures(name)
   await pictures.put('page', 'picture')
   check(await pictures.get('page') === 'picture', 'picture store round trip')
-  // The device and snapshot connections are still open: the wipe closes them.
+  // The connections are still open: the wipe closes them.
   await wipeBrowserProfile(name)
   const left = (await indexedDB.databases()).map(database => database.name)
   for (const database of browserProfileDatabases(name)) check(!left.includes(database), 'wiped ' + database)
-  try { await storage.close() } catch { /* closed by the wipe */ }
-  try { await device.close() } catch { /* closed by the wipe */ }
-  await fails(openBrowserDevice({ name }), 'APPLICATION_DEVICE_NOT_FOUND')
+  try { await store.close() } catch { /* closed by the wipe */ }
   await wipeBrowserProfile(name)
 }
 
-async function run(name: string): Promise<{ id: string; storageId: string; backend: string }> {
+async function run(name: string): Promise<{ backend: string }> {
   const report = await probeBrowserCapabilities()
   check(report.secureContext && report.dedicatedWorker, 'worker available')
   check(report.crypto.mldsa65 && report.crypto.mlkem, 'native crypto available')
   check(report.indexedDb.writable && report.events.supported && report.events.backend === 'indexeddb', 'indexeddb backend available')
   check(report.sql.qualified, 'SQLite-CAS over IndexedDB is qualified')
-  const device = await openBrowserDevice({ name, create: true })
-  const storage = await device.openStorage()
-  await storage.store.put('history/test', Uint8Array.of(7, 8, 9))
+  const store = await IndexedDbBytesStore.open(name)
+  await store.put('history/test', Uint8Array.of(7, 8, 9))
 
   // Multi-tab concurrent access succeeds with zero storage locks!
-  const second = await openBrowserDevice({ name })
-  const secondStorage = await second.openStorage()
-  check((await secondStorage.store.get('history/test'))?.[2] === 9, 'concurrent second tab reads immediately')
-  await secondStorage.store.put('history/from-tab2', Uint8Array.of(42))
-  check((await storage.store.get('history/from-tab2'))?.[0] === 42, 'first tab sees second tab write')
-  await secondStorage.close()
+  const second = await IndexedDbBytesStore.open(name)
+  check((await second.get('history/test'))?.[2] === 9, 'concurrent second tab reads immediately')
+  await second.put('history/from-tab2', Uint8Array.of(42))
+  check((await store.get('history/from-tab2'))?.[0] === 42, 'first tab sees second tab write')
   await second.close()
-  await storage.close()
-  await device.close()
+  await store.close()
 
   await idbConformance(name + '-conformance')
   await idbCompareAndSwap(name + '-cas')
   await idbConditionalBatch(name + '-batch')
   await idbPrivateScopes(name + '-private-scopes')
   await wipeProfile(name + '-wipe')
-  return { id: device.identity.publicKey, storageId: device.storageId, backend: report.events.backend }
+  return { backend: report.events.backend }
 }
-async function resume(name: string): Promise<{ id: string; storageId: string }> {
-  const device = await openBrowserDevice({ name })
-  const storage = await device.openStorage()
-  check((await storage.store.get('history/test'))?.[0] === 7, 'worker restart read')
+async function resume(name: string): Promise<{ backend: string }> {
+  const store = await IndexedDbBytesStore.open(name)
+  check((await store.get('history/test'))?.[0] === 7, 'worker restart read')
+  await store.close()
   const swapped = await IndexedDbBytesStore.open(name + '-cas')
   try {
     const value = await swapped.get('index')
@@ -263,9 +256,7 @@ async function resume(name: string): Promise<{ id: string; storageId: string }> 
   } finally { await batched.close() }
   const privateStore = await IndexedDbBytesStore.open(name + '-private-scopes')
   try { await checkPrivateScopes(privateStore) } finally { await privateStore.close() }
-  const result = { id: device.identity.publicKey, storageId: device.storageId }
-  await device.close()
-  return result
+  return { backend: 'indexeddb' }
 }
 
 endpoint.addEventListener('message', ({ data }) => {

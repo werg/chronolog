@@ -6,7 +6,6 @@ export {
   type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryDiagnostics, type JetRegistryOptions, type QuarantinedJetInfo,
 } from '@chronolog/kernel'
 export * from './definition.js'
-export * from './device.js'
 export * from '@chronolog/authority'
 // The fact kernel, Prolly trees and Datalog, from this one entry (the portable authority codec carries none of them).
 export * from '@chronolog/prolly'
@@ -53,7 +52,6 @@ export * from './live-view.js'
 export * from './view-store.js'
 export { VOTES_TOPICS, votesBinding } from './votes-binding.js'
 export * from './event-forwarder.js'
-export * from './checkpoint.js'
 export * from './tools.js'
 export type * from './content.js'
 export {

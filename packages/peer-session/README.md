@@ -16,10 +16,10 @@ Option bags refuse keys they do not know. `createLog`, `buildLogGenesis`, `LogSe
 `TypeError('OPTION_UNKNOWN:<key> (<where>)')` before doing any work. Nested bags are checked
 at their own level: `finality` and its `signers`, `readers` and `limits` in `settings`,
 `ingressRateLimit`, `modules` and `derive`, `checkpoints`, `peers` and `peers.retry`, and
-`presence`. The same holds for the devices (`openApplicationDevice`, `openBrowserDevice`),
+`presence`. The same holds for
 `connectLogApplication`, `connectLogPeer`, `createSessionEffects`, `createBuiltinRuntime`, the
 CAS mirror (`createCasMirrorHandler`, `createCasMirrorClient`, `createBytesStoreCasMirrorStore`),
-`notaryPolicy`, `sharedPolicy` and `committeePolicy`, the device checkpoints and their `limits`, and
+`notaryPolicy`, `sharedPolicy` and `committeePolicy`, and
 `LogSession.fork`, `LogSession.openBranch` and `app.branch`. A known key holding `undefined` is fine. Each entry's known keys are listed once
 with `optionKeys<T>()` from `@chronolog/canonical`, which fails to compile when the list and the
 type differ. `assertKnownOptions` applies the same check to your own bags.
@@ -134,7 +134,7 @@ it takes `snapshot.picture.expects` along. A change of evidence
 at an unchanged state root. Snapshots preserve bigints
 and byte arrays. Use `createViewStore` for local drafts. Browser storage persistence
 is opt-in through `requestPersistentStorage()`. `wipeBrowserProfile` deletes the
-profile's metadata, data and view databases.
+profile's data and view databases.
 
 `forwardSessionEvents` reconciles verified captured events against a durable delivery
 checkpoint. Use idempotent receivers because an interrupted delivery can repeat.

@@ -8,8 +8,6 @@ import { clearWasmCodeCache } from '@chronolog/canonical'
 
 const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/u
 
-/** Identity store: signer, wrap keys, device binding (`BrowserMetadataStore`). */
-export const PROFILE_METADATA_DATABASE_PREFIX = 'chronolog-metadata:'
 /** Record store: journal, envelopes, evidence, keys and every CAS node (`IndexedDbBytesStore`). */
 export const PROFILE_DATA_DATABASE_PREFIX = 'chronolog-data:'
 /** What this device last drew its pages from (`openPictures`). */
@@ -19,10 +17,10 @@ export function assertBrowserProfileId(profileId: string): void {
   if (typeof profileId !== 'string' || !PROFILE_NAME.test(profileId)) throw new Error('BROWSER_STORAGE_NAME_INVALID')
 }
 
-/** Every IndexedDB database a browser profile owns, in wipe order (keys last). */
+/** Every IndexedDB database a browser profile owns, in the order of the wipe. */
 export function browserProfileDatabases(profileId: string): readonly string[] {
   assertBrowserProfileId(profileId)
-  return [PROFILE_VIEWS_DATABASE_PREFIX + profileId, PROFILE_DATA_DATABASE_PREFIX + profileId, PROFILE_METADATA_DATABASE_PREFIX + profileId]
+  return [PROFILE_VIEWS_DATABASE_PREFIX + profileId, PROFILE_DATA_DATABASE_PREFIX + profileId]
 }
 
 interface StorageManagerLike { persist?: () => Promise<boolean>; persisted?: () => Promise<boolean> }

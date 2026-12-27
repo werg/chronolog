@@ -1,18 +1,17 @@
 # Browser record storage
 
-A browser device keeps two IndexedDB databases per device name (the profile id): a small identity store and a record store. The pictures a page draws from first live in a third. All Chronolog state (signed operations, encrypted envelopes, admission evidence, retention receipts, key-group keys, the materialized cache, and every CAS node including `chronolog-db` SQLite pages) lives in the record store. Several tabs of the same profile open the same databases at the same time without an exclusive storage lock.
+A browser profile keeps its records in one IndexedDB database, and the pictures a page draws from first in a second. All Chronolog state (signed operations, encrypted envelopes, admission evidence, retention receipts, key-group keys, the materialized cache, and every CAS node including `chronolog-db` SQLite pages) lives in the record store. Several tabs of the same profile open the same databases at the same time without an exclusive storage lock.
 
 ## Databases
 
 | Database | Contents | Opened by |
 | --- | --- | --- |
-| `chronolog-metadata:<name>` | ML-DSA-65 signer identity, one ML-KEM-768 wrap key, device binding, retirement marker | `openBrowserDevice({ name })` |
-| `chronolog-data:<name>` | `IndexedDbBytesStore`: values, an atomic delta changelog, and per-tab changelog cursors | First durable access (`device.openStorage()`) |
+| `chronolog-data:<name>` | `IndexedDbBytesStore`: values, an atomic delta changelog, and per-tab changelog cursors | `IndexedDbBytesStore.open(name)` |
 | `chronolog-views:<name>` | Per log and account, answers to the queries the page asked first ([Pictures](ARCHITECTURE.md#pictures)) | `openPictures({ profileId, logId, account })` |
 
-`wipeBrowserProfile(name)` deletes all three, with or without a session open. Open Chronolog connections close themselves on the deletion.
+`wipeBrowserProfile(name)` deletes both, with or without a session open. Open Chronolog connections close themselves on the deletion.
 
-`openBrowserDevice` must run inside a dedicated Worker (`BROWSER_PEER_WORKER_REQUIRED` otherwise) and accepts names matching `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`. Opening the device reads only the identity store. Status checks, live signals, and publication reads do not open the record store.
+A name matches `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`.
 
 Every value is wrapped in a bounded, checksummed record envelope. Writes default to `durability: 'relaxed'`; key material and other writes that must survive a crash pass `durability: 'strict'`.
 
@@ -54,11 +53,8 @@ The probe checks for a secure context, a dedicated or shared Worker, portable ML
 
 ## Error codes
 
-- `BROWSER_PEER_WORKER_REQUIRED`: `openBrowserDevice` was called on a page instead of a Worker.
-- `BROWSER_STORAGE_NAME_INVALID`: the device name does not match the allowed pattern.
-- `BROWSER_IDENTITY_STORAGE_UNAVAILABLE` / `BROWSER_IDENTITY_STORAGE_BLOCKED`: the identity database cannot be opened, or an upgrade is blocked by another connection.
+- `BROWSER_STORAGE_NAME_INVALID`: the profile's name does not match the allowed pattern.
 - `BROWSER_STORAGE_BACKEND_UNSUPPORTED`: IndexedDB is unavailable.
-- `APPLICATION_DATA_STORAGE_MISSING` / `APPLICATION_DATA_STORAGE_BINDING_INVALID`: the record store is missing, or it is bound to a different device or application.
 - `INDEXEDDB_STORE_VERSION_CHANGED`: another connection upgraded the record store; reopen it.
 
 Verify with `pnpm exec tsx tools/test-browser-storage.ts`.
