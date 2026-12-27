@@ -21,7 +21,7 @@ use chronolog_wasi_proof_core::meter::{DL_FUNCTIONS, WASM_MAX_CALL_DEPTH};
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINKER, MEMORY, MEMORY_MASK, MOST_ARGUMENTS, OWNER, OWNER_MASK};
+use chronolog_wasm_lower::program::{ASKED, FACTS_CELLS, Border, DONE, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, LINE_BITS, LINKER, MEMORY, MEMORY_MASK, MOST_ARGUMENTS, OWNER, OWNER_MASK};
 use linker::{Linkable, Linker};
 use runtime::{bear, bytes, claim, enter, give, must, no, number, room, say, see};
 
@@ -50,6 +50,8 @@ struct Import {
 struct Known {
     /// Whether the rules take it in at all.
     admitted: bool,
+    /// Whether it says that it is one, and so nobody says how it would do as a program.
+    library: bool,
     header: Header,
     /// The same for a program that another starts.
     whole_as_child: bool,
@@ -99,21 +101,25 @@ impl Facts {
         self.0 += (n as u32).next_multiple_of(8);
         String::from_utf8(text).unwrap_or_else(|_| no())
     }
-    fn known(&mut self) -> Known {
+    /// What is said of the module with this number, which itself doesn't say it.
+    fn known(&mut self, of: u32) -> Known {
         let flags = self.word();
         let flag = |i: u32| flags >> i & 1 != 0;
         let pages = [self.word(), self.word()];
-        let begins = [self.word(), self.word()];
-        let thread = self.word();
+        // Its first instance has the module's number as well
+        let line = |line: u64| (of as u64) << LINE_BITS | line;
+        let begins = [line(self.word()), with(of, of, self.word())];
+        let thread = line(self.word());
         let table = self.word();
         let imports = (0..self.word())
             .map(|_| Import { module: self.text(), field: self.text(), params: self.word() as usize })
             .collect();
         let more = self.word() as u32;
-        let linkable = Linkable(self.0);
+        let linkable = Linkable { at: self.0, number: of };
         self.0 += more;
         Known {
             admitted: flag(0),
+            library: flag(9),
             header: Header {
                 segments_fit: flag(1),
                 start_func: flag(2).then_some(0),
@@ -147,13 +153,12 @@ impl CoreCtx {
         let same = |n: &u32| (0..4).all(|i| number(Space::Facts, FACTS_ROOM * (n + 1) + 8 * i) == words[i as usize]);
         // As many as there are numbers
         let n = (0..number(Space::Facts, 0) as u32).find(same).unwrap_or_else(|| no());
-        self.known.borrow_mut().entry(n).or_insert_with(|| Rc::new(Facts(FACTS_ROOM * (n + 1) + 32).known())).clone()
+        self.known.borrow_mut().entry(n).or_insert_with(|| Rc::new(Facts(FACTS_ROOM * (n + 1) + 32).known(n + 1))).clone()
     }
     /// What the reference's compiler says of a module that may have so much memory.
     fn compile(&self, hash: &[u8], memory: u64, child: bool) -> Result<Rc<CompiledModule>, Stop> {
         let of = self.known(hash);
-        // Of a library nobody says how it would do as a program
-        must(!of.linkable.only_library());
+        must(!of.library);
         let ([first, most], limit) = (of.pages, memory / PAGE_SIZE);
         if !of.admitted || of.has_memory && first > limit {
             return Err(Stop::ModuleRejected);

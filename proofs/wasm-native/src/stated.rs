@@ -21,7 +21,7 @@ use crate::{
     bus::{Boundary, Tuples},
     chip::Chip,
     record::Num,
-    lower::{self, Link, Role, program::{FACTS_CELLS, MOST_MODULES, THREAD_START}},
+    lower::{self, Link, Role, program::{FACTS_CELLS, LINE_MASK, MEMORY_MASK, MOST_MODULES, OWNER_MASK, THREAD_START}},
     machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, log_committed, time},
@@ -173,8 +173,8 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     say(0, words)?;
     let mut units: Vec<Unit> = vec![];
     for (n, one) in all.into_iter().enumerate() {
-        // Its number is its place among those that have lines
-        let at = guest.as_ref().map(|_| units.len() as u64 + 2);
+        // Its number is its place, whether or not it has lines
+        let at = guest.as_ref().map(|_| n as u64 + 2);
         let mut words = Words::default();
         units.extend(known(one, at, exceptions, &mut words)?);
         say(n + 1, words)?;
@@ -229,7 +229,8 @@ impl Words {
 fn known(module: &[u8], number: Option<u64>, exceptions: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
     facts.bytes(&blob_dag_hash(module));
     if is_library(module) {
-        facts.0.extend([0; 8]);
+        // Nothing of it as a program, and that it is none
+        facts.0.extend([1 << 9, 0, 0, 0, 0, 0, 0, 0]);
         return library(module, number, exceptions, facts);
     }
     // As one that another program starts. The first of a run is the same but for its turns: if it can't start others, the rules have no place in it where it would make way, and nobody is there to make way for
@@ -266,10 +267,11 @@ fn known(module: &[u8], number: Option<u64>, exceptions: bool, facts: &mut Words
     let memory = compiled.memory.as_ref();
     let pages = memory.map_or([0; 2], |m| [m.initial_pages, m.max_pages]);
     facts.0.extend(pages.map(u64::from));
-    let begins = unit.as_ref();
-    let begins = begins.map_or([0; 2], |u| [u.first_line(), u.first_frame()]);
-    facts.0.extend(begins);
-    facts.word(unit.as_ref().and_then(|u| Some(u.first_line() | u.thread? as u64)).unwrap_or(0));
+    // Without its number, which is its place: the first line, the first frame and where a thread begins
+    let unit_or = |of: fn(&Unit) -> u64| unit.as_ref().map_or(0, of);
+    facts.word(unit_or(|u| u.first_line() & LINE_MASK));
+    facts.word(unit_or(|u| u.first_frame() & !(OWNER_MASK | MEMORY_MASK)));
+    facts.word(unit_or(|u| u.thread.unwrap_or(0) as u64));
     // What libraries would share of it: nothing, or a table and how long it is
     facts.word(header.linker_table.map_or(0, |n| 1 + n as u64));
     facts.word(compiled.imports.len() as u64);
@@ -306,13 +308,13 @@ fn library(module: &[u8], number: Option<u64>, exceptions: bool, facts: &mut Wor
         Err(NoLibrary::Unlike(_)) => about.word(LIBRARY << 1),
         Ok(lib) => match number.map(|number| (number, lower::library(&lib, number))) {
             None | Some((_, Err(_))) => about.word(LIBRARY << 1),
-            Some((number, Ok(of))) => {
+            Some((_, Ok(of))) => {
                 let links = of.links.as_ref().expect("a library is there to be linked");
                 about.word(LIBRARY | (links.exceptions as u64) << 2);
                 about.text("");
                 about.exports(&links.exports);
                 let side = &lib.side;
-                about.0.extend([number, links.setup as u64]);
+                about.word(links.setup as u64);
                 about.0.extend([side.dylink.mem_size, side.dylink.mem_align, side.dylink.table_size, side.dylink.table_align].map(u64::from));
                 about.word(side.dylink.needed.len() as u64);
                 side.dylink.needed.iter().for_each(|name| about.text(name));

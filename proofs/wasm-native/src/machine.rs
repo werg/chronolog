@@ -1971,10 +1971,11 @@ impl Passes for Program {
                     let b = m.read(slot(i.b), now + 1);
                     row!(class, a, b);
                     (pc, frame, now) = (a[0], b[0], later);
-                    unit = (pc >> LINE_BITS) as usize;
-                    if unit >= units.len() {
+                    // A module without lines has a number too
+                    let Some(at) = units.iter().position(|u| u.first_line() == pc & !LINE_MASK) else {
                         return Err(Stop::Trap("a line that there isn't".into()));
-                    }
+                    };
+                    unit = at;
                     continue;
                 }
                 Class::Claim => {

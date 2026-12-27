@@ -111,15 +111,14 @@ impl Exports {
 
 /// What the verifier says of a module for the linker.
 #[derive(Clone, Copy, Default)]
-pub struct Linkable(pub u32);
+pub struct Linkable {
+    pub at: u32,
+    pub number: u32,
+}
 impl Linkable {
     fn read(self) -> (u64, Facts) {
-        let mut facts = Facts(self.0);
+        let mut facts = Facts(self.at);
         (facts.word(), facts)
-    }
-    /// Whether nothing is known of it as a program.
-    pub fn only_library(self) -> bool {
-        self.read().0 >> 8 != 0
     }
     fn file(self) -> File {
         let (flags, mut facts) = self.read();
@@ -128,12 +127,12 @@ impl Linkable {
             1 => {
                 facts.text();
                 let exports = Exports::read(&mut facts);
-                let [number, setup, mem_size, mem_align, table_size, table_align] = core::array::from_fn(|_| facts.word());
+                let [setup, mem_size, mem_align, table_size, table_align] = core::array::from_fn(|_| facts.word());
                 let needed = (0..facts.word()).map(|_| facts.text()).collect();
                 let data = (0..facts.word()).map(|_| [facts.word() as u32, facts.word() as u32]).collect();
                 let wanted = (0..facts.word()).map(|_| Want { from: facts.word(), what: facts.word(), name: facts.text() }).collect();
                 let (memory, table) = ([mem_size as u32, mem_align as u32], [table_size as u32, table_align as u32]);
-                File::Library(Library { number, setup, exceptions: flags >> 2 & 1 != 0, exports, memory, table, needed, data, wanted })
+                File::Library(Library { number: self.number as u64, setup, exceptions: flags >> 2 & 1 != 0, exports, memory, table, needed, data, wanted })
             }
             // The runtime may have it, and nothing here says how
             _ => no(),
