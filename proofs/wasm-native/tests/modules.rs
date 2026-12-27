@@ -847,11 +847,7 @@ fn agree_beside(modules: &[Vec<u8>; 2], look_closely: bool) -> Result<Outcome, S
         ..Default::default()
     };
     let theirs = exec::run(of(), &modules[0]);
-    let program = Program {
-        // Every number is there to be looked at
-        pinned: !look_closely,
-        ..stated::process(&modules[0], &[&modules[1]]).map_err(|e| e.to_string())?
-    };
+    let program = stated::process(&modules[0], &[&modules[1]]).map_err(|e| e.to_string())?;
     let look = stated::look_at_process(&program, &modules[0], of(), 1 << 26);
     if let (true, Ok((steps, name))) = (look_closely, &look) {
         // The rows of a long run fill the memory, and so do those of several at once
@@ -881,7 +877,7 @@ fn fits(program: &Program, run: &Run) -> bool {
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
     let right = used.iter().all(|(c, t)| c.check(t).is_ok());
-    right && leftovers(&used, &program.boundary(&run.shown)).is_empty()
+    right && leftovers(&used, &program.boundary(run, &run.shown)).is_empty()
 }
 
 /// The same for programs beside the system: calls of it, processes, another program, several tables, and a memory that grows.

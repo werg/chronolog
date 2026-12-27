@@ -26,7 +26,7 @@ fn read(case: &Value) -> (Vec<u8>, Invocation) {
 fn program(module: &[u8], of: &Invocation) -> Program {
     let others = stated::modules(of);
     let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
-    Program { pinned: false, ..stated::process(module, &others).unwrap() }
+    stated::process(module, &others).unwrap()
 }
 fn hex(name: &[u8]) -> String {
     name.iter().map(|b| format!("{b:02x}")).collect()
@@ -37,12 +37,11 @@ fn fits(program: &Program, run: &Run) -> bool {
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let left = leftovers(&used, &program.boundary(&run.shown));
+    let left = leftovers(&used, &program.boundary(run, &run.shown));
     left.iter().take(6).for_each(|l| println!("left: {l:x?}"));
     left.is_empty()
 }
 fn accepted(program: &Program, run: &Run) -> [Option<bool>; 2] {
-    let program = Program { pinned: true, ..program.clone() };
     let name = lower::output(&run.shown, 0).try_into().unwrap();
     [true, false].map(|open| {
         let make = || stated::prove_run(&program, run, open, 1 << 24, rng());

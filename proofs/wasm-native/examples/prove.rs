@@ -78,7 +78,7 @@ fn main() {
     let start = Instant::now();
     let system = System::new(used, 1, std::env::var_os("HIDING").is_some(), 1);
     println!("set up in {:?}", start.elapsed());
-    let boundary = program.boundary(&run.shown);
+    let boundary = program.boundary(&run, &run.shown);
     let start = Instant::now();
     let proof = system.prove(&[], &boundary, |_| columns.clone(), rng());
     let took = start.elapsed();

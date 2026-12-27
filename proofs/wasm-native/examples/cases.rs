@@ -106,10 +106,6 @@ fn one(
     }
     if !prove {
         if std::env::var_os("LEFT").is_some() {
-            let program = chronolog_wasm_native::machine::Program {
-                pinned: false,
-                ..program.clone()
-            };
             let of = read()?.0;
             let (run, _) =
                 stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
@@ -119,7 +115,7 @@ fn one(
             let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
             let columns = shards.columns(0);
             let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-            let left = leftovers(&used, &program.boundary(&run.shown));
+            let left = leftovers(&used, &program.boundary(&run, &run.shown));
             for (tag, words, n) in left.iter().take(30) {
                 println!("  {tag} {n:+} {words:x?}");
             }

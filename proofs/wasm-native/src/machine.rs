@@ -12,7 +12,7 @@ use crate::{
     bus::Boundary,
     chip::{Chip, Columns, Lin},
     float,
-    wide::PinSize,
+    modules::{self, Outline, Range},
 };
 
 /// The tag of [`Run::claims`] on the bus.
@@ -973,7 +973,7 @@ fn pages() -> Chip {
 }
 
 /// What a line's tuple has in place of how often it was read when it leaves for [`lines`]. No run reads a line so often.
-const TAKEN: u64 = 1 << 63;
+pub(crate) const TAKEN: u64 = 1 << 63;
 
 /// Every line that a run reads, with how often it was read. Inputs: on, line, class, fields, three constants, reads.
 ///
@@ -991,92 +991,6 @@ fn lines() -> Chip {
         c.flush(push, tag::ROM, &on, words);
     }
     c
-}
-
-/// The lines of a program that all know, `PER_ROW` in each row and all of them pinned. The input has a bit for each line of the row: whether the run reads it.
-fn known_lines() -> Chip {
-    let mut c = Chip::new("known lines");
-    let read = c.input();
-    let on = Lin::constant(1);
-    for i in 0..PER_ROW {
-        let line: [Lin; 6] = std::array::from_fn(|_| c.pinned());
-        for (push, reads) in [(true, Lin::default()), (false, read.shr(i).shl(63))] {
-            let words = line.iter().cloned().chain([reads]).collect();
-            c.flush(push, tag::ROM, &on, words);
-        }
-    }
-    c.finish()
-}
-
-/// Always the same number, so that the tables of two programs differ in nothing but how many rows they have. Of 256 words this leaves four empty: what is committed to has to be as large as what is
-/// pinned, so with 64 the smallest proofs of a program with 328,000 lines would be twice as large.
-const PER_ROW: usize = 42;
-
-/// The table of a program's known lines: the chip, how many rows it has as a power of two, and what is pinned.
-pub struct KnownLines {
-    pub chip: Chip,
-    pub log_rows: usize,
-    pub pins: Vec<u64>,
-    /// Of what is pinned.
-    pub hash: [u8; 32],
-    /// The first line and how many there are, of each module.
-    units: Vec<(u64, usize)>,
-}
-impl KnownLines {
-    /// How much the tables beside it have to take, as a power of two of words: they need as many rows of their array as this one has.
-    pub fn log_words(&self) -> usize {
-        PinSize::of_tables(&[(6 * PER_ROW) << self.log_rows])
-    }
-
-    pub fn new(program: &Program) -> Self {
-        let mut words: Vec<u64> = vec![];
-        let mut units = vec![];
-        for unit in program.known() {
-            units.push((unit.first_line(), unit.lines.len()));
-            for (line, i) in (unit.first_line()..).zip(&unit.lines) {
-                words.extend(&i.tuple(line, 0)[..6]);
-            }
-        }
-        let n = words.len() / 6;
-        let log_rows = (n.div_ceil(PER_ROW).next_power_of_two().ilog2() as usize).max(LEAST);
-        // What is left over has the last line again: another copy of one is one of the program's as well
-        let last = words[words.len() - 6..].to_vec();
-        let pins = words.into_iter().chain(last.into_iter().cycle());
-        let pins: Vec<u64> = pins.take(6 * PER_ROW << log_rows).collect();
-        let mut hash = blake3::Hasher::new();
-        pins.iter().for_each(|w| {
-            hash.update(&w.to_le_bytes());
-        });
-        Self {
-            chip: known_lines(),
-            log_rows,
-            hash: hash.finalize().into(),
-            pins,
-            units,
-        }
-    }
-
-    /// Its columns in the first of a run's shards, and in the others, where no line is read.
-    pub fn columns(&self, run: &Run, shard: usize) -> Columns {
-        let mut read = vec![0; 1 << self.log_rows];
-        let lines = if shard == 0 {
-            run.lines_read()
-        } else {
-            vec![]
-        };
-        for line in lines {
-            let mut before = 0;
-            for (first, n) in &self.units {
-                let at = usize::try_from(line.wrapping_sub(*first)).unwrap_or(usize::MAX);
-                if at < *n {
-                    let at = before + at;
-                    read[at / PER_ROW] |= 1 << (at % PER_ROW);
-                }
-                before += n;
-            }
-        }
-        self.chip.fill_pinned(&self.pins, &read, self.log_rows)
-    }
 }
 
 /// A constant that only a row has that says something: one that says nothing has to be zero on the bus.
@@ -1782,7 +1696,7 @@ impl Resting {
     const LAST: usize = 9;
     const ADDED: usize = 11;
     const BEFORE: usize = 13;
-    fn of(rests: &[u64], added: u64, span: &Span) -> Self {
+    fn of(rests: &[u64], added: u64, span: &Range) -> Self {
         let rows = rests.chunks(Self::ROW).enumerate();
         let mut all: Vec<_> = rows
             .filter(|(_, r)| r[Self::ADDED] == added && (span.start..span.end).contains(&r[Self::FIRST]))
@@ -1827,22 +1741,14 @@ impl State {
     }
 }
 
-/// A run of cells in order.
-struct Span {
-    start: u64,
-    end: u64,
-    /// Whether only the file of a hidden program says where it ends.
-    by_file: bool,
-}
-
 /// What can be done with a program.
 pub trait Runs {
     /// Runs the program, and keeps all rows. `input` has the first values of standard input and arguments.
     fn run(&self, input: &[(u64, u64)], max_steps: u64) -> Result<Run, Stop>;
     /// The same, but it keeps no more rows than there is room for, and stops where the program has cost more than `max_fuel`.
     fn run_within(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64) -> Result<Run, Stop>;
-    /// What the verifier puts on the bus for a run of this program that shows `shown`.
-    fn boundary(&self, shown: &Shown) -> Boundary;
+    /// What has to be on the bus for the rows of a run of this program that shows `shown`, with nothing in tables of its modules: what a check has of it is an [`crate::modules::Outline`]. `run` says which lines it reads.
+    fn boundary(&self, run: &Run, shown: &Shown) -> Boundary;
 }
 
 impl Runs for Program {
@@ -1853,51 +1759,8 @@ impl Runs for Program {
         self.passes(input, max_steps, max_fuel, None, Keep::default())
     }
 
-    fn boundary(&self, shown: &Shown) -> Boundary {
-        let mut b = Boundary::default();
-        let known: Vec<&Unit> = self.known().collect();
-        let closed = self.hidden || self.guest.is_some();
-        let (line, frame) = if let Some(line) = self.first.system {
-            (line as u64, self.first.first_frame())
-        } else if closed {
-            (GUEST_LINES, ALONE | GUEST_STACK.0)
-        } else {
-            (self.first.first_line(), self.first.first_frame())
-        };
-        b.push.push((tag::STATE, vec![line, frame, START]));
-        b.pull.push((tag::END, vec![]));
-        for unit in known.iter().filter(|_| !self.pinned) {
-            for (line, i) in (unit.first_line()..).zip(&unit.lines) {
-                b.push.push((tag::ROM, i.tuple(line, 0)));
-                b.pull.push((tag::ROM, i.tuple(line, TAKEN)));
-            }
-        }
-        if self.first.system.is_some() {
-            for [first, last] in self.lineages() {
-                b.push.push((tag::LINEAGE, vec![first]));
-                b.pull.push((tag::LINEAGE, vec![last]));
-            }
-        }
-        for s in self.spaces() {
-            b.push.push((tag::CHAIN, vec![s.start - 1, 0, 0]));
-            if !s.by_file {
-                b.pull.push((tag::CHAIN, vec![s.end, 0, 0]));
-            }
-        }
-        if self.has_memory() && !self.hidden {
-            let s = self.memory();
-            b.push.push((tag::CHAIN, vec![s.start - 1, 0, 1]));
-            b.pull.push((tag::CHAIN, vec![s.end, 0, 1]));
-        }
-        let cells = known.iter().flat_map(|u| u.cells());
-        b.push.extend(
-            cells
-                .chain(self.facts.iter().copied())
-                .map(|(at, v)| (tag::IMAGE, vec![at, v])),
-        );
-        b.pull
-            .extend(shown.values.iter().map(|(k, v)| (tag::SHOWN, vec![*k, *v])));
-        b
+    fn boundary(&self, run: &Run, shown: &Shown) -> Boundary {
+        modules::in_full(self, &run.lines_read(), shown)
     }
 }
 
@@ -1937,7 +1800,7 @@ impl Pieces for Program {
     fn begin(&self, input: &[(u64, u64)], plan: Plan, lie: Option<Lie>, rows: &mut [Vec<u64>]) -> State {
         let units = self.units();
         let mut m = Machine::new(plan, lie);
-        m.lineage = self.lineages().map(|[first, _]| first);
+        m.lineage = Outline::of(self).lineages().map(|[first, _]| first);
         if let (true, Some(guest)) = (self.hidden, &self.guest) {
             let lines: Vec<u64> = guest.file()[0].iter().flat_map(|b| b.0).collect();
             for (n, (at, v)) in guest.cells().enumerate() {
@@ -2426,8 +2289,7 @@ impl Pieces for Program {
         for (k, (unit, reads)) in units.iter().zip(reads).enumerate() {
             let hidden = self.hidden && k == 1;
             for (line, (i, reads)) in (unit.first_line()..).zip(unit.lines.iter().zip(reads)) {
-                // Where the verifier gives the lines it takes all of them
-                if *reads > 0 || !(self.pinned || hidden) {
+                if *reads > 0 {
                     let mut words = [1; 8];
                     words[1..].copy_from_slice(&i.tuple(line, *reads));
                     row(LINES, &words);
@@ -2455,13 +2317,13 @@ impl Pieces for Program {
             row(CELLS, &[1, 1, 0, at, at - 1, 0, c.value, c.time, 0]);
         }
         let all = m.all();
-        let within = |span: &Span| {
+        let within = |span: &Range| {
             let at = |to: u64| all.partition_point(|(at, _)| *at < to);
             &all[at(span.start)..at(span.end)]
         };
         let mut rests = rests.clone();
         for span in self.spaces() {
-            let Span { start, end, .. } = span;
+            let Range { start, end, .. } = span;
             let (mut last, mut last_used) = (start - 1, 0);
             let mut resting = Resting::of(&rests, 0, &span);
             for (at, c) in within(&span) {
@@ -2477,7 +2339,7 @@ impl Pieces for Program {
             row(CELLS, &[1, 0, 0, end, last, 0, 0, 0, last_used]);
         }
         let mut lookups = vec![0; born.len()];
-        if self.has_memory() {
+        if let Some(memory) = memory {
             let numbers: std::collections::HashMap<u64, usize> =
                 (born.iter().map(|(page, _)| *page)).zip(0..).collect();
             let mut last = memory.start - 1;
@@ -2597,117 +2459,34 @@ impl Passes for Program {
     }
 }
 
+/// Where a run of a program has cells.
 trait Spaces {
-    fn has_memory(&self) -> bool;
-    fn memory(&self) -> Span;
-    fn spaces(&self) -> Vec<Span>;
-    fn lineages(&self) -> [[u64; 2]; REGIONS.len()];
+    fn memory(&self) -> Option<Range>;
+    fn spaces(&self) -> Vec<Range>;
 }
 impl Spaces for Program {
-    /// Whether there is a program, and not only what closes runs.
-    fn has_memory(&self) -> bool {
-        self.hidden || self.guest.is_some() || !self.first.own
-    }
-
     /// The cells of its memory that aren't there at first.
-    fn memory(&self) -> Span {
-        let unit = self.guest.as_ref().or(Some(&self.first).filter(|u| !u.own));
-        let [from, to] = unit.map_or([0; 2], |u| [u.memory_pages, u.max_pages]);
-        let first = memory_of(unit.map_or(ALONE, |u| u.who));
-        if self.first.system.is_some() {
-            // Of all programs that there can be. Only pages that weren't there are ever added, whatever this says
-            return Span { start: first, end: memory_of(0) + (NUMBERS << (WINDOW + 1 - 3)), by_file: false };
-        }
-        let at = |pages: u32| first + pages as u64 * 8192;
-        Span {
-            start: at(from),
-            end: at(to),
-            by_file: self.hidden,
-        }
-    }
-
-    /// The regions of each kind between which all births lie: the last one that has something at first, and the last of all, which the system bears when there will be no more. As those of one kind all lie before
-    /// those of the next, no line goes from one kind to another: as many end before a gap as have begun there.
-    fn lineages(&self) -> [[u64; 2]; REGIONS.len()] {
-        let numbers = self.known().map(|u| (u.who & OWNER_MASK) >> OWNER);
-        let least = numbers.max().unwrap_or(0).max(1);
-        REGIONS.map(|(first, bit)| [least, NUMBERS - 1].map(|n| first ^ n << bit))
-    }
-
-    /// The first and the last cell, exclusive, of every space.
-    fn spaces(&self) -> Vec<Span> {
-        let mut all = vec![];
-        let mut span = |start: u64, cells: u64, by_file: bool| {
-            all.push(Span {
-                start,
-                end: start + cells,
-                by_file,
-            })
+    fn memory(&self) -> Option<Range> {
+        let Some(guest) = self.guest.as_ref().filter(|_| self.hidden) else {
+            return Outline::of(self).grown();
         };
-        let most = 1 << 32;
-        for s in [Space::Stdin, Space::Args, Space::Stdout, Space::Stderr] {
-            span(s.first_cell(), most, false);
-        }
-        let first = &self.first;
-        // From the first of all frames on, whichever this module begins with: there a program leaves where it was
-        span(SLOTS, first.stack.1, false);
-        let globals = FIRST_GLOBAL as u64 + first.globals.len() as u64;
-        span(GLOBALS, globals, false);
-        if first.own {
-            let pages = first.memory_pages as u64;
-            span(first.first_cell(), pages * 8192, false);
-            for half in [0, WHERE_CELLS] {
-                span(Space::OwnTable.first_cell() + half, first.table_len, false);
-            }
-            span(Space::Facts.first_cell(), FACTS_CELLS * (MOST_MODULES as u64 + 1), false);
-            span(Space::Border.first_cell(), 1 << 20, false);
-            span(Space::Request.first_cell(), most, false);
-            // Those of a program, though there may be none. Its slots end where no slot can be, at the next owner's
-            let (from, _) = GUEST_STACK;
-            let owner = ALONE & OWNER_MASK;
-            span(SLOTS + owner + from, (1 << PLACE) - from, false);
-            for (whose, room) in [(0, GUEST_ROOM as u64), (owner, OWNER_ROOM), (ALONE & MEMORY_MASK, GUEST_ROOM as u64)] {
-                span(GLOBALS + whose + GUEST_GLOBALS as u64, room, false);
+        let at = |pages: u32| memory_of(guest.who) + pages as u64 * 8192;
+        Some(Range { start: at(guest.memory_pages), end: at(guest.max_pages), by_file: true })
+    }
+
+    /// Every space that is there at first, whoever says so.
+    fn spaces(&self) -> Vec<Range> {
+        let parts = modules::parts(self);
+        let mut all = Outline::with(self, &parts).spaces();
+        if let Some(guest) = self.guest.as_ref().filter(|_| self.hidden) {
+            let [lines, image] = guest.file().map(|part| part.len() as u64 * 8);
+            let ends = [guest.memory_pages as u64 * 8192, guest.table_len, guest.table_len, lines, image];
+            for (first, cells) in modules::hidden_spaces().into_iter().zip(ends) {
+                all.iter_mut().filter(|s| s.by_file && s.start == first).for_each(|s| s.end = first + cells);
             }
         }
-        if self.has_memory() {
-            let guest = self.guest.as_ref().or(Some(first).filter(|u| !u.own));
-            let [pages, table] = guest.map_or([0; 2], |u| [u.memory_pages as u64, u.table_len]);
-            let who = guest.map_or(ALONE, |u| u.who);
-            span(memory_of(who), pages * 8192, self.hidden);
-            let links = |u: &Unit| u.links.is_some();
-            for half in [0, WHERE_CELLS] {
-                span(tables_of(who) + half, table, self.hidden);
-                if guest.is_some_and(links) {
-                    span(tables_of(who) + half + LINKED, LINKED_ROOM, false);
-                }
-            }
-            let sites = Space::Sites.first_cell();
-            if guest.is_some_and(|u| u.image.iter().any(|(at, _)| *at >= sites)) {
-                span(sites, chronolog_wasm_lower::slices::sites::ALL, false);
-            }
-            for u in &self.others {
-                span(SLOTS + (u.who & OWNER_MASK) + GUEST_STACK.0, (1 << PLACE) - GUEST_STACK.0, false);
-                for (whose, room) in [(OWNER_MASK, OWNER_ROOM), (MEMORY_MASK, GUEST_ROOM as u64)] {
-                    span(GLOBALS + (u.who & whose) + GUEST_GLOBALS as u64, room, false);
-                }
-                span(memory_of(u.who), u.memory_pages as u64 * 8192, false);
-                for half in [0, WHERE_CELLS] {
-                    span(tables_of(u.who) + half, u.table_len, false);
-                    if links(u) {
-                        span(tables_of(u.who) + half + LINKED, LINKED_ROOM, false);
-                    }
-                }
-            }
-            if self.hidden {
-                let words = self
-                    .guest
-                    .as_ref()
-                    .map_or([0; 2], |u| u.file().map(|part| part.len() as u64 * 8));
-                span(Space::Lines.first_cell(), words[0], true);
-                span(Space::Image.first_cell(), words[1], true);
-            }
-        }
+        let own = parts.iter().flat_map(|(n, p)| p.spans.iter().map(|s| s.ends(*n)));
+        all.extend(own.map(|[before, end]| Range { start: before + 1, end, by_file: false }));
         all
     }
 }
@@ -2948,7 +2727,7 @@ impl Run {
             None => self.rows[chip].len() / chips()[chip].n_inputs,
         }
     }
-    fn lines_read(&self) -> Vec<u64> {
+    pub(crate) fn lines_read(&self) -> Vec<u64> {
         match &self.long {
             Some(long) => long.lines_read.clone(),
             None => {

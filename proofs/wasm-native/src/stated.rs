@@ -19,12 +19,15 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     Error,
     bus::{Boundary, Tuples},
-    chip::Chip,
+    chip::{Chip, Columns},
     record::Num,
     lower::{self, Link, Links, Role, program::{FACTS_CELLS, LINE_MASK, MEMORY_MASK, MOST_MODULES, OWNER_MASK, THREAD_START}},
-    machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, OPEN, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
+    machine::{self, BLIND, COMMITMENT, HIDDEN, LINES, MOST_STEPS, OPEN, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
+    known::{self, LINE_BITS, Module},
+    listed::Beside,
+    modules::{self, Checked, Modules, Outline, Rooted, Whose},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
-    system::{Packed, Soundness, System, has_places, log_committed, pin, time},
+    system::{Packed, Soundness, System, has_places, log_committed, time},
     wide::{Pinned, Root},
 };
 
@@ -106,7 +109,6 @@ pub fn program(module: &[u8]) -> Result<Program, Error> {
         guest: Some(unit(module, Role::Guest)?),
         hidden: false,
         facts: lower::facts(Some(&blob_dag_hash(module))),
-        pinned: true,
         ..Default::default()
     })
 }
@@ -177,25 +179,46 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
         others: units,
         hidden: false,
         facts: facts.cells,
-        pinned: true,
     })
 }
 /// The same for one slice of a job ([`crate::slices`]).
 pub(crate) fn of_slices(module: &[u8]) -> Result<Program, Error> {
     static ONCE: OnceLock<Unit> = OnceLock::new();
     let first = ONCE.get_or_init(|| unit(SLICES, Role::System).expect("a module of our own"));
+    let (guest, facts) = in_slices(module)?;
+    Ok(Program {
+        first: first.clone(),
+        guest: Some(guest),
+        others: vec![],
+        hidden: false,
+        facts: facts.cells,
+    })
+}
+
+fn in_slices(module: &[u8]) -> Result<(Unit, Facts), Error> {
     let stops = lower::stops::stops(module)?;
     let runs = |m: &CompiledModule| lower::slices::unit_of_slices(m, &stops);
     let mut facts = Facts::of(1);
     let guest = facts.say(module, Some(Place::InSlices(&runs)), false)?;
-    Ok(Program {
-        first: first.clone(),
-        guest: Some(guest.ok_or("a program that doesn't begin has no slices")?),
-        others: vec![],
-        hidden: false,
-        facts: facts.cells,
-        pinned: true,
-    })
+    Ok((guest.ok_or("a program that doesn't begin has no slices")?, facts))
+}
+
+/// The root of a module that a run begins with, made from the module itself and nothing of what runs beside it. Whoever has it from a list ([`crate::listed`]) needs neither.
+pub fn rooted(beside: Beside, module: &[u8]) -> Result<Rooted, Error> {
+    let (unit, facts) = match beside {
+        Beside::Nothing => (Some(unit(module, Role::Guest)?), lower::facts(Some(&blob_dag_hash(module)))),
+        Beside::System => {
+            let mut facts = Facts::of(1);
+            (facts.say(module, Some(Place::Beside(1)), false)?, facts.cells)
+        }
+        Beside::Slices => {
+            let (unit, facts) = in_slices(module)?;
+            (Some(unit), facts.cells)
+        }
+    };
+    let parts = modules::first(unit.as_ref(), &facts, beside != Beside::Nothing);
+    drop(unit);
+    Rooted::of(parts, RATE)
 }
 
 /// The first cells of [`Space::Facts`]: how many modules there are, and then room of the same size for each.
@@ -456,7 +479,6 @@ pub fn hidden() -> Program {
         guest: None,
         hidden: true,
         facts: lower::facts(None),
-        pinned: true,
         ..Default::default()
     }
 }
@@ -507,30 +529,20 @@ pub fn translation() -> Program {
     static ONCE: OnceLock<Unit> = OnceLock::new();
     Program {
         first: own(TRANSLATE, &ONCE),
-        pinned: true,
         ..Default::default()
-    }
-}
-
-fn kind(program: &Program) -> Kind {
-    match program {
-        Program { hidden: true, .. } => Kind::Hidden,
-        Program { guest: Some(_), .. } => Kind::Known,
-        Program { first, .. } if first.system.is_some() => Kind::Known,
-        _ => Kind::Translation,
     }
 }
 
 /// What the pinned lines of a program are known by: their hash, and the rate.
 type Key = ([u8; 32], usize);
 
-/// The roots of programs' lines. Each takes a commitment to all of the program's lines, so it is made once.
+/// The roots of modules, by the hash of what is pinned. Each takes a commitment to all of the module's lines, so it is made once.
 static ROOTS: Mutex<Option<HashMap<Key, Root>>> = Mutex::new(None);
 /// The commitments that a prover used last. They take some hundred bytes for each line.
 static PINNED: Mutex<Vec<(Key, Arc<Pinned<Packed>>)>> = Mutex::new(vec![]);
-/// The systems that were used last, by the program's lines and all that `system_at` goes by. To make one takes as long as a small proof does.
+/// The systems that were used last, by all that `system_at` goes by. To make one takes as long as a small proof does.
 static SYSTEMS: Mutex<Vec<(Of, Arc<System>)>> = Mutex::new(vec![]);
-type Of = (Option<[u8; 32]>, bool, Kind, Sizes, [usize; 2], bool);
+type Of = (Checked, Sizes, [usize; 2], bool);
 const KEEP: usize = 4;
 
 /// What was kept for this key, or what is made now. It's the first to be found then, and the one that wasn't used for longest goes.
@@ -556,9 +568,46 @@ fn kept<K: PartialEq, T>(
     Ok(one)
 }
 
-/// The lines that a verifier has pinned.
-fn lines(program: &Program) -> Option<KnownLines> {
-    program.pinned.then(|| KnownLines::new(program))
+/// The rate of every proof that somebody sends, as a power of a half.
+const RATE: usize = 1;
+
+/// The modules of a program as whoever proves its runs has them: their tables, and what these are known by.
+struct Known {
+    checked: Checked,
+    modules: Vec<(Module, [u8; 32])>,
+    log_inverse_rate: usize,
+}
+impl Known {
+    fn of(program: &Program, log_inverse_rate: usize) -> Result<Self, Error> {
+        let (outline, Modules(modules)) = Modules::of(program)?;
+        let hash = |m: &Module| {
+            let mut hash = blake3::Hasher::new();
+            for pins in &m.pins {
+                hash.update(&(pins.len() as u64).to_le_bytes());
+                pins.iter().for_each(|w| {
+                    hash.update(&w.to_le_bytes());
+                });
+            }
+            hash.finalize().into()
+        };
+        let modules: Vec<(Module, [u8; 32])> = modules.into_iter().map(|m| (hash(&m), m)).map(|(h, m)| (m, h)).collect();
+        let roots = modules.iter().map(|(m, hash)| root(m, *hash, log_inverse_rate)).collect();
+        Ok(Self { checked: Checked { outline, roots }, modules, log_inverse_rate })
+    }
+    /// The tables of all modules in a shard.
+    fn columns(&self, run: &Run, shard: usize) -> Vec<Columns> {
+        let read = if shard == 0 { run.lines_read() } else { vec![] };
+        let each = (0..).zip(&self.modules).flat_map(|(n, (m, _))| {
+            let own = read.iter().filter(|line| *line >> LINE_BITS == n);
+            let own = own.map(|line| (line & ((1 << LINE_BITS) - 1)) as usize);
+            m.columns(n, own, shard == 0)
+        });
+        each.collect()
+    }
+}
+/// How much the tables beside those of the modules have to take, as a power of two of words.
+fn least(outline: &Outline) -> usize {
+    outline.modules.iter().map(|rows| known::log_words(*rows)).max().unwrap_or(0)
 }
 
 /// The chips that have rows, with how many, and after them those that have a second table.
@@ -571,61 +620,30 @@ fn with_rows(sizes: &[Option<usize>], seconds: &[(usize, usize)]) -> Vec<(Chip, 
 }
 
 /// All that proofs of a program's runs with tables of these sizes have in common.
-struct Setup<'a> {
-    system: Arc<System>,
-    lines: Option<&'a KnownLines>,
-    log_inverse_rate: usize,
+fn setup(checked: &Checked, sizes: &Sizes, shards: usize, log_inverse_rate: usize, hiding: bool) -> Result<Arc<System>, Error> {
+    let of = (checked.clone(), sizes.clone(), [shards, log_inverse_rate], hiding);
+    kept(&SYSTEMS, of, || {
+        let system = system_at(&checked.outline, sizes, shards, log_inverse_rate, hiding)?;
+        Ok(system.with_roots(checked.roots.clone()))
+    })
 }
 
-impl<'a> Setup<'a> {
-    fn new(
-        program: &Program,
-        lines: Option<&'a KnownLines>,
-        sizes: &Sizes,
-        shards: usize,
-        log_inverse_rate: usize,
-        hiding: bool,
-    ) -> Result<Self, Error> {
-        let of = (
-            lines.map(|l| l.hash),
-            program.hidden,
-            kind(program),
-            sizes.clone(),
-            [shards, log_inverse_rate],
-            hiding,
-        );
-        let system = kept(&SYSTEMS, of, || {
-            let system = system_at(program, lines, sizes, shards, log_inverse_rate, hiding)?;
-            Ok(match lines {
-                Some(lines) => system.with_root(root(lines, log_inverse_rate)),
-                None => system,
-            })
-        })?;
-        Ok(Self {
-            system,
-            lines,
-            log_inverse_rate,
-        })
-    }
-
-    fn prove(&self, boundary: &Boundary, run: &Run, shards: &machine::Shards, rng: impl CryptoRng) -> Vec<Vec<u8>> {
-        let columns = |shard| {
-            let mut all = shards.columns(shard);
-            all.extend(self.lines.map(|lines| lines.columns(run, shard)));
-            all
-        };
-        let pinned = self.lines.map(|lines| pinned(lines, self.log_inverse_rate));
-        self.system.prove_pinned(pinned.as_deref().as_slice(), &[], boundary, columns, rng)
-    }
+fn prove_shards(system: &System, known: &Known, boundary: &Boundary, run: &Run, shards: &machine::Shards, rng: impl CryptoRng) -> Vec<Vec<u8>> {
+    let columns = |shard| {
+        let mut all = shards.columns(shard);
+        all.extend(known.columns(run, shard));
+        all
+    };
+    let pinned: Vec<_> = known.modules.iter().map(|(m, hash)| pinned(m, *hash, known.log_inverse_rate)).collect();
+    let pinned: Vec<&Pinned<Packed>> = pinned.iter().map(|p| &**p).collect();
+    system.prove_pinned(&pinned, &[], boundary, columns, rng)
 }
 
 /// Proofs of one class at one rate that a fold hides, so that they don't hide themselves.
 pub(crate) struct Class {
-    program: Program,
-    lines: Option<KnownLines>,
+    known: Known,
     class: usize,
     pub(crate) shards: usize,
-    log_inverse_rate: usize,
     pub(crate) system: Arc<System>,
 }
 impl Class {
@@ -635,42 +653,37 @@ impl Class {
         shards: usize,
         log_inverse_rate: usize,
     ) -> Result<Self, Error> {
-        let lines = lines(&program);
-        let sizes = Sizes::Class(class);
-        let system = Setup::new(&program, lines.as_ref(), &sizes, shards, log_inverse_rate, false)?.system;
+        let known = Known::of(&program, log_inverse_rate)?;
+        let system = setup(&known.checked, &Sizes::Class(class), shards, log_inverse_rate, false)?;
         Ok(Self {
-            program,
-            lines,
+            known,
             class,
             shards,
-            log_inverse_rate,
             system,
         })
+    }
+    pub(crate) fn outline(&self) -> &Outline {
+        &self.known.checked.outline
     }
 
     /// `program`: the one that this is a run of. Unlike the one that a verifier has it knows its own lines.
     pub(crate) fn prove(&self, program: &Program, run: &Run, mut rng: impl CryptoRng) -> Vec<Vec<u8>> {
-        let sizes = of_class(kind(&self.program), self.class, self.shards);
+        let sizes = of_class(self.outline().kind(), self.class, self.shards);
         let shards = run.split_into(program, self.shards, sizes, &mut rng);
-        let setup = Setup {
-            system: self.system.clone(),
-            lines: self.lines.as_ref(),
-            log_inverse_rate: self.log_inverse_rate,
-        };
-        setup.prove(&self.program.boundary(&run.shown), run, &shards, rng)
+        let boundary = self.outline().boundary(&run.shown);
+        prove_shards(&self.system, &self.known, &boundary, run, &shards, rng)
     }
 }
 
 fn system_at(
-    program: &Program,
-    lines: Option<&KnownLines>,
+    outline: &Outline,
     given: &Sizes,
     shards: usize,
     log_inverse_rate: usize,
     hiding: bool,
 ) -> Result<System, Error> {
     let (sizes, seconds) = match given {
-        Sizes::Class(class) if CLASSES.contains(class) => (of_class(kind(program), *class, shards), &[][..]),
+        Sizes::Class(class) if CLASSES.contains(class) => (of_class(outline.kind(), *class, shards), &[][..]),
         Sizes::Class(_) => return Err("a class that there isn't".into()),
         Sizes::Each(sizes, seconds) => (sizes.clone(), &seconds[..]),
     };
@@ -678,7 +691,7 @@ fn system_at(
         || sizes.iter().flatten().any(|n| !(3..=30).contains(n))
         || !(1..=1 << 16).contains(&shards)
         // Nobody says anything about a program that is known but the verifier
-        || sizes[HIDDEN].iter().any(|n| n.is_some() && !program.hidden)
+        || sizes[HIDDEN].iter().any(|n| n.is_some() && outline.whose != Whose::Hidden)
         // In one order, and at most one for each chip that has a first
         || !seconds.is_sorted_by(|a, b| a.0 < b.0)
         || seconds.iter().any(|(k, n)| {
@@ -694,8 +707,12 @@ fn system_at(
     if steps(&sizes, seconds, shards) >= MOST_STEPS - START / TICK {
         return Err("more steps than the time has room for".into());
     }
-    let known = lines.map(|l| (l.chip.clone(), l.log_rows));
-    let chips: Vec<_> = with_rows(&sizes, seconds).into_iter().chain(known).collect();
+    let mut chips = with_rows(&sizes, seconds);
+    let mut arrays = vec![0; chips.len()];
+    for (n, tables) in tables_of(outline).into_iter().enumerate() {
+        arrays.extend([n; 2]);
+        chips.extend(tables);
+    }
     if chips.iter().any(|(_, n)| *n > 30) || !has_places(&chips) {
         return Err("tables too large to be checked".into());
     }
@@ -703,31 +720,33 @@ fn system_at(
         Sizes::Class(class) => *class,
         Sizes::Each(..) => log_committed(&chips, log_inverse_rate),
     };
-    if lines.is_some_and(|l| l.log_words() > room) {
+    if least(outline) > room {
         return Err("tables too small for so many lines of the program".into());
     }
     let sound = Soundness::before(&chips, shards, log_inverse_rate);
     // Only proofs that a fold takes have work: a proof that hides has every shard in it, so nobody sends one with so many
     let sound = if hiding || shards == 1 { sound } else { sound.with_work() };
     sound.holds()?;
-    Ok(System::with_work(chips, log_inverse_rate, hiding, shards, sound.work))
+    Ok(System::of_arrays(chips, arrays, log_inverse_rate, hiding, shards, sound.work))
 }
 
-/// The commitment to a program's lines, the same beside tables of any size.
-fn pinned(lines: &KnownLines, log_inverse_rate: usize) -> Arc<Pinned<Packed>> {
-    let key = (lines.hash, log_inverse_rate);
-    let chips = [(&lines.chip, lines.log_rows)];
-    let make = || pin(&chips, std::slice::from_ref(&lines.pins), log_inverse_rate);
-    let one = kept(&PINNED, key, || Ok(time("known lines", make))).expect("it can't fail");
+/// The two tables of each module.
+fn tables_of(outline: &Outline) -> Vec<[(Chip, usize); 2]> {
+    (0..).zip(&outline.modules).map(|(n, rows)| known::chips(*rows, n)).collect()
+}
+
+/// The commitment to a module's tables, the same beside tables of any size and in every place.
+fn pinned(module: &Module, hash: [u8; 32], log_inverse_rate: usize) -> Arc<Pinned<Packed>> {
+    let key = (hash, log_inverse_rate);
+    let one = kept(&PINNED, key, || Ok(time("known module", || module.pin(log_inverse_rate)))).expect("it can't fail");
     ROOTS.lock().unwrap().get_or_insert_default().insert(key, one.root);
     one
 }
 
-/// The root of it. It is made once for each program and rate.
-fn root(lines: &KnownLines, log_inverse_rate: usize) -> Root {
-    let key = (lines.hash, log_inverse_rate);
-    let known = ROOTS.lock().unwrap().get_or_insert_default().get(&key).copied();
-    known.unwrap_or_else(|| pinned(lines, log_inverse_rate).root)
+/// The root of it. It is made once for each module and rate.
+fn root(module: &Module, hash: [u8; 32], log_inverse_rate: usize) -> Root {
+    let known = ROOTS.lock().unwrap().get_or_insert_default().get(&(hash, log_inverse_rate)).copied();
+    known.unwrap_or_else(|| pinned(module, hash, log_inverse_rate).root)
 }
 
 /// The run of `program` that `of` asks for: its rows, its name, and what a hidden program is known by. A hidden program comes with its secret.
@@ -780,22 +799,22 @@ pub fn prove_run(
     most_words: usize,
     mut rng: impl CryptoRng,
 ) -> Result<Shards, Error> {
-    let lines = lines(program);
-    let lines = lines.as_ref();
-    let least = lines.map_or(0, KnownLines::log_words);
-    let (sizes, shards, setup) = 'made: {
+    let known = Known::of(program, RATE)?;
+    let outline = &known.checked.outline;
+    let (kind, least) = (outline.kind(), least(outline));
+    let (sizes, shards, system) = 'made: {
         if !open {
             let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
-            let (class, n) = class_for(kind(program), &rows, least, most_words)?;
-            let shards = run.split_into(program, n, of_class(kind(program), class, n), &mut rng);
+            let (class, n) = class_for(kind, &rows, least, most_words)?;
+            let shards = run.split_into(program, n, of_class(kind, class, n), &mut rng);
             let sizes = Sizes::Class(class);
-            let setup = Setup::new(program, lines, &sizes, n, 1, true)?;
-            break 'made (sizes, shards, setup);
+            let system = setup(&known.checked, &sizes, n, RATE, true)?;
+            break 'made (sizes, shards, system);
         }
+        let tables = tables_of(outline).into_iter().flatten().collect::<Vec<_>>();
         let committed = |shards: &machine::Shards| {
-            let known = lines.map(|l| (l.chip.clone(), l.log_rows));
-            let tables = with_rows(&shards.sizes, &shards.seconds).into_iter().chain(known);
-            log_committed(&tables.collect::<Vec<_>>(), 1)
+            let tables = with_rows(&shards.sizes, &shards.seconds).into_iter().chain(tables.clone());
+            log_committed(&tables.collect::<Vec<_>>(), RATE)
         };
         let mut shards = run.shards(program, most_words, |s| 1 << committed(s) <= most_words, &mut rng);
         // Empty rows where the program is long and the run short
@@ -808,10 +827,10 @@ pub fn prove_run(
             shards.fit(|s| s.words() < 1 << (log - 1) && committed(s) < log);
         }
         let sizes = Sizes::Each(shards.sizes.clone(), shards.seconds.clone());
-        let setup = Setup::new(program, lines, &sizes, shards.count(), 1, true)?;
-        (sizes, shards, setup)
+        let system = setup(&known.checked, &sizes, shards.count(), RATE, true)?;
+        (sizes, shards, system)
     };
-    let proofs = setup.prove(&program.boundary(&run.shown), run, &shards, rng);
+    let proofs = prove_shards(&system, &known, &outline.boundary(&run.shown), run, &shards, rng);
     Ok(Shards { sizes, proofs })
 }
 
@@ -823,17 +842,16 @@ pub fn prove_open(
     log_inverse_rate: usize,
     mut rng: impl CryptoRng,
 ) -> Result<(Arc<System>, Boundary, Vec<Vec<u8>>), Error> {
-    let kind = kind(program);
+    let known = Known::of(program, log_inverse_rate)?;
+    let outline = &known.checked.outline;
+    let (kind, least) = (outline.kind(), least(outline));
     let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
-    let lines = lines(program);
-    let lines = lines.as_ref();
-    let least = lines.map_or(0, KnownLines::log_words);
     let (class, n) = class_for(kind, &rows, least, most_words)?;
     let shards = run.split_into(program, n, of_class(kind, class, n), &mut rng);
-    let setup = Setup::new(program, lines, &Sizes::Class(class), n, log_inverse_rate, false)?;
-    let boundary = program.boundary(&run.shown);
-    let proofs = setup.prove(&boundary, run, &shards, rng);
-    Ok((setup.system, boundary, proofs))
+    let system = setup(&known.checked, &Sizes::Class(class), n, log_inverse_rate, false)?;
+    let boundary = outline.boundary(&run.shown);
+    let proofs = prove_shards(&system, &known, &boundary, run, &shards, rng);
+    Ok((system, boundary, proofs))
 }
 
 /// `most_words`: how much is committed to for each shard, a power of two. A shard takes about 100 bytes of memory for each of these words.
@@ -884,53 +902,104 @@ pub fn prove_translation(
     })
 }
 
-fn holds(program: &Program, shows: &[u8], shards: &Shards) -> Result<(), Error> {
+fn holds(checked: &Checked, shows: &[u8], shards: &Shards) -> Result<(), Error> {
+    let outline = &checked.outline;
     // They would tell what a hidden program does, so nobody should get used to them
-    if matches!(shards.sizes, Sizes::Each(..)) && kind(program) != Kind::Known {
+    if matches!(shards.sizes, Sizes::Each(..)) && outline.kind() != Kind::Known {
         return Err("a proof with a secret and tables of just its size".into());
     }
-    let lines = lines(program);
-    let setup = Setup::new(program, lines.as_ref(), &shards.sizes, shards.proofs.len(), 1, true)?;
-    setup.system.verify(
-        &[],
-        &program.boundary(&lower::shown(shows)),
-        &shards.proofs,
-    )
+    let system = setup(checked, &shards.sizes, shards.proofs.len(), RATE, true)?;
+    system.verify(&[], &outline.boundary(&lower::shown(shows)), &shards.proofs)
+}
+
+/// What a check has of a program that somebody has in full.
+pub fn checked(program: &Program) -> Result<Checked, Error> {
+    Ok(Known::of(program, RATE)?.checked)
+}
+/// The same by the roots of its modules, in the order of their places. Of ours it takes the constants.
+pub fn checked_by(beside: Beside, modules: &[Rooted]) -> Checked {
+    let (first, whose) = match beside {
+        Beside::Nothing => (own_root("seal"), Whose::Program),
+        Beside::System => (own_root("system"), Whose::System(modules.len() as u64)),
+        Beside::Slices => (own_root("slices"), Whose::System(modules.len() as u64)),
+    };
+    first.with(whose, modules)
+}
+
+/// One of our own modules, which are the same for all programs, as every check has it: the line and the frame where it begins, and its root.
+struct OwnRoot {
+    begins: [u64; 2],
+    module: Rooted,
+}
+impl OwnRoot {
+    fn with(self, whose: Whose, modules: &[Rooted]) -> Checked {
+        let begins = match whose {
+            Whose::Program | Whose::Hidden => [machine::GUEST_LINES, machine::ALONE | machine::GUEST_STACK.0],
+            _ => self.begins,
+        };
+        let all = || [&self.module].into_iter().chain(modules);
+        Checked {
+            outline: Outline { whose, begins, modules: all().map(|m| m.log_rows).collect() },
+            roots: all().map(|m| m.root).collect(),
+        }
+    }
+}
+/// `cargo run --release --example own_roots` makes the list from the modules, and a test compares them.
+fn own_root(name: &str) -> OwnRoot {
+    let line = include_str!("../own.roots").lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(' '));
+    let read = |line: &str| {
+        let mut words = line.split(' ');
+        let mut number = || words.next()?.parse::<u64>().ok();
+        let [line, frame, lines, cells] = [number()?, number()?, number()?, number()?];
+        let root = words.next().filter(|root| root.len() == 64)?;
+        let byte = |i: usize| u8::from_str_radix(root.get(2 * i..2 * i + 2)?, 16).ok();
+        let root: Option<Vec<u8>> = (0..32).map(byte).collect();
+        let module = Rooted { log_rows: [lines as usize, cells as usize], root: root?.try_into().ok()? };
+        Some(OwnRoot { begins: [line, frame], module })
+    };
+    line.and_then(read).unwrap_or_else(|| panic!("no root of {name}: run the example own_roots"))
+}
+/// The list of [`own_root`], made from the modules.
+pub fn own_roots() -> Result<String, Error> {
+    let all = [("seal", SEAL, Role::Closing), ("translate", TRANSLATE, Role::Closing), ("system", SYSTEM, Role::System), ("slices", SLICES, Role::System)];
+    let one = |(name, module, role)| {
+        let program = Program { first: unit(module, role)?, ..Default::default() };
+        let Checked { outline, roots } = checked(&program)?;
+        let ([line, frame], [lines, cells]) = (outline.begins, outline.modules[0]);
+        let root: String = roots[0].iter().map(|b| format!("{b:02x}")).collect();
+        Ok(format!("{name} {line} {frame} {lines} {cells} {root}\n"))
+    };
+    all.into_iter().map(one).collect()
 }
 
 /// Whether this program has a run with this name.
 pub fn verify(program: &Program, proof: &Proof) -> Result<(), Error> {
-    if program.hidden || proof.program.is_some() {
+    verify_by(&checked(program)?, proof)
+}
+/// The same for whoever only has the roots of its modules.
+pub fn verify_by(checked: &Checked, proof: &Proof) -> Result<(), Error> {
+    if checked.outline.kind() != Kind::Known || proof.program.is_some() {
         return Err("a proof about a hidden program".into());
     }
-    holds(program, &proof.run, &proof.shards)
+    holds(checked, &proof.run, &proof.shards)
 }
 
 /// Whether the program of this translation has a run with this name. The translation holds for every run, so its check is one of its own ([`verify_translation`]), done once.
 pub fn verify_hidden(known_by: &Commitment, proof: &Proof) -> Result<(), Error> {
-    verify_hidden_by(&hidden(), known_by, proof)
-}
-
-/// The same by [`hidden`], or by that without pinned lines, if the proof was made so.
-pub fn verify_hidden_by(
-    hidden: &Program,
-    known_by: &Commitment,
-    proof: &Proof,
-) -> Result<(), Error> {
-    if !hidden.hidden || proof.program.as_ref() != Some(known_by) {
+    if proof.program.as_ref() != Some(known_by) {
         return Err("a proof about another program".into());
     }
-    holds(hidden, &[proof.run, *known_by].concat(), &proof.shards)
+    holds(&own_root("seal").with(Whose::Hidden, &[]), &[proof.run, *known_by].concat(), &proof.shards)
 }
 
 /// The boundary of a hidden program's run, as a fold has it: the outer statement is the name, then the commitment.
 pub fn named(name: &Digest, known_by: &Commitment) -> [Tuples<Num>; 2] {
-    showing(&hidden(), &[*name, *known_by].concat())
+    showing(&Outline::of(&hidden()), &[*name, *known_by].concat())
 }
 
 /// The boundary of a program's run, as a fold has it: all is the same for every run, but the words of what it shows, which are the outer statement's.
-pub fn showing(program: &Program, shows: &[u8]) -> [Tuples<Num>; 2] {
-    let of = |said: &[u8]| program.boundary(&lower::shown(said)).numbers(|n| n);
+pub fn showing(outline: &Outline, shows: &[u8]) -> [Tuples<Num>; 2] {
+    let of = |said: &[u8]| outline.boundary(&lower::shown(said)).numbers(|n| n);
     let own = of(shows);
     // The words that the statement decides are those that differ where all of it does
     let [zeros, ones] = [0, 0xff].map(|byte| of(&vec![byte; shows.len()]));
@@ -958,7 +1027,7 @@ pub fn showing(program: &Program, shows: &[u8]) -> [Tuples<Num>; 2] {
 }
 
 pub fn verify_translation(of: &Translation) -> Result<(), Error> {
-    holds(&translation(), &of.program, &of.shards)
+    holds(&own_root("translate").with(Whose::Closing, &[]), &of.program, &of.shards)
 }
 
 #[cfg(test)]
@@ -970,11 +1039,11 @@ mod tests {
     fn known_lines_fit_into_every_class() {
         let module = wat::parse_str("(module (func (export \"_start\")))").unwrap();
         for program in [hidden(), translation(), process(&module, &[]).unwrap()] {
-            let lines = KnownLines::new(&program);
+            let outline = Outline::of(&program);
             for class in CLASSES {
                 let of = Sizes::Class(class);
-                let system = system_at(&program, Some(&lines), &of, 1, 1, false);
-                if class < lines.log_words() {
+                let system = system_at(&outline, &of, 1, 1, false);
+                if class < least(&outline) {
                     assert!(system.is_err());
                 } else {
                     assert_eq!(system.unwrap().committed_words(), 1 << class);
@@ -990,7 +1059,7 @@ mod tests {
             let mut each = vec![Some(3); chips().len()];
             each[HIDDEN].fill(None);
             large.iter().for_each(|k| each[*k] = Some(30));
-            system_at(&translation(), None, &Sizes::Each(each, vec![]), 1, 1, false).err().map(|e| e.to_string())
+            system_at(&Outline::of(&translation()), &Sizes::Each(each, vec![]), 1, 1, false).err().map(|e| e.to_string())
         };
         assert_eq!(of(&[]), None);
         for k in (0..chips().len()).filter(|k| !HIDDEN.contains(k)) {
@@ -1009,7 +1078,7 @@ mod tests {
             Sizes::Each(each, vec![])
         };
         let refused = |log, shards| {
-            system_at(&translation(), None, &sizes(log), shards, 1, true)
+            system_at(&Outline::of(&translation()), &sizes(log), shards, 1, true)
                 .err()
                 .map(|e| e.to_string())
         };

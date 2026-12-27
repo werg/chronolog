@@ -171,16 +171,13 @@ fn module_with_sum(body: &str) -> Vec<u8> {
 }
 
 fn open(module: &[u8]) -> Program {
-    Program {
-        pinned: false,
-        ..stated::program(module).unwrap()
-    }
+    stated::program(module).unwrap()
 }
 fn holds(program: &Program, run: &Run) -> bool {
     let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
-    let boundary = program.boundary(&run.shown);
+    let boundary = program.boundary(run, &run.shown);
     let system = System::new(used, 1, false, 1);
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     system.verify(&[], &boundary, &proof).is_ok()

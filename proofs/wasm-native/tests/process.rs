@@ -54,10 +54,7 @@ fn case(name: &str) -> (Vec<u8>, Invocation) {
 fn program(module: &[u8], of: &Invocation) -> Program {
     let others = stated::modules(of);
     let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
-    Program {
-        pinned: false,
-        ..stated::process(module, &others).unwrap()
-    }
+    stated::process(module, &others).unwrap()
 }
 /// What the prover brings, as an honest one would.
 fn request_of(module: &[u8], mut of: Invocation) -> Vec<(u64, u64)> {
@@ -74,7 +71,7 @@ fn fits(program: &Program, run: &Run) -> bool {
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let left = leftovers(&used, &program.boundary(&run.shown));
+    let left = leftovers(&used, &program.boundary(run, &run.shown));
     left.iter().take(6).for_each(|l| println!("left: {l:x?}"));
     left.is_empty()
 }
@@ -82,14 +79,13 @@ fn holds(program: &Program, run: &Run, hiding: bool) -> bool {
     let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
-    let boundary = program.boundary(&run.shown);
+    let boundary = program.boundary(run, &run.shown);
     let system = System::new(used, 1, hiding, 1);
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     system.verify(&[], &boundary, &proof).is_ok()
 }
 /// Whether the verifier that everybody uses takes a proof of these rows, open and hiding. `None`: the prover gets none out of them, as where a row by itself is wrong.
 fn accepted(program: &Program, run: &Run) -> [Option<bool>; 2] {
-    let program = Program { pinned: true, ..program.clone() };
     let name = lower::output(&run.shown, 0).try_into().unwrap();
     [true, false].map(|open| {
         let make = || stated::prove_run(&program, run, open, 1 << 24, rng());
@@ -473,7 +469,7 @@ fn uneven(program: &Program, run: &Run) -> std::collections::BTreeSet<u64> {
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let left = leftovers(&used, &program.boundary(&run.shown));
+    let left = leftovers(&used, &program.boundary(run, &run.shown));
     left.into_iter().map(|(tag, ..)| tag).collect()
 }
 

@@ -95,7 +95,7 @@ fn looked_through(program: &Program, run: &Run) {
         }
     }
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let left = leftovers(&used, &program.boundary(&run.shown));
+    let left = leftovers(&used, &program.boundary(run, &run.shown));
     for (tag, words, n) in left.iter().take(30) {
         println!("  {tag} {n:+} {words:x?}");
     }

@@ -44,7 +44,7 @@ fn module_spans(of: u64) -> Vec<Span> {
     let tables = (0..3).map(|i| (memory + (1 << 48) + (i << 20), 1 + of + i));
     let all = [(memory, (1 + of) << 13), (GLOBALS + 1024, 1 << 20)].into_iter().chain(tables);
     let of = |at| if at < GLOBALS { Of::Window } else { Of::Memory };
-    all.map(|(first, n)| Span { first, end: first + n, of: of(first) }).collect()
+    all.map(|(first, n)| Span { first, end: first + n, of: Some(of(first)) }).collect()
 }
 fn module(of: u64, lines: u64, cells: u64) -> Module {
     Module::new(&module_lines(of, lines), &module_cells(of, cells), &module_spans(of)).unwrap()
@@ -183,11 +183,11 @@ fn a_space_ends_where_the_module_says() {
 /// Two spaces that touch would be one chain, in which a cell of the one could stand for one of the other.
 #[test]
 fn spaces_lie_apart() {
-    let span = |first: u64, end: u64| Span { first: GLOBALS + first, end: GLOBALS + end, of: Of::Owner };
+    let span = |first: u64, end: u64| Span { first: GLOBALS + first, end: GLOBALS + end, of: Some(Of::Owner) };
     let made = |spans: &[Span]| Module::new(&[], &[], spans).err().map(|e| e.to_string());
     assert_eq!(made(&[span(20, 30), span(8, 19)]), None);
     // Of another kind, so in every place somewhere else
-    assert_eq!(made(&[span(8, 20), Span { of: Of::Memory, ..span(8, 20) }]), None);
+    assert_eq!(made(&[span(8, 20), Span { of: Some(Of::Memory), ..span(8, 20) }]), None);
     for wrong in [[span(20, 30), span(8, 20)], [span(20, 30), span(8, 21)], [span(20, 30), span(22, 23)], [span(8, 9), span(8, 9)]] {
         assert!(made(&wrong).unwrap().contains("touch"), "{wrong:?}");
     }

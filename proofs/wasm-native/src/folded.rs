@@ -17,7 +17,7 @@ use crate::{
     Error,
     batch::Batch,
     fold::{self, Checker, Fold, Form, Part},
-    machine::{Program, Run, Runs},
+    machine::{Program, Run},
     record::{Tape, record},
     sizes::{Kind, of_class},
     stated::{self, Class},
@@ -274,7 +274,7 @@ impl Shards {
     /// The check of the whole: that of all shards, or of the last layer's proofs and the shards' work.
     fn whole(&self, says: &[u8], below: Option<Below>, work: Option<&[u8]>) -> Result<Tape, Error> {
         let (out, tape) = record(|| {
-            let boundary = stated::showing(&self.what.program(), says);
+            let boundary = stated::showing(self.of.outline(), says);
             let system = &self.of.system;
             match (self.layers.last(), below) {
                 (None, None) => system.record(&[], &boundary, None),
@@ -291,7 +291,7 @@ impl Shards {
 
     /// `whole` with the proofs of a run.
     fn prove(&self, program: &Program, run: impl Borrow<Run>, says: &[u8], mut rng: impl CryptoRng) -> Result<Tape, Error> {
-        let boundary = self.what.program().boundary(&run.borrow().shown);
+        let boundary = self.of.outline().boundary(&run.borrow().shown);
         let shards = self.of.prove(program, run.borrow(), &mut rng);
         // All of its rows, which nothing needs from here on
         drop(run);

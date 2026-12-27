@@ -7,7 +7,7 @@ use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     lower,
-    machine::{Program, Run, Runs, Space, chips},
+    machine::{Run, Runs, Space, chips},
     sizes::{Kind, Sizes, of_class},
     stated::{self, Question},
     system::System,
@@ -143,18 +143,12 @@ fn a_hidden_program_has_proofs() {
 fn a_hidden_program_is_the_one_that_was_hashed() {
     let (module, of) = case("private-balance");
     let (program, secret) = stated::hide(&module, [7; 32]).unwrap();
-    // The lines of what closes the run come from the verifier here
-    let open = |program| Program {
-        pinned: false,
-        ..program
-    };
-    let program = open(program);
     let (run, ..) = stated::run(&program, Some(&secret), &of, 1 << 24).unwrap();
     let holds = |run: &Run| {
         let shards = run.split(&program, 1, &mut rng());
         let used = chips().into_iter().zip(&shards.sizes);
         let used = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
-        let boundary = open(stated::hidden()).boundary(&run.shown);
+        let boundary = stated::hidden().boundary(run, &run.shown);
         let system = System::new(used, 1, false, 1);
         let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
         system.verify(&[], &boundary, &proof).is_ok()

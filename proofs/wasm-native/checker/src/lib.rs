@@ -6,10 +6,9 @@
 pub mod wire;
 
 use chronolog_wasm_native::{
-    Error,
     batch,
     folded::{self, Folded, What},
-    machine::Program,
+    listed::Beside,
     stated::{self, Commitment, Proof, Shards},
 };
 use wire::{Read, With};
@@ -21,18 +20,6 @@ pub const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
 pub enum By<'a> {
     Module(&'a [u8]),
     Hidden(Commitment),
-}
-
-/// What is proved and checked of a module that all may know.
-///
-/// The lines aren't pinned. A commitment to them takes as much room as the run's own tables, and a checker, which keeps nothing from one check to the next, would make it each time.
-pub fn program(module: &[u8]) -> Result<Program, Error> {
-    stated::program(module).map(unpinned)
-}
-/// Of a hidden program, too, the lines that all may know are only those that close a run.
-pub fn unpinned(program: Program) -> Program {
-    let pinned = false;
-    Program { pinned, ..program }
 }
 
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
@@ -60,10 +47,10 @@ fn shards_hold(shards: Shards, run: [u8; 32], by: By) -> bool {
         shards,
     };
     match by {
-        By::Module(module) => program(module).is_ok_and(|p| stated::verify(&p, &proof).is_ok()),
-        By::Hidden(program) => {
-            stated::verify_hidden_by(&unpinned(stated::hidden()), &program, &proof).is_ok()
-        }
+        // Of our own modules there are only constants here, so all that is lowered is the caller's
+        By::Module(module) => stated::rooted(Beside::Nothing, module)
+            .is_ok_and(|root| stated::verify_by(&stated::checked_by(Beside::Nothing, &[root]), &proof).is_ok()),
+        By::Hidden(program) => stated::verify_hidden(&program, &proof).is_ok(),
     }
 }
 

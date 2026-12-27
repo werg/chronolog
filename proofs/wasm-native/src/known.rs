@@ -59,12 +59,16 @@ impl Cell {
 pub struct Span {
     pub first: u64,
     pub end: u64,
-    pub of: Of,
+    /// None: it is the same in every place, as for a cell.
+    pub of: Option<Of>,
 }
 impl Span {
     /// Whether it lies between the bits that a number has, for every number: then the cell before it and the one after it get the number like the cells between.
     fn is_of_one_module(&self) -> bool {
-        let bit = BITS[self.of as usize];
+        let Some(of) = self.of else {
+            return self.first > 0 && self.first < self.end;
+        };
+        let bit = BITS[of as usize];
         let numbers = (NUMBERS - 1) << bit;
         self.first > 0
             && self.first < self.end
@@ -73,7 +77,7 @@ impl Span {
     }
     /// What the chain of cells begins and ends with: the cell before the first one, and the one after the last.
     pub fn ends(&self, n: u64) -> [u64; 2] {
-        [self.first - 1, self.end].map(|at| at ^ n << BITS[self.of as usize])
+        [self.first - 1, self.end].map(|at| at ^ self.of.map_or(0, |of| n << BITS[of as usize]))
     }
 }
 /// Every cell has one place in one chain. So no space is empty, and between any two there is a cell that neither has. Those of different modules lie apart by their numbers.
@@ -151,6 +155,24 @@ fn cells(n: u64) -> Chip {
 /// A line that no row can read: the module of a place that is left empty has only this one.
 const NOTHING: [u64; 6] = [0, u64::MAX, 0, 0, 0, 0];
 
+/// The smallest tables with room for so many lines, cells and spaces.
+pub fn log_rows([lines, cells, spans]: [usize; 3]) -> [usize; 2] {
+    let rows = [lines.div_ceil(LINES), cells.div_ceil(CELLS).max(spans.div_ceil(SPANS))];
+    rows.map(|n| (n.next_power_of_two().ilog2() as usize).max(LEAST))
+}
+/// Both chips for a module with tables of this size in place `n`, with how many rows they have.
+pub fn chips(log_rows: [usize; 2], n: u64) -> [(Chip, usize); 2] {
+    [(lines(n), log_rows[0]), (cells(n), log_rows[1])]
+}
+/// How much the tables beside it have to take, as a power of two of words: they need as many rows of their array as the pinned one has.
+pub fn log_words(log_rows: [usize; 2]) -> usize {
+    PinSize::of_tables(&[(LINES * 6) << log_rows[0], WIDTH << log_rows[1]])
+}
+/// The ends of its chain of rows: what the verifier pushes, and what it pulls.
+pub fn ends(log_rows: [usize; 2], n: u64) -> [(u64, Vec<u64>); 2] {
+    [0, 1 << log_rows[1]].map(|row| (tag::KNOWN, vec![n, row]))
+}
+
 /// What is pinned of a module.
 pub struct Module {
     /// Rows of both tables, as powers of two.
@@ -162,9 +184,7 @@ pub struct Module {
 impl Module {
     /// `lines`: as the tuples have them but for how often they were read, with their numbers in the module. In tables that are as small as they can be.
     pub fn new(lines: &[[u64; 6]], cells: &[Cell], spans: &[Span]) -> Result<Self, Error> {
-        let rows = [lines.len().div_ceil(LINES), cells.len().div_ceil(CELLS).max(spans.len().div_ceil(SPANS))];
-        let least = rows.map(|n| (n.next_power_of_two().ilog2() as usize).max(LEAST));
-        Self::within(lines, cells, spans, least)
+        Self::within(lines, cells, spans, log_rows([lines.len(), cells.len(), spans.len()]))
     }
 
     /// The same in tables of this size, so that those of modules of about the same size are alike.
@@ -194,7 +214,9 @@ impl Module {
             let spans = &spans[(row * SPANS).min(spans.len())..((row + 1) * SPANS).min(spans.len())];
             for (i, span) in (CELLS..).zip(spans) {
                 words[2] |= 1 << i;
-                words[4 + span.of as usize] |= 1 << i;
+                if let Some(of) = span.of {
+                    words[4 + of as usize] |= 1 << i;
+                }
             }
             of_cells.extend(words);
             of_cells.extend(cells.iter().flat_map(|cell| [cell.at, cell.value]));
@@ -211,18 +233,13 @@ impl Module {
 
     /// Both chips for the module in place `n`, with how many rows they have.
     pub fn chips(&self, n: u64) -> [(Chip, usize); 2] {
-        [(lines(n), self.log_rows[0]), (cells(n), self.log_rows[1])]
+        chips(self.log_rows, n)
     }
 
     /// What the root stands for. It is the same for every place.
     pub fn pin(&self, log_inverse_rate: usize) -> Pinned<Packed> {
         let chips = self.chips(0);
         pin(&chips.each_ref().map(|(c, n)| (c, *n)), &self.pins, log_inverse_rate)
-    }
-
-    /// How much the tables beside it have to take, as a power of two of words: they need as many rows of their array as the pinned one has.
-    pub fn log_words(&self) -> usize {
-        PinSize::of_tables(&[(LINES * 6) << self.log_rows[0], WIDTH << self.log_rows[1]])
     }
 
     /// Both tables in place `n` of a shard. `read`: which lines the run reads, by their numbers in the module; `gives`: whether this shard gives the cells. The first does both, and the others neither.
@@ -237,8 +254,8 @@ impl Module {
         [a.fill_pinned(&self.pins[0], &lines, log_a), b.fill_pinned(&self.pins[1], &cells, log_b)]
     }
 
-    /// The ends of its chain of rows: what the verifier pushes, and what it pulls.
+    /// See [`ends`].
     pub fn ends(&self, n: u64) -> [(u64, Vec<u64>); 2] {
-        [0, 1 << self.log_rows[1]].map(|row| (tag::KNOWN, vec![n, row]))
+        ends(self.log_rows, n)
     }
 }

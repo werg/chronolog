@@ -66,7 +66,7 @@ fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
         (instructions, fuel)
     );
     if prove {
-        let (system, boundary) = (System::new(used, 1, false, 1), program.boundary(&run.shown));
+        let (system, boundary) = (System::new(used, 1, false, 1), program.boundary(&run, &run.shown));
         let proof = system.prove(&[], &boundary, |_| columns.clone(), rng());
         system.verify(&[], &boundary, &proof).unwrap();
     }

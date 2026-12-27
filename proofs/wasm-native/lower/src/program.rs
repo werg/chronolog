@@ -606,8 +606,6 @@ pub struct Program {
     pub hidden: bool,
     /// What the verifier tells whoever closes the run: cells of [`Space::Facts`].
     pub facts: Vec<(u64, u64)>,
-    /// Whether its known lines come from a pinned table and not from the verifier itself.
-    pub pinned: bool,
 }
 impl Program {
     /// What a verifier has of it.

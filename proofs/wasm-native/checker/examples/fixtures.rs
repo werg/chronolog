@@ -15,7 +15,7 @@ use chronolog_wasm_native::{
     stated::{self, Question},
 };
 use chronolog_wasm_native_checker::{
-    By, all_hold, holds, program, translated, unpinned,
+    By, all_hold, holds, translated,
     wire::{self, With},
 };
 use rand::rng;
@@ -119,9 +119,8 @@ fn main() {
             max_fuel: asked.max_fuel,
             max_memory: asked.max_memory_bytes,
         };
-        let known = program(&module).expect("a program");
+        let known = stated::program(&module).expect("a program");
         let (hidden, secret) = stated::hide(&module, PROGRAM_SALT).expect("a program");
-        let hidden = unpinned(hidden);
         let runs = [
             // The answer to a derivation: for no place, and nobody hides anything
             ("public", &known, None, of([0; 32], vec![])),

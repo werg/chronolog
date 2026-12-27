@@ -53,7 +53,7 @@ fn sharded<'a>(program: &'a Program, run: &'a Run, n: usize, hiding: bool) -> (S
     (System::new(used, 1, hiding, n), shards)
 }
 fn holds(program: &Program, run: &Run, shown: &Shown) -> bool {
-    let boundary = program.boundary(shown);
+    let boundary = program.boundary(run, shown);
     let holds = |hiding| {
         let system = System::new(used(run), 1, hiding, 1);
         let proof = system.prove(&[], &boundary, |_| run.columns(), rng());
@@ -228,7 +228,7 @@ fn what_is_drawn_depends_on_what_is_shown() {
     let system = System::new(used(&run), 1, false, 1);
     // The same mask each time, so that only what is claimed can make a difference
     let same = || StdRng::seed_from_u64(1);
-    let prove = |shown: &Shown| system.prove(&[], &p.boundary(shown), |_| run.columns(), same());
+    let prove = |shown: &Shown| system.prove(&[], &p.boundary(&run, shown), |_| run.columns(), same());
     let proof = prove(&run.shown);
     assert!(proof == prove(&run.shown));
     assert!(
@@ -246,7 +246,7 @@ fn a_hiding_proof_is_another_one_each_time() {
     let (p, run) = (five(), five().run(&[], 10).unwrap());
     let system = System::new(used(&run), 1, true, 1);
     let [a, b] =
-        [(); 2].map(|()| system.prove(&[], &p.boundary(&run.shown), |_| run.columns(), rng()));
+        [(); 2].map(|()| system.prove(&[], &p.boundary(&run, &run.shown), |_| run.columns(), rng()));
     let (a, b) = (&a[0], &b[0]);
     let same = a
         .as_chunks::<8>()
@@ -394,7 +394,7 @@ fn a_step_of_blake3_is_done_and_not_otherwise() {
 fn shards_belong_together() {
     let p = five();
     let run = p.run(&[], 10).unwrap();
-    let boundary = p.boundary(&run.shown);
+    let boundary = p.boundary(&run, &run.shown);
     for hiding in [false, true] {
         let (system, shards) = sharded(&p, &run, 3, hiding);
         let [a, b] = [(); 2].map(|()| system.prove(&[], &boundary, |i| shards.columns(i), rng()));

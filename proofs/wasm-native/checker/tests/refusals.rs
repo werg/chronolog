@@ -86,7 +86,7 @@ fn the_last_slice_of_a_job_is_no_run() {
     let [proof, run] = ["proof.bin", "run.bin"].map(|f| std::fs::read(here.join(f)).unwrap());
     let module = module("private-balance");
     let slices = chronolog_wasm_native::slices::program(&module).unwrap();
-    let (_, shards) = wire::read(&proof).unwrap();
+    let (_, shards) = read(&proof);
     let as_slice = chronolog_wasm_native::stated::Proof {
         run: run[..].try_into().unwrap(),
         program: None,
