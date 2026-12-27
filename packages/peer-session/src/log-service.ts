@@ -425,6 +425,9 @@ async function readBody(response: Response, alive: () => void): Promise<Uint8Arr
   return out
 }
 
+/** For what a cache in front of the service keeps. A Worker's `Request` refuses `cache: 'default'`, and does the same without it. */
+const CACHED_GET: RequestInit = { method: 'GET', ...(typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers' ? {} : { cache: 'default' }) }
+
 /** `connectLogService(baseUrl, options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
 export interface ConnectLogServiceOptions {
   readonly fetch?: (input: string, init: RequestInit) => Promise<Response>
@@ -490,6 +493,36 @@ export function connectLogService(
     }
     if (typeof frame?.ring === 'string' && typeof frame.cursor === 'number') notice = `${frame.ring}.${frame.cursor}.${mark}`
   }
+  /** One request: what it answers. `timeoutMs` counts silence, and `callerSignal` ends it with its own reason. */
+  const send = async (method: LogServiceMethod, query: string, init: RequestInit, callerSignal?: AbortSignal): Promise<unknown> => {
+    callerSignal?.throwIfAborted()
+    const controller = new AbortController()
+    const onCallerAbort = (): void => { controller.abort(callerSignal?.reason) }
+    callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+    let timer = setTimeout(() => controller.abort(), timeoutMs)
+    const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
+    let response: Response
+    let payload: Uint8Array
+    try {
+      response = await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}${query}`, { ...init, signal: controller.signal })
+      alive()
+      payload = await readBody(response, alive)
+    } catch (err) {
+      if (callerSignal?.aborted) throw callerSignal.reason ?? err
+      if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} was silent for over ${timeoutMs} ms`, { cause: err })
+      throw err
+    } finally {
+      clearTimeout(timer)
+      callerSignal?.removeEventListener('abort', onCallerAbort)
+    }
+    if (response.status === 429) {
+      // Capped: the wait holds every sync and signal of the session (`#retryAt`)
+      throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
+    }
+    const body = answerOf(response, payload)
+    if (!response.ok || body.error !== undefined) throw serviceError(body.error, response.status)
+    return body.result
+  }
   const call = async (method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> => {
     let trimmed = args.length
     while (trimmed > 0 && args[trimmed - 1] === undefined) trimmed--
@@ -502,13 +535,12 @@ export function connectLogService(
     const publicColdBoot = bootArg !== null && typeof bootArg === 'object' && !Array.isArray(bootArg)
       && bootArg.reader === undefined
       && (bootArg.cursors === undefined || (typeof bootArg.cursors === 'object' && bootArg.cursors !== null && !Array.isArray(bootArg.cursors) && Object.keys(bootArg.cursors).length === 0))
-    let callerSignal: AbortSignal | undefined
     const wireArgs = args.slice(0, trimmed)
     if (method === 'getContent') {
       const logId = wireArgs[0] as string
       const hashes = (wireArgs[1] ?? []) as readonly string[]
       const rawOpts = wireArgs[2] as { readonly signal?: AbortSignal; readonly encodings?: readonly string[]; readonly closure?: boolean } | undefined
-      if (rawOpts?.signal !== undefined) callerSignal = rawOpts.signal
+      const callerSignal = rawOpts?.signal
       const contentOpts = rawOpts !== undefined
         ? { ...(rawOpts.encodings !== undefined ? { encodings: rawOpts.encodings } : {}), ...(rawOpts.closure !== undefined ? { closure: rawOpts.closure } : {}) }
         : undefined
@@ -534,89 +566,22 @@ export function connectLogService(
         for (const h of seen) absent.delete(h)
         return { nodes, absent: [...absent] }
       }
-      if (callerSignal?.aborted) {
-        throw callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
-      }
-      const controller = new AbortController()
-      const onCallerAbort = (): void => { controller.abort(callerSignal?.reason) }
-      callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
-      let timer = setTimeout(() => controller.abort(), timeoutMs)
-      const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
-      let response: Response
-      let payload: Uint8Array
-      try {
-        const query = encodeCompactContentQuery(logId, Array.isArray(hashes) ? hashes : [], contentOpts)
-        // Cloudflare Workers' Request constructor rejects `cache: 'default'` (omitting `cache` uses default).
-        const isWorkersRuntime = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
-        response = await doFetch(`${base}/getContent?protocol=${CHRONOLOG_PROTOCOL}&${query}`, {
-          method: 'GET',
-          ...(isWorkersRuntime ? {} : { cache: 'default' }),
-          signal: controller.signal,
-        })
-        alive()
-        payload = await readBody(response, alive)
-      } catch (err) {
-        if (callerSignal?.aborted) throw callerSignal.reason ?? err
-        if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: getContent was silent for over ${timeoutMs} ms`, { cause: err })
-        throw err
-      } finally {
-        clearTimeout(timer)
-        callerSignal?.removeEventListener('abort', onCallerAbort)
-      }
-      if (response.status === 429) {
-        throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
-      }
-      const body = answerOf(response, payload)
-      if (!response.ok || body.error !== undefined) throw serviceError(body.error, response.status)
-      return body.result
+      return send(method, `&${encodeCompactContentQuery(logId, Array.isArray(hashes) ? hashes : [], contentOpts)}`, CACHED_GET, callerSignal)
     }
-    const controller = new AbortController()
-    let timer = setTimeout(() => controller.abort(), timeoutMs)
-    const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
-    let response: Response
-    let payload: Uint8Array
-    try {
-      const query = publicPull || publicColdBoot ? encodeLogWire(wireArgs) : ''
-      const byGet = query !== '' && query.length <= 2048
-      response = byGet
-        ? await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}&a=${encodeURIComponent(query)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
-        : await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}`, {
-          method: 'POST', cache: 'no-store',
-          headers: { 'content-type': LOG_WIRE_TYPE },
-          body: encodeLogValue(wireArgs) as BodyInit,
-          signal: controller.signal,
-        })
-      alive()
-      payload = await readBody(response, alive)
-    } catch (err) {
-      if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} was silent for over ${timeoutMs} ms`, { cause: err })
-      throw err
-    } finally {
-      clearTimeout(timer)
-    }
-    if (response.status === 429) {
-      // Capped: the wait holds every sync and signal of the session (`#retryAt`)
-      throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
-    }
-    const body = answerOf(response, payload)
-    if (!response.ok || body.error !== undefined) throw serviceError(body.error, response.status)
-    return body.result
+    const query = publicPull || publicColdBoot ? encodeLogWire(wireArgs) : ''
+    return query !== '' && query.length <= 2048
+      ? send(method, `&a=${encodeURIComponent(query)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: 'no-store' })
+      : send(method, '', { method: 'POST', cache: 'no-store', headers: { 'content-type': LOG_WIRE_TYPE }, body: encodeLogValue(wireArgs) as BodyInit })
   }
   const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
   const fetchBlob: NonNullable<LogServiceApi['fetchBlob']> = async (logId, rootHash, blobOptions) => {
     const signal = blobOptions?.signal
     if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
     const query = encodeCompactBlobQuery(logId, rootHash, blobOptions)
-    const isWorkersRuntime = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
     const response = await doFetch(`${base}/getBlob?protocol=${CHRONOLOG_PROTOCOL}&${query}`, {
-      method: 'GET',
-      ...(isWorkersRuntime ? {} : { cache: 'default' }),
+      ...CACHED_GET,
       ...(signal !== undefined ? { signal } : {}),
     })
-    if (response.status === 404 || response.status === 405 || response.status === 406) {
-      await response.body?.cancel().catch(() => undefined)
-      return null
-    }
     if (!response.ok) {
       await response.body?.cancel().catch(() => undefined)
       return null

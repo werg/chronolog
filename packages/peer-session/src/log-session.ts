@@ -4026,6 +4026,19 @@ export class LogSession {
     let hadIncomplete = false
     let fetched = 0
     let round = 0
+    /** Stores nodes that somebody sent, and goes on to what they link. */
+    const keep = async (nodes: readonly { readonly hash: string; readonly bytes: Uint8Array; readonly partition: 'public' }[]): Promise<void> => {
+      if (nodes.length === 0) return
+      await cas.putManyVerified(nodes)
+      // Plain bytes, as a builtin's expected size counts them
+      progress?.onBytes?.(nodes.reduce((n, node) => n + node.bytes.byteLength, 0))
+      fetched += nodes.length
+      if (progress?.links !== false) for (const n of nodes) {
+        const links = trustedCasNodeLinks(n.bytes)
+        if (links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(n.hash)
+        for (const link of links) if (!seen.has(link)) want.push(link)
+      }
+    }
     const applyPackedRoots = async (candidates: readonly string[], todo: string[]): Promise<void> => {
       if (host === null) return
       const receivedSet = new Set<string>()
@@ -4152,6 +4165,16 @@ export class LogSession {
       // Asked for and not taken from the host: absent there, or its bytes do not hash to the name
       const missing = new Set<string>()
       const state: { refused: string | null } = { refused: null }
+      /** Nodes whose bytes are known to be what they are called. */
+      const take = (found: readonly { readonly hash: string; readonly bytes: Uint8Array }[]): void => {
+        for (const { hash, bytes } of found) {
+          if (answered.has(hash)) continue
+          answered.add(hash)
+          seen.add(hash)
+          missing.delete(hash)
+          nodes.push({ hash, bytes, partition: 'public' })
+        }
+      }
       // A host that fails leaves its slices to the fallback sources (peers, other hosts), if any
       let hostError: Error | null = null
       let hostTodo = todo
@@ -4162,12 +4185,7 @@ export class LogSession {
       if (!isIdle && this.#hasPeerNodes() && this.#now() < this.#peerPreferredUntil) {
         askedPeersFirst = true
         const fromPeers = await this.#contentFromPeers(cas, todo, progress?.signal)
-        for (const n of fromPeers) {
-          if (answered.has(n.hash)) continue
-          answered.add(n.hash)
-          seen.add(n.hash)
-          nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
-        }
+        take(fromPeers)
         hostTodo = todo.filter(h => !answered.has(h))
         if (fromPeers.length > 0 && hostTodo.length === 0) {
           this.#peerPreferredUntil = this.#now() + 4_000
@@ -4280,18 +4298,7 @@ export class LogSession {
           sliceNodes.push(item)
           if (!flushImmediately) nodes.push(item)
         }
-        if (flushImmediately && sliceNodes.length > 0) {
-          await cas.putManyVerified(sliceNodes)
-          progress?.onBytes?.(sliceNodes.reduce((n, node) => n + node.bytes.byteLength, 0))
-          fetched += sliceNodes.length
-          if (progress?.links !== false) {
-            for (const n of sliceNodes) {
-              const links = trustedCasNodeLinks(n.bytes)
-              if (links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(n.hash)
-              for (const link of links) if (!seen.has(link)) want.push(link)
-            }
-          }
-        }
+        if (flushImmediately) await keep(sliceNodes)
       }
       const workers = Array.from({ length: Math.min(FETCH_CONCURRENCY, slices.length) }, async () => {
         while (cursor < slices.length && progress?.yielded?.aborted !== true) {
@@ -4331,13 +4338,7 @@ export class LogSession {
           // prefer direct peer transfer for the next few seconds so subsequent rounds skip host-absent RTTs.
           this.#peerPreferredUntil = this.#now() + 4_000
         }
-        for (const n of taken) {
-          if (answered.has(n.hash)) continue
-          answered.add(n.hash)
-          seen.add(n.hash)
-          missing.delete(n.hash)
-          nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
-        }
+        take(taken)
         // When a demand read misses at both host (absent, no host error) and linked peers, a peer
         // may still be finishing a background R2 upload for an entry it just pushed over WebRTC.
         // Retry briefly (peers + host) before failing with CONTENT_MISSING.
@@ -4352,28 +4353,13 @@ export class LogSession {
               progress?.signal?.addEventListener('abort', onAbort, { once: true })
             })
             const retryHashes = [...missing].sort()
-            const peerRetry = await this.#contentFromSources(cas, publicNames(retryHashes), progress?.signal, false)
-            for (const n of peerRetry) {
-              if (answered.has(n.hash)) continue
-              answered.add(n.hash)
-              seen.add(n.hash)
-              missing.delete(n.hash)
-              nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
-            }
+            take(await this.#contentFromSources(cas, publicNames(retryHashes), progress?.signal, false))
             if (missing.size > 0 && host !== null) {
               const hostRetry = await this.#getContentOnce(publicNames([...missing].sort()), false, false, progress?.signal).catch(() => null)
               if (hostRetry !== null && hostRetry.nodes.length > 0) {
                 const inflate = { inflated: 0 }
                 const plain = await plainCasTransferBodies(hostRetry.nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536, inflate)
-                for (let i = 0; i < hostRetry.nodes.length; i++) {
-                  const h = hostRetry.nodes[i]!.hash
-                  const bytes = plain[i]!
-                  if (!missing.has(h) || answered.has(h) || !casNodeNamed(h, bytes)) continue
-                  answered.add(h)
-                  seen.add(h)
-                  missing.delete(h)
-                  nodes.push({ hash: h, bytes, partition: 'public' as const })
-                }
+                take(hostRetry.nodes.map(({ hash }, i) => ({ hash, bytes: plain[i]! })).filter(({ hash, bytes }) => missing.has(hash) && casNodeNamed(hash, bytes)))
               }
             }
           }
@@ -4393,18 +4379,8 @@ export class LogSession {
         shown.node(n.hash, node.bytes.byteLength, node.links, true)
       }
       shown?.flush()
-      if (nodes.length > 0) {
-        await cas.putManyVerified(nodes)
-        // Plain bytes, as a builtin's expected size counts them
-        progress?.onBytes?.(nodes.reduce((n, node) => n + node.bytes.byteLength, 0))
-      }
+      await keep(nodes)
       stored()
-      fetched += nodes.length
-      if (progress?.links !== false) for (const n of nodes) {
-        const links = trustedCasNodeLinks(n.bytes)
-        if (links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(n.hash)
-        for (const link of links) if (!seen.has(link)) want.push(link)
-      }
       // An answer stops at its byte budget: ask again for the rest (except unavailable hashes in best-effort mode)
       for (const h of todo) if (!answered.has(h) && !missing.has(h)) { seen.delete(h); want.push(h) }
     }
