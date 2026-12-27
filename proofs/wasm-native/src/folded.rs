@@ -641,4 +641,12 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:?}");
     }
+
+    /// The circuits of a run's shards and of its modules are made without a run.
+    #[test]
+    fn a_size_is_set_up_without_a_run() {
+        let start = std::time::Instant::now();
+        let with = SetUp::unlisted(What::Process, 0, &mut Layers::new()).unwrap();
+        println!("{:?} {:?}", start.elapsed(), with.last.checker().form.tables);
+    }
 }

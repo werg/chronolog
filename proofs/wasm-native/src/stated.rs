@@ -753,7 +753,10 @@ impl Apart {
         let each = tables_of(&outline);
         let arrays = (0..each.len()).flat_map(|n| [n; 2]).collect();
         let pair = Pair::new(with_rows(&sizes, &[]), shards, (each.into_iter().flatten().collect(), arrays), log_inverse_rate)?;
-        Ok(Self { class, shards, modules, log_inverse_rate, outline, pair, own: all[0].root(log_inverse_rate) })
+        // Without a run nothing is in any place. A run brings the roots of its own modules, and so does the check of its proof
+        let own = all[0].root(log_inverse_rate);
+        let pair = pair.with_roots([own].into_iter().chain(modules.iter().map(|rows| empty_root(*rows).root)).collect());
+        Ok(Self { class, shards, modules, log_inverse_rate, outline, pair, own })
     }
 
     /// `program`: with its modules in the places of these tables.
