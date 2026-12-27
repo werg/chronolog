@@ -55,6 +55,16 @@ const table = (st: Awaited<ReturnType<typeof scenarioStore>>, proof: WasiProcess
 })
 
 describe('Wasm-native process proofs (wasm-native/v1)', () => {
+  // The first one here: a device keeps the roots that it made
+  it('need the program once: whoever made its root has what a check goes by', async () => {
+    const run = await runScenario(asked('private-balance')), bare = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const lone = await putWasiProcessProof(bare, { profile: 'wasm-native/v1', engine: 'program', image: module(run), receipt: fixture('private-balance-public').receipt, run })
+    await expect(verifyWasiProcessProof(bare, lone)).rejects.toThrow('MISSING_DEPENDENCY')
+    const { cas, proof } = await certified('private-balance-public', run)
+    await verifyWasiProcessProof(cas, proof)
+    await verifyWasiProcessProof(bare, lone)
+  }, 120_000)
+
   for (const name of ['private-balance', 'private-notes']) {
     it(`of ${name} are the answer to a derivation, for a device that was told nothing`, async () => {
       const st = await scenarioStore(asked(name)), run = await runScenario(asked(name))
@@ -190,13 +200,9 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     // As another prover's, and as another engine's
     await refuse({ engine: 'reference' }, 'WASI_PROCESS_PROOF_FORMAT')
     await refuse({ engine: 'jet' }, 'WASI_PROCESS_PROOF_FORMAT')
-    // As RISC Zero's it is none
-    await refuse({ profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, verifierRef: RECEIPT_VERIFIER_CAS_REF }, 'WASI_PROCESS_PROOF_INVALID')
+    // As RISC Zero's it is larger than any
+    await refuse({ profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, verifierRef: RECEIPT_VERIFIER_CAS_REF }, 'PROOF_DAG_INVALID')
     await expect(verifyWasiProcessProof(cas, { ...proof, by: WASI_PROCESS_REFERENCE_IMAGE_ID })).rejects.toThrow('WASI_PROCESS_REFERENCE_MISMATCH')
-    // Without the program there is nothing to check a proof against
-    const bare = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const lone = await putWasiProcessProof(bare, { profile: 'wasm-native/v1', engine: 'program', image: module(run), receipt: fixture('private-balance-public').receipt, run })
-    await expect(verifyWasiProcessProof(bare, lone)).rejects.toThrow('MISSING_DEPENDENCY')
     // A bundle has all that a check needs
     expect(Object.keys((await wasiProcessProofBundle(cas, proof)).blobs).sort()).toEqual([proof.proof.receiptRef, proof.runRef, run.module].sort())
   }, 120_000)
