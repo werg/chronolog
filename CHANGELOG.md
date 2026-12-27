@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: `outboxCourier` is only on or off.** Its `minJitterMs`, `maxJitterMs` and `ack`, and the type `OutboxCourierOptions`, are gone. `drainOutbox({ ack: false })` stays.
 - **Breaking: gone, since nobody used them:** the service's `batchWindowMs`, `forwardSessionEvents` (use `createSessionEffects`), `app.createEffectSupervisor`, `framePeerStream`, `frameLivePeerStream`, `ProllyMemoryTree`, and of a session `releaseSnapshot`, `pinnedSnapshotCount` and a snapshot's `pinId`: a snapshot is held by whoever has it.
 - **A client of an owner's session may ask `queryFinal` and `leftOut` without being an administrator**, and has `branchPolicies` and `setBranchPolicy`. Its `removeDevice` and `removePerson` answer what the session's do (`Removed`).
 - **Breaking: the device store from before page logs is gone:** `openApplicationDevice`, `openBrowserDevice`, `openNativeDevice`, `openDisposableNativeDevice`, `exportDeviceCheckpoint`, `restoreDeviceCheckpoint`. A page log takes its `identity` and `store` from whoever opens it. A browser profile has two databases, its records and its pictures.

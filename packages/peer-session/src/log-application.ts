@@ -45,7 +45,7 @@ import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import type { SqlJoinCache, SqlJoinCacheStats, SqlJoinResult, SqlJoinSources } from './sql-join.js'
 import type { OutboxAckResult, OutboxCourierResult } from './outbox-courier.js'
-import { hasPendingOutbox, type OutboxCourierOptions } from './outbox-pending.js'
+import { hasPendingOutbox } from './outbox-pending.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import type { DeviceActsDesk } from './device-acts.js'
 import { takenOver, type ConfirmNeeds, type TakenOver } from './device-confirm.js'
@@ -1055,7 +1055,6 @@ const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferInitialSync', 'lockboxes', 'hosts', 'outboxCourier',
 ])
-const OUTBOX_COURIER_OPTIONS = optionKeys<OutboxCourierOptions>()(['minJitterMs', 'maxJitterMs', 'ack'])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
   'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
@@ -1072,9 +1071,6 @@ function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): vo
   assertKnownOptions(options.peers, PEERS_OPTIONS, `${where} peers`)
   assertKnownOptions(options.peers?.retry, PEERS_RETRY_OPTIONS, `${where} peers.retry`)
   assertKnownOptions(options.presence, PRESENCE_OPTIONS, `${where} presence`)
-  if (typeof options.outboxCourier === 'object' && options.outboxCourier !== null) {
-    assertKnownOptions(options.outboxCourier, OUTBOX_COURIER_OPTIONS, `${where} outboxCourier`)
-  }
 }
 
 export interface OpenLogApplicationOptions {
@@ -1203,7 +1199,7 @@ export interface OpenLogApplicationOptions {
    * (zero idle cost when no domain has open `out` rows). Pass `false` to drive delivery/GC manually via
    * `deliverOutbox()` / `ackOutbox()`.
    */
-  readonly outboxCourier?: boolean | OutboxCourierOptions
+  readonly outboxCourier?: boolean
 }
 
 const commandIdsOf = (entry: LogEntry): string[] => (entry.takes?.entry ?? entry).commands.map((_, i) => commandIdOf(entry, i))
@@ -1558,7 +1554,7 @@ export class LogApplicationSession {
   #newReader = false
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
-  readonly #outboxCourier: OutboxCourierOptions | null
+  readonly #outboxCourier: boolean
   #outboxRunning = false
   #lastOutboxError: string | null = null
   /** Made with the first join. */
@@ -1773,7 +1769,7 @@ export class LogApplicationSession {
     this.#firstQueries = options.firstQueries ?? []
     this.#checkpointQuietMs = Math.max(0, options.checkpoints?.quietMs ?? DEFAULT_CHECKPOINT_QUIET_MS)
     this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
-    this.#outboxCourier = options.outboxCourier === false ? null : (typeof options.outboxCourier === 'object' ? options.outboxCourier : {})
+    this.#outboxCourier = options.outboxCourier !== false
     this.#store = options.store
     this.#clock = options.now ?? Date.now
     this.#own = new OwnWrites({
@@ -4057,7 +4053,7 @@ export class LogApplicationSession {
         const ack = await this.ackOutbox()
         acked += ack.acked
       }
-      const plan = hasPendingOutbox(this, { ack: wantAck })
+      const plan = hasPendingOutbox(this)
       const remainingOpen = wantAck
         ? this.session.domains.some(d => (this.session.settledEngine(d.domain)?.outboxRows().size ?? 0) > 0)
         : false
@@ -5572,7 +5568,7 @@ export class LogApplicationSession {
 
   get status(): LogApplicationStatus {
     const missingKeys = this.#missingKeys()
-    const outboxPlan = this.#closed ? null : hasPendingOutbox(this, this.#outboxCourier ?? undefined)
+    const outboxPlan = this.#closed ? null : hasPendingOutbox(this)
     return {
       phase: this.#closed ? 'closed' : 'ready',
       database: 'ready',
@@ -6780,34 +6776,32 @@ export class LogApplicationSession {
     // Last: who lost a right is never kept waiting by a release that can't be fetched
     for (const there of this.#beside.keys()) {
       await this.#hearReleases(there)
-      if (!this.#closed && !there.#closed && this.#outboxCourier !== null) {
+      if (!this.#closed && !there.#closed && this.#outboxCourier) {
         const { ackCrossLogOutbox, deliverCrossLogOutbox } = await import('./outbox-courier.js')
         const res = await deliverCrossLogOutbox(there, this).catch(() => ({ delivered: 0, batches: 0 }))
         if (res.delivered > 0) this.#hearSoon()
-        if (this.#outboxCourier.ack !== false) {
-          await ackCrossLogOutbox(there, this).catch(() => ({ acked: 0 }))
-        }
+        await ackCrossLogOutbox(there, this).catch(() => ({ acked: 0 }))
       }
     }
   }
 
   /** Schedule stampede-free intra-log outbox delivery & lazy GC ack (0 work when `out` is empty). */
   #scheduleOutbox(): void {
-    if (this.#closed || this.#outboxCourier === null || this.#outboxRunning) return
-    const plan = hasPendingOutbox(this, this.#outboxCourier)
+    if (this.#closed || !this.#outboxCourier || this.#outboxRunning) return
+    const plan = hasPendingOutbox(this)
     if (!plan.ownDue && plan.otherDelayMs === null && !plan.ackDue) return
     this.#due.in('outbox', plan.ownDue ? 0 : (plan.otherDelayMs ?? 150), () => { void this.#runOutboxPass() })
   }
 
   async #runOutboxPass(): Promise<void> {
-    if (this.#closed || this.#outboxCourier === null || this.#outboxRunning) return
+    if (this.#closed || !this.#outboxCourier || this.#outboxRunning) return
     this.#outboxRunning = true
     const prevErr = this.#lastOutboxError
     try {
-      const plan = hasPendingOutbox(this, this.#outboxCourier)
+      const plan = hasPendingOutbox(this)
       if (plan.ownDue) await this.deliverOutbox({ onlyOwn: true })
       else if (plan.otherDelayMs !== null) await this.deliverOutbox()
-      if (plan.ackDue && this.#outboxCourier.ack !== false) await this.ackOutbox()
+      if (plan.ackDue) await this.ackOutbox()
       this.#lastOutboxError = null
     } catch (err) {
       this.#lastOutboxError = err instanceof Error ? err.message : String(err)
