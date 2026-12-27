@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.11.0] - 2026-12-27
+
+### Outer shell
+
 - **A program that is started again is there at once, for everybody.** The first step of a resident process is [asked for without the time and the id](docs/WASI_PROCESSES.md#a-start-that-everybody-shares), so that
   equal starts are one run, on one device and between devices. A program that looks at either while it starts runs again with the real ones.
 - **Breaking: the steps of a process take `elapsedMs`**, the time since it started, for its monotonic clock and its waits. A step from a checkpoint without it
