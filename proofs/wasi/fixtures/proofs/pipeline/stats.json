@@ -1,11 +1,11 @@
 {
   "engine": "reference",
-  "imageId": "5e866c547738b407164b227024e92e04a982791df6aa82f9f5086b4f4bb1749a",
-  "pagingCycles": 1563436,
-  "proveMs": 2434944,
-  "receiptBytes": 224586,
+  "imageId": "44801d22182af813f47c400adf57de8a595f34bf93af7d03bd4b0a7507536a8d",
+  "pagingCycles": 1522704,
+  "proveMs": 2303485,
+  "receiptBytes": 223290,
   "segmentPo2": 19,
   "segments": 9,
   "totalCycles": 4718592,
-  "userCycles": 2793776
+  "userCycles": 2783222
 }

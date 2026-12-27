@@ -11,8 +11,8 @@
 //! - Pre-deserialization discriminant check (`[1, 0, 0, 0]` = `SP1Proof::Compressed` only; rejects
 //!   `Core`, `Plonk`, and `Groth16` before Serde runs).
 //! - Bounded `bincode::DefaultOptions::new().with_fixint_encoding().with_limit(...).reject_trailing_bytes()`.
-//! - Enforces `chronolog-wasi-process-run/v3` or `chronolog-wasi-process-batch/v1` journal prefix
-//!   and non-zero 32-byte `vk` hash.
+//! - Takes only the journals of Chronolog's guests: a run's 32-byte name, or a batch, chain, quantum step or
+//!   compilation by how it begins; and only a 32-byte `vk` hash that isn't zero.
 
 use bincode::Options;
 use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
@@ -29,7 +29,6 @@ getrandom::register_custom_getrandom!(no_rng);
 pub const MAX_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_JOURNAL_BYTES: usize = 32 * 1024;
 pub const COMPRESSED_RECEIPT_MAGIC: &[u8; 4] = b"CGZ1";
-const RUN_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-run/v3\",";
 const BATCH_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-batch/v1\",";
 const QUANTUM_STEP_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-quantum-step/v1\",";
 const COMPILE_FORMAT_MARKER: &[u8] = b",\"format\":\"chronolog-wasi-sp1-compile/v1\",";
@@ -39,8 +38,9 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// A run's journal is its name (`rust/core/run-statement`); of the others the beginning says what they are.
 fn allowed_journal(journal: &[u8]) -> bool {
-    journal.starts_with(RUN_JOURNAL_PREFIX)
+    journal.len() == 32
         || journal.starts_with(BATCH_JOURNAL_PREFIX)
         || journal.starts_with(QUANTUM_STEP_PREFIX)
         || (journal.starts_with(b"{\"baseHost\":\"sha256:") && contains_subslice(journal, COMPILE_FORMAT_MARKER))
@@ -264,11 +264,14 @@ mod tests {
     fn verifies_real_fixture_raw_and_cgz1_and_refuses_tampered() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/proofs-sp1/notes");
-        let raw = std::fs::read(dir.join("receipt.bin")).expect("notes receipt.bin");
-        let journal = std::fs::read(dir.join("journal.json")).expect("notes journal.json");
+        // The fixture is kept compressed
+        let kept = std::fs::read(dir.join("receipt.bin")).expect("notes receipt.bin");
+        let raw = inflate_cgz1(&kept).expect("a CGZ1 receipt");
+        let journal = std::fs::read(dir.join("journal.bin")).expect("notes journal.bin");
         let vk_vec = std::fs::read(dir.join("vk.bin")).expect("notes vk.bin");
         let vk: [u8; 32] = vk_vec.try_into().unwrap();
 
+        assert!(verify_image(&kept, &journal, &vk));
         assert!(verify_image(&raw, &journal, &vk));
 
         let cgz = cgz1_compress(&raw);

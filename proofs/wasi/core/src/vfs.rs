@@ -377,6 +377,8 @@ pub struct Vfs {
     pub nix_nodes: BTreeMap<String, OverlayNode>,
     pub read_entries: BTreeMap<String, Option<String>>,
     pub read_dirs: BTreeMap<String, String>,
+    /// Whether a drive was there, where the run went by that alone: it moved a directory in `/mnt`. No path shows it.
+    pub read_mounted: Option<bool>,
     read_mnt: BTreeSet<String>,
     times: BTreeMap<String, u64>,
     modes: BTreeMap<String, i64>,
@@ -438,6 +440,7 @@ impl Vfs {
             nix_nodes: BTreeMap::new(),
             read_entries: BTreeMap::new(),
             read_dirs: BTreeMap::new(),
+            read_mounted: None,
             read_mnt: BTreeSet::new(),
             times: BTreeMap::new(),
             modes: BTreeMap::new(),
@@ -1213,6 +1216,9 @@ impl Vfs {
         }
         let dst = self.stat(to_raw)?;
         if st.kind == NodeKind::Dir {
+            if from_ns == Ns::Mnt {
+                self.read_mounted = Some(self.drive.mounted);
+            }
             if from_ns == Ns::Mnt && !self.drive.mounted {
                 return Ok(ERRNO_NOSYS);
             }

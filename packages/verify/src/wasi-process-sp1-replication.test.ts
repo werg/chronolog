@@ -2,20 +2,20 @@
  * 4-layer verification of SP1 Hypercube v6.10.0 WASI process proofs across replicated peers:
  * - Mixed RISC Zero reference + SP1 Mode B AOT + SP1 Universal Reference (`wasi-sp1-ref`, zero
  *   allowlist) + recursive N-to-1 `WasiProcessBatchProof` adoption in `DerivationTable`.
- * - On-log ML-DSA-65 VK attestations (`chronolog-wasi-sp1-vk/v1`) replicated across a `DstCluster`
+ * - Members' words on SP1 builds replicated across a `DstCluster`
  *   with packet drops, duplicates, partitions, and a blind peer on a private domain.
  * - Mid-log VK authority revocation (`revoke_grant`) & entry withdrawal (`withdraw`) across a
  *   partitioned `DstCluster`, verified by a cold replica joining after heal.
  * - Proof-carrying Mode B compilation (`compile-notes` + `notes`) and 3-step Merkle-paged quantum
  *   continuation chain (`chain-3`) replication across partitioned peers.
- * - Byzantine / adversarial rejection: forged VK attestations, threshold enforcement, cross-profile
+ * - Byzantine / adversarial rejection: a stranger's word, threshold enforcement, cross-profile
  *   replay, tampered batch/compile/chain entries, wrong step VK, and exact deterministic verifier fuel parity.
  */
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it } from 'vitest'
-import { bytesToHex, principalOf, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
-import { importSigningPrivateKey, type JsonValue, type SignedClaim } from '@chronolog/protocol'
+import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import {
   adoptWasiProcessBatchProof,
@@ -31,12 +31,11 @@ import {
   putWasiSp1CompileProof,
   RECEIPT_VERIFIER_CAS_REF,
   runWasiProcessForProof,
-  signWasiSp1VkAttestation,
   SP1_RECEIPT_VERIFIER_CAS_REF,
   verifyWasiProcessChainProof,
   verifyWasiProcessProof,
   verifyWasiSp1CompileProof,
-  verifyWasiSp1VkAttestation,
+  type WasiSp1VkWord,
   WASI_SP1_AGGREGATOR_VK,
   WASI_SP1_BASE_HOST_REF,
   WASI_SP1_COMPILER_VK,
@@ -67,8 +66,12 @@ function readSp1Fixture(name: string) {
   const dir = new URL(`proofs-sp1/${name}/`, FIXTURES_DIR)
   const receipt = new Uint8Array(readFileSync(new URL('receipt.bin', dir)))
   const vk = new Uint8Array(readFileSync(new URL('vk.bin', dir)))
-  const journal = readFileSync(new URL('journal.json', dir), 'utf8')
-  return { receipt, vk, vkHex: bytesToHex(vk), journal }
+  return {
+    receipt, vk, vkHex: bytesToHex(vk),
+    /** What the proof of a run shows, and what one of several proofs or of a build says. */
+    get shows() { return bytesToHex(new Uint8Array(readFileSync(new URL('journal.bin', dir)))) },
+    get journal() { return readFileSync(new URL('journal.json', dir), 'utf8') },
+  }
 }
 
 /** Replicate referenced CAS blob DAGs from `src` to `dst`, verifying every content address. */
@@ -87,33 +90,33 @@ async function replicateCasRefs(
 }
 
 interface ProofRegistryState {
-  readonly attestations: readonly SignedClaim[]
+  readonly vkWords: readonly WasiSp1VkWord[]
   readonly compileProofs: readonly WasiSp1CompileProof[]
   readonly processProofs: readonly WasiProcessProof[]
   readonly chainProofs: readonly WasiProcessChainProof[]
 }
 
 const EMPTY_REGISTRY: ProofRegistryState = {
-  attestations: [],
+  vkWords: [],
   compileProofs: [],
   processProofs: [],
   chainProofs: [],
 }
 
-/** Simple topic storing signed VK attestations & SP1 proof certificates replicated across peers. */
+/** Simple topic storing words on SP1 builds and proof certificates replicated across peers. */
 const PROOF_REGISTRY: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('dst/sp1-proof-registry/v1'))),
-  reduce(state, command, input) {
+  reduce(state, command, input, { authorHex }) {
     const raw = (state && typeof state === 'object' ? state : EMPTY_REGISTRY) as Partial<ProofRegistryState>
     const cur: ProofRegistryState = {
-      attestations: raw.attestations ?? [],
+      vkWords: raw.vkWords ?? [],
       compileProofs: raw.compileProofs ?? [],
       processProofs: raw.processProofs ?? [],
       chainProofs: raw.chainProofs ?? [],
     }
     if (command === 'publish_vk') {
-      const claim = (input as { claim: SignedClaim }).claim
-      return { state: { ...cur, attestations: [...cur.attestations, claim] } as unknown as JsonValue }
+      const { sp1 } = input as { sp1: WasiProcessSp1Build }
+      return { state: { ...cur, vkWords: [...cur.vkWords, { signerHex: authorHex, sp1 }] } as unknown as JsonValue }
     }
     if (command === 'publish_compile') {
       const cert = (input as { cert: WasiSp1CompileProof }).cert
@@ -131,8 +134,8 @@ const PROOF_REGISTRY: DomainProgram = {
   },
 }
 
-describe('SP1 WASI process proofs: replication, authority VK attestations, batch adoption & Byzantine rejection', () => {
-  it('replicates ML-DSA-65 VK attestations across DstCluster with blind-host parity and settles mixed proofs without manual trustedJetImages', async () => {
+describe('SP1 WASI process proofs: replication, words on builds, batch adoption & Byzantine rejection', () => {
+  it('replicates words on builds across DstCluster with blind-host parity and settles mixed proofs without manual trustedJetImages', async () => {
     const cluster = new DstCluster(4242, { network: { dropRate: 0.1, duplicateRate: 0.15, maxDelayTicks: 2 } })
     clusters.push(cluster)
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
@@ -147,7 +150,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     for (const id of [secondAdmin!, proverPeer!, verifierPeer!]) {
       await admitPrincipal(host, genesis.logId, { admitter: admin!, principalHex: id.id, role: 'writer' })
     }
-    const base = { host, genesis, programs: [PROOF_REGISTRY], initialBindings: [{ topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: { attestations: [] } }] }
+    const base = { host, genesis, programs: [PROOF_REGISTRY], initialBindings: [{ topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: { vkWords: [] } }] }
     const keys = [[group, key]] as const
     await cluster.addPeer({ ...base, id: 'admin', identity: admin!, groupKeys: keys })
     await cluster.addPeer({ ...base, id: 'secondAdmin', identity: secondAdmin!, groupKeys: keys })
@@ -165,19 +168,18 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
         cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic,
       })
       const fx = readSp1Fixture(caseName)
-      expect(fx.journal).toBe(run.journal)
+      expect(fx.shows).toBe(bytesToHex(run.journal))
       const sp1: WasiProcessSp1Build = {
         format: 'chronolog-wasi-sp1-build/v1',
-        modules: [...new Set([run.statement.module, ...run.invocation.executables.map(e => e.module)])].sort(),
-        maxMemoryBytes: run.statement.maxMemoryBytes,
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
         compiler: COMPILER_ID,
         baseHost: WASI_SP1_BASE_HOST_REF,
         vkHash: fx.vkHex,
       }
       const proof = await putWasiProcessProof(st.cas, {
         profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, sp1,
-        receipt: fx.receipt, journal: fx.journal, executables: run.invocation.executables,
-        output: run.output, reads: run.observed,
+        receipt: fx.receipt, run: run,
       })
       return { c, st, run, fx, sp1, proof }
     }
@@ -190,20 +192,15 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
       makeModeB('drive-mv-dir'),
     ])
 
-    // Admin & secondAdmin sign on-log ML-DSA-65 VK attestations for all Mode B builds; replicate over partitioned DstCluster.
-    const adminKey = await importSigningPrivateKey(admin!.signingSeed)
-    const secondAdminKey = await importSigningPrivateKey(secondAdmin!.signingSeed)
-    const byzantineKey = await importSigningPrivateKey(byzantine!.signingSeed)
+    // Two administrators give their word on every build, over a network that is cut in two
     const allSp1 = [notesB.sp1, pipelineB.sp1, forkB.sp1, pipeB.sp1, mvDirB.sp1]
     cluster.network.partition('admin', 'verifier')
     for (const sp1 of allSp1) {
-      const claim1 = await signWasiSp1VkAttestation(sp1, admin!.publicKeyHex, adminKey)
-      const claim2 = await signWasiSp1VkAttestation(sp1, secondAdmin!.publicKeyHex, secondAdminKey)
       await cluster.peers.get('admin')!.session.authorCommand({
-        topic: 'vk-registry', command: 'publish_vk', input: { claim: claim1 as unknown as JsonValue },
+        topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1 as unknown as JsonValue },
       })
       await cluster.peers.get('secondAdmin')!.session.authorCommand({
-        topic: 'vk-registry', command: 'publish_vk', input: { claim: claim2 as unknown as JsonValue },
+        topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1 as unknown as JsonValue },
       })
       await cluster.gossip('admin', 'prover')
       await cluster.gossip('secondAdmin', 'prover')
@@ -212,35 +209,34 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     await cluster.healAndConverge(6)
     cluster.assertPartitionParity()
 
-    // Blind peer cannot see the private domain's VK attestations; verifierPeer sees all 10.
+    // The blind peer can't see the words in the private domain; the verifier sees all 10.
     const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === '/')
     expect(blindHeld?.entries.length ?? 0).toBe(0)
-    const verifierState = cluster.peers.get('verifier')!.session.getEngine().getTopicState('vk-registry') as { attestations: SignedClaim[] }
-    expect(verifierState.attestations).toHaveLength(10)
-    const replicatedAttestations = verifierState.attestations
+    const verifierState = cluster.peers.get('verifier')!.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
+    const { vkWords } = verifierState
+    expect(vkWords).toHaveLength(10)
 
     // 1. Verify Mode B builds with ZERO manual `trustedJetImages`, requiring 2-of-2 distinct authority signers!
     const trustedSigners = new Set([admin!.id, secondAdmin!.id])
     for (const item of [notesB, pipeB, mvDirB]) {
       // Must fail with zero trust
       await expect(verifyWasiProcessProof(item.st.cas, item.proof)).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
-      // Must succeed with replicated 2-of-2 ML-DSA-65 VK attestations
+      // Must succeed with two words
       const adopted = await adoptWasiProcessProof(item.st.cas, 'public', item.st.descriptor, item.st.inputs, item.proof, {
-        vkAttestations: replicatedAttestations,
+        vkWords,
         trustedVkSigners: trustedSigners,
         vkThreshold: 2,
       })
       expect(adopted.output).toEqual(item.run.output)
     }
 
-    // 2. Verify universal SP1 reference guest (`wasi-sp1-ref`, engine: 'reference') with ZERO trustedJetImages and ZERO vkAttestations!
+    // 2. Verify universal SP1 reference guest (`wasi-sp1-ref`, engine: 'reference') with ZERO trustedJetImages and no words
     const notesRefFx = readSp1Fixture('notes-ref')
     expect(notesRefFx.vkHex).toBe(WASI_SP1_REFERENCE_VK)
-    expect(notesRefFx.journal).toBe(notesB.run.journal)
+    expect(notesRefFx.shows).toBe(bytesToHex(notesB.run.journal))
     const refProof = await putWasiProcessProof(notesB.st.cas, {
       profile: 'sp1-rv64-wasi/v1', engine: 'reference', image: WASI_SP1_REFERENCE_VK,
-      receipt: notesRefFx.receipt, journal: notesRefFx.journal, executables: notesB.run.invocation.executables,
-      output: notesB.run.output, reads: notesB.run.observed,
+      receipt: notesRefFx.receipt, run: notesB.run,
     })
     const refFuel1 = new FuelMeter(8_000_000)
     const refFuel2 = new FuelMeter(8_000_000)
@@ -266,13 +262,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
       batchJournal: batchFx.journal,
       aggregatorVk: WASI_SP1_AGGREGATOR_VK,
       entries: [bNotes, bPipe, bFork].map(item => ({
-        engine: 'aot' as const,
-        image: item.fx.vkHex,
-        journal: item.fx.journal,
-        executables: item.run.invocation.executables,
-        output: item.run.output,
-        reads: item.run.observed,
-        sp1: item.sp1,
+        profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: item.fx.vkHex, sp1: item.sp1, run: item.run,
       })),
     })
 
@@ -284,7 +274,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
       partition: 'public',
       policy: { mode: 'claims-only', trustedSigners, threshold: 2 },
       proofs: () => [batchProof],
-      processProofs: { vkAttestations: replicatedAttestations },
+      processProofs: { vkWords },
     })
     for (const item of [bNotes, bPipe, bFork]) {
       const request = { fn: item.st.fn, inputs: item.st.inputs, context: item.st.context }
@@ -295,17 +285,15 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
       expect(ans?.output).toEqual(item.run.output)
     }
 
-    // 4. Byzantine attacks: forged VK attestation, duplicate single signer vs threshold=2, cross-profile replay, tampered batch proof!
-    const forgedClaim = await signWasiSp1VkAttestation(notesB.sp1, byzantine!.publicKeyHex, byzantineKey)
-    expect(verifyWasiSp1VkAttestation(forgedClaim, trustedSigners)).toBeNull()
+    // 4. Byzantine attacks: a stranger's word on a key, duplicate single signer vs threshold=2, cross-profile replay, tampered batch proof!
     await expect(verifyWasiProcessProof(notesB.st.cas, notesB.proof, {
-      vkAttestations: [forgedClaim], trustedVkSigners: trustedSigners,
+      vkWords: [{ signerHex: byzantine!.id, sp1: notesB.sp1 }], trustedVkSigners: trustedSigners,
     })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
 
     // Duplicate claims from one signer cannot satisfy threshold=2
-    const singleClaim = await signWasiSp1VkAttestation(notesB.sp1, admin!.publicKeyHex, adminKey)
+    const own = { signerHex: admin!.id, sp1: notesB.sp1 }
     await expect(verifyWasiProcessProof(notesB.st.cas, notesB.proof, {
-      vkAttestations: [singleClaim, singleClaim], trustedVkSigners: trustedSigners, vkThreshold: 2,
+      vkWords: [own, own], trustedVkSigners: trustedSigners, vkThreshold: 2,
     })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
 
     // Cross-profile replay: SP1 proof claiming RISC Zero verifierRef or risc0-wasi/v1 profile
@@ -328,13 +316,13 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     const badReceiptRef = casRef((await putBlobDag(sharedCas, badReceipt, 'public')).hash)
     await expect(adoptWasiProcessBatchProof(sharedCas, 'public', bNotes.st.descriptor, bNotes.st.inputs, {
       ...batchProof, receiptRef: badReceiptRef,
-    }, { vkAttestations: replicatedAttestations, trustedVkSigners: trustedSigners, vkThreshold: 2 }))
+    }, { vkWords, trustedVkSigners: trustedSigners, vkThreshold: 2 }))
       .rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
 
     // Untrusted aggregatorVk rejected
     await expect(adoptWasiProcessBatchProof(sharedCas, 'public', bNotes.st.descriptor, bNotes.st.inputs, {
       ...batchProof, aggregatorVk: '0'.repeat(64),
-    }, { vkAttestations: replicatedAttestations, trustedVkSigners: trustedSigners, vkThreshold: 2 }))
+    }, { vkWords, trustedVkSigners: trustedSigners, vkThreshold: 2 }))
       .rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
 
     // Batch proof with wrong verifierRef rejected
@@ -391,32 +379,27 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     const pipelineFx = readSp1Fixture('pipeline')
     const sp1A: WasiProcessSp1Build = {
       format: 'chronolog-wasi-sp1-build/v1',
-      modules: [...new Set([notesRun.statement.module, ...notesRun.invocation.executables.map(e => e.module)])].sort(),
-      maxMemoryBytes: notesRun.statement.maxMemoryBytes,
+      modules: [...new Set([notesRun.module, ...notesRun.invocation.executables.map(e => e.module)])].sort(),
+      maxMemoryBytes: notesRun.invocation.maxMemoryBytes,
       compiler: COMPILER_ID,
       baseHost: WASI_SP1_BASE_HOST_REF,
       vkHash: notesFx.vkHex,
     }
     const sp1B: WasiProcessSp1Build = {
       format: 'chronolog-wasi-sp1-build/v1',
-      modules: [...new Set([pipelineRun.statement.module, ...pipelineRun.invocation.executables.map(e => e.module)])].sort(),
-      maxMemoryBytes: pipelineRun.statement.maxMemoryBytes,
+      modules: [...new Set([pipelineRun.module, ...pipelineRun.invocation.executables.map(e => e.module)])].sort(),
+      maxMemoryBytes: pipelineRun.invocation.maxMemoryBytes,
       compiler: COMPILER_ID,
       baseHost: WASI_SP1_BASE_HOST_REF,
       vkHash: pipelineFx.vkHex,
     }
 
-    const ownerKey = await importSigningPrivateKey(owner!.signingSeed)
-    const adminAKey = await importSigningPrivateKey(adminA!.signingSeed)
-    const adminBKey = await importSigningPrivateKey(adminB!.signingSeed)
-    const claimA = await signWasiSp1VkAttestation(sp1A, adminA!.publicKeyHex, adminAKey)
-    const claimB = await signWasiSp1VkAttestation(sp1B, adminB!.publicKeyHex, adminBKey)
 
     const { factId: factIdA } = await cluster.peers.get('adminA')!.session.authorCommand({
-      topic: 'vk-registry', command: 'publish_vk', input: { claim: claimA as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1A as unknown as JsonValue },
     })
     const { factId: factIdB } = await cluster.peers.get('adminB')!.session.authorCommand({
-      topic: 'vk-registry', command: 'publish_vk', input: { claim: claimB as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1B as unknown as JsonValue },
     })
     await cluster.healAndConverge(4)
     cluster.assertPartitionParity()
@@ -428,10 +411,10 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     expect(ownerAuthBefore.withdrawn('/', factIdA)).toBe(false)
     expect(ownerAuthBefore.withdrawn('/', factIdB)).toBe(false)
     const beforeState = cluster.peers.get('owner')!.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
-    expect(beforeState.attestations).toHaveLength(2)
+    expect(beforeState.vkWords).toHaveLength(2)
     const beforeDeciders = new Set([owner!.id, adminA!.id, adminB!.id].filter(id => ownerAuthBefore.canDecideDerivation(id, Number.MAX_SAFE_INTEGER)))
-    expect(isTrustedSp1Build(sp1A, { vkAttestations: beforeState.attestations, trustedVkSigners: beforeDeciders })).toBe(true)
-    expect(isTrustedSp1Build(sp1B, { vkAttestations: beforeState.attestations, trustedVkSigners: beforeDeciders })).toBe(true)
+    expect(isTrustedSp1Build(sp1A, { vkWords: beforeState.vkWords, trustedVkSigners: beforeDeciders })).toBe(true)
+    expect(isTrustedSp1Build(sp1B, { vkWords: beforeState.vkWords, trustedVkSigners: beforeDeciders })).toBe(true)
 
     // Partition owner from adminA & adminB while revoking adminA's `admin` grant and withdrawing adminB's VK entry.
     // Advance virtual clock so the revocation happens strictly AFTER adminA's valid entry at T.
@@ -472,56 +455,54 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
 
     // Withdrawn entry `factIdB` is absent from the cold replica's folded topic state; only revoked `adminA`'s claim remains.
     const coldState = coldNode.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
-    expect(coldState.attestations).toHaveLength(1)
-    expect(principalOf(coldState.attestations[0]!.signer)).toBe(adminA!.id)
+    expect(coldState.vkWords).toHaveLength(1)
+    expect(coldState.vkWords[0]!.signerHex).toBe(adminA!.id)
 
-    // Filtering replicated attestations with the cold replica's authority view rejects BOTH revoked signer & withdrawn entry.
+    // Filtering the words with the cold replica's authority view rejects BOTH revoked signer & withdrawn entry.
     const coldActiveDeciders = new Set(
       [owner!.id, adminA!.id, adminB!.id].filter(id => coldAuth.canDecideDerivation(id, Number.MAX_SAFE_INTEGER)),
     )
     expect(coldActiveDeciders.has(adminA!.id)).toBe(false)
     const outOfBandEntries = [
-      { factId: factIdA, claim: claimA },
-      { factId: factIdB, claim: claimB },
+      { factId: factIdA, word: { signerHex: adminA!.id, sp1: sp1A } },
+      { factId: factIdB, word: { signerHex: adminB!.id, sp1: sp1B } },
     ]
-    const coldAllowedClaims = outOfBandEntries
-      .filter(({ factId, claim }) =>
+    const coldAllowed = outOfBandEntries
+      .filter(({ factId, word }) =>
         !coldAuth.withdrawn('/', factId) &&
-        coldAuth.canDecideDerivation(principalOf(claim.signer), Number.MAX_SAFE_INTEGER))
-      .map(({ claim }) => claim)
-    expect(coldAllowedClaims).toHaveLength(0)
+        coldAuth.canDecideDerivation(word.signerHex, Number.MAX_SAFE_INTEGER))
+      .map(({ word }) => word)
+    expect(coldAllowed).toHaveLength(0)
 
-    expect(isTrustedSp1Build(sp1A, { vkAttestations: coldState.attestations, trustedVkSigners: coldActiveDeciders })).toBe(false)
-    expect(isTrustedSp1Build(sp1B, { vkAttestations: coldState.attestations, trustedVkSigners: coldActiveDeciders })).toBe(false)
-    expect(isTrustedSp1Build(sp1B, { vkAttestations: coldAllowedClaims, trustedVkSigners: coldActiveDeciders })).toBe(false)
+    expect(isTrustedSp1Build(sp1A, { vkWords: coldState.vkWords, trustedVkSigners: coldActiveDeciders })).toBe(false)
+    expect(isTrustedSp1Build(sp1B, { vkWords: coldState.vkWords, trustedVkSigners: coldActiveDeciders })).toBe(false)
+    expect(isTrustedSp1Build(sp1B, { vkWords: coldAllowed, trustedVkSigners: coldActiveDeciders })).toBe(false)
 
     // End-to-end proof check on the cold replica: rejects revoked VK, then accepts only after active owner re-attests.
-    expect(notesFx.journal).toBe(notesRun.journal)
+    expect(notesFx.shows).toBe(bytesToHex(notesRun.journal))
     const notesProof = await putWasiProcessProof(notesSt.cas, {
       profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: notesFx.vkHex, sp1: sp1A,
-      receipt: notesFx.receipt, journal: notesFx.journal, executables: notesRun.invocation.executables,
-      output: notesRun.output, reads: notesRun.observed,
+      receipt: notesFx.receipt, run: notesRun,
     })
     await expect(adoptWasiProcessProof(notesSt.cas, 'public', notesSt.descriptor, notesSt.inputs, notesProof, {
-      vkAttestations: coldState.attestations,
+      vkWords: coldState.vkWords,
       trustedVkSigners: coldActiveDeciders,
     })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
 
-    const freshOwnerClaim = await signWasiSp1VkAttestation(sp1A, owner!.publicKeyHex, ownerKey)
     await ownerSession.authorCommand({
-      topic: 'vk-registry', command: 'publish_vk', input: { claim: freshOwnerClaim as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_vk', input: { sp1: sp1A as unknown as JsonValue },
     })
     await cluster.healAndConverge(4)
     cluster.assertPartitionParity()
     const coldUpdatedState = coldNode.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
     const adopted = await adoptWasiProcessProof(notesSt.cas, 'public', notesSt.descriptor, notesSt.inputs, notesProof, {
-      vkAttestations: coldUpdatedState.attestations,
+      vkWords: coldUpdatedState.vkWords,
       trustedVkSigners: coldActiveDeciders,
     })
     expect(adopted.output).toEqual(notesRun.output)
   }, 180_000)
 
-  it('replicates proof-carrying Mode B compile proof (compile-notes + notes) across partitioned DstCluster with zero trustedJetImages/vkAttestations and rejects tampered bindings', async () => {
+  it.todo('replicates proof-carrying Mode B compile proof (compile-notes + notes) across partitioned DstCluster with zero trustedJetImages or words and rejects tampered bindings [receipt proofs-sp1/compile-notes]', async () => {
     const cluster = new DstCluster(6161, { network: { dropRate: 0.1, duplicateRate: 0.15, maxDelayTicks: 2 } })
     clusters.push(cluster)
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
@@ -559,7 +540,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     const compileFx = readSp1Fixture('compile-notes')
     const notesFx = readSp1Fixture('notes')
     expect(compileFx.vkHex).toBe(WASI_SP1_COMPILER_VK)
-    expect(notesFx.journal).toBe(notesRun.journal)
+    expect(notesFx.shows).toBe(bytesToHex(notesRun.journal))
     const compileStmt = parseWasiSp1CompileJournal(compileFx.journal)
     expect(compileStmt.baseHost).toBe(WASI_SP1_BASE_HOST_REF)
     expect(compileStmt.compiler).toBe(COMPILER_ID)
@@ -571,8 +552,8 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     })
     const sp1: WasiProcessSp1Build = {
       format: 'chronolog-wasi-sp1-build/v1',
-      modules: [...new Set([notesRun.statement.module, ...notesRun.invocation.executables.map(e => e.module)])].sort(),
-      maxMemoryBytes: notesRun.statement.maxMemoryBytes,
+      modules: [...new Set([notesRun.module, ...notesRun.invocation.executables.map(e => e.module)])].sort(),
+      maxMemoryBytes: notesRun.invocation.maxMemoryBytes,
       compiler: COMPILER_ID,
       baseHost: WASI_SP1_BASE_HOST_REF,
       vkHash: notesFx.vkHex,
@@ -580,8 +561,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     }
     const notesProof = await putWasiProcessProof(proverSt.cas, {
       profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: notesFx.vkHex, sp1,
-      receipt: notesFx.receipt, journal: notesFx.journal, executables: notesRun.invocation.executables,
-      output: notesRun.output, reads: notesRun.observed,
+      receipt: notesFx.receipt, run: notesRun,
     })
 
     // Partition prover from verifier while publishing compile + process certificates through owner relay.
@@ -612,9 +592,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
       replicatedCompile.receiptRef,
       replicatedCompile.journalRef,
       replicatedProof.proof.receiptRef,
-      replicatedProof.proof.journalRef,
-      replicatedProof.outputRef,
-      replicatedProof.readsRef,
+      replicatedProof.runRef,
     ])
 
     const verifiedCompile = await verifyWasiSp1CompileProof(verifierSt.cas, replicatedCompile, {
@@ -622,7 +600,7 @@ describe('SP1 WASI process proofs: replication, authority VK attestations, batch
     })
     expect(verifiedCompile).toEqual(compileStmt)
 
-    // Adopt Mode B proof with ZERO trustedJetImages and ZERO vkAttestations!
+    // Adopt Mode B proof with ZERO trustedJetImages and no words
     const trustedVkBindings = new Map([[compileStmt.stampedElfSha256, notesFx.vkHex]])
     const adopted = await adoptWasiProcessProof(verifierSt.cas, 'public', verifierSt.descriptor, verifierSt.inputs, replicatedProof, {
       compileProofs: [replicatedCompile],

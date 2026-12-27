@@ -5,7 +5,7 @@ type Options = NonNullable<LogSessionOptions['modules']>['derive']
 type ProcessProofs = NonNullable<NonNullable<Options>['processProofs']>
 type Sp1Prover = NonNullable<NonNullable<Options>['sp1Prover']>
 export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'claimAnySize', 'runLane', 'sp1Prover'])
-export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages', 'vkAttestations', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings'])
+export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages', 'vkWords', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings'])
 export const SP1_PROVER_OPTIONS = optionKeys<Sp1Prover>()(['url', 'bearerToken', 'allowSp1HostImports', 'onProved', 'onError'])
 
 /** Refuses a key it does not know (`OPTION_UNKNOWN:<key>`), at each level. */
@@ -28,7 +28,7 @@ function signersById(signers: Iterable<string>): ReadonlySet<string> {
  */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
-  const { policy, processProofs, verify, deferUnclaimedMs, sp1Prover } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkAttestations = processProofs?.vkAttestations, compileProofs = processProofs?.compileProofs, trustedVkBindings = processProofs?.trustedVkBindings
+  const { policy, processProofs, verify, deferUnclaimedMs, sp1Prover } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkWords = processProofs?.vkWords, compileProofs = processProofs?.compileProofs, trustedVkBindings = processProofs?.trustedVkBindings
   if (deferUnclaimedMs !== undefined && !(typeof deferUnclaimedMs === 'number' && deferUnclaimedMs >= 0)) throw new Error('DERIVE_DEFER_INVALID')
   return {
     ...options,
@@ -40,7 +40,7 @@ export function captureLogDeriveOptions(options: Options): Options {
         ...processProofs,
         ...(images === undefined ? {} : { trustedJetImages: new Set(images) }),
         ...(vkSigners === undefined ? {} : { trustedVkSigners: vkSigners === '*' ? '*' : signersById(vkSigners) }),
-        ...(vkAttestations === undefined ? {} : { vkAttestations: vkAttestations.map(c => structuredClone(c)) }),
+        ...(vkWords === undefined ? {} : { vkWords: vkWords.map(c => structuredClone(c)) }),
         ...(compileProofs === undefined ? {} : { compileProofs: compileProofs.map(c => structuredClone(c)) }),
         ...(trustedVkBindings === undefined ? {} : { trustedVkBindings: new Map(trustedVkBindings) }),
       },

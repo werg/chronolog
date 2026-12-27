@@ -2,7 +2,7 @@
 //!
 //! That IR moves every operand of the stack machine with an instruction of its own. Here most of these go away: values are followed through copies, constants become parts of instructions, comparisons
 //! become parts of branches, and what nobody reads isn't computed. What a run costs, how deep its calls go and where it traps stay the same: fuel belongs to lines, a frame's place says its depth, and
-//! a run that traps has no proof.
+//! what a trap depends on is computed like everything else.
 
 use std::collections::BTreeMap;
 
@@ -64,8 +64,8 @@ pub enum Sh {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Far {
-    /// A slot of the frame so many bytes of frames further.
-    Frame(u64, Reg),
+    /// A slot of the frame so many bytes of frames further, and whether that is a function's of the program.
+    Frame(u64, Reg, bool),
     Global(u32),
 }
 
@@ -86,17 +86,21 @@ enum I {
         a: V,
         off: u64,
         bytes: u32,
+        /// Whether it is the program's own, and traps outside of the memory.
+        traps: bool,
     },
     Store {
         a: V,
         v: V,
         off: u64,
         bytes: u32,
+        traps: bool,
     },
     Put(V, Far),
     Get(Reg, Far),
     Call(usize),
-    CallR(V),
+    /// How far the frame of its function is, and whether all that it can be are functions of the program.
+    CallR(V, u64, bool),
     Show(V, V),
     Grow(V),
     Sha(V, V),
@@ -113,13 +117,16 @@ enum End {
     Halt,
     /// The run is over, and this function goes on.
     Settle,
+    /// By the rules.
+    Trap(String),
+    /// There is no proof.
     Never(String),
 }
 
 impl I {
     fn uses(&mut self, mut f: impl FnMut(&mut V)) {
         match self {
-            I::Mov(_, a) | I::Put(a, _) | I::CallR(a) | I::Grow(a) | I::Load { a, .. } => f(a),
+            I::Mov(_, a) | I::Put(a, _) | I::CallR(a, ..) | I::Grow(a) | I::Load { a, .. } => f(a),
             I::Alu(_, _, _, a, b)
             | I::Set(_, _, _, a, b)
             | I::Shift(_, _, _, a, b)
@@ -256,11 +263,23 @@ impl Fun {
     }
     fn load(&mut self, a: V, off: u64, bytes: u32) -> V {
         let d = self.reg();
-        self.i(I::Load { d, a, off, bytes });
+        self.i(I::Load {
+            d,
+            a,
+            off,
+            bytes,
+            traps: false,
+        });
         R(d)
     }
     fn store(&mut self, a: V, off: u64, v: V, bytes: u32) {
-        self.i(I::Store { a, v, off, bytes });
+        self.i(I::Store {
+            a,
+            v,
+            off,
+            bytes,
+            traps: false,
+        });
     }
     fn global(&mut self, g: u32) -> V {
         let d = self.reg();
@@ -277,6 +296,12 @@ impl Fun {
         self.at = go;
     }
     fn trap(&mut self, why: &str) -> Block {
+        let b = self.block();
+        self.blocks[b].1 = End::Trap(why.into());
+        b
+    }
+    /// Something that the reference does and we have no proof of.
+    fn never(&mut self, why: &str) -> Block {
         let b = self.block();
         self.blocks[b].1 = End::Never(why.into());
         b
@@ -403,11 +428,11 @@ impl Fun {
         self.at = done;
     }
 
-    fn bounds(&mut self, start: V, n: V) {
+    /// `out`: where to go if this reaches beyond the memory.
+    fn bounds(&mut self, start: V, n: V, out: Block) {
         let pages = self.global(PAGES);
         let size = self.shift(Sh::Shl, true, pages, K(16));
         let end = self.alu(Alu::Add, true, start, n);
-        let out = self.trap("an access outside of the memory");
         self.check(Cc::Ge, size, end, out);
     }
 
@@ -420,47 +445,59 @@ impl Fun {
         let (look, go) = (self.block(), self.block());
         self.end(End::Br(Cc::Ge, true, b, a_end, go, look));
         self.at = look;
-        let both = self.trap("a call that writes over its own arguments");
+        let both = self.never("a call that writes over its own arguments");
         self.end(End::Br(Cc::Ge, true, a, b_end, go, both));
         self.at = go;
     }
 
     /// What a call costs that moves `n` bytes, or none.
     fn call_fuel(&mut self, n: Option<V>) {
-        let Some(n) = n else { return self.pay(K(1)) };
+        let Some(n) = n else {
+            return self.pay(CALLS, K(1));
+        };
         let some = self.reg();
         self.i(I::Set(Cc::Ne, true, some, n, K(0)));
         let more = self.shift(Sh::ShrU, true, n, K(15));
         let fuel = self.alu(Alu::Add, true, R(some), more);
         let fuel = self.alu(Alu::Add, true, fuel, K(1));
-        self.pay(fuel);
+        self.pay(CALLS, fuel);
     }
 
     /// Fuel for bulk instructions depends on their length.
     fn bulk_fuel(&mut self, n: V) {
         let fuel = self.shift(Sh::ShrU, true, n, K(6));
-        self.pay(fuel);
+        self.pay(FUEL, fuel);
     }
-    fn pay(&mut self, fuel: V) {
-        let all = self.global(FUEL);
+    fn pay(&mut self, of: u32, fuel: V) {
+        let all = self.global(of);
         let all = self.alu(Alu::Add, true, all, fuel);
-        self.set_global(FUEL, all);
+        self.set_global(of, all);
     }
 }
 
 // Globals of the machine, before those of the module
 const PAGES: u32 = 0;
-/// Of bulk instructions and of calls of the system.
+/// Of bulk instructions, by their length.
 const FUEL: u32 = 1;
 const READ: u32 = 2;
 /// Bytes that were written to standard output and to the error output.
 const WRITTEN: u32 = 3;
 const CODE: u32 = 5;
-const FIRST_GLOBAL: u32 = 6;
+/// The fuel of calls of the system, which is no part of what the instructions took.
+const CALLS: u32 = 6;
+/// How the run ended, if it did not exit ([`Ended`]).
+const ENDED: u32 = 7;
+const FIRST_GLOBAL: u32 = 8;
+const _: () = assert!(
+    GUEST_PAGES == GUEST_GLOBALS + PAGES
+        && GUEST_FUEL == GUEST_GLOBALS + FUEL
+        && GUEST_CALLS == GUEST_GLOBALS + CALLS
+);
 
-/// Keys of what a run shows. `SHOWN_FUEL`: of calls and bulk instructions, which comes to that of the lines. Bytes of output by eighths under `1 << 32` and `2 << 32`, and these.
+/// Keys of what a run shows. `SHOWN_FUEL`: of bulk instructions, which comes to that of the lines; `SHOWN_CALLS`: of calls of the system. Bytes of output by eighths under `1 << 32` and `2 << 32`, and these.
 pub const SHOWN_CODE: u64 = 3 << 32;
 pub const SHOWN_FUEL: u64 = 4 << 32;
+pub const SHOWN_CALLS: u64 = 7 << 32;
 pub const SHOWN_LENGTH: [u64; 2] = [5 << 32, 6 << 32];
 pub const SHOWN_OUTPUT: [u64; 2] = [1 << 32, 2 << 32];
 
@@ -487,7 +524,7 @@ fn exit(place: Place) -> Fun {
         f.end(End::Jump(look));
         f.at = done;
     }
-    for (key, g) in [(SHOWN_CODE, CODE), (SHOWN_FUEL, FUEL)] {
+    for (key, g) in [(SHOWN_CODE, CODE), (SHOWN_FUEL, FUEL), (SHOWN_CALLS, CALLS)] {
         let v = f.global(g);
         f.i(I::Show(K(key), v));
     }
@@ -556,7 +593,7 @@ fn import(name: &str, exit: usize, place: Place) -> Fun {
         "fd_read" | "fd_write" => {
             let write = name == "fd_write";
             let (fd, list, count, result) = (0, 1, 2, 3);
-            let no = f.trap("a file other than the standard ones");
+            let no = f.never("a file other than the standard ones");
             let all = f.reg();
             f.mov(all, K(0));
             // Which output: 0 or 1
@@ -568,12 +605,14 @@ fn import(name: &str, exit: usize, place: Place) -> Fun {
                 f.check(Cc::Eq, R(fd), K(0), no);
             }
             // A longer list costs more
-            let long = f.trap("a list of more than 16 buffers");
+            let long = f.never("a list of more than 16 buffers");
             f.check(Cc::Lt, R(count), K(17), long);
             let (begin, bytes) = (f.reg(), f.reg());
             f.mov(begin, R(list));
             f.i(I::Shift(Sh::Shl, true, bytes, R(count), K(3)));
-            f.bounds(R(list), R(bytes));
+            // The program goes on with an error then
+            let out = f.never("a call with buffers outside of the memory");
+            f.bounds(R(list), R(bytes), out);
             let (look, next, some, done) = (f.block(), f.block(), f.block(), f.block());
             f.end(End::Jump(look));
             f.at = look;
@@ -595,7 +634,7 @@ fn import(name: &str, exit: usize, place: Place) -> Fun {
             }
             f.end(End::Br(Cc::Ne, true, R(n), K(0), some, look));
             f.at = some;
-            f.bounds(R(at), R(n));
+            f.bounds(R(at), R(n), out);
             if write {
                 let other = f.block();
                 let first = f.block();
@@ -606,7 +645,7 @@ fn import(name: &str, exit: usize, place: Place) -> Fun {
                     let was = f.global(WRITTEN + o as u32);
                     f.mov(to, was);
                     let more = f.alu(Alu::Add, true, was, R(n));
-                    let much = f.trap("more output than is kept");
+                    let much = f.never("more output than is kept");
                     f.check(Cc::Lt, more, K(MAX_OUTPUT + 1), much);
                     f.set_global(WRITTEN + o as u32, more);
                     f.i(I::Alu(Alu::Add, true, all, R(all), R(n)));
@@ -663,6 +702,10 @@ struct Lower<'m> {
     table_steps: Vec<u64>,
     /// Types with the same shape have the same number.
     types: Vec<u64>,
+    /// Whether a table has functions of the program only.
+    table_deep: Vec<bool>,
+    /// Where the bytes of each data segment are among the cells of the tables, and the global that says how many it still has.
+    data: Vec<Option<(u64, u32)>>,
 }
 
 impl Lower<'_> {
@@ -831,7 +874,7 @@ impl Lower<'_> {
                 return Ok(false);
             }
             Op::Trap(kind) => {
-                g.end(End::Never(format!("{kind:?}")));
+                g.end(End::Trap(format!("{kind:?}")));
                 return Ok(false);
             }
             Op::CallDirect {
@@ -842,12 +885,13 @@ impl Lower<'_> {
                 retc,
             } => {
                 let step = self.step(func);
+                let deep = func as usize >= self.m.imports.len();
                 for i in 0..argc {
-                    g.i(I::Put(R(arg_base + i), Far::Frame(step, i)));
+                    g.i(I::Put(R(arg_base + i), Far::Frame(step, i, deep)));
                 }
                 g.i(I::Call(self.callee(func)));
                 for i in 0..retc {
-                    g.i(I::Get(ret_base + i, Far::Frame(step, i)));
+                    g.i(I::Get(ret_base + i, Far::Frame(step, i, false)));
                 }
             }
             Op::CallIndirect {
@@ -871,12 +915,13 @@ impl Lower<'_> {
                 g.check(Cc::Eq, kind, K(self.types[type_idx as usize]), trap);
                 // The arguments go where all frames of a table's functions are: as far as their weight says
                 let step = self.table_steps[table as usize];
+                let deep = self.table_deep[table as usize];
                 for i in 0..argc {
-                    g.i(I::Put(R(arg_base + i), Far::Frame(step, i)));
+                    g.i(I::Put(R(arg_base + i), Far::Frame(step, i, deep)));
                 }
-                g.i(I::CallR(entry));
+                g.i(I::CallR(entry, step, deep));
                 for i in 0..retc {
-                    g.i(I::Get(ret_base + i, Far::Frame(step, i)));
+                    g.i(I::Get(ret_base + i, Far::Frame(step, i, false)));
                 }
             }
             Op::Load {
@@ -898,17 +943,17 @@ impl Lower<'_> {
                     I64Load32S => (4, true, true),
                     I64Load32U => (4, false, true),
                 };
+                let d = if signed { g.reg() } else { dst };
+                g.i(I::Load {
+                    d,
+                    a: R(addr),
+                    off: self.place.memory + offset,
+                    bytes,
+                    traps: true,
+                });
                 if signed {
-                    let v = g.load(R(addr), self.place.memory + offset, bytes);
-                    let v = g.sign_extend(v, bytes as u64 * 8, wide);
+                    let v = g.sign_extend(R(d), bytes as u64 * 8, wide);
                     g.mov(dst, v);
-                } else {
-                    g.i(I::Load {
-                        d: dst,
-                        a: R(addr),
-                        off: self.place.memory + offset,
-                        bytes,
-                    });
                 }
             }
             Op::Store {
@@ -924,7 +969,13 @@ impl Lower<'_> {
                     I32Store8 | I64Store8 => 1,
                     I32Store16 | I64Store16 => 2,
                 };
-                g.store(R(addr), self.place.memory + offset, R(val), bytes);
+                g.i(I::Store {
+                    a: R(addr),
+                    v: R(val),
+                    off: self.place.memory + offset,
+                    bytes,
+                    traps: true,
+                });
             }
             Op::MemorySize(d) => g.i(I::Get(d, Far::Global(self.place.globals + PAGES))),
             Op::MemoryGrow { dst, delta } => {
@@ -959,8 +1010,9 @@ impl Lower<'_> {
                 g.at = done;
             }
             Op::MemoryCopy { dst, src, len } => {
-                g.bounds(R(dst), R(len));
-                g.bounds(R(src), R(len));
+                let out = g.trap("an access outside of the memory");
+                g.bounds(R(dst), R(len), out);
+                g.bounds(R(src), R(len), out);
                 let (to, from, n) = (g.reg(), g.reg(), g.reg());
                 g.mov(to, R(dst));
                 g.mov(from, R(src));
@@ -992,8 +1044,30 @@ impl Lower<'_> {
                 g.end(End::Jump(done));
                 g.at = done;
             }
+            Op::MemoryInit { seg, dst, src, len } => {
+                let (first, left) = self.data[seg as usize].ok_or("a segment without a place")?;
+                let out = g.trap("an access outside of the memory");
+                g.bounds(R(dst), R(len), out);
+                // It has no bytes once it is dropped, which one that is there from the start always is
+                let left = g.global(FIRST_GLOBAL + left);
+                let end = g.alu(Alu::Add, true, R(src), R(len));
+                let out = g.trap("bytes that a segment doesn't have");
+                g.check(Cc::Ge, left, end, out);
+                let (to, from, n) = (g.reg(), g.reg(), g.reg());
+                g.mov(to, R(dst));
+                g.mov(from, R(src));
+                g.mov(n, R(len));
+                let data = self.place.table.base() + 8 * first;
+                g.copy_up(to, self.place.memory, from, data, n);
+            }
+            Op::DataDrop(seg) => {
+                if let Some((_, left)) = self.data[seg as usize] {
+                    g.set_global(FIRST_GLOBAL + left, K(0));
+                }
+            }
             Op::MemoryFill { dst, val, len } => {
-                g.bounds(R(dst), R(len));
+                let out = g.trap("an access outside of the memory");
+                g.bounds(R(dst), R(len), out);
                 let (to, n, v) = (g.reg(), g.reg(), g.reg());
                 g.mov(to, R(dst));
                 g.mov(n, R(len));
@@ -1610,6 +1684,8 @@ struct Out {
     first: u32,
     lines: Vec<Inst>,
     missing: Vec<(u32, String)>,
+    /// The index of the first function of the program, if its traps have a proof.
+    traps: Option<usize>,
     /// Lines whose next one is the start of a function or a block.
     fuel: u64,
 }
@@ -1719,7 +1795,18 @@ impl Out {
                     self.put(Class::Settle, 0, 0, 0, [0; 3]);
                     self.lines.last_mut().unwrap().next = 0;
                 }
-                End::Never(why) => {
+                End::Trap(_) if self.traps.is_some() => {
+                    if self.fuel > 0 {
+                        self.put(Class::Li, 0, spare, 0, [0; 3]);
+                    }
+                    let to = Ended::Trapped.line();
+                    if self.here() == place[b] {
+                        place[b] = to;
+                    } else {
+                        self.go_on(to);
+                    }
+                }
+                End::Trap(why) | End::Never(why) => {
                     // A line that nobody can take: it is its own place that is missing
                     self.fuel = 0;
                     if self.here() == place[b] {
@@ -1757,11 +1844,12 @@ impl Out {
     fn bridge(&mut self, entry: u32, step: u64, params: Reg, results: Reg) -> u32 {
         let at = self.here();
         let frame = |by: u64, r: Reg| [SLOTS + by + r as u64, u64::MAX, 0];
+        let (d, b) = self.deeper(step - FRAME, true);
         for i in 0..params {
-            self.put(Class::Put, i, 0, 0, frame(step - FRAME, i));
+            self.put(Class::Put, i, d, b, frame(step - FRAME, i));
         }
         let back = self.here() as u64 + 1;
-        self.put(Class::Call, 0, 0, 0, [back, step - FRAME, 0]);
+        self.put(Class::Call, 0, d, b, [back, step - FRAME, 0]);
         self.lines.last_mut().unwrap().next = entry;
         // The function goes back by all of its step, so this is the caller's frame, and only one slot of it is free
         for i in 0..results {
@@ -1771,6 +1859,17 @@ impl Out {
         self.put(Class::Get, 0, BRIDGE, 0, frame(FRAME, RETURN));
         self.put(Class::Ret, BRIDGE, 0, 0, [0; 3]);
         at
+    }
+
+    /// The fields `d` and `b` of a line that begins a call.
+    fn deeper(&self, step: u64, deep: bool) -> (Reg, Reg) {
+        let frames = step / FRAME;
+        // One that is heavier than all that there is room for would need more bits. There is none: the compiler says one more than the most for all of them
+        if self.traps.is_none() || !deep || frames >> (DEEPER.end - DEEPER.start) != 0 {
+            return (0, 0);
+        }
+        let marked = frames | 1 << (CALLS_DEEPER - DEEPER.start);
+        (marked as Reg & 0xfff, (marked >> 12) as Reg)
     }
 
     /// After the last line. A call goes on there when it comes back.
@@ -1830,7 +1929,7 @@ impl Out {
 
     fn line(&mut self, i: I, spare: Reg, calls: &mut Vec<(usize, usize)>, steps: &[u64]) {
         let far = |f: Far| match f {
-            Far::Frame(step, r) => [SLOTS + step + r as u64, u64::MAX, 0],
+            Far::Frame(step, r, _) => [SLOTS + step + r as u64, u64::MAX, 0],
             Far::Global(g) => [GLOBALS + g as u64, 0, 0],
         };
         match i {
@@ -1914,40 +2013,61 @@ impl Out {
                 );
                 self.put(Class::Select, a, d, b, [c as u64, 0, 0]);
             }
-            I::Load { d, a, off, bytes } => {
+            I::Load {
+                d,
+                a,
+                off,
+                bytes,
+                traps,
+            } => {
                 let a = self.reg(a, spare);
+                let traps = (traps && self.traps.is_some()) as Reg;
                 self.put(
                     Class::Load,
                     a,
                     d,
-                    bytes - 1,
+                    (bytes - 1) | traps << (LOAD_TRAPS - 24),
                     [off, u64::MAX >> (64 - 8 * bytes), 0],
                 );
             }
-            I::Store { a, v, off, bytes } => {
+            I::Store {
+                a,
+                v,
+                off,
+                bytes,
+                traps,
+            } => {
                 let (a, v) = (self.reg(a, spare), self.reg(v, spare + 1));
+                let traps = (traps && self.traps.is_some()) as Reg;
                 self.put(
                     Class::Store,
                     a,
-                    0,
+                    traps << (STORE_TRAPS - 12),
                     v,
                     [off, u64::MAX >> (64 - 8 * bytes), bytes as u64 - 1],
                 );
             }
             I::Put(v, f) => {
                 let v = self.reg(v, spare);
-                self.put(Class::Put, v, 0, 0, far(f));
+                let (d, b) = match f {
+                    Far::Frame(step, _, deep) => self.deeper(step, deep),
+                    Far::Global(_) => (0, 0),
+                };
+                self.put(Class::Put, v, d, b, far(f));
             }
             I::Get(d, f) => self.put(Class::Get, 0, d, 0, far(f)),
             I::Call(f) => {
                 calls.push((self.lines.len(), f));
                 let back = self.here() as u64 + 1;
-                self.put(Class::Call, 0, 0, 0, [back, steps[f], 0]);
+                let deep = self.traps.is_some_and(|first| f >= first);
+                let (d, b) = self.deeper(steps[f], deep);
+                self.put(Class::Call, 0, d, b, [back, steps[f], 0]);
             }
-            I::CallR(v) => {
+            I::CallR(v, step, deep) => {
                 let v = self.reg(v, spare);
                 let back = self.here() as u64 + 1;
-                self.put(Class::CallR, v, 0, 0, [back, 0, 0]);
+                let (d, b) = self.deeper(step, deep);
+                self.put(Class::CallR, v, d, b, [back, 0, 0]);
             }
             I::Grow(a) => {
                 let a = self.reg(a, spare);
@@ -2031,8 +2151,8 @@ pub fn lower(m: &CompiledModule) -> Result<Program, String> {
     })
 }
 
-/// Of `Space::Facts`: fuel, exit code, lengths of the outputs, pages of memory, and where the program's lines end. Then what the verifier says, if the program isn't hidden: its module's hash.
-const FACTS: [u32; 5] = [FUEL, CODE, WRITTEN, WRITTEN + 1, PAGES];
+/// Of `Space::Facts`: what the instructions took, exit code, lengths of the outputs, pages of memory, what calls took, how it ended, and where the program's lines end. Then what the verifier says, if the program isn't hidden: its module's hash.
+const FACTS: [u32; 7] = [FUEL, CODE, WRITTEN, WRITTEN + 1, PAGES, CALLS, ENDED];
 const FACT: u64 = 64;
 
 /// The hash of the program's module, as the verifier puts it among the facts; or that it is hidden.
@@ -2083,16 +2203,47 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         (table_len - n, n)
     };
     let tables: Vec<(u64, u64)> = m.tables.iter().map(|t| table(t.initial as u64)).collect();
-    // How it begins, how it ends, then imports, then functions
+    // The bytes that a program copies later lie behind its tables
+    let mut data = vec![None; m.data_segments.len()];
+    let mut lengths = vec![];
+    for op in m.funcs.iter().flat_map(|f| &f.ops) {
+        if let Op::MemoryInit { seg, .. } = *op
+            && data[seg as usize].is_none()
+        {
+            let of = &m.data_segments[seg as usize];
+            let n = if of.offset.is_none() {
+                of.bytes.len() as u64
+            } else {
+                0
+            };
+            let (first, _) = table(n.div_ceil(8));
+            data[seg as usize] = Some((first, (m.globals.len() + lengths.len()) as u32));
+            lengths.push(n);
+        }
+    }
+    // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
+    let ends = if role == Role::Guest { 3 } else { 0 };
     let mut l = Lower {
         m,
         place,
-        imports: 2,
-        funcs: 2 + m.imports.len(),
+        imports: 2 + ends,
+        funcs: 2 + ends + m.imports.len(),
         tables,
         table_steps: vec![],
         types,
+        table_deep: vec![true; m.tables.len()],
+        data,
     };
+    for e in &m.elements {
+        if let Some(t) = e.table_idx
+            && e.items
+                .iter()
+                .flatten()
+                .any(|f| (*f as usize) < m.imports.len())
+        {
+            l.table_deep[t as usize] = false;
+        }
+    }
     l.table_steps = (0..m.tables.len() as u32)
         .map(|t| l.table_step(t))
         .collect();
@@ -2127,6 +2278,12 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         }
     };
     let mut all: Vec<Fun> = vec![entry, end];
+    for how in Ended::ALL.into_iter().take(ends) {
+        let mut f = Fun::new(0, 0, 0, place);
+        f.set_global(ENDED, K(how as u64));
+        f.end(End::Settle);
+        all.push(f);
+    }
     for i in &m.imports {
         all.push(match (role, i.module.as_str()) {
             (Role::Open | Role::Guest, "wasi_snapshot_preview1") => import(&i.name, 1, place),
@@ -2145,6 +2302,7 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
     let steps: Vec<u64> = all.iter().map(|f| f.step).collect();
     let mut out = Out {
         first: if role == Role::Guest { GUEST_LINES } else { 0 },
+        traps: (role == Role::Guest).then_some(l.funcs),
         ..Default::default()
     };
     let (mut entries, mut calls) = (vec![], vec![]);
@@ -2155,22 +2313,35 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         out.lines[line].next = entries[f];
     }
     assert_eq!(entries[0], out.first, "a program begins at its first line");
+    if role == Role::Guest {
+        let lines = Ended::ALL.map(Ended::line);
+        assert_eq!(entries[2..5], lines, "rows of the machine lead there");
+    }
 
     let pages = memory.initial_pages;
-    let mut globals = vec![pages as u64, 0, 0, 0, 0, 0];
+    let mut globals = vec![0; FIRST_GLOBAL as usize];
+    globals[PAGES as usize] = pages as u64;
     let mut own = vec![];
     for g in &m.globals {
         own.push(constant(&g.init, &own)?);
     }
     globals.extend(&own);
+    globals.extend(lengths);
     let mut image: BTreeMap<u64, u64> = Default::default();
     let mut put = |at: u64, byte: u8| {
         let cell = image.entry(at >> 3).or_default();
         let shift = (at & 7) * 8;
         *cell = *cell & !(0xff << shift) | (byte as u64) << shift;
     };
-    for d in &m.data_segments {
-        let Some(at) = &d.offset else { continue };
+    for (d, place_of) in m.data_segments.iter().zip(&l.data) {
+        let Some(at) = &d.offset else {
+            if let Some((first, _)) = place_of {
+                let at = place.table.base() + 8 * first;
+                let bytes = d.bytes.iter().enumerate();
+                bytes.for_each(|(i, byte)| put(at + i as u64, *byte));
+            }
+            continue;
+        };
         let at = constant(at, &own)?;
         if at + d.bytes.len() as u64 > pages as u64 * 65536 {
             return Err("data outside of the memory".into());
@@ -2221,7 +2392,9 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
     // Every number of a line has one meaning
     let (lines, most_globals) = match role {
         Role::Closing => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
-        _ => (NOWHERE as usize - out.missing.len(), GUEST_ROOM as usize),
+        // Lines that rows of the machine lead to belong to a program whose runs are closed
+        Role::Open => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
+        Role::Guest => (NOWHERE as usize - out.missing.len(), GUEST_ROOM as usize),
     };
     if out.here() as usize >= lines || globals.len() > most_globals {
         return Err("a program with too many lines or globals".into());
@@ -2260,7 +2433,8 @@ fn closing_import(name: &str, place: Place) -> Fun {
         "cas_get" => {
             let space = f.shift(Sh::Shl, true, R(0), K(56));
             f.i(I::Alu(Alu::Add, true, 1, R(1), space));
-            f.bounds(R(2), R(3));
+            let out = f.never("more than there is room for");
+            f.bounds(R(2), R(3), out);
             f.copy_up(2, place.memory, 1, 0, 3);
             f.mov(0, K(0));
             f.end(End::Return);

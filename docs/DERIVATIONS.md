@@ -7,7 +7,7 @@ This document describes computationally verified derivations on page logs. Page-
 ## The model in brief
 
 1. **Derivation.** A `chronolog-drv/v2` node names a pinned `fn`, pinned inputs (private ones salted), params and limits. `profile` says how to re-run it: `quickjs-inline`, `wasi-cas-v1` (including the pinned esbuild-wasm packer), `wasi-proc-v3` (Chronolog-native Wasm OS & resumable process trees over demand-paged `/mnt`, immutable CAS `/pkg`, and `chronolog_proc` imports), or `external` (not re-runnable, so `verifiable: false`).
-2. **Claim.** A signer vouches `{ kind, drvRef, outputRef, runtime }` with an ML-DSA-65 signature.
+2. **Claim.** A member says `{ kind, drvRef, outputRef, runtime }` with an ordinary command.
 3. **Use.** Every client independently verifies the computation. A client that verifies recomputes (`evaluateClaims` with `{ mode: 'replay' }`); a signer or quorum cannot substitute for that result.
 4. **Challenge.** Anyone who re-derives a different output can dispute the claim in `$builders` (`chronolog/builders:attestedBuilders`). At least two independent verifiers, excluding both parties, settle it.
 5. **Sanction.** Whoever the verdict shows wrong is distrusted or loses roles. Sanctions are reversible state.
@@ -221,20 +221,29 @@ Salting is the default: `putDerivationNode(cas, node, 'public')` rejects an unsa
 
 ## Claims
 
-A claim is one signed statement `{ drvRef, outputRef, signer, kind }` in the envelope `chronolog-attestation/v1` (`signClaim`, `verifyClaim`, `claimId`). Kinds:
+A claim is a member's word that a derivation has an output. It is an ordinary command, and whoever wrote the command says it: there is no signature besides the log's own, and nothing to relay for somebody else.
+
+```ts
+{ action: 'claim', kind: 'build' | 'publication', drvRef, outputRef, runtime }   // on $builders
+```
 
 | Kind | Derivation | Output |
 |---|---|---|
 | `build` | A reducer or library package built from source | `chronolog-pkg/v1` |
 | `publication` | A page release built from the source commit's tree | `chronolog-tree/v1` |
-| `audit` | A verdict (`approved` / `revoked`) on an output, optionally naming the derivation reviewed | n/a |
 
-Build receipts and audit receipts are both claims: there is one signer, one verifier and one id (`sha256("chronolog/claim-id/v1:" ‖ signer ‖ ":" ‖ message)`, the same in TypeScript and in `chronolog/builders`). Mirrors serve derivation claims under `/derivations/:drvHash` and audits under `/audits/:outputHash`. The mirror API returns authenticated attestations only; signer filters select provenance and never establish output correctness. Every consumer independently evaluates the pinned computation or verifies a qualified proof. Neither an individual claim nor an M-of-N quorum replaces that check.
+`$builders.claims[id]` keeps it with its author (`signer`). The id is a hash of the author and the four fields, so the same words of two people are two claims, and saying it twice changes nothing. `app.query('$builders', { kind: 'claim', id })` finds one.
+
+An author can't take a claim back, so it can be challenged for as long as it stands. 256 claims of one author are kept. A further one takes the place of their oldest if that is over 30 days old, and is refused as `claim_limit` otherwise. A claim is never dated before one that was there already, so dating it back doesn't get rid of it sooner.
+
+In a registry (`chronolog/registry`), `attest { kind: 'build' | 'audit', outputRef, … }` says the same of a package, and `audit` gives a verdict on it (`approved` / `revoked`).
+
+Mirrors serve content by its hash and no claims: a claim counts by who may write in the log that has it. No claim, and no number of them, shows that an output is correct. That takes running the derivation, or a proof.
 
 ## Where derivations appear
 
 - **Bindings and packages:** a `bind` fact names a module ref (a package's outputRef). The package itself carries no provenance; a `chronolog/registry` release names its `derivation`, and builder claims bind that derivation to the package.
-- **Publications:** a `chronolog/publications` release built from source carries `treeRoot` (the outputRef), `derivation` and a `publication` claim signed by the publisher or a `$builders` builder. The input is the source commit tree, salted when the source is private.
+- **Publications:** a `chronolog/publications` release built from source carries `treeRoot` (the outputRef), and `derivation`. Where the log has `$builders`, it also names a `publication` claim that stands there (`claim`), by the publisher or one of the builders. Without `$builders` the publisher's own command is the word. The input is the source commit tree, salted when the source is private.
 - **Checkpoints:** an owner or admin device signs a checkpoint of a domain's fold state at its final cut (`session.publishCheckpoint(domain)`); readers start from acceptable checkpoints as the [page-log checkpoint rule](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them) describes.
 - **Claims in entries:** `@chronolog/derivations` carries claims and challenges as notes in a page log's entries (`claimNote`, `challengeNote`). They stand in an entry of their own and name the write whose run they are about.
   - **A write goes out before its programs run**: to its peers and to the service, as soon as it is signed and stored. The others can run it meanwhile, and nobody else's write makes it run again.
@@ -258,28 +267,28 @@ Build receipts and audit receipts are both claims: there is one signer, one veri
 
 `evaluateClaims(derivation, entries, policy, replayFn?, sanctionedSigners?)` decides whether a derived output is usable and says on what basis:
 
-- `{ mode: 'replay' }` recomputes the derivation (`replayFn`) and accepts only its own result (`basis: 'executed'`). Signed claims are provenance or mismatch evidence; signers whose claims contradict the replay are reported as sanctions (`invalid_claim_output`).
+- `{ mode: 'replay' }` recomputes the derivation (`replayFn`) and accepts only its own result (`basis: 'executed'`). Claims are provenance or mismatch evidence; signers whose claims contradict the replay are reported as sanctions (`invalid_claim_output`).
 - `{ mode: 'm-of-n', threshold, trustedSigners }` and `{ mode: 'spot-check', ... }` accept an output that `threshold` trusted signers, named by their ids, claim (`basis: 'claimed'`): an explicit trust choice, not independent verification.
 
-The evaluator drops every claim of a signer that signed two outputs for one derivation (`equivocators`), refuses ambiguous quorum ties (`ambiguous: true`) instead of choosing by encounter order, and separates claims signed against an earlier derivation hash (`staleClaims`, never treated as fraud) from conflicting ones. `evaluateDerivation()` and `verifyDerivationOutput()` in `@chronolog/materializer` recompute a derivation with durable `drvHash -> outputHash` memoization. External, non-reproducible build claims remain provenance and cannot produce a verified computation result.
+The evaluator drops every claim of a signer that claimed two outputs for one derivation (`equivocators`), refuses ambiguous quorum ties (`ambiguous: true`) instead of choosing by encounter order, and separates claims about an earlier derivation hash (`staleClaims`, never treated as fraud) from conflicting ones. `evaluateDerivation()` and `verifyDerivationOutput()` in `@chronolog/materializer` recompute a derivation with durable `drvHash -> outputHash` memoization. External, non-reproducible build claims remain provenance and cannot produce a verified computation result.
 
 ## Challenges
 
 A challenge is a command on `$builders`:
 
 ```ts
-{ action: 'challenge', drvRef, claimedOutput, recomputedOutput, challenger, claim }
+{ action: 'challenge', claim: id, recomputedOutput }
 ```
 
-The op's author is the challenger, and `claim` is the full signed claim as evidence. The reducer checks the claim's signature and consistency, and it never re-derives anything itself. One challenge exists per claim, and each challenger may hold at most `maxOpenChallenges` (default 8) open.
+The command's author is the challenger, and `claim` is the id of a claim that stands in `$builders`. The reducer never re-derives anything itself. One challenge exists per claim, and each challenger may hold at most `maxOpenChallenges` (default 8) open.
 
-**Quorum resolution is an explicit governance policy, not independent computational proof.** Eligible verifiers re-derive outside consensus and relay their own signed claims on the same `drvRef`:
+**Quorum resolution is an explicit governance policy, not independent computational proof.** Eligible verifiers re-derive outside consensus, and each says what they got:
 
 ```ts
-{ action: 'attest', challenge: claimId, claims: [SignedClaim, …] }
+{ action: 'vote', challenge: id, outputRef, runtime }
 ```
 
-Anyone may relay these claims, because each one carries its verifier's signature. Builders, auditors, `verifiers` and administrators are eligible. The claim's signer, the challenger and any distrusted key are not. The first output that `quorum` (minimum 2) distinct verifiers agree on resolves the challenge:
+Builders, auditors, `verifiers` and administrators are eligible. The claim's author, the challenger and any distrusted key are not. One verifier has one vote in a round. The first output that `quorum` (minimum 2) distinct verifiers agree on resolves the challenge:
 
 - `claim-refuted`: the challenger was right, and the claim's signer is sanctioned;
 - `claim-upheld`: the challenge was false, and the challenger is sanctioned;
@@ -287,7 +296,7 @@ Anyone may relay these claims, because each one carries its verifier's signature
 
 A verifier who voted for a different output is sanctioned as well. Every replica folds the same ops in canonical order, so all peers agree once they hold the refutation and its evidence.
 
-**Evidence for re-derivation.** A verifier needs the derivation's inputs. For builds and publications these are CAS trees from peers or mirrors (`GET /cas/sha256-<hash>?subgraph=1`). For a state or checkpoint claim they are the domain's signed facts up to its cut, from peers or the service. A signed state claim does not replace them.
+**Evidence for re-derivation.** A verifier needs the derivation's inputs. For builds and publications these are CAS trees from peers or mirrors (`GET /cas/sha256-<hash>?subgraph=1`). For a state or checkpoint claim they are the domain's signed facts up to its cut, from peers or the service. A claim about the state does not replace them.
 
 ## Sanctions
 
@@ -304,7 +313,7 @@ The sanction policy lives in `$builders`: `sanctions.onRefuted` and `sanctions.o
 
 A bug in a reducer, the replay engine, the bundler or a verifier can make honest parties disagree, so no verdict is final.
 
-- **Reopen:** `{ action: 'reopen', challenge, claims, evidence? }` reopens a settled or faulted verdict. It must bring something new: a claim from a verifier who has not voted on it before, a verifier `runtime` (version) not used before, or an `evidence` ref not cited before. An identical re-challenge is rejected (`reopen_not_new`). The new round needs its own quorum. When it settles, the previous round's sanctions are lifted, and everyone now shown wrong is sanctioned: the claim's signer, the challenger, or a voter of any round. At most 8 rounds per challenge.
+- **Reopen:** `{ action: 'reopen', challenge, outputRef?, runtime?, evidence? }` reopens a settled or faulted verdict. It must bring something new: the vote of a verifier who has not voted on it before, a verifier `runtime` (version) not used before, or an `evidence` ref not cited before. An identical re-challenge is rejected (`reopen_not_new`). The new round needs its own quorum. When it settles, the previous round's sanctions are lifted, and everyone now shown wrong is sanctioned: the claim's signer, the challenger, or a voter of any round. At most 8 rounds per challenge.
 - **Fault, not fraud:** an administrator declares `{ action: 'fault', fn, challenges, notes? }`, naming the buggy function's hash. Every sanction those verdicts applied is lifted, no one is sanctioned instead, and the verdicts become `faulted`. `$builders.faults[fn]` flags every derivation using `fn`. Clients re-derive those whatever their policy, under the fixed version. A faulted verdict can be reopened once a fixed verifier exists.
 - Every peer folds the same ops in canonical order, so all of them agree on each round, lift and fault.
 
@@ -325,15 +334,14 @@ A bug in a reducer, the replay engine, the bundler or a verifier can make honest
 
 ## Sharing pinned public builds
 
-Use `createPureBuildCache` from `@chronolog/peer-session/mirror` for a package or tree whose output root is already known independently, for example from a signed lock or a previous local build.
+Use `createPureBuildCache` from `@chronolog/peer-session/mirror` for a package or tree whose output root is already known independently, for example from a lock file or a previous local build. The pinned output is what is trusted, so nobody has to vouch for it again.
 
 ```js
-const cache = createPureBuildCache({ mirror, trustedSigners: new Set(builderKeys), threshold: 2 })
-const pin = { pure: true, drvRef, outputRef, runtime: 'build/v1' }
-// Each builder publishes after reproducing this output.
-await cache.publish(buildCas, pin, builderPublicKeyHex, builderPrivateKey)
+const cache = createPureBuildCache({ mirror })
+const pin = { pure: true, drvRef, outputRef }
+await cache.publish(buildCas, pin)
 // A different log with the same public derivation can restore the pinned output.
 if (!await cache.restore(consumerCas, pin)) await rebuildLocally()
 ```
 
-Only the public output closure and signed build claim are published. The cache rejects salted inputs and private or missing output nodes before upload. Restore checks distinct ML-DSA signers, ignores conflicting signers, verifies all reachable node hashes and requires a complete closure within 16,384 nodes and 64 MiB. A failed transfer or missing quorum is a cache miss. These are artifact transfers. Deterministic folds retain their execution policy, and no remote answer is inserted into the verified execution memo.
+Only the public output closure is published. The cache rejects salted inputs and private or missing output nodes before upload. Restore takes the pinned output and no other, verifies all reachable node hashes and requires a complete closure within 16,384 nodes and 64 MiB. A failed transfer is a cache miss. These are artifact transfers. Deterministic folds retain their execution policy, and no remote answer is inserted into the verified execution memo.

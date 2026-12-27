@@ -16,7 +16,6 @@ import type { ContentAddressedStore } from '@chronolog/records'
 import {
   parseWasiProcessBatchJournal,
   parseWasiProcessChainJournal,
-  parseWasiProcessJournal,
   parseWasiSp1CompileJournal,
   putWasiProcessBatchProof,
   putWasiProcessProof,
@@ -74,14 +73,15 @@ export interface Sp1ProverProveResponse {
   }
   readonly vkHex: string
   readonly vkFullHex?: string
-  readonly journal: string
+  /** What the proof shows: the run's name. */
+  readonly journal: Uint8Array
   readonly receipt: Uint8Array
 }
 
 export interface Sp1BatchItemInput {
   readonly receiptHex: string
   readonly vkFullHex: string
-  readonly journal: string
+  readonly journalHex: string
 }
 
 export interface Sp1ProverBatchResponse {
@@ -249,7 +249,7 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
       readonly proof: Sp1ProverProveResponse['proof']
       readonly vkHex: string
       readonly vkFullHex?: string
-      readonly journal: string
+      readonly journalHex: string
       readonly receiptHex: string
     }>(
       fetchFn,
@@ -257,12 +257,12 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
       { method: 'POST', headers: postHeaders, body: JSON.stringify(body) },
       timeoutMs,
     )
-    parseWasiProcessJournal(raw.journal)
+    if (!/^[0-9a-f]{64}$/u.test(raw.journalHex)) throw new Error('WASI_PROCESS_JOURNAL_INVALID')
     return {
       proof: raw.proof,
       vkHex: raw.vkHex,
       ...(raw.vkFullHex === undefined ? {} : { vkFullHex: raw.vkFullHex }),
-      journal: raw.journal,
+      journal: hexToBytes(raw.journalHex),
       receipt: hexToBytes(raw.receiptHex),
     }
   }
@@ -364,17 +364,14 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
     proveOptions?: { readonly deferred?: readonly Sp1DeferredProofInput[] },
   ) => {
     const proved = await prove(run.input, proveOptions)
-    if (proved.journal !== run.journal) throw new Error('SP1_PROVER_JOURNAL_MISMATCH')
+    if (bytesToHex(proved.journal) !== bytesToHex(run.journal)) throw new Error('SP1_PROVER_JOURNAL_MISMATCH')
     const certificate = await putWasiProcessProof(cas, {
       profile: 'sp1-rv64-wasi/v1',
       engine: 'aot',
       image: proved.vkHex,
       sp1: proved.proof.sp1,
       receipt: proved.receipt,
-      journal: proved.journal,
-      executables: run.invocation.executables,
-      output: run.output,
-      reads: run.observed,
+      run,
     })
     return {
       certificate,
@@ -395,7 +392,7 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
     }[] = []
     for (const run of runs) {
       const p = await prove(run.input)
-      if (p.journal !== run.journal) throw new Error('SP1_PROVER_JOURNAL_MISMATCH')
+      if (bytesToHex(p.journal) !== bytesToHex(run.journal)) throw new Error('SP1_PROVER_JOURNAL_MISMATCH')
       if (p.vkFullHex === undefined) throw new Error('SP1_PROVER_MISSING_VK_FULL')
       provedItems.push({
         run,
@@ -408,19 +405,17 @@ export function createSp1ProverClient(baseUrl: string, options: Sp1ProverClientO
     const batch = await proveBatch(provedItems.map(p => ({
       receiptHex: p.receiptHex,
       vkFullHex: p.vkFullHex,
-      journal: p.run.journal,
+      journalHex: bytesToHex(p.run.journal),
     })))
     return putWasiProcessBatchProof(cas, {
       receipt: batch.receipt,
       batchJournal: batch.journal,
       aggregatorVk: batch.aggregatorVk,
       entries: provedItems.map(p => ({
+        profile: 'sp1-rv64-wasi/v1' as const,
         engine: 'aot' as const,
         image: p.vkHex,
-        journal: p.run.journal,
-        executables: p.run.invocation.executables,
-        output: p.run.output,
-        reads: p.run.observed,
+        run: p.run,
         sp1: p.sp1,
       })),
     })

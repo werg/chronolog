@@ -12,7 +12,7 @@ mod cas;
 mod module;
 
 use alloc::{format, string::String, vec::Vec};
-use cas::{domain_hash, hex};
+use cas::hex;
 use chronolog_shown::{
     value::{self, Item},
     Found, Row,
@@ -199,9 +199,11 @@ pub fn answer(ask: &[u8]) -> Result<String, Refused> {
         return Err(Refused::Changed);
     }
 
-    // The commitment that a sealed run of this module has in its journal, under the key that opens it there (docs/WASI_PROCESS_PROOFS.md, "Sealed runs")
+    // The leaf of `program` that a hidden run of this module has, under the key that opens it there (docs/RUN_STATEMENT.md)
     let keys: Vec<Hash> = links.list().and_then(|l| l.iter().map(hash).collect()).ok_or(Refused::Form)?;
-    let links = json_list(keys.iter().map(|key| format!("\"{}\"", hex(&domain_hash("chronolog-wasi-seal/v1", &[key, json(program.module).as_bytes()].concat())))));
+    let named = module::hash_of(program.module).ok_or(Refused::Program)?;
+    let sha = |parts: &[&[u8]]| -> Hash { parts.iter().fold(Sha256::new(), |all, part| all.chain_update(part)).finalize().into() };
+    let links = json_list(keys.iter().map(|key| format!("\"{}\"", hex(&chronolog_run_statement::leaf(sha, key, chronolog_run_statement::Field::Program, &named)))));
 
     let code = match module.or_null(bytes).ok_or(Refused::Form)? {
         None => None,
@@ -214,7 +216,7 @@ pub fn answer(ask: &[u8]) -> Result<String, Refused> {
         said.push(claimed(text(name).ok_or(Refused::Form)?, of, &program, code.as_ref())?);
     }
     Ok(format!(
-        "{{\"format\":\"{ANSWER}\",\"under\":{under},\"topic\":{},\"unchangedSinceMs\":{},\"sealed\":{sealed},\"modules\":{links},\"claims\":{}}}",
+        "{{\"format\":\"{ANSWER}\",\"under\":{under},\"topic\":{},\"unchangedSinceMs\":{},\"sealed\":{sealed},\"programs\":{links},\"claims\":{}}}",
         if says_topic.bool().ok_or(Refused::Form)? { json(topic) } else { String::from("null") },
         same_since.map_or(String::from("null"), |at| format!("{at}")),
         json_list(said.into_iter()),

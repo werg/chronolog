@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { runJournal, stateRun, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, type ChronologProgramLimits } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { HostFaultError } from './sandbox-errors.js'
@@ -8,7 +8,8 @@ import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import {
   executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
-import { adoptWasiProcessProof, runWasiProcessForProof, type WasiProcessProof } from './wasi-process-proof.js'
+import { adoptWasiProcessProof, putWasiProcessProof, runWasiProcessForProof, type WasiProcessRun } from './wasi-process-proof.js'
+import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 
 // Per-program limits: a package's `tool.limits` bound each run of its commands, at any spawn
 // depth, within the descriptor's caps. Each case runs in a one-shot run and in a resident
@@ -234,7 +235,7 @@ describe('per-program limits', () => {
     expect(await run({ maxFuel: 10 * RUN_FUEL })).toMatchObject({ exitCode: 0 })
   })
 
-  it('proves a run under its programs\' limits, which the pre-state binds, and adopts no other limits', async () => {
+  it('proves a run under its programs\' limits, which its statement has, and adopts no other limits', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const hello = wasm(`(module ${fdWrite} (memory (export "memory") 1) (data (i32.const 16) "hi")
       (func (export "_start") (i32.store (i32.const 0) (i32.const 16)) (i32.store (i32.const 4) (i32.const 2))
@@ -247,24 +248,26 @@ describe('per-program limits', () => {
       runWasiProcessForProof({ cas, partition: 'public', context: {}, inputs: { args: ['hello'] }, descriptor: await descriptor(limits) })
     const plain = await prove()
     const limited = await prove({ maxFuel: 1_000_000, maxMemoryBytes: 2 * PAGE })
-    // The same work under a budget: the same output and fuel, a pre-state that names the limits.
+    // The same work under a budget: the same output and fuel, and another grant, which names the limits.
     expect([plain.output, limited.output]).toMatchObject([{ exitCode: 0, stdout: 'hi' }, { exitCode: 0, stdout: 'hi' }])
-    expect(limited.statement.fuel).toEqual(plain.statement.fuel)
-    expect(limited.statement.preState).not.toBe(plain.statement.preState)
+    expect(limited.fields.fuel).toEqual(plain.fields.fuel)
+    expect(limited.fields.grants).not.toEqual(plain.fields.grants)
     expect([plain.input.programLimits, limited.input.programLimits]).toEqual([undefined, { maxFuel: 1_000_000, maxMemoryBytes: 2 * PAGE }])
     expect([plain.input.executables[0]!.limits, limited.input.executables[0]!.limits]).toEqual([undefined, { maxFuel: 1_000_000, maxMemoryBytes: 2 * PAGE }])
 
     // Adopting: a proof must name the package's own limits, not fewer or others.
     const d = await descriptor({ maxFuel: 1_000_000, maxMemoryBytes: 2 * PAGE })
-    const exe = limited.invocation.executables[0]!
-    const adopt = (executables: unknown) => adoptWasiProcessProof(cas, 'public', d, { args: ['hello'] }, {
-      outputRef: casRef('0'.repeat(64)), readsRef: casRef('0'.repeat(64)), executables,
-    } as unknown as WasiProcessProof)
-    await expect(adopt([{ package: exe.package, bin: exe.bin, module: exe.module, env: exe.env }])).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
-    await expect(adopt([{ ...exe, limits: { maxFuel: 2_000_000, maxMemoryBytes: 2 * PAGE } }])).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
-    await expect(adopt([{ ...exe, limits: { maxFuel: 1_000_000 } }])).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
-    // Its own limits pass this check; this stub then fails for having no journal.
-    await expect(adopt([exe])).rejects.toThrow('WASI_PROCESS_PROOF_FORMAT')
+    const adopt = async (run: WasiProcessRun) => adoptWasiProcessProof(cas, 'public', d, { args: ['hello'] }, await putWasiProcessProof(cas, {
+      profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: new Uint8Array([1, 0, 0, 0]), run,
+    }))
+    for (const other of [undefined, { maxFuel: 2_000_000, maxMemoryBytes: 2 * PAGE }, { maxFuel: 1_000_000 }]) {
+      const { fields, ...run } = await prove(other)
+      // Also if it says it was this program, as the packages differ by their limits
+      const said = { ...run, fields: { ...fields, program: limited.fields.program } }
+      await expect(adopt({ ...said, stated: stateRun(run.invocation.salt, said.fields), journal: runJournal(stateRun(run.invocation.salt, said.fields).run) })).rejects.toThrow('WASI_PROCESS_INVOCATION_MISMATCH')
+    }
+    // Its own limits pass this check, and only the receipt, which is none, is refused
+    await expect(adopt(limited)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
   })
 })
 

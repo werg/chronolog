@@ -22,7 +22,7 @@ import {
   type LogEntry,
 } from '@chronolog/kernel'
 import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
-import { opensWrites, type BindRegister } from './datalog-authority.js'
+import { opensWrites, type AuthorityAssertion, type BindRegister } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -36,7 +36,7 @@ import type {
   DomainLogGenesis,
   LogSettings,
   CandidateState,
-  CandidateProgram,
+  CandidateOptions,
   CandidateSimulationOptions,
   DomainCandidate,
   LogSessionOptions,
@@ -46,7 +46,7 @@ import type {
 } from './log-session-types.js'
 import { type GroupEpochSpec, groupEpoch } from './log-session-genesis.js'
 import { createLog } from './log-session-authority-commands.js'
-import { openOwn, refusePrivate } from './log-session-authoring.js'
+import { haveKeys, openOwn, refusePrivate } from './log-session-authoring.js'
 import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
@@ -61,6 +61,10 @@ export interface LogSessionBranchesAccess {
   readonly hasTopic: LogSession['hasTopic']
   readonly modulePrograms: ModulePrograms | null
   programFor(b: BindRegister): Promise<LogProgram>
+  /** Has a copy go on as if `a` stood at the end of the log. Why it can't, or null. */
+  carryOut(engine: DomainFoldEngine, a: AuthorityAssertion): Promise<string | null>
+  readonly keyOf: LogSession['keyOf']
+  readonly wantKeys: LogSession['wantKeys']
   queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs?: ModulePrograms | null): Promise<unknown>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
@@ -123,7 +127,7 @@ export interface LogSessionBranchesAccess {
  * A write as `authorCommand` would make it, for one fold here and nobody else. Its request and its seed come from what it
  * says and what it is written on: the same write simulated and then applied is the same entry, and finds the same runs.
  */
-function isolatedEntry(session: LogSessionBranchesAccess, spec: DomainRecord, engine: DomainFoldEngine, parts: Parameters<SessionBranchEngine['apply']>[0], options: CandidateSimulationOptions) {
+async function isolatedEntry(session: LogSessionBranchesAccess, spec: DomainRecord, engine: DomainFoldEngine, parts: Parameters<SessionBranchEngine['apply']>[0], options: CandidateSimulationOptions) {
   const at = options.authorTimeMs ?? session.now()
   const draft = {
     at, commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input })), notes: session.guestCredentialNotes(spec),
@@ -132,8 +136,12 @@ function isolatedEntry(session: LogSessionBranchesAccess, spec: DomainRecord, en
     approved: true,
   }
   const key: Uint8Array = sha256Sync(encodeKernelCbor([spec.domain, draft, options.request ?? null, parts.map(p => engine.getTopicLastOp(p.topic))]))
-  const { entry } = openOwn(session, spec.domain, { ...draft, request: options.request ?? { id: bytesToHex(key) } }, key)
-  return { entry, key: bytesToHex(key) }
+  const said = { ...draft, request: options.request ?? { id: bytesToHex(key) } }, { entry } = openOwn(session, spec.domain, said, key)
+  // Whose signatures its commands carry, as `stageAuthored` names them and has their keys: a batch program refuses an entry that leaves one out
+  const signers = engine.signersOf(entry).filter(id => bytesToHex(id) !== session.identity.id)
+  if (signers.length === 0) return { entry, key: bytesToHex(key) }
+  await haveKeys(session, signers)
+  return { entry: openOwn(session, spec.domain, { ...said, signers }, key).entry, key: bytesToHex(key) }
 }
 
 /** Candidates and local branches both fold one isolated entry. Only
@@ -150,7 +158,7 @@ async function foldIsolated(
   signal?.throwIfAborted()
   const isPublic = domainLabel(spec) === 'public', cas = scratch?.cas ?? session.modulePrograms?.options.cas
   if (!isPublic && cas !== undefined && options.content !== undefined && options.content.length > 0) options = { ...options, content: await session.triedContent(cas, spec.domain, options.content) }
-  const { entry, key } = isolatedEntry(session, spec, engine, parts, options), factId = entry.id
+  const { entry, key } = await isolatedEntry(session, spec, engine, parts, options), factId = entry.id
   if (isPublic && scratch === undefined) await refusePrivate(session.claimed, declaredContent(entry, 'public'))
   await session.readyFor([entry])
   if (signal) session.abortable.set(factId, signal)
@@ -176,7 +184,7 @@ async function foldIsolated(
  * same engine and programs as the log; nothing is stored, sent or shown to the live engine. The
  * base stays as it was when the candidate opened, whatever the log does meanwhile.
  */
-export async function openCandidate(session: LogSessionBranchesAccess, domain: string, options: { readonly programs?: Readonly<Record<string, CandidateProgram>>; readonly trial?: boolean } = {}): Promise<DomainCandidate> {
+export async function openCandidate(session: LogSessionBranchesAccess, domain: string, options: CandidateOptions & { readonly trial?: boolean } = {}): Promise<DomainCandidate> {
   const spec = session.domainSpecs.get(domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   // The candidate starts from the live engine with the log's current bindings
@@ -198,6 +206,10 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)
     base.rebind(topic, program.hash)
+  }
+  for (const act of options.after ?? []) {
+    const refused = await session.carryOut(base, act)
+    if (refused !== null) throw new SessionError('CANDIDATE_BIND_REFUSED', `CANDIDATE_BIND_REFUSED: ${refused}`)
   }
   const view = (engine: DomainFoldEngine): CandidateState => ({
     topicState: topic => engine.getTopicState(topic),
@@ -404,14 +416,14 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   ): SessionBranchEngine['apply'] => async (parts, options) => {
     abort.signal.throwIfAborted()
     options?.signal?.throwIfAborted()
-    const baseEngine = head()
-    if (use === 'apply' && cachePreview && lastSimulation !== null && lastSimulation.base === baseEngine && options?.authorTimeMs !== undefined && parts.length > 0) {
-      const { key } = isolatedEntry(session, spec, baseEngine, parts, {
+    if (use === 'apply' && cachePreview && lastSimulation !== null && lastSimulation.base === head() && options?.authorTimeMs !== undefined && parts.length > 0) {
+      const { key } = await isolatedEntry(session, spec, head(), parts, {
         authorTimeMs: options.authorTimeMs,
         ...(options.expects !== undefined && { expects: options.expects }),
         ...(options.content !== undefined && { content: options.content }),
       })
-      if (lastSimulation.key === key) {
+      // Another apply may have used it up, or moved the head, meanwhile
+      if (lastSimulation?.key === key && lastSimulation.base === head()) {
         const hit = lastSimulation
         lastSimulation = null
         commit?.(hit.next)
@@ -419,7 +431,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       }
     }
     if (use === 'apply') lastSimulation = null
-    const next = baseEngine.clone()
+    const baseEngine = head(), next = baseEngine.clone()
     const { factId, outcomes, key } = await foldOn(next, parts, options)
     abort.signal.throwIfAborted()
     const accepted = outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')

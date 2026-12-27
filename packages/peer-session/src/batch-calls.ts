@@ -121,17 +121,25 @@ export class BatchCalls {
     }
   }
 
+  /** Has `engine`, a copy, go on as if `a` stood at the end of the log, in place of `bound` or as the first: the register it made, or why the program can't take over. */
+  async carryOut(engine: DomainFoldEngine, a: Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>, domain: string, bound?: BindRegister): Promise<BindRegister | BatchBindRefused> {
+    const next = this.#next(a, domain, bound)
+    await syncBinding(engine, next, this.access.programs, exactNames([...this.access.bindings(), next]), b => this.access.programFor(b))
+    const refused = engine.followed.get(next.topics[0]!)?.refused ?? null
+    return refused === null ? next : { ok: false, code: 'BATCH_PROGRAM_NOT_FOLLOWED', reason: `${next.topics.join(', ')} can't go on with this program: ${refused}` }
+  }
+
   /**
    * What stands against binding a batch program as `a` says, in place of `bound` or as the first, to its topics as they are now, or null. In the log its place there
    * decides, and whoever writes it can do nothing about it any more.
    */
   async problem(a: Extract<AuthorityAssertion, { readonly relation: 'bind' | 'rebind' }>, domain: string, bound?: BindRegister): Promise<BatchBindRefused | null> {
-    const next = this.#next(a, domain, bound), engine = this.access.live(domain)?.clone(), names = next.topics.join(', '), { programs } = this.access
+    const engine = this.access.live(domain)?.clone(), { programs } = this.access
     // A private domain whose readers have no key yet has no state either
     if (engine === undefined || this.access.states.epochs(domain)?.length === 0) return null
-    await syncBinding(engine, next, programs, exactNames(this.access.bindings()), b => this.access.programFor(b))
-    const refused = engine.followed.get(next.topics[0]!)?.refused ?? null, program = programs.get(next.programHash, domain)
-    if (refused !== null) return { ok: false, code: 'BATCH_PROGRAM_NOT_FOLLOWED', reason: `${names} can't go on with this program: ${refused}` }
+    const next = await this.carryOut(engine, a, domain, bound)
+    if ('ok' in next) return next
+    const program = programs.get(next.programHash, domain), names = next.topics.join(', ')
     if (!isBatch(program) || (await engine.batchTopics()).some(([topic]) => engine.programAt(topic) === program.hash)) return null
     const first = await program.first(next)
     return 'refused' in first ? { ok: false, code: 'BATCH_GENESIS_REFUSED', reason: `the program of ${names} can't begin: ${first.refused}` } : null

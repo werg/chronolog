@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 
 /** What tools/build-receipt-verifier.mjs compiles. */
-const SOURCES = ['proofs/wasi/Cargo.toml', 'proofs/wasi/Cargo.lock', 'proofs/wasi/scripts/rustc-reproducible.sh', 'proofs/wasi/verifier/Cargo.toml', 'proofs/wasi/verifier/src/**', 'proofs/wasi/core/Cargo.toml', 'proofs/wasi/core/src/**']
+const SOURCES = ['proofs/wasi/Cargo.toml', 'proofs/wasi/Cargo.lock', 'proofs/wasi/scripts/rustc-reproducible.sh', 'proofs/wasi/verifier/Cargo.toml', 'proofs/wasi/verifier/src/**', 'proofs/wasi/core/Cargo.toml', 'proofs/wasi/core/src/**', 'rust/core/run-statement/Cargo.toml', 'rust/core/run-statement/src/**']
 
 /** The digest of those files, which the build pins: a change that was not rebuilt fails the ordinary suite. */
 export function receiptVerifierSources(root: string): string {
@@ -39,6 +39,8 @@ const SP1_GUEST_SOURCES = [
   'proofs/wasi/scripts/rustc-reproducible.sh',
   'proofs/wasi/core/Cargo.toml',
   'proofs/wasi/core/src/**',
+  'rust/core/run-statement/Cargo.toml',
+  'rust/core/run-statement/src/**',
   'proofs/wasi/compiler/Cargo.toml',
   'proofs/wasi/compiler/src/**',
   'proofs/wasi/sp1/sha2-sp1/Cargo.toml',

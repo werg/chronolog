@@ -941,7 +941,7 @@ directories' cleanup work:
   - A one-shot run moves the same way: its staged commands are sealed at each such rename, then
     the `move`, and its lookups and listings translate through its moves. Its directories in
     `/tmp` move with everything below them, and the refusals are the resident host's. The
-    `posix/v1` proof host (`proofs/wasi/core/src/vfs.rs`) mirrors it; both answer the shared
+    `posix/v1` proof host (`proofs/system/core/src/vfs.rs`) mirrors it; both answer the shared
     vector in `proofs/wasi/fixtures/vfs-moves.json` alike, and they change together.
   - A proc-tree process may stage a `move` only with both ends within its `vfsAllow`.
 - A rename never crosses between `/tmp` and the drive. It answers `XDEV`, and `shutil.move` copies

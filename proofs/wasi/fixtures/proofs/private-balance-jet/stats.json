@@ -1,11 +1,11 @@
 {
   "engine": "jet",
-  "imageId": "85344b201e7021747bfd5233932f16518e71c8880281b775c81be7175fcda6a8",
-  "pagingCycles": 212989,
-  "proveMs": 500524,
-  "receiptBytes": 225784,
-  "segmentPo2": 19,
+  "imageId": "e994f15cd3313e13bc944b3d8cb2551f4ef777acbda013a11a1f0e91a4f3c2b7",
+  "pagingCycles": 196176,
+  "proveMs": 301973,
+  "receiptBytes": 223354,
+  "segmentPo2": 18,
   "segments": 2,
-  "totalCycles": 655360,
-  "userCycles": 386909
+  "totalCycles": 524288,
+  "userCycles": 193272
 }

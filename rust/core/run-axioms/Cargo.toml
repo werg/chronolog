@@ -11,5 +11,6 @@ name = "run-axioms"
 path = "src/bin/run-axioms.rs"
 
 [dependencies]
+chronolog-run-statement = { path = "../run-statement" }
 chronolog-sealed-guest = { path = "../sealed-guest" }
 sha2 = { version = "=0.10.9", default-features = false }

@@ -423,10 +423,13 @@ export const pathsOf = (rows: ShownRows['rows']): Path[] => rows.flatMap(({ path
 export const HISTORY: Path = ['history', 'list']
 export const inHistory = (path: Path): boolean => path.length > HISTORY.length && HISTORY.every((step, i) => path[i] === step)
 
-/** What stands at `paths`. With one into the history `proof` is a CBOR list: the proof under `root`, the one of the list, and one for each item that is looked into. */
-function answersAt(root: Uint8Array, paths: readonly Path[], proof: Uint8Array): readonly Answer[] {
+/**
+ * What stands at `paths`, and the witness under `root` itself. With a path into the history `proof` is a CBOR list: that witness, the one of the list, and one for each item that
+ * is looked into. So what a proof is of, its first byte doesn't say.
+ */
+function answersAt(root: Uint8Array, paths: readonly Path[], proof: Uint8Array): { readonly answers: readonly Answer[]; readonly under: Uint8Array } {
   const into = paths.flatMap((path, i) => inHistory(path) ? [i] : [])
-  if (into.length === 0) return checkAll(root, paths, proof)
+  if (into.length === 0) return { answers: checkAll(root, paths, proof), under: proof }
   const proofs = decodeKernelCbor(proof), bad = (why: string) => new Error(`a proof of what came of an entry: ${why}`)
   if (!Array.isArray(proofs) || !proofs.every(p => p instanceof Uint8Array) || !equalBytes(encodeKernelCbor(proofs), proof)) throw bad('no list of proofs')
   let used = 0
@@ -444,7 +447,7 @@ function answersAt(root: Uint8Array, paths: readonly Path[], proof: Uint8Array):
   }
   for (const rows of items.values()) for (const [n, answer] of checkAll(rootAt(answers[rows[0]!]!)!, rows.map(i => paths[i]!.slice(3)), next()).entries()) answers[rows[n]!] = answer
   if (used < proofs.length) throw bad('one too many')
-  return answers
+  return { answers, under: proofs[0]! }
 }
 
 /** Thrown when a ZK proof verifier WASM module has not been lazily loaded yet. */
@@ -530,6 +533,8 @@ function readZkShown(
   const taker = shown.rows[0]?.taker ?? null
   if (taker !== null && source === null) throw new ShownError('shown:source', 'only a row of a named log can be taken')
   const { isPrivate, ...decoded } = decodeZkStmt(statement)
+  // Only what has a mark can be taken: without one nobody could tell that it was before
+  if (taker !== null && (decoded.shape === 'total' || decoded.shape === 'balance' || decoded.mark.every(b => b === 0))) throw new ShownError('shown:form', 'a proof without a mark takes nothing')
   const isTimeCheckedShape = decoded.shape === 'seat' || decoded.shape === 'lasting' || decoded.shape === 'message' || decoded.shape === 'map_message'
   if (isTimeCheckedShape && at !== null && decoded.validAtMinute * 60_000 + MAX_ZK_VALID_AT_LAG_MS < at) {
     throw new ShownError('shown:old', 'zk statement validAtMinute is older than the entry timestamp')
@@ -582,9 +587,8 @@ function readZkShown(
   if (verdict === 'not-loaded') throw new ShownZkPending(verifier)
   if (verdict !== true) throw new ShownError('shown:proof', `zk stark proof failed for ${verifier}`)
 
-  // 3. Emit nullifier `once` mark if `mark` is non-zero and `taker` is set (raw STARK bytes are never stored in state!).
-  const nonZeroMark = decoded.mark.some(b => b !== 0)
-  const takes: OnceMark[] = taker !== null && nonZeroMark && source !== null
+  // 3. Emit nullifier `once` mark if `taker` is set (raw STARK bytes are never stored in state!).
+  const takes: OnceMark[] = taker !== null && source !== null
     ? [{ place: `${bytesToHex(source[0])}/${source[1]}`, mark: decoded.mark, ends: null }]
     : []
   const zk: GivenZk = { verifier, anchorPath, ...decoded, taken: taker }
@@ -598,11 +602,11 @@ function readZkShown(
   return { given, takes }
 }
 
-/** What stands at the rows under their root, and until when those that are taken can be. */
-export function readRows({ of, root, rows, proof }: ShownRows, held: HeldRoot | null): { readonly given: Given; readonly ends: readonly unknown[] } {
+/** What stands at the rows under their root, until when those that are taken can be, and the witness under the root itself, which has the salts of a private state. */
+export function readRows({ of, root, rows, proof }: ShownRows, held: HeldRoot | null): { readonly given: Given; readonly ends: readonly unknown[]; readonly under: Uint8Array } {
   if (isZkShownProof(proof)) throw new ShownError('shown:form', 'zk proof must be checked through takeShown')
-  let answers: readonly Answer[] = []
-  try { if (rows.length > 0) answers = answersAt(root, pathsOf(rows), proof) } catch (error) {
+  let answers: readonly Answer[] = [], under = proof
+  try { if (rows.length > 0) ({ answers, under } = answersAt(root, pathsOf(rows), proof)) } catch (error) {
     if (error instanceof HostFaultError) throw error
     throw new ShownError('shown:proof', error instanceof Error ? error.message : 'it is no proof')
   }
@@ -617,7 +621,7 @@ export function readRows({ of, root, rows, proof }: ShownRows, held: HeldRoot | 
       return { path, found: answer.found, value: answer.found === false ? null : answer.found === 'value' ? answer.value : answer.found === 'record' ? answer.bytes : answer.count, taken: taker }
     }),
   }
-  return { given, ends }
+  return { given, ends, under }
 }
 
 /** Whether a source's rule lets an entry dated `at` go by these rows. */
@@ -637,8 +641,9 @@ export interface ShownTaken {
 }
 
 /** The marks of the rows that are taken. `at`: the entry's date; a row that says until when it can be taken can't be later. */
-function takenRows([log, domain]: SourceOf, { given: { rows }, ends: said }: ReturnType<typeof readRows>, at: number | null, openProof: Uint8Array): OnceMark[] {
-  const isPrivateWitness = openProof.length > 0 && openProof[0] === 1
+function takenRows([log, domain]: SourceOf, { given: { rows }, ends: said, under }: ReturnType<typeof readRows>, at: number | null): OnceMark[] {
+  // Every way to show one row has to give one mark. So this goes by the witness under the root, whatever else the part shows
+  const isPrivateWitness = under[0] === 1
   return rows.filter(r => r.taken !== null).map(({ path, taken }, i) => {
     const ends = said[i]
     if (ends !== null && !isMs(ends)) throw new ShownError('shown:path', 'this row does not say until when it can be taken')
@@ -647,7 +652,7 @@ function takenRows([log, domain]: SourceOf, { given: { rows }, ends: said }: Ret
     // row uses `BLAKE3_KEYED(K_TAG, rowSalt || outboxPurposeContext(...))` under `ends: null`
     // (`ever/...`) so open delivery and hidden ZK `Shape::MapMessage` share one exact `once` mark.
     if (isPrivateWitness && path.length === 3 && path[0] === 'out') {
-      const rowSalt = extractPrivatePathSalt(openProof, path)
+      const rowSalt = extractPrivatePathSalt(under, path)
       if (rowSalt === null) throw new ShownError('shown:proof', 'private outbox row witness missing blind salt')
       const context = outboxPurposeContext(taken!, { log, domain, map: path.slice(0, -1) })
       return { place: `${bytesToHex(log)}/${domain}`, mark: saltOnceMark(rowSalt, context), ends: null }
@@ -693,7 +698,7 @@ export function takeShown(
       return { given, record: null, takes }
     }
     const read = readRows(shown, held)
-    return { given: read.given, record: null, takes: takenRows([ctx.log, domain], read, at, shown.proof) }
+    return { given: read.given, record: null, takes: takenRows([ctx.log, domain], read, at) }
   }
   if (typeof of !== 'string') {
     if (isEarly(shown.word)) throw notHere()
@@ -706,7 +711,7 @@ export function takeShown(
       return { given, record: null, takes }
     }
     const read = readRows(shown, held)
-    return { given: read.given, record: null, takes: takenRows(of, read, at, shown.proof) }
+    return { given: read.given, record: null, takes: takenRows(of, read, at) }
   }
   if (record === null) throw new ShownError('shown:source', `this domain has no source ${of}`)
   const { rule } = record
@@ -721,7 +726,7 @@ export function takeShown(
   }
   if (next.ended === null) fitsRule(next, shown.rows, at)
   const read = readRows(shown, held)
-  return { given: said?.early === undefined ? read.given : { ...read.given, early: said.early }, record: next, takes: next.ended === null ? takenRows(source, read, at, shown.proof) : [], ...(may.early && settled ? { settled } : {}) }
+  return { given: said?.early === undefined ? read.given : { ...read.given, early: said.early }, record: next, takes: next.ended === null ? takenRows(source, read, at) : [], ...(may.early && settled ? { settled } : {}) }
 }
 
 /**

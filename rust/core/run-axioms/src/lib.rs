@@ -7,4 +7,7 @@ pub mod axioms;
 #[path = "../../../../proofs/wasi/core/src/json.rs"]
 #[allow(dead_code, clippy::inherent_to_string)]
 pub mod json;
+// The fields of a run as `zk verify --json` has them
+#[path = "../../../../proofs/wasi/core/src/view.rs"]
+pub mod view;
 pub mod run;

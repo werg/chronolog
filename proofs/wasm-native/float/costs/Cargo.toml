@@ -1,0 +1,16 @@
+[package]
+name = "chronolog-wasm-native-float-costs"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "How many lines and words of the machine an operation of floating point takes"
+
+[dependencies]
+chronolog-wasm-compiler = { path = "../../../system/compiler" }
+chronolog-wasm-native = { path = "../.." }
+chronolog-wasm-native-float = { path = ".." }
+binius-core = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-circuits = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-frontend = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+rand = "0.10.1"

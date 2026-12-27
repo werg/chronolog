@@ -1,13 +1,12 @@
 //! Stamp Mode B RV64IM ELFs + witnesses (and universal `wasi-sp1-ref` / `wasi-sp1-compiler` / `wasi-sp1-quantum` witnesses) for GPU/CPU proving.
 //!
 //! Usage:
-//!   cargo run --release --example stamp_sp1 -- <base-elf> <ref-elf> <out-dir> [--case <name>]... [--all-stale] [--all-cases] [--ref-case <name>]... [--compile-case <name>]... [--input <name> <input.json> <journal.json>]... [--heavy-sum-sort <bytes>]... [--quantum-chain <name> <wasm-rel> <max-step-fuel> <max-steps>]...
+//!   cargo run --release --example stamp_sp1 -- <base-elf> <ref-elf> <out-dir> [--case <name>]... [--all-stale] [--all-cases] [--ref-case <name>]... [--compile-case <name>]... [--input <name> <input.json> <journal.bin>]... [--heavy-sum-sort <bytes>]... [--quantum-chain <name> <wasm-rel> <max-step-fuel> <max-steps>]...
 
-use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, cas_ref};
-use chronolog_wasi_proof_core::host::{base64_decode, Executable, Limits, UserAnswer};
-use chronolog_wasi_proof_core::json::parse as parse_json;
+use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_ref, hex};
+use chronolog_wasi_proof_core::host::{Executable, Limits};
+use chronolog_wasi_proof_core::request::{self, unhex};
 use chronolog_wasi_proof_core::statement::Invocation;
-use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
 use chronolog_wasm_compiler::abi::TargetArch;
 use chronolog_wasm_compiler::exec::quantum::{encode_quantum_witness, run_quantum_step};
 use chronolog_wasm_compiler::frontend::compile_module;
@@ -19,146 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-fn read_module(spec: &str, base_dir: &Path) -> Vec<u8> {
-    if let Some(b64) = spec.strip_prefix("base64:") {
-        base64_decode(b64).expect("base64 module")
-    } else {
-        std::fs::read(base_dir.join(spec)).unwrap_or_else(|e| panic!("read {}: {e}", base_dir.join(spec).display()))
-    }
-}
-
-fn parse_hex32(s: &str) -> [u8; 32] {
-    assert_eq!(s.len(), 64, "expected 64-hex string");
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap();
-    }
-    out
-}
-
-fn opt_int(v: &Value, key: &str) -> Option<i64> {
-    match &v[key] {
-        Value::Null => None,
-        n => Some(n.as_i64().unwrap()),
-    }
-}
-
-fn opt_str(v: &Value, key: &str) -> Option<String> {
-    match &v[key] {
-        Value::Null => None,
-        s => Some(s.as_str().unwrap().to_string()),
-    }
-}
-
-fn user_answer(v: &Value) -> UserAnswer {
-    let one = |u: &Value| (u["user"].as_str().unwrap().to_string(), u["uid"].as_i64().unwrap());
-    match v {
-        Value::Null => UserAnswer::None,
-        Value::Array(items) => UserAnswer::All(items.iter().map(one).collect()),
-        u => {
-            let (n, id) = one(u);
-            UserAnswer::One(n, id)
-        }
-    }
-}
-
-fn decode_limits(v: Option<&Value>) -> Limits {
-    let Some(obj) = v.and_then(Value::as_object) else { return Limits::default() };
-    Limits {
-        max_fuel: obj.get("maxFuel").and_then(Value::as_u64),
-        max_memory_bytes: obj.get("maxMemoryBytes").and_then(Value::as_u64),
-    }
-}
-
 fn decode_invocation(v: &Value, base_dir: &Path) -> (Invocation, Vec<u8>) {
-    let module = read_module(v["module"].as_str().unwrap(), base_dir);
-    let mut inv = Invocation {
-        args: v["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect(),
-        cwd: v["cwd"].as_str().unwrap().to_string(),
-        stdin: base64_decode(v["stdinBase64"].as_str().unwrap()).unwrap(),
-        time_ms: v["timeMs"].as_i64().unwrap(),
-        intent_id: v["intentId"].as_str().unwrap().to_string(),
-        max_fuel: v["maxFuel"].as_u64().unwrap(),
-        max_memory_bytes: v["maxMemoryBytes"].as_u64().unwrap(),
-        program_limits: decode_limits(v.get("programLimits")),
-        salt: parse_hex32(v["saltHex"].as_str().unwrap()),
-        purpose: parse_hex32(v["purposeHex"].as_str().unwrap()),
-        reference: parse_hex32(v["referenceHex"].as_str().unwrap()),
-        package_inodes: v["packageInodes"].as_bool().unwrap(),
-        queries_log: v["queriesLog"].as_bool().unwrap(),
-        processes: v["processes"].as_str().map(str::to_string),
-        writes: v["writes"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect(),
-        ..Default::default()
-    };
-    if let Some(obj) = v["env"].as_object() {
-        for (k, val) in obj {
-            inv.env.push((k.clone(), val.as_str().unwrap().to_string()));
-        }
-    }
-    if let Some(obj) = v["packages"].as_object() {
-        for (k, val) in obj {
-            inv.packages.push((k.clone(), val.as_str().unwrap().to_string()));
-        }
-    }
-    for e in v["executables"].as_array().unwrap() {
-        let mut env = Vec::new();
-        if let Some(obj) = e["env"].as_object() {
-            for (k, val) in obj {
-                env.push((k.clone(), val.as_str().unwrap().to_string()));
-            }
-        }
-        inv.executables.push(Executable {
-            package: e["package"].as_str().unwrap().to_string(),
-            bin: e["bin"].as_str().unwrap().to_string(),
-            module: read_module(e["module"].as_str().unwrap(), base_dir),
-            env,
-            limits: decode_limits(e.get("limits")),
-        });
-    }
-    let d = &v["drive"];
-    inv.drive.mounted = d["mounted"].as_bool().unwrap();
-    if let Some(obj) = d["entries"].as_object() {
-        for (k, val) in obj {
-            let entry = if val.is_null() {
-                None
-            } else {
-                Some(VfsEntry {
-                    kind: val["kind"].as_str().unwrap().to_string(),
-                    ino: opt_int(val, "ino"),
-                    version: opt_int(val, "version"),
-                    mode: opt_int(val, "mode"),
-                    size: opt_int(val, "size"),
-                    page_root: opt_str(val, "pageRoot"),
-                    page_size: opt_int(val, "pageSize"),
-                    target: opt_str(val, "target"),
-                    updated_at_ms: opt_int(val, "updatedAtMs"),
-                })
-            };
-            inv.drive.entries.insert(k.clone(), entry);
-        }
-    }
-    if let Some(obj) = d["dirs"].as_object() {
-        for (k, val) in obj {
-            let kids = val.as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
-            inv.drive.dirs.insert(k.clone(), kids);
-        }
-    }
-    for n in d["nodes"].as_array().unwrap() {
-        let bytes = base64_decode(n["bytesBase64"].as_str().unwrap()).unwrap();
-        let links: Vec<[u8; 32]> = n["links"].as_array().unwrap().iter().map(|s| parse_hex32(s.as_str().unwrap())).collect();
-        let h = cas_node_hash(&bytes, &links);
-        inv.drive.nodes.insert(h, CasNode { bytes, links });
-    }
-    for a in v["answers"].as_array().unwrap() {
-        inv.answers.push((
-            a["key"].as_str().unwrap().to_string(),
-            parse_json(a["answerJson"].as_str().unwrap()).unwrap(),
-        ));
-    }
-    for u in v["users"].as_array().unwrap() {
-        inv.users.push((u["key"].as_str().unwrap().to_string(), user_answer(&u["value"])));
-    }
-    (inv, module)
+    request::read(&v.to_string(), base_dir).unwrap()
 }
 
 fn build_heavy_sum_sort_stdin(target_bytes: usize) -> Vec<u8> {
@@ -284,7 +145,7 @@ fn stamp_named_case(
     let (elf, witness, ms) = stamp_mode_b(base_elf, inv, &module);
     std::fs::write(out_dir.join(format!("{name}.elf")), &elf).unwrap();
     std::fs::write(out_dir.join(format!("{name}.witness")), &witness).unwrap();
-    std::fs::write(out_dir.join(format!("{name}.journal")), entry["journal"].as_str().unwrap()).unwrap();
+    std::fs::write(out_dir.join(format!("{name}.journal")), unhex(entry["journal"].as_str().unwrap()).unwrap()).unwrap();
     println!("[mode-b] {name}: elf={} B, witness={} B, stamp={ms:.2} ms", elf.len(), witness.len());
 }
 
@@ -372,7 +233,7 @@ fn main() {
                 let witness = inv.encode(&module);
                 std::fs::write(out_dir.join(format!("{out_name}.elf")), &ref_elf).unwrap();
                 std::fs::write(out_dir.join(format!("{out_name}.witness")), &witness).unwrap();
-                std::fs::write(out_dir.join(format!("{out_name}.journal")), entry["journal"].as_str().unwrap()).unwrap();
+                std::fs::write(out_dir.join(format!("{out_name}.journal")), unhex(entry["journal"].as_str().unwrap()).unwrap()).unwrap();
                 println!("[sp1-ref] {out_name}: elf={} B, witness={} B", ref_elf.len(), witness.len());
                 i += 2;
             }
@@ -405,7 +266,7 @@ fn main() {
                     "[mode-b-heavy] heavy-sum-sort ({target_bytes} B): elf={} B, witness={} B, stamp={ms:.2} ms, journal={}",
                     elf.len(),
                     witness.len(),
-                    String::from_utf8_lossy(&finished.journal)
+                    hex(&finished.journal)
                 );
                 i += 2;
             }

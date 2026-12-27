@@ -309,8 +309,8 @@ import { createCasAdapterMirrorStore, createCasMirrorHandler } from '@chronolog/
 
 /**
  * WinterCG / Cloudflare Workers zero-key public CAS mirror handler.
- * Serves /cas/:hash (with ETag, Range, and ?subgraph=1), /derivations/:drvHash,
- * /audits/:outputHash, and sandboxed /trees/:treeHash/*path with zero Node dependencies.
+ * Serves /cas/:hash (with ETag, Range, and ?subgraph=1) and sandboxed
+ * /trees/:treeHash/*path with zero Node dependencies.
  */
 export function createWorkerHandler(cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) {
   const mirrorStore = createCasAdapterMirrorStore(cas)

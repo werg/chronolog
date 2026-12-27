@@ -374,6 +374,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-run-statement"
+version = "0.1.0"
+
+[[package]]
 name = "chronolog-wasi-jet-guest"
 version = "0.1.0"
 dependencies = [
@@ -386,6 +390,7 @@ dependencies = [
 name = "chronolog-wasi-proof-core"
 version = "0.1.0"
 dependencies = [
+ "chronolog-run-statement",
  "sha1",
  "sha2",
  "wasmparser",

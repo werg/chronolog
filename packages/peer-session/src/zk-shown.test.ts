@@ -509,3 +509,39 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     })
   }, 90_000)
 })
+
+it('gives a private row of the outbox once, also when what is shown beside it leads into the history', async () => {
+  const owner = createLogIdentity(), service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() }), vaultKey = blake3Sync(utf8('vault-epoch-key'))
+  const finality = notaryPolicy(host.info().voterId, { quietMs: 150, intervalMs: 0 })
+  const genesis = await createLog(host, {
+    creator: owner, finality, trustedIssuers: [service.publicKeyHex], initialGroups: [groupEpoch('default', vaultKey)],
+    settings: { vault: { readers: { group: 'default' } } },
+  })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
+  open.push(app)
+  app.session.setGroupKey('default', vaultKey)
+  await app.sync()
+  const put = async (code: string) => `cas:sha256-${await app.cas.put(utf8(code), [], 'public')}`
+  const issuer = await put(`export default { reduce(state, tx) { return { ok: true, state: {}, outbox: [{ to: { domain: '/', topic: 'claims' }, slot: tx.payload.slot, payload: tx.payload.slot, amount: 5, kind: 7, receiver: 55, ends: null }] } }, query(s) { return s } }`)
+  const claims = await put(`export default { reduce(state, tx) { return { ok: true, state: { got: [...(state.got || []), ...tx.payload.items.map(i => i.payload)] } } }, query(s) { return s } }`)
+  expect(await app.session.bindTopic({ topic: 'vault/issuer', module: issuer, initialState: {} })).toMatchObject({ ok: true })
+  expect(await app.session.bindTopic({ topic: 'claims', module: claims, initialState: {}, config: { takesOutboxFrom: ['self:vault/vault/issuer'] } })).toMatchObject({ ok: true })
+  await app.sync()
+  for (const slot of ['a', 'b']) await app.write('vault/issuer', 'emit', { slot })
+  await expect.poll(async () => { await app.sync(); return app.session.finality('vault').finalCount }, { timeout: 30_000, interval: 100 }).toBe(2)
+
+  const to = outboxReceiverKey({ domain: '/', topic: 'claims' }), rows = [...app.session.settledEngine('vault')!.outboxRows().get(to)!.values()]
+  const claim = async (slot: string, beside: ShownRows['rows'] = [], instead?: ShownRows['rows'][number]) => {
+    const { id, payload } = rows.find(r => r.payload === slot)!, path = ['out', to, id]
+    const honest = (await app.show('vault', [{ path, taker: ['topic', 'claims'] }, { path: [...path, 'source'], taker: null }, { path: [...path, 'head'], taker: null }, ...beside], { self: true }))!
+    // As somebody would make it by hand: another last row, with the same proof
+    const shown = instead === undefined ? honest : { ...honest, rows: honest.rows.map(part => ({ ...part, rows: part.rows.with(-1, instead) })) }
+    const { outcome, rejectionCode } = await (await app.submit({ updates: [{ topic: 'claims', command: APPLY_OUTBOX, input: { items: [{ id, payload }] } }], shown })).materialized()
+    return rejectionCode ?? outcome
+  }
+  // The proof is a list of proofs then, and also when `history/list` itself is taken: its `ends` would lead into it
+  const entry: ShownRows['rows'] = [{ path: ['history', 'list', 0], taker: null }], list = { path: ['history', 'list'], taker: ['topic', 'claims'] }
+  expect([await claim('a'), await claim('a', entry), await claim('a', entry, list)]).toEqual(['accepted', 'shown:taken', 'shown:taken'])
+  expect([await claim('b', entry), await claim('b')]).toEqual(['accepted', 'shown:taken'])
+  expect(await app.query('claims', null)).toEqual({ got: ['a', 'b'] })
+}, 60_000)

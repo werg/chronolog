@@ -1,4 +1,4 @@
-//! Chronolog's one receipt checker: `chronolog-wasi-process-run/v3` receipts. Built for wasm32 it is
+//! Chronolog's one receipt checker, for proofs whose journal is the name of a run (docs/RUN_STATEMENT.md). Built for wasm32 it is
 //! `receipt-verifier.wasm` (tools/build-receipt-verifier.mjs), and the `zk` command links it.
 //!
 //! The reference image is compiled in: it proves any module, binding the module identity it
@@ -12,10 +12,10 @@ include!("image-id.rs");
 mod profile;
 use profile::{MAX_JOURNAL_BYTES, MAX_RECEIPT_BYTES};
 
-/// Whether a journal is of the two kinds. A sealed run that checked other proofs took them by the reference image its journal names, which its prover said: only this one counts.
-fn known(journal: &[u8]) -> bool {
+/// The reference image, as a journal names it.
+pub fn reference() -> [u8; 32] {
     let bytes: Vec<u8> = IMAGE_ID.iter().flat_map(|w| w.to_le_bytes()).collect();
-    chronolog_wasi_proof_core::statement::counts_inside(journal, &bytes.try_into().unwrap())
+    bytes.try_into().unwrap()
 }
 
 /// Verify against the reference image.
@@ -25,7 +25,7 @@ pub fn verify(receipt: &[u8], journal: &[u8]) -> bool {
 
 /// Verify against an explicit image (a trusted jet).
 pub fn verify_image(receipt: &[u8], journal: &[u8], image: [u32; 8]) -> bool {
-    if image == [0; 8] || !known(journal) || receipt.len() > MAX_RECEIPT_BYTES || journal.len() > MAX_JOURNAL_BYTES {
+    if image == [0; 8] || !chronolog_run_statement::stands_by(journal, &reference()) || receipt.len() > MAX_RECEIPT_BYTES || journal.len() > MAX_JOURNAL_BYTES {
         return false;
     }
     // Pinned bincode fixed-int LE layout: Receipt starts with InnerReceipt, whose Succinct
@@ -117,7 +117,7 @@ mod tests {
 
     /// A run proved on a jet: genuine, whatever becomes of the reference image.
     const RECEIPT: &[u8] = include_bytes!("../../fixtures/proofs/notes-jet/receipt.bin");
-    const JOURNAL: &[u8] = include_bytes!("../../fixtures/proofs/notes-jet/journal.json");
+    const JOURNAL: &[u8] = include_bytes!("../../fixtures/proofs/notes-jet/journal.bin");
     fn jet() -> [u32; 8] {
         let proof: serde_json::Value = serde_json::from_slice(include_bytes!("../../fixtures/proofs/notes-jet/proof.json")).unwrap();
         super::image_from_hex(proof["image"].as_str().unwrap()).unwrap()
@@ -147,12 +147,15 @@ mod tests {
         assert!(!verify(&bincode::serialize(&fake).unwrap(), JOURNAL));
     }
 
+    /// The journal of a run that took other proofs names the image by which it did. No receipt is needed to refuse another one.
     #[test]
-    fn another_format_has_no_image() {
-        for format in ["chronolog-page-auth/v2", "chronolog-page-projection/v2", "chronolog-wasi-process-run/v1", "chronolog-wasi-process-run/v2"] {
-            assert!(!verify_image(RECEIPT, format!("{{\"format\":\"{format}\",}}").as_bytes(), jet()));
+    fn a_run_that_took_proofs_by_another_image_is_refused() {
+        let by = |image: [u8; 32]| chronolog_run_statement::journal(&[7; 32], &image);
+        assert!(chronolog_run_statement::stands_by(&by(super::reference()), &super::reference()));
+        for journal in [by([1; 32]), vec![7; 31], vec![7; 33], b"{\"format\":\"chronolog-wasi-process-run/v3\"}".to_vec()] {
+            assert!(!chronolog_run_statement::stands_by(&journal, &super::reference()));
+            assert!(!verify(RECEIPT, &journal));
         }
-        assert!(!verify(&[0; 32], b"{}"));
     }
 
     #[test]

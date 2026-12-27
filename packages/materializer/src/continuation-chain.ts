@@ -9,6 +9,8 @@ import type { DerivationAnswer, DerivationTable } from './derivation-table.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import type { FuelMeter } from './wasm-sandbox.js'
 import {
+  quantumCheckpointRoot,
+  quantumInputDigest,
   verifyWasiProcessChainProof,
   type WasiProcessChainProof,
   type WasiProcessChainStatement,
@@ -99,6 +101,10 @@ export interface VerifyContinuationSp1ChainParams {
   readonly fromStateRef: string
   readonly toStateRef: string
   readonly chainProof: WasiProcessChainProof
+  /** The checkpoint that the last step left, which the proof names by its root. It says whether the program has ended. */
+  readonly endCheckpoint: Uint8Array
+  /** What the steps were given on their standard input, one after the other (default: nothing). The proof says it by its hash, and only the caller knows what it should have been. */
+  readonly stdin?: readonly Uint8Array[]
   readonly partition?: CasPartition
   readonly trustedStepVks?: ReadonlySet<string>
   readonly trustedAggregatorVks?: ReadonlySet<string>
@@ -117,8 +123,11 @@ export interface AdvanceContinuationFromSp1ChainParams {
   readonly definition: ContinuationDefinition
   readonly frontier: ContinuationFrontier
   readonly chainProof: WasiProcessChainProof
+  /** The checkpoint that the last step left, which the proof names by its root. It says whether the program has ended. */
+  readonly endCheckpoint: Uint8Array
+  /** What the steps were given on their standard input, one after the other (default: nothing). The proof says it by its hash, and only the caller knows what it should have been. */
+  readonly stdin?: readonly Uint8Array[]
   readonly fromStateRef?: string
-  readonly toStatus?: ContinuationStatus
   readonly intentionsRef?: string | null
   readonly partition?: CasPartition
   readonly trustedStepVks?: ReadonlySet<string>
@@ -405,7 +414,8 @@ export class ContinuationChain {
    */
   async advanceFromSp1Chain(options: {
     readonly chainProof: WasiProcessChainProof
-    readonly toStatus?: ContinuationStatus
+    readonly endCheckpoint: Uint8Array
+    readonly stdin?: readonly Uint8Array[]
     readonly intentionsRef?: string | null
     readonly trustedStepVks?: ReadonlySet<string>
     readonly trustedAggregatorVks?: ReadonlySet<string>
@@ -420,7 +430,8 @@ export class ContinuationChain {
         definition: this.definition,
         frontier: this.#frontier,
         chainProof: options.chainProof,
-        ...(options.toStatus === undefined ? {} : { toStatus: options.toStatus }),
+        endCheckpoint: options.endCheckpoint,
+        ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
         ...(options.intentionsRef === undefined ? {} : { intentionsRef: options.intentionsRef }),
         ...(options.trustedStepVks === undefined ? {} : { trustedStepVks: options.trustedStepVks }),
         ...(options.trustedAggregatorVks === undefined ? {} : { trustedAggregatorVks: options.trustedAggregatorVks }),
@@ -491,6 +502,21 @@ export async function readContinuationSp1State(
   return state
 }
 
+/** Whether a program goes on after a checkpoint with this root. Both guests write a magic, a version and the memory's length, 16 bytes, then flags. */
+function checkpointStatus(checkpoint: Uint8Array, root: string): ContinuationStatus {
+  if (checkpoint.length < 17 || quantumCheckpointRoot(checkpoint) !== root) invalid('SP1_CHECKPOINT_MISMATCH')
+  return (checkpoint[16]! & 2) !== 0 ? 'terminated' : 'runnable'
+}
+
+/** Whether the steps are those that the definition asks for: each may take its `quantumWork`, and has the input that the caller gave. */
+function assertSp1Work(definition: ContinuationDefinition, statement: WasiProcessChainStatement, stdin: readonly Uint8Array[] = []): void {
+  // The steps' files aren't checked against the definition's, so it may have none
+  if (definition.inputs.length > 0) invalid('SP1_INPUTS')
+  if (statement.maxStepFuel !== definition.quantumWork) invalid('SP1_WORK_MISMATCH')
+  if (stdin.length > statement.stepsCount ||
+    statement.inputDigests.some((digest, i) => digest !== quantumInputDigest(stdin[i] ?? new Uint8Array()))) invalid('SP1_INPUT_MISMATCH')
+}
+
 /**
  * Verify a `WasiProcessChainProof` against exact `fromState` (`startRamRoot`, `startCheckpointRoot`,
  * `fromStep`) and `toState` (`endRamRoot`, `endCheckpointRoot`, `toStep = toState.stepIndex - 1`),
@@ -528,6 +554,8 @@ export async function verifyContinuationSp1ChainProof(
   })
   if (statement.maxMemoryBytes !== fromState.maxMemoryBytes) invalid('SP1_STATE_MISMATCH')
   if (statement.stepsCount !== steps) invalid('SP1_STEP_MISMATCH')
+  assertSp1Work(params.definition, statement, params.stdin)
+  if (toState.status !== checkpointStatus(params.endCheckpoint, statement.endCheckpointRoot)) invalid('SP1_STATE_MISMATCH')
   if (params.expectedFuelUsed !== undefined && statement.totalFuelUsed !== params.expectedFuelUsed) {
     invalid('SP1_FUEL_MISMATCH')
   }
@@ -577,9 +605,11 @@ export async function advanceContinuationFromSp1Chain(
     invalid('SP1_FUEL_MISMATCH')
   }
 
+  assertSp1Work(definition, statement, params.stdin)
+
   const nextSequence = sequence(statement.toStep + 1)
   if (nextSequence !== fromState.stepIndex + statement.stepsCount) invalid('SP1_STEP_MISMATCH')
-  const toStatus = params.toStatus === undefined ? 'runnable' : status(params.toStatus)
+  const toStatus = checkpointStatus(params.endCheckpoint, statement.endCheckpointRoot)
   const intentionsRef = params.intentionsRef === undefined || params.intentionsRef === null
     ? null
     : ref(params.intentionsRef)

@@ -235,7 +235,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   }
 })
 
-// --- One-shot runs (`DemandVfs`) and the posix/v1 proof host (proofs/wasi/core/src/vfs.rs) ---
+// --- One-shot runs (`DemandVfs`) and the posix/v1 proof host (proofs/system/core/src/vfs.rs) ---
 
 it('a one-shot run moves as a resident step does: the same answers, the same commands (its mkdir names the mode) and the same reads', async () => {
   const store = new MemoryBytesStore()
@@ -373,7 +373,7 @@ it('a one-shot descriptor goes with what a rename moves, and stays where it was 
 it('a one-shot run and the proof host answer the shared vector of drive moves alike: each answer, the staged commands, the reads and what they look at', () => {
   const vector = JSON.parse(readFileSync(VECTOR, 'utf8')) as { cases: VectorCase[] }
   expect(vector.cases.length).toBeGreaterThan(1)
-  // proofs/wasi/core/tests/vfs_moves.rs runs the same ops on the proof host and expects these
+  // proofs/system/core/tests/vfs_moves.rs runs the same ops on the proof host and expects these
   for (const c of vector.cases) expect(runVectorCase(c), c.name).toEqual(c.expect)
 })
 

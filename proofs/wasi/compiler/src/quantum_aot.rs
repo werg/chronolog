@@ -398,6 +398,7 @@ fn push_u64_dec(out: &mut String, mut n: u64) {
 pub fn build_aot_quantum_journal(
     module_ref: &str,
     max_memory_bytes: u64,
+    max_step_fuel: u64,
     step_index: u64,
     fuel_used: u64,
     input_digest: &[u8; 32],
@@ -416,6 +417,8 @@ pub fn build_aot_quantum_journal(
     j.push_str(&hex(input_digest));
     j.push_str("\",\"maxMemoryBytes\":");
     push_u64_dec(&mut j, max_memory_bytes);
+    j.push_str(",\"maxStepFuel\":");
+    push_u64_dec(&mut j, max_step_fuel);
     j.push_str(",\"module\":\"");
     j.push_str(module_ref);
     j.push_str("\",\"nextCheckpointRoot\":\"");
@@ -1230,9 +1233,9 @@ const SIM_CTX_BASE: u64 = 0x3000_0000;
 const SIM_HOST_STACK_BASE: u64 = 0x4000_0000;
 const SIM_HOST_STACK_SIZE: usize = 64 * 1024;
 const SIM_WASM_STACK_BASE: u64 = 0x5000_0000;
-const SIM_WASM_STACK_SIZE: usize = 2 * 1024 * 1024;
 const SIM_FP_STACK_BASE: u64 = 0x6000_0000;
-const SIM_FP_STACK_SIZE: usize = 128 * 1024;
+/// As the guest has it (`FP_STACK_BYTES`).
+const SIM_FP_STACK_SIZE: usize = (WASM_MAX_CALL_DEPTH as usize + 4) * QUANTUM_CALL_FRAME_BYTES as usize;
 const SIM_LINEAR_MEM_BASE: u64 = 0x8000_0000;
 const SIM_EXIT_SENTINEL_PC: u64 = 0xFFFF_FFFF_FFFF_FFF0;
 
@@ -1271,7 +1274,7 @@ impl<'a> Rv64Sim<'a> {
             cfg,
             ctx_mem: [0u8; 160],
             host_stack: vec![0u8; SIM_HOST_STACK_SIZE],
-            wasm_stack: vec![0u8; SIM_WASM_STACK_SIZE],
+            wasm_stack: vec![0u8; (crate::sp1_elf::stack_bytes(&module.funcs) as usize).next_multiple_of(8)],
             fp_stack: vec![0u8; SIM_FP_STACK_SIZE],
             resume_plan: Vec::new(),
             linear_mem,
@@ -2138,8 +2141,12 @@ pub fn capture_native_call_stack(
 }
 
 /// Validate and lay out `call_stack` onto `wasm_stack`, returning the exact `ResumePlanEntry` table.
+/// A frame counts towards `depth` from its entry to its return, and a program yields only between them. The stacks are as large as
+/// the calls that `depth` still allows need, so a checkpoint that says less than its frames weigh would lead out of them.
 pub fn build_resume_plan(
     func_offsets: &[u32],
+    depth_weights: &[u32],
+    depth: i64,
     call_stack: &[AotCallFrame],
     wasm_stack_base: u64,
     wasm_stack: &mut [u8],
@@ -2152,10 +2159,12 @@ pub fn build_resume_plan(
     }
     let mut plan = Vec::with_capacity(call_stack.len());
     let mut cursor = 0usize;
+    let mut weighed = 0i64;
     for (idx, frame) in call_stack.iter().enumerate() {
         let Some(&func_pc_off) = func_offsets.get(frame.func_idx as usize) else {
             return Err(String::from("AOT_QUANTUM_FRAME_FUNC_OOB"));
         };
+        weighed += i64::from(*depth_weights.get(frame.func_idx as usize).ok_or_else(|| String::from("AOT_QUANTUM_FRAME_FUNC_OOB"))?);
         if idx + 1 < call_stack.len()
             && (frame.ret_base_slot as usize)
                 .checked_add(frame.ret_count as usize)
@@ -2189,6 +2198,9 @@ pub fn build_resume_plan(
             ret_count: u64::from(frame.ret_count),
             func_idx: u64::from(frame.func_idx),
         });
+    }
+    if weighed != depth {
+        return Err(String::from("AOT_QUANTUM_FRAME_DEPTH"));
     }
     Ok(plan)
 }
@@ -2489,6 +2501,8 @@ pub fn run_aot_quantum_step_compiled(
     let classified = if let Some(call_stack) = restored_call_stack {
         let plan = build_resume_plan(
             &image.func_offsets,
+            &crate::sp1_elf::depth_weights(&compiled.funcs),
+            restored_depth,
             &call_stack,
             SIM_WASM_STACK_BASE,
             &mut sim.wasm_stack,
@@ -2514,6 +2528,7 @@ pub fn run_aot_quantum_step_compiled(
             return Ok(finish_aot_result(
                 module_ref,
                 max_memory_bytes,
+                max_step_fuel,
                 step_index,
                 prev_ram_root,
                 prev_checkpoint_root,
@@ -2567,6 +2582,7 @@ pub fn run_aot_quantum_step_compiled(
     Ok(finish_aot_result(
         module_ref,
         max_memory_bytes,
+        max_step_fuel,
         step_index,
         prev_ram_root,
         prev_checkpoint_root,
@@ -2658,6 +2674,7 @@ fn classify_aot_status(
 fn finish_aot_result(
     module_ref: &str,
     max_memory_bytes: u64,
+    max_step_fuel: u64,
     step_index: u64,
     prev_ram_root: [u8; 32],
     prev_checkpoint_root: [u8; 32],
@@ -2709,6 +2726,7 @@ fn finish_aot_result(
     let journal = build_aot_quantum_journal(
         module_ref,
         max_memory_bytes,
+        max_step_fuel,
         step_index,
         fuel_used,
         &input_digest,

@@ -5,7 +5,7 @@
 import { give, given, said, written } from './entries.fixture.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { CLAIM_FORMAT, clearMLDSA65Memo, DEFAULT_RUNTIME_MANIFEST, HostFaultError, verifyClaim, type SignedClaim } from '@chronolog/protocol'
+import { clearMLDSA65Memo, DEFAULT_RUNTIME_MANIFEST, HostFaultError } from '@chronolog/protocol'
 import { QuickJsSandbox, type ReducerInvocationInput } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type * as Mldsa65 from '../../protocol/src/mldsa65.js'
@@ -53,12 +53,10 @@ describe('a signature that this device could not check', () => {
     const request = signHostRequest({ to: 'https://service.test', action: 'read', logId, body: {}, issuedAtMs: now, signer })
     const { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: now })
     const entry = written(me, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, at: now, says: [{ relation: 'admit', value: {} }] })
-    const signed: SignedClaim = { payload: { format: CLAIM_FORMAT, kind: 'audit', outputRef: `cas:sha256-${'ab'.repeat(32)}`, verdict: 'approved' }, signer: me.publicKeyHex, signature: '00'.repeat(3309) }
     const askers: [string, () => unknown, unknown][] = [
       ['entry', () => entryHolds(vote, () => me.publicKey), true],
       ['request', () => verifyHostRequestSignature(request), true],
       ['entry', () => checkedEntry(genesis, domainRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry, keysBeside(entry.keys)) !== null, true],
-      ['claim', () => verifyClaim(signed), false],
     ]
     for (const [name, ask, answer] of askers) {
       recover()

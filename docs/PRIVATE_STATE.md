@@ -1,7 +1,7 @@
 # Private states
 
 A topic can hold a state that nobody but its owner can read, and still change only by its rules. The log has a commitment. Whoever changes the state proves that a public program did it, in a
-[sealed run](WASI_PROCESS_PROOFS.md#sealed-runs) whose input stays hidden. Every device checks the proof. No member, host or enclave is trusted with the state or for the rules, unless the topic
+[hidden run](WASI_PROCESS_PROOFS.md#hidden-runs) whose input stays hidden. Every device checks the proof. No member, host or enclave is trusted with the state or for the rules, unless the topic
 says so ([Without a proof](#without-a-proof)).
 
 | | One head (`advance`) | Notes (`spend`) |
@@ -21,7 +21,7 @@ await app.session.bindTopic({ topic: 'purse', module: STANDARD_MODULE_IMPORTS['c
 
 | Command | |
 |---|---|
-| `advance { proof, says? }`, `spend { proof, says? }` | `proof` is a blob: the bundle of a sealed proof. `says` are public words that the proof was made for, such as whom a payment is for |
+| `advance { proof, says? }`, `spend { proof, says? }` | `proof` is a blob: the bundle of a hidden run's proof. `says` are public words that the proof was made for, such as whom a payment is for |
 | `add { notes }` | puts in notes without a proof, for whoever holds the capability `adds`. What a note is worth is then that person's word |
 
 A proof counts if the run is by `program`, ended well, and was made **for this topic, by this author and for these words**. So nobody can hand in somebody else's proof, and it can't be used in another topic. It counts once:
@@ -53,14 +53,14 @@ programs and their laws too ([HIDDEN_CODE.md](HIDDEN_CODE.md)).
 ### One proof for a whole history
 
 The steps of a topic with one commitment (`advance`) can be made into one proof, as large as that of one step. `private-history` (`rust/core/private-history`) is a public program. It checks the proof of the history so far, if there is one, and those
-of the next steps, in a sealed run of its own, and says to which commitment they lead:
+of the next steps, in a hidden run of its own, and says to which commitment they lead:
 
 ```js
 import { privateHistoryArgs, privateHistoryInput, readPrivateHistory } from '@chronolog/peer-session/private-history'
 
 const rules = { log, topic, from, program, code, axioms }           // public
 // Prove a run of PRIVATE_HISTORY_REF with privateHistoryArgs(rules) on
-const stdin = privateHistoryInput({ earlier, steps })               // sealed runs with their receipts. `earlier`: what this gave the last time, or nothing
+const stdin = privateHistoryInput({ earlier, steps })               // hidden runs with their receipts, as `readableRun` makes them. `earlier`: what this gave the last time, or nothing
 // Whoever checks that proof
 const { now, steps, words } = readPrivateHistory(opened, rules)
 ```
@@ -83,23 +83,25 @@ import { readRootFollows, rootFollowsInput, rootFollowsRows } from '@chronolog/p
 const { rows: [from] } = await app.show(domain, rootFollowsRows(topic))   // `to`: the same, later
 const { program } = await app.showBinding(topic)
 const stdin = rootFollowsInput({ log, topic, named: false, program, from, to, history })
-// Whoever checks the proof. `reducer`: the module of `chronolog/private-state` that they go by
-const { from, to, rules, steps } = readRootFollows(opened, { reducer })
+// Whoever checks the proof. `reducer`: the module of `chronolog/private-state` that they go by. `image`: what the steps were proved by, null for the reference guest
+const { log, from, to, topic, rules, steps } = readRootFollows(opened, { reducer, image: null })
 ```
 
 - **The rules are the log's own.** They are read from the binding that both roots name, so nobody can show a history by other rules. That the topic had them all the time between isn't said, and doesn't matter: each step was proved by them.
+- **Whoever reads it has to compare the rest:** `log`, `from` and `to` with roots that the log's signers signed, the `topic`, and `rules.program` with `code` and `axioms` with the rules that they mean. Whoever binds a topic picks
+  all of these. `readRootFollows` compares the reducer and the images alone, and takes no image that wasn't named: one of somebody's own could have proved any step.
 - `named: false` keeps the topic's name hidden, and its commitments are never shown.
 - **The signers are still needed for this:** that these are roots of the log at all, which one is the newest, and that a step was asked for by its author. The proof has the author's id (`words`) and not their signature.
 - **It is about one topic.** Of the rest of the root it says nothing. Topics whose reducer is JavaScript, or that go by their members' word, have no such proof.
-- `laws` of the binding aren't looked at. If there are any, the reader asks for their proofs (`kept-code`) too.
+- `laws` of the binding aren't looked at. If there are any, `rules` has them with their `keeper`, and the reader asks for their proofs (`kept-code`) too.
 
 ## Without a proof
 
 A proof takes minutes. A topic can go by its members' word in place of it. **That is not zero knowledge**: they see the state, and enough of them together can make something false pass. The config has
 `members: [ids], needs: 2` in place of `checker`, never both, so nothing falls back from a proof to a word.
 
-1. The owner makes the same sealed run, stores its journal and openings as a blob, and sends `advance { run, says? }` or `spend { run, says? }`. The run waits.
-2. The owner gives the members the input and the salt, encrypted. Each runs it too, and sends `vouch { author, run }` with the SHA-256 of the journal that came out **for them**.
+1. The owner makes the same hidden run, stores it as a blob with the fields open that a proof would open (`showWasiProcessRun`), and sends `advance { run, says? }` or `spend { run, says? }`. The run waits.
+2. The owner gives the members the input and the salt, encrypted. Each runs it too, and sends `vouch { author, run }` with the name of the run that came out **for them**.
 3. With the last one that it needs, the state moves on. Its `by` has who vouched.
 
 `vouch` is a command like any other. The log's own signatures, order and rights are all that it rests on, and there is no other signed statement. An enclave can be a member too: it has a key, and signs commands with it. Whoever
@@ -111,7 +113,7 @@ puts that key into `members` has to have checked its maker's quote, and nothing 
 import { advanceInput, privateHead, privateStateRun } from '@chronolog/peer-session/private-state'
 
 const run = privateStateRun({ log, topic: 'purse', author, says })
-// A run of the program with `run.args`, this input, a fresh salt and `run.purpose`. Its proof opens `run.opens`
+// A run of the program with `run.args`, this input, a fresh salt and `run.place`. Its proof opens `run.opens`
 const stdin = advanceInput({ key, state, nextKey, asks })
 ```
 
@@ -140,5 +142,5 @@ advance(input, |state, asks| {
 - That somebody changed the state, when, and who sent the command. **The author isn't hidden.** For notes, that links a spend with its sender, though not with a note. Whoever wants neither sends it from a key made for it.
 - What the program says, `says`, and the run's limits.
 - How many notes a run spent and made. A program that always makes the same number, some of them worth nothing, hides that too.
-- The proof system hides as far as its authors claim ([Sealed runs](WASI_PROCESS_PROOFS.md#sealed-runs)). There is no written proof of that, and neither these programs nor this construction were reviewed by anybody else yet.
+- The proof system hides as far as its authors claim ([Hidden runs](WASI_PROCESS_PROOFS.md#hidden-runs)). There is no written proof of that, and neither these programs nor this construction were reviewed by anybody else yet.
   **Nothing of value should depend on it before that.**

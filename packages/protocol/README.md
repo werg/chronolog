@@ -1,16 +1,12 @@
 # `@chronolog/protocol`
 
-Shared primitives every Chronolog package decodes with the same code: ML-DSA-65 signing, canonical JSON in CBOR, derivation claims, interpretation and effect identities, standard constants and the pinned standard program refs. Page-log facts, domains and authority live in `@chronolog/kernel`, `@chronolog/authority` and `@chronolog/peer-session`.
+Shared primitives every Chronolog package decodes with the same code: ML-DSA-65 signing, canonical JSON in CBOR, interpretation and effect identities, standard constants and the pinned standard program refs. Page-log facts, domains and authority live in `@chronolog/kernel`, `@chronolog/authority` and `@chronolog/peer-session`.
 
 ## Primitives
 
 - **ML-DSA-65:** one FIPS 204 external verification rule everywhere (`verifyMLDSA65Sync`, `verifyMLDSA65`), with exact 1952-byte public keys, 3309-byte signatures and the fixed `SIGNING_CONTEXT`. `signMLDSA65` uses hedged randomness. `generateSigningKeyPair`, `importSigningPrivateKey` and `exportSigningPrivateKey` use compact 32-byte private seeds. `clearMLDSA65Memo` clears its bounded verification cache; no classical fallback exists.
 - **Canonical JSON in CBOR:** `canonicalJson`, `normalizeJsonValue`, `jsonToCbor`, `cborToJson`, `encodeCanonicalJsonCbor`, `canonicalEventPayload`.
 - **Bytes, CBOR, schema and errors:** re-exports from `@chronolog/canonical` plus `ProtocolError` / `protocolInvariant`.
-
-## Claims
-
-`signClaim`, `verifyClaim`, `claimId` and `canonicalClaimMessage` sign and check a `chronolog-attestation/v1` claim: a signer's `drvRef -> outputRef` for a derivation kind (`build`, `publication`, `state`, `control`, `checkpoint`), or an `audit` verdict. Verifying the signature is separate from deciding whether to trust the signer. See [derivations](../../docs/DERIVATIONS.md#claims).
 
 ## Interpretation and effect identities
 

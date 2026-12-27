@@ -803,6 +803,18 @@ export interface CandidateState {
 /** A program a candidate runs a topic under instead of its binding's (`LogSession.openCandidate`). */
 export type CandidateProgram = Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config'>
 
+/** What a candidate runs in place of what the log has now (`LogSession.openCandidate`). */
+export interface CandidateOptions {
+  /** Topics it runs under other JavaScript programs, with their state as it is. */
+  readonly programs?: Readonly<Record<string, CandidateProgram>>
+  /**
+   * It goes on as if these acts of the log's authority had just been carried out, such as those of a proposal that waits: programs of every kind take the state
+   * over as they would in the log. Only the `bind` and `rebind` of its domain count, and what else they change, such as who may do what, stays as it is.
+   * `CANDIDATE_BIND_REFUSED`: the program can't take over, and in the log the one before it would go on.
+   */
+  readonly after?: readonly AuthorityAssertion[]
+}
+
 /** What an entry shows of other logs, and the whole keys behind the words in it (they go beside it, `signersOf`, or into what is sealed). */
 export interface ShownWithKeys { readonly rows: readonly ShownRows[]; readonly keys: readonly WholeKey[] }
 
@@ -990,8 +1002,8 @@ export interface LogSessionOptions {
        * Opt-in background SP1 prover worker (`wasi-sp1-prover serve`). When configured, every
        * locally executed public-domain `wasi-proc-v3` derivation is proved asynchronously in a
        * deduplicated concurrency-1 background queue and published on-log via
-       * `wasiProcessProofClaimNote` (plus `wasiSp1VkClaimNote` if this device can attest and has
-       * not attested the build yet).
+       * `wasiProcessProofClaimNote` (plus `wasiSp1VkNote` if this device's word counts and it
+       * has not given it on the build yet).
        */
       readonly sp1Prover?: {
         readonly url: string

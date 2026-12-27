@@ -12,6 +12,27 @@ pub const GUEST_LINES: u32 = 1 << 20;
 pub const GUEST_GLOBALS: u32 = 1024;
 /// How many it can have.
 pub const GUEST_ROOM: u32 = 1 << 20;
+/// Some of its first globals: pages of memory, the fuel of instructions that lines don't have, and that of calls of the system.
+pub const GUEST_PAGES: u32 = GUEST_GLOBALS;
+pub const GUEST_FUEL: u32 = GUEST_GLOBALS + 1;
+pub const GUEST_CALLS: u32 = GUEST_GLOBALS + 6;
+/// How a run ended that did not exit, and the line where that is written down: each has three, after those by which a program begins and exits. Rows of the machine lead there, so these places are the same for
+/// all programs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Ended {
+    Trapped = 1,
+    /// Calls lie deeper in each other than the rules let them.
+    TooDeep = 2,
+    /// Somewhere on its way. It says nothing by itself: whoever closes the run has to see that it had cost more than it may by then.
+    Stopped = 3,
+}
+impl Ended {
+    pub const ALL: [Self; 3] = [Self::Trapped, Self::TooDeep, Self::Stopped];
+    pub const fn line(self) -> u32 {
+        GUEST_LINES + 3 + 3 * (self as u32 - 1)
+    }
+}
 /// Frames of the module that closes a run come first.
 pub const OWN_FRAMES: u64 = 1024;
 /// How deep the rules let calls go. A call of the system has a frame of its own here, so at that depth it has no proof.
@@ -74,6 +95,13 @@ pub struct Inst {
     pub c: [u64; 3],
     pub fuel: u64,
 }
+
+/// Marks of lines in [`Inst::fields`]. An access to the memory that traps if it reaches beyond it: for a load, and for a store.
+pub const LOAD_TRAPS: u32 = 27;
+pub const STORE_TRAPS: u32 = 12;
+/// A line that begins a call of a function of the program, and with it the one way for it to be too deep. How many frames further that is stands before the mark.
+pub const CALLS_DEEPER: u32 = 35;
+pub const DEEPER: std::ops::Range<u32> = 12..CALLS_DEEPER;
 
 impl Inst {
     pub fn fields(&self) -> u64 {

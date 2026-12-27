@@ -13,9 +13,15 @@ fn digest(root: &Path) -> String {
     jet_sources_digest(&jet_sources(root).unwrap()).unwrap()
 }
 
-/// A scratch copy of both crate directories (without build output), plus one test file of this
+/// A scratch copy of the crate directories (without build output) where they are in the repository, plus one test file of this
 /// crate; removed when dropped, also when an assertion fails.
 struct Scratch(PathBuf);
+
+impl Scratch {
+    fn wasi(&self) -> PathBuf {
+        self.0.join("proofs/wasi")
+    }
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -24,14 +30,16 @@ impl Drop for Scratch {
 }
 
 fn scratch() -> Scratch {
-    let root = std::env::temp_dir().join(format!("chronolog-jet-sources-{}-{:?}", std::process::id(), std::thread::current().id()));
-    let _ = std::fs::remove_dir_all(&root);
-    for dir in ["guest-jet", "core"] {
+    let all = std::env::temp_dir().join(format!("chronolog-jet-sources-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&all);
+    let root = all.join("proofs/wasi");
+    std::fs::create_dir_all(&root).unwrap();
+    for dir in ["guest-jet", "core", "../../rust/core/run-statement"] {
         copy_tree(&wasi_root().join(dir), &root.join(dir));
     }
     std::fs::create_dir_all(root.join("core/tests")).unwrap();
     std::fs::write(root.join("core/tests/probe.rs"), "fn main() {}\n").unwrap();
-    Scratch(root)
+    Scratch(all)
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -59,12 +67,12 @@ fn append(root: &Path, path: &str) {
 #[test]
 fn a_change_to_a_compiled_file_changes_the_pin_and_another_file_does_not() {
     let scratch = scratch();
-    let root = scratch.0.as_path();
+    let root = &scratch.wasi();
     let base = digest(root);
     // Not compiled into the guest: the pin stays
     append(root, "core/tests/probe.rs");
     assert_eq!(digest(root), base);
-    for path in ["core/src/vfs.rs", "core/Cargo.toml", "guest-jet/Cargo.lock", "guest-jet/runtime/include/wasm-rt.h", "guest-jet/src/main.rs"] {
+    for path in ["core/src/vfs.rs", "core/Cargo.toml", "guest-jet/Cargo.lock", "guest-jet/runtime/include/wasm-rt.h", "guest-jet/src/main.rs", "../../rust/core/run-statement/src/lib.rs"] {
         let original = std::fs::read(root.join(path)).unwrap();
         append(root, path);
         assert_ne!(digest(root), base, "a change to {path} leaves the pin");

@@ -36,6 +36,8 @@ pub struct SelfContext<'s> {
 }
 
 const MAX_AHEAD_MS: u64 = 5 * 60_000;
+/// How long before the entry a statement about a time may have been so.
+const MAX_ZK_LAG_MS: u64 = 10 * 60_000;
 const ZK_STATEMENT_BYTES: usize = 171;
 
 pub const MAX_ROWS: usize = 64;
@@ -113,6 +115,13 @@ pub struct GivenZk {
     pub list_root: Id,
     pub mark: Id,
     pub scope: Id,
+    pub cohorts_mask: u64,
+    /// When what it says was so, in minutes since 1970.
+    pub valid_at_minute: u32,
+    pub least: u128,
+    pub msg_kind: u32,
+    pub to: u32,
+    pub purpose: Id,
     pub taken: Option<Vec<u8>>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,10 +282,11 @@ pub fn take_with(
     let ended = record.as_ref().is_some_and(|r| r.ended.is_some());
     match proof {
         ProofPart::Open(open_bytes) => {
+            let under = under_the_root(&rows, open_bytes);
             let (rows, ends) = read_rows(&root, &rows, open_bytes)?;
             let takes = from
                 .filter(|_| !ended)
-                .map_or(Ok(Vec::new()), |from| takes(&from, &rows, ends, at, open_bytes))?;
+                .map_or(Ok(Vec::new()), |from| takes(&from, &rows, ends, at, under))?;
             Ok(Taken {
                 of,
                 root,
@@ -288,7 +298,7 @@ pub fn take_with(
             })
         }
         ProofPart::Zk(zk) => {
-            let (given_zk, zk_takes) = read_zk(&root, &rows, &zk, from.as_ref(), ended, verify_zk)?;
+            let (given_zk, zk_takes) = read_zk(&root, &rows, &zk, from.as_ref(), ended, at, verify_zk)?;
             Ok(Taken {
                 of,
                 root,
@@ -316,6 +326,7 @@ fn read_zk(
     zk: &ZkPart,
     from: Option<&Of>,
     ended: bool,
+    at: Option<u64>,
     verify_zk: Option<VerifyZk<'_>>,
 ) -> Result<(GivenZk, Vec<Take>), Error> {
     if asked.len() > 1 {
@@ -342,6 +353,19 @@ fn read_zk(
     let mark: Id = zk.statement[35..67].try_into().map_err(|_| Refused::Form)?;
     let scope: Id = zk.statement[67..99].try_into().map_err(|_| Refused::Form)?;
 
+    let number = |at: usize, len: usize| {
+        zk.statement[at..at + len].iter().rev().fold(0u128, |n, b| n << 8 | u128::from(*b))
+    };
+    // Only what has a mark can be taken: without one nobody could tell that it was before
+    if taker.is_some() && (matches!(shape, 2 | 5) || mark == [0; 32]) {
+        return Err(Refused::Form.into());
+    }
+    let valid_at_minute = number(107, 4) as u32;
+    let old = |at| u64::from(valid_at_minute) * 60_000 + MAX_ZK_LAG_MS < at;
+    if !matches!(shape, 2 | 5) && at.is_some_and(old) {
+        return Err(Refused::Old.into());
+    }
+
     // Open anchor witness under `root` and bind container digest to `list_root`
     let fail = |error| {
         if error == chronolog_tree::Error::Memory {
@@ -362,12 +386,28 @@ fn read_zk(
         }
         _ => return Err(Refused::Proof.into()),
     };
-    let raw_top = layout::top(&list_root, expected_kind, count);
-    let expected = match zk.anchor_salt {
-        Some(salt) => layout::blind(&salt, &raw_top),
-        None => raw_top,
+    let bound = if !is_map && count == 1 && depth == 1 {
+        // A list's one item is its root, and a proof has it as half of a pair
+        let item = [&zk.anchor_path[..], &[layout::number(0)]].concat();
+        let mut store = Store::default();
+        let tree = store
+            .open_witness(root, zk.anchor_witness, limits(core::iter::once(&item)))
+            .map_err(fail)?;
+        match store.get(tree, &item).map_err(fail)? {
+            Answer::Nothing => false,
+            Answer::Value(digest, _) | Answer::Record(digest, _) | Answer::Container(digest, _, _) => {
+                list_root == tree_hash::pair(&tree_keys::LIST_INNER, &digest, &[0; 32])
+            }
+        }
+    } else {
+        let raw_top = layout::top(&list_root, expected_kind, count);
+        container_digest
+            == match zk.anchor_salt {
+                Some(salt) => layout::blind(&salt, &raw_top),
+                None => raw_top,
+            }
     };
-    if container_digest != expected {
+    if !bound {
         return Err(Refused::Proof.into());
     }
     // Dual-blind nullifier unity for `Shape::MapMessage` over `out/<receiver>`:
@@ -410,6 +450,12 @@ fn read_zk(
             list_root,
             mark,
             scope,
+            cohorts_mask: number(99, 8) as u64,
+            valid_at_minute,
+            least: number(119, 12),
+            msg_kind: number(131, 4) as u32,
+            to: number(135, 4) as u32,
+            purpose: zk.statement[139..171].try_into().map_err(|_| Refused::Form)?,
             taken: taker.map(|t| t.raw.into()),
         },
         zk_takes,
@@ -604,6 +650,19 @@ fn open_through(root: &Id, paths: &[Vec<Vec<u8>>], proof: &[u8]) -> Result<Vec<F
     Ok(answers)
 }
 
+/// The witness under the root itself. With a path into the history a proof is a list, and this is the first of it (`open_through`): so what a proof is of, its first byte
+/// doesn't say. The `ends` of a row that is taken is such a path too.
+fn under_the_root<'p>(asked: &[Asked], proof: &'p [u8]) -> &'p [u8] {
+    let history = [layout::text("history"), layout::text("list")];
+    let is_in = |a: &Asked| a.path.len() + usize::from(a.taker.is_some()) > 2 && a.path.starts_with(&history);
+    if !asked.iter().any(is_in) {
+        return proof;
+    }
+    value::read(proof)
+        .and_then(|all| all.list()?.first()?.bytes())
+        .unwrap_or_default()
+}
+
 /// What stands at the rows under `root`. Of those that are taken also what stands at their member `ends`.
 fn read_rows(root: &Id, asked: &[Asked], proof: &[u8]) -> Result<(Vec<Row>, Vec<Found>), Error> {
     if asked.is_empty() {
@@ -642,9 +701,10 @@ fn takes(
     rows: &[Row],
     ends: Vec<Found>,
     at: Option<u64>,
-    open_bytes: &[u8],
+    under: &[u8],
 ) -> Result<Vec<Take>, Error> {
-    let is_private_witness = open_bytes.first() == Some(&1);
+    // Every way to show one row has to give one mark. So this goes by the witness under the root, whatever else the part shows
+    let is_private_witness = under.first() == Some(&1);
     let taken = rows
         .iter()
         .filter_map(|r| Some((&r.path, r.taken.as_ref()?)));
@@ -664,7 +724,7 @@ fn takes(
         if is_private_witness {
             if let Some(parsed_path) = value::read(path).and_then(|p| p.path()) {
                 if parsed_path.len() == 3 && parsed_path[0] == layout::text("out") {
-                    let row_salt = extract_private_path_salt(open_bytes, &parsed_path)
+                    let row_salt = extract_private_path_salt(under, &parsed_path)
                         .ok_or(Refused::Proof)?;
                     let path_item = value::read(path).ok_or(Refused::Form)?;
                     let map_cbor = path_item

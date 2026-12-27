@@ -4,7 +4,8 @@
 //! - [`meter`]: the deterministic metering rewriter every engine runs.
 //! - [`host`]: the provable host imports (`posix/v1` profile) and the process tree.
 //! - [`vfs`]: the file namespace over a witnessed drive.
-//! - [`statement`]: the journal both guests commit and the TypeScript builder recomputes.
+//! - [`statement`]: what a run is stated as, whose name both guests commit and the TypeScript builder recomputes.
+//! - `request` (native only): the witness of a run, as the TypeScript builder writes it.
 //! - `sources` (native only): the files the jet guest compiles, for the jet translator pin.
 //!
 //! The reference guest interprets metered modules with wasmi; the jet guest runs the same
@@ -28,15 +29,18 @@ pub mod shared_maps;
 pub mod sockets;
 pub mod statement;
 pub mod vfs;
+pub mod view;
 #[cfg(feature = "reference")]
 pub mod reference;
+#[cfg(not(target_os = "zkvm"))]
+pub mod request;
 #[cfg(not(target_os = "zkvm"))]
 pub mod sources;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use host::{Instance, Launch, Process, Shared, Stop};
-use statement::{Header, Invocation, ModuleIdentity, Outcome, RunResult};
+use statement::{Header, Invocation, ModuleIdentity, Outcome, RunResult, Stated};
 
 /// How execution of one instance's `_start` ended, as seen by the engine.
 pub enum End {
@@ -50,19 +54,33 @@ pub enum End {
     Rejected,
 }
 
-/// A concluded run: the journal both guests commit and the runtime output it digests.
+/// A concluded run.
 #[derive(Debug)]
 pub struct Finished {
+    /// What a proof of it shows: the run's name, and the image by which it could take other proofs.
     pub journal: Vec<u8>,
-    /// The runtime's output JSON (stable form), whose digest is the journal's `outputs`.
-    pub output: String,
-    /// The observed read set (stable JSON), whose salted digest is the journal's `reads`.
-    pub reads: String,
+    pub stated: Stated,
+    pub result: RunResult,
+}
+impl Finished {
+    /// The runtime's output JSON (stable form).
+    pub fn output(&self) -> String {
+        statement::output_json(&self.result)
+    }
+    /// The observed read set (stable JSON).
+    pub fn reads(&self) -> String {
+        self.result.reads.canonical_string()
+    }
 }
 
 /// Move an invocation into a run: its statement header, the shared state and the root launch.
-pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
-    let header = inv.header();
+pub fn setup(inv: Invocation) -> Result<(Header, Shared, Launch, Vec<u8>), String> {
+    setup_by(inv, &cas::blob_dag_hash)
+}
+
+/// The same for a guest that holds its programs in another form (`Invocation::header_by`).
+pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result<(Header, Shared, Launch, Vec<u8>), String> {
+    let header = inv.header_by(root)?;
     let names = inv.packages.iter().map(|(n, _)| n.clone()).collect();
     let mut sh = Shared {
         time_ms: inv.time_ms,
@@ -73,8 +91,7 @@ pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
         executables: core::mem::take(&mut inv.executables),
         writes_allowed: core::mem::take(&mut inv.writes),
         queries_log: inv.queries_log,
-        // Only a sealed journal names the image that such an answer rests on
-        proven: inv.proven.filter(|_| inv.salt != [0; 32]).map(|proven| (proven, inv.reference)),
+        proven: inv.proven.filter(|_| inv.by != [0; 32]).map(|proven| (proven, inv.by)),
         answers: core::mem::take(&mut inv.answers).into_iter().collect(),
         users: core::mem::take(&mut inv.users).into_iter().collect(),
         ..Default::default()
@@ -90,7 +107,7 @@ pub fn setup(mut inv: Invocation) -> (Header, Shared, Launch, Vec<u8>) {
     let own = sh.within(None, inv.program_limits.max_fuel);
     sh.run_for(own);
     let launch = Launch { args: core::mem::take(&mut inv.args), env: core::mem::take(&mut inv.env), cwd: core::mem::take(&mut inv.cwd) };
-    (header, sh, launch, core::mem::take(&mut inv.stdin))
+    Ok((header, sh, launch, core::mem::take(&mut inv.stdin)))
 }
 
 /// The runtime's handling of one instance's ending (`runSingleWasmInstance`'s `catch`): an exit
@@ -128,7 +145,7 @@ pub fn js_trim(s: &str) -> &str {
     s.trim_matches(ws)
 }
 
-/// Map the root's ending onto the runtime's outcome and build the journal. An `Err` means the
+/// Map the root's ending onto the runtime's outcome and state the run. An `Err` means the
 /// runtime would raise a host error rather than report an outcome: nothing is proved.
 pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink: Option<usize>, result: Result<i32, Stop>) -> Result<Finished, String> {
     let outside = |what: &str| alloc::format!("UNSUPPORTED_IMPORT: {what} is outside the provable posix/v1 profile");
@@ -184,9 +201,12 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         })?;
         r.writes = core::mem::take(&mut sh.staged);
     }
-    r.reads = statement::reads_json(&sh.vfs.read_entries, &sh.vfs.read_dirs, &sh.log_reads, &sh.user_reads);
-    let output = statement::output_json(&r).ok_or_else(|| outside("large_output (more than 64 KiB, 8,192 values or 32 levels)"))?;
-    Ok(Finished { journal: statement::journal(header, id, &r, &output), output, reads: r.reads.canonical_string() })
+    r.reads = statement::reads_json(&sh.vfs.read_entries, &sh.vfs.read_dirs, &sh.log_reads, &sh.user_reads, sh.vfs.read_mounted);
+    if !statement::fits(&r) {
+        return Err(outside("large_output (more than 64 KiB, 8,192 values or 32 levels)"));
+    }
+    let stated = statement::state(header, id, &r, &sh.given);
+    Ok(Finished { journal: chronolog_run_statement::journal(&stated.names.run, &header.by), stated, result: r })
 }
 
 /// The root process of a run.

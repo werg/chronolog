@@ -2,6 +2,9 @@
 
 use crate::jet;
 use crate::read_request;
+use chronolog_wasi_proof_core::host::base64_decode;
+use chronolog_wasi_proof_core::request::unhex;
+use chronolog_wasi_proof_core::cas::hex;
 use chronolog_wasi_methods::{WASI_REFERENCE_ELF, WASI_REFERENCE_ID};
 use risc0_zkvm::{default_executor, default_prover, sha::Digest, ExecutorEnv, InnerReceipt, ProverOpts, Receipt};
 use std::path::Path;
@@ -43,7 +46,7 @@ fn target(args: &[String]) -> Result<Target, String> {
 
 /// The guest input: the jet carries its module, so it receives none.
 fn guest_input(request: &str, target: &Target) -> Result<Vec<u8>, String> {
-    let (inv, module, _) = read_request(request)?;
+    let (inv, module) = read_request(request)?;
     match &target.jet {
         None => Ok(inv.encode(&module)),
         Some(manifest) => {
@@ -74,8 +77,8 @@ fn inner_proofs(request: &str) -> Result<Vec<Receipt>, String> {
     let each = request["proofs"].as_array().map(Vec::as_slice).unwrap_or(&[]).iter();
     each.map(|p| {
         let text = |name: &str| p[name].as_str().ok_or(format!("proofs.{name}"));
-        let image: [u8; 32] = crate::hex_decode(text("imageHex")?)?.try_into().map_err(|_| "proofs.imageHex")?;
-        inner(&crate::base64_decode(text("receiptBase64")?)?, text("journal")?.as_bytes(), &image).map_err(|e| format!("INNER_PROOF: {e}"))
+        let image: [u8; 32] = unhex(text("imageHex")?)?.try_into().map_err(|_| "proofs.imageHex")?;
+        inner(&base64_decode(text("receiptBase64")?).ok_or("proofs.receiptBase64")?, &unhex(text("journalHex")?)?, &image).map_err(|e| format!("INNER_PROOF: {e}"))
     })
     .collect()
 }
@@ -128,14 +131,14 @@ fn sealed_po2(input: &[u8], target: &Target, po2: u32, public_program: bool, pro
 /// The native reference run of the same request: the output to disclose, and a cross-check
 /// that the zkVM committed exactly the journal the reference engine computes natively.
 fn native_reference(request: &str, journal: &[u8]) -> Result<chronolog_wasi_proof_core::Finished, String> {
-    let (mut inv, module, _) = read_request(request)?;
+    let (mut inv, module) = read_request(request)?;
     inv.proven = Some(|receipt, journal, image| inner(receipt, journal, image).is_ok());
     let native = chronolog_wasi_proof_core::reference::run(inv, &module)?;
     if native.journal != journal {
         return Err(format!(
             "ENGINE_DIVERGENCE: the zkVM journal differs from the native reference\n zkvm:   {}\n native: {}",
-            String::from_utf8_lossy(journal),
-            String::from_utf8_lossy(&native.journal)
+            hex(journal),
+            hex(&native.journal)
         ));
     }
     Ok(native)
@@ -171,7 +174,7 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             let session = default_executor().execute(env_for(&input, po2, &inner_proofs(&args[0])?)?, &target.elf).map_err(|e| format!("EXECUTE: {e}"))?;
             let ms = started.elapsed().as_millis();
             native_reference(&args[0], &session.journal.bytes)?;
-            let journal = String::from_utf8(session.journal.bytes.clone()).map_err(|e| e.to_string())?;
+            let journal = hex(&session.journal.bytes);
             println!(
                 "{}",
                 serde_json::json!({
@@ -219,12 +222,12 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             }
             let receipt = bincode::serialize(&made).map_err(|e| e.to_string())?;
             std::fs::write(out.join("receipt.bin"), &receipt).map_err(|e| e.to_string())?;
-            std::fs::write(out.join("journal.json"), &journal).map_err(|e| e.to_string())?;
+            std::fs::write(out.join("journal.bin"), &journal).map_err(|e| e.to_string())?;
             let native = native_reference(&args[0], &journal)?;
             // The disclosed output and read set; `tools/wasi-process-proof.ts certify <dir>` puts
             // the blobs and builds the certificate (receiptRef/journalRef, as page observations).
-            std::fs::write(out.join("output.json"), &native.output).map_err(|e| e.to_string())?;
-            std::fs::write(out.join("reads.json"), &native.reads).map_err(|e| e.to_string())?;
+            std::fs::write(out.join("output.json"), native.output()).map_err(|e| e.to_string())?;
+            std::fs::write(out.join("reads.json"), native.reads()).map_err(|e| e.to_string())?;
             let mut proof = serde_json::json!({
                 "profile": "risc0-wasi/v1",
                 "engine": if target.jet.is_some() { "jet" } else { "reference" },
@@ -310,7 +313,7 @@ pub fn command(cmd: &str, args: &[String]) -> Result<(), String> {
             let receipt: Receipt = bincode::deserialize(&std::fs::read(&args[0]).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
             let journal = std::fs::read(&args[1]).map_err(|e| e.to_string())?;
             verify_receipt(&receipt, target.image, &journal)?;
-            println!("ok {}", String::from_utf8_lossy(&journal));
+            println!("ok {}", hex(&journal));
             Ok(())
         }
         _ => Err(format!("unknown or malformed command: {cmd}")),

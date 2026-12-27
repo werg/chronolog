@@ -156,6 +156,8 @@ export interface WasiProcV3Reads {
   readonly log: readonly { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
   /** Digests of only the named, UID or wildcard account lookups made by the guest. */
   readonly users?: Readonly<Record<string, string>>
+  /** Whether a drive was there, where the run went by that alone: it moved a directory in `/mnt`, or a step of it could have. Paths don't show it: none there may be on an empty drive too. */
+  readonly mountedDrive?: boolean
   readonly pure: boolean
 }
 
@@ -1316,6 +1318,8 @@ function parentOf(p: string): string {
   return idx <= 0 ? '/' : p.slice(0, idx)
 }
 
+type Listing = { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly mode?: number }[]
+
 /** The one-shot file namespace. Exported for the proof host's parity vector (proofs/wasi/fixtures/vfs-moves.json). */
 export class DemandVfs {
   readonly #cas: ContentAddressedStore
@@ -1337,7 +1341,10 @@ export class DemandVfs {
   readonly tmpNodes = new Map<string, OverlayNode>()
   readonly readEntries = new Map<string, string | null>()
   readonly readDirs = new Map<string, string>()
+  /** `WasiProcV3Reads.mountedDrive` */
+  readMounted: boolean | undefined
   readonly #committed = new Map<string, VfsEntry | null>()
+  #listed: { readonly path: string; readonly items: Listing } | undefined
   #nextIno = 1_000_000
   // A drive rename of a directory, or of a file the drive holds as the phase began, moves it by
   // reference: the commands for what the run did before it (its phase) are sealed, then a `move`
@@ -1402,7 +1409,7 @@ export class DemandVfs {
     const cached = this.#committed.get(vfsPath)
     if (cached !== undefined) return cached
     const entry = getCommittedVfsEntry(this.#cas, this.#treeRoot, vfsPath, this.#partition, this.#onMissing)
-    if (this.#committed.size < 4096) this.#committed.set(vfsPath, entry)
+    this.#committed.set(vfsPath, entry)
     return entry
   }
 
@@ -1593,7 +1600,15 @@ export class DemandVfs {
     return { kind: e.kind, ...(mtimeNs !== undefined ? { mtimeNs } : {}), ino: e.ino ?? 10, size: e.size ?? 0, mode: this.#modes.get(s.sub) ?? e.mode ?? (e.kind === 'dir' ? 0o755 : 0o644), updatedAtMs: e.updatedAtMs ?? 0, ...(e.target !== undefined ? { target: e.target } : {}), readOnly: false }
   }
 
-  readdir(rawPath: string): { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly mode?: number }[] | null {
+  /** What is in a directory, by name. A program reads a large one in many calls: the last one listed is kept until something changes. */
+  readdir(rawPath: string): Listing | null {
+    if (this.#listed?.path === rawPath) return this.#listed.items
+    const items = this.#list(rawPath), ns = items === null ? undefined : this.#split(rawPath)?.ns
+    if (items !== null && (ns === 'tmp' || ns === 'mnt')) this.#listed = { path: rawPath, items }
+    return items
+  }
+
+  #list(rawPath: string): Listing | null {
     const s = this.#split(rawPath)
     if (s === null) return null
     if (s.ns === 'chronolog') return this.#chronologFs?.readdir(s.sub) ?? null
@@ -1653,6 +1668,7 @@ export class DemandVfs {
 
   /** Put `file` at `rawPath`. A descriptor owns its file's content, which `open` copies: the tree takes it as it is. */
   writeFile(rawPath: string, file: PagedFile, setMode?: number): number {
+    this.#listed = undefined
     const mode = setMode ?? 0o644
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_ROFS
@@ -1679,6 +1695,7 @@ export class DemandVfs {
   }
 
   mkdir(rawPath: string, mode = 0o755): number {
+    this.#listed = undefined
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_ROFS
     if (s.ns === 'chronolog') return this.#chronologFs?.mkdir(s.sub) ?? ERRNO_ROFS
@@ -1699,6 +1716,7 @@ export class DemandVfs {
 
   /** Make a symbolic link in `/tmp`, `/nix` or on the drive (`posix-processes-v1`). */
   symlink(target: string, rawPath: string): number {
+    this.#listed = undefined
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
@@ -1739,6 +1757,7 @@ export class DemandVfs {
   }
 
   unlink(rawPath: string, requireDir: boolean): number {
+    this.#listed = undefined
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_ROFS
     if (s.ns === 'chronolog') return requireDir ? (this.#chronologFs?.rmdir(s.sub) ?? ERRNO_ROFS) : (this.#chronologFs?.unlink(s.sub) ?? ERRNO_ROFS)
@@ -1749,7 +1768,7 @@ export class DemandVfs {
     if (requireDir && cur.kind !== 'dir') return ERRNO_NOTDIR
     if (!requireDir && cur.kind === 'dir') return ERRNO_ISDIR
     if (requireDir) {
-      const children = this.readdir(rawPath)
+      const children = this.#list(rawPath)
       if (children !== null && children.length > 0) return ERRNO_NOTEMPTY
     }
     if (s.ns === 'tmp') {
@@ -1773,6 +1792,7 @@ export class DemandVfs {
    * drive directory without a drive tree (NOSYS).
    */
   rename(fromRaw: string, toRaw: string): number {
+    this.#listed = undefined
     const from = this.#split(fromRaw)
     const to = this.#split(toRaw)
     if (from === null || to === null) return ERRNO_ROFS
@@ -1785,10 +1805,11 @@ export class DemandVfs {
     if (from.sub === to.sub) return ERRNO_SUCCESS
     const dst = this.stat(toRaw)
     if (st.kind === 'dir') {
+      if (from.ns === 'mnt') this.readMounted = this.#treeRoot !== null
       if (from.ns === 'mnt' && this.#treeRoot === null) return ERRNO_NOSYS
       if (dst !== null && dst.kind !== 'dir') return ERRNO_NOTDIR
       if (to.sub.startsWith(from.sub + '/')) return ERRNO_INVAL
-      if (dst !== null && (this.readdir(toRaw)?.length ?? 0) > 0) return ERRNO_NOTEMPTY
+      if (dst !== null && (this.#list(toRaw)?.length ?? 0) > 0) return ERRNO_NOTEMPTY
     } else if (st.kind !== 'file' && !(this.#posix && st.kind === 'symlink')) {
       return ERRNO_NOSYS
     } else if (dst?.kind === 'dir') {
@@ -1836,6 +1857,7 @@ export class DemandVfs {
    * staged, so who changes the file meanwhile and this run do not undo each other.
    */
   chmod(rawPath: string, bits: number): number {
+    this.#listed = undefined
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_NOENT
     const st = this.stat(rawPath)
@@ -2000,6 +2022,8 @@ export async function validateWasiProcV3Reads(
   if (drive !== undefined) {
     if (r.entries !== undefined || r.dirs !== undefined || r.trees !== undefined || drive !== wasiDriveRoot(context)) return false
   } else if (!isRecord(r.entries) || !isRecord(r.dirs) || (r.trees !== undefined && !isRecord(r.trees))) return false
+
+  if (r.mountedDrive !== undefined && r.mountedDrive !== (wasiDriveRoot(context) !== null)) return false
 
   if (r.users !== undefined) {
     if (!isRecord(r.users)) return false
@@ -2220,9 +2244,9 @@ export interface WasiProcV3Observer {
  */
 function readsSoFar(vfs: DemandVfs, shared: SharedProcState): WasiProcV3Reads {
   const snap = vfs.snapshotReads()
-  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
+  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0 && vfs.readMounted === undefined
   return { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
-    ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }) }
+    ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }), ...(vfs.readMounted === undefined ? {} : { mountedDrive: vfs.readMounted }) }
 }
 
 /** The most a stored read set holds: what any device reads of one, in bytes and values. */

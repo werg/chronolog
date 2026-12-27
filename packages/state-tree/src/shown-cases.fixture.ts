@@ -1,9 +1,9 @@
 /** Random parts that show rows of another log, whole and bent, for the two programs that check them (`tools/compare-rust.ts`, rust/core/shown). */
 import type { SignerChange } from '@chronolog/authority/signers'
-import { bytesToHex, NO_STEP, type Path } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, NO_STEP, type Path } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, shownPart, type EntryPart, type ShownRow, type ShownRows } from '@chronolog/kernel'
 import { dice } from '../../authority/src/signers-chains.fixture.js'
-import { Tree } from './index.js'
+import { keyOf as treeKey, Tree } from './index.js'
 import { A, AT, claimedSteps, F, fill, KEYS, keyOf, laptop, madeStep, passkey, phone, service, shown as signed, tablet, thief, took, vote, type Person } from './path-check.fixture.js'
 import { walkSteps, type LogSigners, type ShownStep } from './signers.js'
 import { after, AGAIN, KINDS, RULE, src, SWAP } from './shown.fixture.js'
@@ -17,13 +17,13 @@ export interface ShownCases { readonly pieces: readonly string[]; readonly cases
 
 const DAY = 86_400_000
 /** What came of the entries of each: none in the first, and of the third also what is hidden. */
-const HISTORIES: readonly (HistoryThere | null)[] = [0, 5, 6].map((count, n) => {
+const HISTORIES: readonly (HistoryThere | null)[] = [0, 5, 6, 4].map((count, n) => {
   const entries = Array.from({ length: count }, (_, i) => ({
     id: bytesToHex(fill(0x60 + i)), seed: n === 2 ? fill(0x70 + i) : null, parts: [i % 3 === 1 ? { refused: 'no_payment' } : { answer: { amount: i, root: fill(9) } }, { unfinished: true as const }],
   }))
   return count === 0 ? null : { from: null, entries, list: historyAfter(null, entries.map(outcomeRoot)).list }
 })
-const STATES = [1, 2, 3].map(n => ({
+const STATES = [1, 2, 3, 4].map(n => ({
   notes: { ann: `hello ${n}`, 5: 'five' }, out: { bank: { id1: { amount: n }, id2: { amount: 7, ends: F + 100 }, id3: { ends: 'soon' }, id4: { ends: null }, id5: { ends: { no: 1 } } } }, list: [1, [2], 'three'], long: 'long '.repeat(1000 + n),
   ...HISTORIES[n - 1] === null ? {} : { history: historyAfter(null, HISTORIES[n - 1]!.entries.map(outcomeRoot)) },
 }))
@@ -33,6 +33,13 @@ const OUTCOMES: readonly (readonly (string | number | Uint8Array)[])[] = [['hist
   ['history', 'edge', 0], ['history', 'list', 0, 'parts', 0, 'answer', 'root', 'id'], ['history', 'list', 0, 'id', 'id']]
 const ROWS: readonly (readonly (string | number | bigint | Uint8Array)[])[] = [['notes', 'ann'], ['notes', 'ben'], ['notes'], ['out', 'bank', 'id1'], ['out', 'bank', 'id2'], ['out', 'bank', 'id3'], ['out', 'bank', 'id4'], ['out', 'bank', 'id5'],
   ['out', 'bank', 'id9'], ['list'], ['list', 2], ['list', 9], ['list', 1, 0], ['long'], ['notes', 5], ['notes', fill(1)], ['notes', -7], ['notes', 2n ** 60n], ['other', 'x']]
+
+/** Of a domain that is private, with a salt on each node. */
+const PRIVATE = 3
+const statesAsTrees = (): Tree[] => STATES.map((state, i) => Tree.of(state, i === PRIVATE ? [treeKey(fill(0x51))] : undefined))
+
+/** What may be shown beside a row that is taken. With any but the first the proof is a list of proofs, also by the last one alone: its `ends` leads into the history. */
+export const BESIDE: readonly (readonly ShownRow[])[] = [[], [{ path: ['history', 'list', 0], taker: null }], [{ path: ['history', 'list', 9], taker: null }], [{ path: ['history', 'list', 1, 'id'], taker: null }], [{ path: ['history', 'list'], taker: ['topic', 'pay'] }]]
 
 interface Chain { readonly from: WordStart; readonly at: LogSigners; readonly steps: readonly ShownStep[]; readonly under: LogSigners; readonly by: readonly Person[] }
 /** Ways through the log: with no step, with some, from a step that was seen, and with steps that take each other's place. */
@@ -80,10 +87,28 @@ function bent(value: unknown, below: (n: number) => number): unknown {
   return copy
 }
 
+/** `bytes`, which are those of `value`, with each of its long pieces as its place in `pieces`. */
+export function inPieces(pieces: Map<string, number>, value: unknown, bytes: Uint8Array): (number | string)[] {
+  let rest = bytesToHex(bytes)
+  const parts: (number | string)[] = [], long: Uint8Array[] = []
+  const walk = (v: unknown): void => { if (v instanceof Uint8Array) { if (v.length > 1000) long.push(v) } else if (v !== null && typeof v === 'object') for (const x of Object.values(v)) walk(x) }
+  walk(value)
+  for (const piece of long) {
+    const hex = bytesToHex(piece), from = rest.indexOf(hex)
+    if (from < 0) continue
+    if (!pieces.has(hex)) pieces.set(hex, pieces.size)
+    parts.push(rest.slice(0, from), pieces.get(hex)!)
+    rest = rest.slice(from + hex.length)
+  }
+  return [...parts, rest]
+}
+/** The bytes again. */
+export const joined = (pieces: readonly string[], parts: readonly (number | string)[]): Uint8Array => hexToBytes(parts.map(b => (typeof b === 'number' ? pieces[b]! : b)).join(''))
+
 /** `count` cases by a seed. The same seed gives the same ones but for the signatures, which are random. */
 export async function shownCases(seed: number, count: number, each = Infinity): Promise<ShownCases> {
   const next = dice(seed), below = (n: number) => Math.floor(next() * n), chance = (p: number) => next() < p, pick = <T>(all: readonly T[]): T => all[below(all.length)]!
-  const ways = chains(), trees = STATES.map(state => Tree.of(state)), pieces = new Map<string, number>(), cases: ShownCase[] = [], votes = new Map<string, ReturnType<typeof vote>>()
+  const ways = chains(), trees = statesAsTrees(), pieces = new Map<string, number>(), cases: ShownCase[] = [], votes = new Map<string, ReturnType<typeof vote>>()
   const voteOf = (by: Person, way: number, tree: number, n: number, sealed: boolean) => {
     const name = `${by.id} ${way} ${tree} ${n} ${sealed}`, { number, hash } = ways[way]!.under.signers.step, known = votes.get(name)
     if (known !== undefined) return known
@@ -91,8 +116,10 @@ export async function shownCases(seed: number, count: number, each = Infinity): 
     votes.set(name, made)
     return made
   }
+  const proofOf = async (tree: number, rows: readonly ShownRow[]) => rows.length === 0 ? new Uint8Array()
+    : await proveThrough(pathsOf(rows), async paths => trees[tree]!.record(t => { for (const path of paths) t.get(path) }, { neighbours: true }), HISTORIES[tree] ?? null)
   const show = async (): Promise<readonly [ShownRows['of'], unknown[]]> => {
-    const way = below(ways.length), { from, at, steps, by } = ways[way]!, tree = below(3), n = below(6), sealed = chance(0.2)
+    const way = below(ways.length), { from, at, steps, by } = ways[way]!, tree = below(trees.length), n = below(6), sealed = chance(0.2)
     const who = chance(0.1) ? [...by, thief].slice(-2) : by.filter((_, i) => i < 2 || chance(0.5)), of = chance(0.7) ? 'home' : chance(0.8) ? src.of : null
     const rows: ShownRow[] = Array.from({ length: below(4) }, () => ({ path: pick(chance(0.3) ? OUTCOMES : chance(0.7) ? ROWS.slice(0, 8) : ROWS), taker: chance(0.3) ? ['topic', 'pay'] : null })), over = trees[tree]!
     const word = wordValues(from, at, 'app', steps, who.map(p => voteOf(p, way, tree, n, sealed)))
@@ -107,8 +134,7 @@ export async function shownCases(seed: number, count: number, each = Infinity): 
     const kind = below(60)
     if (kind < 2) (word[2] as unknown[])[0] = kind === 0 ? 'sample' : 'early'
     else if (kind < 4) (word[0] as unknown[])[0] = 'jump'
-    const under = async (paths: readonly Path[]) => over.record(t => { for (const path of paths) t.get(path) }, { neighbours: true })
-    let proof = rows.length === 0 ? new Uint8Array() : await proveThrough(pathsOf(rows), under, HISTORIES[tree] ?? null)
+    let proof = await proofOf(tree, rows)
     if (rows.some(r => inHistory(r.path)) && chance(0.15)) proof = encodeKernelCbor(bent(decodeKernelCbor(proof), below))
     return [of, [...shownPart(0, { of, root: over.root, word: of === null || (of === 'home' && chance(0.2)) ? null : word, rows, proof })]]
   }
@@ -133,19 +159,14 @@ export async function shownCases(seed: number, count: number, each = Infinity): 
     const way = out.startsWith('shown:') ? out : (part[4] as [Path, unknown][]).some(([path]) => inHistory(path)) ? 'outcome' : 'taken'
     if ((got.get(way) ?? 0) >= each) continue
     got.set(way, (got.get(way) ?? 0) + 1)
-    // Long pieces once
-    let rest = bytesToHex(bytes)
-    const parts: (number | string)[] = [], long: Uint8Array[] = []
-    const walk = (v: unknown): void => { if (v instanceof Uint8Array) { if (v.length > 1000) long.push(v) } else if (v !== null && typeof v === 'object') for (const x of Object.values(v)) walk(x) }
-    walk(value)
-    for (const piece of long) {
-      const hex = bytesToHex(piece), from = rest.indexOf(hex)
-      if (from < 0) continue
-      if (!pieces.has(hex)) pieces.set(hex, pieces.size)
-      parts.push(rest.slice(0, from), pieces.get(hex)!)
-      rest = rest.slice(from + hex.length)
-    }
-    cases.push({ record: held === null ? null : bytesToHex(encodeKernelCbor(held)), bytes: [...parts, rest], at, out })
+    cases.push({ record: held === null ? null : bytesToHex(encodeKernelCbor(held)), bytes: inPieces(pieces, value, bytes), at, out })
+  }
+  // One row is taken with one mark, whatever else is shown with it and however it is proved
+  for (const beside of BESIDE) {
+    const { from, at, steps, by } = ways[0]!, rows: ShownRow[] = [{ path: ['out', 'bank', 'id1'], taker: ['topic', 'pay'] }, ...beside]
+    const value = [[...shownPart(0, { of: src.of, root: trees[PRIVATE]!.root, word: wordValues(from, at, 'app', steps, by.slice(0, 2).map(p => voteOf(p, 0, PRIVATE, 0, false))), rows, proof: await proofOf(PRIVATE, rows) })], KEYS]
+    const bytes = encodeKernelCbor(value), { given, record: after, takes } = checkShown(bytes, null, F)
+    cases.push({ record: null, bytes: inPieces(pieces, value, bytes), at: F, out: bytesToHex(encodeKernelCbor({ given, record: after, takes })) })
   }
   return { pieces: [...pieces.keys()], cases }
 }

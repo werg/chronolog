@@ -5,25 +5,23 @@
 #![cfg_attr(target_arch = "wasm32", no_std)]
 #![cfg_attr(target_arch = "wasm32", no_main)]
 extern crate alloc;
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, vec::Vec};
 use chronolog_run_axioms::{
     json::{parse, Json},
     run::SealedRun,
 };
+use chronolog_run_statement::Field;
 use chronolog_sealed_guest::state::{from_hex, hex, Hash, Reader, FORMAT};
 use sha2::{Digest, Sha256};
 
 const HISTORY: &str = "chronolog-private-history/v1";
-const NAMES: [&str; 7] = ["axioms", "code", "from", "image", "own", "program", "purpose"];
+const NAMES: [&str; 7] = ["axioms", "code", "from", "image", "own", "place", "program"];
 
-fn json(bytes: &[u8]) -> Option<Json> {
-    parse(core::str::from_utf8(bytes).ok()?).ok()
+fn said_by(run: &SealedRun) -> Option<Json> {
+    parse(core::str::from_utf8(run.field(Field::Stdout)?).ok()?).ok()
 }
 fn text<'a>(of: &'a Json, name: &str) -> Option<&'a str> {
     of.get(name)?.as_str()
-}
-fn array(items: Vec<&str>) -> Vec<u8> {
-    Json::Array(items.into_iter().map(|s| Json::Str(s.into())).collect()).canonical_string().into_bytes()
 }
 
 fn history(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -39,9 +37,9 @@ fn history(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err(bad);
     }
     let named = |name: &str| rules.get(name).map(|v| v.as_str().and_then(from_hex).ok_or(bad)).transpose();
-    let (purpose, from) = named("purpose")?.zip(named("from")?).ok_or(bad)?;
+    let (place, from) = named("place")?.zip(named("from")?).ok_or(bad)?;
     let (image, own, code) = (named("image")?, named("own")?, named("code")?);
-    let program = Json::Str(text(&rules, "program").ok_or(bad)?.into()).canonical_string();
+    let program = text(&rules, "program").ok_or(bad)?;
     let axioms = rules.get("axioms").map(Json::canonical_string);
     if code.is_some() != axioms.is_some() {
         return Err(bad);
@@ -56,12 +54,12 @@ fn history(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
             return Err("private-history:proof");
         }
         // By the same rules, all of them
-        if run.field("args") != Some(&array(alloc::vec!["private-history", rules_text])) {
+        if !run.was_asked(&[b"private-history", rules_text.as_bytes()]) {
             return Err(of);
         }
         // No program knows its own hash. So each says by which program all histories before it were made, and has seen that to be one: whoever sees that it is this one too knows all
-        let module = run.field("module").and_then(json).and_then(|m| m.as_str().map(String::from)).ok_or(of)?;
-        let said = run.field("stdout").and_then(json).ok_or(of)?;
+        let module = run.program().ok_or(of)?;
+        let said = said_by(&run).ok_or(of)?;
         let read = || {
             let before = match said.get("by")? {
                 Json::Null => true,
@@ -79,11 +77,11 @@ fn history(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
         if !run.proven(image.as_ref()) {
             return Err("private-history:proof");
         }
-        if run.purpose != purpose || run.field("module") != Some(program.as_bytes()) {
+        if run.field(Field::Place) != Some(&place) || run.program().as_deref() != Some(program) {
             return Err(of);
         }
-        let (args, stdout) = run.field("args").zip(run.field("stdout")).ok_or(of)?;
-        let (asked, said) = json(args).zip(json(stdout)).ok_or(of)?;
+        let args = run.field(Field::Args).ok_or(of)?;
+        let (asked, said) = run.json(Field::Args).zip(said_by(&run)).ok_or(of)?;
         let Json::Array(asked) = asked else { return Err(of) };
         let by_rules = match (&asked[..], &axioms) {
             ([name, _, _], None) => name.as_str() == Some("private-state"),

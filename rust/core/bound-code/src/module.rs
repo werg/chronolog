@@ -13,6 +13,17 @@ pub fn reference(code: &[u8]) -> String {
     format!("cas:sha256-{}", hex(&blob_dag_hash(code)))
 }
 
+/// The hash that such a name has.
+pub fn hash_of(name: &str) -> Option<[u8; 32]> {
+    let digits = name.strip_prefix("cas:sha256-").filter(|d| d.len() == 64)?.as_bytes();
+    let digit = |b: u8| (b.is_ascii_digit() || (b'a'..=b'f').contains(&b)).then(|| char::from(b).to_digit(16)).flatten().map(|d| d as u8);
+    let mut out = [0; 32];
+    for (byte, pair) in out.iter_mut().zip(digits.chunks(2)) {
+        *byte = digit(pair[0])? << 4 | digit(pair[1])?;
+    }
+    Some(out)
+}
+
 struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {

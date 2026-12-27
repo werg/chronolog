@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { evaluateDerivation, putWasiProcV3Derivation, QuickJsSandbox } from '@chronolog/materializer'
-import { ContentAddressedStore, MemoryBytesStore, parseCasRef, putTreeDag, readBlobDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putTreeDag, readBlobDag } from '@chronolog/records'
 import { beforeAll, describe, expect, it } from 'vitest'
-import { loadLeanProgramBytes, putLeanSpec } from './lean-program.js'
+import { loadLeanProgramBytes, loadLeanSecondBytes, putLeanSpec } from './lean-program.js'
 
 const PROGRAM = 'Chronolog.Verified.ledger.reduce', THEOREM = 'Chronolog.Verified.ledger.noOverdraft'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -63,3 +63,52 @@ function names(rows: readonly Row[]): string[] {
   for (const r of rows) if (r['in'] !== undefined) { const n = r['str'] ?? r['num']; out[r['in']] = (n.pre === 0 ? '' : `${out[n.pre]}.`) + (n.str ?? n.i) }
   return out
 }
+
+describe('a theorem outside the module of the program', () => {
+  it('is none that a spec can ask for, as it would be pinned and nobody would prove it again', async () => {
+    // The same theorem under a name of another module
+    const other = forged((_, rows) => { const n = names(rows), r = rows.find(r => r['str'] && n[r['in']] === THEOREM)!; r['str'] = { pre: 0, str: 'Elsewhere' } })
+    await expect(run(['spec', 'Elsewhere', PROGRAM], other)).rejects.toThrow('theorem_of_another_module:Elsewhere')
+    const { pins, ...rest } = JSON.parse(new TextDecoder().decode(spec)) as { pins: Record<string, string | null> }
+    await expect(run(['check', '/pkg/spec/spec.json'], exported, new TextEncoder().encode(JSON.stringify({ ...rest, pins: { ...pins, [THEOREM]: 'x' } })))).rejects.toThrow(`theorem_of_another_module:${THEOREM}`)
+  }, 60_000)
+})
+
+describe('another kernel', () => {
+  let second: Uint8Array
+  const looks = async (input: Uint8Array, held: Uint8Array = spec): Promise<string> => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
+    try {
+      const stdinRef = casRef((await putBlobDag(cas, input, 'public')).hash)
+      const drv = await putWasiProcV3Derivation(cas, { fn: await putLeanSpec(cas, second, held), inputs: { args: ['lean-second', '/pkg/spec/spec.json'], env: {}, stdinRef } })
+      const { outputRef } = await evaluateDerivation({ drvRefOrHash: drv.ref, cas, sandbox })
+      const said = JSON.parse(new TextDecoder().decode((await readBlobDag(cas, parseCasRef(outputRef), 'public'))!)) as { exitCode: number; stdout: string; stderr: string }
+      if (said.exitCode !== 0) throw new Error(said.stderr.trim())
+      return said.stdout.trim()
+    } finally { sandbox.dispose() }
+  }
+  beforeAll(async () => { second = await loadLeanSecondBytes() })
+  it('takes the same proofs', async () => {
+    expect(Number(await looks(exported))).toBeGreaterThan(100)
+  }, 60_000)
+  it('refuses what is no proof, and what is taken for granted', async () => {
+    const swap = (kind: string, name: string) => forged(of => { const d = of(kind, name)[kind]; d.value = d.type })
+    await expect(looks(swap('thm', THEOREM))).rejects.toThrow('not_proved:')
+    await expect(looks(swap('def', PROGRAM))).rejects.toThrow('not_proved:')
+    const granted = (called: string) => forged((of, rows) => { const r = of('thm', called), { name, type, levelParams } = r['thm']; rows[rows.indexOf(r)] = { axiom: { name, type, levelParams, isUnsafe: false } } })
+    await expect(looks(granted(THEOREM))).rejects.toThrow(`axiom:${THEOREM}`)
+    // A spec that pins its own theorem would have nobody prove it
+    const own = JSON.parse(new TextDecoder().decode(spec)) as { pins: Record<string, string | null> }
+    own.pins[THEOREM] = 'x'
+    await expect(looks(exported, new TextEncoder().encode(JSON.stringify(own)))).rejects.toThrow(`theorem_of_another_module:${THEOREM}`)
+  }, 60_000)
+  it('takes for granted only what is pinned and left out', async () => {
+    const { pins } = JSON.parse(new TextDecoder().decode(spec)) as { pins: Record<string, string | null> }
+    const left = (which: (name: string) => boolean) => forged((_, all) => { const n = names(all); for (const r of all) if (r['thm'] && which(n[r['thm'].name]!)) r['thm'].value = r['thm'].type })
+    await expect(looks(left(n => !pins[n]))).rejects.toThrow('not_proved:')
+    const pinned = left(n => Boolean(pins[n]))
+    // What Nat.div rests on is among those, and that has to be there
+    await expect(looks(pinned)).rejects.toThrow('not_known:')
+    await expect(check(pinned)).resolves.toBeDefined()
+  }, 60_000)
+})

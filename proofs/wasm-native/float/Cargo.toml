@@ -1,0 +1,29 @@
+[package]
+name = "chronolog-wasm-native-float"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The floating point of WebAssembly in integers, bit for bit as the reference has it, for proofs of WebAssembly as WebAssembly"
+
+[workspace]
+resolver = "3"
+members = ["probe", "costs"]
+
+[dev-dependencies]
+chronolog-wasm-compiler = { path = "../../system/compiler" }
+rand = "0.10.1"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+debug = 1
+
+[profile.probe]
+inherits = "release"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = 0

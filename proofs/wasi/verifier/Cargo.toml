@@ -18,3 +18,4 @@ serde_json = "1"
 sha2 = "0.10.9"
 # Blob DAG references and canonical JSON for `zk verify` (no interpreter).
 chronolog-wasi-proof-core = { path = "../core" }
+chronolog-run-statement = { path = "../../../rust/core/run-statement" }

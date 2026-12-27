@@ -458,7 +458,7 @@ pub fn config() -> Config {
 pub fn run(inv: Invocation, module: &[u8]) -> Result<crate::Finished, String> {
     let id = ModuleIdentity { module: crate::cas::blob_dag_hash(module) };
     let max_memory = inv.program_memory();
-    let (header, mut sh, launch, stdin) = setup(inv);
+    let (header, mut sh, launch, stdin) = setup(inv)?;
     let ctx = Rc::new(Ctx { engine: Engine::new(&config()), programs: RefCell::new(BTreeMap::new()) });
     let program = match ctx.compile(module, max_memory, false) {
         Ok(program) => program,

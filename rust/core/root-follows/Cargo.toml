@@ -12,6 +12,7 @@ path = "src/bin/root-follows.rs"
 
 [dependencies]
 chronolog-run-axioms = { path = "../run-axioms" }
+chronolog-run-statement = { path = "../run-statement" }
 chronolog-sealed-guest = { path = "../sealed-guest" }
 chronolog-shown = { path = "../shown" }
 chronolog-tree = { path = "../tree" }

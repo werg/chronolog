@@ -242,11 +242,15 @@ pub extern "C" fn rust_main() -> ! {
     let mut compiled_list = Vec::with_capacity(module_count);
     let mut module_refs: BTreeSet<String> = BTreeSet::new();
 
-    for _ in 0..module_count {
+    for idx in 0..module_count {
         if pos.checked_add(13).is_none_or(|end| end > input.len()) {
             syscall_halt(5);
         }
-        let is_child = input[pos] != 0;
+        // The first is the program that a run starts with. The base ELF asks of the others whether they can be stopped inside of a call
+        let is_child = idx > 0;
+        if (input[pos] != 0) != is_child {
+            syscall_halt(5);
+        }
         pos += 1;
         let mem_limit = u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap());
         pos += 8;

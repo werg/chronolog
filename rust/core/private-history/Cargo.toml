@@ -12,5 +12,6 @@ path = "src/bin/private-history.rs"
 
 [dependencies]
 chronolog-run-axioms = { path = "../run-axioms" }
+chronolog-run-statement = { path = "../run-statement" }
 chronolog-sealed-guest = { path = "../sealed-guest" }
 sha2 = { version = "=0.10.9", default-features = false }

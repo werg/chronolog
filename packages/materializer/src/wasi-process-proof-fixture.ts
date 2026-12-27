@@ -4,22 +4,23 @@
  *
  * A scenario seeds a drive, packages, accounts and recorded topic answers, then runs one process
  * through the ordinary runtime. The generated case stores the guest witness
- * (`chronolog-wasi-proof-input/v3`) and the journal: the native reference engine
+ * (`chronolog-wasi-proof-input/v4`), the run's leaves and the journal: the native reference engine
  * (`chronolog-wasi-prover run`) must commit the same bytes from the witness alone.
  */
 import { readFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, hexToBytes, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologProgramLimits } from '@chronolog/records'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
-import { runWasiProcessForProof, wasiProcessSaltFromHex, wasiProcessSealedJournal, wasiProcessSealedValues, type WasiProcessRun } from './wasi-process-proof.js'
+import { runWasiProcessForProof, wasiProcessSaltFromHex, type WasiProcessRun } from './wasi-process-run.js'
+import { wasiProcessFields } from './wasi-process-statement.js'
 
 export const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), '../../../proofs/wasi/fixtures')
 
-/** The reference image that the fixtures' sealed journals name: none that exists, so they stay the same when the guest changes. */
+/** The image by which the fixtures take other proofs: none that exists, so they stay the same when the guest changes. */
 const FIXTURE_REFERENCE = new Uint8Array(32).fill(0xe7)
 
 export interface Scenario {
@@ -35,7 +36,7 @@ export interface Scenario {
   readonly maxFuel: number
   readonly maxMemoryBytes: number
   readonly saltHex?: string
-  readonly purposeHex?: string
+  readonly placeHex?: string
   readonly queriesLog?: boolean
   readonly processes?: WasiProcV3Descriptor['processes']
   readonly writes?: readonly string[]
@@ -69,8 +70,10 @@ export interface Case {
   readonly scenario: Scenario
   readonly input?: JsonValue
   readonly journal?: string
-  /** SHA-256 of the sealed journal of the same run (`caseSealedJournal`): both engines seal every case alike. */
-  readonly sealedSha256?: string
+  /** The leaves of the 16 fields: they say which one an engine has otherwise. */
+  readonly leaves?: readonly string[]
+  /** The name of the same run when it is hidden and for a place (`caseHiddenName`). */
+  readonly hidden?: string
   readonly unprovable?: string
   /** The runtime has an outcome and a witness for the run, and the guest proves nothing: what its refusal names. */
   readonly refused?: string
@@ -172,22 +175,20 @@ export async function scenarioStore(s: Scenario, cas = new ContentAddressedStore
   }
 }
 
-/** Run a scenario; the witness names modules by their fixture-relative paths. `reference`: the image that a sealed journal names, the pinned one where it is to be proved. */
-export async function runScenario(s: Scenario, reference: Uint8Array = FIXTURE_REFERENCE): Promise<WasiProcessRun> {
+/** Run a scenario; the witness names modules by their fixture-relative paths. `by`: the image by which it takes other proofs, the pinned one where it is to be proved. */
+export async function runScenario(s: Scenario, by: Uint8Array = FIXTURE_REFERENCE): Promise<WasiProcessRun> {
   const st = await scenarioStore(s)
   return runWasiProcessForProof({
     cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public',
     queryTopic: st.queryTopic, moduleName: st.moduleName,
     ...(s.saltHex === undefined ? {} : { salt: wasiProcessSaltFromHex(s.saltHex) }),
-    ...(s.purposeHex === undefined ? {} : { purpose: hexToBytes(s.purposeHex) }),
-    ...(s.saltHex === undefined || /^0+$/u.test(s.saltHex) ? {} : { reference }),
+    ...(s.placeHex === undefined ? {} : { place: hexToBytes(s.placeHex) }),
+    by,
   })
 }
 
-/** The journal of a case's run under the salt and the purpose that the shared tests seal with. */
-export const caseSealedJournal = (run: WasiProcessRun): string => wasiProcessSealedJournal(new Uint8Array(32).fill(0x5a), new Uint8Array(32).fill(0xa5), wasiProcessSealedValues({
-  module: run.statement.module, invocation: run.invocation, reads: run.observed, output: run.output, fuelUsed: run.statement.fuel.used,
-}), FIXTURE_REFERENCE)
+/** The name of a case's run under the salt and for the place that the shared tests hide it with. */
+export const caseHiddenName = (run: WasiProcessRun): string => bytesToHex(stateRun(new Uint8Array(32).fill(0x5a), wasiProcessFields({ ...run, reads: run.observed, place: new Uint8Array(32).fill(0xa5) })).run)
 
 /** Run every case and store its witness and journal (or the reason it is unprovable). */
 export async function generateCases(cases: readonly Case[]): Promise<Case[]> {
@@ -196,7 +197,7 @@ export async function generateCases(cases: readonly Case[]): Promise<Case[]> {
     const output = c.output === undefined ? {} : { output: c.output }
     try {
       const run = await runScenario(c.scenario)
-      out.push({ name: c.name, scenario: c.scenario, input: run.input as unknown as JsonValue, journal: run.journal, sealedSha256: bytesToHex(sha256Sync(utf8(caseSealedJournal(run)))), ...(c.refused === undefined ? {} : { refused: c.refused }), ...output })
+      out.push({ name: c.name, scenario: c.scenario, input: run.input as unknown as JsonValue, journal: bytesToHex(run.journal), leaves: run.stated.leaves.map(bytesToHex), hidden: caseHiddenName(run), ...(c.refused === undefined ? {} : { refused: c.refused }), ...output })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (!message.startsWith('WASI_PROCESS_NOT_PROVABLE:')) throw error

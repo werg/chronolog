@@ -5,7 +5,7 @@ Chronolog is a **local-first, programmable interpretation and deterministic exec
 - **Freely programmable and self-bootstrapping:** the genesis operation defines the rules by which later operations reduce state, including the rules for changing the rules: `$reducers` (code), the authority domain (membership and authorization, including `seal` facts that freeze rules for good), `$keys` (key groups), `$publications` (static releases) and `$builders` (build trust).
 - **One Merkle-DAG content-addressed store (CAS):** code packages, directory trees, public and encrypted blobs, 4 KiB-paged SQLite databases, build derivations and attestations share one hash space with exact mark-and-sweep GC, one-round-trip subgraph pulls and untrusted HTTP mirrors.
 - **Deterministic execution across JS and WebAssembly:** reducers run in QuickJS-NG with scoped package resolution, per-package capability attenuation and one deterministic fuel budget, or as instrumented pure WebAssembly (`chronolog:wasm`, `runtime: 'wasm-pure'`).
-- **Challengeable derivations:** builds, page publications and what a program's `derive` answers are one model: a pinned `chronolog-drv/v2` function over pinned (private: salted) inputs, vouched for by signed claims. Clients independently verify the computation and use their own output on a mismatch, and a quorum-confirmed `$builders` challenge sanctions the dishonest signer or the false challenger. See [Derivations, claims, challenges and sanctions](DERIVATIONS.md).
+- **Challengeable derivations:** builds, page publications and what a program's `derive` answers are one model: a pinned `chronolog-drv/v2` function over pinned (private: salted) inputs, vouched for by claims that members make with ordinary commands. Clients independently verify the computation and use their own output on a mismatch, and a quorum-confirmed `$builders` challenge sanctions the dishonest claimant or the false challenger. See [Derivations, claims, challenges and sanctions](DERIVATIONS.md).
 
 ---
 
@@ -159,7 +159,6 @@ Kernel : (State, Operation) -> State
 | `chronolog-blob/v1` | Public chunked blob | 64 KiB leaves, 64-way fanout; the same hash for single-chunk files and streamed assets. |
 | `chronolog-enc-blob/v1` | Encrypted chunked blob | Chunks encrypted under a key-group epoch key in `private` CAS, pulled lazily over P2P. |
 | `chronolog-drv/v2` | Derivation | Pure `CAS -> CAS` spec: pinned `fn`, `inputs[]` (private ones salted per key-group epoch), canonical `params`, memory and fuel `limits`, `verifiable`; `quickjs-inline`, `wasi-cas-v1`, `wasi-proc-v3` or `external` profile. |
-| `chronolog-attestation/v1` | Signed claim | ML-DSA-65 claim binding `drvRef -> outputRef` (`kind`: `build`, `publication`) or an `audit` verdict on an output. |
 
 ### 3. Self-Describing Kernel, Scoped Packages & Pure WASM
 
@@ -174,14 +173,14 @@ State is a map of named **topics**. A `bind` fact names the hash-pinned ES modul
 ### 4. Derivations, `$builders` & Trusted Mirror Caching
 
 - **Permissionless evaluation:** `session.evaluateDerivation(drvRef)` runs a `chronolog-drv/v2` derivation deterministically against CAS and memoizes `drvHash -> outputHash`.
-- **Trust for speed:** a log declares builders, auditors, verifiers, an M-of-N threshold, a challenge quorum and sanctions in `$builders` (`chronolog/builders`). Replicas fetch claims from untrusted HTTP mirrors, verify them against that policy (ignoring sanctioned signers), and pull the output subgraph in one request (`GET /cas/sha256-<hash>?subgraph=1`).
-- **WinterCG CAS mirror (`@chronolog/peer-session/mirror`):** `createCasMirrorHandler()` and `createCasMirrorClient()` for Cloudflare Workers, Deno, Bun and Node serve `/cas/:hash` (`ETag`/`304`, `Range`/`206`, `?subgraph=1`), `/derivations/:drvHash`, `/audits/:outputHash` and `/trees/:treeHash/*path`. A mirror exposes only the public partition. Tree files render as web content only for trees allowed by `isServableTree(hash, request)`; everything else is served as an inert sandboxed attachment. Attestations per subject are bounded.
+- **Trust for speed:** a log declares builders, auditors, verifiers, an M-of-N threshold, a challenge quorum and sanctions in `$builders` (`chronolog/builders`). Members claim outputs there by ordinary commands. Replicas weigh the claims by that policy (ignoring sanctioned members), and pull the output subgraph from any mirror in one request (`GET /cas/sha256-<hash>?subgraph=1`).
+- **WinterCG CAS mirror (`@chronolog/peer-session/mirror`):** `createCasMirrorHandler()` and `createCasMirrorClient()` for Cloudflare Workers, Deno, Bun and Node serve `/cas/:hash` (`ETag`/`304`, `Range`/`206`, `?subgraph=1`) and `/trees/:treeHash/*path`. A mirror exposes only the public partition. Tree files render as web content only for trees allowed by `isServableTree(hash, request)`; everything else is served as an inert sandboxed attachment.
 
 Publication paths must be relative and have valid components. A host can reserve top-level URL segments through the signed `$publications` topic binding’s `config.reservedPathRoots`. Entries are exact first components or prefixes ending in `*`. For example, `['_api', '~*']` reserves the `_api` directory and first components beginning with a tilde. The default list is empty. Group-private releases use the public binding’s routing policy as well.
 
 ### 5. Cross-Log Mounts, Registry & `@chronolog/pack`
 
-- **Registry (`chronolog/registry`):** package registries are ordinary logs on `chronolog:sqlite` + FTS5, holding `chronolog-pkg/v1` releases, `chronolog-drv/v2` provenance and signed claims.
+- **Registry (`chronolog/registry`):** package registries are ordinary logs on `chronolog:sqlite` + FTS5, holding `chronolog-pkg/v1` releases, `chronolog-drv/v2` provenance, and members' words on builds and audits.
 - **`@chronolog/pack`:** bundles TypeScript/JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism, ingests tarballs into `chronolog-tree/v1`, writes `chronolog.lock.json`, and emits ready-to-install `chronolog-pkg/v1` DAGs.
 
 ### 6. Forks and Reviewed Imports
@@ -361,7 +360,7 @@ Chronolog requires **Node.js >= 24.5** and has **no native C/C++ build dependenc
 | [`@chronolog/home-identity`](../packages/home-identity/README.md) | Design S faceted Home identity, keyless ZK pseudonyms, device delegation matrix, signed `MembershipRoll`, and Sign in with Home (`verifySignInWithHome`). |
 | [`@chronolog/datalog`](../packages/datalog/src/index.ts) | The rule language that rights are written in, and the engine that keeps up what rules come to. |
 | [`@chronolog/kernel`](../packages/kernel/src/index.ts) | ML-DSA-65 signed entries, domain folds with atomic `upgrade`, sovereign fuel/gas and intrinsic Negentropy. |
-| [`@chronolog/derivations`](../packages/derivations/src/index.ts) | ML-DSA-65 signed claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
+| [`@chronolog/derivations`](../packages/derivations/src/index.ts) | Claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
 | [`@chronolog/peer-session`](../packages/peer-session/README.md) | `LogApplicationSession`, `LogSession`, `LogService`, genesis builders, HTTP sync, tab owners, the kernel entrypoint (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
 | [`chronolog-consensus-cores`](../protocols/README.md) | Pinned Raft/Malachite cores behind one step machine and WASI reactor, certified checkpoint compaction/catch-up, and actual Stateright model checking. |
 | [`@chronolog/pack`](../packages/pack/README.md) | Deterministic esbuild packer, determinism linter, tarball ingester, lockfile, registry client. |

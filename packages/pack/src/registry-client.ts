@@ -1,6 +1,7 @@
 import type { PackedCasNode } from './packer.js'
 import type { LogOperation, LogApplicationSession } from '@chronolog/peer-session'
-import { CLAIM_FORMAT, importSigningPrivateKey, type SigningPrivateKey, signClaim, verifyClaim, type JsonValue, type SignedClaim } from '@chronolog/protocol'
+import { principalOf } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
 import { parseCasRef, type ChronologBuiltinName, type ChronologPackageRuntime } from '@chronolog/records'
 
 export interface RegistryPackageMatch {
@@ -25,8 +26,8 @@ export interface RegistryResolvedPackage {
   readonly attestations: readonly {
     readonly kind: 'build' | 'audit'
     readonly verdict: string | null
+    /** The id of whoever said it. */
     readonly signer: string
-    readonly signature: string
     readonly drvRef: string | null
     readonly runtime: string | null
     readonly notes: string | null
@@ -82,43 +83,14 @@ export class RegistryClient {
     return this.submit('publish', { runtime: 'esm-quickjs', builtins: [], description: '', ...release })
   }
 
-  async attestBuild(options: {
-    readonly drvRef: string
-    readonly outputRef: string
-    readonly runtime: string
-    readonly signer?: string
-    readonly privateKey?: SigningPrivateKey
-  }): Promise<{ readonly attestation: SignedClaim<'build'>; readonly operation: LogOperation }> {
-    const attestation = await signClaim<'build'>(
-      { kind: 'build', drvRef: options.drvRef, outputRef: options.outputRef, runtime: options.runtime },
-      options.signer ?? this.session.publicKeyHex,
-      options.privateKey ?? await importSigningPrivateKey(this.session.identity.signingSeed, false),
-    )
-    const operation = await this.submit('attest', { attestation })
-    return { attestation, operation }
+  /** Say that this device built `drvRef` and got the package `outputRef`. */
+  attestBuild({ drvRef, outputRef, runtime }: { readonly drvRef: string; readonly outputRef: string; readonly runtime: string }): Promise<LogOperation> {
+    return this.submit('attest', { kind: 'build', drvRef, outputRef, runtime })
   }
 
-  async attestAudit(options: {
-    readonly pkgRef: string
-    readonly drvRef?: string
-    readonly verdict: 'approved' | 'revoked'
-    readonly notes?: string
-    readonly signer?: string
-    readonly privateKey?: SigningPrivateKey
-  }): Promise<{ readonly attestation: SignedClaim<'audit'>; readonly operation: LogOperation }> {
-    const attestation = await signClaim<'audit'>(
-      {
-        kind: 'audit',
-        outputRef: options.pkgRef,
-        ...(options.drvRef === undefined ? {} : { drvRef: options.drvRef }),
-        verdict: options.verdict,
-        ...(options.notes === undefined ? {} : { notes: options.notes }),
-      },
-      options.signer ?? this.session.publicKeyHex,
-      options.privateKey ?? await importSigningPrivateKey(this.session.identity.signingSeed, false),
-    )
-    const operation = await this.submit('attest', { attestation })
-    return { attestation, operation }
+  /** Say what the member of this device thinks of a package. */
+  attestAudit({ pkgRef, ...said }: { readonly pkgRef: string; readonly drvRef?: string; readonly verdict: 'approved' | 'revoked'; readonly notes?: string }): Promise<LogOperation> {
+    return this.submit('attest', { kind: 'audit', outputRef: pkgRef, ...said })
   }
 
   async search(q: string, limit = 25): Promise<readonly RegistryPackageMatch[]> {
@@ -152,7 +124,7 @@ export class RegistryClient {
     return this.query('resolveByHash', { pkgRef })
   }
 
-  /** Verify requested signatures against explicit trust lists before binding one destination topic. */
+  /** Bind a package to a topic of another log, if enough of those that `trustedBuilders` and `trustedAuditors` name (by key or id) said what is asked. */
   async installInto(
     targetSession: LogApplicationSession,
     options: {
@@ -174,46 +146,16 @@ export class RegistryClient {
     if (options.minBuildAttestations !== undefined && (!Number.isSafeInteger(options.minBuildAttestations) || options.minBuildAttestations < 1)) {
       throw new Error('REGISTRY_MIN_BUILD_ATTESTATIONS_INVALID')
     }
+    const builders = new Set(options.trustedBuilders?.map(principalOf)), auditors = new Set(options.trustedAuditors?.map(principalOf))
     const buildSigners = new Set<string>()
     const auditSigners = new Set<string>()
-    for (const a of resolved.attestations) {
-      if (a.kind === 'build' && a.drvRef !== null && a.runtime !== null) {
-        const signed: SignedClaim = {
-          payload: {
-            format: CLAIM_FORMAT,
-            kind: 'build',
-            drvRef: a.drvRef,
-            outputRef: resolved.pkgRef,
-            runtime: a.runtime,
-          },
-          signer: a.signer,
-          signature: a.signature,
-        }
-        if (a.drvRef === resolved.drvRef && verifyClaim(signed, 'build')) {
-          if (options.trustedBuilders?.includes(a.signer) === true) {
-            buildSigners.add(a.signer)
-          }
-        }
-      } else if (a.kind === 'audit' && (a.verdict === 'approved' || a.verdict === 'revoked')) {
-        const signed: SignedClaim = {
-          payload: {
-            format: CLAIM_FORMAT,
-            kind: 'audit',
-            outputRef: resolved.pkgRef,
-            ...(a.drvRef === null ? {} : { drvRef: a.drvRef }),
-            verdict: a.verdict,
-            ...(a.notes === null ? {} : { notes: a.notes }),
-          },
-          signer: a.signer,
-          signature: a.signature,
-        }
-        if (a.drvRef !== null && a.drvRef !== resolved.drvRef) continue
-        if (!verifyClaim(signed, 'audit')) continue
-        const trusted = options.trustedAuditors?.includes(a.signer) === true
-        if (a.verdict === 'revoked' && (trusted || options.trustedBuilders?.includes(a.signer) === true)) {
-          throw new Error(`REGISTRY_PACKAGE_REVOKED_BY_AUDITOR:${resolved.pkgRef}:${a.signer}`)
-        }
-        if (trusted && a.verdict === 'approved') auditSigners.add(a.signer)
+    for (const { kind, signer, drvRef, verdict } of resolved.attestations) {
+      const id = principalOf(signer)
+      if (kind === 'build') {
+        if (builders.has(id) && drvRef !== null && drvRef === resolved.drvRef) buildSigners.add(id)
+      } else if (drvRef === null || drvRef === resolved.drvRef) {
+        if (verdict === 'revoked' && (auditors.has(id) || builders.has(id))) throw new Error(`REGISTRY_PACKAGE_REVOKED_BY_AUDITOR:${resolved.pkgRef}:${id}`)
+        if (verdict === 'approved' && auditors.has(id)) auditSigners.add(id)
       }
     }
 

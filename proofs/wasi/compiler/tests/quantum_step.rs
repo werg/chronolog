@@ -79,6 +79,7 @@ fn assert_canonical_step_journal(step: &QuantumStepResult) {
         "fuelUsed",
         "inputDigest",
         "maxMemoryBytes",
+        "maxStepFuel",
         "module",
         "nextCheckpointRoot",
         "nextRamRoot",
@@ -1070,4 +1071,25 @@ fn mnt_vfs_and_sha256_multi_quantum_persists_open_fd_across_checkpoints() {
         abc_out.ends_with("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
         "chronolog_proc.sha256('abc') mismatch: {abc_out}"
     );
+}
+
+/// `advanceFromSp1Chain` reads in the last checkpoint whether the program has ended: `checkpoint.bin` is that of the proof `chain-3`.
+#[test]
+fn the_last_checkpoint_of_the_proved_chain_says_that_the_program_has_ended() {
+    let at = |path: &str| format!("{}/../fixtures/{path}", env!("CARGO_MANIFEST_DIR"));
+    let wasm = std::fs::read(at("wat/float.wasm")).unwrap();
+    let (mut ram, mut checkpoint) = (Vec::new(), None);
+    for step in 0..3 {
+        let done = run_quantum_step(&wasm, 16 << 20, step, 2000, &ram, checkpoint.as_deref(), &[]).unwrap();
+        assert_eq!(done.halted, step == 2);
+        (ram, checkpoint) = (done.next_ram, Some(done.next_checkpoint));
+    }
+    let checkpoint = checkpoint.unwrap();
+    if std::env::var("WRITE_FIXTURES").is_ok() {
+        std::fs::write(at("proofs-sp1/chain-3/checkpoint.bin"), &checkpoint).unwrap();
+    }
+    assert!(std::fs::read(at("proofs-sp1/chain-3/checkpoint.bin")).unwrap() == checkpoint);
+    assert_eq!(checkpoint[16] & 2, 2);
+    let journal = std::fs::read_to_string(at("proofs-sp1/chain-3/journal.json")).unwrap();
+    assert!(journal.contains(&format!("\"endCheckpointRoot\":\"{}\"", hex(&checkpoint_root(&checkpoint)))));
 }

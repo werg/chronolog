@@ -479,12 +479,13 @@ dependencies = [
 
 [[package]]
 name = "chronolog-run-statement"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "chronolog-wasi-proof-core"
 version = "0.1.0"
 dependencies = [
+ "chronolog-run-statement",
  "sha1",
  "sha2 0.10.9",
  "wasmparser 0.228.0",

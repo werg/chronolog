@@ -10,7 +10,7 @@
 //!     Stamp and execute in SP1 RV64IM, reporting exact journal, instructions, syscalls, and gas.
 //! - `prove <base-elf> <input.json> <out-dir> [--reference] [--raw] [--gpu]`
 //!     Stamp, prove compressed STARK, frame in `CGZ1` (~803 KiB, unless `--raw`), verify locally,
-//!     and write `receipt.bin`, `vk.bin`, `vk.full.bin` (for `prove-batch`), `journal.json`, and `proof.json`.
+//!     and write `receipt.bin`, `vk.bin`, `vk.full.bin` (for `prove-batch`), `journal.bin` (of others than runs: `journal.json`), and `proof.json`.
 //!     With `--reference` the ELF is the universal guest `wasi-sp1-ref`, which runs any module under
 //!     its one pinned key and so is given the module instead of being stamped with it (`execute` too).
 //! - `prove-batch <aggregator-elf> <out-dir> <proof-dir>... [--raw] [--gpu]`
@@ -26,10 +26,8 @@
 //!     Warm persistent HTTP/1.1 (or native rustls TLS/mTLS HTTPS) JSON worker (`GET /health`, `GET /metrics`, `POST /vk`, `POST /prove`, `POST /prove-batch`, `POST /prove-chain`, `POST /prove-compile`, `POST /prove-quantum-step`)
 //!     that initializes the prover once, enforces bounded queue backpressure, detects client disconnects, and caches verifying keys by ELF SHA-256.
 
-use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, cas_ref};
-use chronolog_wasi_proof_core::host::{Executable, Limits, UserAnswer};
+use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_ref};
 use chronolog_wasi_proof_core::statement::Invocation;
-use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
 use chronolog_wasm_compiler::exec::quantum::{decode_quantum_witness, encode_quantum_witness, run_quantum_step};
 use chronolog_wasm_compiler::{compile_module, emit_rv64im, stamp_sp1_elf, Rv64Config, TargetArch};
 use sha2::{Digest, Sha256};
@@ -106,31 +104,6 @@ fn inflate_if_cgz1(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(inflated)
 }
 
-fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return Err(format!("invalid base64 byte {c}")),
-        } as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Ok(out)
-}
-
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -155,202 +128,27 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn append_sp1x_admitted_cas(witness: &mut Vec<u8>, doc: &serde_json::Value) -> Result<(), String> {
-    let Some(val) = doc.get("admittedCas") else {
-        return Ok(());
-    };
-    if val.is_null() {
-        return Ok(());
-    }
-    let arr = val.as_array().ok_or("admittedCas must be an array")?;
-    if arr.is_empty() {
-        return Ok(());
-    }
-    let count = u32::try_from(arr.len()).map_err(|_| "admittedCas count overflow")?;
-    let mut trailer = Vec::new();
-    trailer.extend_from_slice(b"SP1X");
-    trailer.extend_from_slice(&count.to_le_bytes());
-    for entry in arr {
-        let hash_hex = entry["hash"].as_str().ok_or("admittedCas.hash")?;
-        let hash_vec = hex::decode(hash_hex).map_err(|e| format!("admittedCas.hash: {e}"))?;
-        let hash: [u8; 32] = hash_vec.try_into().map_err(|_| "admittedCas.hash length")?;
-        let bytes = base64_decode(entry["bytesBase64"].as_str().ok_or("admittedCas.bytesBase64")?)?;
-        let bytes_len = u32::try_from(bytes.len()).map_err(|_| "admittedCas.bytes length overflow")?;
-        let links_slice: &[serde_json::Value] = match entry.get("links") {
-            None | Some(serde_json::Value::Null) => &[],
-            Some(v) => v.as_array().ok_or("admittedCas.links")?.as_slice(),
-        };
-        let links_len = u32::try_from(links_slice.len()).map_err(|_| "admittedCas.links count overflow")?;
-        let mut links = Vec::with_capacity(links_slice.len());
-        for l in links_slice {
-            let raw = hex::decode(l.as_str().ok_or("admittedCas.link")?).map_err(|e| format!("admittedCas.link: {e}"))?;
-            let link: [u8; 32] = raw.try_into().map_err(|_| "admittedCas.link length")?;
-            links.push(link);
-        }
-        trailer.extend_from_slice(&hash);
-        trailer.extend_from_slice(&bytes_len.to_le_bytes());
-        trailer.extend_from_slice(&bytes);
-        trailer.extend_from_slice(&links_len.to_le_bytes());
-        for link in &links {
-            trailer.extend_from_slice(link);
-        }
-    }
-    witness.extend_from_slice(&trailer);
-    Ok(())
+fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    chronolog_wasi_proof_core::host::base64_decode(s).ok_or_else(|| "invalid base64".into())
 }
 
-fn module_bytes(name: &str, base: &Path) -> Result<Vec<u8>, String> {
-    match name.strip_prefix("base64:") {
-        Some(b) => base64_decode(b),
-        None => std::fs::read(base.join(name)).map_err(|e| format!("{name}: {e}")),
-    }
-}
-
-fn string_map(v: &serde_json::Value) -> Vec<(String, String)> {
-    v.as_object()
-        .map(|m| {
-            m.iter()
-                .map(|(k, val)| (k.clone(), val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string())))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn opt_int(v: &serde_json::Value, key: &str) -> Result<Option<i64>, String> {
-    match &v[key] {
-        serde_json::Value::Null => Ok(None),
-        n => n.as_i64().map(Some).ok_or_else(|| format!("entry.{key}")),
-    }
-}
-
-fn opt_str(v: &serde_json::Value, key: &str) -> Result<Option<String>, String> {
-    match &v[key] {
-        serde_json::Value::Null => Ok(None),
-        s => s.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("entry.{key}")),
-    }
-}
-
-fn user_answer(v: &serde_json::Value) -> Result<UserAnswer, String> {
-    let one = |u: &serde_json::Value| -> Result<(String, i64), String> {
-        Ok((u["user"].as_str().ok_or("user.user")?.to_string(), u["uid"].as_i64().ok_or("user.uid")?))
-    };
-    Ok(match v {
-        serde_json::Value::Null => UserAnswer::None,
-        serde_json::Value::Array(items) => UserAnswer::All(items.iter().map(one).collect::<Result<_, _>>()?),
-        u => {
-            let (n, id) = one(u)?;
-            UserAnswer::One(n, id)
-        }
-    })
-}
-
-fn limits(v: &serde_json::Value) -> Result<Limits, String> {
-    if v.is_null() {
-        return Ok(Limits::default());
-    }
-    let f = |k: &str| match &v[k] {
-        serde_json::Value::Null => Ok(None),
-        n => n.as_u64().map(Some).ok_or_else(|| format!("limits.{k}")),
-    };
-    Ok(Limits { max_memory_bytes: f("maxMemoryBytes")?, max_fuel: f("maxFuel")? })
-}
-
+/// The witness and the module of a run.
 fn decode_request(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec<u8>), String> {
-    let module = module_bytes(v["module"].as_str().ok_or("request.module")?, base)?;
-    let salt_vec = hex::decode(v["saltHex"].as_str().ok_or("request.saltHex")?).map_err(|e| e.to_string())?;
-    let purpose_vec = hex::decode(v["purposeHex"].as_str().ok_or("request.purposeHex")?).map_err(|e| e.to_string())?;
-    // An SP1 receipt has no random rows: its openings are values of the run. What is to stay hidden is not proved here.
-    if salt_vec.iter().any(|b| *b != 0) {
-        return Err("SP1_PROOFS_DO_NOT_HIDE: a run with a salt is proved by RISC Zero".into());
+    chronolog_wasi_proof_core::request::read(&v.to_string(), base)
+}
+
+/// The file a journal is in: a run's is its 32-byte name, the others are text.
+fn write_journal(dir: &Path, journal: &[u8]) -> std::io::Result<()> {
+    let (file, other) = if journal.len() == 32 { ("journal.bin", "journal.json") } else { ("journal.json", "journal.bin") };
+    match std::fs::remove_file(dir.join(other)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
-    let mut inv = Invocation {
-        args: v["args"]
-            .as_array()
-            .ok_or("request.args")?
-            .iter()
-            .map(|a| a.as_str().map(str::to_string).ok_or("request.args"))
-            .collect::<Result<_, _>>()?,
-        env: string_map(&v["env"]),
-        cwd: v["cwd"].as_str().ok_or("request.cwd")?.to_string(),
-        stdin: base64_decode(v["stdinBase64"].as_str().unwrap_or(""))?,
-        time_ms: v["timeMs"].as_i64().ok_or("request.timeMs")?,
-        intent_id: v["intentId"].as_str().ok_or("request.intentId")?.to_string(),
-        max_fuel: v["maxFuel"].as_u64().ok_or("request.maxFuel")?,
-        max_memory_bytes: v["maxMemoryBytes"].as_u64().ok_or("request.maxMemoryBytes")?,
-        salt: salt_vec.try_into().map_err(|_| "saltHex length")?,
-        purpose: purpose_vec.try_into().map_err(|_| "purposeHex length")?,
-        package_inodes: v["packageInodes"].as_bool().unwrap_or(false),
-        queries_log: v["queriesLog"].as_bool().unwrap_or(false),
-        packages: string_map(&v["packages"]),
-        ..Default::default()
-    };
-    for e in v["executables"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        inv.executables.push(Executable {
-            package: e["package"].as_str().ok_or("executable.package")?.to_string(),
-            bin: e["bin"].as_str().ok_or("executable.bin")?.to_string(),
-            module: module_bytes(e["module"].as_str().ok_or("executable.module")?, base)?,
-            env: string_map(&e["env"]),
-            limits: limits(&e["limits"])?,
-        });
-    }
-    inv.program_limits = limits(&v["programLimits"])?;
-    inv.processes = v["processes"].as_str().map(str::to_string);
-    inv.writes = v["writes"]
-        .as_array()
-        .map(|w| w.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
-        .unwrap_or_default();
-    let drive = &v["drive"];
-    inv.drive.mounted = drive["mounted"].as_bool().unwrap_or(false);
-    for (path, e) in drive["entries"].as_object().into_iter().flatten() {
-        let entry = if e.is_null() {
-            None
-        } else {
-            Some(VfsEntry {
-                kind: e["kind"].as_str().ok_or("kind")?.to_string(),
-                ino: opt_int(e, "ino")?,
-                version: opt_int(e, "version")?,
-                mode: opt_int(e, "mode")?,
-                size: opt_int(e, "size")?,
-                page_root: opt_str(e, "pageRoot")?,
-                page_size: opt_int(e, "pageSize")?,
-                target: opt_str(e, "target")?,
-                updated_at_ms: opt_int(e, "updatedAtMs")?,
-            })
-        };
-        inv.drive.entries.insert(path.clone(), entry);
-    }
-    for (dir, names) in drive["dirs"].as_object().into_iter().flatten() {
-        let names = names
-            .as_array()
-            .ok_or("dir")?
-            .iter()
-            .map(|n| n.as_str().map(str::to_string).ok_or("dir"))
-            .collect::<Result<_, _>>()?;
-        inv.drive.dirs.insert(dir.clone(), names);
-    }
-    for n in drive["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        let bytes = base64_decode(n["bytesBase64"].as_str().ok_or("node")?)?;
-        let links = n["links"]
-            .as_array()
-            .ok_or("links")?
-            .iter()
-            .map(|l| {
-                let raw = hex::decode(l.as_str().ok_or("link")?).map_err(|e| e.to_string())?;
-                raw.try_into().map_err(|_| String::from("link length"))
-            })
-            .collect::<Result<Vec<[u8; 32]>, String>>()?;
-        let hash = cas_node_hash(&bytes, &links);
-        inv.drive.nodes.insert(hash, CasNode { bytes, links });
-    }
-    for a in v["answers"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        let answer = chronolog_wasi_proof_core::json::parse(a["answerJson"].as_str().ok_or("answerJson")?)
-            .map_err(|e| format!("{e:?}"))?;
-        inv.answers.push((a["key"].as_str().ok_or("key")?.to_string(), answer));
-    }
-    for u in v["users"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        inv.users.push((u["key"].as_str().ok_or("key")?.to_string(), user_answer(&u["value"])?));
-    }
-    Ok((inv, module))
+    std::fs::write(dir.join(file), journal)
+}
+fn read_journal(dir: &Path) -> Result<Vec<u8>, String> {
+    let file = if dir.join("journal.bin").exists() { "journal.bin" } else { "journal.json" };
+    std::fs::read(dir.join(file)).map_err(|e| format!("{}/{file}: {e}", dir.display()))
 }
 
 struct StampedBundle {
@@ -400,8 +198,7 @@ fn stamp_request(base_elf: &[u8], input_doc: &serde_json::Value, base_dir: &Path
     let refs: Vec<(&_, &_)> = compiled_list.iter().map(|(c, i)| (c, i)).collect();
     let elf = stamp_sp1_elf(base_elf, &refs).map_err(|e| format!("{e:?}"))?;
     let max_memory_bytes = inv.max_memory_bytes;
-    let mut witness = inv.encode(&[]);
-    append_sp1x_admitted_cas(&mut witness, input_doc)?;
+    let witness = inv.encode(&[]);
     let mut modules: Vec<String> = stamped_hashes.iter().map(cas_ref).collect();
     modules.sort();
     Ok(StampedBundle {
@@ -463,8 +260,7 @@ fn build_compile_witness(
     let refs: Vec<(&_, &_)> = compiled_list.iter().map(|(c, i)| (c, i)).collect();
     let elf = stamp_sp1_elf(base_elf, &refs).map_err(|e| format!("{e:?}"))?;
     let max_memory_bytes = inv.max_memory_bytes;
-    let mut witness = inv.encode(&[]);
-    append_sp1x_admitted_cas(&mut witness, input_doc)?;
+    let witness = inv.encode(&[]);
     let mut modules: Vec<String> = stamped_hashes.iter().map(cas_ref).collect();
     modules.sort();
 
@@ -500,8 +296,7 @@ fn build_compile_witness(
 /// The universal reference guest with the run's modules in its witness.
 fn reference_request(ref_elf: &[u8], input_doc: &serde_json::Value, base_dir: &Path) -> Result<StampedBundle, String> {
     let (inv, module) = decode_request(input_doc, base_dir)?;
-    let mut witness = inv.encode(&module);
-    append_sp1x_admitted_cas(&mut witness, input_doc)?;
+    let witness = inv.encode(&module);
     Ok(StampedBundle {
         elf: ref_elf.to_vec(),
         reference: true,
@@ -536,7 +331,7 @@ impl Proved {
         std::fs::write(dir.join("receipt.bin"), &self.receipt)?;
         std::fs::write(dir.join("vk.bin"), &self.vk)?;
         std::fs::write(dir.join("vk.full.bin"), &self.vk_full)?;
-        std::fs::write(dir.join("journal.json"), &self.journal)?;
+        write_journal(dir, &self.journal)?;
         std::fs::write(dir.join("proof.json"), serde_json::to_string_pretty(&self.proof).unwrap())
     }
 }
@@ -731,7 +526,7 @@ async fn run_prove_batch_with_node(
             .map_err(|e| format!("{}/vk.full.bin required for recursion: {e}", dir.display()))?;
         let vk_full: SP1VerifyingKey = bincode::deserialize(&vk_full_bytes).map_err(|e| format!("deserialize vk.full: {e}"))?;
         let vk_hash_bytes = bincode::serialize(&vk_full.hash_koalabear()).map_err(|e| e.to_string())?;
-        let journal = std::fs::read(dir.join("journal.json")).map_err(|e| format!("read journal: {e}"))?;
+        let journal = read_journal(dir)?;
         let pv_sha: [u8; 32] = Sha256::digest(&journal).into();
         batch_witness.extend_from_slice(&vk_hash_bytes);
         batch_witness.extend_from_slice(&pv_sha);
@@ -843,7 +638,7 @@ async fn run_prove_chain_with_node(
     let mut items = Vec::with_capacity(step_dirs.len());
     for dir in step_dirs {
         let (sp1_proof, vk_full) = load_deferred_dir(dir)?;
-        let journal = std::fs::read(dir.join("journal.json")).map_err(|e| format!("{}/journal.json: {e}", dir.display()))?;
+        let journal = read_journal(dir)?;
         items.push((sp1_proof, vk_full, journal));
     }
     let (receipt, vk_bytes, journal) = prove_chain_items(node, agg_elf, items, raw_receipt, None).await?;
@@ -1440,15 +1235,8 @@ where
             return;
         };
         let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
-            let (input_doc, def_arr, wrapper_admitted) = if doc.get("input").is_some() {
-                (&doc["input"], doc["deferred"].as_array(), doc.get("admittedCas").is_some() && doc["input"].get("admittedCas").is_none())
-            } else {
-                (&doc, None, false)
-            };
-            let mut stamped = stamp_request(&state.base_elf, input_doc, Path::new("."))?;
-            if wrapper_admitted {
-                append_sp1x_admitted_cas(&mut stamped.witness, &doc)?;
-            }
+            let (input_doc, def_arr) = if doc.get("input").is_some() { (&doc["input"], doc["deferred"].as_array()) } else { (&doc, None) };
+            let stamped = stamp_request(&state.base_elf, input_doc, Path::new("."))?;
             let mut deferred = Vec::new();
             if let Some(arr) = def_arr {
                 for d in arr {
@@ -1483,7 +1271,7 @@ where
                     "proof": proved.proof,
                     "vkHex": hex::encode(&proved.vk),
                     "vkFullHex": hex::encode(&proved.vk_full),
-                    "journal": String::from_utf8_lossy(&proved.journal),
+                    "journalHex": hex::encode(&proved.journal),
                     "receiptHex": hex::encode(&proved.receipt),
                 }),
             ),
@@ -1515,9 +1303,9 @@ where
             for it in arr {
                 let r = it["receiptHex"].as_str().ok_or("item.receiptHex")?;
                 let v = it["vkFullHex"].as_str().ok_or("item.vkFullHex")?;
-                let j = it["journal"].as_str().ok_or("item.journal")?;
+                let j = hex::decode(it["journalHex"].as_str().ok_or("item.journalHex")?).map_err(|e| format!("item.journalHex: {e}"))?;
                 let (inner, vk_full) = decode_deferred_hex(r, v)?;
-                items.push((inner, vk_full, j.as_bytes().to_vec()));
+                items.push((inner, vk_full, j));
             }
             Ok(items)
         });
@@ -1578,12 +1366,12 @@ where
             for it in arr {
                 let r = it["receiptHex"].as_str().ok_or("item.receiptHex")?;
                 let v = it["vkFullHex"].as_str().ok_or("item.vkFullHex")?;
-                let j = it["journal"].as_str().ok_or("item.journal")?;
+                let j = hex::decode(it["journalHex"].as_str().ok_or("item.journalHex")?).map_err(|e| format!("item.journalHex: {e}"))?;
                 if j.is_empty() {
                     return Err("item.journal must not be empty".into());
                 }
                 let (sp1_proof, vk_full) = decode_deferred_hex(r, v)?;
-                items.push((sp1_proof, vk_full, j.as_bytes().to_vec()));
+                items.push((sp1_proof, vk_full, j));
             }
             Ok(items)
         });
@@ -2022,7 +1810,7 @@ async fn main() {
                 std::fs::write(out_dir.join("receipt.bin"), &receipt).expect("write receipt.bin");
                 std::fs::write(out_dir.join("vk.bin"), &vk_bytes).expect("write vk.bin");
                 std::fs::write(out_dir.join("vk.full.bin"), &vk_full).expect("write vk.full.bin");
-                std::fs::write(out_dir.join("journal.json"), &journal).expect("write journal.json");
+                write_journal(&out_dir, &journal).expect("write journal");
                 println!(
                     "{}",
                     serde_json::json!({
@@ -2071,7 +1859,7 @@ async fn main() {
             println!(
                 "{}",
                 serde_json::json!({
-                    "journal": String::from_utf8_lossy(pv.as_slice()),
+                    "journalHex": hex::encode(pv.as_slice()),
                     "insns": report.total_instruction_count(),
                     "syscalls": report.total_syscall_count(),
                     "gas": report.gas(),
