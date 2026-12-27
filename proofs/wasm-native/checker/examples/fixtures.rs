@@ -12,6 +12,7 @@ use chronolog_wasm_native::{
     folded::{SetUp, What},
     listed::Beside,
     machine::{Program, Run},
+    modules,
     slices::{self, FULL, Kept, Slice},
     stated::{self, Question},
 };
@@ -155,7 +156,7 @@ fn main() {
             let took = start.elapsed();
             println!("{name} {kind}: {} bytes, {took:?}", bytes.len());
         };
-        if name == FOLDED {
+        if name == FOLDED && std::env::var_os("UNFOLDED").is_none() {
             let public = of([0; 32], vec![]);
             let secret = of(asked.salt, asked.place.clone());
             folded(&out, name, &module, [public, secret]);
@@ -172,6 +173,9 @@ fn main() {
             // Nobody hides anything
             let public = || Invocation { salt: [0; 32], place: vec![], ..read() };
             with_system(public, &module, &Path::new(&out).join("private-balance-system"));
+            for n in std::env::var("MODULES").iter().flat_map(|all| all.split(' ')) {
+                many_modules(public, &module, n.parse().expect("a number"), Path::new(&out));
+            }
             job(public, &module, &Path::new(&out).join("private-balance-job"));
         }
     }
@@ -194,6 +198,33 @@ fn with_system(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
     std::fs::write(dir.join("run.bin"), name).expect("written");
     println!("private-balance system: {} steps, {} bytes, {:?}", run.steps, bytes.len(), start.elapsed());
+}
+
+/// The same again with so many modules besides, real programs that the run never starts: what a check takes with each. Not among the examples that are kept (`MODULES`: how many, several numbers).
+fn many_modules(asked: impl Fn() -> Invocation, module: &[u8], n: usize, out: &Path) {
+    let start = std::time::Instant::now();
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let files = ["", "posix-v1", "wat"].into_iter().flat_map(|dir| std::fs::read_dir(here.join(dir)).into_iter().flatten());
+    let mut paths: Vec<_> = files.map(|f| f.expect("a file").path()).filter(|p| p.extension().is_some_and(|e| e == "wasm")).collect();
+    paths.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).map_or(0, |m| m.len())));
+    let others: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).expect("a program")).filter(|m| m != module && stated::rooted(Beside::System, m, false).is_ok()).take(n).collect();
+    assert_eq!(others.len(), n, "as many programs");
+    let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
+    let program = stated::process(module, &others).expect("a program");
+    let (run, name) = stated::run_process(&program, module, asked(), MOST_STEPS).expect("a run");
+    let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
+    let bytes = wire::write(With::System, &shards);
+    let known = stated::checked(&program).expect("a program");
+    let each = known.outline.modules.iter().zip(&known.roots).skip(1);
+    let roots: Vec<Listed> = each.map(|(log_rows, root)| Listed { beside: Beside::System, root: modules::Rooted { log_rows: *log_rows, root: *root } }).collect();
+    let size = bytes.len();
+    println!("private-balance and {n} modules: {} steps, {size} bytes, {:?}", run.steps, start.elapsed());
+    let dir = out.join(format!("private-balance-modules-{n}"));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
+    std::fs::write(dir.join("run.bin"), name).expect("written");
+    std::fs::write(dir.join("roots.bin"), roots.iter().map(wire::write_root).collect::<Vec<_>>().concat()).expect("written");
+    assert_eq!(holds(&bytes, &name, By::Roots(&roots)), size <= wire::MAX_BYTES);
 }
 
 /// What each slice of the job may use, so that there are three.

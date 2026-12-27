@@ -20,6 +20,7 @@ await run('the list of circuits that check folded proofs', cargo, ['run', '--loc
 await run('the checker and its pins', process.execPath, ['tools/build-wasm-native-checker.ts'])
 await run('the prover of a session', process.execPath, ['tools/build-wasm-native-prover.ts'])
 await run('the example proofs', process.execPath, ['tools/make-wasm-native-proofs.ts'])
+await run('every example is checked in the memory that a device gives', process.execPath, ['tools/test-wasm-native-checker-memory.ts'])
 await run('nothing near these proofs is taken', cargo, ['test', '--locked', '--release', '--test', 'refusals'], `${root}proofs/wasm-native/checker`)
 await run('certificates, logs and pins', 'npx', [
   'vitest', 'run', 'packages/materializer/src/wasi-process-wasm-native.test.ts', 'packages/peer-session/src/log-wasm-native-proofs.test.ts', 'packages/peer-session/src/proofs.test.ts',
