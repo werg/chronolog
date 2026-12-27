@@ -2310,7 +2310,7 @@ export class DomainFoldEngine {
 
         const getOwn = (topic: string): OwnTopic | undefined => { note(ownKey(topic)); return stagedOwn.get(topic) ?? this.#at.own.get(topic) }
         /** Gives `topic` the reducer that is asked for, or says why not. It reads what stands beside the topic and those above it, and writes that of the topic alone. */
-        const setReducer = (topic: string, input: unknown, author: string, account: string | null): string | null => {
+        const setReducer = async (topic: string, input: unknown, author: string, account: string | null): Promise<string | null> => {
           if (this.#introducer === undefined) return `TOPIC_NOT_INTRODUCED:${topic}`
           note(topic)
           let above: OwnTopic | undefined
@@ -2319,7 +2319,7 @@ export class DomainFoldEngine {
           const decided = this.#introducer.decide({ topic, domain: this.domain, input, author, account, position: row.authorityPosition, authority: row.authority, there: there(topic), has: name => { note(name); return there(name) }, was, above })
           if ('refused' in decided) return `${decided.refused}:${topic}`
           const { own, state } = decided
-          if (!this.#programs.has(own.programHash)) this.#programs.set(own.programHash, this.#introducer.program(own, this.domain))
+          if (!this.#programs.has(own.programHash)) this.#programs.set(own.programHash, await this.#introducer.program(own, this.domain))
           stagedOwn.set(topic, own)
           stagedBindings.set(topic, own.programHash)
           if (there(topic)) kept.add(topic)
@@ -2379,7 +2379,7 @@ export class DomainFoldEngine {
           }
 
           if (command === SET_REDUCER) {
-            const reason = setReducer(topic, input, authorHex, account ?? null)
+            const reason = await setReducer(topic, input, authorHex, account ?? null)
             stagedOutcomes.push({ factId, index, topic, status: reason === null ? 'accepted' : 'rejected', ...(reason === null ? {} : { reason }), usage: ZERO_USAGE, totalFuel: 0 })
             if (reason !== null) factFailed = true
             continue

@@ -44,7 +44,7 @@ export interface TopicIntroducer {
   /** What `asked` comes to. A new topic begins with `state`. */
   decide(asked: ReducerAsked): { readonly own: OwnTopic; readonly state?: unknown } | { readonly refused: string }
   /** The program that an introduced topic runs. */
-  program(own: OwnTopic, domain: string): DomainProgram
+  program(own: OwnTopic, domain: string): DomainProgram | Promise<DomainProgram>
 }
 
 /** The names above `topic`, the nearest first: `a/b` and `a` for `a/b/c`. */

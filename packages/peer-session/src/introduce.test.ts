@@ -177,6 +177,13 @@ describe('a writer gives a new topic a reducer of its own', () => {
     expect(await a.set('bank', 1, { config: { takesFrom: ['shop', 'bank/till'] } })).toBe('accepted')
   }, 120_000)
 
+  it('that runs processes, also where none ran before', async () => {
+    const { a, b, sync } = await setup()
+    expect(await a.set('job', 1, { config: { derive: { descriptors: [await a.module(9)] } } })).toBe('accepted')
+    await sync()
+    expect([await a.count('job'), await b.count('job')]).toEqual(['accepted', 'accepted'])
+  }, 120_000)
+
   it('unless the log keeps that to its administrators; what somebody introduced before is then no longer theirs to change', async () => {
     const { o, a, sync } = await setup()
     await a.set('duel', 1)

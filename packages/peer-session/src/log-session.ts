@@ -8113,9 +8113,14 @@ export class LogSession {
 
   /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
   #introducerMade: TopicIntroducer | null = null
+  /** The program of an introduced topic. Its content is asked for by its first run; what runs processes has to be here before that. */
+  async #ownProgram(binding: BindRegister): Promise<LogProgram> {
+    if (bindingDerivations(binding) !== null) await this.#ensureDerivations()
+    return this.#modulePrograms!.prepare(binding)
+  }
   /** Decides about `setReducer`, and makes the programs it names. */
   get #introducer(): TopicIntroducer | null {
-    if (this.#introducerMade === null && this.#modulePrograms !== null) this.#introducerMade = topicIntroducer(binding => this.#modulePrograms!.forBinding(binding) as DomainProgram)
+    if (this.#introducerMade === null && this.#modulePrograms !== null) this.#introducerMade = topicIntroducer(async binding => await this.#ownProgram(binding) as DomainProgram)
     return this.#introducerMade
   }
 

@@ -111,4 +111,4 @@ export function bindingOfOwn({ programHash, program, revision }: OwnTopic, domai
 }
 
 /** Decides who may give a topic a reducer, for the fold; `programFor` makes the program of a binding. */
-export const topicIntroducer = (programFor: (binding: BindRegister) => DomainProgram): TopicIntroducer => ({ decide, program: (own, domain) => programFor(bindingOfOwn(own, domain)) })
+export const topicIntroducer = (programFor: (binding: BindRegister) => Promise<DomainProgram>): TopicIntroducer => ({ decide, program: (own, domain) => programFor(bindingOfOwn(own, domain)) })
