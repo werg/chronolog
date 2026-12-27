@@ -14,10 +14,12 @@ use sha2::{Digest as _, Sha256};
 
 use crate::{
     Error,
+    bus::{Boundary, Tuples},
+    record::Num,
     lower::{self, Role},
     machine::{COMMITMENT, HIDDEN, Program, Run, Runs, Unit, chips},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
-    system::System,
+    system::{Soundness, System},
 };
 
 /// Made by `seal/build.sh`.
@@ -154,6 +156,16 @@ fn kind(program: &Program) -> Kind {
 }
 
 fn system(program: &Program, sizes: &Sizes, shards: usize) -> Result<System, Error> {
+    system_at(program, sizes, shards, 1, true)
+}
+
+fn system_at(
+    program: &Program,
+    sizes: &Sizes,
+    shards: usize,
+    log_inverse_rate: usize,
+    hiding: bool,
+) -> Result<System, Error> {
     let all = chips();
     let sizes = match sizes {
         Sizes::Class(class) if CLASSES.contains(class) => of_class(kind(program), *class, shards),
@@ -168,15 +180,11 @@ fn system(program: &Program, sizes: &Sizes, shards: usize) -> Result<System, Err
     {
         return Err("sizes that no proof has".into());
     }
-    Ok(System::new(
-        all.into_iter()
-            .zip(sizes)
-            .filter_map(|(c, n)| Some((c, n?)))
-            .collect(),
-        1,
-        true,
-        shards,
-    ))
+    let chips: Vec<_> = (all.into_iter().zip(sizes))
+        .filter_map(|(c, n)| Some((c, n?)))
+        .collect();
+    Soundness::before(&chips, shards, log_inverse_rate).holds()?;
+    Ok(System::new(chips, log_inverse_rate, hiding, shards))
 }
 
 /// The run of `program` that `of` asks for: its rows, its name, and what a hidden program is known by. A hidden program comes with its secret.
@@ -253,6 +261,24 @@ fn prove_run(
     Ok(Shards { sizes, proofs })
 }
 
+/// Proofs for a fold, which hides them: they show all to whoever makes it. Also what they were made with, and what they are about.
+pub fn prove_open(
+    program: &Program,
+    run: &Run,
+    most_words: usize,
+    log_inverse_rate: usize,
+    mut rng: impl CryptoRng,
+) -> Result<(System, Boundary, Vec<Vec<u8>>), Error> {
+    let kind = kind(program);
+    let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
+    let (class, n) = class_for(kind, &rows, most_words)?;
+    let shards = run.split_into(n, of_class(kind, class, n), &mut rng);
+    let system = system_at(program, &Sizes::Class(class), n, log_inverse_rate, false)?;
+    let boundary = program.boundary(&run.shown);
+    let proofs = system.prove(&[], &boundary, |i| shards.columns(i), rng);
+    Ok((system, boundary, proofs))
+}
+
 /// `most_words`: how much is committed to for each shard, a power of two. A shard takes about 100 bytes of memory for each of these words.
 pub fn prove(
     program: &Program,
@@ -323,6 +349,35 @@ pub fn verify_hidden(known_by: &Commitment, proof: &Proof) -> Result<(), Error> 
         return Err("a proof about another program".into());
     }
     holds(&hidden(), &[proof.run, *known_by].concat(), &proof.shards)
+}
+
+/// The boundary of a hidden program's run, as a fold has it: all is the same for every run, but the words of what it shows, which are the outer statement's (the name, then the commitment).
+pub fn named(name: &Digest, known_by: &Commitment) -> [Tuples<Num>; 2] {
+    let of = |said: &[u8]| hidden().boundary(&lower::shown(said)).numbers(|n| n);
+    let own = of(&[*name, *known_by].concat());
+    // The words that the statement decides are those that differ where all of it does
+    let [zeros, ones] = [of(&[0; 64]), of(&[0xff; 64])];
+    let sides = own.into_iter().zip(zeros.iter().zip(&ones));
+    let mut public = 0;
+    let all = sides.map(|(own, (zeros, ones))| {
+        let tuples = own.into_iter().zip(zeros.iter().zip(ones));
+        tuples
+            .map(|((tag, words), ((_, a), (_, b)))| {
+                let each = words.iter().zip(a.iter().zip(b));
+                let words = each.map(|(w, (a, b))| match a == b {
+                    true => Num::from(*w),
+                    false => {
+                        public += 1;
+                        Num::public(*w)
+                    }
+                });
+                (tag, words.collect())
+            })
+            .collect()
+    });
+    let all: Vec<Tuples<Num>> = all.collect();
+    assert_eq!(public, 8, "the statement is four words of the name and four of the commitment");
+    [all[0].clone(), all[1].clone()]
 }
 
 pub fn verify_translation(of: &Translation) -> Result<(), Error> {

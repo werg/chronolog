@@ -1,6 +1,6 @@
 # Proofs of WebAssembly as WebAssembly (prototype)
 
-Status: a prototype in `proofs/wasm-native`. **Nothing in Chronolog accepts its proofs.** Proofs that a log takes are those of [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md).
+Status: a prototype in `proofs/wasm-native`. **Nothing in Chronolog accepts its proofs.** Proofs that a log takes are those of [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md). How several proofs become one: [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 
 Today a run is proved by an interpreter (or a translated program) that itself runs on a RISC-V machine. Every WebAssembly instruction then costs many instructions of that machine. Here the instructions of WebAssembly are what is proved. The proof uses hashes and binary fields only, so a quantum computer doesn't break it.
 
