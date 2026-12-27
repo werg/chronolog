@@ -170,6 +170,8 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
   // Frames: only while somebody else is there, only so often, and only if there is something to say
   const counts = { steps: 0, frames: 0, commands: 0, refused: 0 }
   let toldAt = -Infinity, told = '', lacks = true
+  /** The next step has something to show, whatever is due. */
+  let fresh = true
   const others = (): boolean => topicPresenceViewers(app.presence.list(), topic).some(entry => entry.device !== app.id)
   const send = (live: unknown, to?: string): void => {
     counts.frames += 1
@@ -186,7 +188,10 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
       const state = await logged()
       if (stop.signal.aborted || state === known) return
       known = state
+      const { rebased } = view.counts
       view = await run.logged(state)
+      // It stands elsewhere now, which has to be shown though no tick is due and nobody is heard
+      if (view.counts.rebased > rebased) fresh = true
     }).catch(fault)
   }
   stop.signal.addEventListener('abort', app.onChange(follow, { topics: [topic] }), { once: true })
@@ -215,7 +220,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
     return sealing
   }
 
-  let fresh = true, busy: Promise<unknown> | null = null
+  let busy: Promise<unknown> | null = null
   const take = async (input: unknown): Promise<LiveOutput<P> | null> => {
     const at = now()
     checkRights()

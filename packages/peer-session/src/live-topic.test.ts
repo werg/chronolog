@@ -233,6 +233,19 @@ describe('the core of a live run', () => {
     const rest = (await a.run.sealing(true))!
     expect(rest.digest).toBe(digestOf(inOrder(joined, rest.runs)))
   })
+
+  it('all that is sealed holds what was given last, before its tick is due, and what happened there is told with the next step', async () => {
+    const a = await side(A, [A, null], { delay: 2 }), events: unknown[] = []
+    for (let t = 1; t <= 10; t++) events.push(...(await a.run.step({ now: t, ticks: 1, input: 0, alone: true })).out!.events)
+    // The last thing done, then the tab closes: it counts for ticks that have not come
+    events.push(...(await a.run.step({ now: 11, ticks: 1, input: 7, alone: true })).out!.events)
+    const sealed = (await a.run.sealing(true))!
+    expect(sealed.runs).toEqual([[12, [0, 0]], [1, [7, 0]]])
+    expect(sealed.digest).toBe(digestOf(inOrder(start([A, null]), sealed.runs)))
+    const { out } = await a.run.step({ now: 12, ticks: 0, input: 0, alone: true })
+    expect(out!.picture).toEqual(inOrder(start([A, null]), sealed.runs))
+    expect([...events, ...out!.events]).toEqual(Array.from({ length: 13 }, (_, t) => `tick ${t}`))
+  })
 })
 
 describe('the clock of a live run', () => {
@@ -348,6 +361,33 @@ describe('a live run on a log', () => {
     const late = await openLiveTopic<Game>(cold, options)
     lives.push(late)
     expect([late.tick, late.sealed, late.counts.ran]).toEqual([stateOf(a).tick, stateOf(a).tick, 0])
+  }, 55_000)
+
+  it('whoever watches is shown what the log says though nobody plays any more', async () => {
+    const { apps } = await gamePage(2), [a, b] = apps as [LogApplicationSession, LogApplicationSession]
+    await accepted(a, { sit: 0 })
+    await b.sync()
+    const { port1, port2 } = new MessageChannel()
+    serveLiveTopic(port2)
+    const options = { topic: 'feed', neutral: 0, hz: 100, segment: 1000 }, la = await openLiveTopic<Game>(a, options)
+    lives.push(la)
+    await expect.poll(async () => { await la.step(2); return la.tick }, { interval: 5 }).toBeGreaterThan(5)
+    // From here on the player does no step, so no frame of it can come
+    for (const more of [{}, { worker: port1 }]) {
+      const lb = await openLiveTopic<Game>(b, { ...options, ...more })
+      lives.push(lb)
+      expect((await lb.step(0))!.picture).toEqual(stateOf(b))
+      await la.step(2)
+      await la.seal()
+      const end = stateOf(a).tick
+      expect(end).toBeGreaterThan(lb.sealed)
+      await expect.poll(async () => { await b.sync(); return lb.sealed }, { timeout: 15_000 }).toBe(end)
+      const { steps } = lb.counts
+      expect((await lb.step(0))?.picture).toEqual(stateOf(a))
+      expect([await lb.step(0), lb.counts.steps]).toEqual([null, steps + 1])
+      lb.close()
+    }
+    port1.close(); port2.close()
   }, 55_000)
 
   it('a sealed segment with another input is refused, and alone nothing is sent', async () => {

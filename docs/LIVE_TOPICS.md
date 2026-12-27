@@ -21,6 +21,9 @@ There is one program and one state. The reducer takes part with a single command
 - **The log gets a segment at a time**, as one ordinary signed command with the inputs and the digest of the state they lead to. Its reducer runs them again and refuses the command if it comes to
   another digest. A stretch in which nobody did anything waits for the next command.
 - **A late device** starts from the topic's state in the log and gets the record since then from the keeper.
+  For that the keeper has to go on calling `step`: a page that stops while nothing happens may do so only when nobody else has the topic open.
+- **Closing right after an input** loses nothing that is sealed: `seal` runs the ticks that this input counts for before they are due. Whoever watches is shown what the log says, even if
+  nobody plays any more.
 - **Nothing runs idle.** No tick is due, no input came: then nothing is computed, saved or sent. Time slept through alone is skipped.
 
 With a `worker` the program and its saves are in another thread, and a step is one message there and one back.

@@ -211,6 +211,8 @@ export class LiveRun implements LiveRunner {
   #given = 0
   /** What was shown last is not the state any more. */
   #stale = true
+  /** What came out of ticks that ran for the log before they were due: the next step gives it. */
+  #owed: LiveReport['out']
   #keeper = { turn: 0, seat: -1, from: 0 }
   #keeperAt: number | null = null
   readonly #barred = new Set<string>()
@@ -405,7 +407,8 @@ export class LiveRun implements LiveRunner {
         }
       }
       if (this.#keeps) this.#close(to - this.#o.window)
-      const out = await this.#advance(to, true), lacks = this.#lacks && this.#own < 0
+      const out = joined(this.#owed, await this.#advance(to, true)), lacks = this.#lacks && this.#own < 0
+      this.#owed = undefined
       this.#lacks = false
       return { ...this.view(), ...(out === undefined ? {} : { out }), ...(tell ? { frames: this.#frames(now) } : {}), sealable: this.#sealTo(false, most) !== null, lacks }
     })
@@ -550,10 +553,12 @@ export class LiveRun implements LiveRunner {
     return { i: [from, runs.map(([n, fact]) => [n, fact.value] as const)] }
   }
 
+  /** The tick after the last closed one somebody did something in. */
+  get #active(): number { return this.#record.after(row => row.some(f => f.key !== this.#neutral.key)) }
+
   /** Up to where the next command for the log goes: the end of the last whole segment somebody did something in. Null: nobody did. */
   #sealTo(all: boolean, most = Infinity): number | null {
-    const { segment } = this.#o, done = Math.min(this.#closed, this.#tick)
-    const active = this.#record.after(row => row.some(f => f.key !== this.#neutral.key))
+    const { segment } = this.#o, done = Math.min(this.#closed, this.#tick), active = this.#active
     if (!all && active <= this.#sealed) return null
     const end = all ? done : Math.min(Math.floor(done / segment) * segment, Math.ceil(active / segment) * segment)
     const to = end - this.#sealed <= most ? end : this.#sealed + (all && most < segment ? most : Math.max(1, Math.floor(most / segment)) * segment)
@@ -562,14 +567,19 @@ export class LiveRun implements LiveRunner {
 
   /**
    * The ordinary command that puts the record in the log: everything up to the end of the last segment with inputs, however long
-   * nobody did anything before it, as far as `most` ticks allow. With `all`, up to the newest tick. The digest is made of a save,
-   * beside the ticks and not in one.
+   * nobody did anything before it, as far as `most` ticks allow. With `all`, up to the newest tick, or to the last one there is an
+   * input for: who closes the window right after a click has its tick still to come. The digest is made of a save, beside the ticks
+   * and not in one.
    */
   async sealing(all: boolean, most?: number): Promise<LiveSealing | null> {
     const part = await this.#inTurn(async () => {
       if (all) {
-        if (this.#keeps) this.#close(this.#tick)
-        await this.#advance(this.#tick, false)
+        let end = Math.max(this.#tick, this.#active)
+        if (this.#keeps) {
+          for (const [t, fact] of this.#facts[this.#own]!) if (t >= end && fact.key !== this.#neutral.key) end = t + 1
+          this.#close(end)
+        }
+        this.#owed = joined(this.#owed, await this.#advance(end, end > this.#tick))
       }
       const to = this.#sealTo(all, most)
       if (to === null) return null
@@ -617,6 +627,11 @@ export class LiveRun implements LiveRunner {
     })
     return this.view()
   }
+}
+
+/** One output of two after another. */
+function joined(first: LiveReport['out'], then: LiveReport['out']): LiveReport['out'] {
+  return first === undefined || then === undefined ? first ?? then : { picture: then.picture ?? first.picture, events: [...first.events, ...then.events] }
 }
 
 function counted<T>(runs: LiveRuns<T>, most: number): LiveRuns<T> {
