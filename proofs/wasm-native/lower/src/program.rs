@@ -12,10 +12,35 @@ pub const GUEST_LINES: u32 = 1 << 20;
 pub const GUEST_GLOBALS: u32 = 1024;
 /// How many it can have.
 pub const GUEST_ROOM: u32 = 1 << 20;
-/// Some of its first globals: pages of memory, the fuel of instructions that lines don't have, and that of calls of the system.
-pub const GUEST_PAGES: u32 = GUEST_GLOBALS;
-pub const GUEST_FUEL: u32 = GUEST_GLOBALS + 1;
+/// Where its memory's number of pages stands, among the cells that belong to a memory.
+pub const GUEST_PAGES: u32 = GUEST_GLOBALS + FIRST_GLOBAL;
+/// The fuel of calls of the system.
 pub const GUEST_CALLS: u32 = GUEST_GLOBALS + 6;
+/// So many numbers of globals are the machine's, before those of a program.
+pub const FIRST_GLOBAL: u32 = 8;
+
+/// The word that says where a frame lies: its place in 30 bits, whose slots and globals it uses in the next 14, whose memory in 14 more, and whether it is a frame of a program at all. Only lines of
+/// the system change more of it than the place.
+pub const PLACE: u32 = 30;
+pub const OWNER: u32 = 30;
+pub const MEMORY: u32 = 44;
+/// Numbers of owners and of memories are smaller.
+pub const NUMBERS: u64 = 1 << 14;
+pub const OWNER_MASK: u64 = (NUMBERS - 1) << OWNER;
+pub const MEMORY_MASK: u64 = (NUMBERS - 1) << MEMORY;
+/// What of it says where a slot is.
+pub const SLOT_MASK: u64 = (1 << MEMORY) - 1;
+/// A frame of a program. Without this bit it is one of the module that closes runs.
+pub const PROGRAM: u64 = 1 << 58;
+/// Owner and memory of a program that has a machine with nobody but the closing module.
+pub const ALONE: u64 = PROGRAM | 1 << OWNER | 1 << MEMORY;
+/// An address of 8 bits has this bit if it is in the memory of whoever the frame says. That one's number comes in from here on, one bit further.
+pub const WINDOW: u32 = 35;
+/// Of the word for the time: rows and their accesses below, and from this bit on the fuel that all lines so far have cost.
+pub const FUEL_BIT: u32 = 33;
+/// What a line can cost by itself. One that costs more has a [`Class::Look`] before it.
+pub const LINE_FUEL: u64 = 15;
+
 /// How a run ended that did not exit, and the line where that is written down: each has three, after those by which a program begins and exits. Rows of the machine lead there, so these places are the same for
 /// all programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,18 +55,19 @@ pub enum Ended {
 impl Ended {
     pub const ALL: [Self; 3] = [Self::Trapped, Self::TooDeep, Self::Stopped];
     pub const fn line(self) -> u32 {
-        GUEST_LINES + 3 + 3 * (self as u32 - 1)
+        GUEST_LINES + 5 + 3 * (self as u32 - 1)
     }
 }
 /// Frames of the module that closes a run come first.
 pub const OWN_FRAMES: u64 = 1024;
 /// How deep the rules let calls go. A call of the system has a frame of its own here, so at that depth it has no proof.
 pub const FRAMES: u64 = 65_536 + 1;
-/// The frames of such a program. No frame is between them and the first ones.
+/// The frames of such a program, which end with a bit that no slot's place has. The first ones are those of the closing module.
 pub const GUEST_STACK: (u64, u64) = {
-    let first = (OWN_FRAMES + 1) * FRAME;
-    (first, first + FRAMES * FRAME)
+    let end = 1 << (PLACE - 1);
+    (end - FRAMES * FRAME, end)
 };
+const _: () = assert!(OWN_FRAMES * FRAME < GUEST_STACK.0);
 
 /// Spaces that are addressed by bytes, from `n << 56` on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -62,7 +88,46 @@ pub enum Space {
     /// The file of a program that stays hidden ([`Unit::file`]): its header and its lines, and what its cells have at first.
     Lines = 12,
     Image = 13,
+    /// Where a program and the system that runs it meet ([`Border`]).
+    Border = 14,
 }
+
+/// The first cell of the memory that a frame's word names.
+pub const fn memory_of(who: u64) -> u64 {
+    let number = (who & MEMORY_MASK) >> MEMORY;
+    Space::Memory.first_cell() | (1 << WINDOW | number << (WINDOW + 1)) >> 3
+}
+
+/// Words of [`Space::Border`]. Rust code of the system reads and writes them like the others, but for what is said here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Border {
+    /// When the program went to the system, where and in which frame it goes on, and why it did: how it ended, or [`CALL`] and more for one of its imports.
+    Time = 0,
+    Line = 1,
+    Frame = 2,
+    Why = 3,
+    /// What the call gives back.
+    Answer = 4,
+    /// Where the system goes on. Only lines of the machine write these.
+    SystemLine = 5,
+    SystemFrame = 6,
+    /// How much fuel there may be in the time before the program has used up what it was given: only for whoever makes the proof, who has to stop it there.
+    Allowed = 7,
+    Arguments = 8,
+}
+impl Border {
+    pub const fn cell(self) -> u64 {
+        Space::Border.first_cell() + self as u64
+    }
+}
+/// The first import of a program, as [`Border::Why`] has it.
+pub const CALL: u64 = 16;
+/// Calls of the system have fewer arguments.
+pub const MOST_ARGUMENTS: usize = 16;
+/// Where the system that runs programs has its own memory: right before the window through which it sees theirs. So its addresses below 2 GiB are its own, and those above are the program's.
+pub const SYSTEM_MEMORY: u64 = Space::Memory.base() + (1 << WINDOW) - (1 << 31);
+
 impl Space {
     pub const fn base(self) -> u64 {
         (self as u64) << 56
@@ -82,7 +147,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Settle, Halt, FSum, FMul
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Go, Settle, Halt, FSum, FMul
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +170,8 @@ pub const DEEPER: std::ops::Range<u32> = 12..CALLS_DEEPER;
 
 impl Inst {
     pub fn fields(&self) -> u64 {
-        self.a as u64 | (self.d as u64) << 12 | (self.b as u64) << 24 | (self.next as u64) << 36
+        let to = (self.b as u64) << 24 | (self.next as u64) << 36;
+        self.a as u64 | (self.d as u64) << 12 | to | self.fuel << 60
     }
     pub fn tuple(&self, line: u32, reads: u64) -> Vec<u64> {
         vec![
@@ -198,10 +264,16 @@ pub struct Unit {
     pub first_line: u32,
     /// Where its frames can be, from and to: what lies further is too deep.
     pub stack: (u64, u64),
+    /// Those of its memory, from the first number that the machine doesn't have for itself on, and after them those of its owner.
     pub globals: Vec<u64>,
+    pub of_memory: usize,
     pub first_global: u32,
+    /// Its owner and its memory, as in a frame's word.
+    pub who: u64,
     /// Whether it closes a run, and its memory and table are those of that part.
     pub own: bool,
+    /// If it also runs the program, and so comes first: the line where it begins. The program goes to its first line.
+    pub system: Option<u32>,
     pub memory_pages: u32,
     pub max_pages: u32,
     pub table_len: u64,
@@ -217,12 +289,35 @@ pub const HEADER: usize = 8;
 pub const LINE: usize = 5;
 
 impl Unit {
+    /// Where its first cell of memory is.
+    pub fn first_cell(&self) -> u64 {
+        match (self.system, self.own) {
+            (Some(_), _) => SYSTEM_MEMORY >> 3,
+            (_, true) => Space::OwnMemory.first_cell(),
+            _ => memory_of(self.who),
+        }
+    }
+    /// The word of the frame that it begins with.
+    pub fn first_frame(&self) -> u64 {
+        match self.system {
+            // It has nothing of the program's, and sees the first one's memory
+            Some(_) => ALONE & MEMORY_MASK | self.stack.0,
+            None => self.who | self.stack.0,
+        }
+    }
     /// Every cell that isn't zero at first.
     pub fn cells(&self) -> impl Iterator<Item = (u64, u64)> {
-        let first = GLOBALS + self.first_global as u64;
+        let first = GLOBALS + (self.first_global + FIRST_GLOBAL) as u64;
         let globals = self.globals.iter().enumerate();
         globals
-            .map(move |(i, v)| (first + i as u64, *v))
+            .map(move |(i, v)| {
+                let of = if i < self.of_memory {
+                    MEMORY_MASK
+                } else {
+                    OWNER_MASK
+                };
+                (first + (self.who & of) + i as u64, *v)
+            })
             .chain(self.image.iter().copied())
             .filter(|(_, v)| *v != 0)
     }
@@ -252,7 +347,7 @@ impl Unit {
         .for_each(|w| lines.put(w));
         for i in &self.lines {
             lines.put(i.fields());
-            lines.put(i.class as u64 | i.fuel << 8);
+            lines.put(i.class as u64);
             i.c.into_iter().for_each(|c| lines.put(c));
         }
         [lines.0, image.0]
@@ -402,13 +497,20 @@ pub struct Program {
     pub hidden: bool,
     /// What the verifier tells whoever closes the run: cells of [`Space::Facts`].
     pub facts: Vec<(u64, u64)>,
+    /// Whether its known lines come from a pinned table and not from the verifier itself.
+    pub pinned: bool,
+}
+impl Program {
+    /// What a verifier has of it.
+    pub fn known(&self) -> impl Iterator<Item = &Unit> {
+        let guest = self.guest.as_ref().filter(|_| !self.hidden);
+        [&self.first].into_iter().chain(guest)
+    }
 }
 
 /// What a proof shows of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shown {
-    /// The fuel of all lines. What bulk instructions cost beside it is one of `values`.
-    pub fuel: u64,
     /// What the program showed, by key.
     pub values: Vec<(u64, u64)>,
 }

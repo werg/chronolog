@@ -2,7 +2,7 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 
-use chronolog_wasm_lower::program::{Block, COMMITMENT, Space, blake};
+use chronolog_wasm_lower::program::{Block, Border, COMMITMENT, Space, blake};
 
 // The compiler takes in only modules whose calls are among Chronolog's, so these go by the names of others
 #[link(wasm_import_module = "chronolog_proc")]
@@ -14,6 +14,27 @@ unsafe extern "C" {
     fn sha256(state: *mut State, space: u32, block: u32) -> i32;
     #[link_name = "cas_put"]
     fn blake3(state: *mut blake::State, space: u32, from: u32, number: u32, with: u32) -> i32;
+    #[link_name = "last_out_len"]
+    fn go() -> i32;
+    #[link_name = "sql_exec"]
+    fn put(space: u32, to: u32, from: *const u64, n: u32) -> i32;
+    #[link_name = "source_push"]
+    fn pages(most: u32, _: u32, _: u32, _: u32) -> i32;
+}
+
+/// The program goes on where the border says, until it comes back. Only for the system that runs programs, like the next two.
+pub fn enter() {
+    // The program changes its own memory meanwhile, and what it leaves at the border
+    unsafe { go() };
+}
+/// Puts words at the border.
+pub fn give(to: Border, words: &[u64]) {
+    // SAFETY: it only reads the words
+    unsafe { put(Space::Border as u32, 8 * to as u32, words.as_ptr(), 8 * words.len() as u32) };
+}
+/// How many pages the program's memory has, and from now on it may have so many.
+pub fn room(most: u32) -> u32 {
+    unsafe { pages(most, 0, 0, 0) as u32 }
 }
 
 pub fn no() -> ! {
@@ -35,6 +56,8 @@ unsafe extern "C" {
 fn size(layout: Layout) -> usize {
     layout.size().max(layout.align()).max(8).next_power_of_two()
 }
+/// What lies further is never this module's own: there the system sees a program's memory.
+const OWN: u64 = 1 << 31;
 /// Where a piece lies no closer than this to a multiple of its size.
 const ALIGN: usize = 64;
 // SAFETY: there is one thread
@@ -54,7 +77,7 @@ unsafe impl GlobalAlloc for Pieces {
             }
             let at = NEXT.next_multiple_of(size.min(ALIGN));
             match at.checked_add(size) {
-                Some(to) if to <= core::arch::wasm32::memory_size(0) * 65536 => NEXT = to,
+                Some(to) if to as u64 <= (core::arch::wasm32::memory_size(0) as u64 * 65536).min(OWN) => NEXT = to,
                 _ => no(),
             }
             at as *mut u8

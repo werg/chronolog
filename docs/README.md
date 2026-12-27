@@ -79,6 +79,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
 - [One statement about a run](RUN_STATEMENT.md) (begun): what there is to say about a run, one name for it, and by what one goes.
 - [Proofs of WebAssembly as WebAssembly](WASM_NATIVE_PROOFS.md) (prototype): instructions proved as they are, without a RISC-V machine below.
+- [Wasm-native proofs of runs with files and several programs](WASM_NATIVE_PROCESSES.md): the reference's own system as a trusted module in the same proof, and how started and forked programs will get theirs.
 - [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.
 - [Consensus engines](CONSENSUS_ENGINES.md) (in progress): the Raft and Malachite cores, their drivers, durable step journal and lazily loaded WASI reactor, which certify batches for `settled-sequence` domains.
 

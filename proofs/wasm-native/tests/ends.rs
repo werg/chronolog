@@ -10,8 +10,7 @@ use chronolog_wasm_native::{
     bus::leftovers,
     lower,
     machine::{
-        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, GLOBALS, GUEST_CALLS, GUEST_FUEL, GUEST_STACK,
-        LOAD_TRAPS, Program, Run, Runs, STORE_TRAPS, Space, chips,
+        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, FUEL_BIT, GLOBALS, GUEST_CALLS, GUEST_STACK, Inst, LOAD_TRAPS, Program, Run, Runs, STORE_TRAPS, Space, WINDOW, chips,
     },
     sizes::Sizes,
     stated::{self, Question},
@@ -74,6 +73,13 @@ fn module(items: &str, body: &str) -> Vec<u8> {
     wat::parse_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
 }
 const MOST: u64 = 1 << 24;
+/// A program whose lines the verifier gives, so that proofs can be made of chosen rows.
+fn open(module: &[u8]) -> Program {
+    Program {
+        pinned: false,
+        ..stated::program(module).unwrap()
+    }
+}
 fn mine(module: &[u8], of: &Question) -> Result<(Run, Digest), String> {
     let program = stated::program(module).unwrap();
     let (run, name, _) = stated::run(&program, None, of, MOST).map_err(|e| e.to_string())?;
@@ -387,11 +393,11 @@ fn calls_and_instructions_can_each_use_up_the_fuel() {
     proved(&until_call, &asked(all));
 }
 
-/// Fuel of instructions that is said to be of calls, or the other way round, with the same sum: for an exit it would be another name, and for the other ends it would be hidden in the sum.
+/// What bulk instructions and calls cost can't be left out, and what lines cost can't be less where the program ends.
 #[test]
 fn fuel_stays_with_what_took_it() {
     let body = "(memory.fill (i32.const 1000) (i32.const 65) (i32.const 640)) (i32.store (i32.const 0) (i32.const 1000)) (i32.store (i32.const 4) (i32.const 640)) (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))";
-    let [fuel, calls] = [GUEST_FUEL, GUEST_CALLS].map(|g| GLOBALS | g as u64);
+    let calls = GLOBALS | GUEST_CALLS as u64;
     let deep = "(func $f (call $f))";
     for (items, last, most, end) in [
         ("", "", 1 << 20, End::Exit),
@@ -400,7 +406,7 @@ fn fuel_stays_with_what_took_it() {
         (deep, "(call $f)", 1 << 20, End::StackExhausted),
     ] {
         let module = module(items, &format!("{body} {last}"));
-        let program = stated::program(&module).unwrap();
+        let program = open(&module);
         let of = asked(most);
         let (name, by, _) = by_reference(&module, &of);
         assert_eq!(by, end);
@@ -408,22 +414,36 @@ fn fuel_stays_with_what_took_it() {
         let (run, honest, _) = run_of(&program);
         assert_eq!(honest, name);
         assert!(holds(&program, &run));
-        for (from, to) in [(fuel, calls), (calls, fuel)] {
+        let elsewhere: fn(&mut Inst, u64) -> bool = |i, calls| {
+            let is = matches!(i.class, Class::Get | Class::Put) && i.c[0] == calls;
+            i.c[0] -= is as u64;
+            is
+        };
+        let free: fn(&mut Inst, u64) -> bool = |i, _| {
+            let is = i.class == Class::Pay;
+            if is {
+                (i.class, i.d) = (Class::Mov, i.a);
+            }
+            is
+        };
+        for change in [elsewhere, free] {
             let mut other = program.clone();
             let lines = &mut other.guest.as_mut().unwrap().lines;
-            let moved = lines
-                .iter_mut()
-                .filter(|i| matches!(i.class, Class::Get | Class::Put) && i.c[0] == from);
-            assert!(moved.map(|i| i.c[0] = to).count() >= 2);
+            assert!(
+                lines
+                    .iter_mut()
+                    .map(|i| change(i, calls) as usize)
+                    .sum::<usize>()
+                    >= 1
+            );
             let (run, said, _) = run_of(&other);
-            // Only an exit says how much each took
-            assert_eq!(said != name, end == End::Exit);
+            // A run without fuel says only what it had
+            assert_eq!(said != name, end != End::FuelExhausted);
             assert!(!holds(&program, &run), "{end:?}");
         }
         // Less for the lines than they cost, where the program ends
         let mut run = run;
-        let at = run.rows_of("settle").len() - 6;
-        run.rows_of("settle")[at] -= 1;
+        run.rows_of("settle")[3] -= 1 << FUEL_BIT;
         assert!(!fits(&program, &run));
     }
 }
@@ -473,7 +493,9 @@ fn fits(program: &Program, run: &Run) -> bool {
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    leftovers(&used, &program.boundary(&run.shown)).is_empty()
+    let left = leftovers(&used, &program.boundary(&run.shown));
+    left.iter().take(6).for_each(|l| println!("left: {l:x?}"));
+    left.is_empty()
 }
 fn holds(program: &Program, run: &Run) -> bool {
     let shards = run.split(1, &mut rng());
@@ -503,7 +525,7 @@ fn rows_of_an_end_that_did_not_come_do_not_pass() {
             64,
             fields,
             0,
-            Space::Memory.base() + 8,
+            (Space::Memory.base() | 1 << WINDOW) + 8,
             u64::MAX,
             last,
             store,
@@ -563,8 +585,8 @@ fn a_run_ends_only_as_the_program_does() {
         change(other.guest.as_mut().unwrap());
         other
     };
-    let within = stated::program(&module("", "(drop (i32.load (i32.const 65532)))")).unwrap();
-    let beyond = stated::program(&module("", "(drop (i32.load (i32.const 65533)))")).unwrap();
+    let within = open(&module("", "(drop (i32.load (i32.const 65532)))"));
+    let beyond = open(&module("", "(drop (i32.load (i32.const 65533)))"));
     assert!(holds(&within, &run_of(&within)));
     assert!(holds(&beyond, &run_of(&beyond)));
     // A trap that is said to be an exit
@@ -589,14 +611,24 @@ fn a_run_ends_only_as_the_program_does() {
         u.globals[0] += 1;
     });
     assert!(!holds(&beyond, &run_of(&larger)));
-    // The row of a trap with as many pages as there are, and all others as they fit to it: only its own condition isn't met
-    let mut run = run_of(&change(&within, &|u| u.memory_pages = 0));
+    // The row of a trap for an access that lies within the memory, in a run where all else is as if it had trapped: only that row's own condition isn't met
+    let further = |which: &dyn Fn(u64) -> bool| {
+        change(&within, &|u| {
+            let lines = (u.first_line as u64..).zip(&mut u.lines);
+            let loads = lines.filter(|(line, i)| i.class == Class::Load && which(*line));
+            loads.for_each(|(_, i)| i.c[0] += 1)
+        })
+    };
+    // The system's calls have loads as well, and those stay as they are
+    let traps = run_of(&further(&|_| true)).rows_of("fault")[1];
+    let mut run = run_of(&further(&|line| line == traps));
     assert_eq!(run.rows_of("fault").len(), 14);
-    let first = Space::Memory.first_cell();
-    let cells = run.rows_of("cells");
-    let at = cells.chunks(9).position(|r| r[3] == first).unwrap();
-    cells[9 * at + 3] += 8192;
-    run.rows_of("grown cells")[3] += 8192;
+    // Its address and the line that it is
+    run.rows_of("fault")[6] -= 1;
+    let line = run.rows_of("fault")[1];
+    let lines = run.rows_of("lines");
+    let at = lines.chunks(8).position(|r| r[1] == line).unwrap();
+    lines[8 * at + 4] -= 1;
     assert!(fits(&within, &run));
     assert!(!holds(&within, &run));
 }
@@ -608,7 +640,7 @@ fn a_run_is_not_stopped_early() {
         "",
         "(local $n i32) (loop $l (local.set $n (i32.add (local.get $n) (i32.const 1))) (br_if $l (i32.lt_u (local.get $n) (i32.const 100))))",
     );
-    let program = stated::program(&module).unwrap();
+    let program = open(&module);
     let (_, _, fuel) = by_reference(&module, &asked(1 << 20));
     let run = |most: u64, stop_at: u64| {
         let mut request = [[0; 32]; 3].concat();

@@ -4,7 +4,7 @@
 //! program can't have seen it. A run with grants, effects or anything read besides its input has no proof here, so those fields are empty.
 
 use chronolog_run_statement::{End, FIELDS, Field, PROCESS_RULES, fuel, head, key, names, outcome};
-use chronolog_wasm_lower::program::{Ended, GUEST_LINES, HEADER, LINE, Space};
+use chronolog_wasm_lower::program::{Ended, HEADER, LINE, Space};
 use runtime::{Message, blake3_of, bytes, commitment, must, number, say};
 
 type Digest = [u8; 32];
@@ -45,7 +45,7 @@ fn args(salt: &Digest) -> Digest {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() {
-    let [instructions, code, stdout, stderr, pages, calls, ended, end] =
+    let [instructions, code, stdout, stderr, pages, calls, ended] =
         core::array::from_fn(|i| number(Space::Facts, 8 * i as u32));
     // What the prover adds: the run's salt, a hidden program's salt and its module's hash, and the rest of the question
     let from_prover = |at: u32| -> Digest {
@@ -115,15 +115,15 @@ pub extern "C" fn _start() {
     });
     let mut shown = names(hash, &leaves).run.to_vec();
     if hidden {
-        shown.extend(commitment(&from_prover(32), &module, &file(end)));
+        shown.extend(commitment(&from_prover(32), &module, &file()));
     }
     say(shown);
 }
 
-/// The hash of the hidden program's file, of which every line is one that the run had. Words that aren't in the header or in a row for a line or a cell are zero, since no other place has a value for them.
-fn file(end: u64) -> Digest {
+/// The hash of the hidden program's file, which has every line and every first value that the run had: the machine's rows see to that by the numbers in the file's header. Words that aren't there or in a row
+/// for a line or a cell are zero, since no other place has a value for them.
+fn file() -> Digest {
     let [lines, cells] = [0, 8].map(|at| number(Space::Lines, at));
-    must(end.checked_sub(GUEST_LINES as u64) == Some(lines));
     let blocks = |words: u64| (words.div_ceil(8)) as u32;
     blake3_of(&[
         (Space::Lines, 0, blocks(HEADER as u64 + LINE as u64 * lines)),
