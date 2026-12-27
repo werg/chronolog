@@ -33,6 +33,7 @@ pub mod meter;
 pub mod packages;
 pub mod schedule;
 pub mod shared_maps;
+pub mod side_atomics;
 pub mod slices;
 pub mod sockets;
 pub mod staging;

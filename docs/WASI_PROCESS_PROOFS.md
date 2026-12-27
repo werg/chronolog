@@ -515,8 +515,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 - **The log as files.** The guests of RISC Zero and SP1 prove no run that may ask the log and looks at `/src`, `/db`, `/proc`, `/sys` or `/www`, lists `/` or opens `/dev/chronolog`.
   The Wasm-native system proves what is read there, but for `/proc` ([proofs/system](../proofs/system/README.md#the-log-as-files)).
 - **Libraries.** The reference engine loads them with `dlopen` as the runtime does (`dylink.rs`; the compiled engines
-  refuse such a program). It proves no run in which a library is refused for what it holds, has atomic instructions or
-  takes a function for one of another type: the runtime may load such a library, or say something else in `dlerror`. Nor
+  refuse such a program). It proves no run in which a library is refused for what it holds, but for one that waits or wakes by itself
+  (`refused (WASM_MODULE_REJECTED:side_atomic_wait)`), or in which one takes a function for one of another type: the runtime may load such a library, or say something else in `dlerror`. Nor
   one in which a constructor waits or starts a process, or a process forks after it asked the linker for anything.
 - **Programs.** One with a feature of Wasm that only
   some engines have (`wasm_features`), one over the compile budget (`module_too_complex`), and one whose
