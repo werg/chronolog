@@ -376,6 +376,7 @@ fn reference_executes_dylink_dlopen_dlsym_call_param_counts_dlclose_dlerror() {
             page_size: Some(4096),
             target: None,
             updated_at_ms: Some(1_765_584_000_000),
+            ..Default::default()
         }),
     );
     inv.drive.entries.insert("/missing.so".into(), None);

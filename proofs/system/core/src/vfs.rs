@@ -65,8 +65,12 @@ pub struct VfsEntry {
     pub size: Option<i64>,
     pub page_root: Option<String>,
     pub page_size: Option<i64>,
+    /// The blob of a file that isn't in pages.
+    pub blob: Option<String>,
     pub target: Option<String>,
     pub updated_at_ms: Option<i64>,
+    /// The time a program gave it, as the entry says it.
+    pub mtime_ns: Option<String>,
 }
 
 impl VfsEntry {
@@ -76,6 +80,17 @@ impl VfsEntry {
         } else {
             0o644
         }
+    }
+    fn pages(&self) -> Option<&String> {
+        self.page_root.as_ref().filter(|root| !root.is_empty())
+    }
+    /// `contentRef`: pages go first.
+    fn blob(&self) -> Option<&String> {
+        self.blob.as_ref().filter(|_| self.pages().is_none())
+    }
+    /// `entryTime`: one that is no number of up to 19 digits counts for nothing.
+    fn time(&self) -> Option<u64> {
+        self.mtime_ns.as_ref().filter(|t| (1..=19).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()
     }
 }
 
@@ -88,7 +103,7 @@ pub fn digest_str(s: &str) -> String {
 pub fn vfs_entry_digest(e: Option<&VfsEntry>) -> Option<String> {
     let e = e?;
     let opt_str = |v: &Option<String>| v.as_ref().map(|s| Json::Str(s.clone())).unwrap_or(Json::Null);
-    let doc = Json::Object(alloc::vec![
+    let mut doc = alloc::vec![
         (String::from("kind"), Json::Str(e.kind.clone())),
         (String::from("ino"), Json::Int(e.ino.unwrap_or(10))),
         (String::from("version"), Json::Int(e.version.unwrap_or(1))),
@@ -97,8 +112,13 @@ pub fn vfs_entry_digest(e: Option<&VfsEntry>) -> Option<String> {
         (String::from("pageRoot"), opt_str(&e.page_root)),
         (String::from("target"), opt_str(&e.target)),
         (String::from("updatedAtMs"), Json::Int(e.updated_at_ms.unwrap_or(0))),
-    ]);
-    Some(digest_str(&doc.canonical_string()))
+    ];
+    for (key, value) in [("ref", e.blob()), ("mtimeNs", e.mtime_ns.as_ref())] {
+        if let Some(value) = value {
+            doc.push((String::from(key), Json::Str(value.clone())));
+        }
+    }
+    Some(digest_str(&Json::Object(doc).canonical_string()))
 }
 
 /// What the prover claims about the committed drive, and the nodes of the files and packages that the run
@@ -698,12 +718,14 @@ impl Vfs {
         if e.kind != "file" || size == 0 {
             return Ok(None);
         }
-        let Some(root) = e.page_root.as_ref().filter(|root| !root.is_empty()) else {
-            return Err(Stop::Unsupported(alloc::format!("file_by_reference (the drive file {raw}, which is not in pages)")));
-        };
-        let file = Content::from(Stored::pages(&self.packages.nodes, root, e.page_size)?);
+        let nodes = &self.packages.nodes;
+        let file = Content::from(match (e.pages(), e.blob()) {
+            (Some(root), _) => Stored::pages(nodes, root, e.page_size)?,
+            (None, Some(root)) => Stored::blob(nodes, parse_cas_ref(root).ok_or_else(|| Stop::Fault(String::from("WASI_PROC_V3_REF_FILE_INVALID")))?)?,
+            (None, None) => return Err(Stop::Unsupported(alloc::format!("drive_entry (the drive file {raw}, which has no content)"))),
+        });
         if file.len() as i64 != size {
-            return Err(Stop::Fault(String::from("WASI_PROC_V3_PAGE_FILE_SIZE_MISMATCH")));
+            return Err(Stop::Fault(String::from("WASI_PROC_V3_FILE_SIZE_MISMATCH")));
         }
         Ok(Some(file))
     }
@@ -1297,7 +1319,7 @@ fn entry_stat(e: &VfsEntry) -> Stat {
         size: e.size.unwrap_or(0),
         mode: e.mode.unwrap_or(e.default_mode()),
         updated_at_ms: e.updated_at_ms.unwrap_or(0),
-        mtime_ns: None,
+        mtime_ns: e.time(),
         target: e.target.clone(),
         read_only: false,
         committed: e.kind == "file",
