@@ -832,7 +832,8 @@ pub fn join(in_common: &[B128], first: usize, parts: &[Part]) -> Result<(), Erro
 }
 
 /// The whole check of a proof whose shards are checked in folds of their own: `parts` in the order of the shards. Everything that a part takes for granted is made here, from the statement and the roots.
-pub fn whole(of: &System, boundary: &[Tuples<Num>; 2], parts: &[Part]) -> Result<(), Error> {
+/// `work`: what comes after the shards' proofs, if there are proofs.
+pub fn whole(of: &System, boundary: &[Tuples<Num>; 2], parts: &[Part], work: Option<&[u8]>) -> Result<(), Error> {
     let about = of.record_about(&[], boundary, of.known());
     let own = parts.iter().map(|part| Ok(part.own()?.into_iter().map(Num::said).collect()));
     let own = own.collect::<Result<Vec<Vec<Num>>, Error>>()?;
@@ -841,7 +842,10 @@ pub fn whole(of: &System, boundary: &[Tuples<Num>; 2], parts: &[Part]) -> Result
         .flat_map(|own| own[..own.len() - 1].as_chunks::<2>().0)
         .copied()
         .collect();
-    let shared = of.record_shared(about, &roots);
+    if parts.iter().any(|p| p.proof.is_some() != work.is_some()) {
+        return Err("proofs without what comes after them".into());
+    }
+    let shared = of.record_shared(about, &roots, work)?;
     let common = [&about[..], &shared.by_roots, &shared.numbers].concat();
     let mut ratios = vec![];
     for ((part, at), own) in parts.iter().zip(begins(parts)).zip(&own) {

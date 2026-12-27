@@ -567,8 +567,11 @@ fn system_at(
     if lines.is_some_and(|l| l.log_words() > room) {
         return Err("tables too small for so many lines of the program".into());
     }
-    Soundness::before(&chips, shards, log_inverse_rate).holds()?;
-    Ok(System::new(chips, log_inverse_rate, hiding, shards))
+    let sound = Soundness::before(&chips, shards, log_inverse_rate);
+    // Only proofs that a fold takes have work: a proof that hides has every shard in it, so nobody sends one with so many
+    let sound = if hiding || shards == 1 { sound } else { sound.with_work() };
+    sound.holds()?;
+    Ok(System::with_work(chips, log_inverse_rate, hiding, shards, sound.work))
 }
 
 /// The commitment to a program's lines beside tables of this system's size.

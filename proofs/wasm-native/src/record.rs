@@ -592,6 +592,8 @@ fn look(of: &[Num], at: Num) -> Num {
 pub struct Said {
     cv: [Num; 2],
     block: Vec<Num>,
+    /// Whether only the lower word of the last one was said.
+    half: bool,
     /// How many bytes of `cv` are drawn already, if any.
     drawn: Option<u32>,
 }
@@ -600,6 +602,7 @@ impl Default for Said {
         Self {
             cv: begin(),
             block: vec![],
+            half: false,
             drawn: None,
         }
     }
@@ -608,7 +611,8 @@ impl Said {
     fn step(&mut self, flags: u32) {
         let mut block = [Num::zero(); 4];
         block[..self.block.len()].copy_from_slice(&self.block);
-        let len = 16 * self.block.len() as u32;
+        let len = 16 * self.block.len() as u32 - if self.half { 8 } else { 0 };
+        self.half = false;
         self.cv = hash(
             self.cv,
             block,
@@ -620,7 +624,13 @@ impl Said {
         );
         self.block.clear();
     }
+    /// One word, before a draw.
+    fn say_word(&mut self, n: Num) {
+        self.say(bits_of(n, 0, 64));
+        self.half = true;
+    }
     pub fn say(&mut self, n: Num) {
+        assert!(!self.half, "a cell across two");
         self.drawn = None;
         if self.block.len() == 4 {
             self.step(drawn::SAID);
@@ -818,7 +828,16 @@ impl WordIPVerifierChannel<B128> for Channel {
 }
 impl GrindingVerifierChannel for Channel {
     fn verify_grind(&mut self, bits: usize) -> Result<(), binius_transcript::Error> {
-        assert_eq!(bits, 0, "no proof of ours has work in it");
+        if bits == 0 {
+            return Ok(());
+        }
+        // As `VerifierTranscript::verify_grind` reads and draws. Whether it was work enough is for the row to say, so that a test can see that it does
+        let nonce: u64 = self.proof.as_mut().map_or(Ok(0), |p| p.message().read())?;
+        self.said.say_word(Num::said(B128::new(nonce.into())));
+        let Index::Of { cell, from, bits } = WordIPVerifierChannel::<B128>::sample_bits(self, bits) else {
+            unreachable!("what is drawn is in a cell");
+        };
+        bits_of(cell, from, bits).equals(&Num::zero());
         Ok(())
     }
 }

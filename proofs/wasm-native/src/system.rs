@@ -17,7 +17,7 @@ use binius_iop::{
     },
 };
 use binius_iop_prover::{basefold::compiler::BaseFoldProverCompiler, channel::IOPProverChannel};
-use binius_ip::channel::WordIPVerifierChannel;
+use binius_ip::channel::{IPVerifierChannel, WordIPVerifierChannel};
 use binius_ip_prover::channel::WordIPProverChannel;
 use binius_m4_verifier::BatchCommitLayout;
 use binius_math::{
@@ -40,9 +40,9 @@ use crate::{
     around::{Around, Hidden, Number, known},
     bus::{self, Boundary, Known, Tuples},
     chip::{Chip, Columns, field, halves},
-    drawn::{Drawn, Suite, TARGET, n_queries},
+    drawn::{Drawn, MOST_WORK, Suite, TARGET, n_queries},
     opening,
-    record::{self, Num, Said},
+    record::{self, Channel, Num, Said},
     wide::{At, Committed, KnownRoots, Pinned, Root, Shape, hashes},
 };
 
@@ -57,6 +57,18 @@ pub struct Soundness {
     pub code: f64,
     /// `2 N / |F|` for `N` tuples on the longer side of all shards: once for a fingerprint that is zero, once for the products.
     pub bus: f64,
+    /// How many hashes a try at the bus takes, as a power of two ([`drawn::MOST_WORK`]). It changes none of the errors, only what a forger pays for each try. The other steps have none.
+    pub work: usize,
+}
+impl std::fmt::Display for Soundness {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Self { queries, code, bus, work } = self;
+        write!(f, "queries 2^{queries:.1}, code 2^{code:.1}, bus 2^{:.1} a try", bus - *work as f64)?;
+        match work {
+            0 => Ok(()),
+            _ => write!(f, ", of it {work} bits by work (its error is 2^{bus:.1})"),
+        }
+    }
 }
 impl Soundness {
     /// `log_domain`: of the longest code.
@@ -67,11 +79,20 @@ impl Soundness {
             queries: queries * ((1.0 + rate) / 2.0).log2(),
             code: 3.0 + log_domain as f64 - 128.0,
             bus: 1.0 + (bus::tuples(chips) as f64 * shards as f64).log2() - 128.0,
+            work: 0,
         }
     }
-    pub fn worst(&self) -> f64 {
-        self.queries.max(self.code).max(self.bus)
+    /// With as much work as the bus needs for the target, and one or two bits more. None if it's as good without, and [`Self::holds`] says whether it is enough.
+    pub fn with_work(mut self) -> Self {
+        let missing = (self.bus - TARGET).max(0.0).ceil() as usize;
+        self.work = if missing > 0 { (missing + 1).min(MOST_WORK) } else { 0 };
+        self
     }
+    /// What a forger's try wins at the worst step, for each hash that it takes.
+    pub fn worst(&self) -> f64 {
+        self.queries.max(self.code).max(self.bus - self.work as f64)
+    }
+    /// All errors together, whatever a try costs.
     pub fn sum(&self) -> f64 {
         (2.0 * self.queries.exp2() + self.code.exp2() + self.bus.exp2()).log2()
     }
@@ -79,7 +100,7 @@ impl Soundness {
     pub fn holds(&self) -> Result<(), Error> {
         match self.worst() <= TARGET + 1e-9 {
             true => Ok(()),
-            false => Err(format!("a proof that is sound to 2^{:.1} only: {self:?}", self.worst()).into()),
+            false => Err(format!("a proof that is sound to 2^{:.1} a try only: {self}", self.worst()).into()),
         }
     }
 
@@ -127,7 +148,7 @@ pub struct System {
     wide: Shape,
     /// The root of the pinned columns, if the chips have some.
     root: Option<Root>,
-    /// How many proofs of this kind make one.
+    /// How many proofs of this kind make one. If the bus needs work (`soundness`), what shows it comes after them.
     shards: usize,
     compiler: BaseFoldVerifierCompiler<B128>,
     /// For hiding: the proof around the proof.
@@ -166,7 +187,17 @@ impl System {
         hiding: bool,
         shards: usize,
     ) -> Self {
-        assert!(shards > 0);
+        Self::with_work(chips, log_inverse_rate, hiding, shards, 0)
+    }
+    /// The same with so much work before the numbers are drawn that all shards have in common, as a power of two ([`Soundness::with_work`]). One shard alone draws them itself, and has none.
+    pub fn with_work(
+        chips: Vec<(Chip, usize)>,
+        log_inverse_rate: usize,
+        hiding: bool,
+        shards: usize,
+        work: usize,
+    ) -> Self {
+        assert!(shards > 0 && work <= if shards > 1 { MOST_WORK } else { 0 });
         let setups: Vec<_> = chips
             .iter()
             .map(|(chip, log_rows)| {
@@ -221,7 +252,10 @@ impl System {
         );
         let log_domain = compiler.max_log_domain_size().max(wide.log_domain());
         let of: Vec<_> = chips.iter().map(|(c, n)| (c, *n)).collect();
-        let soundness = Soundness::of(&of, shards, log_inverse_rate, log_domain);
+        let soundness = Soundness {
+            work,
+            ..Soundness::of(&of, shards, log_inverse_rate, log_domain)
+        };
         // Nobody gets a system that is less sound: whoever makes proofs larger says so first, with `Soundness::before`
         soundness.holds().unwrap_or_else(|e| panic!("{e}"));
         Self {
@@ -294,6 +328,9 @@ impl System {
             put(&[*log_rows as u64]);
         }
         put(if self.root.is_some() { &[1] } else { &[] });
+        if self.soundness.work > 0 {
+            put(&[u64::from_le_bytes(*b"work\0\0\0\0"), self.soundness.work as u64]);
+        }
         put(&[statement as u64]);
         for side in boundary {
             let each = side.iter().flat_map(|(tag, words)| [*tag, words.len() as u64]);
@@ -318,17 +355,60 @@ impl System {
         }
     }
 
-    /// The first random numbers of all shards, by the commitments of all.
-    fn shared(&self, about: About, roots: &[&[u8]]) -> ([u64; 4], Vec<B128>) {
+    /// All that the numbers depend on that all shards have in common, but for the work.
+    fn before_work(about: About, roots: &[&[u8]]) -> Drawn {
         let mut all = Drawn::default();
         about
             .all
             .iter()
             .for_each(|w| all.observer().put_u64_le(*w));
         roots.iter().for_each(|r| all.observer().put_slice(r));
-        let by_roots = std::array::from_fn(|_| all.sampler().get_u64_le());
-        let n = 1 + bus::n_gammas(&self.chips());
-        (by_roots, (0..n).map(|_| B128::new(all.sampler().get_u128_le())).collect())
+        all
+    }
+    /// The work for these commitments, if there has to be some: as [`Self::shared`] reads it.
+    pub(crate) fn work(&self, about: About, roots: &[&[u8]]) -> Vec<u8> {
+        let mut all = ProverTranscript::new(Self::before_work(about, roots));
+        if self.soundness.work > 0 {
+            all.grind(self.soundness.work);
+        }
+        all.finalize()
+    }
+    /// The first random numbers of all shards, by the commitments of all and then the work. Each try at other numbers takes the work once more, since nothing that they depend on comes after it. Also
+    /// whether it was enough: whoever checks a proof asks [`Self::shared`].
+    fn shared_by(&self, about: About, roots: &[&[u8]], work: &[u8]) -> Result<([u64; 4], Vec<B128>, bool), Error> {
+        let mut all = VerifierTranscript::new(Self::before_work(about, roots), work.to_vec());
+        let mut enough = true;
+        if self.soundness.work > 0 {
+            enough = match all.verify_grind(self.soundness.work) {
+                Ok(_) => true,
+                Err(binius_transcript::Error::InsufficientWork { .. }) => false,
+                Err(_) => return Err("a proof without its work".into()),
+            };
+            // The next numbers begin at a hash of their own
+            all.observe().write_scalar(B128::new(0));
+        }
+        let mut number = || -> B128 { IPVerifierChannel::sample(&mut all) };
+        let [a, b] = [number(), number()].map(halves);
+        let numbers = (0..self.n_shared()).map(|_| number()).collect();
+        all.finalize().map_err(|_| "more than the work")?;
+        Ok(([a[0], a[1], b[0], b[1]], numbers, enough))
+    }
+    fn shared(&self, about: About, roots: &[&[u8]], work: &[u8]) -> Result<([u64; 4], Vec<B128>), Error> {
+        match self.shared_by(about, roots, work)? {
+            (by_roots, numbers, true) => Ok((by_roots, numbers)),
+            _ => Err(LITTLE.into()),
+        }
+    }
+    /// Of a proof the proofs of the shards, and the work.
+    pub(crate) fn parts_of<'a>(&self, proof: &'a [Vec<u8>]) -> Result<(&'a [Vec<u8>], &'a [u8]), Error> {
+        let (shards, work) = match proof {
+            [shards @ .., work] if self.soundness.work > 0 => (shards, &work[..]),
+            _ => (proof, &[][..]),
+        };
+        if shards.len() != self.shards || shards.iter().any(|p| p.len() < ROOT) {
+            return Err("another number of shards".into());
+        }
+        Ok((shards, work))
     }
 
     /// What the checks of all shards of a proof have in common, for whoever records them apart from each other: what the proof is about, the digest of the roots (two cells each) and the first random
@@ -339,12 +419,20 @@ impl System {
         boundary: &Boundary,
         proof: &[Vec<u8>],
     ) -> Result<Vec<B128>, Error> {
-        if proof.len() != self.shards || proof.iter().any(|p| p.len() < ROOT) {
-            return Err("another number of shards".into());
-        }
+        self.common_by(statement, boundary, proof, true)
+    }
+    /// The same if there was too little work, for tests.
+    pub fn in_common_unchecked(&self, statement: &[u64], boundary: &Boundary, proof: &[Vec<u8>]) -> Result<Vec<B128>, Error> {
+        self.common_by(statement, boundary, proof, false)
+    }
+    fn common_by(&self, statement: &[u64], boundary: &Boundary, proof: &[Vec<u8>], checked: bool) -> Result<Vec<B128>, Error> {
+        let (proof, work) = self.parts_of(proof)?;
         let about = self.about(statement, boundary);
         let roots: Vec<_> = proof.iter().map(|p| &p[..ROOT]).collect();
-        let (by_roots, numbers) = self.shared(about, &roots);
+        let (by_roots, numbers, enough) = self.shared_by(about, &roots, work)?;
+        if checked && !enough {
+            return Err(LITTLE.into());
+        }
         let cells = |w: [u64; 4]| [field(w[0], w[1]), field(w[2], w[3])];
         Ok([&cells(about.all)[..], &cells(by_roots), &numbers].concat())
     }
@@ -356,13 +444,11 @@ impl System {
         boundary: &Boundary,
         proof: &[Vec<u8>],
     ) -> Result<(), Error> {
-        if proof.len() != self.shards || proof.iter().any(|p| p.len() < ROOT) {
-            return Err("another number of shards".into());
-        }
+        let (proof, work) = self.parts_of(proof)?;
         let all = self.about(statement, boundary);
         // The tables are what a proof begins with, in one commitment
         let roots: Vec<_> = proof.iter().map(|p| &p[..ROOT]).collect();
-        let (roots, numbers) = self.shared(all, &roots);
+        let (roots, numbers) = self.shared(all, &roots, work)?;
         let many = self.shards > 1;
         let about = |shard: usize| all.of(shard, many.then_some(roots));
         let shown = proof
@@ -387,9 +473,7 @@ impl System {
         boundary: &[Tuples<Num>; 2],
         proof: Option<&[Vec<u8>]>,
     ) -> Result<(), Error> {
-        if proof.is_some_and(|p| p.len() != self.shards || p.iter().any(|p| p.len() < ROOT)) {
-            return Err("another number of shards".into());
-        }
+        let (proof, work) = proof.map(|p| self.parts_of(p)).transpose()?.unzip();
         let about = self.record_about(statement, boundary, self.known());
         let roots: Vec<_> = (0..self.shards)
             .map(|shard| root_of(proof.map(|p| &p[shard][..]), Num::said))
@@ -401,7 +485,7 @@ impl System {
             self.record_balance(boundary, &first, &[ratio]);
             return Ok(());
         }
-        let shared = self.record_shared(about, &roots);
+        let shared = self.record_shared(about, &roots, work)?;
         let ratio = self.record_shards(about, &shared, Num::from(B128::new(0)), &roots, proof)?;
         self.record_balance(boundary, &shared.numbers, &[ratio]);
         Ok(())
@@ -446,15 +530,24 @@ impl System {
         [said.number(), said.number()]
     }
 
-    /// `shared` in cells: `roots` are those of all shards.
-    pub(crate) fn record_shared(&self, about: [Num; 2], roots: &[[Num; 2]]) -> Shared {
+    /// `shared` in cells: `roots` are those of all shards. `work` is none if there is no proof yet.
+    pub(crate) fn record_shared(&self, about: [Num; 2], roots: &[[Num; 2]], work: Option<&[u8]>) -> Result<Shared, Error> {
         assert_eq!(roots.len(), self.shards);
-        let mut shared = Said::default();
-        (about.iter().chain(roots.iter().flatten())).for_each(|n| shared.say(*n));
-        Shared {
-            by_roots: [shared.number(), shared.number()],
-            numbers: (0..self.n_shared()).map(|_| shared.number()).collect(),
+        let bits = self.soundness.work;
+        let said = [&about[..], roots.as_flattened()].concat();
+        let words = |cells: &[Num]| cells.iter().flat_map(|n| halves(n.value())).map(Word).collect::<Vec<_>>();
+        let (first, zero) = (words(&said), [Num::from(B128::new(0))]);
+        let all = [vec![said], if bits > 0 { vec![zero.to_vec()] } else { vec![] }].concat();
+        let mut shared = Channel::new(work.map(<[u8]>::to_vec), all, None);
+        WordIPVerifierChannel::<B128>::observe_words(&mut shared, &first);
+        if bits > 0 {
+            shared.verify_grind(bits).map_err(|_| "a proof without its work")?;
+            WordIPVerifierChannel::<B128>::observe_words(&mut shared, &words(&zero));
         }
+        let by_roots = [shared.sample(), shared.sample()];
+        let numbers = (0..self.n_shared()).map(|_| shared.sample()).collect();
+        shared.finish()?;
+        Ok(Shared { by_roots, numbers })
     }
 
     /// How many random numbers all shards have in common.
@@ -602,7 +695,8 @@ impl System {
     /// Panics in a hiding system if the rows aren't those of a run that the boundary says: there is no proof of a proof that doesn't hold.
     /// `rng` makes the numbers that a hiding proof hides by. Whoever can guess them sees all.
     ///
-    /// `columns` gives the tables of a shard, twice if there are several: all are committed before anything is proved, and no two are held at the same time.
+    /// `columns` gives the tables of a shard, twice if there are several: all are committed before anything is proved, and no two are held at the same time. A proof for each shard, and then the work if
+    /// there is any.
     pub fn prove(
         &self,
         statement: &[u64],
@@ -620,6 +714,18 @@ impl System {
         statement: &[u64],
         boundary: &Boundary,
         columns: impl Fn(usize) -> Vec<Columns>,
+        rng: impl CryptoRng,
+    ) -> Vec<Vec<u8>> {
+        self.prove_by(pinned, statement, boundary, columns, None, rng)
+    }
+    /// The same after this work, be it any or none, so that tests can see what a check says of it.
+    pub fn prove_by(
+        &self,
+        pinned: Option<&Pinned<Packed>>,
+        statement: &[u64],
+        boundary: &Boundary,
+        columns: impl Fn(usize) -> Vec<Columns>,
+        work: Option<&dyn Fn(&dyn Fn(usize) -> Vec<u8>) -> Vec<u8>>,
         mut rng: impl CryptoRng,
     ) -> Vec<Vec<u8>> {
         assert_eq!(pinned.map(|p| p.root), self.root, "the columns that are pinned");
@@ -647,15 +753,23 @@ impl System {
         };
         let roots: Vec<Vec<u8>> = (0..self.shards).map(|i| one(i, None, about(i))).collect();
         assert!(roots.iter().all(|r| r.len() == ROOT), "one commitment");
-        let (by_roots, numbers) =
-            self.shared(all, &roots.iter().map(|r| &r[..]).collect::<Vec<_>>());
-        (0..self.shards)
+        let own: Vec<_> = roots.iter().map(|r| &r[..]).collect();
+        let work = match work {
+            None => self.work(all, &own),
+            Some(other) => other(&|shards| self.work(all, &own[..shards])),
+        };
+        let (by_roots, numbers, _) = self.shared_by(all, &own, &work).expect("work of this length");
+        let mut proofs: Vec<_> = (0..self.shards)
             .map(|i| {
                 let proof = one(i, Some(Some(&numbers)), all.of(i, Some(by_roots)));
                 assert_eq!(proof[..ROOT], roots[i], "the same tables again");
                 proof
             })
-            .collect()
+            .collect();
+        if self.soundness.work > 0 {
+            proofs.push(work);
+        }
+        proofs
     }
 
     /// `go_on`: with what first random numbers, if they come from outside. None: only commits.
@@ -746,6 +860,7 @@ impl System {
 
 /// Upstream's openings want something to open, and without the numbers that hide there may be nothing but the tables.
 const NOTHING: usize = 128;
+const LITTLE: &str = "a proof with too little work";
 /// Bytes of a commitment.
 const ROOT: usize = 32;
 type Compiler =

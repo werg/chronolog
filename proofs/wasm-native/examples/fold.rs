@@ -48,12 +48,14 @@ fn main() {
     });
     let sizes: Vec<usize> = proof.iter().map(Vec::len).collect();
     println!("{} shards of {} words, {sizes:?} bytes", proof.len(), system.committed_words());
+    // After the shards there may be their work
+    let n_shards = proof.len() - (system.soundness.work > 0) as usize;
     timed("their check", || system.verify(&[], &boundary, &proof).unwrap());
     let statement = || stated::named(&name, &known_by);
     let at_once = env("PARTS", 64);
-    let parts: Vec<(usize, usize)> = (0..proof.len())
+    let parts: Vec<(usize, usize)> = (0..n_shards)
         .step_by(at_once)
-        .map(|at| (at, at_once.min(proof.len() - at)))
+        .map(|at| (at, at_once.min(n_shards - at)))
         .collect();
     let mut folds: Vec<(usize, Fold)> = vec![];
     let mut proofs = vec![];
@@ -96,7 +98,8 @@ fn main() {
                 shards: *n,
                 proof: real.then(|| (&proofs[i].0[..], &proofs[i].1[..])),
             });
-            fold::whole(&system, &statement(), &parts.collect::<Vec<_>>())
+            let work = proof.get(n_shards).map_or(&[][..], |work| work);
+            fold::whole(&system, &statement(), &parts.collect::<Vec<_>>(), real.then_some(work))
         });
         out.unwrap();
         tape

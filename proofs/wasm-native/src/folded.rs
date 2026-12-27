@@ -5,7 +5,10 @@
 //! has a list of the circuits of this source, with the root and the form of each (`folded.pins`), and [`verify`] takes no root from anyone. A proof has the number of its size, and nothing else about its
 //! circuit. `cargo run --release --example folded` makes the list from the source, and `tests/folded.rs` compares them.
 
-use std::{borrow::Borrow, sync::OnceLock};
+use std::{
+    borrow::Borrow,
+    sync::{Arc, OnceLock},
+};
 
 use binius_verifier::config::B128;
 use rand::CryptoRng;
@@ -84,7 +87,7 @@ const fn size(class: usize, shards: usize) -> Size {
 }
 /// One circuit checks so many proofs at most. Each of them takes as much of it as a shard of 2^24 words, and the memory that a prover needs is that for its largest circuit.
 const AT_ONCE: usize = 2;
-const RUNS: [Size; 7] = [
+const RUNS: [Size; 12] = [
     size(21, 1),
     size(22, 1),
     size(23, 1),
@@ -92,6 +95,12 @@ const RUNS: [Size; 7] = [
     size(23, 4),
     size(23, 8),
     size(23, 16),
+    size(23, 32),
+    size(23, 64),
+    // From here on with work ([`crate::drawn::MOST_WORK`])
+    size(23, 128),
+    size(23, 256),
+    size(23, 512),
 ];
 const TRANSLATIONS: [Size; 3] = [size(25, 4), size(25, 8), size(25, 16)];
 
@@ -157,8 +166,12 @@ pub(crate) fn batch_pin() -> Option<&'static Pin> {
 pub fn make_pins() -> Result<Vec<u8>, Error> {
     let mut all = vec![];
     for what in KINDS {
-        for size in 0..what.sizes().len() {
-            all.push((what, SetUp::unlisted(what, size)?.pin()));
+        let mut layers = (0, vec![]);
+        for (i, size) in what.sizes().iter().enumerate() {
+            if layers.0 != size.class {
+                layers = (size.class, vec![]);
+            }
+            all.push((what, SetUp::unlisted(what, i, &mut layers.1)?.pin()));
         }
     }
     let batch = Batch::of(&all)?.pin();
@@ -180,7 +193,7 @@ struct Shards {
     what: What,
     of: Class,
     /// How the shards come together: the circuit that checks [`AT_ONCE`] of them, then the one that joins as many of its proofs, and so on, until a last one can check all that are left.
-    layers: Vec<Layer>,
+    layers: Vec<Arc<Layer>>,
 }
 struct Layer {
     fold: Fold,
@@ -190,7 +203,8 @@ struct Layer {
 }
 
 impl Shards {
-    fn new(what: What, Size { class, shards }: Size) -> Result<Self, Error> {
+    /// `known`: the first layers of any number of shards of this class, since a part's check doesn't depend on how many there are in all. Those that it hasn't yet are added.
+    fn new(what: What, Size { class, shards }: Size, known: &mut Vec<Arc<Layer>>) -> Result<Self, Error> {
         assert!(shards.is_power_of_two());
         let of = Class::new(what.program(), class, shards, INNER)?;
         let mut this = Self {
@@ -201,13 +215,17 @@ impl Shards {
         let mut proofs = shards;
         while proofs > AT_ONCE {
             proofs /= AT_ONCE;
-            let zeros = vec![B128::new(0); this.of.system.n_in_common()];
-            let fold = Fold::new(&this.part(this.layers.len(), &zeros, 0, None)?, MIDDLE, false);
-            this.layers.push(Layer {
-                checker: fold.checker(),
-                fold,
-                shards: shards / proofs,
-            });
+            let at = this.layers.len();
+            if at == known.len() {
+                let zeros = vec![B128::new(0); this.of.system.n_in_common()];
+                let fold = Fold::new(&this.part(at, &zeros, 0, None)?, MIDDLE, false);
+                known.push(Arc::new(Layer {
+                    checker: fold.checker(),
+                    fold,
+                    shards: shards / proofs,
+                }));
+            }
+            this.layers.push(known[at].clone());
         }
         Ok(this)
     }
@@ -253,8 +271,8 @@ impl Shards {
         Ok((0..n).map(part).collect())
     }
 
-    /// The check of the whole: that of all shards, or of the last layer's proofs.
-    fn whole(&self, says: &[u8], below: Option<Below>) -> Result<Tape, Error> {
+    /// The check of the whole: that of all shards, or of the last layer's proofs and the shards' work.
+    fn whole(&self, says: &[u8], below: Option<Below>, work: Option<&[u8]>) -> Result<Tape, Error> {
         let (out, tape) = record(|| {
             let boundary = stated::showing(&self.what.program(), says);
             let system = &self.of.system;
@@ -264,7 +282,7 @@ impl Shards {
                 (None, Some(Below::Parts(_))) => Err("proofs of another layer".into()),
                 (Some(last), below) => {
                     let n = self.of.shards / last.shards;
-                    fold::whole(system, &boundary, &self.parts(self.layers.len(), 0, n, below)?)
+                    fold::whole(system, &boundary, &self.parts(self.layers.len(), 0, n, below)?, work)
                 }
             }
         });
@@ -278,7 +296,7 @@ impl Shards {
         // All of its rows, which nothing needs from here on
         drop(run);
         if self.layers.is_empty() {
-            return self.whole(says, Some(Below::Shards(&shards)));
+            return self.whole(says, Some(Below::Shards(&shards)), None);
         }
         let common = self.of.system.in_common(&[], &boundary, &shards)?;
         let mut proofs: Vec<Proved> = vec![];
@@ -295,7 +313,8 @@ impl Shards {
             }
             proofs = own;
         }
-        self.whole(says, Some(Below::Parts(&proofs)))
+        let (_, work) = self.of.system.parts_of(&shards)?;
+        self.whole(says, Some(Below::Parts(&proofs)), Some(work))
     }
 }
 /// The proofs that a circuit takes some of.
@@ -308,16 +327,16 @@ enum Below<'a> {
 impl SetUp {
     /// `size`: its number in [`What::sizes`].
     pub fn new(what: What, size: usize) -> Result<Self, Error> {
-        let this = Self::unlisted(what, size)?;
+        let this = Self::unlisted(what, size, &mut vec![])?;
         if pin(what, this.size) != Some(&this.pin()) {
             return Err("folded.pins is of another source: nobody would take these proofs".into());
         }
         Ok(this)
     }
-    fn unlisted(what: What, size: usize) -> Result<Self, Error> {
+    fn unlisted(what: What, size: usize, layers: &mut Vec<Arc<Layer>>) -> Result<Self, Error> {
         let of = *what.sizes().get(size).ok_or("a size that there isn't")?;
-        let shards = Shards::new(what, of)?;
-        let last = Fold::new(&shards.whole(&vec![0; what.len()], None)?, LAST, true);
+        let shards = Shards::new(what, of, layers)?;
+        let last = Fold::new(&shards.whole(&vec![0; what.len()], None, None)?, LAST, true);
         Ok(Self {
             size: size as u8,
             shards,

@@ -117,16 +117,18 @@ All of it is for unique decoding, for which there are proofs, and for the best a
 | --- | --- |
 | Queries, `((1 + rate) / 2)^q`, for each of two openings | 2^-100: 241, 148 or 121 queries at 1/2, 1/4, 1/8 (`drawn::SECURITY_BITS`; upstream has 96) |
 | Bringing lanes together and folding the code: `8 n / |F|` for a code of length `n` | 2^-109 for class 20, 2^-100 for class 29 at rate 1/2 |
-| The bus: `2 N / |F|` for `N` tuples on the longer side of all shards. Half of it is a fingerprint that comes to zero, which makes a shard's ratio free; the other half the products | 2^-109.7 for one shard of class 20, 2^-100.4 for 20 shards of class 25 |
+| The bus: `2 N / |F|` for `N` tuples on the longer side of all shards, and work where that isn't enough. Half of it is a fingerprint that comes to zero, which makes a shard's ratio free; the other half the products | 2^-109.7 for one shard of class 20, 2^-100.4 for 20 shards of class 25 |
 | Sumchecks, products, switching, claims brought together | below 2^-115 |
 
 - **The target is the step:** who forges a proof without interaction tries hashes, and each try has the chance of one step, not of the sum. No step is above 2^-100. `system::Soundness` works out the terms
   of every system, a system above the target can't be made, and `stated` refuses such sizes before it makes anything (`tests/limits.rs`).
-- That takes something: the classes end at 29, and a class can have only as many shards as its bus allows: 64 up to class 23, 20 for classes 24 and 25, 4 for 26 and 27, 2 for 28, 1 for 29. A run longer than
-  that is cut into parts (the long-jobs design), or its bus gets two independent sets of random numbers, which squares the bus term for about twice the bus's work.
+- That takes something: the classes end at 29, and without work a class can have only as many shards as its bus allows: 64 up to class 23, 20 for classes 24 and 25, 4 for 26 and 27, 2 for 28, 1 for 29. More of them
+  need [work](#work-before-the-common-numbers). Two independent sets of random numbers for the bus would do as well, and make the error itself smaller, for about twice the bus's work.
 - **One proof**, all terms added up: 2^-99 for small classes, 2^-98.2 for class 29.
 - **A run of 16 shards** takes 31 proofs: 16 of shards, 14 folds in layers of two, and the last one. The errors of all of them together are about 2^-93.5. The worst step stays 2^-100, so folding doesn't
   make a forger's tries better.
+- **A run of 512 shards** takes 1,023 proofs. All their errors together are about 2^-88.4. This sum is written down here and isn't held to a target: for 2^-100 every term would need about 12 bits more, which
+  a field of 128 bits doesn't have.
 - **A batch** adds the errors of all proofs that it takes, and of two folds or fewer for each entry of the list.
 - More queries hardly help beyond that. The field is the limit.
 - What is not proved: that the argument stays sound when the hash inside of a circuit is a real one and not a random oracle. All recursion of this kind assumes it.
@@ -147,9 +149,9 @@ last one puts everything together (`fold::whole`). No fold takes more than two p
 
 - A part says: what the proof is about, the digest of the roots of all shards, the random numbers that all shards share, the place of its first shard, the roots of its shards, and the product of their
   ratios. It takes the first four for granted.
-- The whole makes these itself, from the statement and from all roots, gives each part its place, and checks that the product over all parts and the boundary comes out even. So no part can be of another
+- The whole makes these itself, from the statement, all roots and the work, gives each part its place, and checks that the product over all parts and the boundary comes out even. So no part can be of another
   proof, stand in another's place, or count twice.
-- Where a part begins is a number that it says, not a part of its circuit. So all parts of the same number of shards have one root.
+- Where a part begins is a number that it says, not a part of its circuit. So all parts of the same number of shards have one root, whatever number the run has in all.
 - A join says what one part with all of its shards would say. It gives each of its parts the same common numbers, and a place next to the one before.
 
 ## Proofs that take proofs of their own kind
@@ -172,6 +174,42 @@ them and needs no secret.
 - So there is one circuit, one size and one time of a check for lists of any length. Only the hashing of the list grows.
 - The check of a proof that hides is written once, for its bytes and for the rows of a fold (`src/around.rs`).
 
+## Long runs
+
+**A run has one bus, however long it is.** Its shards are all committed to, then the numbers that they have in common are drawn, then each is proved. The prover needs memory for one shard at a time, since it
+makes the rows of each one again. So a run with many shards has no states in between, no borders at which somebody could cheat, and the same statement as a short one.
+
+- **How long.** The time has room for 2^29 steps, counted by the rows that the tables have room for. The list of sizes ends at 512 shards of 2^23 words.
+- **The bus is the only step that gets worse with the number of shards.** From somewhat more than 64 shards of class 23 on, it needs work.
+
+### Work before the common numbers
+
+- The prover looks for a nonce of 8 bytes after which the next draw begins with so many zero bits (upstream's `grind`). The checker, or the fold, reads it and looks at the bits.
+- **It comes after everything that these numbers depend on:** what the proof is about and the commitments of all shards. The numbers are drawn after it. So each try at other numbers takes the work again.
+- **How much** follows from the size alone (`Soundness::with_work`): as many bits as the bus has less than 100, and one or two more, at most 8. It is part of what the proof is of. A size for which 8 aren't enough is
+  refused, and so is any other step below 100.
+- **What it is worth.** The step's error stays what it is, for example 2^-98.4 for 88 million steps. A forger's try wins with that chance and takes 2^N hashes instead of one. We write this as "2^-100 a try,
+  of it N bits by work".
+- Only proofs that a fold takes have work. An unfolded proof of so many shards is refused, as before.
+
+Tests (`tests/fold.rs`), over a proof's bytes and over the rows of a fold: too little work, that of another proof, none, and work that was done before the last shard was committed to. In each the rest of the proof
+fits to that work, so that nothing but the look at it refuses them.
+
+### Pieces, if one bus isn't enough
+
+Not built, and nothing needs them today. A run beyond 2^29 steps would come in parts between states of the machine: each part says the state before and after it, a join takes two where these are equal, and the last fold
+wants the beginning and the end and says the run's name alone. The states would be hashed with BLAKE3 and have a salt for each border.
+
+**Slices of a job** ([WASM_NATIVE_JOBS.md](WASM_NATIVE_JOBS.md)) are something else: a job really stops there, and others go on from its states, by their names. They could be joined by the same rule. What differs is what
+is said:
+
+- the state before the first slice and after the last one, or how the job ended
+- a digest of what all slices have in common: program, rules, arguments, environment, grants, limits and place
+- a digest of the list of what each was given and gave: `quantumFuel` with the input that arrived, both outputs, and fuel
+
+Whoever checks a whole job wants no state before it and an end after it. Otherwise it is a stretch from a state that anybody can have invented. For a public job a batch does nearly the same today: the checker makes the
+names of all slices (`slices::follow`), and one proof holds for the list. It only lacks slices as a kind of entry.
+
 ## A proof inside of a run
 
 `given` (`chronolog_proc.zk_verify`) lets a run use what another proof says. **The fold's half** is the family above: a member for a run that took no proof, one for a run that took one, and so on up to a
@@ -185,5 +223,5 @@ the journal (the other run's name, then its program's commitment). The rest is a
 
 ## What comes next
 
-1. `given`, once the machine has the tuple.
-2. Runs with files (`stated::process`), as a list of sizes of their own.
+1. One root for each module inside of a fold, for runs with the system ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)). Python needs that and the sizes above.
+2. `given`, once the machine has the tuple.
