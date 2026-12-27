@@ -663,6 +663,7 @@ function stepInputs(cur, proc, quantumFuel, tx) {
     ...(proc.packages ? { packages: proc.packages } : {}),
     timeMs: clockOf(tx, proc),
     intentId: tx.opId,
+    elapsedMs: clockOf(tx, proc) - proc.startedMs,
   };
 }
 
@@ -679,7 +680,12 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   const context = driveState != null ? { drive: driveState } : {};
   const inputs = stepInputs(cur, proc, quantumFuel, tx);
   const { deliveries, left } = takeInbox(inputs, proc.inbox);
-  const out = derive({ fn: proc.descriptorRef, inputs: withDeliveries(inputs, deliveries), context });
+  const run = withDeliveries(inputs, deliveries);
+  // A start is asked for without the time and the id, so that it is one run for everybody who starts the program like this,
+  // and with them only for a program that looks at either
+  const { timeMs: _time, intentId: _id, elapsedMs: _elapsed, ...start } = run;
+  let out = proc.checkpointRoot === null ? derive({ fn: proc.descriptorRef, inputs: { ...start, quantum: { ...start.quantum, shared: true } }, context }) : undefined;
+  if (out === undefined || out?.rejected === 'wasi:needs_time_and_id') out = derive({ fn: proc.descriptorRef, inputs: run, context });
   if (!out || out.rejected !== undefined) {
     return { ok: false, code: 'proc:' + String(out?.rejected ?? 'quantum_failed') };
   }
@@ -842,6 +848,9 @@ export const procTreeComponent = {
           return { ok: false, code: 'proc:invalid_initial_root' };
         }
       }
+      // The checkpoint of a job that had run for so long: what it waits for goes on from there
+      const initialElapsedMs = input.initialElapsedMs ?? 0;
+      if (!Number.isSafeInteger(initialElapsedMs) || initialElapsedMs < 0) return { ok: false, code: 'proc:invalid_initial_elapsed' };
       if (input.initialStdout !== undefined && (typeof input.initialStdout !== 'string' || input.initialStdout.length > STEP_STDOUT_LIMIT)) {
         return { ok: false, code: 'proc:invalid_initial_stdout' };
       }
@@ -893,6 +902,8 @@ export const procTreeComponent = {
         nextDeadlineMs: null,
         vmgenid: sha256('vmgenid:' + pid + ':' + tx.opId),
         createdAtMs: clockOf(tx),
+        // Where its waits and its monotonic clock count from, also in a fork
+        startedMs: clockOf(tx) - initialElapsedMs,
         lastTimeMs: clockOf(tx),
         /** @type {string | null} */
         stateRoot: null,

@@ -204,7 +204,7 @@ async function job(body: string, residency = true) {
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 512 * 1024, maxFuel: 1_000_000_000, program: await putWasmContinuationProgram(cas, compiled, 'public') }
   const step = async (quantum: Record<string, string | number | { kind: string; signal: string }[]>, memory: Memory = 'warm', timeMs = 1_000) => {
     if (memory !== 'warm') clearWarmContinuationInstances()
-    const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, ...(memory === 'eager' ? { memory: 'eager' as const } : {}), inputs: { timeMs, quantum: { entry: '_start', argv: ['job'], ...quantum } } })
+    const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, ...(memory === 'eager' ? { memory: 'eager' as const } : {}), inputs: { timeMs, elapsedMs: timeMs - 1_000, quantum: { entry: '_start', argv: ['job'], ...quantum } } })
     return output as unknown as WasiProcV3QuantumOutput & { readonly rejected?: string }
   }
   const all = async (quantumFuel: number, memory: Memory = 'warm') => {

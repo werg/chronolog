@@ -112,11 +112,15 @@ describe('a program started twice runs once, unless it looked at the time or its
     expect(runs()).toBe(2)
   })
 
-  it('twice: one that polls with a timeout, which ends at another time', async () => {
-    const { start, runs } = await session(poll(1000))
-    const first = await start('a', 10), second = await start('a', 20)
-    expect([first.status, second.status, runs()]).toEqual(['suspended', 'suspended', 2])
-    expect(second.checkpointRoot).not.toBe(first.checkpointRoot)
+  it.each([
+    ['polls with a timeout, which counts from its start', poll(1000)],
+    ['reads the monotonic clock', ok('(call $clock (i32.const 1) (i64.const 0) (i32.const 96))') + ms(96) + PROMPT],
+  ])('once: one that %s', async (_, body) => {
+    const { start, runs } = await session(body)
+    const first = await start('a', 10)
+    expect(first.status).toBe('suspended')
+    expect(await start('b', 20)).toEqual(first)
+    expect(runs()).toBe(1)
   })
 
   it('twice: one that reads random numbers, once it has another id, and not for another time', async () => {

@@ -101,7 +101,7 @@ async function job(program: string, { packages = {}, residency = true }: { packa
     if (memory !== 'warm') clearWarmContinuationInstances()
     const { output } = await executeWasiProcV3({
       cas, descriptor, partition: 'public', context: {}, ...(memory === 'eager' ? { memory: 'eager' as const } : {}),
-      inputs: { timeMs, quantum: { entry: '_start', argv: ['job'], tty: { cols: 80, rows: 24, raw: true }, ...quantum } },
+      inputs: { timeMs, elapsedMs: timeMs - 1_000, quantum: { entry: '_start', argv: ['job'], tty: { cols: 80, rows: 24, raw: true }, ...quantum } },
     })
     return output as never
   } }
@@ -300,7 +300,7 @@ describe('a job in steps', () => {
     const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: 256 * 1024, maxFuel: 10_000_000, program, packages: { p: ref } }
     const step = async (on: ContentAddressedStore, quantum: Record<string, JsonValue>) => {
       clearSideBuilds(); clearWarmContinuationInstances(); resetPerfCounters()
-      const { output } = await executeWasiProcV3({ cas: on, descriptor, partition: 'public', context: {}, inputs: { timeMs: 1_000, quantum: { entry: '_start', argv: ['job'], tty: { cols: 80, rows: 24, raw: true }, ...quantum } } })
+      const { output } = await executeWasiProcV3({ cas: on, descriptor, partition: 'public', context: {}, inputs: { timeMs: 1_000, elapsedMs: 0, quantum: { entry: '_start', argv: ['job'], tty: { cols: 80, rows: 24, raw: true }, ...quantum } } })
       return { output: output as unknown as WasiProcV3QuantumOutput & { readonly rejected?: string }, made: perfCounters()['wasi-proc-v3.program-built'] ?? 0 }
     }
     const { output: first } = await step(cas, {})

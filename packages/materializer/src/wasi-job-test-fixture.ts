@@ -175,7 +175,7 @@ export async function job(bytes: Uint8Array, mounts?: Packages): Promise<Step> {
     if (cold) clearWarmContinuationInstances()
     const { output, reads } = await executeWasiProcV3({
       cas, partition: 'public', context, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, ...(packages && { packages }), ...LIMITS },
-      inputs: { timeMs: 1_000, ...(intentId === undefined ? {} : { intentId }), quantum: { entry: '_start', argv: ['t'], ...quantum } },
+      inputs: { timeMs: 1_000, elapsedMs: 0, ...(intentId === undefined ? {} : { intentId }), quantum: { entry: '_start', argv: ['t'], ...quantum } },
     })
     hears?.(reads as unknown as JsonValue)
     return output as never

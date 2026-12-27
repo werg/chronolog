@@ -487,25 +487,25 @@ it('mounts input packages read-only at /pkg in a resident process, outside its d
 })
 
 // CLOCK_REALTIME (0) is the operation's time, the CPU clock (2) the work done, 1,500 units of fuel a
-// microsecond, and CLOCK_MONOTONIC (1) the later of this and every earlier operation time the clock was
-// read at, plus the CPU clock.
+// microsecond, and CLOCK_MONOTONIC (1) the time since the job started, plus the CPU clock.
 const clockSpin = `
   (local.set $r (call $now (i32.const 0)))
   (local.set $c (call $now (i32.const 2)))
   (local.set $m (call $now (i32.const 1)))
-  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (local.get $r)))
-  (call $is (i64.lt_u (i64.sub (i64.sub (local.get $m) (local.get $c)) (local.get $r)) (i64.const 1000)))
+  (call $is (i64.ge_u (local.get $m) (local.get $c)))
+  (call $is (i64.lt_u (i64.sub (local.get $m) (local.get $c)) (i64.const 1000)))
   ;; Wait 5 us by spinning on the monotonic clock: it advances with the work done.
   (local.set $end (i64.add (local.get $m) (i64.const 5000)))
   (loop $spin (br_if $spin (i64.lt_u (call $now (i32.const 1)) (local.get $end))))
   (call $print (i32.const 600) (i32.const 5))
   (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
-  ;; Resumed, at any operation time: the clock never runs back.
+  ;; Resumed: the clock went on by as much as the operation's time.
   (local.set $c (call $now (i32.const 2)))
   (local.set $m (call $now (i32.const 1)))
   (call $is (i64.ge_u (local.get $m) (local.get $end)))
+  (local.set $r (i64.sub (call $now (i32.const 0)) (local.get $r)))
   (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (local.get $r)))
-  (call $is (i64.ge_u (i64.sub (local.get $m) (local.get $c)) (call $now (i32.const 0))))
+  (call $is (i64.lt_u (i64.sub (local.get $m) (local.get $c)) (i64.add (local.get $r) (i64.const 1000))))
   (call $print (i32.const 606) (i32.const 3))`
 
 it('advances the monotonic clock with fuel across steps and forks, identically on replay', async () => {
@@ -513,7 +513,7 @@ it('advances the monotonic clock with fuel across steps and forks, identically o
   const descriptor = await guest(cas, clockSpin, '(data (i32.const 600) "spun\\n") (data (i32.const 606) "ok\\n")')
   const step = async (timeMs: number, quantum: Record<string, unknown>) => (await executeWasiProcV3({
     cas, descriptor, partition: 'public', context: {},
-    inputs: { timeMs, intentId: 'a'.repeat(64), quantum: { entry: '_start', quantumFuel: 50_000, ...quantum } },
+    inputs: { timeMs, elapsedMs: timeMs - T, intentId: 'a'.repeat(64), quantum: { entry: '_start', quantumFuel: 50_000, ...quantum } },
   })).output as { status: string; stdout?: string; checkpointRoot: string; cumulativeFuelUsed: string; rejected?: string }
   const T = 1_700_000_000_000
   const first = await step(T, {})
@@ -523,8 +523,8 @@ it('advances the monotonic clock with fuel across steps and forks, identically o
   expect(Number(first.cumulativeFuelUsed)).toBeLessThan(10_000)
   expect(await step(T, {})).toEqual(first)
   const resume = (timeMs: number) => step(timeMs, { checkpointRoot: first.checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })
-  // Forks of one checkpoint resumed by an earlier and a later operation both continue its clock.
-  for (const at of [T - 60_000, T + 60_000]) expect(await resume(at)).toMatchObject({ status: 'exited', stdout: 'spun\nok\n' })
+  // Forks of one checkpoint resumed at once and later both continue its clock.
+  for (const at of [T, T + 60_000]) expect(await resume(at)).toMatchObject({ status: 'exited', stdout: 'spun\nok\n' })
   // Retained and restored: a spin interrupted every 1,000 units of fuel reaches the same end.
   let cut = await step(T, { quantumFuel: 1_000 })
   for (let i = 0; cut.status === 'suspended' && cut.stdout === '' && i < 64; i++) {

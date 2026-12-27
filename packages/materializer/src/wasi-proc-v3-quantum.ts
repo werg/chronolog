@@ -278,12 +278,6 @@ interface StoredWasiHostState {
   /** O_NONBLOCK set on standard input: an empty read answers EAGAIN instead of waiting. */
   readonly stdinNonblock?: true
   readonly frame?: JsonValue | null
-  /**
-   * The operation time (ms) the monotonic clock last counted from, kept once the guest has read
-   * that clock: a later step counts from the later of it and its own operation time, so the
-   * clock never runs back, whatever time a later operation carries.
-   */
-  readonly clockMs?: number
   /** The sockets of its processes. */
   readonly endpoints?: StoredEndpoints
   /** Its exchanges with the outside, once there was one. */
@@ -298,7 +292,7 @@ interface StoredWasiHostState {
   readonly locks?: readonly (readonly [fd: number, exclusive: boolean])[]
   /** The PID the next child gets, once there was one. */
   readonly nextPid?: number
-  /** Since when the only process waits in a `poll`. */
+  /** Since when the only process waits in a `poll`, in ms from the job's start. */
   readonly pollSince?: number
   /** The views that its processes have (`FileView.text`), which `StoredJobProcess.view` counts. */
   readonly views?: readonly string[]
@@ -2180,6 +2174,8 @@ function buildQuantumWasiHost(init: {
   readonly tmp: ProcTmp
   readonly tmpCap: number
   readonly timeMs: number
+  /** How long ago the job started: its waits and its monotonic clock count from there. */
+  readonly elapsedMs: number
   /** How the continuation meters fuel, for the clocks that count it. */
   readonly fuel: {
     readonly policy: 'lifetime' | 'per-transition'
@@ -3131,14 +3127,11 @@ function buildQuantumWasiHost(init: {
   // the work it does, a wait sees it advance by the time between the operations that resume it,
   // and a fork continues from its parent's checkpoint. Each value is a function of the operation,
   // the checkpoint and the fuel used so far, so a replay reads the same.
-  const clockMs = () => init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
-  let clockRead = init.state.clockMs !== undefined
   const cpuNs = (): bigint => workNs(me.usedBefore + turnFuel())
   const clockNs = (id: number): bigint => {
     if (id === 0) return realtimeNs()
     if (id !== 1) return cpuNs()
-    clockRead = true
-    return BigInt(clockMs()) * 1_000_000n + workNs(init.fuel.used + stepFuel())
+    return BigInt(init.elapsedMs) * 1_000_000n + workNs(init.fuel.used + stepFuel())
   }
   function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
     table.schedule = schedule
@@ -3169,9 +3162,9 @@ function buildQuantumWasiHost(init: {
             me.pollSince = undefined
             return undefined
           }
-          const since = me.pollSince ?? init.timeMs, until = since + Number((nanoseconds + 999_999n) / 1_000_000n)
-          me.pollSince = until > init.timeMs ? since : undefined
-          return until > init.timeMs ? { until } : undefined
+          const since = me.pollSince ?? init.elapsedMs, until = since + Number((nanoseconds + 999_999n) / 1_000_000n)
+          me.pollSince = until > init.elapsedMs ? since : undefined
+          return until > init.elapsedMs ? { until } : undefined
         },
         startThread(arg) {
           if (!me.hasThreads) return -6 // EAGAIN
@@ -4294,7 +4287,7 @@ function buildQuantumWasiHost(init: {
         return state.eof || state.count || tty.blockingStdin === false || !outside.waits
           ? { nbytes: state.count } : null
       }
-      const waited = me.pollSince === undefined ? 0n : BigInt(Math.max(0, init.timeMs - me.pollSince)) * 1_000_000n
+      const waited = me.pollSince === undefined ? 0n : BigInt(Math.max(0, init.elapsedMs - me.pollSince)) * 1_000_000n
       const { rc, block, ends = [] } = me.ext.poll(inPtr, outPtr, count, neventsPtr, ready, clockNs, 0n, waited)
       if (block === undefined) {
         me.pollSince = undefined
@@ -4304,8 +4297,8 @@ function buildQuantumWasiHost(init: {
         .some(at => dv().getUint8(at + 8) === 1 && me.ext.table.files.get(dv().getInt32(at + 16, true))?.kind === 'stdin')
       if (block === null && !terminalWait && ends.length === 0) return 16
       // Without an end it doesn't matter since when, and to note it would tell apart what is the same
-      me.pollSince = block === null ? undefined : me.pollSince ?? init.timeMs
-      return waitFor({ ...(terminalWait ? { stdin: true } : {}), ...(block === null ? {} : { until: init.timeMs + Math.max(1, Number((block + 999_999n) / 1_000_000n)) }) }, ends)
+      me.pollSince = block === null ? undefined : me.pollSince ?? init.elapsedMs
+      return waitFor({ ...(terminalWait ? { stdin: true } : {}), ...(block === null ? {} : { until: init.elapsedMs + Math.max(1, Number((block + 999_999n) / 1_000_000n)) }) }, ends)
     },
     // The others that can go on do so once the program is at its next stop
     sched_yield: () => {
@@ -4500,7 +4493,7 @@ function buildQuantumWasiHost(init: {
     },
     await_input: (timeoutMs: number) => {
       if (inbox.length > 0 || me.ext.table.signals.next(me.tid) !== 0 || stdinOff < stdinBuf.byteLength) return 1
-      me.wants = { event: true, stdin: true, ...(timeoutMs > 0 ? { until: init.timeMs + timeoutMs } : {}) }
+      me.wants = { event: true, stdin: true, ...(timeoutMs > 0 ? { until: init.elapsedMs + timeoutMs } : {}) }
       return 0
     },
     tty_size: () => (tty !== undefined ? (((tty.cols & 0xffff) << 16) | (tty.rows & 0xffff)) : 0),
@@ -4615,7 +4608,7 @@ function buildQuantumWasiHost(init: {
   // It wakes those that wait for it
   for (const { pid, tid, outside: { until, event, http, stdin } } of schedule.outside()) {
     me = processes.get(pid)!
-    if ((until !== undefined && until <= init.timeMs) || (event === true && inbox.some(isEvent)) ||
+    if ((until !== undefined && until <= init.elapsedMs) || (event === true && inbox.some(isEvent)) ||
         (http !== undefined && inbox.some(d => d.kind === 'http' && d.requestId === http)) ||
         (stdin === true && (stdinOff < stdinBuf.byteLength || (tty !== undefined && outside.readable().eof)))) schedule.wake(tid)
   }
@@ -4865,7 +4858,6 @@ function buildQuantumWasiHost(init: {
         ...(tty !== undefined ? { terminal: outside.snapshot() } : {}),
         ...(stdinNonblock ? { stdinNonblock: true as const } : {}),
         ...(frame() !== null ? { frame: frame() } : {}),
-        ...(clockRead ? { clockMs: clockMs() } : {}),
       }
       const streams = { stdin: stdinOff === 0 ? stdinBuf : stdinBuf.slice(stdinOff), stdout: stdout.kept(), stderr: stderr.kept() }
       return { state: { ...settleJson(state), streams }, processes: several ? parts : undefined, requests: Object.fromEntries([...requests].filter(([id]) => asked.has(id)).sort(([a], [b]) => a < b ? -1 : 1)) }
@@ -4944,8 +4936,11 @@ interface ExecuteWasiProcV3QuantumOptions {
   /** Packages mounted read-only at `/pkg/<name>`: the descriptor's, with the run's input packages over them. */
   readonly packages?: Readonly<Record<string, string>>
   readonly context?: JsonValue
+  /** The operation's time and id. `quantum.shared` asks for a start without them: a program that looks at either then ends it as `NEEDS_TIME_AND_ID`. */
   readonly timeMs?: number
   readonly intentId?: string
+  /** How long ago the job started, in ms. A first step has none; a later one needs it if its program waits or looks at the clock. */
+  readonly elapsedMs?: number
   readonly partition: CasPartition
   /** Whether the descriptor may query topics (`queriesLog`). */
   readonly queriesLog?: boolean
@@ -5932,11 +5927,17 @@ const stoppedText = (header: StoredMerkleCheckpoint): string => canonicalJson(he
 const MAX_STEP_INSTANCES = 24
 const MAX_STEP_MEMORY = 1024 * 1024 * 1024
 
+/** What a step answers that was asked for without the operation's time and id, once its program looks at one. */
+export const NEEDS_TIME_AND_ID = 'wasi:needs_time_and_id'
+class NeedsTimeAndId extends Error {}
+const needsTimeAndId = (): never => { throw new NeedsTimeAndId(NEEDS_TIME_AND_ID) }
+
 async function runQuantum(
   options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs, queries: StepQueries, attempts: QuantumAttempts,
 ): Promise<QuantumResult> {
   try { return await runStep(options, vfs, queries, attempts) } catch (error) {
     if (error instanceof InvalidCheckpointError) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads: vfs.reads }
+    if (error instanceof NeedsTimeAndId || error instanceof RunError && error.cause instanceof NeedsTimeAndId) return { output: { rejected: NEEDS_TIME_AND_ID }, reads: vfs.reads }
     if (error instanceof MissingDependencyError || error instanceof PendingProcQueryError || error instanceof PendingWasmCompileError ||
         error instanceof PendingContentError || error instanceof WasmContinuationTrapReplayError || error instanceof WasmContinuationPagesMissingError) throw error
     if (!(error instanceof RunError)) throw error
@@ -6032,7 +6033,7 @@ async function runStep(
   const { reads } = vfs
   // Observe only reads made by the successful attempt, including the monotonic
   // clock saved in a suspended checkpoint and generated HTTP request ids.
-  const observed = { time: false, intent: false }
+  const observed = { time: false, intent: false }, shared = quantum.shared === true
   const program = await readContinuationProgram(cas, programRef, readPart, true)
   // Before any step: a program over the descriptor's cap is never run, nor its refusal recorded.
   assertContinuationProgramAdmitted(program.maxMemoryBytes, options.descriptorMaxMemoryBytes)
@@ -6160,9 +6161,15 @@ async function runStep(
       // `/tmp` holds at most what the process's memory may: the descriptor's cap
       tmp: tmp ?? emptyTmp(),
       tmpCap: options.descriptorMaxMemoryBytes,
-      get timeMs() { observed.time = true; return options.timeMs ?? 0 },
+      get timeMs() { observed.time = true; return shared ? needsTimeAndId() : options.timeMs ?? 0 },
+      // A first step has none to look at, so it is the same one whenever it runs
+      get elapsedMs() {
+        if (options.elapsedMs !== undefined) observed.time = true
+        else if (typeof quantum.checkpointRoot === 'string') throw new HostFaultError('WASI_PROC_V3_ELAPSED_REQUIRED')
+        return options.elapsedMs ?? 0
+      },
       fuel: { policy: fuelPolicy, maxFuel, used: usedBefore },
-      get intentId() { observed.intent = true; return options.intentId ?? '0'.repeat(64) },
+      get intentId() { observed.intent = true; return shared ? needsTimeAndId() : options.intentId ?? '0'.repeat(64) },
     })
   }
 
@@ -6466,7 +6473,7 @@ async function runStep(
     if (host!.stagedCommands([]).commands.length > 0 || Object.keys(host!.writes).length > 0) refuse('writes')
     if (res?.status !== 'suspended' || host!.schedule.nextPid !== (state?.nextPid ?? 2) || !host!.schedule.single() || host!.schedule.threadsOf(1).length !== 1) return refuse('processes')
     if (res.row[12] instanceof Uint8Array) refuse('libraries')
-    const { waitReason, waitTimeoutMs, httpRequest } = waitOf(host!.schedule, options.timeMs ?? 0, id => host!.requestOf(id))
+    const { waitReason, waitTimeoutMs, httpRequest } = waitOf(host!.schedule, options.elapsedMs ?? 0, id => host!.requestOf(id))
     if (httpRequest !== undefined || host!.net.exchanges.listed(host!.schedule).length > 0) refuse('http')
     const tmpRoot = await writeProcTmp(cas, host!.tmp(), partition)
     if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
@@ -6516,7 +6523,7 @@ async function runStep(
   if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
   const snapshot = host?.snapshotState(live.get(1)?.result !== undefined), content = host?.stateContent()
   const staged = host?.stagedCommands([]), commands = staged?.commands ?? []
-  const waiting = host === null ? { waitReason: 'quantum' as const, waitTimeoutMs: null } : waitOf(host.schedule, options.timeMs ?? 0, id => host.requestOf(id))
+  const waiting = host === null ? { waitReason: 'quantum' as const, waitTimeoutMs: null } : waitOf(host.schedule, options.elapsedMs ?? 0, id => host.requestOf(id))
   const exchanges = host?.net.exchanges.listed(host.schedule) ?? [], watching = host?.watching()
   const plain = snapshot?.processes === undefined
   let checkpointRoot: string, memoryRoot: string | undefined, park: () => void
@@ -6630,7 +6637,7 @@ const isOver = (schedule: ProcessSchedule): boolean => schedule.ready.length ===
 const MAX_LISTED_PROCESSES = 64
 
 /** What the job waits for as a whole. */
-function waitOf(schedule: ProcessSchedule, timeMs: number, requestOf: (id: string) => Readonly<Record<string, JsonValue>> | undefined): Pick<WasiProcV3QuantumOutput, 'waitReason' | 'waitTimeoutMs' | 'httpRequest'> {
+function waitOf(schedule: ProcessSchedule, elapsedMs: number, requestOf: (id: string) => Readonly<Record<string, JsonValue>> | undefined): Pick<WasiProcV3QuantumOutput, 'waitReason' | 'waitTimeoutMs' | 'httpRequest'> {
   const waits = schedule.outside().filter(({ pid, outside }) => schedule.stoppedBy(pid) === 0 || outside.http !== undefined).map(({ outside }) => outside), id = waits.find(({ http }) => http !== undefined)?.http
   const request = id === undefined ? undefined : requestOf(id), httpRequest = request === undefined ? {} : { httpRequest: request }
   if (schedule.ready.length > 0) return { waitReason: 'quantum', waitTimeoutMs: null, ...httpRequest }
@@ -6639,7 +6646,7 @@ function waitOf(schedule: ProcessSchedule, timeMs: number, requestOf: (id: strin
   return {
     // Those that wait for each other go on when a signal comes. What a job asks of the outside is in `exchanges`
     waitReason: until !== Infinity || others.length === 0 || others.some(({ event }) => event === true) ? 'input' : 'stdin',
-    waitTimeoutMs: until === Infinity ? null : Math.max(1, until - timeMs), ...httpRequest,
+    waitTimeoutMs: until === Infinity ? null : Math.max(1, until - elapsedMs), ...httpRequest,
   }
 }
 

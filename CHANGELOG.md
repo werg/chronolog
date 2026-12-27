@@ -8,7 +8,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A program that is started again is there at once, for everybody.** The first step of a resident process is [asked for without the time and the id](docs/WASI_PROCESSES.md#a-start-that-everybody-shares), so that
+  equal starts are one run, on one device and between devices. A program that looks at either while it starts runs again with the real ones.
+- **Breaking: the steps of a process take `elapsedMs`**, the time since it started, for its monotonic clock and its waits. A step from a checkpoint without it
+  stops at the first of these (`WASI_PROC_V3_ELAPSED_REQUIRED`). `CLOCK_MONOTONIC` begins at 0. `LiveStepOptions` has `elapsedMs` as well.
+
 ### On-log modules
+
+- `chronolog/proc-tree` (release 17): a process has `startedMs`, and `spawn` takes `initialElapsedMs` beside `initialCheckpointRoot`.
 
 ## [0.10.0] - 2026-12-27
 
@@ -38,7 +45,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: the log and a branch of it are read and written alike** (`LogPlace`, [README](packages/peer-session/README.md#branches-and-previews)). A branch has `readView()`, `content` and `submit({ mayOnlyRead: true })`. Through an owner's port each view of a branch brings only the topics that changed since the last one.
   Its `topicState` is `topic`, and its `subscribe` is `onChange`.
 - **Breaking: `simulate`, and `submit` on a branch, answer with outcomes only.** Whoever needs a state after it names the topic: `simulate({ updates, states: ['tasks'] })`. The whole state of every topic written to went to the tab before.
-- **Breaking: `outboxCourier` is only on or off.** Its `minJitterMs`, `maxJitterMs` and `ack`, and the type `OutboxCourierOptions`, are gone. `drainOutbox({ ack: false })` stays.
 - **Breaking: gone, since nobody used them:** the service's `batchWindowMs`, `forwardSessionEvents` (use `createSessionEffects`), `app.createEffectSupervisor`, `framePeerStream`, `frameLivePeerStream`, `ProllyMemoryTree`, and of a session `releaseSnapshot`, `pinnedSnapshotCount` and a snapshot's `pinId`: a snapshot is held by whoever has it.
 - **A client of an owner's session may ask `queryFinal` and `leftOut` without being an administrator**, and has `branchPolicies` and `setBranchPolicy`. Its `removeDevice` and `removePerson` answer what the session's do (`Removed`).
 - **Breaking: the device store from before page logs is gone:** `openApplicationDevice`, `openBrowserDevice`, `openNativeDevice`, `openDisposableNativeDevice`, `exportDeviceCheckpoint`, `restoreDeviceCheckpoint`. A page log takes its `identity` and `store` from whoever opens it. A browser profile has two databases, its records and its pictures.

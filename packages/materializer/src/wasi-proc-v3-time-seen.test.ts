@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { type ChronologFsHost, ChronologFs } from './wasi-chronolog-fs.js'
-import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { NEEDS_TIME_AND_ID, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
@@ -29,6 +29,7 @@ const program = (body: string) => wat(`(module
   (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "random_get" (func $random (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
   (memory (export "memory") 1)
   ${NAMES.map((name, i) => `(data (i32.const ${1024 + 32 * i}) "${PATHS[name]}")`).join('\n')}
@@ -42,33 +43,44 @@ async function job(body: string) {
   const store = new MemoryBytesStore(), cas = () => new ContentAddressedStore({ store })
   const code = await compileWasmContinuation(program(body), { allowWasi: true, maxMemoryBytes: LIMITS.maxMemoryBytes, stackMemoryBytes: 64 * 1024 })
   const descriptor = { ...LIMITS, program: await putWasmContinuationProgram(cas(), code, 'public') }
-  return async (timeMs: number, checkpointRoot: string | null = null) => {
+  /** The step at `timeMs` of a job that started at 10; `null` asks for its start without a time and an id. */
+  return async (timeMs: number | null, checkpointRoot: string | null = null) => {
     let seen: boolean | undefined
-    const { output } = await executeWasiProcV3({ cas: cas(), descriptor, partition: 'public', context: {}, inputs: { timeMs, quantum: { entry: '_start', tty: {}, checkpointRoot } },
+    const { output } = await executeWasiProcV3({ cas: cas(), descriptor, partition: 'public', context: {}, inputs: { ...(timeMs === null ? {} : { timeMs, intentId: 'a'.repeat(64) }), ...(checkpointRoot === null ? {} : { elapsedMs: timeMs! - 10 }), quantum: { entry: '_start', tty: {}, checkpointRoot, ...(timeMs === null ? { shared: true } : {}) } },
       queryTopic, onQuantumObservations: ({ time }) => { seen = time } })
-    return { output: output as { status: string; exitCode?: number; checkpointRoot?: string; waitTimeoutMs?: number | null }, seen }
+    return { output: output as { status?: string; rejected?: string; exitCode?: number; checkpointRoot?: string; waitTimeoutMs?: number | null }, seen }
   }
 }
+
+it('a program that asks for random numbers is given none where there is no id', async () => {
+  const start = await job(ok('(call $random (i32.const 96) (i32.const 32))'))
+  expect((await start(null)).output).toEqual({ rejected: NEEDS_TIME_AND_ID })
+  expect((await start(10)).output).toMatchObject({ status: 'exited', exitCode: 0 })
+})
 
 describe('a job at two times', () => {
   it.each([
     ['only waits for its terminal, without an end', wait()],
+    ['waits with an end, which counts from its start', wait(1000), 1000],
     ['looks up and opens what is made for the run', (['proc', 'self', 'src', 'db', 'sys'] as const).map(name => stat(name) + open(name)).join('') + wait()],
-  ])('is the same one where it %s', async (_, body) => {
+  ] as [string, string, number?][])('is the same one where it %s', async (_, body, waits) => {
     const start = await job(body), first = await start(10)
-    expect(first).toMatchObject({ output: { status: 'suspended', waitTimeoutMs: null }, seen: false })
+    expect(first).toMatchObject({ output: { status: 'suspended', waitTimeoutMs: waits ?? null }, seen: false })
     expect(await start(20)).toEqual(first)
+    // Nor does it make a difference whether there was one to look at
+    expect(await start(null)).toEqual(first)
   })
 
   it.each([
     ['reads the clock', CLOCK + wait()],
-    ['waits with an end', wait(1000)],
     ['makes a directory, which keeps the time', MADE + wait()],
     ['looks at a file whose text has the time', stat('info') + wait()],
     ['opens it', open('info') + wait()],
   ])('has seen the time where it %s', async (_, body) => {
     const start = await job(body)
     expect(await start(10)).toMatchObject({ output: { status: 'suspended' }, seen: true })
+    // Without one to look at it doesn't get a made-up one
+    expect((await start(null)).output).toEqual({ rejected: NEEDS_TIME_AND_ID })
   })
 
   it('wakes from a wait with an end when that has come, however often it was stored before', async () => {

@@ -75,7 +75,7 @@ function parseDescriptor(bytes: Uint8Array): { readonly profile?: unknown } | nu
 // retained verbatim in the checkpoint, including its provenance. This local index never
 // replaces the full request keys that identify an execution or a signed claim.
 function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
-  const { timeMs, intentId, quantum, ...rest } = request.inputs as Record<string, JsonValue>
+  const { timeMs, elapsedMs: _elapsed, intentId, quantum, ...rest } = request.inputs as Record<string, JsonValue>
   const q = quantum as Record<string, JsonValue>
   const deliveries = Array.isArray(q.deliveries) ? q.deliveries.map((item: JsonValue) => {
     if (item === null || typeof item !== 'object' || !('kind' in item) || item.kind !== 'stdin' || typeof item.data !== 'string') return item

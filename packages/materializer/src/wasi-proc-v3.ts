@@ -4456,6 +4456,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       ...(queryTopic !== undefined ? { queryTopic } : {}),
       ...(typeof inputs.timeMs === 'number' ? { timeMs: inputs.timeMs } : {}),
       ...(typeof inputs.intentId === 'string' ? { intentId: inputs.intentId } : {}),
+      ...(typeof inputs.elapsedMs === 'number' ? { elapsedMs: inputs.elapsedMs } : {}),
       given,
       ...(options.expect !== undefined ? { expect: options.expect } : {}),
       ...(options.live !== undefined ? { live: options.live } : {}),
