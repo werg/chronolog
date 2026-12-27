@@ -21,7 +21,8 @@ import { createBuiltinRuntime } from './builtin-providers.js'
 import type { LogBuiltinHints } from './log-builtin-hints.js'
 import type { TagRelay } from './log-session-tags.js'
 import type { TagMailer } from './tag-mail.js'
-import { LOG_CLAIMS_TOPIC, LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
+import { LogDrafts, type LogDraft, type LogDraftsApi, type LogDraftText } from './log-drafts.js'
+import { LOG_CLAIMS_TOPIC, LOG_DRAFTS_TOPIC, LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
@@ -568,6 +569,8 @@ export interface LogMaterialized {
   readonly revision: LogRevision
   readonly outcome: 'accepted' | 'rejected'
   readonly rejectionCode: string | null
+  /** The topic whose program refused it, if that is one below the topic it was written to. */
+  readonly rejectedAt?: string
   /** What whoever refused it says beside the code, such as the content that is missing and where was looked for it. */
   readonly rejectionReason?: string
 }
@@ -731,6 +734,8 @@ export interface LogEvent {
   /** Its outcome in this revision's fold. */
   readonly outcome: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
   readonly reason: string | null
+  /** The topic whose program refused it, if that is one below `topic`. */
+  readonly at?: string
   /** Whether it is final (inside its domain's final cut; its outcome can no longer change). */
   readonly final: boolean
 }
@@ -1241,7 +1246,7 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
     ?? outcomes.find(o => o.status !== 'accepted')
   return refused === undefined
     ? { opId, revision, outcome: 'accepted', rejectionCode: null }
-    : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }
+    : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status, ...(refused.at === undefined ? {} : { rejectedAt: refused.at }) }
 }
 
 /**
@@ -1268,6 +1273,7 @@ function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
         payload: part.input === undefined ? null : structuredClone(part.input),
         outcome: part.outcome,
         reason: part.reason ?? null,
+        ...(part.at === undefined ? {} : { at: part.at }),
         final: c.final,
       }))
     })
@@ -1844,6 +1850,7 @@ export class LogApplicationSession {
           // A listener's failure is its own
         }
       }
+      this.#drafts?.moved()
       for (const w of [...this.#settleWaiters.keys()]) w()
       for (const w of [...this.#foldWaiters.keys()]) w()
       // A write of this device the change refused (or accepted after all) is rebased or reported
@@ -1971,6 +1978,7 @@ export class LogApplicationSession {
     await hints.open()
     // Writes earlier sessions left unsettled are followed again: a refusal while closed is reported now
     await Promise.all([app.#own.load(), app.#loadPending()])
+    app.#draftsOpen.takeUp().catch(() => undefined)
     // Before any pull or link: an empty domain starts from its checkpoint
     app.#holdEmptyDomains()
     app.#watchPeerCheckpoints()
@@ -2777,6 +2785,74 @@ export class LogApplicationSession {
     return { state: rejected ?? { kind: 'pending' }, attempts }
   }
 
+  // --- drafts ---
+
+  #drafts: LogDrafts<LogOperation> | null = null
+  get #draftsOpen(): LogDrafts<LogOperation> {
+    if (this.#drafts !== null) return this.#drafts
+    const { session } = this, label = (domain: string): string => {
+      const of = domainLabel(session.peerDomain(domain))
+      if (of === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+      return of
+    }
+    const drafts = new LogDrafts<LogOperation>({
+      id: this.id,
+      store: this.#store,
+      prefix: `la/${this.logId}/draft/`,
+      lifetime: this.signal,
+      now: this.#openOptions.now ?? Date.now,
+      says: ({ updates, expects = [], content = [] }, request) => {
+        if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
+        const domain = this.#domainOfWrite(updates)
+        return {
+          domain, request, atMs: session.nextAuthorTime(domain), commands: updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })),
+          notes: session.guestNotes(domain), expects, content, family: this.#writeTarget === 'family' && label(domain) === 'public',
+        }
+      },
+      watched: () => {
+        const { canSend, presence } = this.#signalsEngine
+        if (!canSend) return false
+        if (!presence.active) presence.start()
+        return presence.online().length > 0
+      },
+      show: async (domain, message, ttlMs) => {
+        const group = label(domain)
+        await this.#signalsEngine.sendReserved(LOG_DRAFTS_TOPIC, message, ttlMs, group === 'public' ? {} : { group })
+      },
+      write: says => {
+        this.#ranAt(says.request, says.atMs)
+        return this.submit({ updates: says.commands, operationId: says.request, ...(says.expects.length > 0 ? { expects: says.expects } : {}), ...(says.content.length > 0 ? { content: says.content } : {}) })
+      },
+      withDrafts: (domain, drafts) => session.withDrafts(domain, drafts),
+      domainOf: topic => session.domainOf(topic),
+      groupOf: domain => { const group = label(domain); return group === 'public' ? null : group },
+      query: (topic, input) => this.query(topic, input),
+      topicState: topic => this.topic(topic),
+    })
+    session.onWritten((author, request, atMs) => { drafts.written(author, request, atMs) })
+    return this.#drafts = drafts
+  }
+
+  /**
+   * A write that is still open (docs/DRAFTS.md): what somebody types, drags or draws, before it is finished. The others see at once what it will come to, and see
+   * each change (`amend`). It becomes one entry when it ends: with `end()`, or by itself soon after nobody changes it any more.
+   */
+  draft({ operationId, ...text }: LogDraftText & { readonly operationId?: string }): LogDraft<LogOperation> {
+    if (this.#closed) throw new Error('SESSION_CLOSED')
+    if (operationId !== undefined && !OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
+    return this.#draftsOpen.open(text, operationId)
+  }
+
+  /** Everybody's writes that are still open, and the state as it will be once they are written. */
+  get drafts(): LogDraftsApi { return this.#draftsOpen }
+
+  /** Programs that ran for `operationId` saw this time: `submit` makes that write (`ranAlready`). */
+  #ranAt(operationId: string, authorTimeMs: number): void {
+    this.#simulated.delete(operationId)
+    this.#simulated.set(operationId, authorTimeMs)
+    if (this.#simulated.size > SIMULATIONS_KEPT) this.#simulated.delete(this.#simulated.keys().next().value!)
+  }
+
   /** Sign write `own` again on the current state, as the same request (`onLateRefusal: 'rebase'`). */
   async #rebase(own: OwnWriteRecord, refused: { readonly factId: string; readonly code: string }): Promise<string> {
     const [first, ...rest] = decodeLogWire(own.updates) as { readonly topic: string; readonly command: string; readonly input: unknown }[]
@@ -2856,9 +2932,7 @@ export class LogApplicationSession {
       ...(submission.states !== undefined ? { states: submission.states } : {}),
     })
     submission.signal?.throwIfAborted()
-    this.#simulated.delete(operationId)
-    this.#simulated.set(operationId, authorTimeMs)
-    if (this.#simulated.size > SIMULATIONS_KEPT) this.#simulated.delete(this.#simulated.keys().next().value!)
+    this.#ranAt(operationId, authorTimeMs)
     return {
       operationId, authorTimeMs,
       outcomes: mapBranchOutcomes(parts, outcomes),
@@ -3088,7 +3162,7 @@ export class LogApplicationSession {
     /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
     subscribe: (params: { readonly operationId: string; readonly signal?: AbortSignal }): AsyncIterable<LogOperationInspection> => {
       return observeOperation<LogOperationInspection>(this, params, {
-        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.finalized, value.lasts, value.pending]),
+        key: value => JSON.stringify([value.opId, value.status, value.materialized?.outcome, value.materialized?.rejectionCode, value.materialized?.rejectedAt, value.finalized, value.lasts, value.pending]),
         terminal: value => value.finalized,
       })
     },
@@ -6975,7 +7049,7 @@ export class LogApplicationSession {
       // Whoever relays signals answers, whatever else of the service is out: a new device finds the others by it
       missesKey: id => { void app.session.wantKeys([id], true) },
       isReader: device => app.canPeerLink(device),
-      seal: (topic, text) => app.#sealSignal(topic, text),
+      seal: (topic, text, group) => app.#sealSignal(topic, text, group),
       open: (topic, body) => app.#openSignal(topic, body),
       relay: (frame, to) => app.#relayFrame(frame, to),
       wakeRelay: () => app.#startSignalLoop(),
@@ -6983,6 +7057,7 @@ export class LogApplicationSession {
         const ask = readClaimAsk(payload)
         if (ask !== null) app.session.claimsAsked(by, ask)
       },
+      drafted: (by, payload, group) => { app.#draftsOpen.receive(by, payload, group) },
       affinityTopics: () => app.session.interests.joined(),
     }, {
       ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
@@ -6990,7 +7065,13 @@ export class LogApplicationSession {
     })
     const engine = this.#signalEngine
     this.session.onKeys(() => engine.authorityChanged())
-    engine.presence.onChange(() => { this.session.claimPeersChanged() })
+    let there = new Set<string>()
+    engine.presence.onChange(entries => {
+      this.session.claimPeersChanged()
+      const now = new Set(entries.filter(e => e.online).map(e => e.device)), came = [...now].some(device => !there.has(device))
+      there = now
+      if (came) this.#drafts?.showAgain()
+    })
     if (this.#paused) engine.setPaused(true)
     return engine
   }
@@ -7057,8 +7138,7 @@ export class LogApplicationSession {
     return utf8(`chronolog/signal/v1:${this.logId}:${topic}`)
   }
 
-  async #sealSignal(topic: string, text: string): Promise<LogSignalBody> {
-    const group = this.#signalGroup()
+  async #sealSignal(topic: string, text: string, group = this.#signalGroup()): Promise<LogSignalBody> {
     if (group === null) return { kind: 'clear', text }
     const held = this.session.getGroupKey(group)
     if (held === null) throw Object.assign(new Error('SIGNAL_KEY_MISSING'), { code: 'SIGNAL_KEY_MISSING' })
@@ -7067,7 +7147,8 @@ export class LogApplicationSession {
   }
 
   async #openSignal(topic: string, body: LogSignalBody): Promise<string | null> {
-    const group = this.#signalGroup()
+    // A draft is sealed for its domain's readers. Whether it was, `LogDrafts.receive` looks at
+    const group = topic === LOG_DRAFTS_TOPIC ? body.kind === 'sealed' ? body.group : null : this.#signalGroup()
     if (group === null) return body.kind === 'clear' ? body.text : null
     if (body.kind !== 'sealed' || body.group !== group) return null
     const held = this.session.getGroupKey(group, body.epoch)
@@ -7465,6 +7546,12 @@ export class LogApplicationSession {
 
   async close(): Promise<void> {
     if (this.#closed) return
+    // What is still open is a write like any other. One that can't be made so soon stays in the store for the next session
+    const drafts = this.#drafts?.endAll()
+    if (drafts !== undefined) {
+      await Promise.race([drafts, new Promise(resolve => setTimeout(resolve, CLOSE_WAIT_MS))])
+      if (this.#closed) return
+    }
     this.#closed = true
     this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged)
     this.#hints?.close()

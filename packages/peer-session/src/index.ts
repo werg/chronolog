@@ -113,7 +113,7 @@ export {
 } from './log-service-runtime.js'
 export { publicNames, type PublicName } from './public-name.js'
 export { restoreLog, type LogHistorySource } from './log-restore.js'
-export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
+export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery, type PlaceBelow } from './batch-config.js'
 export type { BatchAdopted, BatchAdoptStep, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchLimits, BatchPlace, BatchPlaceToGoOn, BatchRefused, BatchRow, BatchStarted } from '@chronolog/materializer/batch-program'
 export * from './log-programs.js'
 export * from './log-authority-view.js'

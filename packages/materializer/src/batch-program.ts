@@ -11,28 +11,31 @@
  *   lack too. All of that is thrown in one `MissingPartsError`. The next call first follows each of these ways to its end, and only then asks the program again.
  * - **What it took** is counted here: the program's instructions, its words and the bytes of its messages, all in instructions. A fact may take what its `bound` says, and at
  *   most `limits.maxGuard`. With less than enough it is refused, has taken all of that, and leaves no trace in the topics.
+ * - **Programs below it** (`#take`): the runner takes the fact down through `admit`, has all of them `run`, and comes up again through `settle`. What an `admit` wrote counts at once, but
+ *   the whole of it is given back if a node is missing later on, since then the call did nothing.
  * - **Whatever else the program does wrong** with a fact comes to the same refusal (`WORK_LIMIT`), and the log goes on. No mistake of a program stops a log.
  *
  * ## What was added
  * `add` and `offer` say what is to be put in and where, and the runner puts it in (`putIn`). In a topic that a fact only adds to this never fails: that a path leads to an amount
  * stands in its bytes, and nothing else ever stands there. So it can be done at any time after the fact counted, in any order.
  */
-import { bytesToHex, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes, principalIdSync, sha256Sync, type CborValue } from '@chronolog/canonical'
+import { bytesToHex, compareBytes, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes, principalIdSync, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
 import { WASM_INSTRUCTIONS_PER_FUEL, wasmFuel } from '@chronolog/kernel'
 import { verifyMLDSA65Sync } from '@chronolog/protocol'
 import { computeCasHash } from '@chronolog/records'
 import { stateParts, WitnessError, type NotShown, type PartsTree, type StateParts, type TreeWords, type WordEdits } from '@chronolog/state-tree'
+import { allows, apart, heldAt, nameAt, placeIn, rowBytes, withAsks } from './batch-below.js'
 import { batchCounters } from './batch-counters.js'
 import { BatchMachine, BatchMachines } from './batch-machine.js'
-import { ABOUT, adoptMessage, changesMessage, factMessages, MESSAGE_LIMITS, queryMessage, readJudge, startMessage, verdictMessage, type BatchAnswer, type FactMessages, type SaidOutcome } from './batch-messages.js'
+import { ABOUT, adoptMessage, changesMessage, factMessages, MESSAGE_LIMITS, partMessage, queryMessage, readJudge, startMessage, verdictMessage, type Admitted, type BatchAnswer, type BatchChange, type FactMessages, type FactParts, type SaidBelow, type SaidOutcome } from './batch-messages.js'
 import { Lacks, readPath, ROOT_PATH, tableOf, TopicMemory, TopicNow, type TreeSource, type WordPath } from './batch-state.js'
 import { Stopped } from './batch-stopped.js'
 import {
-  ASKED_MEMORY_BYTES, BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ASKED_ANSWER_BYTES, MAX_ADOPT_STEPS, MissingPartsError, PROGRAM_FAILED, WORK_LIMIT, WORK_LIMIT_STAGE,
-  type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchFact, type BatchHost, type BatchHow, type BatchKey, type BatchLimits, type BatchMerged, type BatchNode, type BatchOutcome,
-  type BatchPlaceToGoOn, type BatchProgram, type BatchRefused, type BatchResult, type BatchRun, type BatchStarted, type BatchState, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchVerdict,
+  ASKED_MEMORY_BYTES, MAX_BATCH_LAYERS, BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ASKED_ANSWER_BYTES, MAX_ADOPT_STEPS, MissingPartsError, PROGRAM_FAILED, WORK_LIMIT, WORK_LIMIT_STAGE,
+  type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchFact, type BatchFunction, type BatchHeld, type BatchHost, type BatchHow, type BatchKey, type BatchLimits, type BatchMerged, type BatchNode, type BatchOutcome,
+  type BatchPlaceToGoOn, type BatchProgram, type BatchRefused, type BatchResult, type BatchRun, type BatchStarted, type BatchState, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchVerdict, type GivenBelow,
 } from './batch-types.js'
-import { BATCH_WORDS, type WordHost } from './batch-words.js'
+import { BATCH_WORDS, PRICE, type WordHost } from './batch-words.js'
 import { compilePinnedWasm } from './pinned-wasm-compile.js'
 import { compilePinnedWasmAsync, PinnedWasmRejectedError, type PinnedWasm } from './pinned-wasm.js'
 import { HostFaultError, MissingContentNodesError } from './sandbox-errors.js'
@@ -40,6 +43,7 @@ import { assertWasmCompilable } from './wasm-compile-budget.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 
 export * from './batch-types.js'
+export { placeIn } from './batch-below.js'
 export { MissingContentNodesError } from './sandbox-errors.js'
 export { batchCounters, resetBatchCounters } from './batch-counters.js'
 export { MAX_BATCH_ANSWER_BYTES, MAX_BATCH_MESSAGE_BYTES } from './batch-messages.js'
@@ -67,10 +71,20 @@ class Shown extends Error {
 }
 
 /** What stands behind a fact. `declared`: the content its author declares. `signers`: its author and all whose signatures it holds, in hex. */
-interface Behind { readonly declared: readonly string[]; readonly signers: Pick<ReadonlySet<string>, 'has'> }
+interface Behind { readonly declared: Pick<readonly string[], 'includes'>; readonly signers: Pick<ReadonlySet<string>, 'has'> }
 const behind = (bound: BatchBound, fact: BatchFact): Behind => ({ declared: fact.content ?? [], signers: new Set([...bound.signers, ...fact.author === undefined ? [] : [fact.author]].map(bytesToHex)) })
-/** `asked`: about whose signatures the other module asked, in hex. */
-interface Verdict { readonly bytes: Uint8Array | null; readonly asked: ReadonlySet<string> }
+/** What the judge of a step of another log needed of the fact that shows it: whose keys, and which modules. */
+class Needed {
+  readonly signers = new Set<string>()
+  readonly modules = new Set<string>()
+  within({ signers, declared }: Behind): boolean { return [...this.signers].every(id => signers.has(id)) && [...this.modules].every(module => declared.includes(module)) }
+}
+interface Verdict { readonly bytes: Uint8Array | null; readonly needed: Needed }
+/**
+ * For a step of another log. What its own log decided follows from the step, and never from the fact `by` that shows it. That one only has to bring what is needed for it, or there is no verdict.
+ * `told`: the message says what the step's entry declared. `most`: what all of it may take here, in instructions. Beyond that there is no verdict.
+ */
+interface Elsewhere { readonly most: number; readonly by: Behind; readonly needed: Needed; readonly told: boolean; readonly as: CborValue | undefined }
 
 const unexpected = (answer: BatchAnswer): Stopped => new Stopped('message', answer.kind === 'fault' ? `it says ${answer.reason}` : `${answer.kind} is no answer here`)
 const sameRoot = (a: BatchState | null, b: PartsTree | null): boolean => a === null || b === null ? a === b : equalBytes(a.root, b.root)
@@ -120,7 +134,13 @@ class Asking implements WordHost {
 const NO_NAMES = (): number => { throw new Stopped('message', 'this call is about one topic') }
 
 /** One that a fact uses. `now` null: its state was not given, since the fact only adds to it. */
-interface Used { readonly number: number; readonly how: BatchHow; readonly now: TopicNow | null }
+interface Used {
+  readonly number: number
+  readonly how: BatchHow
+  readonly now: TopicNow | null
+  /** The topic has a program of its own: `write` gives only its row, which `settle` says how to change. */
+  readonly row?: true
+}
 interface Added { readonly used: Used; readonly path: WordPath; readonly value: Uint8Array }
 
 /** The words of one fact. */
@@ -131,7 +151,7 @@ class Deciding implements WordHost {
   readonly added: Added[] = []
   readonly tables: ReadonlySet<string>
   readonly leaving = null
-  constructor({ tables }: Tables, uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly asked?: Set<string>) {
+  constructor({ tables }: Tables, uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly elsewhere?: Elsewhere) {
     this.tables = tables
     this.#uses = uses
     this.#list = [...uses.values()]
@@ -148,21 +168,24 @@ class Deciding implements WordHost {
     return used
   }
   read(topic: number): TopicNow { return this.#used(topic, how => how !== 'add').now! }
-  write(topic: number): TopicNow { return this.#used(topic, how => how === 'write').now! }
+  #own(topic: number, may: (how: BatchHow) => boolean): Used {
+    const used = this.#used(topic, may)
+    if (used.row === true) throw new Stopped('message', 'it writes in a topic that has a program of its own')
+    return used
+  }
+  write(topic: number): TopicNow { return this.#own(topic, how => how === 'write').now! }
   add(topic: number, path: WordPath, value: Uint8Array): void {
-    const used = this.#used(topic, how => how !== 'read')
+    const used = this.#own(topic, how => how !== 'read')
     if (used.how === 'write') putIn(used.now!, path, value, true)
     else this.added.push({ used, path, value })
   }
   differ(): Uint8Array { throw new Stopped('message', 'there is nothing here to compare') }
   signed(by: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
     const id = bytesToHex(by)
-    this.asked?.add(id)
-    if (!this.behind.signers.has(id)) {
-      // Its own log knew whether that one signed: a guess here could convict somebody
-      if (this.asked !== undefined) throw new NoVerdict()
-      return false
-    }
+    if (!this.behind.signers.has(id)) return false
+    // Its own log knew whether that one signed: a guess here could convict somebody
+    this.elsewhere?.needed.signers.add(id)
+    if (this.elsewhere?.by.signers.has(id) === false) throw new NoVerdict()
     const key = this.host.key?.(by) ?? null
     if (key === null || !equalBytes(principalIdSync(key), by)) throw new HostFaultError(`batch program: the key of ${id} is not here`)
     return verifyMLDSA65Sync(key, message, signature)
@@ -305,7 +328,9 @@ class Open {
   readonly #nows = new Map<TopicNow, { readonly memory: TopicMemory; last: { tree: PartsTree | null; state: BatchState | null } }>()
   /** The nodes that it made. */
   readonly made = new Map<string, BatchNode>()
-  constructor(program: Memories, context: BatchContext, host: BatchHost) { this.#program = program; this.#context = context; this.#host = host }
+  readonly #below: readonly string[]
+  /** `below`: where topics have programs of their own. */
+  constructor(program: Memories, context: BatchContext, host: BatchHost, below: readonly string[]) { this.#program = program; this.#context = context; this.#host = host; this.#below = below }
 
   add(topic: BatchTopic): TopicNow {
     const memory = this.#program.take(topic, topic.keys === undefined ? undefined : this.#context.stateKey)
@@ -321,7 +346,7 @@ class Open {
     return this.#now(memory, state)
   }
   #now(memory: TopicMemory, state: BatchState | null): TopicNow {
-    const tree = state === null ? null : memory.tree(state), now = new TopicNow(memory.name, memory, tree, memory.wanted)
+    const tree = state === null ? null : memory.tree(state), now = new TopicNow(memory.name, memory, tree, this.#context.at !== undefined || placeIn(this.#below, memory.name) !== null, memory.wanted)
     this.#nows.set(now, { memory, last: { tree, state } })
     return now
   }
@@ -399,8 +424,52 @@ class Memories {
   forget(): void { for (const memory of [...this.#all.values()]) this.#drop(memory); this.#nodes = 0 }
 }
 
-/** What came of one fact, before it counts. */
-interface Decided { readonly said: SaidOutcome; readonly instructions: number; readonly added: readonly Added[] }
+/** What came of one fact. */
+interface Decided {
+  readonly outcome: BatchOutcome
+  readonly added: readonly Added[]
+  /** Why a program was stopped, if one was. */
+  readonly stopped?: Stopped['reason']
+  /** What the topmost program gave to each that it asked. */
+  readonly given: ReadonlyMap<string, GivenBelow>
+}
+/** One program with its part in a fact. */
+interface Part {
+  readonly program: Program
+  readonly context: Pick<BatchContext, 'config' | 'place'>
+  readonly fact: BatchFact
+  readonly behind: Behind
+  /** By the program's own names. */
+  readonly uses: ReadonlyMap<string, Used>
+  readonly asks: readonly BatchAsk[]
+  /** The instructions that it has left. */
+  left: number
+  /** Where it stands, for one below another, with the notice in force there and what the one above gave it. */
+  readonly under?: { readonly at: string; readonly ask: BatchAsk; readonly notice: number; readonly given: GivenBelow }
+  gave?: Admitted
+  said?: SaidOutcome
+  readonly parts: Part[]
+}
+/** How a fact is taken. */
+interface Taking {
+  readonly host: BatchHost
+  /** By their whole names. */
+  readonly used: ReadonlyMap<string, Used>
+  /** What the topmost may take at most, in instructions. */
+  readonly most: number
+  readonly judges: (behind: Behind) => Deciding['judge']
+  readonly behind: Behind
+  /** Whether what was written goes into a tree of its own at once. */
+  readonly now: boolean
+  /** Whether it is only to be found out what is missing. */
+  readonly ahead?: true
+  readonly elsewhere?: Elsewhere | undefined
+  /** Where only what a program below did is taken: what it was given, and its notice. */
+  readonly under?: { readonly given: GivenBelow; readonly notice: number } | undefined
+}
+const ACCEPTED = 'accepted'
+/** A no of the runner's own. */
+const ofRunner = (code: string): SaidOutcome => ({ code, stage: WORK_LIMIT_STAGE, answer: NOTHING })
 
 /** The trees lie in the memory of a module that all share, so nobody else frees them once a program is gone. */
 const gone = new FinalizationRegistry<Memories>(memories => { memories.forget() })
@@ -419,6 +488,7 @@ class Program implements BatchProgram {
     gone.register(this, this.#memories)
     const { answer } = this.#sure(() => this.#ask(ABOUT, READING, null))
     if (answer.kind !== 'about') throw new BatchProgramError(module, 'message', 'it does not say what it is')
+    if (!apart(answer.about.below)) throw new BatchProgramError(module, 'message', 'one place where it keeps programs lies in another')
     this.about = answer.about
     this.#tables = { tables: new Set(answer.about.amounts.map(name => tableOf(name).key)), leaving: null }
   }
@@ -440,7 +510,7 @@ class Program implements BatchProgram {
   }
   /** Run `call` with topics, which are given back whatever comes of it. */
   #on<T>(context: BatchContext, host: BatchHost, call: (open: Open) => T): T {
-    const open = new Open(this.#memories, context, host)
+    const open = new Open(this.#memories, context, host, this.about.below)
     let result: T
     try { result = call(open) } catch (error) {
       let out = error
@@ -463,11 +533,7 @@ class Program implements BatchProgram {
     const messages = this.#messagesFor(context)
     return facts.map(fact => {
       try {
-        batchCounters.bounds++
-        const { answer } = this.#ask(messages.bound(fact), READING, null)
-        if (answer.kind === 'fault' && answer.reason === 'config') throw new BatchFaultError('config')
-        if (answer.kind !== 'bound') throw unexpected(answer)
-        return answer.bound
+        return this.#boundOf(messages.bound(fact), undefined).bound
       } catch (error) {
         if (!(error instanceof Stopped)) throw error
         stopped?.(error.reason, error.detail)
@@ -476,26 +542,226 @@ class Program implements BatchProgram {
     })
   }
 
+  /** What it says of a fact as a program at `at`, and what calling it takes: an instance for this and for each of its functions, and this call itself. */
+  #needs(context: Pick<BatchContext, 'config' | 'place'>, fact: BatchBytes, at: string, most = Infinity): { readonly bound: BatchBound; readonly instructions: number } {
+    const instances = PRICE.instance * (1 + this.about.functions.length)
+    if (most < instances) throw new Stopped('work', 'it needs more than the ask gives it')
+    const { bound, instructions } = this.#boundOf(this.#messagesFor(context).bound(fact), at, Math.min(READING, most - instances))
+    return { bound, instructions: instructions + instances }
+  }
+  needs(context: Pick<BatchContext, 'config' | 'place'>, input: Uint8Array): Pick<BatchBound, 'fuel' | 'uses' | 'signers'> | null {
+    try {
+      const { bound: { fuel, uses, signers }, instructions } = this.#needs(context, { payload: input, seal: NOTHING }, '')
+      return { fuel: fuel + wasmFuel(instructions), uses, signers }
+    } catch (error) {
+      if (!(error instanceof Stopped)) throw error
+      return null
+    }
+  }
+  #boundOf(message: Uint8Array, at: string | undefined, most = READING): { readonly bound: BatchBound; readonly instructions: number } {
+    batchCounters.bounds++
+    const { answer, instructions } = this.#ask(message, most, null)
+    if (answer.kind === 'fault' && answer.reason === 'config') throw new BatchFaultError('config')
+    if (answer.kind !== 'bound') throw unexpected(answer)
+    const bound = withAsks(answer.bound, this.about.below, at)
+    if (bound.asks !== undefined && bound.fuel * WASM_INSTRUCTIONS_PER_FUEL > this.limits.maxGuard) throw new Stopped('work', 'all that it asks may take more than a fact can')
+    return { bound, instructions }
+  }
+
   // ---- facts ----
 
-  /** What `bound` lets a fact take, in instructions. */
-  #budget({ fuel }: BatchBound): number { return Math.min(fuel * WASM_INSTRUCTIONS_PER_FUEL, this.limits.maxGuard) }
+  /** What `bound` lets the program itself take for a fact, in instructions. */
+  #budget({ fuel, own }: BatchBound): number { return Math.min((own?.fuel ?? fuel) * WASM_INSTRUCTIONS_PER_FUEL, this.limits.maxGuard) }
 
   /**
-   * Asks the program about one fact. What it wrote stays apart, and is ready to count or to go. `now`: it is wanted in a tree of its own.
-   * Throws `Stopped` for what is refused as `WORK_LIMIT`.
+   * Takes one fact through the program and those that it asks below, and leaves the topics as they are after it: what counts is in them, and all else is gone. If something
+   * is missing it throws, and then the topics are as they were. With `ahead` they are so in any case.
    */
-  #decide(message: Uint8Array, most: number, words: Deciding, nows: Iterable<TopicNow | null>, now: boolean): Decided {
-    try {
-      const { answer, instructions } = this.#ask(message, most, words)
-      if (answer.kind !== 'judged') throw unexpected(answer)
+  #take(context: Pick<BatchContext, 'config' | 'place'>, fact: BatchFact, bound: BatchBound, { host, used, most, judges, behind, now, ahead, elsewhere, under: alone }: Taking): Decided {
+    const nows = [...used.values()].flatMap(u => u.now ?? []), marks = new Map<TopicNow, PartsTree | null>()
+    /** `kept` counts already, `open` if nobody says no. */
+    const kept: Added[] = [], open: Added[] = []
+    let spent = 0, stopped: Stopped | undefined, no: { readonly said: SaidOutcome; readonly at: string | undefined } | undefined
+    const refuse = (outcome: SaidOutcome, at: string | undefined): void => { no ??= { said: outcome, at } }
+    /** What a program does wrong is a no of its. Whether it did nothing wrong. */
+    const sure = (at: string | undefined, work: () => void): boolean => {
+      try { work(); return true } catch (error) {
+        // A config that a program below doesn't take is the fault of whoever gave it
+        const wrong = error instanceof BatchFaultError && error.reason === 'config' && at !== undefined ? new Stopped('message', error.message) : error
+        if (!(wrong instanceof Stopped)) throw error
+        stopped ??= wrong
+        refuse(ofRunner(WORK_LIMIT), at)
+        return false
+      }
+    }
+    const usesOf = (program: Program, uses: BatchBound['uses'], at: string | undefined): ReadonlyMap<string, Used> => new Map(uses.map(({ name, how }): [string, Used] => {
+      const { number, now } = used.get(nameAt(at, name))!
+      return [name, { number, how, now, ...(placeIn(program.about.below, name) === null ? {} : { row: true }) }]
+    }))
+    /** `run` with what it may take: `most`, or elsewhere what is left of all that a verdict may take. */
+    const working = <T extends { readonly instructions: number }>(most: number, run: (most: number) => T): T => {
+      const left = elsewhere === undefined ? most : Math.min(most, elsewhere.most - spent)
+      if (left < 0) throw new NoVerdict()
+      try {
+        const done = run(left)
+        spent += done.instructions
+        return done
+      } catch (error) {
+        if (error instanceof Stopped && error.reason === 'work') { spent += left; if (left < most) throw new NoVerdict() }
+        throw error
+      }
+    }
+    /** Calls one program, and takes what it wrote. */
+    const call = (part: Part, kind: BatchFunction, more: FactParts = {}): BatchAnswer => {
+      const { program, under } = part, words = new Deciding(program.#tables, part.uses, part.behind, host, judges(part.behind), elsewhere), given = under?.given ?? alone?.given
+      const { answer, instructions } = working(part.left, most => program.#ask(
+        part === root && kind === 'run' && given === undefined ? this.#messagesFor(context).run(fact, elsewhere?.as) : partMessage(kind, program.module, part.context, part.fact, { ...(given === undefined ? {} : { given }), ...more }, part === root ? elsewhere?.as : undefined),
+        most, words,
+      ))
+      part.left -= instructions
       for (const { used, path, value } of words.added) if (used.now !== null) putIn(used.now, path, value)
-      for (const topic of nows) topic?.prepare(now)
-      return { said: answer.outcome, instructions, added: words.added }
+      for (const { now: topic } of part.uses.values()) topic?.prepare(now)
+      open.push(...words.added)
+      return answer
+    }
+    const judged = (answer: BatchAnswer, at: string | undefined): SaidOutcome => {
+      if (answer.kind !== 'judged') throw unexpected(answer)
+      if (answer.outcome.code !== ACCEPTED) refuse(answer.outcome, at)
+      return answer.outcome
+    }
+
+    /** The program that `ask` is for, held to what the ask said. Null: it said no, or can't be asked. */
+    const enter = (above: Part, ask: BatchAsk, layer: number): Part | null => {
+      const at = nameAt(above.under?.at, ask.topic)
+      let part: Part | null = null
+      sure(at, () => {
+        const topic = used.get(at)!.now!, held = heldAt(topic, fact.atMs), { begins } = ask
+        if (begins !== undefined && !topic.empty) { refuse(ofRunner('program:begun'), at); return }
+        if (begins === undefined && (held === null || held.ended || held.program !== ask.program)) { refuse(ofRunner('program:other'), at); return }
+        if (layer >= MAX_BATCH_LAYERS) throw new Stopped('message', 'too many programs one below another')
+        const program = this.#declared(ask.program, behind, host, elsewhere), { config, notice } = begins ?? held!
+        if (program === null) { refuse(ofRunner('program:none'), at); return }
+        const theirs: BatchFact = { id: fact.id, atMs: fact.atMs, payload: ask.input, seal: NOTHING, ...(fact.author === undefined ? {} : { author: fact.author }) }
+        const below = { config, place: context.place }, { bound: says, instructions: calling } = working(ask.fuel * WASM_INSTRUCTIONS_PER_FUEL, most => program.#needs(below, theirs, at, most)), asks = says.asks ?? []
+        if (!allows(ask, says)) throw new Stopped('message', 'it would touch more than the ask says')
+        // It runs on what it says itself. So what comes of it doesn't depend on how much the ask gives it, if that is enough
+        if (ask.fuel < wasmFuel(calling) + says.fuel) throw new Stopped('work', 'it needs more than the ask gives it')
+        const { all, each } = above.gave ?? {}, mine = each?.get(ask.topic)
+        part = {
+          program, context: below, fact: theirs, asks, uses: usesOf(program, (says.own ?? says).uses, at), left: program.#budget(says), parts: [],
+          behind: { declared: behind.declared, signers: new Set([...says.signers, ...fact.author === undefined ? [] : [fact.author]].map(bytesToHex)) },
+          under: { at, ask, notice: Math.min(notice, above.under?.notice ?? Infinity), given: { ...(all === undefined ? {} : { all }), ...(mine === undefined ? {} : { each: mine }) } },
+        }
+        if (begins !== undefined) { topic.setRow(rowBytes({ program: ask.program, config, notice })); topic.prepare(now) }
+        above.parts.push(part)
+      })
+      return part
+    }
+    const admit = (part: Part): void => {
+      if (!part.program.about.functions.includes('admit')) return
+      const from = open.length, at = part.under?.at, topics = [...part.uses.values()].flatMap(({ how, now, row }) => now === null || how === 'read' || row === true ? [] : [now])
+      const well = sure(at, () => {
+        const answer = call(part, 'admit')
+        if (answer.kind === 'judged') {
+          if (answer.outcome.code === ACCEPTED) throw new Stopped('message', 'an admission that says neither no nor what it gives')
+          refuse(answer.outcome, at)
+          return
+        }
+        if (answer.kind !== 'admitted') throw unexpected(answer)
+        for (const topic of answer.admitted.each.keys()) if (!part.asks.some(ask => ask.topic === topic)) throw new Stopped('message', 'it gives something to a topic that it does not ask')
+        part.gave = answer.admitted
+      })
+      if (!well) { open.length = from; for (const topic of topics) topic.drop(); return }
+      // Nothing stays in a topic that hasn't begun
+      if (part.under?.ask.begins !== undefined) return
+      kept.push(...open.splice(from))
+      for (const topic of topics) {
+        if (!marks.has(topic)) marks.set(topic, topic.mark())
+        topic.commit()
+      }
+    }
+    /** What the program at `part` says of a topic below it. */
+    const change = (part: Part, change: BatchChange): void => {
+      const { topic } = change, use = part.uses.get(topic), at = nameAt(part.under?.at, topic), code = (what: string): void => { refuse(ofRunner(what), at) }
+      if (use?.how !== 'write' || use.row !== true) throw new Stopped('message', 'it changes which program a topic has without saying so')
+      const held = heldAt(use.now!, fact.atMs)
+      if (held === null || held.ended) { code('program:other'); return }
+      const { program, config, notice, next } = held, row = { program, config, notice }
+      let to: Parameters<typeof rowBytes>[0]
+      if ('stays' in change) to = row
+      else if ('notice' in change) {
+        if (change.notice < notice) { code('program:early'); return }
+        to = { ...row, notice: change.notice, ...(next === undefined ? {} : { next }) }
+      } else {
+        if (change.next.fromMs < fact.atMs + Math.min(notice, (part.under ?? alone)?.notice ?? Infinity)) { code('program:early'); return }
+        if (change.next.program !== undefined) {
+          const [was, then] = [program, change.next.program].map(module => this.#declared(module, behind, host, elsewhere))
+          if (was == null || then == null) { code('program:none'); return }
+          if (typeof then.#goesOn(was.module, was.about) !== 'string' || then.#goesOn(was.module, was.about) === 'converts') { code('program:follows'); return }
+        }
+        to = { ...row, next: change.next }
+      }
+      use.now!.setRow(rowBytes(to))
+      use.now!.prepare(now)
+    }
+
+    const root: Part = {
+      program: this, context, fact, behind, asks: bound.asks ?? [], uses: this.about.below.length === 0 ? used : usesOf(this, (bound.own ?? bound).uses, undefined), left: most, parts: [],
+    }
+    try {
+      const all: Part[] = []
+      for (let layer = [root], number = alone === undefined ? 1 : 2; layer.length > 0; number++) {
+        for (const part of layer) admit(part)
+        all.push(...layer)
+        if (no !== undefined) break
+        layer = layer.flatMap(part => part.asks.flatMap(ask => enter(part, ask, number) ?? []))
+      }
+      for (const part of all) {
+        if (no !== undefined) break
+        if (part.program.about.functions.includes('run')) sure(part.under?.at, () => {
+          part.said = judged(call(part, 'run'), part.under?.at)
+          if (part.said.changes !== undefined) throw new Stopped('message', 'only settle changes which program a topic has')
+        })
+      }
+      for (const part of all.reverse()) {
+        if (no !== undefined) break
+        if (part.program.about.functions.includes('settle')) sure(part.under?.at, () => {
+          const { said, gave } = part, below: SaidBelow[] = part.parts.map(({ under, said }) => ({ topic: under!.ask.topic, program: under!.ask.program, answer: said!.answer, ...(said!.up === undefined ? {} : { up: said!.up }) }))
+          part.said = judged(call(part, 'settle', {
+            ...(gave?.note === undefined ? {} : { note: gave.note }), ...(said === undefined ? {} : { ran: { answer: said.answer, ...(said.up === undefined ? {} : { up: said.up }) } }), below,
+          }), part.under?.at)
+          if (no === undefined) for (const c of part.said.changes ?? []) change(part, c)
+        })
+      }
+      // Where nobody else was asked there is no work of others to undo: what the program wrote counts, whatever it says
+      const counts = no === undefined || root.asks.length === 0 && alone === undefined && stopped === undefined
+      if (ahead === true) { for (const topic of nows) topic.drop(); for (const [topic, mark] of marks) topic.back(mark) } else {
+        for (const topic of nows) if (counts) topic.commit(); else topic.drop()
+        if (counts) kept.push(...open)
+      }
     } catch (error) {
-      if (error instanceof Lacks) for (const topic of nows) topic?.lacked()
+      if (error instanceof Lacks) for (const topic of nows) topic.lacked()
+      for (const topic of nows) topic.drop()
+      for (const [topic, mark] of marks) topic.back(mark)
       throw error
     }
+    const { code, stage, answer, lasts } = no?.said ?? root.said!, at = no?.at
+    return {
+      outcome: { code, stage, answer, fuel: stopped === undefined ? wasmFuel(spent) : bound.fuel, ...(at === undefined ? lasts === undefined ? {} : { lasts } : { at }) },
+      added: kept, ...(stopped === undefined ? {} : { stopped: stopped.reason }), given: new Map(root.parts.map(({ under }) => [under!.ask.topic, under!.given])),
+    }
+  }
+  /** A program that an entry declares. Null: it doesn't, or that content is none, on any device. */
+  #declared(module: string, { declared }: Behind, host: BatchHost, elsewhere: Elsewhere | undefined): Program | null {
+    if (elsewhere?.told === false) throw new NoVerdict()
+    if (!declared.includes(module)) return null
+    // Whoever has the fact that shows the step has only what that one declares
+    elsewhere?.needed.modules.add(module)
+    if (elsewhere?.by.declared.includes(module) === false) throw new NoVerdict()
+    if (host.program === undefined) throw new HostFaultError('batch program: no other module can be asked here')
+    const program = host.program(module)
+    if (program !== null && !(program instanceof Program)) throw new HostFaultError('batch program: another module of another host')
+    return program
   }
   #limited(bound: BatchBound | null): BatchOutcome { return { code: WORK_LIMIT, stage: WORK_LIMIT_STAGE, fuel: bound?.fuel ?? 0, answer: NOTHING } }
 
@@ -516,7 +782,7 @@ class Program implements BatchProgram {
   run(context: BatchContext, run: BatchRun, host: BatchHost): BatchResult {
     const { facts, bounds } = run
     if (facts.some((f, at) => f.atMs < (at === 0 ? run.sinceMs : facts[at - 1]!.atMs))) throw new BatchFaultError('time')
-    const { uses } = this.#plan(run), messages = this.#messagesFor(context)
+    const { uses } = this.#plan(run)
     return this.#on(context, host, open => {
       const nows = run.topics.map(topic => topic.state === 'unseen' ? null : open.add(topic))
       open.follow()
@@ -526,31 +792,23 @@ class Program implements BatchProgram {
         ...(run.each === true ? { each } : {}), ...(run.trace === undefined ? {} : { traces }),
       })
       const usedBy = (at: number): Map<string, Used> => new Map([...uses[at]!].map(([name, use]) => [name, { ...use, now: nows[use.number]! }]))
-      const decide = (at: number, used: ReadonlyMap<string, Used>, now: boolean): Decided => {
-        const fact = facts[at]!, bound = bounds[at]!, by = behind(bound, fact)
-        return this.#decide(messages.run(fact), this.#budget(bound), new Deciding(this.#tables, used, by, host, this.#judges(by, host)), [...used.values()].map(u => u.now), now)
+      const take = (at: number, used: ReadonlyMap<string, Used>, more: Pick<Taking, 'now' | 'ahead'>): Decided => {
+        const fact = facts[at]!, bound = bounds[at]!
+        return this.#take(context, fact, bound, { host, used, most: this.#budget(bound), judges: by => this.#judges(by, host), behind: behind(bound, fact), ...more })
       }
       const inTree = run.each === true || run.trace !== undefined
       const one = (at: number): void => {
         const used = usedBy(at), here = [...used.values()].flatMap(u => u.now ?? []), before = inTree ? here.map(now => now.tree()) : []
-        const { result: decided, trace } = traced(here, run.trace, run.neighbours === true, () => {
-          try {
-            const decided = decide(at, used, inTree)
-            for (const now of here) now.commit()
-            return decided
-          } catch (error) {
-            for (const now of here) now.drop()
-            if (error instanceof Stopped) return null
-            throw error
-          }
-        })
-        if (decided === null) batchCounters.workLimits++
+        const layer = run.traceAt === undefined ? null : bounds[at]!.asks?.find(ask => ask.topic === run.traceAt)
+        const shown = layer === null ? here : layer === undefined ? [] : [layer.topic, ...layer.uses.filter(u => u.name !== '').map(u => nameAt(layer.topic, u.name))].sort((a, b) => compareBytes(utf8(a), utf8(b))).map(name => used.get(name)!.now!)
+        const { result: { outcome, added, stopped, given }, trace } = traced(shown, run.trace, run.neighbours === true, () => take(at, used, { now: inTree }))
+        if (stopped !== undefined) batchCounters.workLimits++
         const changed = inTree ? [...used.values()].filter(({ how, now }) => now !== null && (how === 'write' || run.trace !== undefined && how === 'add') && now.tree() !== before[here.indexOf(now)]) : []
         const states = run.each === true ? changed.map(({ number, now }) => ({ topic: number, state: open.state(now!) })) : []
-        outcomes.push(decided === null ? this.#limited(bounds[at]!) : { ...decided.said, fuel: wasmFuel(decided.instructions) })
-        adds.push((decided?.added ?? []).map(({ used: { number }, path, value }) => ({ topic: number, add: concatBytes(path.bytes, value) })))
+        outcomes.push(outcome)
+        adds.push(added.map(({ used: { number }, path, value }) => ({ topic: number, add: concatBytes(path.bytes, value) })))
         each.push(states)
-        traces.push(trace)
+        traces.push(layer === null ? trace : layer === undefined || given?.has(layer.topic) !== true ? {} : { ...trace, topics: shown.map(now => now.name.slice(layer.topic.length + 1)), given: given.get(layer.topic)! })
       }
       /** What the facts from here on lack, as far as each comes. */
       const ahead = (from: number): Lacks[] => {
@@ -558,11 +816,10 @@ class Program implements BatchProgram {
         for (let at = from; at < Math.min(facts.length, from + MAX_AHEAD); at++) {
           if (bounds[at] === null) continue
           batchCounters.ahead++
-          const used = usedBy(at)
-          try { decide(at, used, false) } catch (error) {
+          try { take(at, usedBy(at), { now: false, ahead: true }) } catch (error) {
             if (error instanceof Lacks) all.push(error)
-            else if (!(error instanceof Stopped || error instanceof MissingContentNodesError)) throw error
-          } finally { for (const { now } of used.values()) now?.drop() }
+            else if (!(error instanceof MissingContentNodesError)) throw error
+          }
         }
         return all
       }
@@ -604,6 +861,7 @@ class Program implements BatchProgram {
     return this.#sure(() => this.#on(context, host, open => {
       const nows: TopicNow[] = [], numbers = new Map<string, number>()
       const { answer } = this.#ask(startMessage(this.module, context, genesis), ASKING + STARTING_FOR_BYTE * genesis.length, new Asking(this.#tables, nows, name => {
+        if (name === '' || placeIn(this.about.below, name) !== null) throw new Stopped('message', 'it begins a topic that is none of its own')
         let at = numbers.get(name)
         if (at === undefined) {
           numbers.set(name, at = nows.length)
@@ -628,8 +886,9 @@ class Program implements BatchProgram {
     return this.#sure(() => this.#on(context, host, open => {
       const nows = topics.map(topic => open.add(topic))
       open.follow()
-      const { answer } = this.#ask(queryMessage(this.module, context, name, ask), ASKING, new Asking(this.#tables, nows, name => {
-        const at = topics.findIndex(topic => topic.name === name)
+      const { answer } = this.#ask(queryMessage(this.module, context, name, ask), ASKING, new Asking(this.#tables, nows, own => {
+        if (own === '' && context.at === undefined) throw new Stopped('message', 'a name of a topic that is none')
+        const name = nameAt(context.at, own), at = topics.findIndex(topic => topic.name === name)
         if (at < 0) throw new BatchFaultError('topics', name)
         return at
       }))
@@ -640,11 +899,13 @@ class Program implements BatchProgram {
   }
 
   changes(context: BatchContext, from: BatchState | null, topic: BatchTopic, name: string, host: BatchHost, take: (part: BatchChanges) => void): void {
+    // By the program's own name
+    const own = context.at === undefined ? topic.name : topic.name.slice(context.at.length + 1)
     this.#sure(() => this.#on(context, host, open => {
       const words = new Asking(this.#tables, [open.add(topic), open.besides(from)], NO_NAMES)
       open.follow()
       for (let at: Uint8Array | undefined; ;) {
-        const { answer } = this.#ask(changesMessage(this.module, context, topic.name, name, at), ASKING, words)
+        const { answer } = this.#ask(changesMessage(this.module, context, own, name, at), ASKING, words)
         if (answer.kind === 'fault') throw new BatchFaultError(answer.reason)
         if (answer.kind !== 'rows') throw unexpected(answer)
         if (answer.part.rows.length + answer.part.emptied.length > 0) take(answer.part)
@@ -657,18 +918,34 @@ class Program implements BatchProgram {
 
   // ---- following another program ----
 
-  follows(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore, amounts: readonly string[]): 'same' | 'converts' | BatchRefused {
-    // Under another config of its own its states stay as they are: a config has rules, and never says how anything is written
-    const from: Pick<BatchAbout['adopts'][number], 'how' | 'moves'> | undefined = before.module === this.module ? { how: 'same', moves: [] } : this.#from(before)
-    if (from === undefined) return { refused: 'module' }
-    const { how, moves } = from
-    if (amounts.some(name => !this.about.amounts.includes(name) && !moves.includes(name))) return { refused: 'amounts' }
+  follows(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore, was: Pick<BatchAbout, 'amounts' | 'below'>): 'same' | 'converts' | BatchRefused {
+    const how = this.#goesOn(before.module, was)
+    if (typeof how !== 'string') return how
     // A config that it does not take would stop the log at the first fact
     return this.#orFailed(() => { this.bound(context, [{ payload: NOTHING, seal: NOTHING }]); return how })
   }
-  #from(before: BatchBefore): BatchAbout['adopts'][number] | undefined { return this.about.adopts.find(a => a.module === before.module) }
+  /** Whether it can take over the states of `module`, which says `was` of itself. */
+  #goesOn(module: string, was: Pick<BatchAbout, 'amounts' | 'below'>): 'same' | 'converts' | BatchRefused {
+    // Under another config of its own its states stay as they are: a config has rules, and never says how anything is written
+    const from: Pick<BatchAbout['adopts'][number], 'how' | 'moves'> | undefined = module === this.module ? { how: 'same', moves: [] } : this.#from({ module })
+    if (from === undefined) return { refused: 'module' }
+    if (was.amounts.some(name => !this.about.amounts.includes(name) && !from.moves.includes(name))) return { refused: 'amounts' }
+    // Else it could write in topics that have programs of their own
+    return was.below.every(place => this.about.below.includes(place)) ? from.how : { refused: 'below' }
+  }
+  held(topic: BatchTopic, atMs: number, host: BatchHost): BatchHeld | null {
+    const stateKey = topic.keys?.at(-1)?.number
+    return this.#sure(() => this.#on({ config: NOTHING, place: { log: NOTHING, domain: '', creator: NOTHING }, ...(stateKey === undefined ? {} : { stateKey }) }, host, open => {
+      const now = open.add(topic)
+      open.follow()
+      return heldAt(now, atMs)
+    }))
+  }
+  #from(before: Pick<BatchBefore, 'module'>): BatchAbout['adopts'][number] | undefined { return this.about.adopts.find(a => a.module === before.module) }
   adopt(context: BatchContext, before: BatchBefore, topic: BatchTopic, host: BatchHost, so?: BatchAdopted, trace?: BatchTraceKind): BatchAdopted | BatchRefused {
     if (so !== undefined && so.next === undefined) return so
+    // What stands there is not the program's own
+    if (placeIn(this.about.below, topic.name) !== null) return { state: topic.state, nodes: [] }
     return this.#orFailed(() => this.#on(context, host, open => {
       const now = open.add({ ...topic, state: so === undefined ? topic.state : so.state }), nows = [now, open.besides(topic.state)]
       open.follow()
@@ -707,22 +984,21 @@ class Program implements BatchProgram {
   /** What another module says of a step that `fact` shows. The same question has the same answer, so it is asked once; but only who names all signers it is about hears it. */
   #verdict(fact: Behind, host: BatchHost, module: string, message: Uint8Array): Uint8Array | null {
     const key = `${module}${bytesToHex(sha256Sync(message))}`
-    const heard = ({ bytes, asked }: Verdict): Uint8Array | null => [...asked].every(id => fact.signers.has(id)) ? bytes : null
+    const heard = ({ bytes, needed }: Verdict): Uint8Array | null => needed.within(fact) ? bytes : null
     const known = this.#verdicts.get(key)
     if (known !== undefined) return heard(known)
-    const judge = readJudge(module, message)
-    const asked = new Set<string>()
+    const judge = readJudge(module, message), needed = new Needed()
     let bytes: Uint8Array | null = null
     if (judge !== null) {
       if (host.program === undefined) throw new HostFaultError('batch program: no other module can be asked here')
       const other = host.program(module)
       if (other !== null && !(other instanceof Program)) throw new HostFaultError('batch program: another module of another host')
-      const verdict = other === null ? null : other.#judgeForOther(judge, judge.step, fact, host, Math.min(this.limits.judgeFuel * WASM_INSTRUCTIONS_PER_FUEL, this.limits.maxGuard), asked, judge.fact)
+      const verdict = other === null ? null : other.#judgeForOther(judge, judge.step, fact, host, Math.min(this.limits.judgeFuel * WASM_INSTRUCTIONS_PER_FUEL, this.limits.maxGuard), needed, judge.fact)
       bytes = verdict === null ? null : verdictMessage(verdict)
     }
     if (this.#verdicts.size >= MAX_VERDICTS) this.#verdicts.delete(this.#verdicts.keys().next().value!)
     // Of one that stopped for want of a name another fact may bring that
-    if ([...asked].every(id => fact.signers.has(id))) this.#verdicts.set(key, { bytes, asked })
+    if (needed.within(fact)) this.#verdicts.set(key, { bytes, needed })
     return bytes
   }
 
@@ -731,32 +1007,37 @@ class Program implements BatchProgram {
   }
   verdict(message: Uint8Array, host: BatchHost): Uint8Array | null {
     const judge = readJudge(this.module, message), most = Math.min(this.limits.judgeFuel * WASM_INSTRUCTIONS_PER_FUEL, this.limits.maxGuard)
-    const verdict = judge === null ? null : this.#judgeForOther(judge, judge.step, { declared: [], signers: { has: () => true } }, host, most, new Set(), judge.fact)
+    const verdict = judge === null ? null : this.#judgeForOther(judge, judge.step, { declared: { includes: () => true }, signers: { has: () => true } }, host, most, new Needed(), judge.fact)
     return verdict === null ? null : verdictMessage(verdict)
   }
   /** `most`: what the step may take here at most. Beyond it, or if the module breaks the interface, there is no verdict. */
-  #judgeForOther(context: Pick<BatchContext, 'config' | 'place'>, step: BatchStep | BatchAdoptStep, shown: Behind, host: BatchHost, most: number, asked: Set<string>, as: CborValue | undefined): BatchVerdict | null {
+  #judgeForOther(context: Pick<BatchContext, 'config' | 'place'>, step: BatchStep | BatchAdoptStep, by: Behind, host: BatchHost, most: number, needed: Needed, as: CborValue | undefined): BatchVerdict | null {
     try {
-      return this.#judge(context, step, host, { most, asked, behind: { declared: [], signers: shown.signers }, as })
+      return this.#judge(context, step, host, { most, by, needed, told: 'fact' in step && step.fact.content !== undefined, as })
     } catch (error) {
       if (error instanceof NoVerdict || error instanceof Stopped || error instanceof BatchFaultError || error instanceof BatchProgramError) return null
       throw error
     }
   }
+  /** What it says of a fact where it stands below another one. */
+  #boundBelow(context: Pick<BatchContext, 'config' | 'place'>, fact: BatchFact): BatchBound | null {
+    try { return this.#needs(context, fact, '').bound } catch (error) { if (error instanceof Stopped) return null; throw error }
+  }
   /** Null: it would take more than the other module's fact pays for. */
   #judge(
     context: Pick<BatchContext, 'config' | 'place'>, step: BatchStep | BatchAdoptStep, host: BatchHost,
-    other: { readonly most: number; readonly asked: Set<string>; readonly behind: Behind; readonly as: CborValue | undefined } | null,
+    other: Elsewhere | null,
   ): BatchVerdict | null {
     const { topics } = step, roots = topics.map(t => t.root), before = roots.map(root => root ?? null)
     let sources: readonly WitnessSource[] = []
     try {
       if ('before' in step) {
         if (topics.length !== 1) return { says: 'none' }
+        if (placeIn(this.about.below, topics[0]!.name) !== null) return { says: 'outcome', code: ACCEPTED, stage: 'adopt', fuel: 0, answer: NOTHING, roots: before }
         const last = step.so === undefined ? roots[0] : step.so.root, most = Math.min(ASKING, other?.most ?? ASKING), failed: BatchVerdict = { says: 'outcome', code: PROGRAM_FAILED, stage: WORK_LIMIT_STAGE, fuel: 0, answer: NOTHING, roots: before }
         // `now` is what the step began with, and 1 the topic before all of them
         sources = witnesses([last, roots[0]], step)
-        const nows = sources.map(source => new TopicNow(topics[0]!.name, source, source.tree))
+        const nows = sources.map(source => new TopicNow(topics[0]!.name, source, source.tree, false))
         try {
           const made = this.#adopt(context, step.before, topics[0]!.name, step.so, nows, most)
           if ('refused' in made) return { ...failed, code: made.refused }
@@ -766,28 +1047,33 @@ class Program implements BatchProgram {
           return most < ASKING ? null : failed
         } finally { for (const now of nows) now.end() }
       }
-      const { fact } = step, bound = this.bound(context, [fact])[0]!
-      if (topics.length !== (bound?.uses.length ?? 0) || topics.some((t, i) => t.name !== bound.uses[i]!.name)) return { says: 'none' }
+      const { fact, given } = step, bound = given === undefined ? this.bound(context, [fact])[0]! : this.#boundBelow(context, fact), numbers = new Map(topics.map((t, i) => [t.name, i]))
+      if (given === undefined ? topics.length !== (bound?.uses.length ?? 0) || topics.some((t, i) => t.name !== bound!.uses[i]!.name) : numbers.size !== topics.length || !numbers.has('') || bound?.uses.some(u => !numbers.has(u.name)) === true) return { says: 'none' }
       const limited: BatchVerdict = { says: 'outcome', ...this.#limited(bound), roots: before }
       if (bound === null) return limited
-      const budget = this.#budget(bound), most = Math.min(budget, other?.most ?? budget), who = other?.behind ?? behind(bound, fact)
+      const who = behind(bound, fact)
       sources = witnesses(roots, step)
-      const nows = sources.map((source, i) => new TopicNow(topics[i]!.name, source, source.tree))
-      const used = new Map(bound.uses.map(({ name, how }, number): [string, Used] => [name, { number, how, now: nows[number]! }]))
+      const nows = sources.map((source, i) => new TopicNow(topics[i]!.name, source, source.tree, given !== undefined || placeIn(this.about.below, topics[i]!.name) !== null))
+      const used = new Map(bound.uses.map(({ name, how }): [string, Used] => { const number = numbers.get(name)!; return [name, { number, how, now: nows[number]! }] }))
       try {
-        const words = new Deciding(this.#tables, used, who, host, other === null ? this.#judges(who, host) : { price: 0, verdict: null }, other?.asked)
-        const { said, instructions } = this.#decide(this.#messagesFor(context).run(fact, other?.as), most, words, nows, true)
-        for (const now of nows) now.commit()
-        return { says: 'outcome', ...said, fuel: wasmFuel(instructions), roots: nows.map(now => now.tree()?.root ?? null) }
-      } catch (error) {
-        if (!(error instanceof Stopped)) throw error
-        return error.reason === 'work' && most < budget ? null : limited
+        const held = given === undefined ? null : heldThere(nows[numbers.get('')!]!, fact.atMs)
+        // It has to have stood there, with this config
+        if (given !== undefined && (held === null || held.ended || held.program !== this.module || !equalBytes(held.config, context.config))) return { says: 'none' }
+        const { outcome } = this.#take(context, fact, bound, {
+          host, used, most: this.#budget(bound), judges: by => other === null ? this.#judges(by, host) : { price: 0, verdict: null }, behind: who, now: true, elsewhere: other ?? undefined, under: given === undefined ? undefined : { given, notice: held!.notice },
+        })
+        return { says: 'outcome', ...outcome, roots: nows.map(now => now.tree()?.root ?? null) }
       } finally { for (const now of nows) now.end() }
     } catch (error) {
       if (error instanceof Shown) return { says: error.says }
       throw error
     } finally { for (const source of sources) source.close() }
   }
+}
+
+/** Evidence that somebody else made may have a row that is none. */
+function heldThere(topic: TopicNow, atMs: number): BatchHeld | null {
+  try { return heldAt(topic, atMs) } catch (error) { if (error instanceof Stopped) return null; throw error }
 }
 
 /** Something added as `run` wrote it: the path, and behind it the value. */

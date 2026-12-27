@@ -186,20 +186,20 @@ export interface Ran extends BatchResult {
   readonly names: readonly string[]
   readonly bounds: readonly (BatchBound | null)[]
 }
-export type Options = Setting & Partial<Pick<BatchRun, 'sinceMs' | 'each' | 'trace' | 'neighbours'>> & {
+export type Options = Setting & Partial<Pick<BatchRun, 'sinceMs' | 'each' | 'trace' | 'traceAt' | 'neighbours'>> & {
   /** Do not give the topics that are only added to. */
   readonly unseen?: boolean
 }
 /** Run facts with the topics that they say they use. Nothing of it is kept in the store. */
 /** What whoever folds does for a batch: `bound`, and `run` with the topics it names. */
 export function calls(program: BatchProgram, world: World, facts: readonly BatchFact[], store: BatchHost, options: Options = PUBLIC): Pick<Ran, 'names' | 'bounds'> & { readonly result: BatchResult } {
-  const { sinceMs = 0, each, trace, neighbours, unseen, ...setting } = options
+  const { sinceMs = 0, each, trace, traceAt, neighbours, unseen, ...setting } = options
   const bounds = program.bound(setting, facts)
   const names = new Map<string, boolean>()
   for (const { name, how } of bounds.flatMap(b => b?.uses ?? [])) names.set(name, (names.get(name) ?? true) && how === 'add')
   const topics = [...names].map(([name, added]) => added && unseen === true ? { name, state: 'unseen' as const } : topicOf(setting, world, name))
   const call: BatchRun = {
-    topics, sinceMs, facts, bounds, ...(each === undefined ? {} : { each }), ...(trace === undefined ? {} : { trace }), ...(neighbours === undefined ? {} : { neighbours }),
+    topics, sinceMs, facts, bounds, ...(each === undefined ? {} : { each }), ...(trace === undefined ? {} : { trace }), ...(traceAt === undefined ? {} : { traceAt }), ...(neighbours === undefined ? {} : { neighbours }),
   }
   return { names: topics.map(t => t.name), bounds, result: program.run(setting, call, store) }
 }
@@ -263,3 +263,26 @@ export function random(seed: number): (below: number) => number {
 }
 
 export const load = (bytes: Uint8Array, limits: Partial<BatchLimits> = {}, module = MODULE): Promise<BatchProgram> => loadBatchProgram(module, bytes, { ...LIMITS, ...limits })
+
+// ---- programs below a program (rust/batch-fixture/src/below.rs) ----
+
+/** `wasm` with other bytes in the one place where `was` stands. */
+export function patched(wasm: Uint8Array, was: string, then: string): Uint8Array {
+  const out = wasm.slice(), at = find(out, was)
+  if (at < 0 || find(out, was, at + 1) >= 0) throw new Error(`${was} doesn't stand in one place`)
+  out.set(key(then), at)
+  return out
+}
+function find(bytes: Uint8Array, name: string, from = 0): number {
+  const want = key(name)
+  for (let at = from; at + want.length <= bytes.length; at++) if (want.every((b, i) => bytes[at + i] === b)) return at
+  return -1
+}
+/** The program that has others below it. */
+export const aboveOf = (wasm: Uint8Array): Uint8Array => patched(wasm, 'alone   ', 'above   ')
+/** Plain values as CBOR. What is undefined is left out. */
+export const cbor = (value: unknown): CborValue => value instanceof Uint8Array || value === null || typeof value !== 'object' ? (typeof value === 'number' ? BigInt(value) : value as CborValue)
+  : Array.isArray(value) ? value.map(cbor) : new Map(Object.entries(value).filter(([, v]) => v !== undefined).map(([name, v]) => [name, cbor(v)]))
+export interface Says { no?: string; trap?: string; looks?: [string, Uint8Array][]; changes?: Record<string, unknown>[]; quiet?: true }
+/** A fact for the program that has others below it. `own`: what it calls its own topic. */
+export const all = (own: string, says: Says, ...asks: CborValue[]): Uint8Array => encodeCanonicalCbor(['all', own, cbor(says), asks])

@@ -8,16 +8,24 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
-- **Wasm-native proofs of runs with files and with several programs are folded, too** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): such a run becomes one proof of 0.74 MB, whatever its length, and its check takes a fifth of a second.
-  A device takes it by the roots of its programs. It makes these itself for programs of up to 1 MB, once for each, and has those of larger ones from its list (`moduleRoots`).
-- **Breaking: Wasm-native proofs made with 0.11.0 aren't taken any more.** Make them again.
-
 ### On-log modules
 
 ## [0.11.0] - 2026-12-27
 
 ### Outer shell
 
+- **A batch program can have others below it** ([Programs below a program](docs/BATCH_PROGRAMS.md#programs-below-a-program)): a contract is a topic with a program and a state of its own. A fact goes down through `admit`,
+  all that it asks `run`, and it comes up again through `settle`; all of that counts together or not at all, but for what was admitted. Which program a topic has stands in its own state, where only the runner writes, and
+  another one, or the end, comes as it was announced and never sooner than the notice.
+  - A step in which programs below were asked can be judged as a whole, also for another log, or one program with those below it alone (`given` in the step, `traceAt` in a run).
+  - `LogSession.boundBelow` says what an ask of a program needs. `query` and `changes` take `at`, to ask a program that stands below. `changes` without it leaves out what isn't the bound program's own.
+  - An outcome has `at`, the topic whose program said no, if that is one below. It stands in the log's signed history and in what a session lists of an entry (`parts`).
+- **A verdict for another log no longer takes for good what the step's own log refused.** Where a program asked about a signature that its `bound` didn't name, its own log said that there is none. A judge elsewhere looked at it all the same if the asking fact named that signer,
+  and could come to another outcome than the log had signed.
+- **Breaking:** the empty text at the top of a topic is the runner's, and a program that asks for it fails. `BatchProgram.follows` takes what the program before says of itself (`amounts` and `below`) instead of `amounts`,
+  and `BatchAbout` has `functions` and `below`.
+- **Drafts: writes that are still open** ([DRAFTS.md](docs/DRAFTS.md)). `app.draft({ updates })` shows the others at once what somebody types, drags or draws; `amend` changes it, and it becomes one signed entry
+  when it ends, by itself or with `end()`. `app.drafts.query` and `list` are the state with everybody's drafts in it. The entry takes over what ran for its draft.
 - **A program that is started again is there at once, for everybody.** The first step of a resident process is [asked for without the time and the id](docs/WASI_PROCESSES.md#a-start-that-everybody-shares), so that
   equal starts are one run, on one device and between devices. A program that looks at either while it starts runs again with the real ones.
 - **Breaking: the steps of a process take `elapsedMs`**, the time since it started, for its monotonic clock and its waits. A step from a checkpoint without it
@@ -50,6 +58,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Folded proofs** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): a run of a program that uses only its arguments, input and output, or a translation, becomes one proof of 0.75 MB, whatever its length. A device checks it in the same memory and time as a small one.
 - **The checker takes slices of long jobs** by the root of the job's module (`slicesHold`).
 - **Breaking: Wasm-native proofs made with 0.10.0 aren't taken any more**, since the form changed. Make them again.
+- **Wasm-native proofs of runs with files and with several programs are folded, too** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): such a run becomes one proof of 0.74 MB, whatever its length, and its check takes a fifth of a second.
+  A device takes it by the roots of its programs. It makes these itself for programs of up to 1 MB, once for each, and has those of larger ones from its list (`moduleRoots`).
+- The programs that sealed proofs run (`BOUND_CODE_REF` and its like) and the check of a seat's hidden proof (`ZK_SHOWN_VERIFIER_REF`) have the same bytes in whatever folder they are built. Their refs are others than in 0.10.0.
 
 ### On-log modules
 
