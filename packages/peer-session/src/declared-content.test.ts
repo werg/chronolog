@@ -28,7 +28,7 @@ async function committee() {
   const ids = Array.from({ length: 4 }, () => createLogIdentity()), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
     creator: ids[0]!, finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
-    domains: [{ domain: 'pay', isDefaultDomain: true, privacy: { content: 'public' }, topics: ['pay'], finality: bftPolicy(ids.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 60_000, intervalMs: 0 }) }],
+    settings: { '/': { order: bftPolicy(ids.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 60_000, intervalMs: 0 }) } },
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })
   const apps: LogApplicationSession[] = [], members: CommitteeMember[] = [], stops: AbortController[] = []
@@ -37,7 +37,7 @@ async function committee() {
     onTestFinished(() => app.close())
     apps.push(app)
   }
-  await apps[0]!.session.bindTopic({ domain: 'pay', topic: 'pay', module: `cas:sha256-${await apps[0]!.cas.put(utf8(LIST), [], 'public')}` })
+  await apps[0]!.session.bindTopic({ topic: 'pay', module: `cas:sha256-${await apps[0]!.cas.put(utf8(LIST), [], 'public')}` })
   for (const app of apps) await app.caughtUp()
   const link = (a: LogApplicationSession, b: LogApplicationSession) => {
     const [left, right] = memoryFrameLanePair(), stop = new AbortController(), first = a.publicKeyHex < b.publicKeyHex
@@ -54,16 +54,16 @@ async function committee() {
   }
   for (const [i, a] of apps.entries()) for (const b of apps.slice(i + 1)) link(a, b)
   for (const app of apps) {
-    const member = await joinCommittee(app.session, { domain: 'pay', engine })
+    const member = await joinCommittee(app.session, { domain: '/', engine })
     onTestFinished(() => member.close())
     members.push(member)
   }
   const list = (app: LogApplicationSession) => app.query<string[] | null>('pay', null)
-  const settled = (app: LogApplicationSession, id: string) => app.session.sequenceCertificates('pay').some(c => c.batch.ids.includes(id))
+  const settled = (app: LogApplicationSession, id: string) => app.session.sequenceCertificates().some(c => c.batch.ids.includes(id))
   /** An entry by `by` that names `content`, given over links alone: a service would refuse it. */
   const naming = async (by: number, input: string, content: readonly string[], to = apps) => {
-    const entry = written(ids[by]!, { logId: genesis.logId, domain: 'pay', at: Date.now(), commands: [{ topic: 'pay', command: 'add', input }], content })
-    for (const app of to) await give(app.session, 'pay', [entry])
+    const entry = written(ids[by]!, { logId: genesis.logId, domain: '/', at: Date.now(), commands: [{ topic: 'pay', command: 'add', input }], content })
+    for (const app of to) await give(app.session, '/', [entry])
     return entry.said.id
   }
   return { ids, host, genesis, apps, members, stops, link, list, settled, naming }
@@ -79,7 +79,7 @@ describe('content that an entry declares', () => {
     for (const n of [1, 2, 3]) {
       await c.apps[n % 3]!.submit({ updates: [{ topic: 'pay', input: `good ${n}` }] })
       await vi.waitUntil(async () => (await c.list(a))?.includes(`good ${n}`) === true, { timeout: 40_000, interval: 50 })
-      await vi.waitUntil(() => a.session.finality('pay').finalCount >= n, { timeout: 40_000, interval: 50 })
+      await vi.waitUntil(() => a.session.finality().finalCount >= n, { timeout: 40_000, interval: 50 })
     }
     expect(c.apps.map(app => c.settled(app, id))).toEqual([false, false, false, false])
     keeps.mockRestore()
@@ -107,7 +107,7 @@ describe('content that an entry declares', () => {
     await vi.waitUntil(async () => (await c.list(away))?.includes('mine') === true, { timeout: 60_000, interval: 50 })
     // The three that are left are still a quorum
     await b.submit({ updates: [{ topic: 'pay', input: 'after' }] })
-    await vi.waitUntil(async () => (await c.list(away))?.includes('after') === true && away.session.finality('pay').finalCount >= 2, { timeout: 60_000, interval: 50 })
+    await vi.waitUntil(async () => (await c.list(away))?.includes('after') === true && away.session.finality().finalCount >= 2, { timeout: 60_000, interval: 50 })
   })
 })
 
@@ -116,15 +116,15 @@ describe('where votes decide', () => {
   function voted() {
     const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), policy = { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 } as const
     const { genesis, entries } = buildLogGenesis({
-      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: policy, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list', 'other'], finality: policy }],
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: policy, settings: { '/': { order: policy } },
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const a = new LogSession({
-      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [PROGRAM], initialBindings: [{ domain: 'notes', topic: 'list', programHash: PROGRAM.hash, initialState: [] }],
+      logId: genesis.logId, genesis, identity: owner, programs: [PROGRAM], initialBindings: [{ topic: 'list', programHash: PROGRAM.hash, initialState: [] }],
       modules: { cas, sandbox: {} as never }, now: () => clock.t,
     })
-    const from = (input: string, content: readonly string[]) => written(writer, { logId: genesis.logId, domain: 'notes', at: clock.t, commands: [{ topic: 'list', command: 'add', input }], content })
+    const from = (input: string, content: readonly string[]) => written(writer, { logId: genesis.logId, domain: '/', at: clock.t, commands: [{ topic: 'list', command: 'add', input }], content })
     /** Time passes, and `a` votes as often as it owes a vote. */
     const settle = async () => { for (let i = 0; i < 4; i++) { clock.t += 210; await a.publishVotes() } }
     return { clock, owner, genesis, entries, cas, a, from, settle }
@@ -135,16 +135,16 @@ describe('where votes decide', () => {
     await give(a, AUTHORITY_DOMAIN, entries)
     clock.t += 10
     const lost = from('lost', [nowhere]), late = from('late', [await new ContentAddressedStore({ store: new MemoryBytesStore() }).put(utf8('late'), [], 'public')])
-    await give(a, 'notes', [lost, from('plain', []), late, from('here', [await cas.put(utf8('here'), [], 'public')])])
+    await give(a, '/', [lost, from('plain', []), late, from('here', [await cas.put(utf8('here'), [], 'public')])])
     clock.t += 10
     await a.publishVotes()
-    const listed = new Set(a.votesOn('notes').flatMap(v => said(v).list.map(l => bytesToHex(l.copy))))
+    const listed = new Set(a.votesOn('/').flatMap(v => said(v).list.map(l => bytesToHex(l.copy))))
     expect([listed.size, listed.has(lost.said.id), listed.has(late.said.id)]).toEqual([2, false, false])
     // Nothing is due for them until their window passes
     expect(a.nextVoteDueAt()!).toBeGreaterThan(clock.t + 100)
     const came = new Promise<string>(resolve => { onTestFinished(a.onSequence((domain, why) => { if (why === 'content') resolve(domain) })) })
     await cas.put(utf8('late'), [], 'public')
-    expect(await came).toBe('notes')
+    expect(await came).toBe('/')
     expect(a.nextVoteDueAt()!).toBeLessThanOrEqual(clock.t + 1)
     await settle()
     expect(finalTexts(a).sort()).toEqual(['here', 'late', 'plain'])
@@ -156,11 +156,11 @@ describe('where votes decide', () => {
     await give(a, AUTHORITY_DOMAIN, entries)
     clock.t += 10
     const bind = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{
-      relation: 'bind', domain: 'notes', topics: ['other'], module: `cas:sha256-${'cd'.repeat(32)}`, exportName: 'default', imports: {}, builtins: {}, config: null, initialState: null,
+      relation: 'bind', topics: ['other'], module: `cas:sha256-${'cd'.repeat(32)}`, exportName: 'default', imports: {}, builtins: {}, config: null, initialState: null,
     }] })
     await give(a, AUTHORITY_DOMAIN, [bind])
     clock.t += 10
-    await give(a, 'notes', [from('one', [])])
+    await give(a, '/', [from('one', [])])
     await settle()
     expect(a.votesOn(AUTHORITY_DOMAIN).some(v => said(v).list.some(l => bytesToHex(l.copy) === bind.said.id))).toBe(false)
     expect(finalTexts(a)).toEqual(['one'])
@@ -173,7 +173,7 @@ describe('where nobody is reckoned to lie', () => {
   it('an entry counts once its content lies in one of the places of the log, however it came here; no vote loads it', async () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), now = () => clock.t
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now }), finality = { signers: { roles: ['owner'] }, quietMs: 60_000, intervalMs: 0 } as const
-    const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality }], initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
+    const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality, settings: { '/': { order: finality } }, initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
     const far = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const put = async (name: string) => {
       const leaf = await far.put(utf8(`leaf ${name}`), [], 'public'), root = await far.put(utf8(name), [leaf], 'public')
@@ -184,14 +184,14 @@ describe('where nobody is reckoned to lie', () => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
     onTestFinished(() => app.close())
     await app.sync()
-    const write = (root: string) => { clock.t += 10; return written(writer, { logId: genesis.logId, domain: 'notes', at: clock.t, commands: [{ topic: 'list', command: 'add', input: 'x' }], content: [root] }) }
-    const listed = (id: string) => app.session.votesOn('notes').some(v => said(v).list.some(l => bytesToHex(l.copy) === id))
+    const write = (root: string) => { clock.t += 10; return written(writer, { logId: genesis.logId, domain: '/', at: clock.t, commands: [{ topic: 'list', command: 'add', input: 'x' }], content: [root] }) }
+    const listed = (id: string) => app.session.votesOn('/').some(v => said(v).list.some(l => bytesToHex(l.copy) === id))
     const lists = async (id: string) => vi.waitFor(async () => { clock.t += 10; await app.session.publishVotes(); expect(listed(id)).toBe(true) }, { timeout: 5_000 })
     // From another device, and the service has not even seen the entry
     const early = await put('early'), late = await put('late')
     await early.give()
     const one = write(early.root), two = write(late.root)
-    await give(app.session, 'notes', [one, two])
+    await give(app.session, '/', [one, two])
     await lists(one.said.id)
     expect(listed(two.said.id)).toBe(false)
     await late.give()
@@ -199,7 +199,7 @@ describe('where nobody is reckoned to lie', () => {
     // The service gives this one: nobody has to ask whether it has the content
     const third = await put('third'), three = write(third.root)
     await third.give()
-    expect(await handIn(host, genesis.logId, { domain: 'notes', ...three })).toMatchObject({ ok: true })
+    expect(await handIn(host, genesis.logId, { domain: '/', ...three })).toMatchObject({ ok: true })
     asked.mockClear()
     await app.sync()
     await lists(three.said.id)

@@ -28,14 +28,14 @@ async function page({ sealed = false, device = false }: Options = {}) {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(service, {
     creator: owner, createdAtMs: clock.t, grants: [], finality: notaryPolicy(device ? owner.id : service.info().voterId, { quietMs: QUIET, intervalMs: INTERVAL }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'], ...(sealed ? { privacy: { content: { group } } } : {}) }], ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}),
+    settings: { '/': { ...(sealed ? { readers: { group } } : {}) } }, ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
   await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: guest.publicKeyHex, role: 'writer' })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(utf8(OFFER), [], 'public')
   await setup.publishContent([root])
-  await setup.bindTopic({ domain: 'app', topic: 't', module: `cas:sha256-${root}`, initialState: null })
+  await setup.bindTopic({ topic: 't', module: `cas:sha256-${root}`, initialState: null })
   await setup.close()
   clock.t += 100
   const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
@@ -119,7 +119,7 @@ describe('where the service votes', () => {
     p.service.askClosing = ask
     await p.wait(3 * DAY)
     await guest.sync()
-    await expect.poll(async () => { await p.settle(guest); return guest.session.finality('app').finalThroughMs }).toBeGreaterThanOrEqual(until + DAY)
+    await expect.poll(async () => { await p.settle(guest); return guest.session.finality().finalThroughMs }).toBeGreaterThanOrEqual(until + DAY)
   }, 60_000)
 
   it('a page without deadlines costs nothing', async () => {

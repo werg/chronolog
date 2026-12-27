@@ -47,7 +47,7 @@ describe('reading the machine at a past moment', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const alice = createLogIdentity()
     const bob = createLogIdentity()
-    const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'process'] }] })
+    const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice' })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'reader', accountId: 'bob' })
     type Policy = { readonly mode: 'execute' } | { readonly mode: 'claims-only'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
     const open = async (identity: typeof alice, policy: Policy, store = new MemoryBytesStore()) => {
@@ -66,8 +66,8 @@ describe('reading the machine at a past moment', () => {
     const module = await putPackageDag(writer.cas, {
       name: 'test/process', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': PROCESS }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'],
     }, 'public')
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
-    expect((await writer.session.bindTopic({ domain: 'os', topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
     await writer.sync()
 
     // The live view just after each write: what a replica that folded exactly up to it shows
@@ -134,7 +134,7 @@ describe('reading the machine at a past moment', () => {
     expect(before.at.pending).toEqual([])
     expect(before.stateRoot).toBe(moments[1]!.root)
     const step = await doubter.readViewAt({ factId: moments[2]!.id })
-    expect(step.at.pending).toEqual([{ domain: 'os', factId: moments[2]!.id, reason: expect.stringMatching(/^DERIVATION_AWAITING_ATTESTATION:/u) }])
+    expect(step.at.pending).toEqual([{ domain: '/', factId: moments[2]!.id, reason: expect.stringMatching(/^DERIVATION_AWAITING_ATTESTATION:/u) }])
     expect(step.at.final).toBe(false)
     expect(step.topic('process') ?? null).toEqual(moments[1]!.process)
     expect(names(await step.query('vfs', { query: 'readdir', arguments: { path: '/proj' } }))).toEqual(['/proj/a.txt', '/proj/b.txt'])
@@ -149,17 +149,17 @@ describe('reading the machine at a past moment', () => {
     const key = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'owner',
-      domains: [{ domain: 'pub', isDefaultDomain: true, topics: ['open'] }, { domain: 'team', privacy: { content: { group } }, isDefaultDomain: false, topics: ['notes'] }],
+      settings: { notes: { readers: { group } } },
       initialGroups: [groupEpoch(group, key)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()
     context.onTestFinished(() => sandbox.dispose())
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'pub', topic: 'open', module, initialState: null })).ok).toBe(true)
-    expect((await setup.bindTopic({ domain: 'team', topic: 'notes', module, initialState: null })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'open', module, initialState: null })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'notes', module, initialState: null })).ok).toBe(true)
     const open = async (identity: typeof owner) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       context.onTestFinished(() => app.close())
@@ -184,9 +184,9 @@ describe('reading the machine at a past moment', () => {
     const reader = await open(bob)
     expect(reader.topic('notes')).toEqual({ n: 2 })
 
-    await expect(reader.readViewAt({ factId: before })).rejects.toMatchObject({ code: 'TIME_TRAVEL_NO_ACCESS', access: 'then', domain: 'team' })
+    await expect(reader.readViewAt({ factId: before })).rejects.toMatchObject({ code: 'TIME_TRAVEL_NO_ACCESS', access: 'then', domain: 'notes' })
     const early = await reader.readViewAt({ factId: publicBefore })
-    expect(early.at.withheld).toEqual([{ domain: 'team', access: 'then' }])
+    expect(early.at.withheld).toEqual([{ domain: 'notes', access: 'then' }])
     expect(early.topics).not.toContain('notes')
     expect(early.topic('open')).toEqual({ n: 1 })
     const later = await reader.readViewAt({ factId: after })
@@ -198,8 +198,8 @@ describe('reading the machine at a past moment', () => {
     // Removed, Bob still holds the facts and keys, and reads none of the private domain's past
     await writer.removeDevice(bob.publicKeyHex)
     await reader.caughtUp()
-    await expect(reader.readViewAt({ factId: after })).rejects.toMatchObject({ code: 'TIME_TRAVEL_NO_ACCESS', access: 'now', domain: 'team' })
-    expect((await reader.readViewAt({ factId: publicBefore })).at.withheld).toEqual([{ domain: 'team', access: 'now' }])
+    await expect(reader.readViewAt({ factId: after })).rejects.toMatchObject({ code: 'TIME_TRAVEL_NO_ACCESS', access: 'now', domain: 'notes' })
+    expect((await reader.readViewAt({ factId: publicBefore })).at.withheld).toEqual([{ domain: 'notes', access: 'now' }])
   })
 
   it('starts a read of the past from a published checkpoint, and serves a checkpoint\'s own cut before this device\'s history', async context => {
@@ -210,15 +210,14 @@ describe('reading the machine at a past moment', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(notary.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }),
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()
     context.onTestFinished(() => sandbox.dispose())
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox }, now })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: null })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'counter', module, initialState: null })).ok).toBe(true)
     const open = async (options: { readonly store?: MemoryBytesStore; readonly identity?: typeof owner; readonly trust?: 'none' } = {}) => {
       const app = await LogApplicationSession.open({ genesis, identity: options.identity ?? createLogIdentity(), host, store: options.store ?? new MemoryBytesStore(), syncIntervalMs: 0, now, ...(options.trust ? { checkpoints: { trust: options.trust } } : {}) })
       context.onTestFinished(() => app.close())
@@ -240,9 +239,9 @@ describe('reading the machine at a past moment', () => {
       await settle()
     }
     await add(3)
-    const [first] = await writer.publishCheckpoint('app')
+    const [first] = await writer.publishCheckpoint('/')
     await add(2)
-    const [second] = await writer.publishCheckpoint('app')
+    const [second] = await writer.publishCheckpoint('/')
     await add(2)
     expect(second!.throughMs).toBeGreaterThan(first!.throughMs)
     const seen = async (app: LogApplicationSession, target: { readonly atMs: number } | { readonly factId: string }) => {
@@ -255,17 +254,17 @@ describe('reading the machine at a past moment', () => {
 
     // A device with the whole history starts at a checkpoint it kept, not at the genesis, and sees the same
     const replay = await open({ trust: 'none' })
-    expect(replay.session.checkpointBaseOf('app')).toBeUndefined()
+    expect(replay.session.checkpointBaseOf('/')).toBeUndefined()
     const sixth = await seen(replay, { factId: ids[5]! })
     expect(sixth).toMatchObject({ n: { n: 6 }, cost: { reused: 0, folded: 6 } })
-    expect(await replay.keepPastCheckpoints([second!])).toEqual({ kept: ['app'], refused: [] })
+    expect(await replay.keepPastCheckpoints([second!])).toEqual({ kept: ['/'], refused: [] })
     expect(await seen(replay, { factId: ids[5]! })).toEqual({ ...sixth, cost: { reused: 5, folded: 1 } })
 
     // A device that started from the newest checkpoint holds no history before it: it serves the
     // checkpoint's own cut, and an earlier published checkpoint's cut once it keeps that one
     const store = new MemoryBytesStore()
     const reader = await open({ store })
-    expect(reader.session.checkpointBaseOf('app')?.throughMs).toBe(second!.throughMs)
+    expect(reader.session.checkpointBaseOf('/')?.throughMs).toBe(second!.throughMs)
     expect(await seen(reader, { atMs: second!.throughMs })).toEqual({ ...atSecond, cost: { reused: 0, folded: 0 } })
     await expect(reader.readViewAt({ atMs: first!.throughMs })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
     await expect(reader.readViewAt({ atMs: second!.throughMs - 1 })).rejects.toMatchObject({ code: 'TIME_TRAVEL_BEFORE_HISTORY' })
@@ -275,15 +274,15 @@ describe('reading the machine at a past moment', () => {
     const remote = await connectLogApplication(clientPort)
     try {
       const forged = { ...first!, votes: second!.votes }
-      expect(await remote.keepPastCheckpoints([forged])).toEqual({ kept: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_STATE_INVALID' }] })
-      expect(await remote.keepPastCheckpoints([first!])).toEqual({ kept: ['app'], refused: [] })
+      expect(await remote.keepPastCheckpoints([forged])).toEqual({ kept: [], refused: [{ domain: '/', reason: 'CHECKPOINT_STATE_INVALID' }] })
+      expect(await remote.keepPastCheckpoints([first!])).toEqual({ kept: ['/'], refused: [] })
       const view = await remote.readViewAt({ atMs: first!.throughMs })
       try { expect({ n: view.topic('counter'), root: view.stateRoot, cost: view.cost }).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } }) } finally { view.release() }
     } finally { remote.close(); stop() }
     expect(await seen(reader, { atMs: first!.throughMs })).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } })
     await reader.close()
     const reopened = await open({ store })
-    expect(reopened.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([first!.throughMs])
+    expect(reopened.session.pastCheckpointsOf('/').map(c => c.throughMs)).toEqual([first!.throughMs])
     expect(await seen(reopened, { atMs: first!.throughMs })).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } })
 
     // A withdrawal after a checkpoint outdates it: the read folds from the genesis, without the fact

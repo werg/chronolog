@@ -6,8 +6,9 @@ import { bytesToHex, hexToBytes, type PrincipalId, sameStep } from '@chronolog/c
 import { MAX_OUT, readVoteRoot, voteParts, type RootVote, type VoteOut } from '@chronolog/kernel'
 import { personOf } from './authority-members.js'
 import type { AuthorityRoots } from './authority-roots.js'
-import { AUTHORITY_DOMAIN, type AuthorityAssertion, type AuthorityRegisters, type AuthoredEntry, deviceSubjectOf } from './datalog-authority.js'
+import { ASKED_ANEW_MS, AUTHORITY_DOMAIN, type AuthorityAssertion, type AuthorityRegisters, type AuthoredEntry, deviceSubjectOf } from './datalog-authority.js'
 import { type EntryLogs, votesDomain } from './entry-log.js'
+import { keysChanged } from './layered-map.js'
 import type { Approver } from './log-approver.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogPrincipalIdentity } from './log-session-identity.js'
@@ -16,6 +17,7 @@ import { signVote } from './own-votes.js'
 import { earlyGrounds } from './seat-news.js'
 import type { EarlyAuthority, SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
+import type { SignerList } from '@chronolog/authority/signers'
 import { rootsList, showEarly } from './signed-root.js'
 import type { VoteBook } from './vote-book.js'
 
@@ -38,6 +40,47 @@ export interface EarlyAccess {
   /** Something of now for the authority that changes nothing. */
   readonly refresh: () => Promise<boolean>
   readonly sendVotes: () => Promise<void>
+}
+
+/** A change of rights is signed for the logs that go by this one once nothing has followed it for so long, or after the second time at the latest. */
+const RIGHTS_GATHER_MS = 1_000, RIGHTS_LATEST_MS = 5_000, RIGHTS_AGAIN_MS = 60_000
+
+/** `LogSession.signRights`, where other logs go by this one. `final`: up to when the authority is; `since`: when this device first knew of a change that isn't signed. */
+export async function signRights({ view, book, roots, refresh, now: clock }: EarlyAccess, { final, waitMs, lists, since, signed: newest, sign }: {
+  readonly final: number
+  readonly waitMs: number
+  readonly lists: ReadonlyMap<string, SignerList>
+  readonly since: { ms: number | null }
+  readonly signed: () => Promise<SignedAuthority | null>
+  readonly sign: (root: { readonly through: number; readonly authority: number; readonly root: Uint8Array }) => Promise<unknown>
+}): Promise<number | null> {
+  const latest = view!.latest().registers
+  // A quiet log closes nothing, and what it signed would seem older each day
+  if (clock() >= latest.askedMs + ASKED_ANEW_MS + waitMs) {
+    await refresh()
+    return null
+  }
+  const now = view!.atTime(final).registers
+  const other = <V>(before: Map<string, V>, after: Map<string, V>): boolean => before !== after && [...keysChanged(before, after)].some(key => before.get(key) !== after.get(key))
+  // What isn't final yet is looked at again by itself, and less often the longer that takes: no sync may come when it is
+  const comes = (): number | null => {
+    if (now.askedMs === latest.askedMs && !other(now.seats, latest.seats) && !other(now.audiences, latest.audiences)) { since.ms = null; return null }
+    return waitMs + Math.min(RIGHTS_AGAIN_MS, Math.max(RIGHTS_GATHER_MS, clock() - (since.ms ??= clock())))
+  }
+  // Once it is final that others go by this log
+  if (now.askedMs === 0) return comes()
+  const signed = await newest(), { step } = now.signers
+  if (signed !== null && sameStep(signed.registers.signers.step, step) && !other(signed.registers.seats, now.seats) && !other(signed.registers.audiences, now.audiences) && now.askedMs <= signed.throughMs) return comes()
+  const at0 = clock(), left = Math.min(now.timeMs + RIGHTS_GATHER_MS, (since.ms ??= at0) + RIGHTS_LATEST_MS) + waitMs - at0
+  if (left > 0) return left
+  // Where it takes several, they sign the same state: the latest that one of them signed already
+  const theirs = Object.keys(lists.get(rootsList(lists, AUTHORITY_DOMAIN))!.signers).flatMap(by => [...book?.rootsBy(by) ?? []])
+    .filter(r => sameStep(r.under, step) && r.through === r.authority && r.through <= final && r.through >= now.timeMs)
+  const at = theirs.reduce((most, r) => Math.max(most, r.through), Number.NEGATIVE_INFINITY), through = Number.isFinite(at) ? at : final
+  await sign({ through, authority: through, root: hexToBytes(roots.rootOf(view!.atTime(through).registers)) })
+  // What comes next is gathered anew
+  since.ms = null
+  return comes()
 }
 
 /** So many keys' words are looked at. */

@@ -252,7 +252,7 @@ async function fixture(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+    creator: identity, creatorAccountId: 'owner',
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -285,7 +285,7 @@ async function fixture(context: TestContext) {
     })
   }
   expect((await app.session.bindTopic({
-    domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+    topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: Object.values(descriptors) } },
   })).ok).toBe(true)
   await app.sync()

@@ -93,31 +93,29 @@ describe('Layer 3 — reducer WASI derivations', () => {
         }, 'public')
         const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
         const owner = createLogIdentity()
-        const genesis = await createLog(host, { creator: owner, domains: [
-          { domain: 'os', isDefaultDomain: true, topics: ['process'] },
-        ] })
-        const warm = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+        const genesis = await createLog(host, { creator: owner })
+        const warm = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
           modules: { cas, sandbox, derive: { policy: { mode: 'execute' }, attest: false } },
         })
         await warm.bootFromHost()
-        expect((await warm.bindTopic({ domain: 'os', topic: 'process', module: module.ref, imports: {},
+        expect((await warm.bindTopic({ topic: 'process', module: module.ref, imports: {},
           config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
         await warm.syncWithHost()
         const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheEntries: 1 })
-        const cold = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+        const cold = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
           modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'execute' }, attest: false } },
         })
         await cold.bootFromHost()
         await cold.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
         expect(await coldCas.get(wasm.hash, 'public')).toBeNull()
-        const authored = await cold.authorCommand({ domain: 'os', topic: 'process', command: 'run',
+        const authored = await cold.authorCommand({ topic: 'process', command: 'run',
           input: { stdin: text }, attest: true,
         })
         expect(authored.provisionalOutcome?.status).toBe('accepted')
         await cold.syncWithHost()
-        expect(claimsAbout(cold, 'os', authored.factId)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
+        expect(claimsAbout(cold, '/', authored.factId)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
         await warm.syncWithHost()
-        expect(await cold.query('os', 'process', null)).toEqual(await warm.query('os', 'process', null))
+        expect(await cold.query('process', null)).toEqual(await warm.query('process', null))
         expect(cold.interruptedFolds.size).toBe(0)
         expect(warm.interruptedFolds.size).toBe(0)
       }), { numRuns: 6 })

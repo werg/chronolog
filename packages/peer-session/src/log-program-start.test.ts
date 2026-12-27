@@ -42,11 +42,11 @@ describe('programs started early', () => {
       const program = await appCode(cas, bound)
       const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity()
-      const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+      const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner' })
       const session = await LogApplicationSession.open({ genesis, identity: owner, host: service, store: new MemoryBytesStore(), cas, reducerHost: host, syncIntervalMs: 0 })
       try {
         const captures = count('vm.image.capture')
-        await session.bindTopic({ domain: 'app', topic: 'counter', module: program.module, imports: program.imports, initialState: { n: 0 } })
+        await session.bindTopic({ topic: 'counter', module: program.module, imports: program.imports, initialState: { n: 0 } })
         await session.sync()
         await (await session.submit({ updates: [{ topic: 'counter', command: 'add', input: { by: 2 } }] })).materialized()
         expect(session.topic('counter')).toEqual({ n: 2 })

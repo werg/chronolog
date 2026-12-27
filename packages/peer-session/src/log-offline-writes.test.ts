@@ -35,17 +35,17 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t,
     finality: signers === 'one' ? notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }) : { signers: { roles: ['owner', 'admin'] }, quorum: 2, quietMs: SLACK, intervalMs: 0 },
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['count'], ...(sealed ? { privacy: { content: { group: groupId }, authorTime: 'sealed' as const, author: 'pseudonym' as const } } : {}) }],
+    settings: { '/': { ...(sealed ? { readers: { group: groupId }, authorTime: 'sealed' as const } : {}) } },
     ...(sealed ? { initialGroups: [groupEpoch(groupId, key, [pseudonym.publicKey])] } : {}),
   })
   for (const admin of admins) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   if (sealed) setup.setGroupKey(groupId, key, pseudonym.seed)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'count', module, initialState: { n: 0 } })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'count', module, initialState: { n: 0 } })).ok).toBe(true)
   await setup.close()
 
   /** The service as `writer` meets it: the entries whose bodies it `dropped` behind a checkpoint through `cut`, `down` that it is out of reach, `deaf` that its answers to a write are lost and `mute` that no statement of the page's signers comes. */
@@ -66,11 +66,11 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
       if (name === 'submitEntries' && link.deaf) throw new Error('ANSWER_LOST')
       if (name === 'pullAfter') {
         const page = answer as { entries: StoredLogEntry[]; votes: unknown[] }
-        return { ...page, entries: drop(page.entries), ...(link.mute && args[1] === 'app' ? { votes: [] } : {}) }
+        return { ...page, entries: drop(page.entries), ...(link.mute && args[1] === '/' ? { votes: [] } : {}) }
       }
       if (name === 'boot') {
         const boot = answer as BootResponse
-        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { votes: { ...boot.votes, app: [] } } : {}) }
+        return { ...boot, deltaEntries: Object.fromEntries(Object.entries(boot.deltaEntries).map(([d, entries]) => [d, drop(entries)])), ...(link.mute ? { votes: { ...boot.votes, '/': [] } } : {}) }
       }
       return answer
     }
@@ -80,7 +80,7 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     if (typeof value !== 'function') return value
     return async (...args: unknown[]) => {
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
-      const entries = name === 'pullAfter' && args[1] !== AUTHORITY_DOMAIN ? (answer as { entries: StoredLogEntry[] }).entries : name === 'boot' ? (answer as BootResponse).deltaEntries['app'] ?? [] : []
+      const entries = name === 'pullAfter' && args[1] !== AUTHORITY_DOMAIN ? (answer as { entries: StoredLogEntry[] }).entries : name === 'boot' ? (answer as BootResponse).deltaEntries['/'] ?? [] : []
       for (const e of entries) read.add(e.id)
       return answer
     }
@@ -115,8 +115,8 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     const tick = () => { if (ticking) { clock.t++; setTimeout(tick, 5) } }
     tick()
     try {
-      const published = await owned.publishCheckpoint('app')
-      return published.length > 0 ? published : await owned.publishCheckpoint('app')
+      const published = await owned.publishCheckpoint('/')
+      return published.length > 0 ? published : await owned.publishCheckpoint('/')
     } finally { ticking = false }
   }
   return { host, pruning, quiet, link, read, owned, writer, open, settle, publish, clock, genesis }
@@ -143,7 +143,7 @@ describe('a base replaced under a device that wrote while it was away', () => {
       await p.settle()
       expect(await p.publish()).toHaveLength(1)
       let app = await p.open(p.writer, store, p.pruning)
-      const first = app.session.checkpointBaseOf('app')!.throughMs
+      const first = app.session.checkpointBaseOf('/')!.throughMs
       p.clock.t += 5
       await away(app, p)
       p.link.down = true
@@ -152,7 +152,7 @@ describe('a base replaced under a device that wrote while it was away', () => {
       for (let i = 0; i < missed; i++) await p.owned.write('count', 'add', { id: `after ${i}` })
       await p.settle()
       if (why === 'dropped') p.link.dropped = new Set(p.read)
-      p.link.cut = p.owned.session.finality('app').finalThroughMs!
+      p.link.cut = p.owned.session.finality().finalThroughMs!
       p.clock.t += 5
       await p.owned.write('count', 'add', { id: 'last' })
       await p.settle()
@@ -174,8 +174,8 @@ describe('a base replaced under a device that wrote while it was away', () => {
         await p.settle(app)
       }
       // Without the group's key there is no newer state to read
-      if (options.shut || options.stays) { expect(app.session.checkpointBaseOf('app')!.throughMs).toBe(first); return { p, app, store } }
-      expect(app.session.checkpointBaseOf('app')!.throughMs).toBeGreaterThan(first)
+      if (options.shut || options.stays) { expect(app.session.checkpointBaseOf('/')!.throughMs).toBe(first); return { p, app, store } }
+      expect(app.session.checkpointBaseOf('/')!.throughMs).toBeGreaterThan(first)
       expect([app.session.prunedBehind(), app.session.pendingCount]).toEqual([[], 0])
       return { p, app, store }
     }
@@ -206,11 +206,11 @@ describe('a base replaced under a device that wrote while it was away', () => {
       const ids: string[] = []
       const { p, app, store } = await scene(async (mine, page) => { goOffline(mine); ids.push((await mine.write('count', 'add', { id: 'dated' }, { authorTimeMs: page.clock.t - 2 })).id) })
       expect(await counted(p)).toEqual(others)
-      expect(app.session.refusalOf(ids[0]!)).toMatchObject({ domain: 'app', code: 'late' })
+      expect(app.session.refusalOf(ids[0]!)).toMatchObject({ domain: '/', code: 'late' })
       expect((await app.refusals()).map(r => [r.opId, r.code])).toEqual([[ids[0], 'late']])
       await app.close()
       const again = await p.open(p.writer, store, p.pruning)
-      expect(again.session.refusalOf(ids[0]!)).toMatchObject({ domain: 'app', code: 'late' })
+      expect(again.session.refusalOf(ids[0]!)).toMatchObject({ domain: '/', code: 'late' })
       expect((await again.refusals()).map(r => [r.opId, r.code])).toEqual([[ids[0], 'late']])
     }, 120_000)
 
@@ -243,7 +243,7 @@ describe('a base replaced under a device that wrote while it was away', () => {
       expect(await named(again)).toEqual(all)
       // With what was written and where, for the person to look and decide; until they have
       const listed = [...await again.refusals()].sort((x, y) => ids.indexOf(x.opId) - ids.indexOf(y.opId))
-      expect(listed.map(r => [r.domain, r.updates])).toEqual([0, 1].map(i => ['app', [{ topic: 'count', command: 'add', input: { id: `mine ${i}` } }]]))
+      expect(listed.map(r => [r.domain, r.updates])).toEqual([0, 1].map(i => ['/', [{ topic: 'count', command: 'add', input: { id: `mine ${i}` } }]]))
       for (const r of listed) await again.acknowledgeRefusal(r.operationId)
       expect(await again.refusals()).toEqual([])
       expect((await store.keys()).filter(k => ids.some(id => k.endsWith(`/q/${id}`)))).toHaveLength(2)
@@ -258,13 +258,13 @@ describe('history the service itself dropped', () => {
     for (let i = 0; i < 4; i++) await p.owned.write('count', 'add', { id: `before ${i}` })
     await p.settle()
     // Sealed author times never key reconciliation
-    const items = p.owned.session.exportNegentropyItems('app')
+    const items = p.owned.session.exportNegentropyItems('/')
     expect(items.length).toBeGreaterThanOrEqual(4)
     expect(items.every(item => item.timestamp === 0)).toBe(true)
     expect(await p.publish()).toHaveLength(1)
     const store = new MemoryBytesStore()
     let app = await p.open(p.writer, store)
-    const first = app.session.checkpointBaseOf('app')!.throughMs
+    const first = app.session.checkpointBaseOf('/')!.throughMs
     goOffline(app)
     p.clock.t += 5
     for (let i = 0; i < 3; i++) await app.write('count', 'add', { id: `mine ${i}` })
@@ -288,7 +288,7 @@ describe('history the service itself dropped', () => {
     expect(await p.publish()).toHaveLength(1)
     app = await p.open(p.writer, store)
     for (let i = 0; i < 3; i++) { await app.caughtUp(); await new Promise(resolve => setTimeout(resolve, 30)); await p.settle(app) }
-    expect(app.session.checkpointBaseOf('app')!.throughMs).toBeGreaterThan(first)
+    expect(app.session.checkpointBaseOf('/')!.throughMs).toBeGreaterThan(first)
     for (const on of [app, p.owned]) expect(await on.query('count', null)).toEqual({ n: 1_009, seen: { 'an hour on': 1, 'before 0': 1, 'before 1': 1, 'before 2': 1, 'before 3': 1, last: 1, 'mine 0': 1, 'mine 1': 1, 'mine 2': 1 } })
   }, 300_000)
 })
@@ -302,7 +302,7 @@ it('a write that came too late counts as pending until it is written again and s
     if (typeof value !== 'function') return value
     return async (...args: unknown[]) => {
       const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
-      return name === 'pullAfter' && args[1] === 'app' && !heard ? { ...answer as object, votes: [], nextVotes: (args[3] as { votesAfter?: string }).votesAfter ?? '' } : answer
+      return name === 'pullAfter' && args[1] === '/' && !heard ? { ...answer as object, votes: [], nextVotes: (args[3] as { votesAfter?: string }).votesAfter ?? '' } : answer
     }
   } })
   const app = await p.open(p.writer, new MemoryBytesStore(), late)
@@ -339,7 +339,7 @@ it('a device waiting for a decision goes on by itself, with its notices coming i
   await p.settle()
   expect(await p.publish()).toHaveLength(1)
   let app = await p.open(p.writer, store, p.pruning)
-  const first = app.session.checkpointBaseOf('app')!.throughMs
+  const first = app.session.checkpointBaseOf('/')!.throughMs
   goOffline(app)
   p.clock.t += 5
   const mine = await app.write('count', 'add', { id: 'mine' })
@@ -348,7 +348,7 @@ it('a device waiting for a decision goes on by itself, with its notices coming i
   await p.owned.write('count', 'add', { id: 'after' })
   await p.settle()
   p.link.dropped = new Set(p.read)
-  p.link.cut = p.owned.session.finality('app').finalThroughMs!
+  p.link.cut = p.owned.session.finality().finalThroughMs!
   p.clock.t += 5
   await p.owned.write('count', 'add', { id: 'last' })
   await p.settle()
@@ -358,10 +358,10 @@ it('a device waiting for a decision goes on by itself, with its notices coming i
   app = await p.open(p.writer, store, p.quiet, 20)
   await vi.waitFor(() => { expect(app.status.signalStream && app.session.settlingOwnWrites).toBe(true) }, 10_000)
   await new Promise(resolve => setTimeout(resolve, 200))
-  expect([app.session.prunedBehind(), app.session.checkpointBaseOf('app')!.throughMs]).toEqual([['app'], first])
+  expect([app.session.prunedBehind(), app.session.checkpointBaseOf('/')!.throughMs]).toEqual([['/'], first])
   p.clock.t += 61_000
   await vi.waitFor(() => { expect(app.session.prunedBehind()).toEqual([]) }, 10_000)
-  expect(app.session.checkpointBaseOf('app')!.throughMs).toBeGreaterThan(first)
+  expect(app.session.checkpointBaseOf('/')!.throughMs).toBeGreaterThan(first)
   await vi.waitFor(async () => { expect((await app.refusals()).map(r => [r.opId, r.code])).toEqual([[mine.id, 'undetermined']]) }, 10_000)
   expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })
 }, 60_000)
@@ -380,7 +380,7 @@ it('a device behind dropped history asks less and less, and takes the checkpoint
   await p.owned.write('count', 'add', { id: 'after' })
   await p.settle()
   p.link.dropped = new Set(p.read)
-  p.link.cut = p.owned.session.finality('app').finalThroughMs!
+  p.link.cut = p.owned.session.finality().finalThroughMs!
   p.clock.t += 5
   await p.owned.write('count', 'add', { id: 'last' })
   await p.settle()
@@ -401,10 +401,10 @@ it('a device behind dropped history asks less and less, and takes the checkpoint
   const opening = p.open(p.writer, store, metered, 2_000)
   await pass(5_000)
   app = await opening
-  expect(app.session.prunedBehind()).toEqual(['app'])
+  expect(app.session.prunedBehind()).toEqual(['/'])
   const from = p.clock.t
   await pass(3_600_000)
-  expect(app.session.prunedBehind()).toEqual(['app'])
+  expect(app.session.prunedBehind()).toEqual(['/'])
   expect(new Set(syncs.filter(t => t > from)).size).toBeLessThanOrEqual(75)
 
   // One comes. The device's write behind it stays open for a minute, then the device goes on
@@ -414,7 +414,7 @@ it('a device behind dropped history asks less and less, and takes the checkpoint
   for (let i = 0; app.session.ownWritesDueAt === null; i++) { expect(i).toBeLessThan(700); await pass(500) }
   const due = app.session.ownWritesDueAt
   await pass(due - p.clock.t - 1_000)
-  expect(app.session.prunedBehind()).toEqual(['app'])
+  expect(app.session.prunedBehind()).toEqual(['/'])
   await pass(3_000)
   expect(app.session.prunedBehind()).toEqual([])
   expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })

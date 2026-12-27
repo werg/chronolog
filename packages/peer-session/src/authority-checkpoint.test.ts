@@ -51,7 +51,6 @@ describe('authority checkpointing', () => {
     const genesis = await createLog(host, {
       creator: owner,
       finality: settlement,
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
     })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -59,14 +58,14 @@ describe('authority checkpointing', () => {
       logId: genesis.logId,
       identity: owner,
       host,
-      domains: genesis.domains,
+      genesis,
       modules: { cas: setupCas, sandbox: new QuickJsSandbox() },
       now,
     })
     await setup.bootFromHost()
     const modRef = `cas:sha256-${await setupCas.put(new TextEncoder().encode(COUNTER_SOURCE), [], 'public')}`
     await setup.publishContent([modRef.slice('cas:sha256-'.length)])
-    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module: modRef, initialState: { n: 0 } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'counter', module: modRef, initialState: { n: 0 } })).ok).toBe(true)
     await setup.close()
 
     const ownerApp = await LogApplicationSession.open({
@@ -142,7 +141,7 @@ describe('authority checkpointing', () => {
     const bundle = (await ownerApp.session.exportCheckpoint(AUTHORITY_DOMAIN))!, bytes = encodeCheckpointBundle(bundle), byAdmin = await saidBy(admin, bundle.base)
     await expect(offerSaid(host, bundle.base, byAdmin, admin, now())).rejects.toThrow('PATH_VOTE')
     const bare = () => {
-      const session = new LogSession({ logId: genesis.logId, identity: reader, host, domains: genesis.domains, now })
+      const session = new LogSession({ logId: genesis.logId, identity: reader, host, genesis, now })
       // A boot brings the signers' keys beside the root; here the bundle comes alone
       for (const { publicKey } of [owner, admin]) session.keys.add(publicKey)
       return session

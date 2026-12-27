@@ -55,10 +55,7 @@ const genesis = await createLog(host, {
   creator: alice,
   creatorAccountId: 'acct:alice',
   trustedIssuers: [host.identity.publicKeyHex],
-  domains: [
-    { domain: 'public', isDefaultDomain: true, topics: ['feed'] },
-    { domain: 'private', privacy: { content: { group: privateGroupId } }, topics: ['notes'] },
-  ],
+  settings: { notes: { readers: { group: privateGroupId } } },
   initialGroups: [groupEpoch(privateGroupId, epoch1Key)],
 })
 
@@ -98,16 +95,16 @@ const aliceSession = new LogSession({
   logId: genesis.logId,
   identity: alice,
   host,
-  domains: genesis.domains,
+  genesis,
   programs: [notesProgram],
   initialBindings: [
-    { domain: 'public', topic: 'feed', programHash: notesProgram.hash, initialState: [] },
-    { domain: 'private', topic: 'notes', programHash: notesProgram.hash, initialState: [] },
+    { topic: 'feed', programHash: notesProgram.hash, initialState: [] },
+    { topic: 'notes', programHash: notesProgram.hash, initialState: [] },
   ],
 })
 aliceSession.setGroupKey(privateGroupId, epoch1Key)
-await aliceSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'hello world' }, authorTimeMs: Date.now() })
-await aliceSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'classified-note' }, authorTimeMs: Date.now() })
+await aliceSession.authorCommand({ topic: 'feed', command: 'add', input: { text: 'hello world' }, authorTimeMs: Date.now() })
+await aliceSession.authorCommand({ topic: 'notes', command: 'add', input: { text: 'classified-note' }, authorTimeMs: Date.now() })
 await aliceSession.syncWithHost()
 
 // Bob self-admits with a fresh host attestation + pre-sealed lockbox
@@ -115,11 +112,11 @@ const bobFirstBoot = new LogSession({
   logId: genesis.logId,
   identity: bob,
   host,
-  domains: genesis.domains,
+  genesis,
   programs: [notesProgram],
   initialBindings: [
-    { domain: 'public', topic: 'feed', programHash: notesProgram.hash, initialState: [] },
-    { domain: 'private', topic: 'notes', programHash: notesProgram.hash, initialState: [] },
+    { topic: 'feed', programHash: notesProgram.hash, initialState: [] },
+    { topic: 'notes', programHash: notesProgram.hash, initialState: [] },
   ],
 })
 await bobFirstBoot.selfAdmit({
@@ -138,16 +135,16 @@ const bobReturning = new LogSession({
   logId: genesis.logId,
   identity: bob,
   host,
-  domains: genesis.domains,
+  genesis,
   programs: [notesProgram],
   initialBindings: [
-    { domain: 'public', topic: 'feed', programHash: notesProgram.hash, initialState: [] },
-    { domain: 'private', topic: 'notes', programHash: notesProgram.hash, initialState: [] },
+    { topic: 'feed', programHash: notesProgram.hash, initialState: [] },
+    { topic: 'notes', programHash: notesProgram.hash, initialState: [] },
   ],
 })
 const boot = await bobReturning.bootFromHost({ authenticated: true })
 assert.equal(boot.unwrappedLockboxCount, 1)
-const bobPrivateNotes = bobReturning.getEngine('private').getTopicState('notes') as { text: string }[]
+const bobPrivateNotes = bobReturning.getEngine('notes').getTopicState('notes') as { text: string }[]
 assert.deepEqual(bobPrivateNotes.map(n => n.text), ['classified-note'])
 
 // ---------------------------------------------------------------------------
@@ -165,7 +162,6 @@ const counter: FoldProgram = {
 const engine = new DomainFoldEngine({
   domain: 'app',
   label: 'public',
-  topics: ['counter'],
   costSchedule: DEFAULT_COST_SCHEDULE,
   logId: genesis.logId,
 })

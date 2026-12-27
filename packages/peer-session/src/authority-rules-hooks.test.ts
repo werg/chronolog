@@ -69,7 +69,7 @@ const answersTwo = hook('authorize', '(i32.const 2)')
 const spins = hook('authorize', '(loop $forever (br $forever)) (i32.const 1)')
 
 function setup() {
-  const genesis = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: T0, domains: [{ domain: 'notes', topics: ['list'], isDefaultDomain: true }] }).genesis
+  const genesis = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: T0 }).genesis
   const rules = authorityGenesisOf(genesis)
   const step = (regs: AuthorityRegisters, by: typeof owner, t: number, assertions: readonly AuthorityAssertion[]): AuthorityApplyResult =>
     applyAuthorityEntry(rules, regs, evaluationOf(rules, regs), createAuthorityEntry({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }).said, t)
@@ -217,9 +217,9 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
       let t = base
       const now = () => (t += 1)
       const host = new LogService({ identity: service, store: new MemoryBytesStore(), autoVote: false, now })
-      const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+      const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner' })
       const open = async (who: typeof owner) => {
-        const session = new LogSession({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() }, now })
+        const session = new LogSession({ logId: genesis.logId, identity: who, host, genesis, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() }, now })
         await session.bootFromHost({ checkpoints: false })
         return session
       }

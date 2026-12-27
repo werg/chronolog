@@ -24,7 +24,7 @@ async function page(privately = false) {
   const at: { host: Host } = { host: start() }, owner = createLogIdentity(), member = createLogIdentity()
   const genesis = await createLog(at.host, {
     creator: owner, createdAtMs: clock.t, initialAuthority: admitAs(member.id, 'writer'), ...(privately ? { initialGroups: [groupEpoch(GROUP, KEY)] } : {}),
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['a'], ...(privately ? { privacy: { content: { group: GROUP } } } : {}) }],
+    settings: { '/': { ...(privately ? { readers: { group: GROUP } } : {}) } },
   })
   const { logId } = genesis
   const open = async (who: LogPrincipalIdentity, own?: MemoryBytesStore) => {
@@ -35,7 +35,7 @@ async function page(privately = false) {
       calls.push({ method: new URL(request.url).pathname.split('/').at(-1)!, up: body.length, down: bytes.length, asked: body.length === 0 ? null : decodeLogValue(body), answer: decodeLogValue(bytes) })
       return response
     } })
-    const session = await LogSession.open({ logId, identity: who, host: api, genesis, domains: genesis.domains, now, ...(own === undefined ? {} : { store: own }) })
+    const session = await LogSession.open({ logId, identity: who, host: api, genesis, now, ...(own === undefined ? {} : { store: own }) })
     onTestFinished(() => session.close())
     if (privately) session.setGroupKey(GROUP, KEY)
     await session.bootFromHost(); await session.syncWithHost()
@@ -43,7 +43,7 @@ async function page(privately = false) {
   }
   const write = async (from: LogSession, text: string) => {
     clock.t += 10
-    const { factId } = await from.authorCommand({ domain: 'notes', topic: 'a', command: 'add', input: { text } })
+    const { factId } = await from.authorCommand({ topic: 'a', command: 'add', input: { text } })
     await from.syncWithHost()
     return factId
   }
@@ -68,7 +68,7 @@ describe.each([false, true])('whole keys (private: %s)', privately => {
       writer.calls.length = 0; reader.calls.length = 0
       const id = await p.write(writer.session, text)
       await reader.session.syncWithHost()
-      expect(reader.session.knownFact('notes', id)).toBeDefined()
+      expect(reader.session.knownFact('/', id)).toBeDefined()
       rounds.push({ up: about(writer.calls, 'submitEntries')[0]!.up, keys: [keysOf(writer.calls, 'asked'), theirs(keysOf(reader.calls, 'answer')), theirs(keysOf(writer.calls, 'answer'))] })
       expect(about(writer.calls, 'submitEntries')).toHaveLength(1)
       expect([...about(writer.calls, 'keys'), ...about(reader.calls, 'keys')]).toEqual([])
@@ -78,7 +78,7 @@ describe.each([false, true])('whole keys (private: %s)', privately => {
     expect(rounds[1]!.up).toBeLessThan(3_309 + 700)
     // Whoever comes later gets each key once, however much was written
     const late = await p.open(p.owner), came = keysOf(late.opening, 'answer')
-    expect(late.session.heldEntries('notes')).toHaveLength(3)
+    expect(late.session.heldEntries('/')).toHaveLength(3)
     expect(came).toContain(p.member.id)
     expect(new Set(came).size).toBe(came.length)
   })
@@ -98,14 +98,14 @@ describe.each([false, true])('whole keys (private: %s)', privately => {
     await p.write(writer.session, 'three')
     expect(about(writer.calls, 'submitEntries').map(c => keysIn(c.asked))).toEqual([[]])
     const reader = await p.open(p.owner)
-    expect(reader.session.knownFact('notes', id)).toBeDefined()
-    expect(reader.session.heldEntries('notes')).toHaveLength(3)
+    expect(reader.session.knownFact('/', id)).toBeDefined()
+    expect(reader.session.heldEntries('/')).toHaveLength(3)
   })
 
   it('are asked for by id where a reader lost a part of its storage', async () => {
     const p = await page(privately), writer = await p.open(p.member), own = new MemoryBytesStore()
     const ids = [await p.write(writer.session, 'one')], before = await p.open(p.owner, own)
-    expect(before.session.heldEntries('notes')).toHaveLength(1)
+    expect(before.session.heldEntries('/')).toHaveLength(1)
     await before.session.close()
     const lost = (await own.keys('')).filter(k => k.endsWith(`id/${p.member.id}`))
     expect(lost).toHaveLength(1)
@@ -113,7 +113,7 @@ describe.each([false, true])('whole keys (private: %s)', privately => {
     ids.push(await p.write(writer.session, 'two'))
     const again = await p.open(p.owner, own)
     await again.session.syncWithHost()
-    expect(ids.map(id => again.session.knownFact('notes', id) !== undefined)).toEqual([true, true])
+    expect(ids.map(id => again.session.knownFact('/', id) !== undefined)).toEqual([true, true])
     expect(again.session.keyOf(p.member.id)).toEqual(p.member.publicKey)
     expect((await own.keys('')).filter(k => k.endsWith(`id/${p.member.id}`))).toEqual(lost)
   })
@@ -123,45 +123,45 @@ describe('without a key', () => {
   it('a device of a log with no service takes nothing for wrong, and asks the others for it', async () => {
     const p = await page(), told: (readonly PrincipalId[])[] = []
     const alone = (who: LogPrincipalIdentity) => {
-      const session = new LogSession({ logId: p.logId, identity: who, genesis: p.genesis, domains: p.genesis.domains, now: p.now })
+      const session = new LogSession({ logId: p.logId, identity: who, genesis: p.genesis, now: p.now })
       onTestFinished(() => session.close())
       return session
     }
     const a = alone(p.member), b = alone(p.owner)
     b.askForKeys(ids => { told.push(ids) })
     p.clock.t += 10
-    const { factId } = await a.authorCommand({ domain: 'notes', topic: 'a', command: 'add', input: 1 }), { entry } = a.heldEntries('notes')![0]!
-    expect(await b.ingestPeerEntries('notes', [entry])).toMatchObject({ rejected: 0 })
+    const { factId } = await a.authorCommand({ topic: 'a', command: 'add', input: 1 }), { entry } = a.heldEntries('/')![0]!
+    expect(await b.ingestPeerEntries('/', [entry])).toMatchObject({ rejected: 0 })
     expect(told).toEqual([[p.member.id]])
     // It has it and doesn't read it: nothing that counts entries, and no vote, goes by it yet
-    expect(b.knownFact('notes', factId)).toBeUndefined()
+    expect(b.knownFact('/', factId)).toBeUndefined()
     // Somebody else's key, a key under another's id, and then theirs
     b.takeKeys([[KEY_SCHEME, createLogIdentity().publicKey]])
     await new Promise(resolve => setTimeout(resolve, 5))
-    expect(b.knownFact('notes', factId)).toBeUndefined()
+    expect(b.knownFact('/', factId)).toBeUndefined()
     b.takeKeys([[KEY_SCHEME, p.member.publicKey]])
-    await expect.poll(() => b.knownFact('notes', factId)).toBeDefined()
+    await expect.poll(() => b.knownFact('/', factId)).toBeDefined()
   })
 
   it('a voter names no entry whose signer it can\'t check, goes on with the others, and takes it up when the key comes', async () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity(), late = createLogIdentity(), known = createLogIdentity(), policy = { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 } as const
     const { genesis, entries } = buildLogGenesis({
-      creator: owner, createdAtMs: clock.t, finality: policy, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['a'], finality: policy }],
+      creator: owner, createdAtMs: clock.t, finality: policy, settings: { '/': { order: policy } },
       initialAuthority: [...admitAs(late.id, 'writer'), ...admitAs(known.id, 'writer')],
     })
-    const voter = new LogSession({ logId: genesis.logId, identity: owner, genesis, domains: genesis.domains, now: () => clock.t })
+    const voter = new LogSession({ logId: genesis.logId, identity: owner, genesis, now: () => clock.t })
     onTestFinished(() => voter.close())
     await give(voter, AUTHORITY_DOMAIN, entries)
     clock.t += 10
-    const by = (who: LogPrincipalIdentity) => written(who, { logId: genesis.logId, domain: 'notes', at: clock.t, commands: [{ topic: 'a', command: 'add', input: 1 }] })
-    const [mine, theirs] = [by(known), by(late)], listed = () => voter.votesOn('notes').flatMap(v => said(v).list.map(l => bytesToHex(l.copy))).sort()
-    await give(voter, 'notes', [mine])
-    expect(await voter.ingestPeerEntries('notes', [theirs.entry])).toMatchObject({ rejected: 0 })
+    const by = (who: LogPrincipalIdentity) => written(who, { logId: genesis.logId, domain: '/', at: clock.t, commands: [{ topic: 'a', command: 'add', input: 1 }] })
+    const [mine, theirs] = [by(known), by(late)], listed = () => voter.votesOn('/').flatMap(v => said(v).list.map(l => bytesToHex(l.copy))).sort()
+    await give(voter, '/', [mine])
+    expect(await voter.ingestPeerEntries('/', [theirs.entry])).toMatchObject({ rejected: 0 })
     clock.t += 10
     await voter.publishVotes()
     expect(listed()).toEqual([mine.said.id])
     voter.takeKeys([[KEY_SCHEME, late.publicKey]])
-    await expect.poll(() => voter.knownFact('notes', theirs.said.id)).toBeDefined()
+    await expect.poll(() => voter.knownFact('/', theirs.said.id)).toBeDefined()
     for (let i = 0; i < 4; i++) { clock.t += 60; await voter.publishVotes() }
     expect(listed()).toEqual([mine.said.id, theirs.said.id].sort())
   })
@@ -172,8 +172,8 @@ describe('without a key', () => {
     const seal = { group: GROUP, key: KEY }
     // By a member whose key is there, by one who never showed theirs, by somebody unknown: each badly signed, and each without a key
     const answers = await Promise.all([p.member, p.owner, nobody].map(async as => {
-      const { entry } = await sealed(written(as, { logId: p.logId, domain: 'notes', at: p.clock.t, commands: [{ topic: 'a', command: 'add', input: 1 }] }), stranger, seal)
-      return [await handIn(p.at.host.service, p.logId, { domain: 'notes', entry, keys: [] }), await handIn(p.at.host.service, p.logId, { domain: 'nowhere', entry, keys: [] })]
+      const { entry } = await sealed(written(as, { logId: p.logId, domain: '/', at: p.clock.t, commands: [{ topic: 'a', command: 'add', input: 1 }] }), stranger, seal)
+      return [await handIn(p.at.host.service, p.logId, { domain: '/', entry, keys: [] }), await handIn(p.at.host.service, p.logId, { domain: 'nowhere', entry, keys: [] })]
     }))
     expect(answers[0]).toMatchObject([{ ok: false, code: 'KEY_NEEDED' }, { ok: false }])
     expect(answers[1]).toEqual(answers[0])
@@ -188,10 +188,10 @@ it('of who signed inside a sealed entry the key lies under the seal: a reader as
   const policy = { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 } as const
   const { genesis, entries } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: policy, initialAuthority: admitAs(member.id, 'writer'), initialGroups: [groupEpoch(GROUP, KEY, [ours.publicKey, theirs.publicKey])],
-    domains: [{ domain: 'hidden', isDefaultDomain: true, topics: ['a'], finality: policy, privacy: { content: { group: GROUP }, authorTime: 'sealed', author: 'pseudonym' } }],
+    settings: { '/': { order: policy, readers: { group: GROUP }, authorTime: 'sealed' } },
   }), { logId } = genesis, store = new MemoryBytesStore()
   const open = async (keys = true, own?: MemoryBytesStore) => {
-    const session = await LogSession.open({ logId, identity: owner, genesis, domains: genesis.domains, now, ...(own === undefined ? {} : { store: own }) }), told: (readonly PrincipalId[])[] = []
+    const session = await LogSession.open({ logId, identity: owner, genesis, now, ...(own === undefined ? {} : { store: own }) }), told: (readonly PrincipalId[])[] = []
     onTestFinished(() => session.close())
     if (keys) session.setGroupKey(GROUP, KEY)
     session.askForKeys(ids => { told.push(ids) })
@@ -199,34 +199,34 @@ it('of who signed inside a sealed entry the key lies under the seal: a reader as
     return { session, told }
   }
   clock.t += 10
-  const own = written(member, { logId, domain: 'hidden', at: clock.t, commands: [{ topic: 'a', command: 'add', input: 1 }] }), seal = { group: GROUP, epoch: 1, key: KEY, hidden: theirs.seed }
+  const own = written(member, { logId, domain: '/', at: clock.t, commands: [{ topic: 'a', command: 'add', input: 1 }] }), seal = { group: GROUP, epoch: 1, key: KEY, hidden: theirs.seed }
   const [bare, whole] = [await sealed(own, member, { ...seal, inside: [] }), await sealed(own, member, seal)]
 
   // Without it the copy is none, for everybody alike, also for who knows the key: nobody waits for one that may not exist
   const without = await open()
   without.session.passKeys([[KEY_SCHEME, member.publicKey]])
-  expect(await give(without.session, 'hidden', [bare])).toMatchObject({ rejected: 1 })
-  expect([without.session.knownFact('hidden', own.said.id), without.told]).toEqual([undefined, []])
+  expect(await give(without.session, '/', [bare])).toMatchObject({ rejected: 1 })
+  expect([without.session.knownFact('/', own.said.id), without.told]).toEqual([undefined, []])
 
   const reader = await open(true, store)
-  expect(await give(reader.session, 'hidden', [whole])).toMatchObject({ rejected: 0 })
-  expect(reader.session.knownFact('hidden', own.said.id)).toBeDefined()
+  expect(await give(reader.session, '/', [whole])).toMatchObject({ rejected: 0 })
+  expect(reader.session.knownFact('/', own.said.id)).toBeDefined()
   expect(reader.told).toEqual([])
   // It can now show it to others, and knows it again after a restart
   expect(reader.session.keyOf(member.id)).toEqual(member.publicKey)
   await reader.session.close()
   const again = await open(true, store)
-  expect(again.session.knownFact('hidden', own.said.id)).toBeDefined()
+  expect(again.session.knownFact('/', own.said.id)).toBeDefined()
   expect([again.session.keyOf(member.id), again.told]).toEqual([member.publicKey, []])
 
   // Who has no key of the group sees nobody's name but the pseudonym's
   const carrier = await open(false)
-  await give(carrier.session, 'hidden', [whole])
+  await give(carrier.session, '/', [whole])
   expect([carrier.session.keyOf(member.id), carrier.told]).toEqual([null, []])
 
   // The key comes later: then the same
   carrier.session.setGroupKey(GROUP, KEY)
-  await expect.poll(() => carrier.session.knownFact('hidden', own.said.id)).toBeDefined()
+  await expect.poll(() => carrier.session.knownFact('/', own.said.id)).toBeDefined()
   expect([carrier.session.keyOf(member.id), carrier.told]).toEqual([member.publicKey, []])
 })
 
@@ -235,7 +235,7 @@ it('an entry takes under its seal the keys of all who signed in it, and no other
   const wholeOf = ({ publicKey }: LogPrincipalIdentity) => [KEY_SCHEME, publicKey] as const, inOrder = (...keys: readonly LogPrincipalIdentity[]) => keys.map(wholeOf).sort((a, b) => compareBytes(a[1], b[1]))
   const keyOf = keysBeside([author, along, signer, stranger].map(wholeOf)), seed = new Uint8Array(32).fill(3), idOf = ({ publicKey }: LogPrincipalIdentity) => principalIdSync(publicKey)
   const inner: EntryPart[] = [['request', 'a', null], ['do/0', 'a', 'add', 1], ['with', [idOf(along)]], ['signers', [idOf(signer)]]]
-  const head = { log: new Uint8Array(32).fill(1), domain: 'notes', by: idOf(author), at: 1 }
+  const head = { log: new Uint8Array(32).fill(1), domain: '/', by: idOf(author), at: 1 }
   const around: EntryPart[] = [entryPart({ head, seed, parts: inner, seal: { signatures: [] } })]
   const read = (parts: readonly EntryPart[], contents: Uint8Array) => readContents({ root: entryRoot(seed, parts), content: null }, contents)
   expect(read(inner, entryContents(seed, inner, keyOf))?.keys).toEqual(inOrder(along, signer))
@@ -255,13 +255,13 @@ it('the key of a pseudonym is stored like any other, and with nothing of the mem
   const owner = createLogIdentity(), member = createLogIdentity(), [ours, theirs] = [createPseudonym(), createPseudonym()]
   const genesis: DomainLogGenesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t, initialAuthority: admitAs(member.id, 'writer'), initialGroups: [groupEpoch(GROUP, KEY, [ours.publicKey])],
-    domains: [{ domain: 'open', isDefaultDomain: true, topics: ['b'], privacy: { content: { group: GROUP } } }, { domain: 'hidden', topics: ['a'], privacy: { content: { group: GROUP }, authorTime: 'sealed', author: 'pseudonym' } }],
+    settings: { '/': { readers: { group: GROUP } }, a: { readers: { group: GROUP }, authorTime: 'sealed' } },
   }), { logId } = genesis
   clock.t += 10
   await addGroupPseudonyms(host, logId, { admitter: owner, group: GROUP, epoch: epochKeyCommitment(KEY), pseudonyms: [theirs.publicKey] })
   const seal = { group: GROUP, key: KEY }, by = (domain: string, topic: string) => written(member, { logId, domain, at: clock.t += 10, commands: [{ topic, command: 'add', input: 1 }] })
-  expect(await handIn(host, logId, { domain: 'hidden', ...await sealed(by('hidden', 'a'), member, { ...seal, hidden: theirs.seed }) })).toMatchObject({ ok: true })
-  expect(await handIn(host, logId, { domain: 'open', ...await sealed(by('open', 'b'), member, seal) })).toMatchObject({ ok: true })
+  expect(await handIn(host, logId, { domain: 'a', ...await sealed(by('a', 'a'), member, { ...seal, hidden: theirs.seed }) })).toMatchObject({ ok: true })
+  expect(await handIn(host, logId, { domain: '/', ...await sealed(by('/', 'b'), member, seal) })).toMatchObject({ ok: true })
   // No row of the store has something of both. The pseudonyms are hashes in the authority's entries, beside nobody's name
   const id = (key: Uint8Array) => bytesToHex(key), found = { pseudonym: 0, member: 0, both: 0 }
   const names = (key: Uint8Array) => [id(key), principalIdHexSync(key)]

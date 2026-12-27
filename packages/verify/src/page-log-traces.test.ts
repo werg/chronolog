@@ -68,14 +68,14 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const names = new Map<string, string>([[a.id, 'a'], [b.id, 'b'], [c.id, 'c']])
     const group = bytesToHex(sha256Sync(utf8('traces:key-group')))
     const keys = new Map<number, Uint8Array>([[1, generateEpochKey()]])
-    const genesis = await createLog(host, { creator: a, domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
+    const genesis = await createLog(host, { creator: a, settings: { '/': { readers: { group } } },
       initialGroups: [groupEpoch(group, keys.get(1)!)], initialAuthority: admitAs(b.id, 'writer') })
     const seal = (epoch: number, to: readonly LogPrincipalIdentity[]) => Promise.all(to.map(m => sealGroupLockbox({
       logId: genesis.logId, group, epochKey: keys.get(epoch)!, recipientHex: m.id, recipientWrapPublicKey: m.wrapPublicKey,
     })))
 
     const peer = (id: string, identity: LogPrincipalIdentity) => cluster.addPeer({ id, identity, host, genesis, programs: [NOTES],
-      initialBindings: [{ domain: 'team', topic: 'notes', programHash: NOTES.hash, initialState: [] }] })
+      initialBindings: [{ topic: 'notes', programHash: NOTES.hash, initialState: [] }] })
     const [pa, pb, pc] = [await peer('a', a), await peer('b', b), await peer('c', c)]
     pa.session.setGroupKey(group, keys.get(1)!)
     await pa.session.syncWithHost()
@@ -99,8 +99,8 @@ describe('live page-log traces against the TLA+ specifications', () => {
       const firstHeld = (m: LogPrincipalIdentity) => [0, 1, 2, 3].find(e => holds(m, e))
       const removedAt = (m: LogPrincipalIdentity) => !everActive.has(m.id) || active.includes(m) ? 0
         : [0, 1, 2, 3].find(e => e <= current && !holds(m, e)) ?? 0
-      const entries = (await cluster.factsOf('b')).find(d => d.domain === 'team')?.entries ?? []
-      const notes = (pa.session.getEngine('team').getTopicState('notes') ?? []) as string[]
+      const entries = (await cluster.factsOf('b')).find(d => d.domain === '/')?.entries ?? []
+      const notes = (pa.session.getEngine().getTopicState('notes') ?? []) as string[]
       return {
         activeMembers: { $tlaSet: active.map(m => names.get(m.id)!).sort() },
         removedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.id)!, removedAt(m)])),
@@ -116,7 +116,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     // b goes offline and writes under epoch 1
     pb.session.setOnline(false)
     cluster.advanceTime(100)
-    await pb.session.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'offline-b' }, authorTimeMs: cluster.virtualTimeMs })
+    await pb.session.authorCommand({ topic: 'notes', command: 'add', input: { text: 'offline-b' }, authorTimeMs: cluster.virtualTimeMs })
     trace.record('AuthorOfflineOp', { member: 'b' }, await project())
 
     // c is admitted with a lockbox for every epoch held so far (as #deliverKeys seals them)
@@ -138,7 +138,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
 
     // The removed member gets no epoch-2 key and its write is refused
     cluster.advanceTime(100)
-    await pc.session.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'removed-c' }, authorTimeMs: cluster.virtualTimeMs })
+    await pc.session.authorCommand({ topic: 'notes', command: 'add', input: { text: 'removed-c' }, authorTimeMs: cluster.virtualTimeMs })
     const refused = await pc.session.syncWithHost()
     expect(refused.rejected.some(r => r.code === 'MEMBER_REMOVED_NO_KEY')).toBe(true)
     expect(keyNo(pc.session, group, 2)).toBeNull()
@@ -153,7 +153,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     trace.record('RewrapAndApplyOfflineOp', { member: 'b' }, final)
     expect(final.offlineApplied).toBe(1)
     expect(final.offlineOpEpoch).toBe(1)
-    expect((pa.session.getEngine('team').getTopicState('notes') as string[]).includes('removed-c')).toBe(false)
+    expect((pa.session.getEngine().getTopicState('notes') as string[]).includes('removed-c')).toBe(false)
 
     const options = {
       specModuleName: 'KeyGroupsAndRewrap', specSource: await spec('KeyGroupsAndRewrap'),
@@ -176,14 +176,13 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const service = createLogIdentity()
     const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity(), writer = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }) })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: { n: ((s && s.n) || 0) + 1 } } }, query(s) { return s } }'), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
     const settle = async (...apps: readonly LogApplicationSession[]) => {
       for (const app of apps) await app.sync()
       await host.vote()
@@ -203,10 +202,10 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const frontierOf = (throughMs: number) => frontiers.get(throughMs) ?? (frontiers.set(throughMs, frontiers.size + 1), frontiers.size)
     /** A device's state for the domain, from its session: checkpoint base, the facts it holds, the roots it refused. */
     const project = async (app: LogApplicationSession, signed: boolean): Promise<State> => {
-      const cut = app.session.checkpointBaseOf('app')
-      const latest = await host.getLatestCheckpoint(genesis.logId, 'app')
-      const held = app.session.exportNegentropyItems('app').length >= WRITES
-      const refused = app.checkpointNotes.get('app') === 'CHECKPOINT_STATE_INVALID' && latest !== null
+      const cut = app.session.checkpointBaseOf('/')
+      const latest = await host.getLatestCheckpoint(genesis.logId, '/')
+      const held = app.session.exportNegentropyItems('/').length >= WRITES
+      const refused = app.checkpointNotes.get('/') === 'CHECKPOINT_STATE_INVALID' && latest !== null
       const replayed = cut === undefined && held && (await app.query<{ n: number }>('counter', null)).n === WRITES
       return {
         ...base,
@@ -229,19 +228,19 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const ownerApp = await open(owner)
     for (let i = 0; i < WRITES; i++) await ownerApp.write('counter', 'inc', { i })
     await settle(ownerApp)
-    const bundle = (await ownerApp.session.exportCheckpoint('app'))!
+    const bundle = (await ownerApp.session.exportCheckpoint('/'))!
     frontierOf(bundle.base.throughMs)
     const ownerTrace = new DstCluster(1).createTrace('SnapshotTrust/owner', base)
     // The writes and the fold happen in one session: recorded as DeliverFacts then Recompute
     ownerTrace.record('DeliverFacts', {}, { ...base, factsHeld: true })
     const folded = await project(ownerApp, false)
     ownerTrace.record('Recompute', {}, folded)
-    await expect(host.publishCheckpoint(genesis.logId, await rootSaidBy(writer, host.address, { logId: genesis.logId, domain: 'app', throughMs: bundle.base.throughMs, root: bundle.base.stateRoot, now: now() }))).rejects.toThrow(/CHECKPOINT_UNAUTHORIZED/u)
+    await expect(host.publishCheckpoint(genesis.logId, await rootSaidBy(writer, host.address, { logId: genesis.logId, domain: '/', throughMs: bundle.base.throughMs, root: bundle.base.stateRoot, now: now() }))).rejects.toThrow(/CHECKPOINT_UNAUTHORIZED/u)
     const ref = await ownerApp.content.put(encodeCheckpointBundle(bundle), { visibility: 'public' })
     await ownerApp.session.publishContent([(ref as { hash: string }).hash])
-    await ownerApp.session.publishState('app', bundle.base.state!.hash)
+    await ownerApp.session.publishState('/', bundle.base.state!.hash)
     await ownerApp.session.publishCheckpoint(bundle, { roots: [(ref as { hash: string }).hash], refs: [ref] })
-    const latest = await host.getLatestCheckpoint(genesis.logId, 'app')
+    const latest = await host.getLatestCheckpoint(genesis.logId, '/')
     expect(sealerOf(latest)).toBe('s1')
     ownerTrace.record('SignCheckpoint', {}, await project(ownerApp, true))
     expect(folded.adoptedKind).toBe('replayed')
@@ -263,7 +262,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const victimTrace = new DstCluster(3).createTrace('SnapshotTrust/victim', await project(victim, false))
     await victim.caughtUp()
     const after = await project(victim, false)
-    expect(victim.session.checkpointBaseOf('app')).toBeUndefined()
+    expect(victim.session.checkpointBaseOf('/')).toBeUndefined()
     expect(after).toMatchObject({ adoptedKind: 'replayed', factsHeld: true, rejectedMem: { $tlaSet: [['s1', 1]] } })
     // Catching up refuses the root, takes the facts and folds them: recorded in the order the spec names
     victimTrace.record('RefuseCheckpoint', { sealer: 's1' }, { ...base, rejectedMem: after.rejectedMem! })
@@ -302,23 +301,22 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const now = () => ms
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const identity = createLogIdentity()
-    const { logId, domains } = await createLog(host, { creator: identity, creatorAccountId: 'writer', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-      domains: [{ domain: 'd', isDefaultDomain: true, topics: ['calc'] }] })
+    const genesis = await createLog(host, { creator: identity, creatorAccountId: 'writer', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }) }), { logId } = genesis
     // The writer's device answers the derivation dishonestly (99 where execution gives 1)
     const run = writerBox.invoke.bind(writerBox)
     vi.spyOn(writerBox, 'invoke').mockImplementation(async input => input.method === 'derive' ? { ok: true, value: { output: 99, reads: {} } } : run(input))
-    const author = new LogSession({ logId, domains, identity, host, now, modules: { cas, sandbox: writerBox } })
+    const author = new LogSession({ logId, genesis, identity, host, now, modules: { cas, sandbox: writerBox } })
     await author.bootFromHost()
-    expect((await author.bindTopic({ domain: 'd', topic: 'calc', module: reducer.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
-    await author.authorCommand({ domain: 'd', topic: 'calc', command: 'run', input: {}, attest: true })
+    expect((await author.bindTopic({ topic: 'calc', module: reducer.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+    await author.authorCommand({ topic: 'calc', command: 'run', input: {}, attest: true })
     await author.syncWithHost()
     await host.vote(logId)
     ms += 2 * SLACK_MS
     await host.vote(logId)
 
-    const truster = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
+    const truster = new LogSession({ logId, genesis, identity: createLogIdentity(), host, now,
       modules: { cas, sandbox: trusterBox, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } } })
-    const paranoid = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
+    const paranoid = new LogSession({ logId, genesis, identity: createLogIdentity(), host, now,
       modules: { cas, sandbox: paranoidBox, derive: { policy: { mode: 'execute' } } } })
     // The command's outcome as the spec abstracts it: the executed output is the truth ("accept")
     const outcome = (value: unknown) => value === undefined ? 'none' : value === 1 ? 'accept' : 'reject'
@@ -343,24 +341,24 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const trace = new DstCluster(4).createTrace('DerivedCommands/page-log/v1', state())
 
     await truster.bootFromHost()
-    const claimed = await truster.query('d', 'calc', null)
+    const claimed = await truster.query('calc', null)
     expect(claimed).toBe(99)
     // 99 can only come from the writer's claim: execution yields 1
     Object.assign(replicas.truster, { out: outcome(claimed), basis: 'claimed' })
     trace.record('FoldClaim', { replica: 'truster' }, state())
 
     await paranoid.bootFromHost()
-    const executed = await paranoid.query('d', 'calc', null)
+    const executed = await paranoid.query('calc', null)
     expect(executed).toBe(1)
     Object.assign(replicas.paranoid, { out: outcome(executed), basis: 'executed' })
     trace.record('Execute', { replica: 'paranoid' }, state())
-    expect(await paranoid.queryFinal('d', 'calc', null)).toMatchObject({ kind: 'final', value: 1 })
+    expect(await paranoid.queryFinal('calc', null)).toMatchObject({ kind: 'final', value: 1 })
     expect(paranoid.derivationEvidence).toEqual([])
     replicas.paranoid.released = true
     trace.record('Release', { replica: 'paranoid' }, state())
 
     // Releasing the truster's result verifies the claim first: it is overturned and executed
-    const final = await truster.queryFinal('d', 'calc', null)
+    const final = await truster.queryFinal('calc', null)
     expect(truster.derivationEvidence).toMatchObject([{ kind: 'overturn' }])
     expect(final).toMatchObject({ kind: 'final', value: 1 })
     if (final.kind !== 'final') throw new Error('not final')

@@ -11,7 +11,7 @@ describe('new entries over many links', () => {
     sent.length = 0
     const ids = [await write(devices[1]!, 'one', 'b'), await write(devices[2]!, 'two', 'c')]
     await until(all(devices, 'accepted', ...ids))
-    const entries = cost('entries').flatMap(({ message }) => (message.t === 'entries' && message.d === 'notes' ? message.entries : [])), votes = cost('votes').flatMap(({ message }) => (message.t === 'votes' && message.d === 'notes' ? message.votes : []))
+    const entries = cost('entries').flatMap(({ message }) => (message.t === 'entries' && message.d === '/' ? message.entries : [])), votes = cost('votes').flatMap(({ message }) => (message.t === 'votes' && message.d === '/' ? message.votes : []))
     // Each author gives its own to all at once, and nobody passes it on but by name
     expect(entries.length).toBe(ids.length * (n - 1))
     expect(votes.length).toBe(new Set(votes.map(v => v.join())).size * (n - 1))

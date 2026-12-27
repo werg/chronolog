@@ -172,15 +172,14 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
 
       const genesis = await createLog(host, {
         creator: owner, creatorAccountId: 'owner',
-        domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }],
       })
       const writer = new LogSession({
-        logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+        logId: genesis.logId, identity: owner, host, genesis,
         modules: { cas: writerCas, sandbox },
       })
       await writer.bootFromHost()
       expect((await writer.bindTopic({
-        domain: 'os', topic: 'process', module: reducerPkg.ref, imports: {},
+        topic: 'process', module: reducerPkg.ref, imports: {},
         config: { derive: { descriptors: [st.fn] } },
       })).ok).toBe(true)
 
@@ -196,32 +195,32 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
 
       // Author the command WITHOUT ordinary execution claims (`attest: false`) so cold readers MUST prove it.
       const authored = await writer.authorCommand({
-        domain: 'os', topic: 'process', command: 'run',
+        topic: 'process', command: 'run',
         input: { inputs: st.inputs, context: st.context },
         attest: false,
       })
       expect(authored.provisionalOutcome?.status).toBe('accepted')
       await writer.syncWithHost()
-      const expected = await writer.query('os', 'process', null)
+      const expected = await writer.query('process', null)
       expect(expected).toEqual({ count: 1, out: run.output })
 
       // Publish on-log SP1 VK attestation + SP1 Mode B proof claim notes signed by owner.
       const proofEntry = written(owner, {
-        logId: genesis.logId, domain: 'os', at: writer.nextAuthorTime('os'),
+        logId: genesis.logId, domain: '/', at: writer.nextAuthorTime(),
         commands: [],
         notes: [
           wasiSp1VkNote(sp1),
           wasiProcessProofClaimNote(drvHash, proof),
         ],
       })
-      expect(await host.submitEntries(genesis.logId, { domain: 'os', items: [proofEntry] })).toMatchObject([{ ok: true }])
+      expect(await host.submitEntries(genesis.logId, { domain: '/', items: [proofEntry] })).toMatchObject([{ ok: true }])
 
       // Cold reader with a completely separate, EMPTY MemoryBytesStore + ContentAddressedStore
       // and ZERO manual `trustedJetImages`.
       const coldStore = new MemoryBytesStore()
       const coldCas = new ContentAddressedStore({ store: coldStore })
       const reader = new LogSession({
-        logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+        logId: genesis.logId, identity: createLogIdentity(), host, genesis,
         modules: {
           cas: coldCas,
           sandbox,
@@ -230,8 +229,8 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       })
       await reader.bootFromHost()
       expect(reader.interruptedFolds.size).toBe(0)
-      expect(await reader.query('os', 'process', null)).toEqual(expected)
-      expect(reader.attestation({ domain: 'os' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
+      expect(await reader.query('process', null)).toEqual(expected)
+      expect(reader.attestation({ domain: '/' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
       expect(reader.costs().instantiations).toBe(0)
 
       // A stranger's word on a key counts for nothing on a cold reader, neither with a list of signers nor
@@ -240,15 +239,14 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
 
       const untrustedGenesis = await createLog(host, {
         creator: owner, creatorAccountId: 'owner',
-        domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }],
       })
       const untrustedWriter = new LogSession({
-        logId: untrustedGenesis.logId, identity: owner, host, domains: untrustedGenesis.domains,
+        logId: untrustedGenesis.logId, identity: owner, host, genesis: untrustedGenesis,
         modules: { cas: writerCas, sandbox },
       })
       await untrustedWriter.bootFromHost()
       expect((await untrustedWriter.bindTopic({
-        domain: 'os', topic: 'process', module: reducerPkg.ref, imports: {},
+        topic: 'process', module: reducerPkg.ref, imports: {},
         config: { derive: { descriptors: [st.fn] } },
       })).ok).toBe(true)
       await untrustedWriter.publishContent([
@@ -259,21 +257,21 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         parseCasRef(proof.runRef),
       ])
       await untrustedWriter.authorCommand({
-        domain: 'os', topic: 'process', command: 'run',
+        topic: 'process', command: 'run',
         input: { inputs: st.inputs, context: st.context },
         attest: false,
       })
       await untrustedWriter.syncWithHost()
       // The owner sends the proof; the word on its key comes from somebody else, in an entry of their own
       const send = async (who: typeof owner, notes: Parameters<typeof written>[1]['notes'] & object) => (await host.submitEntries(untrustedGenesis.logId, {
-        domain: 'os', items: [written(who, { logId: untrustedGenesis.logId, domain: 'os', at: untrustedWriter.nextAuthorTime('os'), commands: [], notes })],
+        domain: '/', items: [written(who, { logId: untrustedGenesis.logId, domain: '/', at: untrustedWriter.nextAuthorTime(), commands: [], notes })],
       }))[0]
       expect(await send(owner, [wasiProcessProofClaimNote(drvHash, proof)])).toMatchObject({ ok: true })
       await send(untrusted, [wasiSp1VkNote(sp1)])
 
       for (const trustedSigners of [new Set([owner.id]), '*' as const]) {
         const coldRejectReader = new LogSession({
-          logId: untrustedGenesis.logId, identity: createLogIdentity(), host, domains: untrustedGenesis.domains,
+          logId: untrustedGenesis.logId, identity: createLogIdentity(), host, genesis: untrustedGenesis,
           modules: {
             cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
             sandbox,
@@ -282,9 +280,9 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
         await coldRejectReader.bootFromHost()
         expect(coldRejectReader.interruptedFolds.size).toBe(1)
-        expect(coldRejectReader.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
-        expect(await coldRejectReader.query('os', 'process', null)).toBeNull()
-        expect(coldRejectReader.attestation({ domain: 'os' }).proven).toBe(0)
+        expect(coldRejectReader.interruptedFolds.get('/')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+        expect(await coldRejectReader.query('process', null)).toBeNull()
+        expect(coldRejectReader.attestation({ domain: '/' }).proven).toBe(0)
         await coldRejectReader.close()
       }
 
@@ -379,15 +377,14 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       const owner = createLogIdentity()
       const genesis = await createLog(host, {
         creator: owner, creatorAccountId: 'owner',
-        domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }],
       })
       const writer = new LogSession({
-        logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+        logId: genesis.logId, identity: owner, host, genesis,
         modules: { cas: writerCas, sandbox },
       })
       await writer.bootFromHost()
       expect((await writer.bindTopic({
-        domain: 'os', topic: 'process', module: reducerPkg.ref, imports: {},
+        topic: 'process', module: reducerPkg.ref, imports: {},
         config: { derive: { descriptors: [st.fn] } },
       })).ok).toBe(true)
 
@@ -402,26 +399,26 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         parseCasRef(compileCert.journalRef),
       ])
       await writer.authorCommand({
-        domain: 'os', topic: 'process', command: 'run',
+        topic: 'process', command: 'run',
         input: { inputs: st.inputs, context: st.context },
         attest: false,
       })
       await writer.syncWithHost()
-      const expected = await writer.query('os', 'process', null)
+      const expected = await writer.query('process', null)
       expect(expected).toEqual({ count: 1, out: run.output })
 
       const proofEntry = written(owner, {
-        logId: genesis.logId, domain: 'os', at: writer.nextAuthorTime('os'),
+        logId: genesis.logId, domain: '/', at: writer.nextAuthorTime(),
         commands: [],
         notes: [
           wasiSp1CompileProofClaimNote(compileCert, compileStmt.stampedElfSha256),
           wasiProcessProofClaimNote(drvHash, proof),
         ],
       })
-      expect(await host.submitEntries(genesis.logId, { domain: 'os', items: [proofEntry] })).toMatchObject([{ ok: true }])
+      expect(await host.submitEntries(genesis.logId, { domain: '/', items: [proofEntry] })).toMatchObject([{ ok: true }])
 
       const reader = new LogSession({
-        logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+        logId: genesis.logId, identity: createLogIdentity(), host, genesis,
         modules: {
           cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
           sandbox,
@@ -435,8 +432,8 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       })
       await reader.bootFromHost()
       expect(reader.interruptedFolds.size).toBe(0)
-      expect(await reader.query('os', 'process', null)).toEqual(expected)
-      expect(reader.attestation({ domain: 'os' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
+      expect(await reader.query('process', null)).toEqual(expected)
+      expect(reader.attestation({ domain: '/' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
       expect(reader.costs().instantiations).toBe(0)
 
       await reader.close()
@@ -594,12 +591,11 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         const owner = createLogIdentity()
         const genesis = await createLog(host, {
           creator: owner, creatorAccountId: 'owner',
-          domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }],
         })
         let resolveErr!: (e: unknown) => void
         const errPromise = new Promise<unknown>(resolve => { resolveErr = resolve })
         const writer = new LogSession({
-          logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+          logId: genesis.logId, identity: owner, host, genesis,
           modules: {
             cas: writerCas,
             sandbox,
@@ -614,14 +610,14 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
         await writer.bootFromHost()
         expect((await writer.bindTopic({
-          domain: 'os', topic: 'process', module: reducerPkg.ref, imports: {},
+          topic: 'process', module: reducerPkg.ref, imports: {},
           config: { derive: { descriptors: [st.fn] } },
         })).ok).toBe(true)
         const driveRoot = (st.context.drive as { readonly treeRoot: string }).treeRoot
         await writer.publishContent([parseCasRef(st.fn), parseCasRef(reducerPkg.ref), parseCasRef(driveRoot)])
 
         await writer.authorCommand({
-          domain: 'os', topic: 'process', command: 'run',
+          topic: 'process', command: 'run',
           input: { inputs: st.inputs, context: st.context },
           attest: false,
         })
@@ -635,7 +631,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         mode = 'hang'
         const closeErrors: unknown[] = []
         const writer2 = new LogSession({
-          logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+          logId: genesis.logId, identity: owner, host, genesis,
           modules: {
             cas: writerCas,
             sandbox,
@@ -650,7 +646,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
         await writer2.bootFromHost()
         await writer2.authorCommand({
-          domain: 'os', topic: 'process', command: 'run',
+          topic: 'process', command: 'run',
           input: { inputs: st.inputs, context: st.context },
           attest: false,
         })
@@ -728,7 +724,6 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         const owner = createLogIdentity()
         const genesis = await createLog(host, {
           creator: owner, creatorAccountId: 'owner',
-          domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }],
         })
 
         const errors: unknown[] = []
@@ -740,7 +735,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
 
         const writer = new LogSession({
-          logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+          logId: genesis.logId, identity: owner, host, genesis,
           modules: {
             cas: writerCas,
             sandbox,
@@ -757,7 +752,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
         await writer.bootFromHost()
         expect((await writer.bindTopic({
-          domain: 'os', topic: 'process', module: reducerPkg.ref, imports: {},
+          topic: 'process', module: reducerPkg.ref, imports: {},
           config: { derive: { descriptors: [st.fn] } },
         })).ok).toBe(true)
 
@@ -769,25 +764,25 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         ])
 
         const authored = await writer.authorCommand({
-          domain: 'os', topic: 'process', command: 'run',
+          topic: 'process', command: 'run',
           input: { inputs: st.inputs, context: st.context },
           attest: false,
         })
         expect(authored.provisionalOutcome?.status).toBe('accepted')
         await writer.syncWithHost()
-        const expected = await writer.query('os', 'process', null)
+        const expected = await writer.query('process', null)
         expect(expected).toEqual({ count: 1, out: run.output })
 
         // Background prover automatically proves and publishes wasiProcessProofClaimNote + wasiSp1VkNote.
         const provedInfo = await provedPromise
         expect(errors).toEqual([])
-        expect(provedInfo).toEqual({ domain: 'os', drvHash, vkHash: fx.vkHex })
+        expect(provedInfo).toEqual({ domain: '/', drvHash, vkHash: fx.vkHex })
         expect(proveCalls).toBe(1)
         expect(seenAuth).toEqual(['Bearer prover-secret'])
 
         // Cold claims-only reader boots from LogService and adopts the background-published SP1 proof!
         const reader = new LogSession({
-          logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+          logId: genesis.logId, identity: createLogIdentity(), host, genesis,
           modules: {
             cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
             sandbox,
@@ -796,8 +791,8 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
         await reader.bootFromHost()
         expect(reader.interruptedFolds.size).toBe(0)
-        expect(await reader.query('os', 'process', null)).toEqual(expected)
-        expect(reader.attestation({ domain: 'os' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
+        expect(await reader.query('process', null)).toEqual(expected)
+        expect(reader.attestation({ domain: '/' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
         expect(reader.costs().instantiations).toBe(0)
 
         await reader.close()

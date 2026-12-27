@@ -13,9 +13,7 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
-    { domain: 'fs', isDefaultDomain: true, topics: ['vfs', 'accounts', 'flags'] },
-  ] })
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), creator: owner })
   const open = async (identity: typeof owner) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
@@ -27,9 +25,9 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
   const constant = casRef(await admin.cas.put(utf8('export default {query(state) {return state}}'), [], 'public'))
   const accountId = 'idp:alice'
   const principal = 'sha256-' + bytesToHex(sha256Sync(utf8(accountId)))
-  expect(await admin.session.bindTopic({ domain: 'fs', topic: 'accounts', module: constant, initialState: { accounts: { [principal]: { user: 'alice', uid: 1000 } } } })).toMatchObject({ ok: true })
-  expect(await admin.session.bindTopic({ domain: 'fs', topic: 'flags', module: constant, initialState: { locked: true } })).toMatchObject({ ok: true })
-  expect(await admin.session.bindTopic({ domain: 'fs', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { policy: {
+  expect(await admin.session.bindTopic({ topic: 'accounts', module: constant, initialState: { accounts: { [principal]: { user: 'alice', uid: 1000 } } } })).toMatchObject({ ok: true })
+  expect(await admin.session.bindTopic({ topic: 'flags', module: constant, initialState: { locked: true } })).toMatchObject({ ok: true })
+  expect(await admin.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { policy: {
     accountsTopic: 'accounts', homePrefix: '/home', adminPaths: ['/system'], lockedPaths: [{ prefix: '/demo', topic: 'flags', flag: 'locked' }], maxFileBytes: 4,
   } } })).toMatchObject({ ok: true })
   // Anyone writes the VFS as a guest, without joining: a write grant to @anyone on its topic
@@ -66,7 +64,6 @@ it('a VFS read assertion fences a sibling write across unrelated changes and reo
   const identity = createLogIdentity()
   const genesis = await createLog(host, { creator: identity,
     finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    domains: [{ domain: 'fs', isDefaultDomain: true, topics: ['source', 'out'] }],
   })
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -77,7 +74,7 @@ it('a VFS read assertion fences a sibling write across unrelated changes and reo
   const app = await open()
   const imports = await seedStandardModules(app.cas)
   for (const topic of ['source', 'out']) {
-    expect(await app.session.bindTopic({ domain: 'fs', topic, module: imports['chronolog/vfs']!, imports })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic, module: imports['chronolog/vfs']!, imports })).toMatchObject({ ok: true })
   }
   const write = (topic: string, path: string, text: string) => ({
     topic, command: 'writeFile', input: { command: 'writeFile', arguments: { path, text } },

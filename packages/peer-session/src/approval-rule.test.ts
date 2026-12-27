@@ -34,7 +34,7 @@ class Log {
   constructor(readonly owner: LogPrincipalIdentity, signers: Signers) {
     this.genesis = buildLogGenesis({
       creator: owner, creatorAccountId: 'ann', createdAtMs: T0, ...(signers === undefined ? {} : { signers }),
-      domains: [{ domain: 'app', topics: ['source'], isDefaultDomain: true }, { domain: 'notes', topics: ['list'] }],
+      settings: { list: { readers: 'public' } },
     }).genesis
     this.rules = authorityGenesisOf(this.genesis)
     this.regs = AuthorityRegisters.initial(this.rules)
@@ -58,8 +58,8 @@ describe('what a log lets change only with an approval', () => {
   const owned = async (on: readonly string[]) => {
     const [owner, admin, passkey] = keys(3) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const log = new Log(owner, { proofs: { [passkey.id]: 'passkey' } }), yes = approvedBy(passkey, HOME)
-    expect(await log.say(owner, { relation: 'bind', topics: ['source'], domain: 'app', ...program('one') })).toBe('ok')
-    expect(await log.say(owner, { relation: 'bind', topics: ['list'], domain: 'notes', ...program('one') })).toBe('ok')
+    expect(await log.say(owner, { relation: 'bind', topics: ['source'], ...program('one') })).toBe('ok')
+    expect(await log.say(owner, { relation: 'bind', topics: ['list'], ...program('one') })).toBe('ok')
     expect(await log.say(owner, release(1))).toBe('ok')
     expect(await log.say(owner, ...admitKeyringAs(passkey.id, 'owner', 'approval', false))).toBe('ok')
     expect(await log.say(owner, ...admitAs(admin.publicKeyHex, 'owner'))).toBe('ok')
@@ -92,8 +92,8 @@ describe('what a log lets change only with an approval', () => {
     const p = await owned(['topic:source'])
     expect(await p.log.say(p.owner, p.rule)).toBe('ok')
     const rebind = (topic: string): AuthorityAssertion => ({ relation: 'rebind', topics: [topic], ...program('two'), from: { programHash: p.log.regs.bindingOf(topic)!.programHash, revision: 0 } })
-    await onlyApproved(p, { relation: 'withdraw', domain: 'app', factIds: [id(5)] })
-    expect(await p.log.say(p.admin, { relation: 'withdraw', domain: 'notes', factIds: [id(5)] })).toBe('ok')
+    await onlyApproved(p, { relation: 'withdraw', domain: '/', factIds: [id(5)] })
+    expect(await p.log.say(p.admin, { relation: 'withdraw', domain: 'list', factIds: [id(5)] })).toBe('ok')
     await onlyApproved(p, rebind('source'))
     expect(await p.log.say(p.admin, rebind('list'))).toBe('ok')
     expect(await p.log.say(p.admin, release(2))).toBe('ok')
@@ -164,7 +164,7 @@ describe('what a log lets change only with an approval', () => {
     const log = new Log(ann, { devices: [ann.id, ben.id, cem.id], need: 3 })
     for (const [who, account] of [[ben, 'ben'], [cem, 'cem']] as const) expect(await log.say(ann, ...admitAs(who.publicKeyHex, null, account), { relation: 'grant', subject: `acct:${account}`, role: 'owner', target: PAGE })).toBe('ok')
     for (const key of [passkey, other]) expect(await log.say(ann, ...admitKeyringAs(key.id, 'owner', 'approval', false))).toBe('ok')
-    expect(await log.say(ann, { relation: 'bind', topics: ['source'], domain: 'app', ...program('one') })).toBe('ok')
+    expect(await log.say(ann, { relation: 'bind', topics: ['source'], ...program('one') })).toBe('ok')
     let nonce = 0
     const propose = (...assertions: AuthorityAssertion[]): AuthorityAssertion => ({ relation: 'propose', nonce: (++nonce).toString(16).padStart(32, '0'), expiresAtMs: log.time + 100_000, assertions })
     const agree = (): AuthorityAssertion => ({ relation: 'voice', proposalId: [...log.regs.proposals.keys()].at(-1)!, says: 'yes' })

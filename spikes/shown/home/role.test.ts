@@ -193,7 +193,7 @@ void test('the same name for another right ends the passes of the old one', asyn
   p.named(ada.byName(about('ada', 'c1')))
   p.unnamed(await hidden(p, bob, about(null, 'c2')), about(null, 'c2'))
   assert.equal(p.passes.size, 2)
-  home.audience('poets', { [EDITORS]: NO_END }, { [EDITORS]: EDITORS }, { target: 'domain:secret' })
+  home.audience('poets', { [EDITORS]: NO_END }, { [EDITORS]: EDITORS }, { target: 'topic:secret' })
   await until(() => p.passes.size === 0)
 })
 

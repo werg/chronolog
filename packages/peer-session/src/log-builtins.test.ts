@@ -26,12 +26,12 @@ function countingSqlite(): { provider: BuiltinProvider<'chronolog:sqlite'>; load
 async function page(module: 'chronolog/sql' | 'chronolog/crdt', service?: ConstructorParameters<typeof LogService>[0]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), ...service })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
+  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
   const store = new MemoryBytesStore()
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: new ContentAddressedStore({ store }), sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const imports = await seedStandardModules(new ContentAddressedStore({ store }))
-  expect((await setup.bindTopic({ domain: 'app', topic: 't', module: imports[module]!, ...(module === 'chronolog/crdt' ? { exportName: 'pnCounter' } : {}), imports })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 't', module: imports[module]!, ...(module === 'chronolog/crdt' ? { exportName: 'pnCounter' } : {}), imports })).ok).toBe(true)
   const open = async (builtins: BuiltinRuntime, options: { prefetch?: readonly string[] | false } = {}) => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, builtins, ...options })
     await app.sync()

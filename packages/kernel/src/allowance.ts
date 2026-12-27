@@ -52,7 +52,7 @@ export function spend(row: Uint8Array | null, atMs: number, units: number, { win
 /** Whether a row still says something at `atMs`, or can go. */
 export const spentIn = (row: Uint8Array, atMs: number, windowMs: number): boolean => new DataView(row.buffer, row.byteOffset, ALLOWANCE_BYTES).getBigUint64(0, true) === BigInt(Math.floor(atMs / windowMs))
 
-/** How much whoever has not joined may write in a domain (`domain_guest_limits`). */
+/** How much whoever has not joined may write in a domain (`TopicLimits.guests`). */
 export interface GuestLimits {
   /** How long a window is, by the date that counts for an entry in the domain. */
   readonly windowMs: number

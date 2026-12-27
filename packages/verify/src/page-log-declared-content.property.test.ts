@@ -55,8 +55,7 @@ describe('page-log content reads: declared, held before settlement, never waited
     // are final SLACK_MS after their author time
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['doc'] }] })
+    const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }) })
     const open = async () => {
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
       context.onTestFinished(() => app.close())
@@ -74,18 +73,18 @@ describe('page-log content reads: declared, held before settlement, never waited
         query(state) { return state }
       }`
     const module = 'cas:sha256-' + await warm.cas.put(utf8(code), [], 'public')
-    expect((await warm.session.bindTopic({ domain: 'app', topic: 'doc', module })).ok).toBe(true)
+    expect((await warm.session.bindTopic({ topic: 'doc', module })).ok).toBe(true)
     await warm.sync()
     await (await warm.write('doc', 'save', {})).finalized()
-    await warm.publishCheckpoint('app')
+    await warm.publishCheckpoint('/')
     const cold = await open()
-    expect(cold.session.checkpointBaseOf('app')).toBeDefined()
+    expect(cold.session.checkpointBaseOf('/')).toBeDefined()
     await (await cold.write('doc', 'read', {})).finalized()
     await warm.sync()
     for (const app of [cold, warm]) {
       expect(await app.query('doc', null)).toEqual({ length: 75000, suffix: '616263' })
     }
-    expect(stateRootOf(cold.session.getEngine('app'))).toBe(stateRootOf(warm.session.getEngine('app')))
+    expect(stateRootOf(cold.session.getEngine())).toBe(stateRootOf(warm.session.getEngine()))
   })
 
   it('refuses undeclared content deterministically and unpublished content at settlement, and no replica stalls, public or private', async () => {
@@ -97,14 +96,14 @@ describe('page-log content reads: declared, held before settlement, never waited
         const key = generateEpochKey()
         const genesis = await createLog(host, {
           creator: owner,
-          domains: [{ domain: 'app', ...(visibility === 'public' ? {} : { privacy: { content: { group } } }), isDefaultDomain: true, topics: ['doc'] }],
+          settings: { '/': { ...(visibility === 'public' ? {} : { readers: { group } }) } },
           ...(visibility === 'private' ? { initialGroups: [groupEpoch(group, key)] } : {}),
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-        const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+        const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
         await setup.bootFromHost()
         const module = `cas:sha256-${await setupCas.put(utf8(READER), [], 'public')}`
-        expect((await setup.bindTopic({ domain: 'app', topic: 'doc', module, initialState: null })).ok).toBe(true)
+        expect((await setup.bindTopic({ topic: 'doc', module, initialState: null })).ok).toBe(true)
 
         const open = async (from: LogServiceApi = host) => {
           const app = await LogApplicationSession.open({ genesis, identity: owner, host: from, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -184,19 +183,19 @@ describe('page-log content reads: declared, held before settlement, never waited
           if (refusedAtOnce(read)) continue
           if (read === 'unpublished') {
             expect(writer.session.refusalOf(id), `${visibility} ${read} #${n}`).toMatchObject({ code: 'CONTENT_UNAVAILABLE' })
-            for (const s of [writer, reader]) expect(s.session.getEngine('app').getOutcome(id, 0)).toBeUndefined()
+            for (const s of [writer, reader]) expect(s.session.getEngine().getOutcome(id, 0)).toBeUndefined()
             continue
           }
           const undeclared = (read === 'bare-published' && !stateNamesPublished) || read === 'bare-unpublished' || read === 'private-node'
           if (read === 'published') stateNamesPublished = true
           for (const s of [writer, reader]) {
-            expect(s.session.getEngine('app').getOutcome(id, 0), `${visibility} ${read} #${n}`).toMatchObject(undeclared
+            expect(s.session.getEngine().getOutcome(id, 0), `${visibility} ${read} #${n}`).toMatchObject(undeclared
               ? { status: 'rejected', reason: expect.stringMatching(/^content:undeclared/u) }
               : { status: 'accepted' })
           }
         }
-        const reference = reader.session.getEngine('app')
-        expect(stateRootOf(writer.session.getEngine('app'))).toBe(stateRootOf(reference))
+        const reference = reader.session.getEngine()
+        expect(stateRootOf(writer.session.getEngine())).toBe(stateRootOf(reference))
         for (const s of [writer, reader]) await s.close()
       }),
       { numRuns: 20 },
@@ -225,14 +224,14 @@ describe('page-log content reads: declared, held before settlement, never waited
         const wholeThere = (i: number): boolean => inShared.has(i) && under[i]!.every(wholeThere)
         const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(),
           content: [contentInStore({ store: sharedStore, whole: async hashes => hashes.map(hash => vouches && ids.includes(hash) && wholeThere(ids.indexOf(hash))) })] })
-        const owner = createLogIdentity(), genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['doc'] }] })
+        const owner = createLogIdentity(), genesis = await createLog(host, { creator: owner })
         const logged = await Promise.all(at('log').map(async i => ({ hash: ids[i]!, encoded: (await all.getRaw(ids[i]!, 'public'))!, partition: 'public' as const })))
         if (logged.length > 0) await host.putContent(signHostRequest({ to: host.address, action: 'put_content', logId: genesis.logId, signer: owner, issuedAtMs: Date.now(), body: { nodes: logged, roots: [] } }))
         const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
         try {
           await app.sync()
           const module = 'cas:sha256-' + await app.cas.put(utf8(READER), [], 'public')
-          expect((await app.session.bindTopic({ domain: 'app', topic: 'doc', module, initialState: null })).ok).toBe(true)
+          expect((await app.session.bindTopic({ topic: 'doc', module, initialState: null })).ok).toBe(true)
           if (looked) await app.session.fetchContent(at('log', 'shared', 'both').map(i => ids[i]!), undefined, { links: false })
           for (const i of at('device', 'both')) { const { bytes, links } = await node(i); await app.cas.put(bytes, links, 'public') }
           const op = await app.submit({ operationId: 'one', updates: [{ topic: 'doc', input: { n: 1 } }], content: [ids[0]!] })
@@ -362,7 +361,7 @@ it('direct result hints admit only named public bytes and immediate links, withi
   const root = await source.put(utf8('answer'), [leaf], 'public')
   const other = await source.put(utf8('unrelated'), [], 'public')
   const hidden = await source.put(utf8('private'), [], 'private')
-  const fact = written(author, { logId: 'aa'.repeat(32), domain: 'app', at: 1, notes: [claimNote({ kind: 'execution', derivationHash: 'aa'.repeat(32), outputRoot: casRef(root), context: { reads: casRef(hidden) } })] }).said
+  const fact = written(author, { logId: 'aa'.repeat(32), domain: '/', at: 1, notes: [claimNote({ kind: 'execution', derivationHash: 'aa'.repeat(32), outputRoot: casRef(root), context: { reads: casRef(hidden) } })] }).said
   const nodes = packResults(source, [fact], 65536)
   expect(nodes.map(n => n.hash)).toEqual([root, leaf])
   expect(packResults(source, [fact], 0)).toEqual([])
@@ -380,7 +379,7 @@ it('a public command with a declared input can travel directly before an executi
   const author = createLogIdentity()
   const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const hash = await source.put(utf8('edited file'), [], 'public')
-  const fact = written(author, { logId: 'aa'.repeat(32), domain: 'app', at: 1, commands: [{ topic: 'editor', command: 'save', input: { file: casRef(hash) } }] }).said
+  const fact = written(author, { logId: 'aa'.repeat(32), domain: '/', at: 1, commands: [{ topic: 'editor', command: 'save', input: { file: casRef(hash) } }] }).said
   expect(packResults(source, [fact], 1024).map(n => n.hash)).toEqual([hash])
 })
 
@@ -391,7 +390,7 @@ it('execution claim hints include leaf outputs but never push interior process c
   const checkpointRoot = await source.put(utf8('{"memoryRoot":"..."}'), [memPage], 'public')
   const stdoutLeaf = await source.put(utf8('hello\n'), [], 'public')
   const outputRoot = await source.put(utf8('{"checkpointRoot":"...","stdout":"..."}'), [checkpointRoot, stdoutLeaf].sort(), 'public')
-  const claimFact = written(author, { logId: 'bb'.repeat(32), domain: 'app', at: 1, notes: [claimNote({ kind: 'execution', derivationHash: 'bb'.repeat(32), outputRoot: casRef(outputRoot) })] }).said
+  const claimFact = written(author, { logId: 'bb'.repeat(32), domain: '/', at: 1, notes: [claimNote({ kind: 'execution', derivationHash: 'bb'.repeat(32), outputRoot: casRef(outputRoot) })] }).said
 
   const packed = packResults(source, [claimFact], 65536)
   expect(packed.map(n => n.hash)).toEqual([outputRoot, stdoutLeaf])
@@ -419,7 +418,7 @@ it('execution claim hints include leaf outputs but never push interior process c
   // Non-claim declared content (e.g. VFS / app scene CoW trees) still packs and admits nested subtrees.
   const fileLeaf = await source.put(utf8('scene-bytes'), [], 'public')
   const dirRoot = await source.put(utf8('{"file":"..."}'), [fileLeaf], 'public')
-  const editFact = written(author, { logId: 'bb'.repeat(32), domain: 'app', at: 2, commands: [{ topic: 'wm', command: 'saveGui', input: { root: casRef(dirRoot) } }] }).said
+  const editFact = written(author, { logId: 'bb'.repeat(32), domain: '/', at: 2, commands: [{ topic: 'wm', command: 'saveGui', input: { root: casRef(dirRoot) } }] }).said
   const editPacked = packResults(source, [editFact], 65536)
   expect(editPacked.map(n => n.hash)).toEqual([dirRoot, fileLeaf])
   await takeResults(dest, [editFact], editPacked)

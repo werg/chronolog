@@ -21,7 +21,7 @@ describe('the id of a key (docs/ENTRY_FORMAT.md §4)', () => {
 describe('an exported state', () => {
   it('leaves a topic nothing was bound to without a state, so its first binding still brings the initial one', () => {
     const fresh = () => {
-      const fold = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: 'a'.repeat(64) })
+      const fold = new DomainFoldEngine({ domain: 'app', label: 'public', logId: 'a'.repeat(64) })
       fold.registerProgram({ hash: '8'.repeat(64), reduce: state => ({ state }) })
       return fold
     }
@@ -49,7 +49,7 @@ describe('the author register is keyed by the author\'s id', () => {
     },
   }
   const engine = () => {
-    const fold = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: 'a'.repeat(64) })
+    const fold = new DomainFoldEngine({ domain: 'app', label: 'public', logId: 'a'.repeat(64) })
     fold.registerProgram(program)
     for (const topic of ['a', 'b']) fold.bindInitial(topic, program.hash, [])
     return fold
@@ -73,7 +73,7 @@ describe('the author register is keyed by the author\'s id', () => {
 
   it('hands a program its state with every key the state has', async () => {
     const kept: unknown[] = [], state = JSON.parse('{"__proto__":"owner","constructor":1}') as Record<string, unknown>
-    const fold = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: 'a'.repeat(64) })
+    const fold = new DomainFoldEngine({ domain: 'app', label: 'public', logId: 'a'.repeat(64) })
     fold.registerProgram({ hash: '8'.repeat(64), reduce(state) { kept.push(state); return { state } } })
     fold.bindInitial('a', '8'.repeat(64), state)
     await fold.fold([{ entry: first, authority, authorityPosition: 0 }])

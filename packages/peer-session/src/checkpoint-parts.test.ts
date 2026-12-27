@@ -15,12 +15,12 @@ it.each([['private', false], ['public', true]] as const)('a %s domain\'s next ch
     await p.run(p.a, { program: n % 2 })
     await p.settle(p.a)
     put.mockClear()
-    expect(await p.a.publishCheckpoint('os')).toHaveLength(1)
+    expect(await p.a.publishCheckpoint('/')).toHaveLength(1)
     const nodes = put.mock.calls.flatMap(([request]) => request.body.nodes)
     sent.push(nodes.reduce((sum, node) => sum + node.encoded.length, 0))
     names.push(...nodes.map(node => node.hash))
   }
-  const { programs = [], first = [] } = (await p.host.getLatestCheckpoint(p.genesis.logId, 'os', p.a.session.reader('os')))!.bundle!
+  const { programs = [], first = [] } = (await p.host.getLatestCheckpoint(p.genesis.logId, '/', p.a.session.reader('/')))!.bundle!
   expect(programs.length).toBeGreaterThan(20)
   expect(first.length).toBeGreaterThan(0)
   expect(names.filter(name => programs.includes(name))).toEqual([])
@@ -36,7 +36,7 @@ it.each([['private', false], ['public', true]] as const)('a new device of a %s d
   await p.run(p.a)
   await p.settle(p.a)
   await p.a.publishCheckpoint()
-  const { programs = [], first = [] } = (await p.host.getLatestCheckpoint(p.genesis.logId, 'os', p.a.session.reader('os')))!.bundle!, standard = new Set<string>()
+  const { programs = [], first = [] } = (await p.host.getLatestCheckpoint(p.genesis.logId, '/', p.a.session.reader('/')))!.bundle!, standard = new Set<string>()
   const boot = vi.spyOn(p.host, 'boot'), content = vi.spyOn(p.host, 'getContent')
   const came = async () => (await boot.mock.results.at(-1)!.value as Awaited<ReturnType<typeof p.host.boot>>).content.map(node => node.hash)
   const open = async (store: BytesStore) => {
@@ -46,7 +46,7 @@ it.each([['private', false], ['public', true]] as const)('a new device of a %s d
     app.session.setGroupKey(GROUP, KEYS[0]!)
     for (let i = 0; i < 3; i++) await app.sync()
     await app.caughtUp()
-    expect(app.session.checkpointBaseOf('os')).toBeDefined()
+    expect(app.session.checkpointBaseOf('/')).toBeDefined()
     expect(await app.query('tool', null)).toMatchObject({ runs: expect.any(Number) as number })
     // Nothing of it is asked for by itself
     expect(content.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => programs.includes(hash) || first.includes(hash))).toEqual([])

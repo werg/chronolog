@@ -59,7 +59,7 @@ export default {
 async function pageLog(roles: readonly Role[]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source', 'probe', 'releases'] }] })
+  const genesis = await createLog(host, { creator: owner })
   const members: [Role, LogPrincipalIdentity][] = [['owner', owner]]
   for (const role of roles) {
     const who = createLogIdentity()
@@ -67,13 +67,13 @@ async function pageLog(roles: readonly Role[]) {
     members.push([role, who])
   }
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+  const session = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
     modules: { cas, sandbox: new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() }) } })
   await session.bootFromHost()
   const imports = await seedStandardModules(cas)
-  expect((await session.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+  expect((await session.bindTopic({ topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
   const probe = `cas:sha256-${await cas.put(utf8(PROBE), [], 'public')}`
-  expect((await session.bindTopic({ domain: 'app', topic: 'probe', module: probe, initialState: [] })).ok).toBe(true)
+  expect((await session.bindTopic({ topic: 'probe', module: probe, initialState: [] })).ok).toBe(true)
   await session.syncWithHost()
   return { session, members, imports, genesis }
 }
@@ -106,7 +106,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
       async ([role, who], capability) => {
         const inGrammar = capability === DECLARED || (WORDS as readonly string[]).includes(capability)
         const expected = inGrammar ? holds(role).includes(capability) : 'unknown'
-        const got = await session.query('app', 'probe', { capability, who })
+        const got = await session.query('probe', { capability, who })
         expect(got, `${role} ${capability}`).toEqual({ can: expected, sql: expected })
         if (inGrammar) expect((grants[who] ?? []).includes(capability), `${role} ${capability}`).toBe(expected)
       },
@@ -123,7 +123,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 2, maxLength: 7 }), async steps => {
       const { session, members } = await pageLog([])
       const author = members[0]![1].id
-      const engine = session.getEngine('app')
+      const engine = session.getEngine()
       const recorded = new Map<string, unknown>()
       const written: string[] = []
       // Explicit, increasing author times after the log and its members exist
@@ -131,7 +131,7 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
       for (const s of steps) {
         const before = engine.getTopicState('source')
         const res = await session.authorCommand({
-          domain: 'app', topic: 'source', command: 'push', request: { id: s.cmd }, authorTimeMs: at += 10,
+          topic: 'source', command: 'push', request: { id: s.cmd }, authorTimeMs: at += 10,
           input: { action: 'push', ref: 'refs/heads/main', newSha: CHAIN[s.target]!.sha, expectedOldSha: s.expected === null ? null : CHAIN[s.expected]!.sha,
             ...(s.force ? { force: true } : {}), commits: CHAIN.slice(0, s.target + 1).map(c => c.item) },
           more: [{ topic: 'probe', command: 'note', input: null }],
@@ -141,13 +141,13 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
         if (recorded.has(s.cmd)) {
           expect(outcome.status, s.cmd).toBe('accepted')
           expect(engine.getTopicState('source')).toEqual(before)
-          expect(await session.query('app', 'source', { kind: 'request', author, operationId: s.cmd })).toEqual(recorded.get(s.cmd))
+          expect(await session.query('source', { kind: 'request', author, operationId: s.cmd })).toEqual(recorded.get(s.cmd))
         } else if (outcome.status === 'accepted') {
-          recorded.set(s.cmd, await session.query('app', 'source', { kind: 'request', author, operationId: s.cmd }))
+          recorded.set(s.cmd, await session.query('source', { kind: 'request', author, operationId: s.cmd }))
           expect(recorded.get(s.cmd)).toMatchObject({ sha: CHAIN[s.target]!.sha })
         }
       }
-      const notes = await session.query('app', 'probe', { kind: 'log' }) as { operationId: string; opId: string; factId: string; effect: string }[]
+      const notes = await session.query('probe', { kind: 'log' }) as { operationId: string; opId: string; factId: string; effect: string }[]
       // The note is the second command of its entry
       for (const n of notes) expect(n.effect).toBe(bytesToHex(effectId(hexToBytes(n.factId), 1, 'slot')))
       expect(new Set(notes.map(n => n.effect)).size).toBe(notes.length)

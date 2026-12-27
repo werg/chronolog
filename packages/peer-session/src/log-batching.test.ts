@@ -7,6 +7,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
+import { domainsOf } from './domain-records.js'
 
 describe('batch-signed writes', () => {
   it('the writes of one turn share one signature; each fact verifies alone; a lone write, or one after an await, is signed plainly', async () => {
@@ -14,14 +15,14 @@ describe('batch-signed writes', () => {
     const now = () => ms
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
     const owner = createLogIdentity()
-    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { creator: owner })
     const list: DomainProgram = { hash: 'b'.repeat(64), reduce: (state, _command, input) => ({ state: [...(state as number[]), input as number] }) }
     const store = new MemoryBytesStore()
-    const open = (s = new MemoryBytesStore()) => new LogSession({ host: service, now, domains: genesis.domains, logId: genesis.logId, identity: owner, programs: [list], store: s,
-      initialBindings: [{ domain: 'notes', topic: 'notes', programHash: list.hash, initialState: [] }] })
+    const open = (s = new MemoryBytesStore()) => new LogSession({ host: service, now, genesis, logId: genesis.logId, identity: owner, programs: [list], store: s,
+      initialBindings: [{ topic: 'notes', programHash: list.hash, initialState: [] }] })
     const author = open(store)
-    const append = (n: number) => author.authorCommand({ domain: 'notes', topic: 'notes', command: 'append', input: n })
-    const sent = (writes: readonly { readonly factId: string }[]) => writes.map(w => held(author, 'notes', w.factId)!)
+    const append = (n: number) => author.authorCommand({ topic: 'notes', command: 'append', input: n })
+    const sent = (writes: readonly { readonly factId: string }[]) => writes.map(w => held(author, '/', w.factId)!)
     const signs = () => perfCounters()['mldsa65.sign:chronolog/entries/v2'] ?? 0
     const s0 = signs()
     const burst = await Promise.all([1, 2, 3, 4, 5, 6, 7, 8].map(append))
@@ -30,7 +31,7 @@ describe('batch-signed writes', () => {
     expect(proofs.map(p => [p?.together?.count, p?.together?.index])).toEqual(burst.map((_, i) => [8, i]))
     expect(new Set(proofs.map(p => p!.signatures[0]!.join())).size).toBe(1)
     // Alone, from its own bytes
-    for (const w of sent(burst)) expect(checkedEntry(genesis, genesis.domains.find(d => d.domain === 'notes')!, w.entry, keysBeside(w.keys))).not.toBeNull()
+    for (const w of sent(burst)) expect(checkedEntry(genesis, domainsOf(genesis).get('/')!, w.entry, keysBeside(w.keys))).not.toBeNull()
     // A lone write; then two writes with an await between them: never held back for a batch
     const pending = append(9)
     // Signed within this turn's microtasks: no timer, no wait for more writes
@@ -46,19 +47,19 @@ describe('batch-signed writes', () => {
     expect(signs() - s0).toBe(4)
     await author.syncWithHost()
     const written = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
-    expect(author.getEngine('notes').getTopicState('notes')).toEqual(written)
+    expect(author.getEngine().getTopicState('notes')).toEqual(written)
     // A cold reader verifies the burst's root once; a reopened store folds alike
     const verifies = () => perfCounters()['mldsa65.verify:chronolog/entries/v2'] ?? 0
     const memo = () => perfCounters()['mldsa65.memo:chronolog/entries/v2'] ?? 0
     const reader = open()
     await reader.syncWithHost()
-    expect(reader.getEngine('notes').getTopicState('notes')).toEqual(written)
+    expect(reader.getEngine().getTopicState('notes')).toEqual(written)
     expect(verifies() + memo()).toBeGreaterThanOrEqual(8)
     await author.close()
     const reopened = open(store)
     await reopened.syncWithHost()
-    expect(reopened.getEngine('notes').getTopicState('notes')).toEqual(written)
-    expect((await service.pullAfter(genesis.logId, 'notes', '')).entries.map(e => e.id)).toEqual(expect.arrayContaining(burst.map(w => w.factId)))
+    expect(reopened.getEngine().getTopicState('notes')).toEqual(written)
+    expect((await service.pullAfter(genesis.logId, '/', '')).entries.map(e => e.id)).toEqual(expect.arrayContaining(burst.map(w => w.factId)))
   })
 })
 
@@ -72,22 +73,22 @@ describe('service batching', () => {
     const now = () => ms
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
     const owner = createLogIdentity()
-    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { creator: owner })
     const list: DomainProgram = { hash: 'b'.repeat(64), reduce: (state, _command, input) => ({ state: [...(state as number[]), input as number] }) }
-    const open = () => new LogSession({ host: service, now, domains: genesis.domains, logId: genesis.logId, identity: owner, programs: [list],
-      initialBindings: [{ domain: 'notes', topic: 'notes', programHash: list.hash, initialState: [] }] })
+    const open = () => new LogSession({ host: service, now, genesis, logId: genesis.logId, identity: owner, programs: [list],
+      initialBindings: [{ topic: 'notes', programHash: list.hash, initialState: [] }] })
     const author = open()
     const written = [1, 2, 3, 4, 5, 6, 7, 8]
-    for (const n of written) await author.authorCommand({ domain: 'notes', topic: 'notes', command: 'append', input: n })
+    for (const n of written) await author.authorCommand({ topic: 'notes', command: 'append', input: n })
     await author.syncWithHost()
     // A later push in the same millisecond still comes after it
-    await author.authorCommand({ domain: 'notes', topic: 'notes', command: 'append', input: 9 })
+    await author.authorCommand({ topic: 'notes', command: 'append', input: 9 })
     await author.syncWithHost()
-    expect(author.getEngine('notes').getTopicState('notes'), 'the author folds in written order').toEqual([...written, 9])
+    expect(author.getEngine().getTopicState('notes'), 'the author folds in written order').toEqual([...written, 9])
     const reader = open()
     await reader.syncWithHost()
-    expect(reader.getEngine('notes').getTopicState('notes'), 'a cold reader folds in written order').toEqual([...written, 9])
-    const times = (await service.pullAfter(genesis.logId, 'notes', '')).entries.map(e => e.at)
+    expect(reader.getEngine().getTopicState('notes'), 'a cold reader folds in written order').toEqual([...written, 9])
+    const times = (await service.pullAfter(genesis.logId, '/', '')).entries.map(e => e.at)
     expect(new Set(times).size, 'each write has its own author time').toBe(times.length)
   })
 })

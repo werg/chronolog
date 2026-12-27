@@ -55,13 +55,13 @@ const CASES: readonly Case[] = [
 
 async function measure({ name, finality, there = 4, typing }: Case): Promise<void> {
   const devices = Array.from({ length: 4 }, () => createLogIdentity()), owner = devices[0]!
-  const genesis = await createLog(host, { creator: owner, finality: finality(devices), signers: { roots: { keys: [owner.id], quorum: 'any' } }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
+  const genesis = await createLog(host, { creator: owner, finality: finality(devices), signers: { roots: { keys: [owner.id], quorum: 'any' } } })
   for (const device of devices.slice(1)) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: device.publicKeyHex, role: 'writer' })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const root = await cas.put(utf8('export default { reduce(s) { return { ok: true, state: (s || 0) + 1 } }, query(s) { return s } }'), [], 'public')
   await setup.publishContent([root])
-  await setup.bindTopic({ domain: 'app', topic: 't', module: `cas:sha256-${root}`, initialState: 0 })
+  await setup.bindTopic({ topic: 't', module: `cas:sha256-${root}`, initialState: 0 })
   await setup.close()
   const apps = await Promise.all(devices.slice(0, there).map(identity => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), engine, checkpoints: { publishEvery: 0 } })))
   const [author, neighbour] = [apps[0]!, apps[1]!]
@@ -87,7 +87,7 @@ async function measure({ name, finality, there = 4, typing }: Case): Promise<voi
   for (let i = 0; i < 3; i++) {
     await (await author.write('t', 'add', null)).finalized({ signal: AbortSignal.timeout(60_000) })
     const from = performance.now()
-    if ((await author.publishCheckpoint('app')).length > 0) roots.push(performance.now() - from)
+    if ((await author.publishCheckpoint('/')).length > 0) roots.push(performance.now() - from)
     await wait(1_000)
   }
   console.log(JSON.stringify({ name, final: { middle: Math.round(middle(took)), slowest: Math.round(Math.max(...took)) }, tries: Math.max(...tries), ...cost, root: roots.length === 0 ? null : Math.round(middle(roots)) }))

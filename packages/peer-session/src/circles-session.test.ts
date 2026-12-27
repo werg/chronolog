@@ -48,11 +48,11 @@ describe('circles on a page', () => {
       },
     })
     ids = { owner: createLogIdentity(), ben: createLogIdentity(), cem: createLogIdentity() }
-    genesis = await createLog(host, { creator: ids.owner, creatorAccountId: 'ann', domains: [{ domain: 'rows', isDefaultDomain: true, topics: ['rows'] }] })
+    genesis = await createLog(host, { creator: ids.owner, creatorAccountId: 'ann' })
     owner = await open(ids.owner)
     const { hash } = await owner.content.put(new TextEncoder().encode(ROWS), { visibility: 'public' }) as { hash: string }
     const module = `cas:sha256-${hash}`
-    await owner.bindTopic({ domain: 'rows', topic: 'rows', module, imports: { 'app/rows': module } })
+    await owner.bindTopic({ topic: 'rows', module, imports: { 'app/rows': module } })
     for (const [who, account] of [['ben', 'ben'], ['cem', 'cem']] as const) {
       expect((await owner.session.submitAuthority(admitAs(ids[who].publicKeyHex, 'writer', account))).ok).toBe(true)
     }

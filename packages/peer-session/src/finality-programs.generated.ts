@@ -2,5 +2,5 @@
 /** The CAS refs (`programRef`) of the standard finality verifier programs. */
 /** `chronolog/finality/anchor-quorum` (86422 bytes, SHA-256 602e83604dd268f73c194b134cf830238c23f46fab4ccedc96696fb392e26196). */
 export const ANCHOR_QUORUM_PROGRAM_REF = 'cas:sha256-ee300263b677e81be7fb7267c1523302c7f828705208f73d2fa100c134b604d3'
-/** `chronolog/finality/sequence` (128465 bytes, SHA-256 d7146afd07f055aeaf032e576e88c3cd08db47fa6f52684782c4c50b61c9a11f). */
-export const SEQUENCE_PROGRAM_REF = 'cas:sha256-b14be073e21dfb7962fce675b6f22b94a18f0a68328b808486e5e2ab7b5e01f5'
+/** `chronolog/finality/sequence` (128547 bytes, SHA-256 890332b3c0b35fa1d0570e44bdd3f4d4b2bf4288efa7fcb3a817e349e0741dfd). */
+export const SEQUENCE_PROGRAM_REF = 'cas:sha256-7cc16971a4548f5d6ed58392c9220e315202e20f80850d177163de6eed00f91a'

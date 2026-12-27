@@ -131,7 +131,6 @@ export class RegistryClient {
       readonly name: string
       readonly version?: string
       readonly topic?: string
-      readonly domain?: string
       readonly exportName?: string
       readonly config?: JsonValue
       readonly minBuildAttestations?: number
@@ -177,7 +176,6 @@ export class RegistryClient {
       topic: options.topic ?? resolved.name,
       module: resolved.pkgRef,
       imports,
-      ...(options.domain === undefined ? {} : { domain: options.domain }),
       ...(options.exportName === undefined ? {} : { exportName: options.exportName }),
       ...(options.config === undefined ? {} : { config: options.config }),
     })

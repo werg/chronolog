@@ -18,7 +18,7 @@ async function service() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => now, autoVote: false })
   const { logId } = await createLog(host, {
     creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner),
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(first).publicKeyHex, POLICY) }],
+    settings: { '/': { order: sequencerPolicy(orderingKeyOf(first).publicKeyHex, POLICY) } },
   })
   const chain = (by: typeof owner, heights: number, from: { height: number; head: string }, step: StepName = NO_STEP, salt = 0): SequenceCertificate[] => {
     let { height, head } = from
@@ -26,28 +26,28 @@ async function service() {
     const since = step === NO_STEP ? T0 : now
     return Array.from({ length: heights }, () => {
       const batch: SequenceBatch = { height: ++height, prev: head, step, programs: '0'.repeat(64), atMs: since + 10 * height + salt, authorityMs: since + 10 * height, ids: [] }
-      head = sequenceBatchDigest(logId, 'notes', batch)
-      return signSequencerCertificate(orderingKeyOf(by), logId, 'notes', batch)
+      head = sequenceBatchDigest(logId, '/', batch)
+      return signSequencerCertificate(orderingKeyOf(by), logId, '/', batch)
     })
   }
-  const end = (c: SequenceCertificate) => ({ height: c.batch.height, head: sequenceBatchDigest(logId, 'notes', c.batch) })
+  const end = (c: SequenceCertificate) => ({ height: c.batch.height, head: sequenceBatchDigest(logId, '/', c.batch) })
   const put = async (...certificates: SequenceCertificate[]) => {
-    const { accepted, lacks, rejected } = await host.putCertificates(logId, 'notes', certificates.map(packCertificate))
+    const { accepted, lacks, rejected } = await host.putCertificates(logId, '/', certificates.map(packCertificate))
     return { accepted, lacks, rejected: rejected.map(r => r.reason) }
   }
-  const page = (height: number) => host.certificatesAfter(logId, 'notes', height)
+  const page = (height: number) => host.certificatesAfter(logId, '/', height)
   /** The owner's keys name `by`; returns the step. */
   const step = async (by: typeof owner): Promise<StepName> => {
     now += 10_000
     const last = (await host.authorityRegisters(logId)).signers.step
-    for (const fact of stepFacts(logId, owner, last, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(by).publicKeyHex, POLICY)) }, now)) {
+    for (const fact of stepFacts(logId, owner, last, { '/': finalityBinding(sequencerPolicy(orderingKeyOf(by).publicKeyHex, POLICY)) }, now)) {
       const res = await handIn(host, logId, { domain: 'authority', ...fact })
       if (!res.ok) throw new Error(res.code)
     }
     const { number, hash } = (await host.authorityRegisters(logId)).signers.step
     return { number, hash }
   }
-  return { logId, first, second, chain, end, put, page, step, genesis: sequenceGenesis(logId, 'notes') }
+  return { logId, first, second, chain, end, put, page, step, genesis: sequenceGenesis(logId, '/') }
 }
 
 it('names the end of the chain under the last step, however far an earlier one went on', async () => {

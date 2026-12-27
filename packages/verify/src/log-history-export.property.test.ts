@@ -35,10 +35,7 @@ beforeAll(async () => {
   const member = createLogIdentity()
   const key = generateEpochKey()
   genesis = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner',
-    domains: [
-      { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },
-    ],
+    settings: { notes: { readers: { group } } },
     initialGroups: [groupEpoch(group, key)],
   })
   const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
@@ -49,11 +46,11 @@ beforeAll(async () => {
     identity: who,
     host: service,
     now,
-    domains: genesis.domains,
+    genesis,
     programs: [notes],
     initialBindings: [
-      { domain: 'feed', topic: 'feed', programHash: notes.hash, initialState: [] },
-      { domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] },
+      { topic: 'feed', programHash: notes.hash, initialState: [] },
+      { topic: 'notes', programHash: notes.hash, initialState: [] },
     ],
     store: new MemoryBytesStore(),
   })
@@ -65,16 +62,16 @@ beforeAll(async () => {
   // The two sessions' facts can share an author time; one session's never do.
   for (let i = 0; i < 5; i++) {
     for (let j = 0; j <= i % 3; j++) {
-      await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { i, j } })
-      await replica.authorCommand({ domain: 'feed', topic: 'feed', command: 'add', input: { i, j } })
+      await writer.authorCommand({ topic: 'notes', command: 'add', input: { i, j } })
+      await replica.authorCommand({ topic: 'feed', command: 'add', input: { i, j } })
     }
     expect((await writer.syncWithHost()).rejected).toEqual([])
     await replica.syncWithHost()
     clock.ms += 1_000
   }
   await replica.syncWithHost()
-  for (const domain of ['feed', 'team', 'authority']) {
-    const page = await service.pullAfter(genesis.logId, domain, '', domain !== 'team' ? {} : {
+  for (const domain of ['/', 'notes', 'authority']) {
+    const page = await service.pullAfter(genesis.logId, domain, '', domain !== 'notes' ? {} : {
       reader: signHostRequest({ to: service.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: now(), signer: owner }),
     })
     expect(page.entries).toHaveLength(domain === 'authority' ? 2 : 9)
@@ -103,7 +100,7 @@ function tamper(history: LogHistoryExport, domain: string, index: number, kind: 
 
 describe('exported log history (Layer 3)', () => {
   it('exports exactly the requested author times, rejecting mutations to the presented entries', async () => {
-    for (const domain of ['feed', 'team', 'authority']) {
+    for (const domain of ['/', 'notes', 'authority']) {
       const rows = expected.get(domain)!
       await fc.assert(fc.asyncProperty(fc.nat(), fc.nat(), fc.nat(), async (a, b, pick) => {
         const x = rows[a % rows.length]!.ms, y = rows[b % rows.length]!.ms

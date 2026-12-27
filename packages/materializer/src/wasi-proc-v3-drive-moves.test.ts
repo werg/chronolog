@@ -179,7 +179,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'mover', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+    creator: identity, creatorAccountId: 'mover',
   })
   const open = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({
@@ -193,9 +193,9 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   const app = await open(identity)
   const descriptorRef = await putWasiProcV3Descriptor(app.cas, await descriptor(app.cas))
   const std = await seedStandardModules(app.cas)
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({
-    domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+    topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptorRef] } },
   })).ok).toBe(true)
   await app.sync()

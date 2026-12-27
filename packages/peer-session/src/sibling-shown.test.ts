@@ -17,7 +17,7 @@ const LEDGER_PROGRAM = `export default {
 const ORDERS_PROGRAM = `export default {
   reduce(state, tx) {
     const shown = tx.shown || []
-    const sibling = shown.find(s => Array.isArray(s.of) && s.of[0] === 'self' && s.of[1] === 'ledger')
+    const sibling = shown.find(s => Array.isArray(s.of) && s.of[0] === 'self' && s.of[1] === 'payments')
     if (!sibling) return { ok: false, code: 'missing_sibling_proof' }
     const amountRow = sibling.rows.find(r => r.path[r.path.length - 1] === 'amount')
     const orderRow = sibling.rows.find(r => r.path[r.path.length - 1] === 'order')
@@ -52,10 +52,7 @@ describe('Phase 3A-B: sibling-domain shown (of: ["self", domain]) & submit({ ref
       creator: owner,
       finality: pol,
       trustedIssuers: [service.publicKeyHex],
-      domains: [
-        { domain: 'ledger', finality: pol, ...(ledgerPrivate ? { privacy: { content: { group: TEAM } } } : {}), topics: ['payments'] },
-        { domain: 'orders', finality: pol, isDefaultDomain: true, topics: ['orders'] },
-      ],
+      settings: { '/': { order: pol }, payments: { order: pol, ...(ledgerPrivate ? { readers: { group: TEAM } } : {}) } },
       ...(ledgerPrivate ? { initialGroups: [groupEpoch(TEAM, key)] } : {}),
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -65,19 +62,19 @@ describe('Phase 3A-B: sibling-domain shown (of: ["self", domain]) & submit({ ref
 
     const ledgerMod = 'cas:sha256-' + await app.cas.put(utf8(LEDGER_PROGRAM), [], 'public')
     const ordersMod = 'cas:sha256-' + await app.cas.put(utf8(ORDERS_PROGRAM), [], 'public')
-    expect(await app.session.bindTopic({ domain: 'ledger', topic: 'payments', module: ledgerMod, initialState: {} })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'orders', topic: 'orders', module: ordersMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'payments', module: ledgerMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'orders', module: ordersMod, initialState: {} })).toMatchObject({ ok: true })
     await app.sync()
 
     // Write payment to sibling `ledger` domain and wait for finality
     await app.write('payments', 'pay', { id: 'p-1', order: 'ord-42', amount: 99 })
-    await expect.poll(async () => { await app.sync(); return app.session.finality('ledger').finalCount }, { timeout: 30_000, interval: 100 }).toBe(1)
+    await expect.poll(async () => { await app.sync(); return app.session.finality('payments').finalCount }, { timeout: 30_000, interval: 100 }).toBe(1)
 
     // Submit to `orders` using ergonomic `refs` (no setSource needed!)
     const op1 = await app.submit({
       updates: [{ topic: 'orders', command: 'confirm', input: { key: 'k1' } }],
       refs: [{
-        domain: 'ledger',
+        domain: 'payments',
         path: ['topic', 'payments', 'p-1'],
         fields: ['order', 'amount'],
         once: ['topic', 'orders'],
@@ -85,7 +82,7 @@ describe('Phase 3A-B: sibling-domain shown (of: ["self", domain]) & submit({ ref
     })
     expect((await op1.materialized()).outcome).toBe('accepted')
     expect(await app.query('orders', null)).toEqual({
-      k1: { of: ['self', 'ledger'], order: 'ord-42', amount: 99 },
+      k1: { of: ['self', 'payments'], order: 'ord-42', amount: 99 },
     })
 
     // Zero `source/*` tracking topic created in `orders` domain (no parallel-fold serialization!)
@@ -100,7 +97,7 @@ describe('Phase 3A-B: sibling-domain shown (of: ["self", domain]) & submit({ ref
     const opDup = await app.submit({
       updates: [{ topic: 'orders', command: 'confirm', input: { key: 'k2' } }],
       refs: [{
-        domain: 'ledger',
+        domain: 'payments',
         path: ['topic', 'payments', 'p-1'],
         fields: ['order', 'amount'],
         once: ['topic', 'orders'],
@@ -109,7 +106,7 @@ describe('Phase 3A-B: sibling-domain shown (of: ["self", domain]) & submit({ ref
     expect((await opDup.materialized()).rejectionCode).toBe('shown:taken')
 
     // Forged root MUST be refused with `shown:word`!
-    const realShown = (await app.show('ledger', [{ path: ['topic', 'payments', 'p-1', 'amount'], taker: null }], { self: true }))!
+    const realShown = (await app.show('payments', [{ path: ['topic', 'payments', 'p-1', 'amount'], taker: null }], { self: true }))!
     const tamperedRoot = new Uint8Array(realShown.rows[0]!.root)
     tamperedRoot[0] = (tamperedRoot[0]! + 1) & 0xff
     const opForged = await app.submit({
@@ -125,7 +122,7 @@ describe('Phase 3A-B: sibling-domain shown (of: ["self", domain]) & submit({ ref
     open.push(pubReader)
     await pubReader.sync()
     expect(await pubReader.query('orders', null)).toEqual({
-      k1: { of: ['self', 'ledger'], order: 'ord-42', amount: 99 },
+      k1: { of: ['self', 'payments'], order: 'ord-42', amount: 99 },
     })
   }, 60_000)
 })

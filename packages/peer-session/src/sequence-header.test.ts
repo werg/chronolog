@@ -6,8 +6,8 @@ import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { prepareProgram } from './finality-runtime.js'
 import { checkSequenceHeader, SequenceRuntime, type SequenceBinding } from './sequence-runtime.js'
 import {
-  bftPolicy, bftVoteMessage, encodeQuorumProof, encodeSequenceHeader, headerNamesIds, packCertificate, sequenceBatchDigest, sequenceCommitteeId, sequenceGenesis,
-  sequenceHeader, sequenceHeaderDigest, sequenceIdsRoot, proveBatchId, batchIdAt, sequencePolicyProblem, sequencerPolicy, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceHeader, type SequencePolicy,
+  bftPolicy, bftVoteMessage, encodeQuorumProof, encodeSequenceContext, encodeSequenceHeader, headerNamesIds, packCertificate, sequenceBatchDigest, sequenceCommitteeId, sequenceGenesis,
+  sequenceHeader, sequenceHeaderDigest, sequenceIdsRoot, proveBatchId, batchIdAt, sequencePolicyProblem, rulesTooOld, sequencerPolicy, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceHeader, type SequencePolicy,
 } from './settled-sequence.js'
 
 /**
@@ -58,6 +58,23 @@ describe('the header a batch is signed by', () => {
     const many = { ...plain, ids: Array.from({ length: 4096 }, (_, i) => id(i + 1)) }
     expect(encodeSequenceHeader(sequenceHeader(many))).toHaveLength(161)
     expect(encodeSequenceHeader(sequenceHeader({ ...many, stateBefore: state }))).toHaveLength(261)
+  })
+})
+
+describe('how old the rules can be that a batch goes by', () => {
+  interface Age { readonly name: string; readonly logId: string; readonly domain: string; readonly windowMs: number; readonly rulesMs?: number; readonly atMs: number; readonly authorityMs: number; readonly count: number; readonly stands: boolean; readonly context: string }
+  const ages = JSON.parse(readFileSync(new URL('../../../test/fixtures/sequence/rules-age.json', import.meta.url), 'utf8')) as readonly Age[]
+
+  it('is the same in the vectors, in what the verifier is told, in the pinned verifier and for whoever makes one', async () => {
+    expect(ages).toHaveLength(7)
+    for (const { name, logId, domain, windowMs, rulesMs, atMs, authorityMs, count, stands, context } of ages) {
+      const policy = sequencerPolicy(keys[0]!.hex, { windowMs }), start = sequenceGenesis(logId, domain), said = bytesToHex(encodeSequenceContext(logId, domain, policy, NO_STEP, 0, start, rulesMs))
+      expect([name, said.slice(0, context.length)]).toEqual([name, context])
+      expect([name, count === 0 || !rulesTooOld({ atMs, authorityMs }, rulesMs ?? windowMs)]).toEqual([name, stands])
+      const made: SequenceBatch = { height: 1, prev: start.head, atMs, authorityMs, step: NO_STEP, programs: id(600), ids: Array.from({ length: count }, (_, i) => id(i + 1)) }
+      const { proof } = signSequencerCertificate(keys[0]!, logId, domain, made)
+      expect([name, (await checkSequenceHeader({ logId, domain, policy, ...(rulesMs === undefined ? {} : { rulesMs }), epoch: 0, step: NO_STEP, header: sequenceHeader(made), proof })).valid]).toEqual([name, stands])
+    }
   })
 })
 

@@ -5,17 +5,17 @@ import { describe, expect, it } from 'vitest'
 import { deviceSubjectOf, seatDevices, signHostRequest } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { sealGroupLockbox, type LogPrincipalIdentity } from './log-session-identity.js'
-import type { DomainOptions } from './log-session-types.js'
+import type { TopicSettings } from './log-session-types.js'
 import { checkNamedRight } from './check-named-right.js'
 import { signRight } from './shown-rights.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 
 /** A page anybody signed in may join, its owner, and people who come with their devices. */
-async function page(domain: Pick<DomainOptions, 'privacy'> = {}) {
+async function page(root: Pick<TopicSettings, 'readers'> = {}) {
   const store = new MemoryBytesStore(), host = new LogService({ identity: createLogIdentity(), store }), owner = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'owner', trustedIssuers: [host.identity.publicKeyHex],
-    domains: [{ ...domain, domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
+    settings: { '/': root },
     initialAuthority: [{ relation: 'grant', subject: '@signed-in', role: 'writer', target: 'page' }],
   })
   const boxes = { sent: 0, asked: 0 }
@@ -232,7 +232,7 @@ describe('a right shown by name', () => {
 
 describe('taking somebody off the page', () => {
   it('takes a person with all their devices and the groups\' keys, and one device alone leaves the others', async () => {
-    const p = await page({ privacy: { content: { group: 'default' } } }), [phone, laptop, bob] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const p = await page({ readers: { group: 'default' } }), [phone, laptop, bob] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const [a, b, other] = [await p.join(phone, 'ann'), await p.join(laptop, 'ann'), await p.join(bob, 'bob')]
     await p.owner.sync()
     const epoch = () => { const g = p.owner.session.authority!.latest().registers.groups.get('default')!; return g.epochs.get(g.currentEpoch)! }, first = epoch()

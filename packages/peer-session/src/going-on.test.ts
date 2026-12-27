@@ -14,7 +14,7 @@ import { signedVote, votesBy, votesOf } from './votes.fixture.js'
 
 const SLACK = 1_000, T0 = 1_800_000_000_000, ADA = 'acct:ada', DAY = 86_400_000
 const PROGRAM = 'export default { reduce(s, tx) { return { ok: true, state: [...(s || []), tx.payload] } }, query(s) { return s } }'
-const DOMAINS = [AUTHORITY_DOMAIN, 'app']
+const DOMAINS = [AUTHORITY_DOMAIN, '/']
 
 /** Ada's page, made on their laptop: whoever has the role of an owner or administrator votes, a majority. Ada has a passkey and a paper code. */
 async function page() {
@@ -23,14 +23,14 @@ async function page() {
   const [laptop, passkey, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(host, {
     creator: laptop, creatorAccountId: ADA, createdAtMs: T0, trustedIssuers: [service.publicKeyHex], finality: { signers: { roles: ['owner', 'admin'] }, quietMs: SLACK, intervalMs: 0 },
-    grants: [{ subject: `acct:${ADA}`, role: 'owner', target: 'page' }], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }], signers: { proofs: { [passkey.id]: 'passkey', [code.id]: 'code' } },
+    grants: [{ subject: `acct:${ADA}`, role: 'owner', target: 'page' }], signers: { proofs: { [passkey.id]: 'passkey', [code.id]: 'code' } },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: laptop, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: laptop, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])
-  await setup.bindTopic({ domain: 'app', topic: 't', module: `cas:sha256-${root}`, initialState: [] })
+  await setup.bindTopic({ topic: 't', module: `cas:sha256-${root}`, initialState: [] })
   await setup.close()
   const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -54,7 +54,7 @@ async function page() {
     for (const app of apps) await app.caughtUp()
   }
   const write = async (app: LogApplicationSession, what: string) => { const { id } = await app.write('t', 'add', what); await app.caughtUp(); clock.t += 5; return id }
-  const statusOf = (app: LogApplicationSession, ...ids: readonly string[]) => ids.map(id => app.session.factStatus('app', id))
+  const statusOf = (app: LogApplicationSession, ...ids: readonly string[]) => ids.map(id => app.session.factStatus('/', id))
   /** What `signer` signs with a program of its own, after `after` or after its last vote that `from` has. */
   const votes = (from: LogApplicationSession, signer: LogPrincipalIdentity, domain: string, atMs: number, list: readonly (readonly [string, number])[] = [], after = votesBy(from.session, domain, signer.publicKeyHex).at(-1)?.id) =>
     signedVote(signer, { logId: genesis.logId, domain, at: atMs, after, list, closed: atMs - SLACK })
@@ -145,7 +145,7 @@ describe('the only device is lost', () => {
     await p.settle(A, W)
     A.setOnline(false); W.setOnline(false)
     const listed = await p.write(W, 'listed')
-    await give(A.session, 'app', await given(W.session, 'app', [held(W.session, 'app', listed)!.said.copy]))
+    await give(A.session, '/', await given(W.session, '/', [held(W.session, '/', listed)!.said.copy]))
     for (let k = 0; k < 2; k++) { p.clock.t += SLACK + 50; await A.session.publishVotes() }
     for (const domain of DOMAINS) await W.session.ingestPeerVotes(domain, votesOf(A.session, domain))
     const unlisted = await p.write(W, 'unlisted')
@@ -165,14 +165,14 @@ describe('the only device is lost', () => {
     W.setOnline(true)
     await W.caughtUp()
     expect(told).toEqual([listed])
-    expect(W.session.givenUp('app')).toMatchObject([{ factId: listed, step: { number: 1 } }])
+    expect(W.session.givenUp()).toMatchObject([{ factId: listed, step: { number: 1 } }])
     await p.settle(N, W)
     await p.settle(N, W)
     // Nobody else ever had the other one: only what was written in its place is there
     expect(p.statusOf(W, before, listed, unlisted, later)).toEqual(['final', 'refused', 'unknown', 'final'])
     expect((await shown(W) as string[]).slice().sort()).toEqual(['before', 'later', 'listed', 'unlisted'])
     expect(await shown(N)).toEqual(await shown(W))
-    expect(W.session.givenUp('app')).toMatchObject([{ factId: listed, status: 'final' }])
+    expect(W.session.givenUp()).toMatchObject([{ factId: listed, status: 'final' }])
     // The laptop turns up again: it is off the page, it hangs nowhere, and nothing of its votes changes anything
     A.setOnline(true)
     await A.caughtUp().catch(() => undefined)
@@ -190,10 +190,10 @@ describe('the only device is lost', () => {
     await p.settle(N, again)
     expect(p.statusOf(again, listed)).toEqual(['refused'])
     expect(await shown(again)).toEqual(await shown(N))
-    expect(again.session.givenUp('app')).toMatchObject([{ factId: listed, status: 'final' }])
+    expect(again.session.givenUp()).toMatchObject([{ factId: listed, status: 'final' }])
     await again.close()
     const once = await p.open(ben, store)
-    expect([await shown(once), once.session.givenUp('app').length]).toEqual([await shown(N), 1])
+    expect([await shown(once), once.session.givenUp().length]).toEqual([await shown(N), 1])
   }, 120_000)
 
   it('and whoever has its key closes on in its name: the step counts at a device that had those votes first, and both come to the same', async () => {
@@ -227,17 +227,17 @@ describe('the only device is lost', () => {
     const p = await page(), A = await p.open(p.laptop), before = await p.write(A, 'before')
     await p.settle(A)
     A.setOnline(false)
-    const N = await p.signIn(), chain = votesBy(N.session, 'app', p.laptop.publicKeyHex), at = chain.at(-1)!.head.at! - 1
+    const N = await p.signIn(), chain = votesBy(N.session, '/', p.laptop.publicKeyHex), at = chain.at(-1)!.head.at! - 1
     expect(chain.length).toBeGreaterThan(1)
     await N.removeDevice(p.laptop.publicKeyHex, { proofs: [p.passkey, p.code] })
     const later = await p.write(N, 'later')
     await p.settle(N)
-    const fresh = await p.open(createLogIdentity()), other = await p.votes(N, p.laptop, 'app', at, [], chain.at(-2)!.id), cut = N.session.finality('app').finalThroughMs
-    await hand(fresh, 'app', other)
-    await hand(N, 'app', other)
+    const fresh = await p.open(createLogIdentity()), other = await p.votes(N, p.laptop, '/', at, [], chain.at(-2)!.id), cut = N.session.finality().finalThroughMs
+    await hand(fresh, '/', other)
+    await hand(N, '/', other)
     for (const app of [N, fresh]) {
       expect(p.statusOf(app, before, later)).toEqual(['final', 'final'])
-      expect(app.session.finality('app').finalThroughMs).toBe(cut)
+      expect(app.session.finality().finalThroughMs).toBe(cut)
     }
   }, 120_000)
 
@@ -250,7 +250,7 @@ describe('the only device is lost', () => {
     // Three histories by the stolen key: beside its last vote, after it with the write, and after it without
     p.clock.t += 4 * SLACK
     const stolen = new Map(await Promise.all(chains.map(async ([d, votes]) => [d, [
-      await p.votes(N, p.laptop, d, votes.at(-1)!.head.at! + 1, [], votes.at(-2)?.id), await p.votes(N, p.laptop, d, p.clock.t - SLACK, d === 'app' ? [[own, from.knownFact('app', own)!.head.at!]] : []), await p.votes(N, p.laptop, d, p.clock.t),
+      await p.votes(N, p.laptop, d, votes.at(-1)!.head.at! + 1, [], votes.at(-2)?.id), await p.votes(N, p.laptop, d, p.clock.t - SLACK, d === '/' ? [[own, from.knownFact('/', own)!.head.at!]] : []), await p.votes(N, p.laptop, d, p.clock.t),
     ]] as const)))
     p.clock.t -= 3 * SLACK
     await N.removeDevice(p.laptop.publicKeyHex, { proofs: [p.passkey, p.code] })
@@ -262,7 +262,7 @@ describe('the only device is lost', () => {
     const right = stands(from)
     expect(right[1]![0]).toHaveLength(3)
     for (let seed = 1; seed <= 12; seed++) {
-      const next = dice(seed), order = items.map(give => [next(), give] as const).sort(([a], [b]) => a - b), s = new LogSession({ logId: p.genesis.logId, genesis: p.genesis, identity: createLogIdentity(), domains: p.genesis.domains, modules: { cas: p.cas, sandbox: new QuickJsSandbox() }, now: p.now })
+      const next = dice(seed), order = items.map(give => [next(), give] as const).sort(([a], [b]) => a - b), s = new LogSession({ logId: p.genesis.logId, genesis: p.genesis, identity: createLogIdentity(), modules: { cas: p.cas, sandbox: new QuickJsSandbox() }, now: p.now })
       for (const [, one] of order) await one(s)
       expect([seed, s.authority!.latest().registers.signers.step.number, stands(s)]).toEqual([seed, 1, right])
       await s.close()
@@ -286,6 +286,6 @@ describe('the only device is lost', () => {
     await p.settle(A, N)
     expect(N.whoSigns().step.number).toBe(1)
     expect([p.statusOf(A, one), p.statusOf(N, one)]).toEqual([['final'], ['final']])
-    expect(N.session.givenUp('app')).toEqual([])
+    expect(N.session.givenUp()).toEqual([])
   }, 120_000)
 })

@@ -36,13 +36,12 @@ async function page() {
   const owner = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['doc'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(READER), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'doc', module, initialState: null })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'doc', module, initialState: null })).ok).toBe(true)
   return { host, owner, genesis }
 }
 
@@ -77,28 +76,28 @@ describe('a fold interrupted by a fault of this device', () => {
     const after = await writer.write('doc', 'see', { ref: null })
     for (const op of [first, after]) expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await refused.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'app:no' })
-    const root = stateRootOf(writer.session.getEngine('app'))
+    const root = stateRootOf(writer.session.getEngine())
 
     // A reader whose content fetches of the first node fail
     const blocked = new Set([yes]), gone = new Set<string>()
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: flakyContent(host, blocked, gone), store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await reader.sync()
-    const engine = () => reader.session.getEngine('app')
+    const engine = () => reader.session.getEngine()
     // Stopped before the first write: no outcome for it, nothing after it folded
     expect(engine().getOutcome(first.id, 0)).toBeUndefined()
     expect(engine().getOutcome(refused.id, 0)).toBeUndefined()
     expect(engine().getTopicState('doc')).toBeNull()
     expect(reader.status.interruptedFolds).toEqual([{
-      domain: 'app', reason: 'missing-content', missing: [yes], factId: first.id,
+      domain: '/', reason: 'missing-content', missing: [yes], factId: first.id,
       message: `FOLD_INTERRUPTED: waiting for content ${yes} (before fact ${first.id})`,
     }])
-    expect(reader.session.factStatus('app', first.id)).not.toBe('final')
+    expect(reader.session.factStatus('/', first.id)).not.toBe('final')
     // Still waiting after another sync while the content stays out of reach
     await reader.sync()
     expect(reader.status.interruptedFolds.map(i => i.factId)).toEqual([first.id])
     // Nobody answers for the content: whoever waits for the final state goes on waiting, also offline
     let ended = false
-    const waiting = reader.whenFinal('app').finally(() => { ended = true })
+    const waiting = reader.whenFinal().finally(() => { ended = true })
     for (let i = 0; i < 8; i++) await reader.sync()
     reader.setOnline(false)
     await new Promise(resolve => setTimeout(resolve, 300))
@@ -121,7 +120,7 @@ describe('a fold interrupted by a fault of this device', () => {
     expect(engine().getOutcome(refused.id, 0)).toMatchObject({ status: 'rejected', reason: 'app:no' })
     expect(engine().getOutcome(after.id, 0)?.status).toBe('accepted')
     expect(stateRootOf(engine())).toBe(root)
-    expect(await reader.whenFinal('app')).toMatchObject({ finalCount: 3 })
+    expect(await reader.whenFinal()).toMatchObject({ finalCount: 3 })
     await writer.close()
     await reader.close()
   }, 120_000)
@@ -143,12 +142,12 @@ describe('a fold interrupted by a fault of this device', () => {
     expect(await op.inspect()).toMatchObject(waits)
     await b.sync()
     // Everybody else has it as final, and so have the votes that b holds
-    await vi.waitFor(async () => { await a.sync(); expect(a.session.factStatus('app', op.id)).toBe('final') }, { timeout: 30_000, interval: 200 })
+    await vi.waitFor(async () => { await a.sync(); expect(a.session.factStatus('/', op.id)).toBe('final') }, { timeout: 30_000, interval: 200 })
     await b.sync()
     expect(await op.inspect()).toMatchObject(waits)
-    expect(b.session.factStatus('app', op.id)).toBe('provisional')
+    expect(b.session.factStatus('/', op.id)).toBe('provisional')
     // So does the answer of the session itself
-    const again = await b.session.authorCommand({ domain: 'app', topic: 'doc', command: 'see', input: { ref: null } })
+    const again = await b.session.authorCommand({ topic: 'doc', command: 'see', input: { ref: null } })
     expect([again.provisionalOutcome, again.pending?.missing]).toEqual([undefined, [root]])
 
     const seen: (string | undefined)[] = [], end = new AbortController()
@@ -171,7 +170,7 @@ describe('a fold interrupted by a fault of this device', () => {
     await writer.sync()
     const ops = [await writer.write('doc', 'see', { ref: null }), await writer.write('doc', 'see', { ref: null, crash: true })]
     for (const op of ops) expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
-    const root = stateRootOf(writer.session.getEngine('app'))
+    const root = stateRootOf(writer.session.getEngine())
 
     // A sandbox whose runtime runs out of host memory on the second write
     let real = new QuickJsSandbox()
@@ -189,9 +188,9 @@ describe('a fold interrupted by a fault of this device', () => {
     const identity = createLogIdentity()
     const reader = await LogApplicationSession.open({ genesis, identity, host, store, sandbox, syncIntervalMs: 0 })
     await reader.sync()
-    expect(reader.session.getEngine('app').getOutcome(ops[0]!.id, 0)?.status).toBe('accepted')
-    expect(reader.session.getEngine('app').getOutcome(ops[1]!.id, 0)).toBeUndefined()
-    expect(reader.status.interruptedFolds).toMatchObject([{ domain: 'app', reason: 'host-fault', missing: [], factId: ops[1]!.id }])
+    expect(reader.session.getEngine().getOutcome(ops[0]!.id, 0)?.status).toBe('accepted')
+    expect(reader.session.getEngine().getOutcome(ops[1]!.id, 0)).toBeUndefined()
+    expect(reader.status.interruptedFolds).toMatchObject([{ domain: '/', reason: 'host-fault', missing: [], factId: ops[1]!.id }])
     expect(reader.status.interruptedFolds[0]!.message).toContain('could not allocate memory')
     await reader.close()
 
@@ -199,8 +198,8 @@ describe('a fold interrupted by a fault of this device', () => {
     const reopened = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0 })
     await reopened.sync()
     expect(reopened.status.interruptedFolds).toEqual([])
-    expect(reopened.session.getEngine('app').getOutcome(ops[1]!.id, 0)?.status).toBe('accepted')
-    expect(stateRootOf(reopened.session.getEngine('app'))).toBe(root)
+    expect(reopened.session.getEngine().getOutcome(ops[1]!.id, 0)?.status).toBe('accepted')
+    expect(stateRootOf(reopened.session.getEngine())).toBe(root)
     await reopened.close()
 
     // It need not be reopened, nor sync: the fold tries again by itself. The reader closed its sandbox with it
@@ -210,7 +209,7 @@ describe('a fold interrupted by a fault of this device', () => {
     await staying.sync()
     expect(staying.status.interruptedFolds).toMatchObject([{ reason: 'host-fault', factId: ops[1]!.id }])
     failing = false
-    await vi.waitFor(() => { expect(staying.session.getEngine('app').getOutcome(ops[1]!.id, 0)?.status).toBe('accepted') }, { timeout: 30_000, interval: 100 })
+    await vi.waitFor(() => { expect(staying.session.getEngine().getOutcome(ops[1]!.id, 0)?.status).toBe('accepted') }, { timeout: 30_000, interval: 100 })
     expect(staying.status.interruptedFolds).toEqual([])
     await staying.close()
     await writer.close()
@@ -234,7 +233,7 @@ describe('a fold interrupted by a fault of this device', () => {
       await new ContentAddressedStore({ store }).put(utf8('ok'), [], 'public')
       await b.syncFromStore()
     }
-    await vi.waitFor(() => { expect(b.session.getEngine('app').getOutcome(op.id, 0)?.status).toBe('accepted') }, { timeout: 30_000 })
+    await vi.waitFor(() => { expect(b.session.getEngine().getOutcome(op.id, 0)?.status).toBe('accepted') }, { timeout: 30_000 })
     expect(b.status.interruptedFolds).toEqual([])
     await a.close()
     await b.close()

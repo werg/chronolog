@@ -20,13 +20,12 @@ const made = (seed: number, options: Partial<CreateDomainLogOptions>) =>
   withSeed(buildLogGenesis({ creator: ada, creatorAccountId: 'ada', createdAtMs: 1_766_500_000_000, ...options }, { issuerPublicKeyHex: host.publicKeyHex, voterId: host.id }).genesis, seed)
 
 const ordinary = made(0x61, {
-  domains: [{ domain: 'notes', topics: ['notes', 'tags'], isDefaultDomain: true }, { domain: 'diary', topics: ['days'], privacy: { content: { group: hex(fill(0x20)) } } }],
+  settings: { days: { readers: { group: hex(fill(0x20)) } } },
   ingressRateLimit: { maxPerWindow: 600, windowMs: 60_000 },
 })
 const home = made(0x62, {
   grants: [], signers: { list: { keys: [ada, phone, code].map(k => principalOf(k.publicKeyHex)), quorum: 'any' }, proofs: { [principalOf(code.publicKeyHex)]: 'code' },
     helpers: { weights: Object.fromEntries([ben, cleo].map(k => [principalOf(k.publicKeyHex), 1])), threshold: 2 } },
-  domains: [{ domain: 'home', topics: ['pages', 'devices'] }],
 })
 const described = (name: string, genesis: DomainLogGenesis) => {
   const { seed, parts } = decodeGenesis(genesisBytes(genesis))
@@ -52,11 +51,11 @@ const refused = [
   { name: 'one part twice', bytes: bytes([...parts.slice(0, 1), ...parts]) },
   { name: 'a part it does not have', bytes: bytes([...parts, ['notice', 1]]) },
   { name: 'two parts changed places', bytes: bytes(swapped) },
-  { name: 'domains out of order', bytes: bytes([...parts.slice(0, -2), parts.at(-1)!, parts.at(-2)!]) },
-  { name: 'one domain twice', bytes: bytes([...changed('domains', 3), parts.at(-1)!]) },
-  { name: 'fewer domains than it says', bytes: bytes(parts.slice(0, -1)) },
+  { name: 'topics out of order', bytes: bytes([...parts.slice(0, -2), parts.at(-1)!, parts.at(-2)!]) },
+  { name: 'one topic twice', bytes: bytes([...changed('settings', 4), parts.at(-1)!]) },
+  { name: 'fewer topics than it says', bytes: bytes(parts.slice(0, -1)) },
   { name: 'a part with two values', bytes: bytes(parts.map(p => p[0] === 'skew' ? [...p, 1] : p)) },
-  { name: 'more than 1,000 domains', bytes: bytes([...changed('domains', 1001).slice(0, -2), ...Array.from({ length: 1001 }, (_, i) => [`domain/d${String(i).padStart(4, '0')}`, null])]) },
+  { name: 'more than 1,000 topics', bytes: bytes([...changed('settings', 1001).slice(0, -3), ...Array.from({ length: 1001 }, (_, i) => [`topic/d${String(i).padStart(4, '0')}`, null])]) },
   { name: 'a seed of 16 bytes', bytes: bytes(parts, fill(0x61, 16)) },
   { name: 'a byte after the end', bytes: `${bytes(parts)}00` },
 ]
@@ -74,8 +73,8 @@ const homeParts = decodeGenesis(hexToBytes(good[1]!.bytes))
 const shown = [
   shownFrom(homeParts, 'signers', home.logId, 'signers', true, 'who signs for the Home'),
   shownFrom({ seed, parts }, 'start', ordinary.logId, 'start', true, 'the hash of its first lists'),
-  shownFrom({ seed, parts }, 'domain/diary', ordinary.logId, 'domain/diary', true, 'one domain'),
-  shownFrom({ seed, parts }, 'domain/diary', ordinary.logId, 'domain/notes', false, 'one domain as another'),
+  shownFrom({ seed, parts }, 'topic/days', ordinary.logId, 'topic/days', true, 'the settings of one topic'),
+  shownFrom({ seed, parts }, 'topic/days', ordinary.logId, 'topic/authority', false, 'the settings of one topic as another\'s'),
   shownFrom({ seed, parts }, 'signers', home.logId, 'signers', false, 'another log\'s signers'),
 ]
 writeFileSync(new URL('../packages/kernel/vectors/genesis-v1.json', import.meta.url), `${JSON.stringify({ good, refused, noLog, shown }, null, 1)}\n`)

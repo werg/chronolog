@@ -80,7 +80,7 @@ describe('circles in the log', () => {
 
   /** A page with an owner, an administrator, and the writers Ben and Cem. Ben started a circle and is alone in it. */
   class Page {
-    readonly genesis = buildLogGenesis({ creator: owner, creatorAccountId: 'ann', createdAtMs: T0, trustedIssuers: [issuer.publicKeyHex], domains: [{ domain: 'notes', topics: ['list'], isDefaultDomain: true }] }).genesis
+    readonly genesis = buildLogGenesis({ creator: owner, creatorAccountId: 'ann', createdAtMs: T0, trustedIssuers: [issuer.publicKeyHex] }).genesis
     readonly rules = authorityGenesisOf(this.genesis)
     regs = AuthorityRegisters.initial(this.rules)
     time = T0

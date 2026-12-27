@@ -76,13 +76,13 @@ export async function pageWithHosts(names: readonly string[] = ['one', 'two'], c
   } })
   const owner = createLogIdentity(), genesis = await createLog(hosts[0]!.service, {
     creator: owner, createdAtMs: clock.t, ...rules(owner), initialGroups: [groupEpoch(GROUP, KEY)],
-    domains: [{ domain: 'open', isDefaultDomain: true, topics: ['a'] }, { domain: 'team', topics: ['b'], privacy: { content: { group: GROUP } } }],
+    settings: { b: { readers: { group: GROUP } } },
   })
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: hosts[0]!.service, genesis, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: genesis.logId, identity: owner, host: hosts[0]!.service, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   setup.setGroupKey(GROUP, KEY)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
-  for (const [domain, topic] of [['open', 'a'], ['team', 'b']] as const) if (!(await setup.bindTopic({ domain, topic, module, initialState: [] })).ok) throw new Error(`${topic} isn't bound`)
+  for (const topic of ['a', 'b']) if (!(await setup.bindTopic({ topic, module, initialState: [] })).ok) throw new Error(`${topic} isn't bound`)
   await setup.close()
   const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore(), options: Partial<OpenLogApplicationOptions> = {}): Promise<LogApplicationSession> => {
     const app = await LogApplicationSession.open({ genesis, identity, host: reach(hosts[0]!.listed.address), store, syncIntervalMs: 0, now, hosts: { patienceMs: PATIENCE_MS }, ...options })

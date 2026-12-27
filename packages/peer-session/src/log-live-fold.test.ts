@@ -39,14 +39,13 @@ async function page() {
   const genesis = await createLog(host, {
     creator: owner,
     finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['ledger', 'extra'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(LEDGER), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'ledger', module, initialState: { n: 0, h: 0 } })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'ledger', module, initialState: { n: 0, h: 0 } })).ok).toBe(true)
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
     await host.vote()
@@ -78,7 +77,7 @@ async function page() {
     const hash = `cas:sha256-${await cas.put(new TextEncoder().encode(source), [], 'public')}`
     const res = topic === 'ledger'
       ? await setup.rebindTopic({ topic, module: hash })
-      : await setup.bindTopic({ domain: 'app', topic, module: hash, initialState: { n: 0, h: 0 } })
+      : await setup.bindTopic({ topic, module: hash, initialState: { n: 0, h: 0 } })
     expect(res.ok).toBe(true)
   }
   return { open, settle, writes, owner, writer, third, setup, rebind, clock }
@@ -93,7 +92,7 @@ async function refoldedCopy(store: MemoryBytesStore): Promise<MemoryBytesStore> 
 
 /** Everything a fold leaves that a reader can see: state root and state, outcomes. */
 function foldOf(app: LogApplicationSession) {
-  const engine = app.session.getEngine('app')
+  const engine = app.session.getEngine()
   const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.index}`.localeCompare(`${b.factId}:${b.index}`))
   return { root: stateRootOf(engine), state: engine.exportState(), outcomes }
 }
@@ -129,12 +128,12 @@ describe('the live fold goes on from itself', () => {
     await writes(author, 0, 5)
     await author.sync()
     await reader.sync()
-    expect(reader.session.unfinalFacts('app')).toBe(5)
+    expect(reader.session.unfinalFacts()).toBe(5)
     await reader.session.flush()
     const before = foldOf(reader)
     const changes = vi.fn()
     const off = reader.session.onChange(changes)
-    const exports = vi.spyOn(reader.session.getEngine('app'), 'exportState')
+    const exports = vi.spyOn(reader.session.getEngine(), 'exportState')
     await reader.sync()
     await reader.session.flush()
     expect.soft(exports).not.toHaveBeenCalled()
@@ -143,7 +142,7 @@ describe('the live fold goes on from itself', () => {
     exports.mockRestore()
     const start = reduces()
     await settle(reader)
-    expect(reader.session.unfinalFacts('app')).toBe(0)
+    expect(reader.session.unfinalFacts()).toBe(0)
     expect(reduces() - start).toBe(0)
     expect(foldOf(reader)).toEqual(before)
     await reader.session.flush()
@@ -169,15 +168,15 @@ describe('the live fold goes on from itself', () => {
     expect(reduces() - r1).toBe(0)
     expect(counter('refolded') - refolded1).toBe(0)
     expect((await app.query<{ n: number }>('ledger', null)).n).toBe(200)
-    expect(app.session.finality('app').finalThroughMs).toBeNull()
+    expect(app.session.finality().finalThroughMs).toBeNull()
     await app.session.flush()
     await expectSameFold(app, store, open, 200)
 
     // Final: the settled fold takes the final facts (once each); the live fold folds nothing again
     const r2 = reduces(), refolded2 = counter('refolded')
     await settle(app)
-    expect(app.session.finality('app').finalThroughMs).not.toBeNull()
-    expect(app.session.unfinalFacts('app')).toBe(0)
+    expect(app.session.finality().finalThroughMs).not.toBeNull()
+    expect(app.session.unfinalFacts()).toBe(0)
     expect(counter('refolded') - refolded2).toBe(0)
     expect(reduces() - r2).toBeLessThanOrEqual(200)
     expect((await app.history({ limit: 1, final: true })).commands[0]?.final).toBe(true)
@@ -193,7 +192,7 @@ describe('the live fold goes on from itself', () => {
     const r4 = reduces()
     const restored = await open(store)
     expect(reduces() - r4).toBe(0)
-    await restored.session.holdEarlier('app')
+    await restored.session.holdEarlier()
     expect(reduces() - r4).toBe(0)
     expect(foldOf(restored)).toEqual(expected)
     await restored.close()
@@ -239,7 +238,7 @@ describe('the live fold goes on from itself', () => {
 
     // Final as well: the same fold every way, and on reopen
     await settle(app, other)
-    expect(app.session.unfinalFacts('app')).toBe(0)
+    expect(app.session.unfinalFacts()).toBe(0)
     expect(foldOf(app)).toEqual(foldOf(other))
     await app.session.flush()
     await expectSameFold(app, store, open, 203)

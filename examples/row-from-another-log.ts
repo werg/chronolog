@@ -7,14 +7,14 @@ import { bind, closeAll, newLog, openLog, soon } from './logs.ts'
 const bank = createLogIdentity(), shop = createLogIdentity()
 try {
   // A log that keeps payments, each under a key of its own
-  const payments = await openLog(await newLog(bank, ['payments']), bank)
+  const payments = await openLog(await newLog(bank), bank)
   await bind(payments, 'payments', `export default {
     reduce(state, tx) { return { ok: true, state: { ...state, [tx.payload.id]: tx.payload } } },
   }`)
   await payments.write('payments', 'pay', { id: 'p-7f3a', order: 41, amount: 20 })
 
   // A shop. Its owner says once whose word counts, and calls that log "bank"
-  const orders = await openLog(await newLog(shop, ['orders']), shop)
+  const orders = await openLog(await newLog(shop), shop)
   await bind(orders, 'orders', `export default {
     reduce(state, tx) {
       const same = (a, b) => JSON.stringify(a) === JSON.stringify(b), { rows } = (tx.shown || []).find(s => s.of === 'bank') || { rows: [] }
@@ -26,12 +26,12 @@ try {
     },
     query(state) { return state },
   }`)
-  await orders.setSource('bank', { logId: payments.logId, domain: 'app', topics: ['payments'] }, { for: 'app' })
+  await orders.setSource('bank', { logId: payments.logId, domain: '/', topics: ['payments'] }, { for: '/' })
 
   // Anybody who may read the payment shows it: these rows, one short proof, and the signatures under it
   const payment = ['topic', 'payments', 'p-7f3a']
   const rows = [{ path: payment, taker: ['topic', 'orders'] }, { path: [...payment, 'order'], taker: null }, { path: [...payment, 'amount'], taker: null }]
-  const shown = await soon(() => payments.show('app', rows, { as: 'bank' }), 'the payment is final and signed')
+  const shown = await soon(() => payments.show('/', rows, { as: 'bank' }), 'the payment is final and signed')
   const paid = async () => (await (await orders.submit({ updates: [{ topic: 'orders', command: 'paid', input: null }], shown })).materialized())
   assert.equal((await paid()).outcome, 'accepted')
   assert.deepEqual(await orders.query('orders', null), { 41: { paid: 20 } })

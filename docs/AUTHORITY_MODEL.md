@@ -57,10 +57,10 @@ not revoked. Agent is a kind of principal, not a capability: `ctx.principal(p).k
 
 ### 2.2 Targets
 
-A target is `page`, `domain:<d>`, `keys:<group>` (a key group), `branch:<b>` or `topic:<t>`.
+A target is `page`, `keys:<group>` (a key group), `branch:<b>` or `topic:<t>`. A domain is the topic it begins at: a role on the domain `ledger` is one on `topic:ledger`, and one on the root's is on `topic:/`.
 Every target but the page has one parent. A topic's is the name above it: above `games/duel/board`
-stand `games/duel/*`, `games/duel`, `games/*` and `games`, then its domain, then the page
-([TOPIC_TREE.md](TOPIC_TREE.md)). The parent of a domain, key
+stand `games/duel/*`, `games/duel`, `games/*` and `games`, then the root `/`, then the page
+([TOPIC_TREE.md](TOPIC_TREE.md)). Above a topic that begins a domain stands the page at once: what one may do in a domain passes nothing on to another. The parent of a key
 group or branch is `page`. A grant on a target applies to its descendants. A machine is its
 topic (`topic:vm/<name>`). A ledger contract is its topic. No other target kinds are needed. A
 program that needs finer scoping (a document, a method) checks that itself after `ctx.can`.
@@ -107,9 +107,9 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
 | `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
 | `bind` | page, domain, topic | `bind`, `release`, `unrelease`, and which other logs' rows a domain's programs get (`source` with a `domain`) | action `bind` |
-| `govern` | page | rule set, role definitions, the capability catalog, quorum, domain finality/privacy/registry declarations, admission widening, sources, guardians, retention, `route`, `target_policy`, `domain_guest_limits` | action `admin` (today held only by owner) |
+| `govern` | page | rule set, role definitions, the capability catalog, quorum, what topics set (`settings`), registry entries, admission widening, sources, guardians, retention, `route`, `target_policy` | action `admin` (today held only by owner) |
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
-| `anchor` | domain | voting: finality, and the roots of checkpoints. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
+| `anchor` | domain | voting: finality, and the roots of checkpoints. A verifier's signer or committee context is `holders('anchor', topic:<domain>, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
 | `moderate` | page, domain | `ban`, `withdraw`, `hide` | `has('admin')` on these |
 
@@ -180,11 +180,11 @@ differences:
 ### 2.5 Grants
 
 ```
-{ relation: 'grant', subject: 'acct:alice', role: 'writer', target: 'page', until?: <authority ms> }
+{ relation: 'grant', subject: 'acct:alice', role: 'writer', target: 'page', untilMs?: <authority ms> }
 { relation: 'revoke_grant', subject, role, target }
 ```
 
-There is one grant per (subject, role, target). Granting again replaces `until`.
+There is one grant per (subject, role, target). Granting again replaces `untilMs`.
 
 **Dominance.** To grant, change or revoke role `R` on target `T`, the author must hold `admit` on
 `T` and every capability in `R` on `T`. To what works for them (§2.13) somebody grants what they have, without `admit`. Revoking a device or banning a principal is a whole-subject
@@ -194,6 +194,12 @@ what the account holds and what each of its devices holds, since a role mostly s
 group `G` means holding every capability `G` holds (`subject_cap(G, …)`, which is small).
 Invites (`invite` with role, target, `maxUses`, expiry) and join approval follow the same rule
 when they are created.
+
+**Nobody passes on a right for longer than they have it.** Whoever has a role until Friday gives it until Friday at the latest, by a grant, by raising the end of one that
+is there, or by putting somebody into a group: there each right of the group is needed as long as the member has it, so until the group's own end where that comes first. An invitation, an approval with a role,
+a capability added to a role, a key bound to an account that didn't sign in as it, a keyring and a recovery keyring's `read` give without an end, so they take a right that has none. Somebody whose
+rights end can grant with an end first, and then approve who has the role already. A right that comes from another log with `age` ends too, and is only renewed. Taking away, confirming a sign-in, and what somebody
+lends to what works for them (§2.13: it ends with what they have) take no more than holding it now.
 
 **An account the page names has the role named there, and nothing beside it from `@signed-in`.** A grant to `acct:<id>` on the page
 names it. From then on what `@signed-in` is granted *on the page* no longer counts for that account. It goes by the grant, not by the clock:
@@ -304,8 +310,8 @@ Seals stay, and gain these resources:
   or a sealed sovereign domain.
 - `govern` on `page` freezes the whole authority (a "sealed set").
 
-The existing ones stay: `bind`, `release`, `finality`, `privacy`, `authority_rules`,
-`registry:<name>`, plus `uses` (a domain's registry names). Sealing needs `seal` on the target plus
+The others are `bind`, `release`, `authority_rules`, `registry:<name>`, and for what a domain sets `settings.order`, `settings.readers`,
+`settings.limits` and `settings.allows`. A seal of these keeps what holds in the domain, also where it came from a topic above, which can go on changing ([sovereign domains](SOVEREIGN_DOMAINS.md) §1). Sealing needs `seal` on the target plus
 dominance over what it freezes.
 
 Seals only accumulate: nothing lifts one. A sealed binding never changes. A rebind is refused even
@@ -334,7 +340,7 @@ These stop naming roles in their own fields and become grants:
 | `org_group_role(G, R)` | `grant(org:G, R, page)` |
 | `group_policy` (roles/owners/accounts/principals/prefixes) | `target_policy(keys:<g>, inherit:false)` plus `read` grants on `keys:<g>` (the cut limits read on a key group, §2.2). Account prefixes become an attested org group or a named group. |
 | `branch_policy` read lists | Stay, evaluated by the host at delivery (§2.2). `read` grants on `branch:<b>` in a private domain are the way to also hide the content. `hidden` stays a branch display flag. |
-| `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. How much guests may write is a setting of each domain (`domain_guest_limits`: per key, account and all together), counted by the fold ([FINALITY.md](FINALITY.md#guest-limits)). Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
+| `guest_writes` (`who`, `topics`, `limits`) | `grant(@signed-in\|@anyone, <role>, topic:<t>)`. A key that has not joined and holds `write` only on topics is a guest: its write lands at once as a guest's (`tx.guest`, its credential's account) and joins nothing. How much guests may write is a setting of each domain (`limits.guests`: per key, account and all together), counted by the fold ([FINALITY.md](FINALITY.md#guest-limits)). Whether a visitor's write is a member's or a guest's is read from the grants (page or topics), never from whether the key joined before; either way its execution claims need `decide`. |
 | `derivation_deciders` | `decide` |
 | `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], need, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. `gated` may also name `@anyone`, `@signed-in`, organizations and `@invite` (below). Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group, a list of accounts, or `holders:<cap>`. Each account counts once ([How a proposal is decided](#how-a-proposal-is-decided)). The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
@@ -456,7 +462,7 @@ with an earlier date would otherwise turn a payment round that somebody already 
   account keeps its place, and the number of voices needed is counted from all governors, so nobody gains by removing others.
 - **A step of the signers holds at once** too, for the same reason. How many it takes and how long, only whoever decides changes.
 
-The table says what becomes of each relation. It is the one in the code, where a relation without a row does not compile, and the test
+The table says what becomes of each relation, and of `settings` by its parts: `rulesMs` goes with `settings.order`, `authorTime` with `settings.readers`. It is the one in the code, where a relation without a row does not compile, and the test
 goes through every row with an act of each kind.
 
 | Relation | | Why |
@@ -464,11 +470,11 @@ goes through every row with an act of each kind.
 | `bind` | waits | the program of a topic, and its config |
 | `rebind` | waits | the program of a topic, and its config |
 | `registry_entry` | waits if | the domain uses the name; otherwise no program of the domain names it |
-| `domain_uses` | waits | which interpreters and ways of finality the domain may use |
-| `domain_finality` | waits | who makes the domain final |
+| `settings.allows` | waits | which interpreters and ways of finality the domain may use |
+| `settings.order` | waits | who makes the domain final, and by how old rules |
 | `signers_ask` | at once | it only asks: it takes another key, or days, to make a step of it |
 | `signers_say` | at once | a stolen key has to go quickly; how many it takes and how long, only whoever decides about the rules changes |
-| `domain_privacy` | waits | who can read the domain |
+| `settings.readers` | waits | who can read the domain |
 | `approval` | waits if | it guards a topic of the domain, or did; otherwise it guards nothing of the domain |
 | `issuers` | waits | who says which person a device belongs to |
 | `history_retention` | waits | how long anybody can check the past |
@@ -509,7 +515,7 @@ goes through every row with an act of each kind.
 | `admission_mode` | at once | how one comes to a page, not what one may do there |
 | `approval_scope` | at once | how one comes to a page, not what one may do there |
 | `default_role` | at once | it gives nobody anything: the approval that uses it has its own row |
-| `domain_guest_limits` | at once | a ledger's entries are not counted against them |
+| `settings.limits` | waits if | it changes the fuel of a fact of the domain; otherwise a ledger's entries are not counted against what guests may write |
 | `hosts` | at once | where the log lies, not what it says |
 | `recovery_request` | at once | it only asks |
 | `recovery_number` | at once | it only lets two people compare |
@@ -546,7 +552,7 @@ await app.setQuorum({ gated: ['govern'], need: 2, approvers: ['acct:ann', 'acct:
   `of: 'voices'` of those who said yes or no.
 - **`least`:** so many, or this part of all, have to say something, if only `abstain`.
 - **`voteMs`:** how long voices come in, at most 21 days. It is decided then and not before. Without it a proposal has passed once enough say yes.
-- **`kinds`:** other rules for some kinds of change, by the relation: `{ domain_finality: { need: [3, 4] } }`. A proposal has to meet the rule of each kind in it.
+- **`kinds`:** other rules for some kinds of change, by the relation, and for what a topic sets by the part: `{ 'settings.order': { need: [3, 4] }, bind: { need: 2 } }`. A proposal has to meet the rule of each kind in it, so a statement that names two parts of the settings has to meet both.
 
 A person has one voice, however many devices they have. Only those have one who were here when the proposal was made: a part is taken of them.
 The last word of each counts. `{ for: voter }` gives one's voice to somebody else for this proposal (`app.voterOf(account)` is their name). A
@@ -557,13 +563,13 @@ rule sees voters by a name made of a hash. It says nothing about the person, and
 in force: of two that contradict each other the first one carried out holds. With a notice, nothing but a decision changes the rules, whatever `gated` names, and the decision
 has the `bind` and `govern` that this takes. So a member who holds neither can propose it.
 
-**`votes`: the voices stand in a domain of their own.** At most 64 people decide in the authority itself, since every device loads that at the start. For more, name a domain and bind the
-program that counts there. The rule is then the program's setting:
+**`votes`: the voices stand in a domain of their own.** At most 64 people decide in the authority itself, since every device loads that at the start. For more, begin a domain with the genesis
+(`settings: { decision: { readers: 'public' } }`) and bind the program that counts there, to `decision/*` and `decision/*/*`. A voice is a command to `decision/<vote>/<part>`. The rule is then the program's setting:
 
 ```ts
 const modules = await seedStandardModules(app.cas)
-await app.bindTopic({ domain: 'votes', module: modules['chronolog/votes'], ...votesBinding({ need: [1, 2], of: 'voices', least: [1, 10], voteMs: 7 * DAY }) })
-await app.setQuorum({ gated: ['govern'], approvers: '@signed-in', votes: 'votes', noticeMs: 14 * DAY, fallback: ['acct:ann', 'acct:ben', 'acct:cem'] })
+await app.bindTopic({ module: modules['chronolog/votes'], ...votesBinding({ need: [1, 2], of: 'voices', least: [1, 10], voteMs: 7 * DAY }) })
+await app.setQuorum({ gated: ['govern'], approvers: '@signed-in', votes: 'decision', noticeMs: 14 * DAY, fallback: ['acct:ann', 'acct:ben', 'acct:cem'] })
 ```
 
 `propose`, `endorse`, `voice` and `carryOut` are the same for both. Here `carryOut` first has the voices counted, then shows the authority the outcome. An outcome counts only under a root
@@ -598,7 +604,7 @@ not write there. The same goes for any change that would leave too few. What rem
 - **A stolen issuer key lets in people who don't exist, so taking one off is quick:** `changeSigners([{ distrust: [principalOf(key)] }])`, a step of the log's signers. With two of the
   owner's keys it holds at once, with one alone after the signers' waiting time. It never adds anybody.
 
-*Open:* who validates can be named by a role (`domain_finality` with `roles`). A grant of that role then waits, as the table has it.
+*Open:* who validates can be named by a role (an `order` with `roles`). A grant of that role then waits, as the table has it.
 Whether a member who takes a seat by a rule in force needs no waiting is for the consensus to say.
 
 ### 2.10 Rights that others can check
@@ -722,9 +728,11 @@ the only device is lost, nobody closes that time any more. So the step names for
 - **What a device called final after T by other votes goes back.** It says so (`givenUp(domain)`, `onGivenUp`), and its own writes among it are written again. That happens where the one who is gone went on voting out of everybody's sight.
 - **A domain that isn't named closes the time up to the step by its own voters,** as after every removal. So a step names one only if too few of them are left, and no votes only if nothing was ever closed.
 - T is before the step and never before where the domain went on from earlier. Refused are also domains with an order, which goes on from its last batch, those settled by topics or by members who are present, and those whose orderer the same step names.
+- **Where somebody orders the authority itself, the step that replaces them names their last batch that counts** (`{ goesOn: { authority: [its time, [its digest]] } }` beside `orders`; time 0 and the chain's genesis head if there is none). It is judged by the registers right after that batch,
+  and needs nobody to place it. What came after that batch falls away, and the next orderer takes it in again ([ONE_TREE.md](ONE_TREE.md#who-orders-the-rules)). Without `goesOn` it is an ordinary change, which the present orderer places as the last thing they do.
 - In every other domain it counts once the step itself is final. In the authority it counts at once, and whoever votes after it decides about the step too: those before it could have closed its time without it.
 
-`changeSigners`, `removeDevice` and `removePerson` name all this by themselves: the time that is final on this device, after they asked the service for the votes it has. Where one key alone asks, and the step comes days later, they do so
+`changeSigners`, `removeDevice` and `removePerson` name all this by themselves: the time that is final (of ordered rules the last batch) on this device, after they asked the service for the votes it has. Where one key alone asks, and the step comes days later, they do so
 only if the log has waited for one of those who go for longer than `intervalMs`. If that one comes back in these days, stop the change and ask anew. `goOnWithout({ with })` is for a log that waits for somebody
 who is off the page already.
 
@@ -914,7 +922,8 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `revoke_keyring`, and `revoke_device` of a keyring that is somebody's | None for its person; else `govern` (page). `admit` (page) + D for a keyring without `admit`, or one the author let in |
 | `ban`, and lifting one | `admit` or `moderate` (page) + D over the subject; for an account, over it and each of its devices not removed |
 | `group`, `group_member` | `admit` (page) + D over the group |
-| `role`, `capability`, `target_policy`, `quorum`, `issuers`, `source`, `guardians`, `history_retention`, `route`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
+| `role`, `capability`, `target_policy`, `quorum`, `issuers`, `source`, `guardians`, `history_retention`, `route`, `settings`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
+| `settings` with a topic alone, right below a name whose `*` has settings | `introduce` (that topic): it begins a domain ([topics as a tree](TOPIC_TREE.md#domains-that-begin-later)) |
 | `approval` | `govern` (page), and in a log of one owner a device of theirs. Once it is set, an approval ([approvals](APPROVALS.md)) |
 | `source` with a `domain` | `bind` (that domain) |
 | admission tightening | `admit` (page) |
@@ -1324,8 +1333,7 @@ The 10k cold open gets a budget test against the numbers above.
   preset.
 - **Rotations** under this design are incremental deltas, where the jet is a full re-evaluation.
 
-So the authority fold has no jet. `delegation-workload.ts` is the workload of the Reference vs SQL/DBSP
-differential tests and the benchmarks.
+So the authority fold has no jet.
 
 ## 11. Privacy: who reads the rights
 

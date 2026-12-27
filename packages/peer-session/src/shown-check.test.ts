@@ -25,7 +25,7 @@ function judged(list: readonly (LogEntry | Says)[]): readonly Judged[] {
 }
 
 function device(check: ShownCheck, from: DomainFoldState | null = null) {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: LOG, shown: check })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG, shown: check })
   e.registerProgram(program)
   if (from === null) e.bindInitial('a', PROG, [])
   else e.importState(from)

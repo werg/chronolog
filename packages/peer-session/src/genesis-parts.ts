@@ -5,7 +5,7 @@
 import { bytesToHex, compareBytes, hexToBytes, isPrincipalId, utf8 } from '@chronolog/canonical'
 import { decodeGenesis, encodeGenesis, genesisId, GENESIS_PARTS, GenesisError, showGenesisPart, type GenesisParts, type ShownPart } from '@chronolog/kernel'
 import { startHash, type GenesisSigners } from './authority-signers.js'
-import type { AnchorBinding, DomainLogGenesis, DomainRecord, ForkOriginMetadata } from './log-session-types.js'
+import type { DomainLogGenesis, ForkOriginMetadata, TopicSettings } from './log-session-types.js'
 
 const HEX = /^(?:[0-9a-f]{2}){32,}$/u, REF = 'cas:sha256-'
 type Plain = null | boolean | number | string | Uint8Array | readonly Plain[] | { readonly [name: string]: Plain }
@@ -36,18 +36,18 @@ const refBytes = (ref: string): Uint8Array => {
 }
 
 /** `startHash` of a genesis: asked for with every id and every copy of it, which share their records. */
-const starts = new WeakMap<GenesisSigners, { readonly creator: string; readonly finality: unknown; readonly domains: unknown; readonly hash: string }>()
-function startOf({ creator, signers, authorityFinality: finality, domains }: Omit<DomainLogGenesis, 'logId'>): string {
+const starts = new WeakMap<GenesisSigners, { readonly creator: string; readonly settings: unknown; readonly hash: string }>()
+function startOf({ creator, signers, settings }: Omit<DomainLogGenesis, 'logId'>): string {
   const known = starts.get(signers)
-  if (known !== undefined && known.creator === creator && known.finality === finality && known.domains === domains) return known.hash
-  const hash = startHash({ creator, signers, domains: [{ domain: 'authority', finality }, ...domains] })
-  starts.set(signers, { creator, finality, domains, hash })
+  if (known !== undefined && known.creator === creator && known.settings === settings) return known.hash
+  const hash = startHash({ creator, signers, settings })
+  starts.set(signers, { creator, settings, hash })
   return hash
 }
 
 function partsOf(genesis: Omit<DomainLogGenesis, 'logId'>): GenesisParts {
   if (!isPrincipalId(genesis.creator)) throw new GenesisError('the creator is named by the id of their key')
-  const { proofs, helpers, ...signers } = genesis.signers
+  const { proofs, helpers, ...signers } = genesis.signers, settings = Object.entries(genesis.settings).map(([topic, own]) => [`topic/${topic}`, toPart(own)] as const).sort(([a], [b]) => compareBytes(utf8(a), utf8(b)))
   const values: Record<typeof GENESIS_PARTS[number], unknown> = {
     creator: genesis.creator,
     account: genesis.creatorAccountId ?? null,
@@ -57,19 +57,17 @@ function partsOf(genesis: Omit<DomainLogGenesis, 'logId'>): GenesisParts {
     grants: genesis.grants,
     signers: { ...signers, proofs: pairs(proofs), helpers: helpers === null ? null : { ...helpers, weights: pairs(helpers.weights) } },
     start: startOf(genesis),
-    finality: genesis.authorityFinality,
-    signals: genesis.signals,
     issuers: genesis.trustedIssuers,
     skew: genesis.maxAttestationSkewMs,
     rate: genesis.ingressRateLimit ?? null,
     origin: genesis.origin ?? null,
-    domains: genesis.domains.length,
+    settings: settings.length,
   }
   return {
     seed: hexToBytes(genesis.seed),
     parts: [
       ...GENESIS_PARTS.map(name => [name, toPart(values[name])] as const),
-      ...genesis.domains.map(({ domain, ...record }) => [`domain/${domain}`, toPart(record)] as const),
+      ...settings,
     ],
   }
 }
@@ -117,9 +115,7 @@ export function readGenesis(bytes: Uint8Array): DomainLogGenesis {
         proofs: table(proofs) as GenesisSigners['proofs'],
         helpers: helpers === null ? null : { ...fromPart(helpers) as { threshold: number }, weights: table(helpers.weights) as Record<string, number> },
       },
-      authorityFinality: at<AnchorBinding>('finality'),
-      domains: genesis.parts.slice(GENESIS_PARTS.length).map(([name, value]) => ({ domain: name.slice('domain/'.length), ...fromPart(value) as Omit<DomainRecord, 'domain'> })),
-      signals: at('signals'),
+      settings: Object.fromEntries(genesis.parts.slice(GENESIS_PARTS.length).map(([name, value]) => [name.slice('topic/'.length), fromPart(value) as TopicSettings])),
       trustedIssuers: at('issuers'),
       maxAttestationSkewMs: at('skew'),
       ...(rate !== null ? { ingressRateLimit: rate } : {}),

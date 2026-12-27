@@ -20,7 +20,7 @@ import { sequencerPolicy } from './settled-sequence.js'
 
 const DAY = 86_400_000
 
-const back = (s: LogSession) => s.finality('notes').sequence!.waiting
+const back = (s: LogSession) => s.finality().sequence!.waiting
 
 /** A log in which `before` is final everywhere, and `stolen` only at the writer's device: a thief ordered it, and the next orderer never saw that. */
 async function split(options: Partial<LogSessionOptions> = {}) {
@@ -31,7 +31,7 @@ async function split(options: Partial<LogSessionOptions> = {}) {
   const before = await write(w, 'before')
   await gossip(a, w, q, n)
   await settle(a, w, q, n)
-  const { height } = a.finality('notes').sequence!
+  const { height } = a.finality().sequence!
   const stolen = await write(w, 'stolen')
   await write(a, 'after')
   /** The thief orders what `w` has; from the owner both have the closings alone. */
@@ -63,10 +63,10 @@ describe('a log that goes on from before what was final here', () => {
     await over(w)
     for (const s of [a, w, n]) expect(finalTexts(s)).toEqual(['before', 'after', 'stolen'])
     expect(told).toEqual([stolen])
-    expect(w.givenUp('notes')).toMatchObject([{ factId: stolen, status: 'final', step: { number: 1 } }])
-    expect(a.givenUp('notes')).toEqual([])
-    w.acknowledgeGivenUp('notes')
-    expect(w.givenUp('notes')).toEqual([])
+    expect(w.givenUp()).toMatchObject([{ factId: stolen, status: 'final', step: { number: 1 } }])
+    expect(a.givenUp()).toEqual([])
+    w.acknowledgeGivenUp()
+    expect(w.givenUp()).toEqual([])
   }, 120_000)
 
   it('is followed by a phone that was off for a month: no time ran in which it could have heard of it', async () => {
@@ -76,58 +76,58 @@ describe('a log that goes on from before what was final here', () => {
     // The next orderer was past it by then, so the phone wrote it again
     await settle(a, w, n)
     for (const s of [a, w, n]) expect(finalTexts(s)).toEqual(['before', 'after', 'stolen'])
-    const [gone] = w.givenUp('notes')
+    const [gone] = w.givenUp()
     expect(gone).toMatchObject({ factId: stolen, status: 'final', again: expect.any(String) as string })
-    expect(a.factStatus('notes', stolen)).toBe('refused')
+    expect(a.factStatus('/', stolen)).toBe('refused')
   }, 120_000)
 
   it('is not followed past what a device held for longer than the waiting time, until its person says so', async () => {
     const { clock, a, w, q, n, stolen, height, gossip, settle, over } = await split()
-    expect(w.settledFor('notes', stolen)).toBeGreaterThan(6 * DAY)
+    expect(w.settledFor('/', stolen)).toBeGreaterThan(6 * DAY)
     for (let day = 0; day < 9; day++) { clock.t += DAY; await gossip(w, q) }
-    expect(w.settledFor('notes', stolen)).toBe(0)
+    expect(w.settledFor('/', stolen)).toBe(0)
     await over(w)
     for (const s of [a, n]) expect(finalTexts(s)).toEqual(['before', 'after'])
     // Nothing is lost, and nothing new turns final
     expect([finalTexts(w), back(w)]).toEqual([['before', 'stolen'], { kind: 'back', height }])
-    expect(w.ordererToFollow('notes')).toMatchObject({ height, earlier: false, step: { number: 1 }, entries: [{ factId: stolen }] })
-    expect(a.ordererToFollow('notes')).toBeNull()
-    await expect(a.followOrderer('notes')).rejects.toThrow('NO_ORDERER_TO_FOLLOW')
-    await w.followOrderer('notes')
+    expect(w.ordererToFollow()).toMatchObject({ height, earlier: false, step: { number: 1 }, entries: [{ factId: stolen }] })
+    expect(a.ordererToFollow()).toBeNull()
+    await expect(a.followOrderer()).rejects.toThrow('NO_ORDERER_TO_FOLLOW')
+    await w.followOrderer()
     expect(finalTexts(w)).toEqual(['before', 'after'])
     await settle(a, w, n)
     for (const s of [a, w, n]) expect(finalTexts(s)).toEqual(['before', 'after', 'stolen'])
-    expect(w.givenUp('notes')).toMatchObject([{ factId: stolen, status: 'final' }])
-    expect(w.ordererToFollow('notes')).toBeNull()
+    expect(w.givenUp()).toMatchObject([{ factId: stolen, status: 'final' }])
+    expect(w.ordererToFollow()).toBeNull()
   }, 120_000)
 
   it('goes on from before the checkpoint a device started at: it reads the log again from its start', async () => {
     const { clock, open, ids, facts, a, w, n, gossip, settle, over } = await split()
-    const bundle = (await w.exportCheckpoint('notes'))!
+    const bundle = (await w.exportCheckpoint('/'))!
     const checkpoint = await saidBy(ids.owner, bundle.base)
     const start = async () => {
       const s = open(createLogIdentity())
       await give(s, AUTHORITY_DOMAIN, facts)
       await giveVotes(a, s)
-      expect(await s.installCheckpoints([handedOver(s, checkpoint, bundle)])).toEqual({ installed: ['notes'], refused: [] })
+      expect(await s.installCheckpoints([handedOver(s, checkpoint, bundle)])).toEqual({ installed: ['/'], refused: [] })
       return s
     }
     const [fresh, old] = [await start(), await start()]
     for (let day = 0; day < 9; day++) { clock.t += DAY; await gossip(old, w) }
     await over(w)
-    await w.followOrderer('notes')
+    await w.followOrderer()
     await settle(a, w, n)
     await gossip(a, fresh, n)
     await gossip(a, fresh, n)
     expect(finalTexts(fresh)).toEqual(['before', 'after', 'stolen'])
-    expect(fresh.finality('notes').sequence!.head).toBe(n.finality('notes').sequence!.head)
+    expect(fresh.finality().sequence!.head).toBe(n.finality().sequence!.head)
     // The same checkpoint again would take it back there
     expect((await fresh.installCheckpoints([handedOver(fresh, checkpoint, bundle)])).installed).toEqual([])
     // One that stood on it for longer than the waiting time asks
     await gossip(a, old, n)
     await gossip(a, old, n)
-    expect(old.ordererToFollow('notes')).toMatchObject({ earlier: true })
-    await old.followOrderer('notes')
+    expect(old.ordererToFollow()).toMatchObject({ earlier: true })
+    await old.followOrderer()
     await gossip(a, old, n)
     await gossip(a, old, n)
     expect(finalTexts(old)).toEqual(['before', 'after', 'stolen'])
@@ -140,12 +140,12 @@ describe('a log that goes on from before what was final here', () => {
     const orders = (by: typeof owner) => sequencerPolicy(orderingKeyOf(by).publicKeyHex, { windowMs: 10_000, intervalMs: 0 })
     const genesis = await createLog(service, {
       creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, TIMES),
-      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: orders(orderer) }],
+      settings: { '/': { order: orders(orderer) } },
       initialAuthority: [writer, orderer, next].flatMap(i => admitAs(i.publicKeyHex, 'writer')),
     })
     const open = (identity: typeof owner, host: LogServiceApi | null = service) => new LogSession({
-      logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), domains: genesis.domains, programs: [LIST], host, now, gatherMs: 0,
-      initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }],
+      logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), programs: [LIST], host, now, gatherMs: 0,
+      initialBindings: [{ topic: 'list', programHash: LIST.hash, initialState: [] }],
     })
     const [a, w, q, n] = [open(owner), open(writer), open(orderer), open(next, null)]
     const sync = async (...on: LogSession[]) => { for (let i = 0; i < 4; i++) { clock.t += TIMES.quietMs + 10; for (const s of on) await s.syncWithHost() } }
@@ -153,30 +153,30 @@ describe('a log that goes on from before what was final here', () => {
     const tell = async () => {
       await give(n, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
       await giveVotes(a, n)
-      await give(n, 'notes', a.heldEntries('notes')!)
+      await give(n, '/', a.heldEntries('/')!)
     }
-    const write = (s: LogSession, text: string) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: text })
+    const write = (s: LogSession, text: string) => s.authorCommand({ topic: 'list', command: 'add', input: text })
     // An app of somebody who only reads, with a page that asks it over a port
     const app = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: service, store: new MemoryBytesStore(), now, syncIntervalMs: 0 })
     await sync(a, w, q)
     await write(w, 'before')
     await sync(a, w, q)
     await tell()
-    await n.ingestCertificates(a.sequenceCertificates('notes'))
+    await n.ingestCertificates(a.sequenceCertificates())
     expect(finalTexts(n)).toEqual(['before'])
     const stolen = (await write(w, 'stolen')).factId
     await sync(w, a, q)
     await app.sync()
-    // It has no program for the topic, so it can't say what came of what is in the order
-    expect(app.session.factStatus('notes', stolen)).toBe('provisional')
-    expect(app.session.interruptedFolds.get('notes')?.message).toContain('TOPIC_PROGRAM_MISSING')
+    // It goes by the log's rules, which bind nothing to the topic: the write is in the order, and refused
+    expect(app.session.factStatus('/', stolen)).toBe('final')
+    expect(app.session.settledOutcome('/', stolen, 0)).toMatchObject({ status: 'rejected', reason: 'TOPIC_UNBOUND_AT_TIME:list' })
     expect([a, w].map(finalTexts)).toEqual([['before', 'stolen'], ['before', 'stolen']])
 
-    const bundle = (await w.exportCheckpoint('notes'))!, checkpoint = await saidBy(owner, bundle.base)
+    const bundle = (await w.exportCheckpoint('/'))!, checkpoint = await saidBy(owner, bundle.base)
     const fresh = open(createLogIdentity())
     await give(fresh, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
     await giveVotes(a, fresh)
-    expect((await fresh.installCheckpoints([handedOver(fresh, checkpoint, bundle)])).installed).toEqual(['notes'])
+    expect((await fresh.installCheckpoints([handedOver(fresh, checkpoint, bundle)])).installed).toEqual(['/'])
     await sync(fresh)
     // One that the service answers no more by then, and that hears of the change from a peer
     let gone = false
@@ -186,30 +186,30 @@ describe('a log that goes on from before what was final here', () => {
     } }))
     await give(alone, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
     await giveVotes(a, alone)
-    expect((await alone.installCheckpoints([handedOver(alone, checkpoint, bundle)])).installed).toEqual(['notes'])
+    expect((await alone.installCheckpoints([handedOver(alone, checkpoint, bundle)])).installed).toEqual(['/'])
     await sync(alone)
     gone = true
-    expect(fresh.finality('notes').sequence!.head).toBe(a.finality('notes').sequence!.head)
+    expect(fresh.finality().sequence!.head).toBe(a.finality().sequence!.head)
 
-    for (const fact of stepFacts(genesis.logId, owner, a.authority!.latest().registers.signers.step, { notes: finalityBinding(orders(next)) }, clock.t)) {
+    for (const fact of stepFacts(genesis.logId, owner, a.authority!.latest().registers.signers.step, { '/': finalityBinding(orders(next)) }, clock.t)) {
       expect(await handIn(service, genesis.logId, { domain: 'authority', ...fact })).toMatchObject({ ok: true })
     }
     await sync(a)
     await tell()
     await n.publishBatches()
     await n.publishBatches()
-    await a.ingestCertificates(n.sequenceCertificates('notes'))
+    await a.ingestCertificates(n.sequenceCertificates())
     await sync(a, w, fresh)
-    const { head } = n.finality('notes').sequence!
+    const { head } = n.finality().sequence!
     for (let i = 0; i < 3; i++) await reconcilePeerSessions(alone, a)
-    for (const s of [a, w, fresh, alone]) expect([finalTexts(s), s.finality('notes').sequence!.head]).toEqual([['before', 'stolen'], head])
-    expect(n.sequenceCertificates('notes').at(-1)!.batch.step.number).toBe(1)
+    for (const s of [a, w, fresh, alone]) expect([finalTexts(s), s.finality().sequence!.head]).toEqual([['before', 'stolen'], head])
+    expect(n.sequenceCertificates().at(-1)!.batch.step.number).toBe(1)
 
     await app.sync()
     const { port1, port2 } = new MessageChannel()
     const stop = serveLogApplication(app, port1), page = await connectLogApplication(port2)
     try {
-      expect(await page.givenUp()).toMatchObject([{ domain: 'notes', factId: stolen, status: 'provisional', step: { number: 1 } }])
+      expect(await page.givenUp()).toMatchObject([{ domain: '/', factId: stolen, status: 'final', step: { number: 1 } }])
       expect(await page.ordererToFollow()).toBeNull()
       await expect(page.followOrderer()).rejects.toThrow('NO_ORDERER_TO_FOLLOW')
       await page.acknowledgeGivenUp()
@@ -221,13 +221,13 @@ describe('a log that goes on from before what was final here', () => {
     const { clock, ids, a, w, s2, n, gossip, settle, over } = await split()
     await over()
     clock.t += 10
-    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(orderingKeyOf(ids.second).publicKeyHex, { windowMs: 10_000, intervalMs: 0 })) }, clock.t)
+    await nameOrderers(a, { '/': finalityBinding(sequencerPolicy(orderingKeyOf(ids.second).publicKeyHex, { windowMs: 10_000, intervalMs: 0 })) }, clock.t)
     await gossip(a, n, s2)
     await settle(a, n, s2)
     // The device slept through both, with the thief's batch as its last
     await gossip(a, w, s2)
     await settle(a, w, s2)
-    expect(w.finality('notes').sequence!.head).toBe(s2.finality('notes').sequence!.head)
+    expect(w.finality().sequence!.head).toBe(s2.finality().sequence!.head)
     for (const s of [a, w, s2]) expect(finalTexts(s)).toEqual(['before', 'after', 'stolen'])
   }, 120_000)
 
@@ -261,7 +261,7 @@ describe('a log that goes on from before what was final here', () => {
       await gossip(a, s, n)
       await gossip(a, s, n)
       expect(finalTexts(s)).toEqual(['before', 'after', 'stolen'])
-      expect(s.givenUp('notes').map(e => e.factId)).toEqual([stolen])
+      expect(s.givenUp().map(e => e.factId)).toEqual([stolen])
       await s.close()
     }
   }, 240_000)
@@ -275,14 +275,14 @@ describe('the next orderer', () => {
     await gossip(a, n)
     await replace(false)
     await settle(a, n)
-    expect(n.finality('notes').sequence!.height).toBe(height)
+    expect(n.finality().sequence!.height).toBe(height)
     await gossip(w, n)
     clock.t += 600_000
     await write(a, 'new')
     await settle(a, w, n)
     await settle(a, w, n)
     for (const s of [a, w, n]) expect(finalTexts(s).slice(0, 2)).toEqual(['before', 'stolen'])
-    expect(w.givenUp('notes')).toEqual([])
+    expect(w.givenUp()).toEqual([])
   }, 120_000)
 
   it('first enters what fell away, in its old order, and then the rest', async () => {

@@ -22,7 +22,7 @@ export interface DecidingRule {
   readonly voteMs?: number
 }
 export interface DecidingRules extends DecidingRule {
-  /** Other rules for some kinds of change, by the names of their relations (`bind`, `domain_finality`). */
+  /** Other rules for some kinds of change, by the names of their relations, and of the settings of a topic by their parts (`bind`, `settings.order`). */
   readonly kinds?: Readonly<Record<string, DecidingRule>>
 }
 /** What somebody says of a proposal. `for`: this other voter's word counts for them too, whichever it is. */
@@ -124,7 +124,7 @@ export function readRules(v: unknown): DecidingRules | null {
   if (names.length === 0 || names.length > 32) return null
   for (const name of names) {
     const given = v['kinds'][name], one = isRecord(given) && Object.keys(given).every(k => RULE.includes(k)) ? readRule(given) : null
-    if (one === null || !/^[a-z_]{1,64}$/u.test(name)) return null
+    if (one === null || !/^(?:(?!settings$)[a-z_]{1,64}|settings\.(?:order|readers|limits|allows))$/u.test(name)) return null
     kinds[name] = one
   }
   return { ...rule, kinds }

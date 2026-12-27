@@ -106,13 +106,12 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
           creator: owner,
           // The service signs the anchors: writes are final SLACK_MS after their author time
           finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-          domains: [{ domain: 'app', isDefaultDomain: true, topics: ['doc'] }],
         })
         const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-        const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
+        const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
         await setup.bootFromHost()
         const module = `cas:sha256-${await setupCas.put(utf8(READER), [], 'public')}`
-        expect((await setup.bindTopic({ domain: 'app', topic: 'doc', module, initialState: null })).ok).toBe(true)
+        expect((await setup.bindTopic({ topic: 'doc', module, initialState: null })).ok).toBe(true)
 
         const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
         const writer = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), cas, syncIntervalMs: 0 })
@@ -129,8 +128,8 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
 
         const clean = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
         await clean.sync()
-        const reference = clean.session.getEngine('app')
-        expect(stateRootOf(reference)).toBe(stateRootOf(writer.session.getEngine('app')))
+        const reference = clean.session.getEngine()
+        expect(stateRootOf(reference)).toBe(stateRootOf(writer.session.getEngine()))
 
         const blocked = new Set(faults.blocked.map(i => hashes[i]!))
         const crashing = new Set(faults.crashes)
@@ -139,7 +138,7 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
           sandbox: crashingSandbox(crashing), syncIntervalMs: 0,
         })
         const agrees = () => {
-          const engine = faulty.session.getEngine('app')
+          const engine = faulty.session.getEngine()
           let folded = 0
           for (const id of ids) {
             const mine = engine.getOutcome(id, 0)
@@ -167,17 +166,17 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
           for (const i of round.nodes) blocked.delete(hashes[i]!)
           for (const i of round.crashes) crashing.delete(i)
           // A step that crashed three times rests until somebody asks for it
-          await faulty.session.retryFold('app')
+          await faulty.session.retryFold()
           await faulty.sync()
           agrees()
         }
         blocked.clear()
         crashing.clear()
-        await faulty.session.retryFold('app')
+        await faulty.session.retryFold()
         await faulty.sync()
         agrees()
         expect(faulty.status.interruptedFolds).toEqual([])
-        const healed = faulty.session.getEngine('app')
+        const healed = faulty.session.getEngine()
         expect(stateRootOf(healed)).toBe(stateRootOf(reference))
         expect(healed.exportState()).toEqual(reference.exportState())
         for (const id of ids) expect(healed.getOutcome(id, 0)).toEqual(reference.getOutcome(id, 0))

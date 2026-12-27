@@ -42,13 +42,13 @@ it('the wire keeps every key', () => {
 async function page() {
   const service = createLogIdentity(), owner = createLogIdentity(), clock = { t: Date.now() }, now = () => clock.t
   const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
-  const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t', 'constructor'] }] })
+  const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { quietMs: 1_000, intervalMs: 0 }) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const root = await cas.put(new TextEncoder().encode(PROGRAM), [], 'public')
   await setup.publishContent([root])
-  for (const topic of ['t', 'constructor']) expect((await setup.bindTopic({ domain: 'app', topic, module: `cas:sha256-${root}`, initialState: null })).ok).toBe(true)
+  for (const topic of ['t', 'constructor']) expect((await setup.bindTopic({ topic, module: `cas:sha256-${root}`, initialState: null })).ok).toBe(true)
   await setup.close()
   const open = async (store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
@@ -68,13 +68,13 @@ async function sameEverywhere(app: LogApplicationSession, open: Awaited<ReturnTy
   const whole = async (device: LogApplicationSession) => {
     const said = [await read(device), await device.results('t'), device.topic('t')]
     nothingInherited(said)
-    return JSON.stringify([said, stateRootOf(device.session.getEngine('app'))])
+    return JSON.stringify([said, stateRootOf(device.session.getEngine())])
   }
   const said = await whole(app)
   expect(await whole(await open())).toBe(said)
-  expect(await app.publishCheckpoint('app')).toHaveLength(1)
+  expect(await app.publishCheckpoint('/')).toHaveLength(1)
   const store = new MemoryBytesStore(), fresh = await open(store)
-  expect(fresh.session.checkpointBaseOf('app')).toBeDefined()
+  expect(fresh.session.checkpointBaseOf('/')).toBeDefined()
   expect(await whole(fresh)).toBe(said)
   await fresh.close()
   expect(await whole(await open(store))).toBe(said)
@@ -86,7 +86,7 @@ it('a write with any key is held by the service, and new devices show it, from t
   for (const input of inputs) { clock.t += 5; await app.write('t', 'put', input) }
   await settle(app)
   expect(app.status.syncError ?? null).toBeNull()
-  expect(app.session.finality('app').finalCount).toBe(inputs.length)
+  expect(app.session.finality().finalCount).toBe(inputs.length)
   const shown = JSON.parse(await app.query('t', null)) as { list: object[] }
   expect(shown.list.map(v => canonicalJson(v as JsonValue))).toEqual(inputs.map(v => canonicalJson(v as JsonValue)))
   const results = (await app.results('t')).map(r => r.result as { role: unknown; inherited: unknown; plain: unknown })

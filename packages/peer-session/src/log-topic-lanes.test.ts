@@ -15,8 +15,7 @@ const SOURCE = `export default {
 async function page(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 5000, intervalMs: 0 }),
-    domains: [{ domain: 'd', isDefaultDomain: true, topics: ['slow', 'quick'] }] })
+  const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 5000, intervalMs: 0 }) }), { logId } = genesis
   const device = async (identity = owner, held = false) => {
     const sandbox = new QuickJsSandbox()
     context.onTestFinished(() => sandbox.dispose())
@@ -35,18 +34,18 @@ async function page(context: TestContext) {
     // Held from before the first fold: opening already folds what the service answers
     if (held) hold()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const session = await LogSession.open({ logId, domains, identity, host, modules: { cas, sandbox } })
+    const session = await LogSession.open({ logId, genesis, identity, host, modules: { cas, sandbox } })
     const booted = session.bootFromHost()
     if (!held) await booted
     return { session, cas, started, hold, booted, release: () => open() }
   }
   const a = await device()
   const program = await putPackageDag(a.cas, { name: 'test/lanes', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' }, files: { 'index.mjs': SOURCE } }, 'public')
-  for (const topic of ['slow', 'quick']) expect((await a.session.bindTopic({ domain: 'd', topic, module: program.ref, imports: {}, config: { topic } })).ok).toBe(true)
+  for (const topic of ['slow', 'quick']) expect((await a.session.bindTopic({ topic, module: program.ref, imports: {}, config: { topic } })).ok).toBe(true)
   await a.session.syncWithHost()
   const writer = createLogIdentity()
   await admitPrincipal(host, logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
-  const write = (s: LogSession, topic: string, n: number) => s.authorCommand({ domain: 'd', topic, command: 'add', input: { n } })
+  const write = (s: LogSession, topic: string, n: number) => s.authorCommand({ topic, command: 'add', input: { n } })
   return { a, device, writer, write }
 }
 
@@ -62,7 +61,7 @@ describe('topics of one domain', () => {
     a.release()
     await slow
     expect(quick).not.toBe('waited')
-    expect([await a.session.query('d', 'slow', null), await a.session.query('d', 'quick', null)]).toEqual([[1], [2]])
+    expect([await a.session.query('slow', null), await a.session.query('quick', null)]).toEqual([[1], [2]])
   }, 30_000)
 
   it('catching up folds one topic while another still runs, and shows it', async context => {
@@ -73,11 +72,11 @@ describe('topics of one domain', () => {
     const b = await device(writer, true)
     const synced = b.booted.then(() => b.session.syncWithHost())
     await vi.waitFor(() => expect(b.started).toContain('slow'))
-    const shown = await within(vi.waitFor(async () => expect(await b.session.query('d', 'quick', null)).toEqual([2]), { timeout: 1900 }).then(() => 'shown', () => 'not shown'))
+    const shown = await within(vi.waitFor(async () => expect(await b.session.query('quick', null)).toEqual([2]), { timeout: 1900 }).then(() => 'shown', () => 'not shown'))
     b.release()
     await synced
     expect(shown).toBe('shown')
-    expect(await b.session.query('d', 'slow', null)).toEqual([1])
+    expect(await b.session.query('slow', null)).toEqual([1])
   }, 30_000)
 
   it('a later update of a write reads what an earlier one answered, and nothing else reads it', async context => {
@@ -89,13 +88,13 @@ describe('topics of one domain', () => {
       },
       query(state, input, ctx) { return input === 'now' ? ctx.resultOf(0) : state; }
     };` } }, 'public')
-    for (const topic of ['slow', 'quick']) expect((await a.session.bindTopic({ domain: 'd', topic, module: program.ref, imports: {} })).ok).toBe(true)
-    await a.session.authorCommand({ domain: 'd', topic: 'slow', command: 'do', input: { answer: 'one' }, more: [{ topic: 'quick', command: 'do', input: { read: true } }] })
-    expect(await a.session.query('d', 'quick', null)).toEqual([{ said: 'one' }, null, null, null, null, null])
+    for (const topic of ['slow', 'quick']) expect((await a.session.bindTopic({ topic, module: program.ref, imports: {} })).ok).toBe(true)
+    await a.session.authorCommand({ topic: 'slow', command: 'do', input: { answer: 'one' }, more: [{ topic: 'quick', command: 'do', input: { read: true } }] })
+    expect(await a.session.query('quick', null)).toEqual([{ said: 'one' }, null, null, null, null, null])
     // A write of its own has no earlier update, whatever the topic keeps
-    await a.session.authorCommand({ domain: 'd', topic: 'quick', command: 'do', input: { read: true } })
-    expect(await a.session.query('d', 'quick', null)).toEqual([null, null, null, null, null, null])
-    expect(await a.session.query('d', 'slow', 'now')).toBeNull()
+    await a.session.authorCommand({ topic: 'quick', command: 'do', input: { read: true } })
+    expect(await a.session.query('quick', null)).toEqual([null, null, null, null, null, null])
+    expect(await a.session.query('slow', 'now')).toBeNull()
   }, 30_000)
 
   it('keeps the newest results of a topic with its state: read by any device, and on from a checkpoint or a reopen', async context => {
@@ -104,8 +103,8 @@ describe('topics of one domain', () => {
       reduce(state, tx) { return tx.payload.n === 0 ? { ok: true, state: 'set' } : { ok: true, keep: true, result: { n: tx.payload.n, state } }; },
       query(state, input, ctx) { return input === 'last' ? ctx.results()?.at(-1).result ?? null : input === 'nested' ? ctx.query('answers', 'last') : state; }
     };` } }, 'public')
-    expect((await a.session.bindTopic({ domain: 'd', topic: 'answers', module: program.ref, imports: {}, config: { results: 3 } })).ok).toBe(true)
-    const run = (n: number) => a.session.authorCommand({ domain: 'd', topic: 'answers', command: 'run', input: { n } })
+    expect((await a.session.bindTopic({ topic: 'answers', module: program.ref, imports: {}, config: { results: 3 } })).ok).toBe(true)
+    const run = (n: number) => a.session.authorCommand({ topic: 'answers', command: 'run', input: { n } })
     const written = []
     for (const n of [0, 1, 2, 3, 4]) written.push(await run(n))
     const kept = [2, 3, 4].map(n => ({ n, state: 'set' }))
@@ -113,20 +112,20 @@ describe('topics of one domain', () => {
     expect(results.map(r => r.result)).toEqual(kept)
     expect(results.at(-1)).toMatchObject({ factId: written[4]!.factId, authorHex: a.session.identity.id })
     expect((await a.session.results('answers', { limit: 1 })).map(r => r.result)).toEqual(kept.slice(-1))
-    expect(await a.session.query('d', 'answers', null)).toBe('set')
+    expect(await a.session.query('answers', null)).toBe('set')
     // A query an application asks reads them, of the live fold and of a snapshot; what a program asks does not
-    expect(await a.session.query('d', 'answers', 'last')).toEqual(kept.at(-1))
+    expect(await a.session.query('answers', 'last')).toEqual(kept.at(-1))
     const snapshot = a.session.captureSnapshot()
-    expect(await a.session.queryAtSnapshot(snapshot, 'd', 'answers', 'last')).toEqual(kept.at(-1))
-    expect(await a.session.query('d', 'answers', 'nested')).toBeNull()
+    expect(await a.session.queryAtSnapshot(snapshot, 'answers', 'last')).toEqual(kept.at(-1))
+    expect(await a.session.query('answers', 'nested')).toBeNull()
     // A simulation answers with what the command would, and keeps nothing
-    const tried = await a.session.simulateCommand({ domain: 'd', parts: [{ topic: 'answers', command: 'run', input: { n: 9 } }] })
+    const tried = await a.session.simulateCommand({ parts: [{ topic: 'answers', command: 'run', input: { n: 9 } }] })
     expect(tried.outcomes).toMatchObject([{ status: 'accepted', result: { n: 9, state: 'set' } }])
     expect(await a.session.results('answers')).toEqual(results)
     await a.session.syncWithHost()
     const b = await device(writer)
     await b.session.syncWithHost()
     expect(await b.session.results('answers')).toEqual(results)
-    expect(stateRootOf(b.session.getEngine('d'))).toBe(stateRootOf(a.session.getEngine('d')))
+    expect(stateRootOf(b.session.getEngine())).toBe(stateRootOf(a.session.getEngine()))
   }, 30_000)
 })

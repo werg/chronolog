@@ -3,7 +3,7 @@ import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, domainsOf, generateEpochKey, groupEpoch, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
 import { seedStandardModules } from '@chronolog/materializer'
 import { runCli, type deserializePackedBundle } from './index.js'
 
@@ -134,15 +134,15 @@ describe('chronolog CLI', () => {
       const key = generateEpochKey()
       const res = await captureCli(dir, ['init', 'private', '--template', 'private'])
       expect(res.code, res.stderr).toBe(0)
-      // The scaffold's domain list, as `createApp` passes it to `createLog`
+      // The scaffold's settings, as `createApp` passes it to `createLog`
       const source = await readFile(join(dir, 'private/src/app.mjs'), 'utf8')
-      const module = join(dir, 'domains.mjs')
-      await writeFile(module, `export default group => (${/domains: (\[.*\]),\n/u.exec(source)![1]!})\n`, 'utf8')
-      const { default: domainsOf } = await import(pathToFileURL(module).href) as { default: (g: string) => NonNullable<Parameters<typeof createLog>[1]['domains']> }
+      const module = join(dir, 'settings.mjs')
+      await writeFile(module, `export default group => (${/settings: (\{.*\}),\n/u.exec(source)![1]!})\n`, 'utf8')
+      const { default: settingsOf } = await import(pathToFileURL(module).href) as { default: (g: string) => NonNullable<Parameters<typeof createLog>[1]['settings']> }
       const genesis = await createLog(new LogService(), {
-        creator: createLogIdentity(), domains: domainsOf(group), initialGroups: [groupEpoch(group, key)],
+        creator: createLogIdentity(), settings: settingsOf(group), initialGroups: [groupEpoch(group, key)],
       })
-      expect(genesis.domains.map(d => [d.domain, d.privacy.content])).toEqual([['app', { group }]])
+      expect(domainsOf(genesis).records.map(d => [d.domain, d.privacy.content])).toEqual([['/', { group }]])
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
