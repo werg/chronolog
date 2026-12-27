@@ -22,6 +22,8 @@ import type {
   LogEvents,
   LogReadEventsOptions,
   LogSimulation,
+  LogAnswer,
+  LogAsking,
   LogTrial,
   LogInvitation,
   LogMaterialized,
@@ -56,6 +58,7 @@ import type { DomainLogGenesis, FactAttestation, LogHistoryExport, LogHistoryReq
 import type { DerivationEvidence, DomainReadEvidence } from './log-session-types.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { Approver } from './log-approver.js'
+import type { LogRefusal } from './log-own-writes.js'
 import type { OwnersKey, SignersAnswer, WhoSigns } from './signer-steps.js'
 import type { SignerChange } from '@chronolog/authority'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
@@ -126,6 +129,7 @@ type OwnerMessage =
       readonly grants?: Readonly<Record<string, readonly string[]>>
     }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'extension'; readonly message: unknown }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'refusal'; readonly refusal: LogRefusal }
   /** The next of what a client reads as it comes (`signals.subscribe`, `deviceNumbers`), or why no more does. */
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'next'; readonly subscription: number; readonly value: unknown }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'broke'; readonly subscription: number; readonly code: string; readonly message: string }
@@ -573,7 +577,10 @@ export function serveLogApplication(
     },
     'branch.close': (id: number) => releaseBranch(id, 'close'),
     'branch.destroy': (id: number) => releaseBranch(id, 'destroy'),
-    submit: (submission: LogSubmission, token?: number) => withAbort(token, async signal => wire(await session.submit({ ...unapproved(submission), ...signal }))),
+    submit: (submission: LogSubmission | LogAsking, token?: number) => withAbort(token, async signal => {
+      const made: LogOperation | LogAnswer = await session.submit({ ...unapproved(submission), ...signal })
+      return made.stored ? wire(made) : made
+    }),
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
     'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
@@ -762,6 +769,7 @@ export function serveLogApplication(
       ...(grants !== undefined ? { grants } : {}),
     })
   })
+  const stopRefusals = session.onRefusal(refusal => post({ protocol: LOG_OWNER_PROTOCOL, event: 'refusal', refusal }))
   const stopExtension = extensions?.subscribe?.(message => post({ protocol: LOG_OWNER_PROTOCOL, event: 'extension', message }))
   const stopPresence = session.presence.onChange(entries => post({ protocol: LOG_OWNER_PROTOCOL, event: 'presence', entries, members: session.presence.members(), state: session.presence.state }))
   const stopPeers = session.peers.onChange(peers => post({ protocol: LOG_OWNER_PROTOCOL, event: 'peers', enabled: session.peers.enabled, peers }))
@@ -770,6 +778,7 @@ export function serveLogApplication(
     stopProgress?.()
     stopChange()
     stopStatus()
+    stopRefusals()
     stopExtension?.()
     stopPresence()
     stopPeers()
@@ -847,6 +856,7 @@ export interface RemoteLogApplication extends Omit<PlainCalls, 'results' | 'crea
   /** `LogApplicationSession.readViewAt`, served by the owner. */
   readViewAt(target: LogMomentTarget): Promise<LogMomentView>
   onChange(listener: (change: LogChange) => void): () => void
+  submit(submission: LogAsking): Promise<RemoteLogOperation | LogAnswer>
   submit(submission: LogSubmission): Promise<RemoteLogOperation>
   write(topic: string, command: string, input: unknown, options?: Pick<LogSubmission, 'operationId' | 'once' | 'authorTimeMs' | 'target' | 'refs' | 'shown'>): Promise<RemoteLogOperation>
   sqlJoin<T = Record<string, unknown>>(sources: SqlJoinSources, sql: string, params?: readonly JsonValue[]): Promise<SqlJoinResult<T>>
@@ -959,6 +969,8 @@ export interface RemoteLogApplication extends Omit<PlainCalls, 'results' | 'crea
   }
   readonly status: LogApplicationStatus
   onStatus(listener: (status: LogApplicationStatus) => void): () => void
+  /** `LogApplicationSession.onRefusal`. */
+  onRefusal(listener: (refusal: LogRefusal) => void): () => void
   /** The owner's cold content reads as they stream in (`LogApplication.onContentProgress`). */
   onContentProgress(listener: (progress: ContentProgress) => void): () => void
   /** The owner session's `network` (`LogNetworkApi`): `paused` follows `status.network`. */
@@ -1012,6 +1024,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   let peerList: readonly LogPeerInfo[] = []
   let peersEnabled = false
   const presenceListeners = new Set<(entries: readonly LogPresenceEntry[]) => void>()
+  const refusalListeners = new Set<(refusal: LogRefusal) => void>()
   const peerListeners = new Set<(peers: readonly LogPeerInfo[]) => void>()
   const each = <T>(listeners: Set<(v: T) => void>, value: T) => {
     for (const l of listeners) {
@@ -1057,6 +1070,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         if (m.grants !== undefined) grants = m.grants
         revision = m.change.revision
         each(changeListeners, m.change)
+      } else if (m.event === 'refusal') {
+        each(refusalListeners, m.refusal)
       } else if (m.event === 'extension') {
         each(extensionListeners, m.message)
       } else if (m.event === 'next') {
@@ -1197,9 +1212,13 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       void id.then(n => call('prefetch.cancel', n).catch(report), () => undefined)
     } }
   }
-  const submit = async (submission: LogSubmission): Promise<RemoteLogOperation> => {
-    try { return operation(await abortableCall<WireOperation>('submit', submission))! }
-    catch (error) { throw operationError(error, submission.operationId, 'submit') }
+  async function submit(submission: LogAsking): Promise<RemoteLogOperation | LogAnswer>
+  async function submit(submission: LogSubmission): Promise<RemoteLogOperation>
+  async function submit(submission: LogSubmission | LogAsking): Promise<RemoteLogOperation | LogAnswer> {
+    try {
+      const made = await abortableCall<WireOperation | LogAnswer>('submit', submission)
+      return 'stored' in made ? made : operation(made)!
+    } catch (error) { throw operationError(error, submission.operationId, 'submit') }
   }
   const operation = (w: WireOperation | null): RemoteLogOperation | null =>
     w === null
@@ -1612,6 +1631,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     },
     get status() {
       return status
+    },
+    onRefusal(listener) {
+      refusalListeners.add(listener)
+      return () => { refusalListeners.delete(listener) }
     },
     onStatus(listener) {
       statusListeners.add(listener)

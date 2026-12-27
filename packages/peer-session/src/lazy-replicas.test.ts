@@ -161,7 +161,7 @@ describe('lazy against eager replicas', () => {
     for (const stdin of ['one', 'two', 'three']) {
       const stdinRef = casRef((await putBlobDag(app.cas, utf8(stdin), 'public')).hash)
       inputs.push(stdinRef)
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdinRef } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdinRef } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
     await app.session.publishAttestations()
     await app.sync()
@@ -215,7 +215,7 @@ describe('lazy against eager replicas', () => {
       };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
     }), lying)
     for (const n of [1, 2]) {
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
     await app.session.publishAttestations()
     await app.sync()
@@ -259,7 +259,7 @@ describe('lazy against eager replicas', () => {
       };`), [], 'public')), imports: {} }, maxRamBytes: 65_536, maxFuel: 1_000_000,
     }), lying)
     for (const n of [1, 2]) {
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
     await app.session.publishAttestations()
     await app.sync()
@@ -618,7 +618,7 @@ describe('lazy against eager replicas', () => {
     }), lying)
     const ids: string[] = []
     for (const n of [1, 2]) {
-      const op = await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], attest: true, preview: { bytes: new Uint8Array([n, n, n]), mediaType: 'image/png' } })
+      const op = await app.submit({ updates: [{ topic: 'process', command: 'run', input: { n } }], preview: { bytes: new Uint8Array([n, n, n]), mediaType: 'image/png' } })
       expect(await op.finalized()).toMatchObject({ outcome: 'accepted' })
       ids.push(op.id)
     }
@@ -682,7 +682,7 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     // A fact naming content beside its input: what a replica following the topic may read next
     const attachment = await putBlobDag(log.app.cas, new Uint8Array(20_000).map((_, i) => i * 7), 'public')
     for (const stdin of ['one', 'two']) {
-      expect(await (await log.app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(attachment.hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await log.app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(attachment.hash) } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
     await log.app.sync()
     return { ...log, programHash, attachmentHash: attachment.hash }
@@ -734,7 +734,7 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
       const bytes = new Uint8Array(size)
       for (let at = 0; at < size; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
       hash = (await putBlobDag(app.cas, bytes, 'public')).hash
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin: 'three', attachment: casRef(hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin: 'three', attachment: casRef(hash) } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
       await app.sync()
     }
     const slow = slowHost(host)
@@ -760,7 +760,7 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     for (let at = 0; at < bytes.length; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
     const { hash } = await putBlobDag(app.cas, bytes, 'public')
     const run = async (stdin: string) => {
-      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(hash) } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
       await app.sync()
     }
     const store = new MemoryBytesStore(), identity = createLogIdentity(), fetched: number[] = []

@@ -18,6 +18,7 @@ import {
   type DomainFoldEngine,
   type DomainFoldState,
   type DomainProgram,
+  type DomainRows,
   type EntryStatement,
   type LogEntry,
 } from '@chronolog/kernel'
@@ -36,6 +37,7 @@ import type {
   DomainLogGenesis,
   LogSettings,
   CandidateState,
+  CommandSimulation,
   CandidateOptions,
   CandidateSimulationOptions,
   DomainCandidate,
@@ -225,9 +227,15 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
         session.authorityView !== null && opensWrites(session.authorityView.latest().registers)
       const engine = base.clone()
       const { factId, outcomes } = await foldIsolated(session, spec, engine, parts, guest ? { ...options, family: null } : options, { authority: session.makeAuthorityOracle() })
-      return { ...view(engine), factId, outcomes }
+      return { ...view(engine), factId, outcomes, onlyRead: outcomes.length === parts.length && outcomes.every(o => o.status === 'accepted' && !o.applies?.length) && !changes(base.rows(), engine.rows()) }
     },
   }
+}
+
+/** Whether a command did more than answer: what it answered and that somebody asked is no change (`keep` and `result` of a program). */
+function changes(before: DomainRows, after: DomainRows): boolean {
+  return [after.states.changedSince(before.states), after.programs.changedSince(before.programs), after.own.changedSince(before.own), after.deadlines.changedSince(before.deadlines),
+    after.out.changedSince(before.out)].some(names => names.next().done !== true)
 }
 
 export interface SessionOpenBranchOptions {
@@ -569,13 +577,13 @@ export async function simulateCommand(session: LogSessionBranchesAccess, params:
   readonly trial?: boolean
   readonly domain: string
   readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
-}): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
+}): Promise<CommandSimulation> {
   const { domain, parts, trial, ...options } = params
   const candidate = await openCandidate(session, domain, { trial: trial === true })
   const run = await candidate.simulate(parts, options)
   const topicStates: Record<string, unknown> = {}
   for (const topic of new Set(params.parts.map(p => p.topic))) setOwn(topicStates, topic, run.topicState(topic))
-  return { outcomes: run.outcomes, topicStates }
+  return { outcomes: run.outcomes, topicStates, onlyRead: run.onlyRead }
 }
 
 /** This device's current view of a domain, named as a fork base: its final prefix, then the tail its live fold holds. */

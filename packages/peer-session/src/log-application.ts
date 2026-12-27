@@ -21,7 +21,7 @@ import { createBuiltinRuntime } from './builtin-providers.js'
 import type { LogBuiltinHints } from './log-builtin-hints.js'
 import type { TagRelay } from './log-session-tags.js'
 import type { TagMailer } from './tag-mail.js'
-import { LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
+import { LOG_CLAIMS_TOPIC, LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
@@ -311,22 +311,33 @@ export interface LogTopicUpdate {
   readonly command?: string
 }
 
+/** Whoever hears later that somebody waits for claims needn't act on it. */
+const CLAIMS_ASKED_TTL_MS = 10_000
+
+/** Simulations whose time `submit` still knows. */
+const SIMULATIONS_KEPT = 64
+
 /** The names a caller may give its writes (`LogSubmission.operationId`). */
 const OPERATION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:#-]{0,127}$/u
 
-/** What a submission would do (`LogApplicationSession.simulate`). */
+/** What a submission would do (a local branch's `simulate`). */
 export interface LogSimulation {
   readonly outcomes: readonly LogBranchOutcome[]
   readonly states: Readonly<Record<string, unknown>>
-  /** The operation id and author time the simulation ran under: the caller's, or ones chosen for it. A local branch's has no id. */
-  readonly operationId?: string
+  /** The author time it ran under: the caller's, or one chosen for it. */
   readonly authorTimeMs?: number
 }
 
-/** What `LogApplicationSession.simulate` found. `submit({ ...asked, from: trial })` makes it. */
+/** What `LogApplicationSession.simulate` found. `submit({ ...asked, operationId: trial.operationId })` makes it. */
 export interface LogTrial extends LogSimulation {
+  /** The caller's, or one chosen for it. */
   readonly operationId: string
   readonly authorTimeMs: number
+}
+
+/** What a submission answered that changed nothing (`LogAsking`): nobody was sent anything. Each command's answer is its outcome's `result`. */
+export interface LogAnswer extends LogTrial {
+  readonly stored: false
 }
 
 /**
@@ -432,6 +443,10 @@ export interface LogSubmission {
    * reload, a lost reply) returns the write already made instead of making another. It is signed
    * into the write as its request's id, so programs see it as `tx.operationId` and a retry signed
    * elsewhere (another device of the author) is the same request to them.
+   *
+   * With the id of a simulation of the same updates (`LogTrial.operationId`) it makes that one: its programs see the clock they saw then (`tx.clockMs`) where their
+   * bindings allow one that old (`config.clockBehindMs`), so nothing runs again unless what it read has changed. It is dated when it goes out. Any number of
+   * simulations may wait at once.
    */
   readonly operationId?: string
   /**
@@ -442,17 +457,6 @@ export interface LogSubmission {
    */
   readonly once?: { readonly name: string; readonly ends: number | null }
   readonly authorTimeMs?: number
-  /**
-   * The simulation of this write, to make it now: `submit({ ...asked, from: await app.simulate(asked) })`. It takes over the operation id, and the time as the
-   * clock its programs see (`tx.clockMs`) where their bindings allow one that old (`config.clockBehindMs`), so nothing runs again unless what it read has changed.
-   * It is dated when it goes out. Any number of simulations may wait at once. Submitting one twice makes one write.
-   */
-  readonly from?: Pick<LogTrial, 'operationId' | 'authorTimeMs'>
-  /**
-   * Claim what this device runs for the write (`chronolog:derive`), in an entry that follows it. Defaults to the session's `derive.attest`.
-   * An `operationId` retry returns the original write unchanged.
-   */
-  readonly attest?: boolean
   /**
    * `family`: the write is valid in every log of this log's fork family (docs/FORKS.md), so copies
    * that follow this log, or this log's parent merging from it, can admit it with its signature.
@@ -494,8 +498,9 @@ export interface LogSubmission {
    */
   readonly approved?: boolean | Approver
   /**
-   * Abort this write as long as nobody has it: before it is stored, which takes a moment. Its programs run after that, here and
-   * wherever it arrives, and nobody takes it back. For a run that the person may stop: `simulate` it with a signal, then `submit` it `from` that. Never part of the fact.
+   * Abort this write as long as nobody has it: before it is stored, which takes a moment, or the head start of one that perhaps only reads (`LogAsking`), whose
+   * programs it stops. After that they run wherever it arrives, and nobody takes it back. What may take long and should be stopped then is a process
+   * (docs/WASI_PROCESSES.md): it is asked to end by another write. Never part of the fact.
    */
   readonly signal?: AbortSignal
   /**
@@ -518,6 +523,15 @@ export interface LogSubmission {
   readonly onLateRefusal?: 'report' | 'rebase'
   /** Rejection codes `rebase` signs again on (each equal to the code, or `<code>:<detail>`). Default `['ASSUMPTION_FAILED']`. */
   readonly rebaseOn?: readonly string[]
+}
+
+/**
+ * A submission that perhaps changes nothing. Its programs begin at once, and if they end in a moment (`HEAD_START_MS`) and only read, `submit` gives their answer and
+ * nobody is sent anything. Otherwise it goes out as every write does, while the same run goes on. It only read if each command was accepted, returned `keep: true`
+ * (with what it answers as `result`) and sent nothing to another topic.
+ */
+export interface LogAsking extends LogSubmission {
+  readonly mayOnlyRead: true
 }
 
 /** A state of the application: `digest` changes whenever any topic state does. */
@@ -1592,18 +1606,15 @@ export class LogApplicationSession {
   readonly #makeContent: () => Promise<ApplicationContent>
   readonly #unpublished = new Set<string>()
   readonly #openOptions: OpenLogApplicationOptions
-  readonly #attests: boolean
 
   private constructor(
     session: LogSession,
-    attests: boolean,
     options: OpenLogApplicationOptions,
     cas: ContentAddressedStore,
     sandbox: ReducerSandbox,
   ) {
     this.session = session
     session.checkEntries = options.checkpoints?.checkEntries ?? CHECK_ENTRIES
-    this.#attests = attests
     const defaultGroup = (): string | undefined =>
       domainLabel(this.session.domains.find(d => domainLabel(d) !== 'public')) ?? this.session.authority?.latest().registers.groups.keys().next().value
     const logId = options.genesis.logId
@@ -1921,7 +1932,7 @@ export class LogApplicationSession {
       ...(options.jetRegistry !== undefined ? { finalityJets: options.jetRegistry ?? new JetRegistry() } : {}),
     })
     if (options.lockboxes !== undefined) await session.ingestPeerLockboxes(options.lockboxes)
-    const app = new LogApplicationSession(session, derive?.attest !== undefined && derive.attest !== false, options, cas, sandbox)
+    const app = new LogApplicationSession(session, options, cas, sandbox)
     prefetchReporter.report = error => {
       const message = error instanceof Error ? error.message : String(error)
       if (app.#closed || app.#lastPrefetchError === message) return
@@ -1948,6 +1959,10 @@ export class LogApplicationSession {
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     if (options.deferInitialSync !== true) app.#kick(0)
     app.session.tagRelay = app.#tagRelay
+    app.session.claimPeers = {
+      online: id => app.#signalEngine?.presence.active === true && app.#signalEngine.presence.online().some(e => e.device === id),
+      ask: () => { app.#signalEngine?.sendReserved(LOG_CLAIMS_TOPIC, null, CLAIMS_ASKED_TTL_MS).catch(() => undefined) },
+    }
     app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
     app.session.onClaimed(() => { if (!app.#closed) app.#publicationDue() })
     if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
@@ -2393,24 +2408,27 @@ export class LogApplicationSession {
   // --- writes ---
 
   /** Submissions in flight by operation id: a second submit of one (a double click, a retry) joins the first. */
-  readonly #submitting = new Map<string, Promise<LogOperation>>()
+  readonly #submitting = new Map<string, Promise<LogOperation | LogAnswer>>()
+  /** When the last simulations ran, by operation id: `submit` with that id makes the write of it. */
+  readonly #simulated = new Map<string, number>()
 
   /**
    * One atomic write of one or more topic updates (all in one domain). With `operationId`, the
    * write happens once on this device however often it is submitted, concurrently or later.
    */
-  submit(submission: LogSubmission): Promise<LogOperation> {
+  submit(submission: LogAsking): Promise<LogOperation | LogAnswer>
+  submit(submission: LogSubmission): Promise<LogOperation>
+  submit(submission: LogSubmission | LogAsking): Promise<LogOperation | LogAnswer> {
     // Dated by this device's clock, not at a time the caller asked for: refused as late (it reached
     // the signers after its window), it is written again
-    const datedByClock = submission.authorTimeMs === undefined, { from } = submission
-    if (from !== undefined && submission.once === undefined) submission = { operationId: from.operationId, ...submission }
+    const datedByClock = submission.authorTimeMs === undefined
     let request: EntryRequest | undefined
     try { request = this.#requestOf(submission) } catch (error) { return Promise.reject(error instanceof Error ? error : new Error(String(error))) }
     if (request === undefined) return this.#submit(submission, datedByClock)
     const operationId = request.id
     const inFlight = this.#submitting.get(operationId)
     if (inFlight !== undefined) return inFlight
-    const run = this.#submit(submission, datedByClock, request, from?.authorTimeMs)
+    const run = this.#submit(submission, datedByClock, request, this.#simulated.get(operationId))
       .catch(error => { throw operationError(error, operationId, 'submit') })
       .finally(() => this.#submitting.delete(operationId))
     this.#submitting.set(operationId, run)
@@ -2432,7 +2450,7 @@ export class LogApplicationSession {
     return now?.outcome === 'rejected' && now.rejectionCode?.startsWith('operation:counted') !== true && this.session.factStatus(domain, factId) === 'final'
   }
 
-  async #submit(submission: LogSubmission, datedByClock: boolean, request?: EntryRequest, ranAtMs?: number): Promise<LogOperation> {
+  async #submit(submission: LogSubmission | LogAsking, datedByClock: boolean, request?: EntryRequest, ranAtMs?: number): Promise<LogOperation | LogAnswer> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     const operationId = request?.id
@@ -2513,30 +2531,44 @@ export class LogApplicationSession {
     if (submission.refs !== undefined && submission.refs.length > 0) {
       resolvedShown = await (await import('./log-refs.js')).resolveRefs(this, submission.refs, resolvedShown)
     }
-    let authored: Awaited<ReturnType<LogSession['authorCommand']>>
+    const begins = 'mayOnlyRead' in submission && submission.mayOnlyRead === true && approver === undefined && ranAtMs === undefined
+    if (begins) request ??= { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) }
+    const author = (running: boolean, sent?: () => void): ReturnType<LogSession['authorCommand']> => this.session.authorCommand({
+      onFactId,
+      topic: first.topic,
+      family,
+      command: commandOf(first),
+      input: first.input,
+      authorTimeMs,
+      ...(datedByClock ? { datedByClock } : {}),
+      ...(running ? { ranAtMs: authorTimeMs, running } : ranAtMs !== undefined ? { ranAtMs } : {}),
+      ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
+      // Programs see it as `tx.operationId`
+      ...(request !== undefined ? { request } : {}),
+      // To the service at once, while its programs run here
+      onSent: () => { sent?.(); this.#publicationDue() },
+      ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
+      ...(submission.approved !== undefined ? { approved: submission.approved } : {}),
+      ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      ...(resolvedShown !== undefined ? { shown: resolvedShown } : {}),
+      ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
+      ...(preview !== undefined ? { previews: [preview] } : {}),
+    })
+    let authored: Awaited<ReturnType<typeof author>>
     try {
-      authored = await this.session.authorCommand({
-        onFactId,
-        topic: first.topic,
-        family,
-        command: commandOf(first),
-        input: first.input,
-        authorTimeMs,
-        ...(datedByClock ? { datedByClock } : {}),
-        ...(ranAtMs !== undefined ? { ranAtMs } : {}),
-        ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
-        // Programs see it as `tx.operationId`
-        ...(request !== undefined ? { request } : {}),
-        ...(submission.attest ?? this.#attests ? { attest: true } : {}),
-        // To the service at once, while its programs run here
-        onSent: () => { this.#publicationDue() },
-        ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
-        ...(submission.approved !== undefined ? { approved: submission.approved } : {}),
-        ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
-        ...(resolvedShown !== undefined ? { shown: resolvedShown } : {}),
-        ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
-        ...(preview !== undefined ? { previews: [preview] } : {}),
-      })
+      if (!begins) authored = await author(false)
+      else {
+        const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input }))
+        const came = await this.session.readOrWrite({
+          parts, request: request!, authorTimeMs, family,
+          ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
+          ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+          ...(resolvedShown !== undefined ? { shown: resolvedShown } : {}),
+          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
+        }, sent => author(true, sent))
+        if ('read' in came) return { stored: false, operationId: request!.id, authorTimeMs, outcomes: mapBranchOutcomes(parts, came.read.outcomes), states: came.read.topicStates }
+        authored = came.written
+      }
     } catch (error) {
       // Not stored (refused, aborted, or the store failed and the write was undone)
       if (early !== null) this.#operations.delete(early)
@@ -2557,7 +2589,6 @@ export class LogApplicationSession {
       onLateRefusal,
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
       ...(family !== null ? { family: true as const } : {}),
-      ...(submission.attest ?? this.#attests ? { attest: true } : {}),
       ...(submission.approved !== undefined && submission.approved !== false ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
@@ -2606,7 +2637,7 @@ export class LogApplicationSession {
   }
 
   /** Follow a write read back from this device's store (`OwnWrites`). */
-  async #followStored(operationId: string, record: StoredOperation, entry: LogEntry, submission: Pick<LogSubmission, 'onLateRefusal' | 'rebaseOn' | 'attest' | 'content' | 'shown'>): Promise<void> {
+  async #followStored(operationId: string, record: StoredOperation, entry: LogEntry, submission: Pick<LogSubmission, 'onLateRefusal' | 'rebaseOn' | 'content' | 'shown'>): Promise<void> {
     const { domain, factId } = record
     const updates = commandsOf(entry).map(({ topic, command, input }) => ({ topic, command, input }))
     const folded = this.#outcomes(record)
@@ -2619,7 +2650,6 @@ export class LogApplicationSession {
       onLateRefusal: submission.onLateRefusal ?? 'report',
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
       ...(entry.family !== null ? { family: true as const } : {}),
-      ...(submission.attest ?? this.#attests ? { attest: true } : {}),
       ...(entry.approved ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
@@ -2647,7 +2677,7 @@ export class LogApplicationSession {
     return this.#own.acknowledge(operationId)
   }
 
-  /** Each refusal of a write of this device as this session records it (once), and each withdrawn (`withdrawn: true`). */
+  /** Each refusal of a write of this device as this session records it (once), and each that is over (`withdrawn: true`). */
   onRefusal(listener: (refusal: LogRefusal) => void): () => void {
     return this.#own.onRefusal(listener)
   }
@@ -2725,7 +2755,6 @@ export class LogApplicationSession {
       ...(rest.length > 0 ? { more: rest } : {}),
       ...(own.family === true ? { family: familyRootOf(this.genesis) } : {}),
       request: { id: own.operationId, ...(own.ends !== undefined ? { ends: own.ends } : {}) },
-      ...(own.attest !== undefined ? { attest: own.attest } : {}),
       onSent: () => { this.#publicationDue() },
       // Planned anew: each topic it relied on, as it stands now
       expects: own.expects.map(topic => ({ topic, entry: this.session.topicLastOp(topic) })),
@@ -2755,8 +2784,8 @@ export class LogApplicationSession {
   /**
    * What a submission would do, without making it: each part's outcome and the touched topics'
    * state after it, folded into a fork of this device's local state (`LogSession.simulateCommand`).
-   * No fact is stored or sent. `submit` takes it as `from`, and then runs nothing that this ran and that still
-   * holds. With `signal`,
+   * No fact is stored or sent. `submit` with its operation id runs nothing that this ran and that still
+   * holds. It is for a person to look at before they decide: a write that is to be made anyway goes to `submit`. With `signal`,
    * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
    * (`derive.runLane`), otherwise once the run in progress returns.
    */
@@ -2782,6 +2811,9 @@ export class LogApplicationSession {
       ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
     })
     submission.signal?.throwIfAborted()
+    this.#simulated.delete(operationId)
+    this.#simulated.set(operationId, authorTimeMs)
+    if (this.#simulated.size > SIMULATIONS_KEPT) this.#simulated.delete(this.#simulated.keys().next().value!)
     return {
       operationId, authorTimeMs,
       outcomes: mapBranchOutcomes(parts, outcomes),
@@ -3121,7 +3153,9 @@ export class LogApplicationSession {
    * The write's outcome in this device's fold, as soon as the fold has it (or the service's refusal
    * for good). Never a wait for finality: a fold that does not hold the write yet (a rebuild under
    * way, a fold interrupted before it) answers on the change that brings it. A write refused as
-   * late and written again answers for its current revision.
+   * late and written again answers for its current revision. Rejects with `FOLD_INTERRUPTED` and its
+   * `interruption` where this device stands still before the write at a step that it lets rest
+   * (`FoldInterruption.resting`). The write stays, and `operations.retry` goes on.
    */
   #folded(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
     return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.#outcomes(record), signal)
@@ -3162,6 +3196,11 @@ export class LogApplicationSession {
     if (this.#closed || this.session.closed) return Promise.reject(new Error('SESSION_CLOSED'))
     // The fold goes on without the service; no write settles without it
     const gone = (): boolean => this.#hostGone && waiters === this.#settleWaiters
+    /** What this device stands still at, before the write. */
+    const rests = (): FoldInterruption | null => {
+      const at = waiters === this.#foldWaiters ? this.session.interruptedFolds.get(this.#current(operationId, first).record.domain) : undefined
+      return at?.resting === true ? at : null
+    }
     return new Promise((resolve, reject) => {
       const remove = () => {
         waiters.delete(check)
@@ -3173,14 +3212,18 @@ export class LogApplicationSession {
         if (got !== null) {
           remove()
           resolve(got)
-        } else if (this.#closed || this.session.closed || gone() || signal?.aborted === true) {
+          return
+        }
+        const ended = this.#closed || this.session.closed, stopped = ended ? null : rests()
+        if (ended || gone() || stopped !== null || signal?.aborted === true) {
           remove()
-          reject(this.#closed || this.session.closed ? new Error('SESSION_CLOSED') : gone() ? this.#goneError() : new Error('ABORTED'))
+          reject(ended ? new Error('SESSION_CLOSED') : gone() ? this.#goneError()
+            : stopped !== null ? Object.assign(new Error(stopped.message), { code: 'FOLD_INTERRUPTED', interruption: stopped }) : new Error('ABORTED'))
         }
       }
       waiters.add(check)
       signal?.addEventListener('abort', check, { once: true })
-      if (gone()) check()
+      if (gone() || rests() !== null) check()
       else if (waiters === this.#settleWaiters) this.#kick(0)
     })
   }
@@ -5635,6 +5678,7 @@ export class LogApplicationSession {
   #emitStatus(): void {
     const status = this.status
     for (const l of this.#statusListeners) l(status)
+    for (const w of [...this.#foldWaiters]) w()
     // Who may signal and who is a reader follow the authority this sync may have advanced
     const authority = (this.session.authority?.size ?? 0) + this.session.signedInGuestsVersion
     if (authority !== this.#authoritySeen) {
@@ -6912,6 +6956,7 @@ export class LogApplicationSession {
       open: (topic, body) => app.#openSignal(topic, body),
       relay: (frame, to) => app.#relayFrame(frame, to),
       wakeRelay: () => app.#startSignalLoop(),
+      claimsAsked: () => { app.session.claimsAsked() },
       affinityTopics: () => app.session.interests.joined(),
     }, {
       ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),

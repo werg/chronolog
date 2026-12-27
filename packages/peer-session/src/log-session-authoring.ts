@@ -1,5 +1,4 @@
 import { opensWrites, type GuestEntry } from './datalog-authority.js'
-import { runsNote } from './announced-runs.js'
 import { domainLabel } from './domain-records.js'
 import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
@@ -88,13 +87,8 @@ export interface LogSessionAuthoringAccess {
   /** The steps each stopped fold waits for. */
   readonly pendingSteps: ReadonlyMap<string, readonly PendingStep[]>
   readonly interruptedFolds: ReadonlyMap<string, FoldInterruption>
-  /** Own writes whose runs this device claims, once they are folded. */
-  readonly toClaim: Map<string, number>
-  /**
-   * What the programs of these topics are expected to compute for a write (`fuel`), by what they last did; 0 where nobody knows. `claimed`: whether a claim of it is to be
-   * expected too, which it is not where the last one was not worth sending. Null where they run nothing that anybody claims.
-   */
-  expectedRuns(domain: string, topics: readonly string[]): { readonly fuel: number; readonly claimed: boolean } | null
+  /** This device wrote `factId`, with commands to `topics`: it claims what their programs run, if it claims anything (`modules.derive.attest`). */
+  willClaim(domain: string, topics: readonly string[], factId: string): void
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
@@ -146,6 +140,8 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
   readonly datedByClock?: boolean
   /** What the clock said when a simulation ran just these commands: what it found needn't run again where it still holds. */
   readonly ranAtMs?: number
+  /** Its programs run already, as of `ranAtMs` (`LogSession.readOrWrite`): its fold joins them. */
+  readonly running?: boolean
   /** The most fuel the command may use. */
   readonly fuel?: number
   /** The family's root log (`familyRootOf`), if its other logs may take the write over. A guest's never may. */
@@ -178,8 +174,6 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    * signed reference to at most `PREVIEW_MAX_BYTES` of public content (`log-previews.ts`).
    */
   readonly previews?: readonly PreviewAttachment[]
-  /** Claim what this device runs for the write (`chronolog:derive`), in an entry that follows it. */
-  readonly attest?: boolean
   /** Abort this write, as long as nobody has it: before it is stored. Its programs run after that. */
   readonly signal?: AbortSignal
   /** Called once the write is stored and on its way to the links, before its programs ran. */
@@ -220,7 +214,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     const { draft, signer } = await (await import(/*! @chronolog-lazy */ './session-approvals.js')).askApprover(session, approver, params.domain, { ...said, ...(signers.length > 0 ? { signers } : {}) })
     params.signal?.throwIfAborted()
     return commitAuthored(session, params.domain, { ...draft, at: session.authorNow(params.domain) }, {
-      signer, attest: false,
+      signer,
       ...(params.signal !== undefined ? { signal: params.signal } : {}),
       ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
     ...(params.onSent !== undefined ? { onSent: params.onSent } : {}),
@@ -232,7 +226,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.approved === true ? { approved: true } : {}),
   }, {
     ...(params.authorTimeMs !== undefined && params.datedByClock !== true ? { backdated: true } : {}),
-    attest: params.attest ?? false,
+    ...(params.running === true ? { running: true } : {}),
     ...(params.authoredEpoch !== undefined ? { epoch: params.authoredEpoch } : {}),
     ...(params.signal !== undefined ? { signal: params.signal } : {}),
     ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
@@ -370,11 +364,12 @@ const SHOWN_AFTER_MS = 50
  * before its programs ran: that may take long, and others can run them meanwhile.
  */
 export async function commitAuthored(session: LogSessionAuthoringAccess, domain: string, draft: OwnDraft, options: {
-  readonly attest: boolean
   /** Seal it for this epoch, not for the newest one this device has a key of. */
   readonly epoch?: string
   /** Abort before the entry is stored (`authorCommand`'s `signal`). */
   readonly signal?: AbortSignal
+  /** `authorCommand`'s. */
+  readonly running?: boolean
   /**
    * Called with the write's final id (after any claims went into it), in the domain's lock, before
    * it is folded or any change names it: whatever shows the write can find it by then.
@@ -389,7 +384,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
 }): Promise<AuthoredWrite> {
   options.signal?.throwIfAborted()
   const writing = session.writing(domain, draft.at)
-  if (options.backdated === true) writing.keep()
+  // One whose programs run already keeps its date, which they saw (`LogSession.readOrWrite`)
+  if (options.backdated === true || options.running === true) writing.keep()
   const group: PendingOutboxItem[] = []
   let folded: () => Promise<AuthoredWrite>
   try {
@@ -477,17 +473,12 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   const behindMs = session.engines.get(domain)?.clockBehindMs(topics) ?? 0
   let at = draft.at, clock = ran != null && at - ran <= behindMs ? ran : at
   // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
-  let said = draftOf(entry)
+  const said = draftOf(entry)
   const make = () => {
     ;({ open, entry } = openOwn(session, domain, { ...said, at, clock: clock < at && at - clock <= behindMs ? clock : null }, undefined, author))
   }
   // What it computes counts in this log alone, also where other logs may take the write over
-  const runs = options.attest && topics.length > 0 && session.canIAttest({ ...entry, family: null }) ? session.expectedRuns(domain, topics) : null
-  // Others wait for what it says is to come
-  if (runs?.claimed === true) {
-    said = { ...said, notes: [...said.notes ?? [], runsNote(runs.fuel)] }
-    make()
-  }
+  const claims = options.signer === undefined && topics.length > 0 && session.canIAttest({ ...entry, family: null })
   /** It goes out now, unless something has to run once more. */
   const date = (): boolean => {
     if (writing.keep()) return false
@@ -500,7 +491,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   let stands = clock < at
   if (stands) {
     make()
-    if (!await session.ranAlready(domain, entry)) {
+    if (options.running !== true && !await session.ranAlready(domain, entry)) {
       stands = false
       writing.free()
       at = clock = session.authorNow(domain)
@@ -526,7 +517,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     session.storing.add(factId)
     session.entries.hold(domain, row, entry)
     if (entry.signers.length > 0) session.keepKeys(entry.signers)
-    if (runs !== null) session.toClaim.set(factId, runs.fuel)
+    if (claims) session.willClaim(domain, topics, factId)
     // At its authored place, as every replica folds it: joined to the fold going on, or onto it
     return session.appendLive(domain, entry)
   })

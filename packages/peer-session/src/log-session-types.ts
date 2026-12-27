@@ -377,6 +377,8 @@ export interface ContentUnavailable {
   readonly code: 'CONTENT_UNAVAILABLE'
   readonly missing: readonly string[]
   readonly reason: string
+  /** The device that handed it in found one of them nowhere either. No service says that. */
+  readonly nowhere?: true
 }
 
 /** An entry handed to a service. `lockboxes`: of the epochs that an entry of the authority starts or lists. They are kept with it, and it is taken only with all of them. */
@@ -832,6 +834,14 @@ export interface CandidateSimulationOptions {
   readonly signal?: AbortSignal
 }
 
+/** What a write would do (`LogSession.simulateCommand`). */
+export interface CommandSimulation {
+  readonly outcomes: readonly CommandOutcomeRecord[]
+  readonly topicStates: Readonly<Record<string, unknown>>
+  /** Each command was accepted, kept the state it found (`keep: true`) and sent nothing to another topic: it answers, and changes nothing. */
+  readonly onlyRead: boolean
+}
+
 /** An isolated candidate of one domain (`LogSession.openCandidate`): its base state, and what writes do to it. */
 export interface DomainCandidate extends CandidateState {
   readonly domain: string
@@ -839,7 +849,7 @@ export interface DomainCandidate extends CandidateState {
   simulate(
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
     options?: CandidateSimulationOptions,
-  ): Promise<CandidateState & { readonly factId: string; readonly outcomes: readonly CommandOutcomeRecord[] }>
+  ): Promise<CandidateState & { readonly factId: string; readonly outcomes: readonly CommandOutcomeRecord[]; readonly onlyRead: boolean }>
 }
 
 /** A command a state folded (`LogSession.foldedCommands`): final or provisional. */
@@ -961,9 +971,9 @@ export interface LogSessionOptions {
     readonly derive?: {
       readonly policy: DerivePolicy
       /**
-       * Claim what this device runs, for others to take. The claims go in an entry of their own, some time after the write:
-       * - `'own'`: what it ran for its own writes. A write can say otherwise (`submit`'s `attest`).
-       * - `'all'`: also what it ran while it folded the writes of others.
+       * Claim what this device runs, for others to take. The claims go in an entry of their own (docs/DERIVATIONS.md, "Where derivations appear"):
+       * - `'own'`: what it ran for its own writes, once somebody waits for it or it is quiet.
+       * - `'all'`: also what it ran while it folded the writes of others, each shortly after it ran: for a device that computes for others.
        */
       readonly attest?: false | 'own' | 'all'
       /** Which jet images this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */

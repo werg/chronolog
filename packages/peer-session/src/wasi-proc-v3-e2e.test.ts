@@ -246,7 +246,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     expect(await writer.query('vfs', { query: 'stat', arguments: { path: '/out.txt' } })).toBeNull()
 
     // Publish from local branch to the shared log with attestation!
-    const published = await branch.publish({ attest: true })
+    const published = await branch.publish()
     expect(published).toHaveLength(1)
     await writer.session.publishAttestations()
     await writer.sync()

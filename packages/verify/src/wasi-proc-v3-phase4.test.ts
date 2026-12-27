@@ -287,7 +287,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 1. Spawn p1 with bounded quantumFuel = 20 (must suspend mid-loop!)
     const spawn1 = await writer.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -338,7 +337,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
           consumedStepId: cur.pendingContinuation.stepId,
         } : undefined
         const step = await writer.submit({
-          attest: true,
           updates: [{
             topic: 'procs',
             input: {
@@ -482,7 +480,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 1. Spawn resident WASI process in ONE fact with halt & per-process permissions
     const sp = await aliceApp.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -519,7 +516,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 3. Alice delivers stdin + steps immediately in ONE fact -> WASI continuation wakes, echoes stdin, suspends for signal!
     const d1 = await aliceApp.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: { command: 'deliver', arguments: { pid: 'worker-1', kind: 'stdin', data: 'from-inbox\n', step: true } },
@@ -545,7 +541,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 5. Alice sends catchable SIGUSR1 to worker-1 with step: true -> guest catches it via poll_event() and exits 0!
     const sig = await aliceApp.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: { command: 'signal', arguments: { pid: 'worker-1', signal: 'SIGUSR1', step: true } },
@@ -658,7 +653,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     const readFile = () => app.query('vfs', { query: 'readRange', arguments: { path: '/stream.log', encoding: 'utf8' } })
 
     const s1 = await app.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -682,7 +676,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // Resume on next fact: must continue writing to the EXACT open fd=4 at offset 6!
     const s2 = await app.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: { command: 'deliver', arguments: { pid: 'fd-worker', kind: 'message', data: 'go', step: true } },
@@ -779,7 +772,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 1. Spawn interactive TTY process -> should auto-suspend on fd_read(0) with waitReason: 'stdin'
     const sp = await app.submit({
-      attest: true,
       updates: [{
         topic: 'procs',
         input: {
@@ -807,7 +799,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 2. O(1) CoW fork preserves tty + frame before resizing/delivering to original
     const fk = await app.submit({
-      attest: true,
       updates: [{ topic: 'procs', input: { command: 'fork', arguments: { pid: 'tui-1', childPid: 'tui-fork' } } }],
     })
     await app.sync()
@@ -818,7 +809,6 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
 
     // 3. Resize tui-1 to 120x40 and deliver stdin -> resumes, echoes delta, sees new tty_size(), presents frame #2
     const rs = await app.submit({
-      attest: true,
       updates: [
         { topic: 'procs', input: { command: 'resize', arguments: { pid: 'tui-1', cols: 120, rows: 40, step: false } } },
         { topic: 'procs', input: { command: 'deliver', arguments: { pid: 'tui-1', kind: 'stdin', data: 'hi!', step: true } } },

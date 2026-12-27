@@ -67,13 +67,13 @@ describe('chronolog:derive in a log session', () => {
       const alice = createLogIdentity()
       const erin = createLogIdentity()
       const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice' })
-      const session = async (identity: typeof alice, policy: DerivePolicy, attest = false) => {
+      const session = async (identity: typeof alice, policy: DerivePolicy, attest: false | 'own' | 'all' = false) => {
         const { sandbox, counter } = counting(quickjs)
-        const s = new LogSession({ logId: genesis.logId, identity, host, genesis, modules: { cas, sandbox, derive: { policy, attest: attest ? 'all' : false } } })
+        const s = new LogSession({ logId: genesis.logId, identity, host, genesis, modules: { cas, sandbox, derive: { policy, attest } } })
         await s.bootFromHost()
         return { s, counter }
       }
-      const submitter = await session(alice, { mode: 'execute' })
+      const submitter = await session(alice, { mode: 'execute' }, 'own')
       for (const [topic, module, config] of [
         ['kv', await pkg('test/kv', KV, []), {}],
         ['calc', await pkg('test/calc', CALC, ['chronolog:derive']), { derive: { descriptors: [descriptor] } }],
@@ -82,7 +82,7 @@ describe('chronolog:derive in a log session', () => {
         expect(r.ok, `bind ${topic}`).toBe(true)
       }
       const set = (s: LogSession, b: number) => s.authorCommand({ topic: 'kv', command: 'set', input: { b } })
-      const calc = (s: LogSession, a: number, attest = true) => s.authorCommand({ topic: 'calc', command: 'calc', input: { a }, attest })
+      const calc = (s: LogSession, a: number) => s.authorCommand({ topic: 'calc', command: 'calc', input: { a } })
       const out = async (s: LogSession) => ((await s.query('calc', null)) as { out?: { sum: number } } | null)?.out?.sum
       await set(submitter.s, 1)
       const first = await calc(submitter.s, 2)
@@ -95,11 +95,11 @@ describe('chronolog:derive in a log session', () => {
       expect(await out(reader.s)).toBe(3)
       expect(reader.s.interruptedFolds.size).toBe(0)
 
-      // A write the submitter has not seen is ordered before its command, which it doesn't claim
+      // A write the submitter has not seen is ordered before its command, which it hasn't claimed yet
       const other = await session(alice, { mode: 'execute' })
       await set(other.s, 10)
       await other.s.syncWithHost()
-      await calc(submitter.s, 5, false)
+      await calc(submitter.s, 5)
       await submitter.s.syncWithHost()
       await reader.s.syncWithHost()
       const waiting = reader.s.interruptedFolds.get('/')
@@ -110,7 +110,7 @@ describe('chronolog:derive in a log session', () => {
       // of the log: its signer writes here)
       expect((await submitter.s.submitAuthority(admitAs(bytesToHex(erin.publicKey), 'writer', 'erin'))).ok).toBe(true)
       await submitter.s.syncWithHost()
-      const attester = await session(erin, { mode: 'execute' }, true)
+      const attester = await session(erin, { mode: 'execute' }, 'all')
       expect(attester.counter.runs).toBe(2)
       expect(await attester.s.publishAttestations()).toBe(2)
       const sent = await attester.s.syncWithHost()

@@ -115,7 +115,7 @@ it('reuses speculative work across process intents without changing fuel or trus
   expect(preview.outcomes[0]?.outcome).toBe('accepted')
   expect(await tree()).toEqual(before)
   const runs = app.costs().instantiations
-  const op = await app.submit({ operationId: 'commit', updates, attest: true })
+  const op = await app.submit({ operationId: 'commit', updates })
   expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
   expect(app.costs().instantiations).toBe(runs)
   await app.session.publishAttestations()
@@ -216,7 +216,7 @@ describe('stopping a runaway job', () => {
     const updates = (pid: string) => [{ topic: 'procs', input: { command: 'spawn', arguments: spawnArgs(pid, 'none') } }]
     // Aborted while its first slice runs here (attested before signing): it rejects with the reason.
     const controller = new AbortController()
-    const write = app.submit({ updates: updates('gone'), attest: true, signal: controller.signal })
+    const write = app.submit({ updates: updates('gone'), signal: controller.signal })
     controller.abort()
     await expect(write).rejects.toMatchObject({ name: 'AbortError' })
     // A preview aborted while it runs.
@@ -233,7 +233,7 @@ describe('stopping a runaway job', () => {
         return session.inDomain(domain, fn)
       } }, params))
     try {
-      await expect(app.submit({ updates: updates('prepared'), attest: false, signal: prepared.signal })).rejects.toMatchObject({ name: 'AbortError' })
+      await expect(app.submit({ updates: updates('prepared'), signal: prepared.signal })).rejects.toMatchObject({ name: 'AbortError' })
       expect(prepared.signal.aborted).toBe(true)
     } finally { hook.mockRestore() }
     const simulated = new AbortController()
@@ -261,15 +261,15 @@ describe('stopping a runaway job', () => {
     context.onTestFinished(() => { channel.port1.close(); channel.port2.close() })
     const client = await connectLogApplication(channel.port2)
     const remote = new AbortController()
-    const remoteWrite = client.submit({ updates: updates('gone'), attest: true, signal: remote.signal })
+    const remoteWrite = client.submit({ updates: updates('gone'), signal: remote.signal })
     remote.abort()
     await expect(remoteWrite).rejects.toMatchObject({ name: 'AbortError' })
     await app.sync()
     expect(await tree()).toEqual([])
     // A signal that never aborts changes nothing: the same run as without one.
     const kept = new AbortController()
-    expect(await (await app.submit({ updates: updates('kept'), attest: true, signal: kept.signal })).materialized()).toMatchObject({ outcome: 'accepted' })
-    expect(await (await client.submit({ updates: updates('plain'), attest: true })).materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(await (await app.submit({ updates: updates('kept'), signal: kept.signal })).materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(await (await client.submit({ updates: updates('plain') })).materialized()).toMatchObject({ outcome: 'accepted' })
     await app.sync()
     const [withSignal, without] = [await row('kept'), await row('plain')]
     expect(withSignal).toMatchObject({ status: 'yielded', step: 1 })

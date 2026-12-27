@@ -184,7 +184,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   const open = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: false },
+      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: 'own' },
     })
     context.onTestFinished(() => app.close())
     await app.sync()
@@ -201,7 +201,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   await app.sync()
   const update = (topic: string, command: string, args: JsonValue): TopicUpdate => ({ topic, input: { command, arguments: args } })
   const submit = async (...updates: TopicUpdate[]) => {
-    const op = await app.submit({ updates, attest: true })
+    const op = await app.submit({ updates })
     await app.sync()
     return op.finalized()
   }
@@ -225,6 +225,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   expect((await submit(update('procs', 'deliver', { pid: 'mover', kind: 'message', data: 'go', step: true }))).outcome).toBe('accepted')
   const done = await app.query('procs', { query: 'get', arguments: { pid: 'mover' } })
   expect(done).toMatchObject({ status: 'exited', stdout: expect.stringMatching(/\|A$/u) })
+  await app.session.publishAttestations()
   // A fresh peer that executes each step, and one that takes the attested answers, replay the log
   // to the same drive and process
   for (const peer of [await open(createLogIdentity()), await open(createLogIdentity(), true)]) {

@@ -54,6 +54,8 @@ export const LOG_RTC_SIGNAL_TOPIC = 'rtc'
 export const LOG_PRESENCE_TOPIC = 'chronolog:presence'
 /** The topic under which the relay hands out votes by tag (tag-mail.ts). */
 export const LOG_VOTES_TOPIC = 'chronolog:votes'
+/** Its sender waits for claims of what the others ran (`claims-needed.ts`). It says nothing else, and nobody has to do anything about it. */
+export const LOG_CLAIMS_TOPIC = 'chronolog:claims'
 /** Topics under this prefix are the fabric's own: applications cannot send on them. */
 export const LOG_RESERVED_TOPIC_PREFIX = 'chronolog:'
 /** Joining this topic receives every topic. */
@@ -189,6 +191,8 @@ export interface LogSignalsHost {
   relay(frame: Uint8Array, to: PrincipalId | null): Promise<void>
   /** The relay loop must run (someone listens). */
   wakeRelay(): void
+  /** Somebody waits for claims (`LOG_CLAIMS_TOPIC`). */
+  claimsAsked(): void
   /** Optional actively focused data topics (`session.interests.joined()`), merged into presence for peer group discovery. */
   affinityTopics?(): readonly string[]
 }
@@ -658,7 +662,7 @@ export class LogSignals {
   /** Online sessions (per presence) in a topic's group, other than this device's (`signalMember`s). */
   #recipients(topic: string): Set<string> {
     const out = new Set<string>()
-    const all = topic === LOG_PRESENCE_TOPIC
+    const all = topic === LOG_PRESENCE_TOPIC || topic === LOG_CLAIMS_TOPIC
     for (const entry of this.presence.members()) {
       if (entry.device === this.#self || !entry.online) continue
       if (all || entry.topics.includes(topic) || entry.topics.includes(LOG_ALL_TOPICS)) out.add(signalMember(entry.device, entry.session))
@@ -900,6 +904,7 @@ export class LogSignals {
       if (text === null) { this.#diag.dropped.undecryptable += 1; return false }
       return this.presence.ingest(frame, text, source === 'relay')
     }
+    if (frame.topic === LOG_CLAIMS_TOPIC) { this.#host.claimsAsked(); return true }
     if (frame.topic !== LOG_RTC_SIGNAL_TOPIC && frame.to === null && !this.isJoined(frame.topic)) { this.#diag.dropped.notJoined += 1; return false }
     // A rendezvous message is always addressed: the frame's recipient is the message's
     if (frame.topic === LOG_RTC_SIGNAL_TOPIC && frame.to === null) { this.#diag.dropped.invalid += 1; return false }

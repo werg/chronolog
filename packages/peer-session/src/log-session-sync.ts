@@ -47,6 +47,8 @@ export interface LogSessionSyncAccess {
   keepRefusal(domain: string, factId: string, entry: LogEntry, refusal: { readonly code: string; readonly reason?: string }): void
   /** Writes of the outbox kept back for now (`LogSession.#heldBackWrites`): they stay in it. */
   heldBackWrites(domain: string): ReadonlySet<string>
+  /** Whether a write that names content which is nowhere waits until this device has caught up, since a run may make it. */
+  mayStillMake(factId: string): boolean
   /** Note durably that these go to the service now; answers those that must not (written again meanwhile). */
   handOut(domain: string, factIds: readonly string[]): Promise<ReadonlySet<string>>
   /** Whether an item had waited so long at `at`, on this device's clock (`now`), that its signers may have closed its date. */
@@ -190,6 +192,8 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             const item = chunk[i]!
             if (res.ok) {
               await settle(domain, item, res)
+            } else if (res.code === 'CONTENT_UNAVAILABLE' && res.nowhere === true && session.mayStillMake(item.factId)) {
+              // It stays in the outbox
             } else if (res.code === 'EPOCH_ROTATION_REQUIRED' && domainLabel(spec) !== 'public') {
               const list = rewrap.get(res.currentEpoch) ?? []
               list.push(item)

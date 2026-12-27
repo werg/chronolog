@@ -53,10 +53,14 @@ async function packageLog(context: { onTestFinished(fn: () => unknown): void }, 
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { quietMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice' })
-  const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-    derive: { policy: { mode: 'execute' }, attest: false } })
-  context.onTestFinished(() => writer.close())
-  await writer.sync()
+  /** The writer's sessions: the one that sets the page up claims what it ran for its writes. */
+  const open = async (attest: false | 'own') => {
+    const app = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest } })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    return app
+  }
+  const writer = await open('own')
   const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
   const packages: Record<string, string> = {}
   const unread = new Set<string>()
@@ -147,7 +151,7 @@ export default {
     if (options.sync !== false) await reader.sync()
     return reader
   }
-  return { writer, image: image.slice('cas:sha256-'.length), program, drive, expected, cold, requests, gate, withheld, packages, unread, libraries, libraryRoots }
+  return { writer, open, image: image.slice('cas:sha256-'.length), program, drive, expected, cold, requests, gate, withheld, packages, unread, libraries, libraryRoots }
 }
 
 const fetched = (requests: readonly { readonly got: readonly string[] }[]) => new Set(requests.flatMap(r => r.got))
@@ -162,7 +166,7 @@ async function claimedRun(context: { onTestFinished(fn: () => unknown): void }) 
   const log = await packageLog(context, () => ['tool', 'cat', '/mnt/notes.txt', ';;', 'stat', '/pkg/lib0/lib'],
     { write: false, drives: { first: { '/notes.txt': 'first notes\n' }, second: { '/notes.txt': 'second notes\n'.repeat(1000) } } })
   const { writer, cold, program, image, packages, drive } = log
-  expect(await (await writer.submit({ updates: [{ topic: 'tool', command: 'run', input: { drive: 'first' } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+  expect(await (await writer.submit({ updates: [{ topic: 'tool', command: 'run', input: { drive: 'first' } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
   await writer.session.publishAttestations()
   await writer.sync()
   // Another derivation than the claimed one, of the same descriptor: no claim answers it
@@ -393,10 +397,14 @@ describe('a run\'s package faults', () => {
         third: { '/notes.txt': 'first notes\n', '/unread.txt': unreadText.split('').reverse().join('') },
       },
     })
-    const { writer, cold, requests, program, drive } = log
+    const { writer, cold, requests, program, drive } = log, quiet = await log.open(false)
     const unread = async (name: string) => await writer.cas.reachable([drive[name]!.pageRoots['/unread.txt']!])
-    const over = async (name: string, attest: boolean) => expect(await (await writer.submit({ updates: [{ topic: 'tool', command: 'run', input: { drive: name } }], attest })).finalized()).toMatchObject({ outcome: 'accepted' })
-    await over('first', true)
+    const over = async (app: LogApplicationSession, name: string) => {
+      await app.sync()
+      expect(await (await app.submit({ updates: [{ topic: 'tool', command: 'run', input: { drive: name } }] })).finalized()).toMatchObject({ outcome: 'accepted' })
+      await writer.sync()
+    }
+    await over(writer, 'first')
     await writer.session.publishAttestations()
     await writer.sync()
     const claimed = await writer.query('tool', null)
@@ -406,7 +414,7 @@ describe('a run\'s package faults', () => {
     const closureOf = (name: string) => requests.filter(r => r.closure && r.hashes.includes(drive[name]!.treeRoot.slice('cas:sha256-'.length)))
 
     // Over `second` (the same derivation, unclaimed): the reader runs it, with what a run where all is held gives
-    await over('second', false)
+    await over(quiet, 'second')
     const second = await writer.query('tool', null)
     expect((second as { last: string }).last).toContain('second notes')
     requests.length = 0
@@ -417,7 +425,7 @@ describe('a run\'s package faults', () => {
     expect(overlap(fetched(requests), await unread('second'))).toEqual([])
 
     // Over `third`: the claim over `first` answers it, without the program and without the file it does not read
-    await over('third', false)
+    await over(quiet, 'third')
     expect(await writer.query('tool', null)).toEqual(claimed)
     requests.length = 0
     await reader.sync()

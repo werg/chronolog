@@ -333,8 +333,8 @@ export interface DerivationTableOptions {
   readonly onPending?: (drvHash: string, forMs: number) => void
   /** A guest run starts here: once per attempt, so a run restarted for missing content counts again. */
   readonly onRun?: (profile: DerivationDescriptor['profile']) => void
-  /** What a guest run this table started used, as its meter counted it (a machine or WASI process). */
-  readonly onUsage?: (usage: UsageVector) => void
+  /** What a guest run this table started used, as its meter counted it (a machine or WASI process), and how long it took from when it was asked for. */
+  readonly onUsage?: (usage: UsageVector, ms: number) => void
   /**
    * Whether a failed run's sandbox code is the run's own deterministic outcome (it then becomes
    * the output, `{ rejected: code }`). Any other failure is a fault of this device and interrupts
@@ -699,27 +699,33 @@ export class DerivationTable implements DeriveHost {
 
   // A bounded index into this table's own answers, never another replica's claims.
   readonly #quanta = new Map<string, { answer: DerivationAnswer; observed: NonNullable<DerivationJobResult['observed']> }>()
-  /** Deduplicate concurrent in-flight resolutions of the exact same `(execKey, view)` pair. */
-  readonly #inFlight = new Map<string, Promise<void>>()
+  /** The resolutions going on, by `execKey`: whoever asks for the same one joins it. `stops`: it may be stopped, by whoever began it. */
+  readonly #inFlight = new Map<string, { readonly done: Promise<void>; readonly stops: AbortSignal | undefined }>()
 
   async #resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
     const keys = this.#keys(request, d)
-    if (!doesQueryLog(d) && this.#options.abortFor?.(factId) === undefined && await this.#defers(d, keys.execKey, factId) === 0) {
+    const stops = this.#options.abortFor?.(factId)
+    if (await this.#defers(d, keys.execKey, factId) === 0) {
       const existing = this.#inFlight.get(keys.execKey)
-      if (existing !== undefined) {
-        try { await existing } catch (err) {
-          // It stopped for the facts before its own (`beforeWork`), which says nothing of this one's
-          if (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished') throw err
-          await this.#resolve(request, view, factId, run)
+      // One that may be stopped can't stop another's
+      if (existing !== undefined && stops === undefined) {
+        try { await existing.done } catch (err) {
+          // It stopped for the facts before its own (`beforeWork`), or whoever began it stopped it: neither says anything of this one
+          if (existing.stops?.aborted !== true && (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished')) throw err
+          return this.#resolve(request, view, factId, run)
         }
+        // What it asked the log may be answered differently here
+        if (doesQueryLog(d)) await this.#resolveUncached(d, keys, request, view, factId, run)
         return
       }
-      const p = this.#resolveUncached(d, keys, request, view, factId, run)
-      this.#inFlight.set(keys.execKey, p)
-      try { await p } finally { if (this.#inFlight.get(keys.execKey) === p) this.#inFlight.delete(keys.execKey) }
-      return
+      if (existing === undefined) {
+        const one = { done: this.#resolveUncached(d, keys, request, view, factId, run), stops }
+        this.#inFlight.set(keys.execKey, one)
+        try { await one.done } finally { if (this.#inFlight.get(keys.execKey) === one) this.#inFlight.delete(keys.execKey) }
+        return
+      }
     }
     await this.#resolveUncached(d, keys, request, view, factId, run)
   }
@@ -791,6 +797,7 @@ export class DerivationTable implements DeriveHost {
       // Its author claimed it at its turn: turned down here, it is for a state still to come
       if (taken === null && this.#eligibleClaimOutputs(keys.drvHash, d.profile, policy).size > 0) run?.beforeWork?.(true)
       if (policy.mode === 'claims-only') {
+        this.#options.onPending?.(keys.drvHash, Infinity)
         throw new FoldInterruptedError({
           reason: 'host-fault',
           detail: `${taken === 'disputed' ? 'DERIVATION_DISPUTED' : 'DERIVATION_AWAITING_ATTESTATION'}:${keys.drvHash}`,
@@ -1841,6 +1848,7 @@ export class DerivationTable implements DeriveHost {
    */
   async #execute(d: DerivationDescriptor, request: DeriveRequest, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[]; libraries?: readonly string[]; usage?: UsageVector }> {
     this.#options.onRun?.(d.profile)
+    const began = performance.now()
     if (d.profile === WASI_PROC_V3_PROFILE) {
       const sb = this.#options.sandbox as { readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
@@ -1869,7 +1877,7 @@ export class DerivationTable implements DeriveHost {
         : res.reads!
       const usage = (res.output as { usage?: UsageVector } | null)?.usage
       const used = usage !== undefined && typeof usage === 'object' ? { usage } : {}
-      if (used.usage !== undefined) this.#options.onUsage?.(used.usage)
+      if (used.usage !== undefined) this.#options.onUsage?.(used.usage, performance.now() - began)
       // A resident process's step whose output is past the limits is refused, as a one-shot run is
       if (!fitsWasiProcV3Output(res.output)) return { ...used, output: { rejected: 'wasi:output_too_large' }, reads: storedWasiProcV3Reads(reads as JsonValue, request.context) }
       // A resident process that resumed with no advice: the rest of its image may come while idle
@@ -1885,7 +1893,7 @@ export class DerivationTable implements DeriveHost {
     await this.#prefetchPages(this.#keys(request, d), contentResourceHashes([request.inputs, request.context]))
     let workingSets: readonly MachineWorkingSet[] = []
     const res = await this.#invoke(d, 'derive', null, { inputs: request.inputs, context: request.context, emulator: d.emulator }, view, run, sets => { workingSets = sets })
-    if (res.usage !== undefined) this.#options.onUsage?.(res.usage)
+    if (res.usage !== undefined) this.#options.onUsage?.(res.usage, performance.now() - began)
     if (!res.ok && (res.code === 'content:undeclared' || !(this.#options.isDeterministicCode?.(res.code) ?? false))) {
       // Not the run's outcome but this device's: the fold waits and tries again
       throw new FoldInterruptedError({ reason: 'host-fault', detail: `DERIVATION_RUN_FAILED:${res.code}${res.detail === undefined ? '' : `: ${res.detail}`}` })

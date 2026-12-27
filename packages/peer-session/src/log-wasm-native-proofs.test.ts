@@ -43,7 +43,7 @@ it('a new device takes the answers of private-balance and private-notes from a l
       expect((await writer.bindTopic({ topic: 'process', module: reducer.ref, imports: {}, config: { derive: { descriptors: items.map(i => i.st.fn) } } })).ok).toBe(true)
       await writer.publishContent([reducer.ref, ...items.flatMap(i => [i.st.fn, i[which].proof.receiptRef, i[which].runRef])].map(parseCasRef))
       for (const [index, { st }] of items.entries()) {
-        const { provisionalOutcome } = await writer.authorCommand({ topic: 'process', command: 'run', input: { which: index, inputs: st.inputs, context: st.context }, attest: false })
+        const { provisionalOutcome } = await writer.authorCommand({ topic: 'process', command: 'run', input: { which: index, inputs: st.inputs, context: st.context } })
         expect(provisionalOutcome?.status).toBe('accepted')
       }
       await writer.syncWithHost()

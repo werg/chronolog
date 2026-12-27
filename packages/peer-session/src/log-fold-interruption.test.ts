@@ -277,6 +277,8 @@ describe('a fold interrupted by a fault of this device', () => {
     await new Promise(resolve => setTimeout(resolve, 1_500))
     expect(told.at(-1)).toMatchObject({ materialized: null, pending: { reason: 'host-fault', resting: true, message: expect.stringContaining('could not allocate memory') as string } })
     expect(await op.inspect()).toMatchObject({ status: 'provisional', materialized: null, pending: { reason: 'host-fault', resting: true } })
+    // Whoever waits for its outcome is told so, and the write stays
+    await expect(op.materialized()).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', operationId: op.operationId, interruption: { reason: 'host-fault', resting: true } })
     expect(runs).toBe(3)
     failing = false
     await page2.operations.retry(op.operationId)

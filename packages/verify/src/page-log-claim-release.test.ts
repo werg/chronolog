@@ -46,11 +46,11 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     let written = 0
     vi.spyOn(writer, 'invoke').mockImplementation(async input =>
       input.method === 'derive' && ++written === 1 ? { ok: true, value: { output: 99, reads: {} } } : run(input))
-    const author = new LogSession({ logId, genesis, identity, host, now, modules: { cas, sandbox: writer } })
+    const author = new LogSession({ logId, genesis, identity, host, now, modules: { cas, sandbox: writer, derive: { policy: { mode: 'execute' }, attest: 'own' } } })
     await author.bootFromHost()
     expect((await author.bindTopic({ topic: 'calc', module: reducer.ref, imports: {},
       config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
-    await author.authorCommand({ topic: 'calc', command: 'run', input: {}, attest: true })
+    await author.authorCommand({ topic: 'calc', command: 'run', input: {} })
     await author.publishAttestations()
     await author.syncWithHost()
     // The service lists the write, then closes its window: the reader finds it final

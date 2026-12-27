@@ -224,7 +224,6 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         await writer.authorCommand({
           topic: 'process', command: 'run',
           input: { inputs: st.inputs, context: st.context },
-          attest: false,
         })
         const err = await errPromise
         expect(err).toBeInstanceOf(Error)
@@ -253,7 +252,6 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         await writer2.authorCommand({
           topic: 'process', command: 'run',
           input: { inputs: st.inputs, context: st.context },
-          attest: false,
         })
         // Wait briefly for /prove request to hit the mock server, then close() immediately.
         for (let i = 0; i < 40 && proveCalls < 2; i++) await new Promise(r => setTimeout(r, 25))

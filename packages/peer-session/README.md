@@ -111,10 +111,9 @@ try {
 ```
 
 For shared applications, set `derive: { policy, attest: 'own' }` on
-`LogApplicationSession.open` to claim what this device's submissions came to. A write goes out before its programs run, and its claims follow:
-at once for a long run, which others wait for, and up to 1.5 seconds later for short ones, together in one entry. `sync()` does not send them earlier; `close()` does.
-Readers can still execute unclaimed work without publishing a claim for each replay.
-A write can override this default with `attest: false`. Use `attest: 'all'` on a
+`LogApplicationSession.open`: the device claims what its submissions came to where others need it. A write goes out before its programs run, and whoever is online
+and able runs it too. Claims follow at once when a device asks for them, else together once it is quiet ([DERIVATIONS.md](../../docs/DERIVATIONS.md#where-derivations-appear)). `sync()` does not send them earlier; `close()` does.
+Readers can still execute unclaimed work without publishing a claim for each replay. Use `attest: 'all'` on a
 session that should also publish results it executes for other devices. The
 verification policy independently determines which results the device accepts.
 

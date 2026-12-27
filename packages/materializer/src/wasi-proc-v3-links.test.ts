@@ -218,7 +218,7 @@ it('keeps the links of a job on the drive from step to step, for every device', 
     finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'npm',
   })
   const open = async (who: typeof identity) => {
-    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: 'own' } })
     context.onTestFinished(() => app.close())
     await app.sync()
     return app
@@ -239,7 +239,7 @@ it('keeps the links of a job on the drive from step to step, for every device', 
   expect((await app.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await app.sync()
   const submit = async (command: string, args: JsonValue, topic = 'procs') => {
-    const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }], attest: true })
+    const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }] })
     await app.sync()
     expect((await op.finalized()).outcome).toBe('accepted')
   }

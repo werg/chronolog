@@ -363,7 +363,7 @@ describe('LogApplicationSession.branch', () => {
     expect(await app.session.publishAttestations()).toBe(0)
 
     // Publishing promotes the branch command to the parent log cleanly
-    const ops = await branch.publish({ attest: true })
+    const ops = await branch.publish()
     await app.sync()
     expect((await ops[0]!.finalized()).outcome).toBe('accepted')
     expect(await app.query('proc', null)).toEqual({ runs: 1, last: 'echo\0from-local-branch' })

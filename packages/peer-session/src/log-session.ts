@@ -4,7 +4,7 @@ import type { KeptProgram, SetReducerInput } from './introduced-topics.js'
 import { type DomainFoldHeads, type DomainRows, type SharedMap, TopicPageMiss, decodeAnyEntry, draftOf, flowRulePermitsRead, isZkShownProof } from '@chronolog/kernel'
 import type { ZkSeatRuntime } from '@chronolog/zk-seat'
 import type { DomainReadSnapshot } from '@chronolog/materializer'
-import { announcedRuns, CLAIMS_TOGETHER_MS, isLong, waitsForRuns } from './announced-runs.js'
+import { ASKED_MS, CLAIMS_TOGETHER_MS, claimsDueAt, waitsForClaim, type ClaimPeers } from './claims-needed.js'
 import { DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateRef } from './domain-tree.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
@@ -51,6 +51,7 @@ import { mayLie, voteWeights } from './vote-decision.js'
 import { ANCHOR_QUORUM_PROGRAM } from './finality-anchor-quorum.js'
 import { type OwnStanding, type OwnWrite, LATE_HOLD_MS, latestOut, writesFollowing } from './log-late-writes.js'
 import { DueWork } from './due-work.js'
+import { readOrWrite } from './log-head-start.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, DEADLINES_KEPT, deadlineDates, type OpenDate, type Rush, rushed, voteDueAt, type VotePace } from './vote-due.js'
 import type { OrderedRules } from './ordered-rules.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, GivenEntry, SubmitEntriesParams, SubmittedEntry, StoredLogEntry, VerifierBinding } from './log-session-types.js'
@@ -93,7 +94,7 @@ import { USUAL_WAIT_MS, type EndsNamed } from '@chronolog/authority'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { deriveMapPlaceKey, extractPrivatePathSalt, isStateTreeLoaded, preloadStateTree, Tree, type PlaceKey } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, type HostFaultError } from '@chronolog/crypto'
-import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
+import { entryCopy, commandIdOf, markName, onceMark, outboxPurposeContext, prewarmSignatures, readShownRequest, saltOnceMark, sealingDigest, showRequest, requestId, type EntryRequest, type OutboxRow, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type UsageVector, type AuthorityOracle, type CommandOutcomeRecord, type EntrySealing, type EntryStatement, type Vote, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, type ShownCheck, computeTotalFuel, computingFuel, DEFAULT_COST_SCHEDULE, meteredUsage } from '@chronolog/kernel'
 import type { NegentropyItem } from '@chronolog/kernel/negentropy'
 import { CasMissingNodeError, ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
@@ -295,6 +296,7 @@ import type {
   DomainReadEvidence,
   CandidateOptions,
   CandidateSimulationOptions,
+  CommandSimulation,
   DomainCandidate,
   FoldedCommand,
   DerivationEvidence,
@@ -697,6 +699,8 @@ const DEADLINE_PATIENCE_MS = 2_000
 /** What nobody has closed yet a device asks for again at least this often. */
 const ASK_AGAIN_MAX_MS = 600_000
 const MAX_ASKED = 256
+/** Shorter runs say little about how fast this device computes: most of their time is taken by what comes before them. */
+const SPEED_RUN_MS = 200
 /** The longest a timer can wait. */
 /** How long a checkpoint that would replace a domain's base waits for this device's own writes behind its cut (`settleOwnWrites`). */
 const OWN_WRITES_WAIT_MS = 60_000
@@ -1282,15 +1286,41 @@ export class LogSession {
     return { topics, done: () => this.#engines.get(domain)?.unfinished(topics) !== true }
   }
 
-  /** For how long a claim of the write `factId`'s runs is to be expected from its author, who said that it comes (`announced-runs.ts`). */
+  /** Who else is there, for `claims-needed.ts`. Null: nobody is known to be. */
+  claimPeers: ClaimPeers | null = null
+  #askedAt = Number.NEGATIVE_INFINITY
+  /** Others wait for claims until then. */
+  #askedUntil = Number.NEGATIVE_INFINITY
+
+  /** Somebody waits for what this device ran (`ClaimPeers.ask`). */
+  claimsAsked(): void {
+    this.#askedUntil = this.#now() + ASKED_MS
+    this.#claimsDue()
+  }
+
+  #askForClaims(): void {
+    if (this.claimPeers === null || this.#now() - this.#askedAt < ASKED_MS / 2) return
+    this.#askedAt = this.#now()
+    this.claimPeers.ask()
+  }
+
+  #computeSpeed: number | null = null
+  /** The most WebAssembly fuel this device was seen to compute in a millisecond, null before its first run of some length. What it waited for beside that only makes it look slower. */
+  get computeSpeed(): number | null { return this.#computeSpeed }
+
+  #noteSpeed(usage: UsageVector, ms: number): void {
+    const fuel = computingFuel(meteredUsage(usage), DEFAULT_COST_SCHEDULE)
+    if (ms >= SPEED_RUN_MS) this.#computeSpeed = Math.max(this.#computeSpeed ?? 0, fuel / ms)
+  }
+
+  /** For how long to leave the runs of the write `factId` to its author, who is there and makes them too (`claims-needed.ts`). */
   #waitsForAuthor(domain: string, factId: string, cold: boolean): number {
     const entry = this.#entries.known.get(domain)?.get(factId), policy = this.#deriveOptions?.policy
-    const fuel = entry === undefined ? null : announcedRuns(entry)
-    if (fuel === null || policy?.mode !== 'trust' || policy.threshold > 1 || !(policy.trustedSigners === '*' || policy.trustedSigners.has(entry!.by)) ||
-      !this.#claimAllowed({ signerHex: entry!.by, factId })) return 0
-    const wait = waitsForRuns(fuel, cold)
+    if (entry === undefined || policy?.mode !== 'trust' || policy.threshold > 1 || !(policy.trustedSigners === '*' || policy.trustedSigners.has(entry.by)) ||
+      this.claimPeers?.online(entry.by) !== true || !this.#claimAllowed({ signerHex: entry.by, factId })) return 0
+    const wait = waitsForClaim(this.#expectedFuel(domain, commandTopics(entry)), this.#computeSpeed, cold)
     // One of long ago whose claim never came is not waited for again
-    return this.#now() - entry!.head.at! < wait ? wait : 0
+    return this.#now() - entry.head.at! < wait ? wait : 0
   }
 
   readonly #due = new DueWork()
@@ -1301,15 +1331,14 @@ export class LogSession {
     this.#due.in(`step ${Math.ceil(this.#now() + ms)}`, ms + 1, () => { void this.#whileOpen(() => this.#resolveDuePending()).catch(() => undefined) })
   }
 
-  /** `LogSessionAuthoringAccess.expectedRuns`. */
-  #expectedRuns(domain: string, topics: readonly string[]): { readonly fuel: number; readonly claimed: boolean } | null {
+  /** What the programs of these topics are expected to compute, by what they last did here or where it was claimed; 0 where nobody knows. */
+  #expectedFuel(domain: string, topics: readonly string[]): number {
     const bound = new Set(this.bindings().filter(b => b.domain === domain && b.topics.some(topic => topics.includes(topic))).flatMap(b => bindingDerivations(b) ?? []))
-    if (bound.size === 0) return null
-    // What somebody else claimed says nothing of it
-    const last = [...this.#latestAnswers].findLast(([fn, answer]) => bound.has(fn) && answer.usage !== undefined)
-    if (last === undefined) return { fuel: 0, claimed: true }
-    const fuel = computingFuel(meteredUsage(last[1].usage!), DEFAULT_COST_SCHEDULE)
-    return { fuel, claimed: isLong(fuel) || !this.#leftUnclaimed.has(last[0]) }
+    for (const [fn, { usage, output }] of [...this.#latestAnswers].reverse()) {
+      const used = usage ?? (output as { readonly usage?: UsageVector } | null)?.usage
+      if (bound.has(fn) && used !== undefined) return computingFuel(meteredUsage(used), DEFAULT_COST_SCHEDULE)
+    }
+    return 0
   }
 
   /** Resolve pending steps whose time passed (`deferUnclaimedMs`), and those a lease acts on, on sync and when it passes. */
@@ -1350,7 +1379,7 @@ export class LogSession {
   readonly #abortable = new Map<string, AbortSignal>()
   readonly #overturnedDomains = new Set<string>()
   /** Executed answers an attesting session has yet to publish claims for (`publishAttestations`). */
-  readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string; readonly promised?: boolean }>()
+  readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string }>()
   /** Background opt-in SP1 prover queue (`modules.derive.sp1Prover`): deduplicated by drvHash, concurrency 1. */
   readonly #sp1ProverSeen = new Set<string>()
   readonly #sp1ProverQueue: { readonly domain: string; readonly answer: DerivationAnswer }[] = []
@@ -1360,10 +1389,8 @@ export class LogSession {
   #sp1ProverClosed = false
   /** Per domain, how many bytes the runs were worth that this device left unclaimed since its last claim. */
   readonly #worthLeft = new Map<string, number>()
-  /** The programs whose last run here wrote more than a claim of it was worth. */
-  readonly #leftUnclaimed = new Set<string>()
   /** Own writes whose runs this device claims, once they are folded. */
-  readonly #toClaim = new Map<string, number>()
+  readonly #toClaim = new Set<string>()
   /** Non-zero while folding an unpublished local branch (cache answers, never queue parent attestations). */
   #suppressPendingAttestations = 0
   /** Each domain's derivation tables (one per granted binding). */
@@ -1852,7 +1879,7 @@ export class LogSession {
           vkWords: () => claims.vkWords(label, c => this.#claimAllowed(c)),
           compileProofs: () => claims.compileProofs(label),
           claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
-          // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`, `runs` in its entry)
+          // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`), or for a while where its author may spare this device the run
           ...(derive?.policy.mode !== 'trust' ? {} : { defer: {
             now: this.#now,
             // Not while the user acts on a topic the table answers for: its steps run as they fold
@@ -1885,9 +1912,9 @@ export class LogSession {
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           onRun: () => this.#costs.add('instantiations'),
-          onUsage: usage => this.#costs.add('fuel', computeTotalFuel(meteredUsage(usage), DEFAULT_COST_SCHEDULE)),
+          onUsage: (usage, ms) => { this.#costs.add('fuel', computeTotalFuel(meteredUsage(usage), DEFAULT_COST_SCHEDULE)); this.#noteSpeed(usage, ms) },
           onVerify: () => this.#costs.add('verifiedSteps'),
-          onPending: (_, forMs) => { this.#costs.add('pendingSteps'); this.#whenDue(forMs) },
+          onPending: (_, forMs) => { this.#costs.add('pendingSteps'); this.#askForClaims(); this.#whenDue(forMs) },
           ...(isPrivate ? {} : {
             onResumeAdvice: hotPages => this.#idleAdvice(binding, table, hotPages),
             onBlindResume: (root, memoryBytes) => this.#idleImage(root, memoryBytes),
@@ -1917,10 +1944,9 @@ export class LogSession {
             }
             if (a.basis === 'executed' && factId !== undefined) {
               const key = JSON.stringify([binding.domain, a.keys.execKey])
-              const announced = this.#toClaim.get(factId)
               // What a simulation runs beside a write is no reason not to claim the write's own
-              if (announced !== undefined || (derive?.attest === 'all' && this.#suppressPendingAttestations === 0)) {
-                this.#pendingAttestations.set(key, { domain: binding.domain, answer: a, factId, promised: announced !== undefined && isLong(announced) })
+              if (this.#toClaim.has(factId) || (derive?.attest === 'all' && this.#suppressPendingAttestations === 0)) {
+                this.#pendingAttestations.set(key, { domain: binding.domain, answer: a, factId })
               }
             }
           },
@@ -4815,18 +4841,18 @@ export class LogSession {
   }
 
   /** Give the host `hashes`, which it named as missing from what an entry declares. Why not, when this device can do nothing more about them. */
-  async #giveNamed(named: NamedContent, hashes: readonly string[]): Promise<string | null> {
+  async #giveNamed(named: NamedContent, hashes: readonly string[]): Promise<{ readonly why: string; readonly nowhere?: true } | null> {
     const host = this.host
-    if (host === null) return 'there is no service'
+    if (host === null) return { why: 'there is no service' }
     const more = await named.take(hashes, this.#contentProbe(host))
-    if ('why' in more) return more.why
+    if ('why' in more) return more
     this.#at.holds.clear()
     try {
       await this.#requested(() => this.#putNodes(named.cas, host, more, []))
       return null
     } catch (err) {
       // It takes no content from this device: then the entry stays refused
-      if (errorMessage(err).startsWith('CONTENT_')) return `it does not take them from this device: ${errorMessage(err)}`
+      if (errorMessage(err).startsWith('CONTENT_')) return { why: `it does not take them from this device: ${errorMessage(err)}` }
       throw err
     }
   }
@@ -5844,6 +5870,11 @@ export class LogSession {
     const domain = this.domainOf(name)
     this.#assertOpen()
     this.#retries.lift(domain)
+    const at = this.#interrupted.get(domain)
+    if (at?.resting === true) {
+      const { resting: _, ...again } = at
+      this.#interrupted.set(domain, again)
+    }
     if (this.#interrupted.has(domain)) await this.#whileRunning(() => this.#refold([domain]))
   }
 
@@ -6650,7 +6681,7 @@ export class LogSession {
     return this.#whileOpen(() => this.#requested(async () => {
       await this.#takeShown(shown)
       const { commitAuthored } = await authoring(), domain = this.domainOf(name)
-      return commitAuthored(this.#authoringAccess, domain, { at: authorTimeMs ?? this.nextAuthorTime(domain), commands: [], shown: shown.rows }, { attest: false })
+      return commitAuthored(this.#authoringAccess, domain, { at: authorTimeMs ?? this.nextAuthorTime(domain), commands: [], shown: shown.rows }, {})
     }))
   }
 
@@ -6663,7 +6694,7 @@ export class LogSession {
    */
   async simulateCommand(params: CandidateSimulationOptions & {
     readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
-  }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
+  }): Promise<CommandSimulation> {
     return this.#whileOpen(async () => {
       if (params.shown !== undefined) await this.#takeShown(params.shown)
       const topics = params.parts.map(p => p.topic), domain = this.domainOfAll(topics)
@@ -6678,6 +6709,21 @@ export class LogSession {
         }
       }
     })
+  }
+
+  /**
+   * Make a write that perhaps changes nothing (`readOrWrite`): what it answers if its programs end soon and only read, or what `write` made of it. `write` authors
+   * the same commands as the same request, dated `authorTimeMs`, with `running`: then the run that began here is the one of its fold too. It calls `sent` once the entry is stored.
+   */
+  readOrWrite<T>(params: CandidateSimulationOptions & {
+    readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
+    readonly request: EntryRequest
+    readonly authorTimeMs: number
+  }, write: (sent: () => void) => Promise<T>): Promise<{ readonly read: CommandSimulation } | { readonly written: T }> {
+    // No vote of this device closes past its date before it is out
+    const writing = this.#startWriting(this.domainOfAll(params.parts.map(p => p.topic)), params.authorTimeMs)
+    return readOrWrite({ run: signal => this.simulateCommand({ ...params, signal }), reads: found => found.onlyRead, write: () => write(() => { writing.end() }), signal: params.signal })
+      .finally(() => { writing.end() })
   }
 
   /**
@@ -6858,24 +6904,61 @@ export class LogSession {
       await this.#resolveDuePending()
       // Those that could not be signed before
       this.#claimsDue()
-      return first
+      this.#timesCaughtUp += 1
+      if (this.#namesUnmade.size === 0) return first
+      for (const domain of new Set(this.#pendingOutbox.flatMap(item => this.#namesUnmade.has(item.factId) ? [item.domain] : []))) await this.flushDeferredFolds(domain)
+      const again = await this.publishPending()
+      this.#namesUnmade.clear()
+      return { ...first, pushedCount: first.pushedCount + again.pushedCount, rewrappedCount: first.rewrappedCount + again.rewrappedCount, rejected: [...first.rejected, ...again.rejected] }
     })
+  }
+
+  /** How often this device caught up with the service. */
+  #timesCaughtUp = 0
+  /** Writes that name content which nobody within reach has, and how often this device had caught up when the service said so. */
+  readonly #namesUnmade = new Map<string, number>()
+
+  /**
+   * Whether the write `factId`, which the service refused for content that nobody within reach has, stays in the outbox. What a run makes goes out with no
+   * entry, and whoever hears of the run makes it too. So this device catches up first, and the write goes once more: then it has the content, or nobody will.
+   */
+  #mayStillMake(factId: string): boolean {
+    const at = this.#namesUnmade.get(factId)
+    if (at !== undefined && at < this.#timesCaughtUp) { this.#namesUnmade.delete(factId); return false }
+    this.#namesUnmade.set(factId, this.#timesCaughtUp)
+    return true
   }
 
   readonly #claimedListeners = new Set<() => void>()
 
+  /** `LogSessionAuthoringAccess.willClaim`. */
+  #willClaim(domain: string, topics: readonly string[], factId: string): void {
+    const attest = this.#deriveOptions?.attest
+    if ((attest === 'own' || attest === 'all') && this.bindings().some(b => b.domain === domain && (bindingDerivations(b)?.length ?? 0) > 0 && b.topics.some(topic => topics.includes(topic)))) this.#toClaim.add(factId)
+  }
+
+  /** What this device ran and has not claimed: how much, since when, and when that last grew. */
+  #owed: { readonly count: number; readonly first: number; readonly last: number } | null = null
+  #claimsSentAt = Number.NEGATIVE_INFINITY
+
   /**
-   * The one place that decides when claims go out: what this device ran goes into an entry of its own at once where others wait for it (it said in the
-   * write that it takes long, and that it claims what it comes to), else `CLAIMS_TOGETHER_MS` after the first of those owed, with whatever else ran by then.
-   * No sync sends them earlier. Whoever closes the session asks for the rest (`publishAttestations`).
+   * The one place that decides when claims go out: all that this device owes, in one entry, once somebody waits for them (`claimsAsked`) or it is quiet
+   * (`claims-needed.ts`). A device that claims everything (`derive.attest: 'all'`) does so shortly after each run. No sync sends them earlier. Whoever closes the
+   * session asks for the rest (`publishAttestations`).
    */
   #claimsDue(): void {
-    if (this.#closing !== null || this.#pendingAttestations.size + this.#pendingBuildClaims.size === 0) return
-    const atOnce = [...this.#pendingAttestations.values()].some(a => a.promised === true)
-    this.#due.in('claims', atOnce ? 0 : CLAIMS_TOGETHER_MS, () => {
+    const count = this.#pendingAttestations.size + this.#pendingBuildClaims.size, now = this.#now(), before = this.#owed
+    if (count === 0) this.#owed = null
+    if (this.#closing !== null || count === 0) return
+    const { first, last } = this.#owed = { count, first: before?.first ?? now, last: before?.count === count ? before.last : now }
+    const ms = this.#deriveOptions?.attest === 'all' ? first + CLAIMS_TOGETHER_MS - now : claimsDueAt({ first, last, sent: this.#claimsSentAt, asked: now < this.#askedUntil }) - now
+    this.#due.drop('claims')
+    this.#due.in('claims', Math.max(0, ms), () => {
+      this.#owed = null
+      this.#claimsSentAt = this.#now()
       // Where it fails they are owed on, and the next fold or sync tries again
       this.publishAttestations().then(claims => { if (claims > 0 && this.#closing === null) for (const tell of this.#claimedListeners) tell() }, () => undefined)
-    }, { awaited: true })
+    }, { awaited: ms <= CLAIMS_TOGETHER_MS })
   }
 
   /** `listener` hears each time claims went into the outbox by themselves: they go to the service with the next `publishPending` or sync. */
@@ -6988,7 +7071,7 @@ export class LogSession {
         }
         if (this.#sp1ProverClosed || this.#closing !== null) break
         const { commitAuthored } = await authoring()
-        await commitAuthored(this.#authoringAccess, domain, { at, notes: [...notes, ...guestNotes] }, { attest: false })
+        await commitAuthored(this.#authoringAccess, domain, { at, notes: [...notes, ...guestNotes] }, {})
         if (vkKey !== null) this.#sp1AttestedVks.add(vkKey)
         if (this.host !== null && this.#online && !this.#sp1ProverClosed && this.#closing === null) {
           await this.publishPending()
@@ -7725,10 +7808,10 @@ export class LogSession {
         const refused = of.filter(i => { const res = results[i]!; return !res.ok && res.code === 'CONTENT_UNAVAILABLE' })
         if (refused.length === 0) return
         named ??= cas === undefined ? null : await this.#named(cas, refused.flatMap(i => contentOf({ label: 'public', entry: given[i]!.entry })))
-        const why = named === null ? 'this device keeps no content' : await this.#giveNamed(named, [...new Set(refused.flatMap(i => results[i]!.missing ?? []))])
+        const over = named === null ? { why: 'this device keeps no content' } : await this.#giveNamed(named, [...new Set(refused.flatMap(i => results[i]!.missing ?? []))])
         // One that can't be helped takes no other with it
-        if (why !== null && refused.length > 1) { for (const i of refused) await giveContent([i]); return }
-        if (why !== null) { const i = refused[0]!, res = results[i]!; results[i] = { ...res, reason: `${res.reason ?? ''}; ${why}` }; return }
+        if (over !== null && refused.length > 1) { for (const i of refused) await giveContent([i]); return }
+        if (over !== null) { const i = refused[0]!, res = results[i]!, { why, ...more } = over; results[i] = { ...res, ...more, reason: `${res.reason ?? ''}; ${why}` }; return }
         for (const [j, res] of (await send(refused.map(i => this.#withoutKnown(items[i]!)), true)).entries()) results[refused[j]!] = res
       }
     }
@@ -9205,7 +9288,10 @@ export class LogSession {
           ;({ forgotten, seqs } = stored)
         }
         // What was claimed beside it went with it
-        for (const [i, m] of moves.entries()) if (m.serving.length > 0 || this.#toClaim.has(m.from.id) || claimed(made[i]!.from) && !claimed(made[i]!.open.entry)) this.#toClaim.set(items[i]!.factId, this.#toClaim.get(m.from.id) ?? announcedRuns(made[i]!.open.entry) ?? 0)
+        for (const [i, m] of moves.entries()) {
+          if (m.serving.length > 0 || this.#toClaim.has(m.from.id)) this.#toClaim.add(items[i]!.factId)
+          else this.#willClaim(domain, commandTopics(m.from), items[i]!.factId)
+        }
         for (const m of moves) this.#noteMoved(domain, m.from, m.code, m.reason)
         for (const id of forgotten) this.#forgetOwn(domain, id)
         for (const [i, item] of items.entries()) {
@@ -13909,7 +13995,6 @@ export class LogSession {
       claimed: this.#claimed,
       claimAnySize: this.#deriveOptions?.claimAnySize === true,
       worthLeft: this.#worthLeft,
-      leftUnclaimed: this.#leftUnclaimed,
       abortable: this.#abortable,
       fold: (...args) => this.#fold(...args),
       makeAuthorityOracle: (...args) => this.#makeAuthorityOracle(...args),
@@ -13918,9 +14003,9 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       logId: this.logId,
-      commitAuthored: (domain, draft, options) => authoring.now !== null
-        ? authoring.now.commitAuthored(this.#authoringAccess, domain, draft, options)
-        : authoring().then(m => m.commitAuthored(this.#authoringAccess, domain, draft, options)),
+      commitAuthored: (domain, draft) => authoring.now !== null
+        ? authoring.now.commitAuthored(this.#authoringAccess, domain, draft, {})
+        : authoring().then(m => m.commitAuthored(this.#authoringAccess, domain, draft, {})),
       derivationTables: this.#derivationTables,
       overturnedDomains: this.#overturnedDomains,
       foldAnew: domain => this.#foldAnew(domain),
@@ -13953,6 +14038,7 @@ export class LogSession {
       get online() { return session.#online },
       pendingOutbox: this.#pendingOutbox,
       heldBackWrites: domain => this.#heldBackWrites(domain),
+      mayStillMake: factId => this.#mayStillMake(factId),
       noteOffered: async (domain, id) => { (await this.#trials()).noteOffered(domain, id) },
       withVoters: (domain, id) => this.#trialsHere?.withVoters(domain, id) === true,
       handOut: (domain, factIds) => this.#handOut(domain, factIds),
@@ -14314,8 +14400,7 @@ export class LogSession {
       actOnPending: (domain, until) => this.#actOnPending(domain, until),
       pendingSteps: this.#pendingSteps,
       interruptedFolds: this.#interrupted,
-      toClaim: this.#toClaim,
-      expectedRuns: (domain, topics) => this.#expectedRuns(domain, topics),
+      willClaim: (...args) => { this.#willClaim(...args) },
       engines: this.#engines,
       syncBindings: (...args) => this.#syncBindings(...args),
       fold: (...args) => this.#fold(...args),

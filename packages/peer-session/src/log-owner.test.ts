@@ -9,6 +9,7 @@ import { connectLogApplication, serveLogApplication, type LogOwnerPort } from '.
 const KV_MODULE = `
 export default {
   reduce(state, tx) {
+    if (tx.payload === null) return { ok: false, code: 'refused' }
     const cur = state && typeof state === 'object' ? state : {}
     return { ok: true, state: { ...cur, [tx.payload.key]: tx.payload.value } }
   },
@@ -139,6 +140,21 @@ describe('log-owner MessagePort IPC optimizations', () => {
       .filter(m => (m.event === 'change' || m.event === 'status') && m.grants !== undefined)
     expect(framesWithGrants.length).toBeGreaterThan(0)
     expect(remote.isReader(bob.id)).toBe(true)
+  })
+
+  it('a client hears of each refused write, and when somebody has seen it', async () => {
+    const { app, remote } = await openMultiTopicSession(), told: unknown[] = []
+    const off = remote.onRefusal(({ operationId, code, withdrawn }) => told.push([operationId, code, withdrawn ?? false]))
+    const refused = await remote.submit({ operationId: 'no.such', updates: [{ topic: 'alpha', command: 'none', input: null }] })
+    expect(await refused.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'refused' })
+    await app.recheckOwnWrites()
+    await expect.poll(() => told).toEqual([['no.such', 'refused', false]])
+    await remote.acknowledgeRefusal('no.such')
+    await expect.poll(() => told.at(-1)).toEqual(['no.such', 'refused', true])
+    off()
+    await (await remote.submit({ updates: [{ topic: 'alpha', command: 'none', input: null }] })).materialized()
+    await app.recheckOwnWrites()
+    expect(told).toHaveLength(2)
   })
 
   it('a client that may only read asks what is final and what was left out, and changes nothing', async () => {

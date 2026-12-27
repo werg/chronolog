@@ -234,7 +234,7 @@ it('a drive takes the pages a run recorded, and a peer that joins later reads th
   const join = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: false, claimAnySize: true },
+      derive: trust ? { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } : { policy: { mode: 'execute' }, attest: 'own', claimAnySize: true },
     })
     context.onTestFinished(() => app.close())
     await app.sync()
@@ -247,9 +247,10 @@ it('a drive takes the pages a run recorded, and a peer that joins later reads th
   expect((await app.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await app.sync()
   const update = (topic: string, command: string, args: JsonValue): TopicUpdate => ({ topic, input: { command, arguments: args } })
-  const operation = await app.submit({ attest: true, updates: [
+  const operation = await app.submit({ updates: [
     update('procs', 'spawn', { pid: 'disk', capabilities: { vfsAllow: ['/mnt'] }, spec: { format: 'chronolog-proc-spec/v1', program: { descriptor, entry: '_start' } }, halt: { mode: 'runToCompletion', maxFuel: 50_000_000 } }),
   ] })
+  await app.session.publishAttestations()
   await app.sync()
   expect(await operation.finalized()).toMatchObject({ outcome: 'accepted' })
   for (const peer of [app, await join(createLogIdentity()), await join(createLogIdentity(), true)]) {

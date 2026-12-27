@@ -67,7 +67,6 @@ export class BranchHistory {
         ops.push(await target.submit({
           ...entry.submission,
           operationId: `${target.prefix}.${id.slice(0, 32)}`,
-          ...(options.attest !== undefined ? { attest: options.attest } : {}),
         }))
         promoted.add(entry.factId)
       }

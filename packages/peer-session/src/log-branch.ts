@@ -136,9 +136,9 @@ export interface LogBranch {
    * batch (no pending entry, no state change). `content` declares what its programs may read beyond
    * the references its updates carry, as for a log write (a CAS-staged `writeTree` names its files so).
    */
-  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'expects' | 'content' | 'signal'>): Promise<LogBranchSubmitResult>
   /** Convenience single-topic write on the branch (mirrors `app.write`). */
-  write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
+  write(topic: string, command: string, input: unknown, options?: { readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
   /** Query a topic against the branch's current state. */
   query(topic: string, input: unknown): Promise<unknown>
   /** Read a topic's raw folded state from the branch. */
@@ -168,7 +168,7 @@ export interface LogBranch {
    * Promotes any locally created overlay CAS nodes before submitting and removes each entry only
    * after the parent accepts it.
    */
-  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean }): Promise<readonly LogOperation[]>
+  publish(options?: { readonly indices?: readonly number[] }): Promise<readonly LogOperation[]>
   /**
    * Read-only bounded export of reachable public CAS nodes for explicit opt-in promotion (for
    * example, transferring a locally executed checkpoint DAG before `spawn({ initialCheckpointRoot })`).

@@ -64,7 +64,10 @@ offline and is dated anew, the clock that the run saw (`tx.clockMs`) stands besi
 binding allows: `config: { clockBehindMs: 86_400_000 }` for a day. **Give each topic that runs programs this, and the drives they write to.** One without it is given the date as its clock, and
 doesn't hold up the others in the same write. Only if it runs something itself that goes by the time does it run once more.
 
-- With it such a run is made once, however long the person looked at the simulation (`submit({ ...asked, from: trial })`) or the write waited. It runs again only if somebody changed what it read.
+- With it such a run is made once, however long the person looked at the simulation (`submit({ ...asked, operationId: trial.operationId })`) or the write waited. It runs again only if somebody changed what it read.
+- **A run that perhaps only reads** is asked for with `app.submit({ updates, mayOnlyRead: true })`. It begins at once. If it ends within a moment (`HEAD_START_MS`) and each command answered
+  with `keep: true`, its `result` comes back (`stored: false`) and nobody is sent anything. Otherwise the write goes out while the same run goes on. A `signal` stops it until then. Nothing
+  takes back what went out: what may take long and be stopped is a [process](#stopping-a-runaway-program).
 - `timeMs: tx.authorTimestampMs` makes the date part of what the run asks for, and each new date another run. Take `tx.clockMs`.
 - **Rules go by the date**, never by the clock, since the author picks the clock: `ctx.before(until)`, not `tx.clockMs < until`. A topic whose binding allows nothing gets the date as its
   `tx.clockMs`, also from a program that has an older one.
@@ -126,8 +129,8 @@ acts on:
   the domain shows what came before it. The fold goes on from that fact, never again from the
   start, when a claim for the step arrives, when the grace passes, when this
   device writes to or simulates on the domain (its own write is out by then, and the pending steps run before it folds), on `resolvePending(domain)`, or before a
-  release. Omitted, a step runs at once unless its author said that a claim follows and waiting for it
-  saves something ([who waits](DERIVATIONS.md#where-derivations-appear)); `Infinity` runs it only on need. It never applies to this
+  release. Omitted, a step runs at once unless its author is online and may spare this device
+  the run ([who waits](DERIVATIONS.md#where-derivations-appear)); `Infinity` runs it only on need. It never applies to this
   device's own facts, to continuations or to a `claims-only` replica.
 - `verify` picks the claimed answers a replica runs itself before a final read or a checkpoint
   leaves it: `'never'`, `'always'` or `{ sample: n, seed? }` (about one in `n`, a fixed pick per

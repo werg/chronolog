@@ -34,13 +34,13 @@ export default {
   query(state, name) { return name === null ? state : get(state[name]); }
 };`
 
-type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*'; threshold: 1 }; attest?: false | 'all'; verify?: VerifySetting; deferUnclaimedMs?: number }
+type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*'; threshold: 1 }; attest?: false | 'own' | 'all'; verify?: VerifySetting; deferUnclaimedMs?: number }
 const TRUST = { mode: 'trust', trustedSigners: '*', threshold: 1 } as const
 
 /** The input of a run that lasts until its page's `finish`. */
 const LONG = 99
 
-async function page(context: TestContext) {
+async function page(context: TestContext, attest: false | 'own' = false) {
   let finish!: () => void
   const long = new Promise<void>(resolve => { finish = resolve })
   let ms = Date.now()
@@ -78,7 +78,7 @@ async function page(context: TestContext) {
     await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.id, role: 'writer' })
     return identity
   }
-  const a = await device(owner, { policy: { mode: 'execute' } })
+  const a = await device(owner, { policy: { mode: 'execute' }, attest })
   const descriptor = await putMachineDescriptor(a.cas, {
     format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, builtin: MACHINE_BUILTIN_ID,
     emulator: casRef(await a.cas.put(utf8('unused'), [], 'public')),
@@ -97,8 +97,8 @@ async function page(context: TestContext) {
     files: { 'index.mjs': FILES }, builtins: ['chronolog:cas'] }, 'public')
   expect((await a.session.bindTopic({ topic: 'files', module: files.ref, imports: {} })).ok).toBe(true)
   await a.session.syncWithHost()
-  const write = async (s: LogSession, topic: string, key: string, n: number, attest = false) => {
-    const { factId } = await s.authorCommand({ topic, command: 'run', input: { key, n }, attest })
+  const write = async (s: LogSession, topic: string, key: string, n: number) => {
+    const { factId } = await s.authorCommand({ topic, command: 'run', input: { key, n } })
     await s.publishAttestations()
     await s.syncWithHost()
     return factId
@@ -119,16 +119,16 @@ const run = (n: number, prev: number) => ({ n, prev })
 const inputs = (runs: readonly string[]) => runs.map(r => (JSON.parse(r) as { inputs: unknown }).inputs)
 
 describe('lazy replicas', () => {
-  it('writes and syncs go on while a signed long run of another topic lasts, and it runs once', async context => {
-    const { a, device, writer, write, states, finish, advance } = await page(context)
+  it('writes and syncs go on while a long run of another topic lasts, and it runs once', async context => {
+    const { a, device, writer, write, states, finish, advance } = await page(context, 'own')
     // It joins the log while the run lasts, as far as the first device knows, and waits for what that claims
     const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: 10_000 })
     const plain = (s: LogSession) => s.query('plain', null)
     let done = false
-    const long = write(a.session, 'calc', 'x', LONG, true).then(id => { done = true; return id })
+    const long = write(a.session, 'calc', 'x', LONG).then(id => { done = true; return id })
     await vi.waitFor(() => expect(inputs(a.runs)).toContainEqual(run(LONG, 0)))
-    // This device's own writes, signed runs of another topic among them, and another device's
-    await write(a.session, 'plain', 'k1', 1, true)
+    // This device's own writes, claimed runs of another topic among them, and another device's
+    await write(a.session, 'plain', 'k1', 1)
     await write(a.session, 'plain', 'k1', 2)
     await write(b.session, 'plain', 'k2', 3)
     await a.session.syncWithHost()
@@ -158,11 +158,11 @@ describe('lazy replicas', () => {
     await vi.waitFor(() => expect(inputs(a.runs)).toContainEqual(run(LONG, 0)))
     finish()
     await slow
-    const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
+    const b = await device(await writer(), { policy: TRUST, attest: 'own', deferUnclaimedMs: Infinity })
     expect(b.session.pendingDerivations()).toHaveLength(1)
-    // A write, signed or not, and a simulation of one
+    // Two writes, and a simulation of one
     await write(b.session, 'plain', 'y', 4)
-    await write(b.session, 'plain', 'y', 5, true)
+    await write(b.session, 'plain', 'y', 5)
     advance(100)
     await b.session.simulateCommand({ parts: [{ topic: 'plain', command: 'run', input: { key: 'y', n: 6 } }] })
     // (The first runs twice: once more with the program it fetched)
@@ -254,7 +254,7 @@ describe('lazy replicas', () => {
     await write(a.session, 'calc', 'x', 5)
     await b.session.syncWithHost()
     expect(b.session.interruptedFolds.get('/')?.reason).toBe('derivation-pending')
-    await expect(write(b.session, 'calc', 'z', 4, true)).resolves.toEqual(expect.any(String))
+    await expect(write(b.session, 'calc', 'z', 4)).resolves.toEqual(expect.any(String))
     expect(inputs(b.runs)).toEqual([run(3, 12), run(9, 0), run(5, 123), run(4, 0)])
     expect(await states(b.session)).toEqual([{ x: 1235, z: 4 }, { y: 56 }])
     expect(b.session.interruptedFolds.has('/')).toBe(false)
@@ -307,7 +307,7 @@ describe('lazy replicas', () => {
   it('verifies claimed results before a final read by default, not before a checkpoint, and as the policy says per topic', async context => {
     const { a, device, writer, write, settle, states } = await page(context)
     const attester = await device(await writer(), { policy: { mode: 'execute' }, attest: 'all' })
-    for (let n = 1; n <= 6; n++) await write(attester.session, 'plain', `k${n}`, n, true)
+    for (let n = 1; n <= 6; n++) await write(attester.session, 'plain', `k${n}`, n)
     await settle(a.session, attester.session)
     const expected = await a.session.queryFinal('plain', null)
     expect(expected).toMatchObject({ kind: 'final' })
@@ -446,8 +446,8 @@ describe('lazy replicas', () => {
     const { a, device, writer, write, settle, states } = await page(context)
     const carol = await writer()
     const attester = await device(carol, { policy: { mode: 'execute' }, attest: 'all' })
-    const first = await write(attester.session, 'plain', 'k1', 1, true)
-    const second = await write(attester.session, 'plain', 'k2', 2, true)
+    const first = await write(attester.session, 'plain', 'k1', 1)
+    const second = await write(attester.session, 'plain', 'k2', 2)
     await settle(a.session, attester.session)
     const unclaimed = await write(a.session, 'plain', 'k3', 3)
     // (Written by a device that claims nothing; the attester does not sync again, so claims none of them)
@@ -485,7 +485,7 @@ describe('lazy replicas', () => {
     const carol = await writer()
     const attester = await device(carol, { policy: { mode: 'execute' }, attest: 'all' })
     const facts: string[] = []
-    for (let n = 1; n <= 33; n++) facts.push(await write(attester.session, 'plain', `k${n}`, n, true))
+    for (let n = 1; n <= 33; n++) facts.push(await write(attester.session, 'plain', `k${n}`, n))
     const store = { bytes: new MemoryBytesStore(), cas: new ContentAddressedStore({ store: new MemoryBytesStore() }) }
     const reader = createLogIdentity()
     const b = await device(reader, { policy: TRUST }, store)

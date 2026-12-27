@@ -35,7 +35,7 @@ export interface LogRefusal {
   /** Earlier attempts this device signed and rebased (fact ids, oldest first). */
   readonly rebased: readonly string[]
   readonly authorTimeMs: number
-  /** Set on the event only: the write turned accepted after all, and its refusal is gone. */
+  /** Set on the event only: the refusal is over, since the write turned accepted after all or somebody saw it (`acknowledge`). */
   readonly withdrawn?: true
 }
 
@@ -61,7 +61,6 @@ export interface OwnWriteRecord {
   readonly onLateRefusal: 'report' | 'rebase'
   readonly rebaseOn: readonly string[]
   readonly family?: true
-  readonly attest?: boolean
   /** The person agreed to these commands (`LogSubmission.approved`). */
   readonly approved?: true
   readonly content?: readonly string[]
@@ -216,8 +215,10 @@ export class OwnWrites {
     if (store.delete === undefined) throw new Error('OWN_WRITES_STORE_UNDELETABLE')
     await this.settled()
     this.#open.delete(operationId)
+    const refused = await store.get(this.#refusedKey(operationId))
     await store.delete(this.#ownKey(operationId))
     await store.delete(this.#refusedKey(operationId))
+    if (refused !== null) this.#emit({ ...refusalIn(refused), withdrawn: true })
   }
 
   /** Recheck every followed write soon (after a change of the fold). */

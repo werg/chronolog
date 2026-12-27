@@ -19,8 +19,8 @@ export class NamedContent {
     this.#open = [...this.#under]
   }
 
-  /** The nodes to send now that the host named these, or why it is over. */
-  async take(hashes: readonly string[], probe: HeldContentProbe): Promise<readonly string[] | { readonly why: string }> {
+  /** The nodes to send now that the host named these, or why it is over. `nowhere`: since nobody within reach has one of them. */
+  async take(hashes: readonly string[], probe: HeldContentProbe): Promise<readonly string[] | { readonly why: string; readonly nowhere?: true }> {
     if (hashes.length === 0) return { why: 'the service names no node' }
     const again = hashes.find(hash => this.#given.has(hash))
     if (again !== undefined) return { why: `this device sent ${again} and it is named again` }
@@ -36,7 +36,7 @@ export class NamedContent {
     }
     if (lacking.length > 0) {
       const { here, failed } = await this.#bring(lacking), gone = lacking.find(hash => !here.includes(hash))
-      if (gone !== undefined) return { why: `this device lacks ${gone} too, and found it nowhere${failed}` }
+      if (gone !== undefined) return { why: `this device lacks ${gone} too, and found it nowhere${failed}`, nowhere: true }
     }
     // Asked once what it holds of a large graph below them, as always. A host that then names something else gave a wrong answer
     const { here } = await contentToPublish(this.cas, hashes, new Set(this.#given), this.#given.size > 0 ? null : probe)
