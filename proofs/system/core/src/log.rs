@@ -67,15 +67,19 @@ impl Log {
         if self.staged.iter().any(|(written, _)| written == topic) {
             return Ok(error("vm:read_after_write"));
         }
+        // A run in a private domain is told that this isn't there, and the statement doesn't say where a run is
+        if topic == "$content" {
+            return Err(Stop::Unsupported(String::from("a question for sealed content")));
+        }
         let key = Json::Array(alloc::vec![Json::Str(String::from(topic)), query.clone()]).canonical_string();
         if key.len() > PROVEN_QUESTION {
             return Err(Stop::Unsupported(String::from("a question of more than 1,000,000 bytes")));
         }
         let ans = self.answers.get(&key).cloned().ok_or_else(|| Stop::Fault(alloc::format!("WITNESS_MISSING: answer {key}")))?;
         if self.seen.insert(key) {
-            // The program gets the answer as it is written and the statement names it in canonical order: they are to be one
+            // The statement names the answer whatever the order of its fields, and the program sees the order: the one the runtime gives them
             let said = ans.canonical_string();
-            if ans.stringify_string() != said {
+            if !ans.is_settled() {
                 return Err(Stop::Fault(alloc::format!("WITNESS_FORGED: an answer of {topic} in another order")));
             }
             self.reads.push(Json::Object(alloc::vec![

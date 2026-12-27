@@ -4,7 +4,7 @@
 
 use crate::content::{Content, Hash, Nodes, Stored};
 use crate::host::Stop;
-use crate::json::{decode_utf8, js_cmp, Json};
+use crate::json::{array_index, decode_utf8, js_cmp, Json};
 use crate::log::{content_hash, unusual, Log};
 use crate::vfs::{digest_str, parse_cas_ref, parse_hex32, DirItem, NodeKind, Stat, ERRNO_ACCES, ERRNO_NOENT, ERRNO_ROFS};
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -102,16 +102,12 @@ fn trim(text: &str) -> &str {
     text.trim_matches(|c: char| c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}'))
 }
 
-/// Whether an object lists the field `name` before all others, in the order of their numbers.
-fn is_index(name: &str) -> bool {
-    name.parse::<u32>().is_ok_and(|n| n != u32::MAX && format!("{n}") == name)
-}
 /// The fields of an object to which these were given in turn.
 fn assigned(fields: impl IntoIterator<Item = (String, Json)>) -> Json {
     let (mut numbers, mut names): (BTreeMap<u32, Json>, Vec<(String, Json)>) = Default::default();
     for (name, value) in fields {
-        if is_index(&name) {
-            numbers.insert(name.parse().expect("a number"), value);
+        if let Some(n) = array_index(&name) {
+            numbers.insert(n, value);
         } else if let Some(slot) = names.iter_mut().find(|(at, _)| *at == name) {
             slot.1 = value;
         } else {

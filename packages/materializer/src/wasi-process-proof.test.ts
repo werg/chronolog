@@ -93,7 +93,11 @@ describe('wasi-proc-v3 process proof statements', () => {
     const st = await scenarioStore(scenario('log-source'))
     const run = (inputs: JsonValue) => runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic, moduleName: st.moduleName })
     await expect(run(st.inputs)).resolves.toMatchObject({ output: { exitCode: 0 } })
-    await expect(run({ ...st.inputs, chronologFs: { sourceTopic: 'source' } })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronologFs')
+    const inputs = { ...st.inputs, chronologFs: { sourceTopic: 'source' } }
+    await expect(run(inputs)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronologFs')
+    // Nor is a proof of the run without them an answer to whoever asked with them
+    const proof = await putWasiProcessProof(st.cas, { ...REFERENCE, receipt: new Uint8Array([1]), run: await run(st.inputs) })
+    await expect(adoptWasiProcessProof(st.cas, 'public', st.descriptor, inputs, proof)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronologFs')
   }, 60_000)
 
   it('proves no run with an unknown processes profile', async () => {
