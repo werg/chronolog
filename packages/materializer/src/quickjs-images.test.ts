@@ -68,13 +68,14 @@ const restores = (): number => perfCounters()['vm.image.restore'] ?? 0
 const captures = (): number => perfCounters()['vm.image.capture'] ?? 0
 
 /** The same call through a fresh phase 1, a phase 1 built and captured, and the restored image. */
-async function threeWays(fresh: QuickJsSandbox, warm: QuickJsSandbox, input: ReducerInvocationInput, restored = true): Promise<ReducerInvocationResult> {
+async function threeWays(fresh: QuickJsSandbox, warm: QuickJsSandbox, input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
   const a = await fresh.invoke(input)
-  const r0 = restores()
   const b = await warm.invoke(input)
+  // Where that one made the memory grow far, its instance went with its images: a small call makes the image again
+  await warm.invoke({ ...input, payload: {}, maxFuel: 200_000 })
+  const r0 = restores()
   const c = await warm.invoke(input)
-  if (restored) expect(restores()).toBeGreaterThan(r0)
-  else expect(restores()).toBe(r0)
+  expect(restores()).toBe(r0 + 1)
   expect(b).toEqual(a)
   expect(c).toEqual(a)
   return a
@@ -90,8 +91,7 @@ describe('warm QuickJS images', () => {
     const warm = new QuickJsSandbox()
     try {
       expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 50 } }))).toMatchObject({ ok: true, value: { ok: true, state: 50 } })
-      // This one grows the instance's memory, so the call after it gets a new one, without images
-      expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 400 } }), false)).toMatchObject({ ok: false, code: 'vm:limit' })
+      expect(await threeWays(fresh, warm, input({ payload: { mode: 'arrays', k: 400 } }))).toMatchObject({ ok: false, code: 'vm:limit' })
     } finally { fresh.dispose(); warm.dispose() }
   })
 

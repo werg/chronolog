@@ -1,4 +1,4 @@
-/** What the engine of quickjs-emscripten gets wrong and ours does as the language says. */
+/** What quickjs-ng gets wrong and our build of it does as the language says (`quickjs/engine.patch`). */
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
@@ -24,7 +24,7 @@ const LOOPS: readonly (readonly [name: string, loop: string, seen: unknown])[] =
 
 const OTHERS: typeof LOOPS = [
   ['a function in a block beside a let of its name', 'const g = 5; made.push((() => { { { function g() {} } let g = 1 } return () => g })())', [5]],
-  ['a function in a block with none beside it', 'made.push((() => { { function g() { return 6 } } return g })())', [6]],
+  ['a function in a block, from outside it', 'made.push(() => { { function g() {} } try { return g } catch (e) { return e.name } })', ['ReferenceError']],
   ['a const before its declaration', "made.push(() => { try { (() => { x = 1; const x = 2 })() } catch (e) { return e.name } })", ['ReferenceError']],
   ['a const after its declaration', "made.push(() => { try { (() => { const x = 2; x = 1 })() } catch (e) { return e.name } })", ['TypeError']],
 ]

@@ -50,13 +50,14 @@ beforeEach(() => { vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000); vi.
 afterEach(() => { vi.restoreAllMocks() })
 
 const MiB = 1024 * 1024
-/** The engine's memory: static data, its stack (5 MiB, used from its upper end), its heap, and what the heap hasn't reached. */
+/** The engine's memory: static data, its stack (1 MiB up to `TOP`, used from there down), its heap, and what the heap hasn't reached. */
+const TOP = 1_157_280
 const DAMAGE: Readonly<Record<string, (memory: Uint8Array) => void>> = {
   'static data and the allocator': m => { m.fill(0xa5, 1024, 96 * 1024) },
-  'the unused part of the stack': m => { m[2 * MiB] = 1 },
-  'the used part of the stack': m => { m.fill(0xff, 5 * MiB, 5 * MiB + 90_000) },
-  'the heap': m => { for (let at = 5_400_000; at < 7 * MiB; at += 64) m[at]! ^= 0x10 },
-  'memory above the heap': m => { m.fill(0x77, 12 * MiB) },
+  'the unused part of the stack': m => { m[TOP - MiB / 2] = 1 },
+  'the used part of the stack': m => { m.fill(0xff, TOP - 90_000, TOP) },
+  'the heap': m => { for (let at = TOP + 64; at < 2 * MiB; at += 64) m[at]! ^= 0x10 },
+  'memory above the heap': m => { m.fill(0x77, 3.5 * MiB) },
   'the last byte': m => { m[m.length - 1] = 1 },
   'everything': m => { m.fill(0x5a) },
 }

@@ -255,9 +255,12 @@ export function vmMemoryShows(): boolean {
   return false
 }
 
-/** End a top-level call: the next one finds every instance at its first size, and one large heap isn't cleared before each small call. */
+/** An instance of our own build keeps its images and its memory up to this size, since no program can tell; clearing it costs less than making another. */
+const KEPT_BYTES = 8 * 1024 * 1024
+
+/** End a top-level call: the next one finds each instance that shows it at its first size, and one large heap isn't cleared before each small call. */
 export function endTopCall(): void {
-  for (const slot of grown) retireVmImageSlot(slot)
+  for (const slot of grown) if (slot.watched || heapOf(slot.qjs).byteLength > KEPT_BYTES) retireVmImageSlot(slot)
   grown.clear()
 }
 

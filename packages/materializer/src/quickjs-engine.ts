@@ -21,7 +21,7 @@ const base: QuickJSSyncVariant = {
  * The memory that every build of this bridge begins with and may grow to, in pages of 64 KiB (`quickjs/build.sh`). Each call begins by writing
  * all of it, so its size is part of what a call costs. The glue, which other sizes are written in, gets it from here.
  */
-export const QUICKJS_MEMORY = { initial: 256, maximum: 32_768 }
+export const QUICKJS_MEMORY = { initial: 64, maximum: 32_768 }
 
 /** A new instance. Only `VmImageSlot` runs programs in one. */
 export const newInstance = (options: CustomizeVariantOptions): Promise<QuickJSWASMModule> =>

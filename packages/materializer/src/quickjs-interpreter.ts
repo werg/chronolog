@@ -6,7 +6,8 @@
  * The bridge is what stays with a device. `DEFAULT_RUNTIME_MANIFEST.js` names it, and a new name is due whenever one of these changes:
  * - the functions that the WebAssembly imports and exports (`IMPORTS`, `EXPORTS`), what they are called with and what they mean;
  * - what the prelude answers with (`DETERMINISM_PRELUDE`), and the messages of JSON views (`vm-json-bridge.ts`);
- * - what a tick of the interrupt handler costs, when the heap is measured and how, and the stack sizes (`quickjs-sandbox.ts`).
+ * - what a tick of the interrupt handler costs, when the heap is measured and how (setting the memory limit collects first), and the stack
+ *   sizes (`quickjs-sandbox.ts`), and the memory that an instance begins with (`QUICKJS_MEMORY`).
  * The shims of `chronolog:` modules are no part of it: a binding names each by its own id (`builtins`).
  *
  * Everything that makes a body no interpreter is decided here, from its bytes, so every device refuses the same ones. Only a device that

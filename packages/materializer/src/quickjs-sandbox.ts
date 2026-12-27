@@ -145,30 +145,6 @@ function watchGrowth(qjs: QuickJSWASMModule): GrowthWatch {
   return watch
 }
 
-/** `JSRuntime` words of this QuickJS-NG build (wasm32): `malloc_state` and `malloc_gc_threshold`. */
-const RT_MALLOC_COUNT = 5
-const RT_MALLOC_SIZE = 6
-const RT_MALLOC_LIMIT = 7
-const RT_GC_THRESHOLD = 29
-
-/**
- * Run QuickJS's full cycle collection now, so a measurement over the limit is decided by live data
- * alone, not by cyclic garbage the next automatic GC would free. QuickJS-NG exposes no `JS_RunGC`
- * through this FFI, so this zeroes `malloc_gc_threshold` and allocates one object: object
- * allocation calls `js_trigger_gc`, which collects and resets the threshold from the (deterministic)
- * allocation counter, exactly as an automatic GC does. The layout is checked first: the limit word
- * must be the one this call set and, with no `malloc_usable_size`, `malloc_size` is exactly 8 bytes
- * per live allocation. False (nothing written) when the layout does not match.
- */
-function collectGarbage(runtime: QuickJSRuntime, ctx: QuickJSContext, limit: number): boolean {
-  const internals = runtime as unknown as { readonly module: { readonly HEAPU8: Uint8Array }; readonly rt: { readonly value: number } }
-  const words = new Uint32Array(internals.module.HEAPU8.buffer)
-  const base = internals.rt.value >>> 2
-  if (words[base + RT_MALLOC_LIMIT] !== limit || words[base + RT_MALLOC_SIZE] !== 8 * words[base + RT_MALLOC_COUNT]!) return false
-  words[base + RT_GC_THRESHOLD] = 0
-  ctx.newObject().dispose()
-  return words[base + RT_GC_THRESHOLD] !== 0
-}
 /** Fuel per ML-DSA-65 verification (P-256 costs twice this), on top of the per-call/byte cost. */
 export const SIGNATURE_VERIFY_FUEL = 20
 export const WASM_BUILTIN_ID = 'wasm@1'
@@ -212,10 +188,10 @@ const MAX_HOST_READS_PER_INVOCATION = 1024
  *   eval / Function       65 KiB |  107 KiB |  45 KiB   (dynamic code is disabled, see the prelude)
  *
  * C-recursive builtins spend 5-15x more native stack per shadow byte than plain frames, so the
- * stock binary cannot offer ~2000 deterministic JS frames (352 KiB) portably: deep JSON.stringify
+ * engine cannot offer ~2000 deterministic JS frames (352 KiB) portably: deep JSON.stringify
  * would overflow natively first on V8, and which error a reducer can catch would differ between
  * hosts. The budget is the highest value with a 20% margin under the V8 JSON.stringify limit:
- * ~272 plain JS frames at the top level. Should a host still overflow natively, the invocation
+ * 276 plain JS frames at the top level. Should a host still overflow natively, the invocation
  * ends uncatchably as `vm:stack_exhausted` and the (then corrupted) QuickJS instance is discarded.
  */
 export const QUICKJS_STACK_BYTES = 48 * 1024
@@ -1568,7 +1544,8 @@ export class QuickJsSandbox {
           const n = ++ticks
           if ((n <= MEMORY_CHECK_TICKS ? (n & (n - 1)) === 0 : n % MEMORY_CHECK_TICKS === 0) &&
               heapUsedBytes(runtime) > input.maxMemoryBytes &&
-              !(collectGarbage(runtime, ctx, input.maxMemoryBytes) && heapUsedBytes(runtime) <= input.maxMemoryBytes)) {
+              // Setting the limit collects first (our build of the engine): live data alone decides, not the garbage that happens to be there
+              (runtime.setMemoryLimit(input.maxMemoryBytes), heapUsedBytes(runtime) > input.maxMemoryBytes)) {
             memoryExceeded = true
             return true
           }
