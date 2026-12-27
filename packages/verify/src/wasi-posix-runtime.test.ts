@@ -288,18 +288,23 @@ describe('spawn launch options, pipes and poll_oneoff (batch)', () => {
 })
 
 it('gives a pipe that is full one size and one ending, in the form of a program that stops and in the one that does not', async () => {
-  const run = async (name: string, ...more: string[]) => {
+  // `whole`: with a table that it could change, so that no device has a form of it that stops
+  const run = async (name: string, whole: boolean, ...more: string[]) => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const program = casRef(await cas.put(readFileSync(new URL(`../../../proofs/wasi/fixtures/wat/${name}.wasm`, import.meta.url)), [], 'public'))
+    const module = binaryen.readBinary(readFileSync(new URL(`../../../proofs/wasi/fixtures/wat/${name}.wasm`, import.meta.url)))
+    const text = module.emitText().trimEnd()
+    module.dispose()
+    const program = casRef(await cas.put(wasm(whole ? `${text.slice(0, -1)} (table 1 1 funcref) (func (export "change") (table.set (i32.const 0) (table.get (i32.const 0)))))` : text), [], 'public'))
     return (await executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: { args: ['own', ...more] },
       descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 10_000_000 } })).output
   }
-  const whole = await run('own-pipe')
+  const first = await run('own-pipe', false)
   // 64 KiB of 70,000 bytes, then EAGAIN
-  expect(whole).toMatchObject({ exitCode: 0, stdout: expect.stringMatching(/^000065536\n060000000\n/u) })
-  expect(await run('own-pipe-stops')).toEqual(whole)
-  expect(await run('own-pipe', 'waits')).toEqual({ rejected: 'wasi:deadlock' })
-  expect(await run('own-pipe-stops', 'waits')).toEqual({ rejected: 'wasi:deadlock' })
+  expect(first).toMatchObject({ exitCode: 0, stdout: expect.stringMatching(/^000065536\n060000000\n/u) })
+  for (const name of ['own-pipe', 'own-pipe-stops']) for (const whole of [false, true]) {
+    expect(await run(name, whole)).toEqual(first)
+    expect(await run(name, whole, 'waits')).toEqual({ rejected: 'wasi:deadlock' })
+  }
 })
 
 it('reports matching file modes by path and fd and rejects invalid POSIX stat buffers in both executors', async () => {
