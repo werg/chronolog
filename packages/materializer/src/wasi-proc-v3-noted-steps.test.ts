@@ -35,7 +35,7 @@ const WAT = `(module
       (block $done
         (if (i32.eq (local.get $c) (i32.const 103)) (then (i32.store (i32.mul (memory.grow (i32.const 1)) (i32.const 65536)) (i32.const 1000)) (br $done)))
         (if (i32.eq (local.get $c) (i32.const 117)) (then (call $bump (local.get $last) (i32.const -1)) (br $done)))
-        (if (i32.eq (local.get $c) (i32.const 104)) (then (local.set $i (i32.const 45000000)) (loop $l (br_if $l (local.tee $i (i32.sub (local.get $i) (i32.const 1))))) (br $done)))
+        (if (i32.eq (local.get $c) (i32.const 104)) (then (local.set $i (i32.const 52000000)) (loop $l (br_if $l (local.tee $i (i32.sub (local.get $i) (i32.const 1))))) (br $done)))
         (if (i32.eq (local.get $c) (i32.const 111)) (then (drop (call $open (i32.const 3) (i32.const 0) (i32.const 200) (i32.const 8) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 12))) (br $done)))
         (local.set $last (i32.mul (local.get $c) (i32.const ${PAGE})))
         (call $bump (local.get $last) (i32.const 1))

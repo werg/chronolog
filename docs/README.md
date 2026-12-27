@@ -37,7 +37,7 @@
 - [Deterministic WASI processes](WASI_PROCESSES.md): running WASI Preview 1 programs (`wasi-proc-v3`) deterministically inside reducers and standalone derivations, resident jobs, checkpoints and clocks.
 - [Threads](THREADS.md): deterministic `wasm32-wasip1-threads` execution across one-shot runs, long-running jobs, dynamically loaded libraries and proofs.
 - [Dynamic linking in WASI processes](WASI_DYNAMIC_LINKING.md): `dlopen`, `dlsym`, `dlclose`, `dylink.0` side modules (`.so`) and `dl_param_counts` for interpreters like CPython.
-- [Chronolog Wasm execution rules (`chronolog-wasm-rules/v2`)](WASM_RULES.md): normative admission, fixed-width 128-bit SIMD, fuel accounting, call-depth cap, NaN canonicalization and proof-journal binding.
+- [Chronolog Wasm execution rules (`chronolog-wasm-rules/v3`)](WASM_RULES.md): normative admission, fixed-width 128-bit SIMD, fuel accounting, call-depth cap, NaN canonicalization and proof-journal binding.
 - [Faster programs](FASTER_PROGRAMS.md): how Chronolog compiles and runs Wasm faster across workers, registers, loops and noted checkpoints.
 - [Pausing, metering and page checks in one pass](OWN_PAUSING.md): the single-pass compiler (`wasm-pausing.ts`) for pausable programs, side libraries and `fork`.
 - [HTTP waits in the process tree](PROC_HTTP.md): how resident guests request external HTTPS observations (`chronolog_proc.await_http`) released only by the owning account.

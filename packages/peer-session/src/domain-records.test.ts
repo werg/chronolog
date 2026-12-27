@@ -519,15 +519,15 @@ export default { reduce(state, tx) { return { ok: true, state: invoke(tx.payload
   }
 
   it('charges a wasm call per WASM_INSTRUCTIONS_PER_FUEL, as the sandbox meters it: identical on a warm replica and a cold replay', async () => {
-    // ~2.41M metered instructions: 241 units of 10,000 (2.41M fuel at one per instruction, over the
+    // ~2.11M metered instructions: 211 units of 10,000 (2.11M fuel at one per instruction, over the
     // default budget), plus 6 JS ticks at weight 4
     const atDefault = await wasmFact(undefined, 300_000)
-    const usage = { wasmOps: 241, jsTicks: 6, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 }
-    expect(atDefault.provisional).toMatchObject({ status: 'accepted', usage, totalFuel: 265 })
-    expect(atDefault.warm).toEqual([{ status: 'accepted', usage, totalFuel: 265 }])
+    const usage = { wasmOps: 211, jsTicks: 6, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 }
+    expect(atDefault.provisional).toMatchObject({ status: 'accepted', usage, totalFuel: 235 })
+    expect(atDefault.warm).toEqual([{ status: 'accepted', usage, totalFuel: 235 }])
     expect(atDefault.cold).toEqual(atDefault.warm)
     expect(atDefault.state).toEqual([300_000, 300_000])
-    const cost = 265
+    const cost = 235
     // A domain that declares just the call's cost admits it; one under it refuses it as fuel exhausted, alike on both
     const declared = await wasmFact(cost, 300_000)
     expect(declared.warm).toEqual([{ status: 'accepted', usage, totalFuel: cost }])

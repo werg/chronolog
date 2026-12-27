@@ -390,7 +390,7 @@ describe('dynamic linking', () => {
       stops++
       sliced = await run({ checkpointRoot: sliced.checkpointRoot!, quantumFuel: 1_000 })
     }
-    expect(stops).toBeGreaterThan(30)
+    expect(stops).toBeGreaterThan(25)
     expect(sliced).toMatchObject({ status: 'exited', stdout: done, cumulativeFuelUsed: whole.cumulativeFuelUsed })
 
     // Nearest refusals. A checkpoint resumes only with builds of the modules it loaded, made with

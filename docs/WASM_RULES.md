@@ -1,8 +1,8 @@
-# Chronolog Wasm Execution Rules (`chronolog-wasm-rules/v2`)
+# Chronolog Wasm Execution Rules (`chronolog-wasm-rules/v3`)
 
-`chronolog-wasm-rules/v2` defines the deterministic meaning of a WebAssembly module executed in Chronolog. Any engine — the pausing compiler (`wasm-pausing.ts`), the canonical bytecode meter (`wasm-instrumentation.ts`), its form with less to do (`wasm-tight.ts`), the RISC Zero reference guest (`proofs/wasi/core`, `wasmi`), or a translated jet — is conforming if and only if it produces the exact same admission decision, observable results, memory, NaN bit patterns, fuel consumption, and outcomes defined here.
+`chronolog-wasm-rules/v3` defines the deterministic meaning of a WebAssembly module executed in Chronolog. Any engine — the pausing compiler (`wasm-pausing.ts`), the canonical bytecode meter (`wasm-instrumentation.ts`), its form with less to do (`wasm-tight.ts`), the RISC Zero reference guest (`proofs/wasi/core`, `wasmi`), or a translated jet — is conforming if and only if it produces the exact same admission decision, observable results, memory, NaN bit patterns, fuel consumption, and outcomes defined here.
 
-Proof journals commit `"rules": "chronolog-wasm-rules/v2"` alongside `"module": "cas:sha256-..."`. No journal or external consumer commits the hash of an engine's internal rewritten bytes.
+Proof journals commit `"rules": "chronolog-wasm-rules/v3"` alongside `"module": "cas:sha256-..."`. No journal or external consumer commits the hash of an engine's internal rewritten bytes.
 
 ## 1. Admission and rejection
 
@@ -20,7 +20,9 @@ Fuel is a signed 64-bit counter initialized to the invocation's budget.
 - **Stretch boundaries:** Fuel is charged at the start of every straight-line stretch: function entry, every `loop` header, immediately after every `else`, and immediately after every non-final `end`.
 - **Behind a `br_if` or an `if`:** these cut a stretch into pieces, since what follows them may not run. The first piece is charged with the stretch, and so is each further one as long as the further ones come to at most **16** units together (`WASM_STRETCH_OVERRUN`). The first that does not fit begins a stretch of its own, with the same rule. So a program pays for at most 16 units that it does not run, each time it leaves a stretch early. Code that no way leads to counts like any other.
 - **Instruction weights:**
-  - Every non-SIMD instruction costs **1** fuel unit.
+  - `nop`, `block`, `else` and `end` cost **nothing**: they mark places, and no engine does anything for them. (An interpreter's `br_table` lies in as many blocks as it has opcodes: at one unit for each, a
+    turn of its loop would cost hundreds of times what it does.)
+  - Every other non-SIMD instruction costs **1** fuel unit. A `loop` does, so whatever repeats is paid for.
   - Every fixed-width 128-bit SIMD instruction costs **1** fuel unit, except multi-instruction emulated ops:
     - **3 units:** `i8x16.popcnt` (`0x62`), `i64x2.mul` (`0xd5`)
     - **2 units:** `i8x16.swizzle` (`0x0e`), `i16x8.extmul_*` (`0x9c..=0x9f`), `i32x4.dot_i16x8_s` (`0xba`), `i32x4.extmul_*` (`0xbc..=0xbf`), `i64x2.extmul_*` (`0xdc..=0xdf`), `f32x4.sqrt/div/min/max` (`0xe3, 0xe7, 0xe8, 0xe9`), `f64x2.sqrt/div/min/max` (`0xef, 0xf3, 0xf4, 0xf5`).

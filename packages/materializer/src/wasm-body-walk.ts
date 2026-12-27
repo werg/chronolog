@@ -5,7 +5,7 @@
  * the list of instructions; no tree of expressions.
  */
 import { skipImmediates, WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
-import { isSimdMemoryOp, isSimdStoreOp, simdOpInfo, simdTakesAnyNan, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
+import { isSimdMemoryOp, isSimdStoreOp, opFuel, simdOpInfo, simdTakesAnyNan, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
 
 export const I32 = 0x7f, I64 = 0x7e, F32 = 0x7d, F64 = 0x7c, V128 = 0x7b
 export type NumericType = typeof I32 | typeof I64 | typeof F32 | typeof F64 | typeof V128
@@ -69,7 +69,7 @@ const SIGNATURES = Array.from({ length: 0xc5 }, (_, op) => op < 0x45 ? null : nu
 
 const loadType = (op: number): NumericType => op === 0x28 ? I32 : op === 0x29 ? I64 : op === 0x2a ? F32 : op === 0x2b ? F64 : op <= 0x2f ? I32 : I64
 
-/** Instructions whose NaN results may differ between engines (`chronolog-wasm-rules/v2`). */
+/** Instructions whose NaN results may differ between engines (`chronolog-wasm-rules/v3`). */
 export const nanResult = (op: number): NumericType | 0 =>
   (op >= 0x8d && op <= 0x97) || op === 0xb6 ? F32 : (op >= 0x9b && op <= 0xa5) || op === 0xbb ? F64 : 0
 
@@ -530,7 +530,7 @@ export function walkBody(
     if (frames.length === 0) reject('code_after_function_end')
     start[i] = r.pos
     const op = ops[i] = r.byte()
-    cost++
+    cost += opFuel(op)
     if (isDead) dead[i] = 1
     if (op === 0x02 || op === 0x03 || op === 0x04) {
       const t = blockType()

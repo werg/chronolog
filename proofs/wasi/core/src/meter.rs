@@ -12,9 +12,13 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::format;
 
-pub const WASM_RULES_VERSION: &str = "chronolog-wasm-rules/v2";
+pub const WASM_RULES_VERSION: &str = "chronolog-wasm-rules/v3";
 /// What a stretch may charge at most for code behind the first `br_if` or `if` in it (docs/WASM_RULES.md, section 2).
 pub const WASM_STRETCH_OVERRUN: i64 = 16;
+/// What an instruction outside SIMD costs: one, and nothing where it only marks a place (`nop`, `block`, `else`, `end`).
+pub fn op_fuel(op: u8) -> i64 {
+    if matches!(op, 0x01 | 0x02 | 0x05 | 0x0b) { 0 } else { 1 }
+}
 /// `PROCESS_MAX_CALL_DEPTH` of the runtime: how deep the calls of a process may nest.
 pub const WASM_MAX_CALL_DEPTH: i64 = 65_536;
 /// `WASM_MAX_CALL_DEPTH` of the runtime: no engine's stack has room for a frame heavier than this.
@@ -34,7 +38,7 @@ const CANONICAL_F64X2_NAN: [u8; 16] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x7f,
 ];
 
-/// Packed `chronolog-wasm-rules/v2` metadata for fixed-width 128-bit SIMD sub-opcodes `0x00..=0xff`:
+/// Packed `chronolog-wasm-rules/v3` metadata for fixed-width 128-bit SIMD sub-opcodes `0x00..=0xff`:
 /// bit 0 = valid, bits 1..=3 = imm (0=none, 1=memarg, 2=memarg_lane, 3=v128, 4=shuffle, 5=lane),
 /// bits 4..=5 = fuel - 1, bits 6..=7 = nan (0=none, 1=f32x4, 2=f64x2).
 const SIMD_TABLE: [u8; 256] = [
@@ -624,7 +628,7 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
         let op = r.byte()?;
         let sub = skip_immediates(&mut r, op)?;
         let simd_entry = if op == 0xfd { SIMD_TABLE[sub as usize] } else { 0 };
-        cost += if simd_entry != 0 { 1 + i64::from((simd_entry >> 4) & 3) } else { 1 };
+        cost += if simd_entry != 0 { 1 + i64::from((simd_entry >> 4) & 3) } else { op_fuel(op) };
         if op == 0xfc && (sub == 8 || sub == 10 || sub == 11) {
             bulk_charge_sequence(&mut segment, m.fuel_global, scratch_i32);
         }

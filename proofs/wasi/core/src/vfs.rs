@@ -807,6 +807,9 @@ impl Vfs {
         Ok(match ns {
             Ns::Root => Some(dir(1, 0o555)),
             Ns::Dev => {
+                if self.posix && matches!(sub.as_str(), "/ptmx" | "/pts") {
+                    return Err(Stop::Unsupported(alloc::format!("/dev{sub}")));
+                }
                 if sub == "/" {
                     Some(dir(20, 0o555))
                 } else {
@@ -920,6 +923,8 @@ impl Vfs {
                 item("pkg", NodeKind::Dir, 3),
                 item("tmp", NodeKind::Dir, 2),
             ]),
+            // Terminals are among the devices then, and none is proved
+            Ns::Dev if self.posix && matches!(sub.as_str(), "/" | "/pts") => return Err(Stop::Unsupported(String::from("/dev"))),
             Ns::Dev => (sub == "/").then(|| DEVICES.iter().map(|(name, ino)| item(name, NodeKind::Device, *ino)).collect()),
             Ns::Tmp | Ns::Nix => {
                 let nodes = if ns == Ns::Tmp { &self.tmp_nodes } else { &self.nix_nodes };

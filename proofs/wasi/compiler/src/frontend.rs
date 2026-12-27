@@ -1,4 +1,4 @@
-//! Single-pass O(n) Wasm → Register/Slot IR frontend conforming to `chronolog-wasm-rules/v2`.
+//! Single-pass O(n) Wasm → Register/Slot IR frontend conforming to `chronolog-wasm-rules/v3`.
 //!
 //! Admissions and limits delegate directly to `chronolog_wasi_proof_core::admission::admit`,
 //! guaranteeing identical acceptance/rejection with the TypeScript runtime and `wasmi` reference.
@@ -819,7 +819,7 @@ fn compile_function(
     while !ops_reader.eof() {
         let op = ops_reader.read().map_err(|e| Stop::Fault(format!("OP: {e}")))?;
         let simd_sub = simd_sub_opcode(&op);
-        let op_weight = simd_sub.map_or(1, simd_fuel_weight);
+        let op_weight = simd_sub.map_or(i64::from(!matches!(op, Operator::Nop | Operator::Block { .. } | Operator::Else | Operator::End)), simd_fuel_weight);
         fc.piece_cost += op_weight;
 
         // Control structure opcodes must always update control nesting and fuel stretches,

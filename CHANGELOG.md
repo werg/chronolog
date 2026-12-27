@@ -25,6 +25,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- **`chronolog-wasm-rules/v3`: `nop`, `block`, `else` and `end` cost no fuel** ([WASM_RULES.md](docs/WASM_RULES.md)). They mark places, and no engine does anything for them. An interpreter's dispatch lies in as many blocks as it has opcodes, so a loop in Node cost five times what it does. Fuel, stored builds (builder v8, pausing compiler v6), proof guests and receipts all change: nothing made under v2 is taken.
 ## [0.7.2] - 2026-12-26
 
 ### Outer shell

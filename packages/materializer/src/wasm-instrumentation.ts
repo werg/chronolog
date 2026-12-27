@@ -2,7 +2,7 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { HostFaultError } from './sandbox-errors.js'
 import { WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WasmModuleRejectedError, WasmReader } from './wasm-reader.js'
-import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, simdOpInfo, VAL_V128, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
+import { CANONICAL_F32X4_NAN, CANONICAL_F64X2_NAN, opFuel, simdOpInfo, VAL_V128, WASM_STRETCH_OVERRUN } from './wasm-rules.js'
 
 export * from './wasm-reader.js'
 export { WASM_RULES_VERSION } from './wasm-rules.js'
@@ -565,7 +565,7 @@ function instrumentFunctionBody(body: Uint8Array, typeParamCount: number, meteri
     const op = r.byte()
     const sub = skipImmediates(r, op, policy)
     const simd = op === 0xfd && !policy.native ? simdOpInfo(sub) : undefined
-    cost += simd !== undefined ? simd.fuel : 1
+    cost += simd !== undefined ? simd.fuel : opFuel(op)
     if (op === 0xfc && (sub === 8 || sub === 10 || sub === 11)) {
       stats.maxFuelDebit = Math.max(stats.maxFuelDebit, Math.floor(0xffff_ffff / (1 << WASM_BULK_BYTES_SHIFT)))
       stats.sites++

@@ -1,6 +1,6 @@
 /**
  * Generates `proofs/wasi/fixtures/rules-corpus.json`, the shared conformance corpus for
- * `chronolog-wasm-rules/v2` (docs/WASM_RULES.md). Every case is a self-contained WASI `_start`
+ * `chronolog-wasm-rules/v3` (docs/WASM_RULES.md). Every case is a self-contained WASI `_start`
  * module tested across:
  *   1. TS `instrumentWasmModule`
  *   2. TS `compilePausing` (fast, exactTrap, checked pages, sliced stop/resume)

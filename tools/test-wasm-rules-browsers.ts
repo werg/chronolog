@@ -1,5 +1,5 @@
 /**
- * Cross-browser conformance check for `chronolog-wasm-rules/v2` (docs/WASM_RULES.md,
+ * Cross-browser conformance check for `chronolog-wasm-rules/v3` (docs/WASM_RULES.md,
  * docs/FASTER_PROGRAMS.md Parts A & C): runs every case in `proofs/wasi/fixtures/rules-corpus.json`
  * (including all 236 SIMD instructions, NaN canonicalization, traps, fuel, and call-depth limits)
  * inside real Chromium, Firefox, and WebKit browser engines through both `instrumentWasmModule`

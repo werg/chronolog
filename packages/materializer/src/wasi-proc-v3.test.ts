@@ -755,8 +755,8 @@ describe('wasi-proc-v3 exception isolation', () => {
   })
 
   it('calls a trap with exactly no fuel left fuel_exhausted, whether or not the program has exceptions', async () => {
-    const plain = wat('(module (memory (export "memory") 1 1) (func (export "_start") (unreachable)))')
-    for (const [program, cost] of [[plain, 2], [buildEhWasi([...catchAll, 0x00, 0x0b]), 5]] as const) {
+    const plain = wat('(module (memory (export "memory") 1 1) (func (export "_start") (drop (i32.const 1)) (unreachable)))')
+    for (const [program, cost] of [[plain, 3], [buildEhWasi([...catchAll, 0x00, 0x0b]), 2]] as const) {
       const rejected = async (fuel: number) => ((await runWasi(program, fuel)).output as { rejected?: string }).rejected
       expect([await rejected(cost - 1), await rejected(cost), await rejected(cost + 1)]).toEqual(['wasi:fuel_exhausted', 'wasi:fuel_exhausted', 'wasi:trapped'])
     }
@@ -865,7 +865,7 @@ it('stages only declared WASI topic writes and refuses malformed request envelop
   expect(await run(JSON.stringify(cmd), ['mail/archive'])).toMatchObject({ exitCode: -3, writes: {} })
   expect(await run(JSON.stringify({ command: 'send' }), ['mail'])).toMatchObject({ exitCode: -2, writes: {} })
   expect(await run('not JSON', ['mail'])).toMatchObject({ exitCode: -2, writes: {} })
-  expect(await run(JSON.stringify(cmd), ['mail'], 8)).toMatchObject({ rejected: 'wasi:fuel_exhausted' })
+  expect(await run(JSON.stringify(cmd), ['mail'], 5)).toMatchObject({ rejected: 'wasi:fuel_exhausted' })
 })
 
 it('bounds pipe slots and refuses bad pointers and invalid dup2 without leaking descriptors', async () => {

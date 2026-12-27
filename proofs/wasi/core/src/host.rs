@@ -1263,7 +1263,7 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
         ("pipe", "i"), ("dup2", "ii"), ("posix_spawn", "iiiiiii"), ("proc_exec", "iiiiii"), ("waitpid", "iii"), ("map_shared", "iiiiI"), ("map_move", "iii"), ("munmap", "ii"),
         ("mprotect", "iii"), ("msync", "iii"), ("sock_open", "iii"), ("sock_pair", "ii"), ("sock_bind", "iii"), ("sock_listen", "ii"), ("sock_accept", "ii"),
         ("sock_connect", "iii"), ("sock_shutdown", "ii"), ("sock_name", "iiiii"), ("sock_send", "iiiiiii"), ("sock_recv", "iiiiiii"), ("sock_send_fds", "iiiiiiiii"), ("sock_recv_fds", "iiiiiiiii"), ("fd_stat", "ii"), ("path_stat", "iiiii"), ("tty_get", "ii"), ("tty_set", "iii"),
-        ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("proc_group", "ii"), ("setpgid", "ii"), ("tty_group", "ii"), ("tty_set_group", "ii"), ("path_chmod", "iiii"), ("fd_chmod", "ii"), ("path_mkfifo", "iiii"), ("fifo_opened", "i"),
+        ("sig_next", "i"), ("proc_ids", "i"), ("fork", "ii"), ("setsid", "i"), ("proc_group", "ii"), ("setpgid", "ii"), ("tty_group", "ii"), ("tty_set_group", "ii"), ("tty_info", "ii"), ("tty_size_set", "iii"), ("tty_control", "ii"), ("path_chmod", "iiii"), ("fd_chmod", "ii"), ("path_mkfifo", "iiii"), ("fifo_opened", "i"),
         ("proc_kill", "ii"), ("sig_catch", "ii"), ("fd_lock", "ii"),
         ("thread_start", "i"), ("thread_exit", ""), ("thread_interrupt", "i"), ("futex_wait", "iI"), ("futex_wake", "ii"),
     ]),
@@ -2374,8 +2374,12 @@ impl Process {
             ("wasi_ext", "proc_exec") => self.posix_spawn(sh, inst, s(0), s(1), s(2), s(3), s(4), s(5), None),
             ("wasi_ext", "waitpid") => {
                 sh.charge_host(inst, 0)?;
-                if s(2) & !1 != 0 {
+                if s(2) & !11 != 0 {
                     return Ok(ERRNO_INVAL);
+                }
+                // Who was stopped or goes on, and the children of a process group
+                if s(2) & !1 != 0 || s(0) == 0 || s(0) < -1 {
+                    return unsupported("waitpid of process groups, or with WUNTRACED or WCONTINUED");
                 }
                 // Any child (-1) answers with its status and then its PID
                 let (me, any) = (self.table.pid as u32, s(0) == -1);
@@ -2472,7 +2476,11 @@ impl Process {
                 if sig == 0 {
                     return Ok(ERRNO_SUCCESS);
                 }
-                const NOT_ENDING: &[i32] = &[17, 18, 19, 20, 21, 22, 23, 28];
+                // To a process that takes it, one to stop also takes back one to go on
+                if (19..=22).contains(&sig) {
+                    return unsupported("a signal to stop");
+                }
+                const NOT_ENDING: &[i32] = &[17, 18, 23, 28];
                 for at in targets {
                     if sh.queue_signal(at as i32, sig) || NOT_ENDING.contains(&sig) {
                         continue;
@@ -2658,7 +2666,7 @@ impl Process {
                 }
                 Ok(ERRNO_SUCCESS)
             }
-            ("wasi_ext", "tty_get" | "tty_set" | "tty_group" | "tty_set_group") => {
+            ("wasi_ext", "tty_get" | "tty_set" | "tty_group" | "tty_set_group" | "tty_info" | "tty_size_set" | "tty_control") => {
                 // No terminal host hook in a run: every descriptor answers ENOTTY.
                 sh.charge_host(inst, 0)?;
                 let fd = s(0);

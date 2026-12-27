@@ -1,5 +1,5 @@
 /**
- * Shared conformance suite for `chronolog-wasm-rules/v2` (docs/WASM_RULES.md).
+ * Shared conformance suite for `chronolog-wasm-rules/v3` (docs/WASM_RULES.md).
  *
  * Executes every case in `proofs/wasi/fixtures/rules-corpus.json` through:
  *   1. TS `instrumentWasmModule`, and `tightenWasmModule`, its form for one-shot runs
