@@ -34,6 +34,10 @@ export interface BytesStoreChange {
 }
 
 export interface BytesStore {
+  /** The most mutations a `conditionalBatch` under a condition takes, where that is more than BYTES_STORE_CONDITIONAL_BATCH_LIMIT: each transaction is a wait of its own. */
+  readonly conditionalBatchLimit?: number
+  /** The engine below compresses what it writes, and deflating a small value first costs more than it saves there. */
+  readonly packsValues?: boolean
   get(key: string): Promise<Uint8Array | null>
   put(key: string, bytes: Uint8Array, options?: BytesStoreWriteOptions): Promise<void>
   /**
@@ -45,7 +49,7 @@ export interface BytesStore {
   compareAndSwap?(key: string, expected: Uint8Array | null, next: Uint8Array, options?: BytesStoreWriteOptions): Promise<boolean>
   /**
    * Atomically check one exact value and apply at most BYTES_STORE_CONDITIONAL_BATCH_LIMIT
-   * unique mutations. Capture every input before enqueueing. False changes no data, usage or
+   * (`conditionalBatchLimit`) unique mutations. Capture every input before enqueueing. False changes no data, usage or
    * changelog. The check and all writes/deletes share one transaction across every writer.
    * Without a condition (null) it applies the mutations, however many.
    */

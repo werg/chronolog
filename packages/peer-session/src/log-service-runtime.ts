@@ -4514,12 +4514,13 @@ export class LogService {
    * plain bytes either way. With `closure: true` the answer goes on, while its byte budget lasts,
    * with what the answered nodes link, breadth first (a node after the one linking it), so a
    * reader fetching a whole tree gets it in about one answer per budget; a linked node the log
-   * does not hold is left out, never reported absent.
+   * does not hold is left out, never reported absent. With `links: true` each node says what it links,
+   * for a caller that passes its body on without opening it.
    */
   getContent(
     logId: string | null,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     return this.#contentOf(logId, hashes, options)
   }
@@ -4527,7 +4528,7 @@ export class LogService {
   #contentOf(
     logId: string | null,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly links?: boolean; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     options?.signal?.throwIfAborted()
     return (async () => {
@@ -4547,7 +4548,7 @@ export class LogService {
       const withLinks = (value: { readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[] } | null): Got =>
         value === null ? null : { body: value.body, plainByteLength: value.plainByteLength, links: value.links ?? [] }
       const outcome = (o: TransferOutcome): Got => { if (!o.ok) throw o.error; return withLinks(o.value) }
-      const wantsLinks = options?.closure === true
+      const wantsLinks = options?.closure === true || options?.links === true
       const transferOptions = wantsLinks ? { links: true } : {}
       // The external image store has no revision signal. Share pending reads there,
       // but never use a log's private grant as evidence that the image contains a hash.
@@ -4668,7 +4669,7 @@ export class LogService {
         if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
           plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
         // The transport may mutate or transfer the returned buffer.
-        nodes.push({ hash, encoded: new Uint8Array(got.body), partition: 'public' })
+        nodes.push({ hash, encoded: new Uint8Array(got.body), partition: 'public', ...(options?.links === true ? { links: got.links } : {}) })
         sent.add(hash)
         bytes += got.body.byteLength
         plainBytes += got.plainByteLength

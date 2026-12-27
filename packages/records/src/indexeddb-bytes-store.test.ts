@@ -332,7 +332,7 @@ describe('IndexedDbBytesStore', () => {
         { key: 'same', value: null }, { key: 'same', value: bytes(4) },
       ])).rejects.toThrow('BYTES_STORE_DUPLICATE_KEY')
       await expect(a.conditionalBatch({ key: 'revision', expected: bytes(winner) },
-        Array.from({ length: 129 }, (_, index) => ({ key: String(index), value: null })),
+        Array.from({ length: a.conditionalBatchLimit + 1 }, (_, index) => ({ key: String(index), value: null })),
       )).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
       expect(await b.entries()).toEqual(before)
     } finally { await a.close(); await b.close() }
@@ -415,8 +415,9 @@ describe('IndexedDbBytesStore', () => {
       expect(await store.conditionalBatch(null, [{ key: 'old', value: null }, ...rows])).toBe(true)
       expect(await store.keys()).toEqual(rows.map(row => row.key))
       expect(await store.get('row/299')).toEqual(Uint8Array.of(299))
-      // The same number with a condition is refused, as in every store
-      await expect(store.conditionalBatch({ key: 'old', expected: null }, rows)).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
+      // With a condition there is a limit, as in every store
+      const many = Array.from({ length: store.conditionalBatchLimit + 1 }, (_, i) => ({ key: `more/${i}`, value: null }))
+      await expect(store.conditionalBatch({ key: 'old', expected: null }, many)).rejects.toThrow('BYTES_STORE_BATCH_LIMIT')
     } finally { await store.close() }
   })
 

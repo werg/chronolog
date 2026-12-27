@@ -75,6 +75,51 @@ function foldOf(app: LogApplicationSession) {
 }
 
 describe('a device keeps its own fold across reopen', () => {
+  it('a result is shown before it is stored, and the fold that names it is kept only after', async context => {
+    const { genesis, writer, host, now } = await page()
+    let stop: Error | null = null, blocked: Promise<void> = Promise.resolve()
+    class Content extends MemoryBytesStore {
+      override async conditionalBatch(...args: Parameters<MemoryBytesStore['conditionalBatch']>): Promise<boolean> {
+        await blocked
+        if (stop !== null) throw stop
+        return super.conditionalBatch(...args)
+      }
+    }
+    const store = new MemoryBytesStore(), content = new Content(), cas = new ContentAddressedStore({ store: content })
+    const open = (rows: MemoryBytesStore, from: ContentAddressedStore) => LogApplicationSession.open({ genesis, identity: writer, host, store: rows, cas: from, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+    const app = await open(store, cas)
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    for (let i = 0; i < FACTS; i++) await (await app.write('counter', 'inc', { i })).materialized()
+    await expect.poll(() => app.session.unsavedFolds.size + (cas.storing ? 1 : 0)).toBe(0)
+    const kept = () => counter('saved')
+    await expect.poll(kept, { timeout: 5_000 }).toBeGreaterThan(0)
+    const before = kept()
+    // What a run left is being stored
+    let write!: () => void
+    blocked = new Promise(resolve => { write = resolve })
+    const left = await cas.put(new Uint8Array(5000).fill(1), [], 'public', { soon: true })
+    expect((await (await app.write('counter', 'inc', { i: 'shown' })).materialized()).outcome).toBe('accepted')
+    expect(await app.query('counter', null)).toEqual({ n: FACTS + 1, last: { i: 'shown' } })
+    await new Promise(resolve => setTimeout(resolve, 1_500))
+    expect(kept()).toBe(before)
+    // A page that ends now: the next one folds what isn't kept, to the same state
+    const rows = new MemoryBytesStore()
+    for (const key of await store.keys()) await rows.put(key, (await store.get(key))!)
+    const again = await open(rows, new ContentAddressedStore({ store: new MemoryBytesStore() }))
+    context.onTestFinished(() => again.close())
+    await again.sync()
+    expect(await again.query('counter', null)).toEqual({ n: FACTS + 1, last: { i: 'shown' } })
+    write()
+    await expect.poll(kept, { timeout: 5_000 }).toBeGreaterThan(before)
+    expect(await new ContentAddressedStore({ store: content }).get(left, 'public')).not.toBeNull()
+    // It can't be stored at all: said, and the page still closes
+    stop = new Error('QUOTA')
+    await cas.put(new Uint8Array(5000).fill(2), [], 'public', { soon: true })
+    await app.write('counter', 'inc', { i: 'more' })
+    await expect.poll(() => [...app.session.unsavedFolds.values()], { timeout: 5_000 }).toEqual(['CONTENT_NOT_STORED'])
+  }, 60_000)
+
   it('reopens a live domain by digest, shares the first demand read and preserves a pinned cut across a write', async () => {
     const { open } = await page(true)
     const store = new MemoryBytesStore()

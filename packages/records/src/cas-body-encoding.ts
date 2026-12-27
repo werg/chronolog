@@ -184,12 +184,19 @@ function saves(compressedBytes: number, plainBytes: number): boolean {
  */
 export function encodeCasBody(plain: Uint8Array, compression: CasCompression = 'deflate-raw'): Uint8Array {
   if (!worthDeflating(plain, compression)) return plain
+  countDeflate(plain.byteLength)
   return frameDeflated(plain, nativeZlib !== null ? nativeZlib.deflateRawSync(plain, { level: LEVEL }) : deflateSync(plain, { level: LEVEL }))
 }
 
 function worthDeflating(plain: Uint8Array, compression: CasCompression): boolean {
   return compression !== 'none' && plain.byteLength >= CAS_COMPRESSION_MIN_BYTES && plain.byteLength <= CAS_COMPRESSED_MAX_PLAIN_BYTES &&
     byteEntropy(plain) <= MAX_ENTROPY_BITS
+}
+
+/** Each CAS body deflate that runs (`cas.deflate`, and the plain bytes, `cas.deflate.bytes`): no node that came compressed, or lies here compressed, should cost one. */
+function countDeflate(bytes: number): void {
+  perfCount('cas.deflate')
+  perfCount('cas.deflate.bytes', bytes)
 }
 
 /** `plain`'s frame around its deflate stream, or `plain` when that saves too little. */
@@ -202,8 +209,8 @@ function frameDeflated(plain: Uint8Array, compressed: Uint8Array): Uint8Array {
   return framed
 }
 
-/** Smaller nodes than this deflate sooner with `fflate` than a compression stream takes to set up. */
-const NATIVE_DEFLATE_MIN_BYTES = 8 * 1024
+/** Smaller nodes than this deflate and inflate sooner with `fflate` than a compression stream takes to set up: a page of a memory (4 KiB) in a third of the time. */
+export const NATIVE_STREAM_MIN_BYTES = 8 * 1024
 const nativeDeflateStream: boolean = (() => {
   try {
     const Stream = (globalThis as { CompressionStream?: new (format: string) => unknown }).CompressionStream
@@ -225,11 +232,13 @@ const nativeDeflateStream: boolean = (() => {
 export async function encodeCasBodyAsync(plain: Uint8Array, compression: CasCompression = 'deflate-raw'): Promise<Uint8Array> {
   const deflateRaw = nativeZlib?.deflateRaw
   if (deflateRaw !== undefined && plain.byteLength >= POOLED_MIN_BYTES && worthDeflating(plain, compression)) {
+    countDeflate(plain.byteLength)
     return frameDeflated(plain, await new Promise<Uint8Array>((resolve, reject) => {
       deflateRaw(plain, { level: LEVEL }, (error, compressed) => { if (error === null) resolve(compressed); else reject(error) })
     }))
   }
-  if (nativeZlib !== null || !nativeDeflateStream || plain.byteLength < NATIVE_DEFLATE_MIN_BYTES || !worthDeflating(plain, compression)) return encodeCasBody(plain, compression)
+  if (nativeZlib !== null || !nativeDeflateStream || plain.byteLength < NATIVE_STREAM_MIN_BYTES || !worthDeflating(plain, compression)) return encodeCasBody(plain, compression)
+  countDeflate(plain.byteLength)
   const stream = new CompressionStream('deflate-raw')
   const writer = stream.writable.getWriter()
   const [compressed] = await Promise.all([new Response(stream.readable).arrayBuffer(), writer.write(plain as Uint8Array<ArrayBuffer>).then(() => writer.close())])
@@ -282,6 +291,7 @@ export async function decodeCasBodyAsync(body: Uint8Array, maxPlainBytes: number
   if (nativeZlib?.inflateRaw !== undefined && declaredPlainLength(body, maxPlainBytes) >= POOLED_MIN_BYTES) return inflatePooled(nativeZlib.inflateRaw, body, maxPlainBytes)
   if (nativeZlib !== null || !nativeInflateStream) return decodeCasBody(body, maxPlainBytes)
   const declared = declaredPlainLength(body, maxPlainBytes)
+  if (declared < NATIVE_STREAM_MIN_BYTES) return decodeCasBody(body, maxPlainBytes)
   countInflate(declared)
   const plain = await inflateRawStream(body.subarray(HEADER_BYTES), declared + 1)
   return plain === null ? decodeCasBody(body, maxPlainBytes) : checkedPlain(plain, declared)

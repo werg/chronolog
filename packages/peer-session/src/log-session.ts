@@ -16,6 +16,7 @@ import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
 import { domainLabel, domainsOf, domainWith, foldEngineOptionsOf, fuelOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
 import { AtHost, type HostWatch } from './at-host.js'
+import type { LiveKept } from './live-topic-run.js'
 import { EntryLogs, idBefore, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict, namedIn, type MadeHere, openSealing, readOpened, requestOf } from './entry-log.js'
 import { idOfKey, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkPullProgress, compareAuthored } from './log-entries.js'
@@ -816,6 +817,16 @@ const NOTHING_FOLDED: Omit<FoldedCut, 'engine'> = { settled: [], settledCount: 0
 
 /** How long an answer over a link is waited for before a key is asked for again. */
 const KEYS_WAIT_MS = 5_000
+
+/** What a pack brought (`#tryFetchPackInto`). */
+interface PackFetched {
+  readonly complete: boolean
+  readonly fetchedCount: number
+  readonly allHashes: readonly string[]
+  readonly frontier: readonly string[]
+}
+/** Packs that one read has under way at once: connections to a host over HTTP/1 are few, and other reads need theirs. */
+const PACKS_AT_ONCE = 3
 
 /** How `LogSession` fetches the nodes under some hashes. */
 interface NodeFetchOptions {
@@ -1784,6 +1795,8 @@ export class LogSession {
     const modules = options.modules === undefined ? undefined : { ...options.modules }
     const derive = this.#deriveOptions = captureLogDeriveOptions(modules?.derive)
     if (modules !== undefined) this.#claimBacklog = []
+    // Two small reads, of which nobody waits here: the first content asked for is then not looked for in vain
+    modules?.cas.loadWhole()?.catch(() => {})
     this.#modulePrograms = modules === undefined ? null : new ModulePrograms({
       logId: options.logId,
       cas: modules.cas,
@@ -2482,7 +2495,6 @@ export class LogSession {
     this.#due.end()
     void this.#checking?.close()
     this.#deferredFoldDomains.clear()
-    this.#completePublicTrees = new WeakMap()
     if (this.#derivations !== null) {
       this.#derivations.clearWarmContinuationInstances?.()
     }
@@ -3907,12 +3919,7 @@ export class LogSession {
       readonly onBytes?: (bytes: number) => void
       readonly signal?: AbortSignal
     },
-  ): Promise<{
-    readonly complete: boolean
-    readonly fetchedCount: number
-    readonly allHashes: readonly string[]
-    readonly frontier: readonly string[]
-  } | null> {
+  ): Promise<PackFetched | null> {
     if (host.fetchBlob === undefined) return null
     const canGunzip = typeof DecompressionStream === 'function'
     try {
@@ -3972,6 +3979,21 @@ export class LogSession {
     }
   }
 
+  /** `#tryFetchPackInto` of each root, side by side: each holds one batch of nodes at most. What is only fetched ahead takes one connection. */
+  async #fetchPacks(cas: ContentAddressedStore, host: LogServiceApi, roots: readonly string[], shown: ContentReadProgress | null, progress?: NodeFetchOptions): Promise<readonly (PackFetched | null)[]> {
+    const packs: (PackFetched | null)[] = roots.map(() => null)
+    let next = 0
+    await Promise.all(Array.from({ length: Math.min(progress?.idle === true ? 1 : PACKS_AT_ONCE, roots.length) }, async () => {
+      while (next < roots.length) {
+        progress?.signal?.throwIfAborted()
+        progress?.yielded?.throwIfAborted()
+        const at = next++
+        packs[at] = await this.#tryFetchPackInto(cas, host, roots[at] as PublicName, shown, progress)
+      }
+    }))
+    return packs
+  }
+
   async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly PublicName[], shown: ContentReadProgress | null, progress?: NodeFetchOptions): Promise<number> {
     // Nodes that came and are not stored yet: whoever asks for one of them meanwhile joins its request (`#getContentOnce`)
     const coming: (() => void)[] = []
@@ -3993,7 +4015,10 @@ export class LogSession {
     const want = [...initialRoots]
     const seen = new Set<string>()
     const trackComplete = progress?.links !== false && progress?.bestEffort !== true
-    const completeTrees = trackComplete ? this.#completeTreesFor(cas) : null
+    // What is here whole isn't read again, also where an earlier page of this device found it so
+    const loading = trackComplete ? cas.loadWhole() : null
+    if (loading !== null) await loading.catch(() => {})
+    const began = cas.readCacheIdentity, isWhole = (hash: string): boolean => trackComplete && cas.isWhole(hash)
     const packEligible = host !== null && host.fetchBlob !== undefined
       && progress?.links !== false
       && progress?.closure !== false
@@ -4026,11 +4051,11 @@ export class LogSession {
     const applyPackedRoots = async (candidates: readonly string[], todo: string[]): Promise<void> => {
       if (host === null) return
       const receivedSet = new Set<string>()
-      for (const rootHash of candidates) {
-        if (packAttempted.has(rootHash)) continue
-        goOn()
-        packAttempted.add(rootHash)
-        const packed = await this.#tryFetchPackInto(cas, host, rootHash as PublicName, shown, progress)
+      const roots = candidates.filter(rootHash => !packAttempted.has(rootHash))
+      for (const rootHash of roots) packAttempted.add(rootHash)
+      const packs = await this.#fetchPacks(cas, host, roots, shown, progress)
+      for (const [at, rootHash] of roots.entries()) {
+        const packed = packs[at] ?? null
         if (packed === null) continue
         fetched += packed.fetchedCount
         for (const h of packed.allHashes) {
@@ -4038,10 +4063,7 @@ export class LogSession {
           receivedSet.add(h)
         }
         if (packed.complete) {
-          if (completeTrees !== null && completeTrees === this.#completeTreesFor(cas)) {
-            completeTrees.delete(rootHash)
-            completeTrees.add(rootHash)
-          }
+          if (trackComplete) cas.noteWhole([rootHash], began)
         } else {
           for (const h of packed.frontier) if (!seen.has(h)) want.push(h)
         }
@@ -4064,14 +4086,10 @@ export class LogSession {
       const todo: string[] = []
       let roundHits = 0
       const batch: string[] = []
-      const current = completeTrees !== null && completeTrees === this.#completeTreesFor(cas)
       for (const h of want.splice(0, 4096)) {
         if (seen.has(h)) continue
         seen.add(h)
-        if (current && (shown === null || initialRoots.has(h)) && completeTrees.has(h)) {
-          // Refresh LRU recency; the entire transitive subgraph is already locally verified.
-          completeTrees.delete(h)
-          completeTrees.add(h)
+        if ((shown === null || initialRoots.has(h)) && isWhole(h)) {
           roundHits++
           continue
         }
@@ -4111,7 +4129,7 @@ export class LogSession {
       if (packEligible && !preferPeersNow && rootCandidateLinks.size > 0) {
         const coldRoots: string[] = []
         for (const [rootHash, links] of rootCandidateLinks) {
-          if (packAttempted.has(rootHash) || (current && completeTrees.has(rootHash))) continue
+          if (packAttempted.has(rootHash) || isWhole(rootHash)) continue
           const sampleCount = Math.min(8, links.length)
           const step = Math.max(1, Math.floor(links.length / sampleCount))
           const sample: string[] = []
@@ -4129,7 +4147,7 @@ export class LogSession {
       // Trigger B: Multi-node cold subgraph discovered after round 0 (e.g. cold > 2 MiB package,
       // `/www` bundle, `chronolog-blob/v1`, `linkRoot`, machine ROM, or VFS snapshot).
       if (packEligible && !preferPeersNow && todo.length >= 6 && roundHits * 4 <= todo.length) {
-        const remainingRoots = [...initialRoots].filter(r => !packAttempted.has(r) && !(current && completeTrees.has(r)))
+        const remainingRoots = [...initialRoots].filter(r => !packAttempted.has(r) && !isWhole(r))
         if (remainingRoots.length > 0) {
           await applyPackedRoots(remainingRoots, todo)
           if (todo.length === 0) continue
@@ -4369,31 +4387,12 @@ export class LogSession {
       for (const h of todo) if (!answered.has(h) && !missing.has(h)) { seen.delete(h); want.push(h) }
     }
     // A sweep or rollback can remove nodes we visited before the last await.
-    if (!hadIncomplete && completeTrees !== null && completeTrees === this.#completeTreesFor(cas)) {
-      const trees = completeTrees
-      for (const h of walkedInterior) {
-        trees.delete(h)
-        trees.add(h)
-      }
-      for (const h of initialRoots) {
-        trees.delete(h)
-        trees.add(h)
-      }
-      while (trees.size > 4096) trees.delete(trees.keys().next().value!)
+    if (!hadIncomplete && trackComplete) {
+      cas.noteWhole([...walkedInterior, ...initialRoots], began)
+      // A walk of many nodes is worth a line for the next page
+      if (seen.size >= 256) void cas.keepWhole(1).catch(() => {})
     }
     return fetched
-  }
-
-  // Each store (including a scratch overlay) owns a separate generation. Replace
-  // its set on invalidation so an older asynchronous walk cannot repopulate it.
-  #completePublicTrees = new WeakMap<ContentAddressedStore, { epoch: bigint; identity: object; trees: Set<string> }>()
-
-  #completeTreesFor(cas: ContentAddressedStore): Set<string> {
-    const cached = this.#completePublicTrees.get(cas)
-    if (cached?.epoch === cas.sweepEpoch && cached.identity === cas.readCacheIdentity) return cached.trees
-    const trees = new Set<string>()
-    this.#completePublicTrees.set(cas, { epoch: cas.sweepEpoch, identity: cas.readCacheIdentity, trees })
-    return trees
   }
 
   /** Timestamp until which demand reads ask connected WebRTC peers before the host. */
@@ -5968,12 +5967,10 @@ export class LogSession {
         let loaded = false
         const remainingTrees: string[] = []
         if (cas && host && host.fetchBlob !== undefined && trees.length <= 4) {
-          for (const treeRoot of trees) {
-            const packed = await this.#tryFetchPackInto(cas, host, treeRoot as PublicName, shown, scratch ? { signal: scratch.signal } : undefined)
-            if (packed !== null && packed.complete) {
-              const completeTrees = this.#completeTreesFor(cas)
-              completeTrees.delete(treeRoot)
-              completeTrees.add(treeRoot)
+          const began = cas.readCacheIdentity, packs = await this.#fetchPacks(cas, host, trees, shown, scratch ? { signal: scratch.signal } : undefined)
+          for (const [at, treeRoot] of trees.entries()) {
+            if (packs[at]?.complete === true) {
+              cas.noteWhole([treeRoot], began)
               continue
             }
             // Streamed partial packs already persisted their verified prefix into `cas`;
@@ -11864,9 +11861,18 @@ export class LogSession {
    */
   #saveFolds(): void {
     this.#due.drop('save')
-    const authority = this.#foldAuthority()
+    const authority = this.#foldAuthority(), cas = this.#modulePrograms?.options.cas
     for (const domain of this.#foldCaptures) {
       this.#foldCaptures.delete(domain)
+      if (cas?.storing === true) {
+        // It names results that are shown already and still being stored. If the page ends before, they are computed again
+        const storing = cas.stored().then(whole => {
+          if (whole) this.#captureFold(domain)
+          else { perfCount('session.fold-snapshot.content-missing'); this.#noteUnsaved(domain, 'CONTENT_NOT_STORED') }
+        }).finally(() => { this.#placing.delete(storing) })
+        this.#placing.add(storing)
+        continue
+      }
       if (this.#foldBroken.has(domain)) { this.#saveAnew(domain); continue }
       try { this.#saveFold(domain, authority) } catch (error) {
         if (!(error instanceof ContentPlaceMissing)) { this.#foldNotSaved(domain, error); continue }
@@ -11922,7 +11928,7 @@ export class LogSession {
     this.#foldingAnew.set(domain, run)
   }
 
-  /** Content being sealed for folds that wait to be saved (`#saveFolds`). */
+  /** Content being sealed or stored for folds that wait to be saved (`#saveFolds`). */
   readonly #placing = new Set<Promise<void>>()
 
   /** The folds that can be saved, with the content that some of them wait for. */
@@ -11973,6 +11979,8 @@ export class LogSession {
     const snapshot: LogFoldSnapshot = { format: LOG_FOLD_SNAPSHOT_FORMAT, logId: this.logId, domain, ...(own !== undefined ? { own: own.record } : {}), settled, ...(live !== undefined ? { live } : {}),
       steps: this.#keepSteps((standing ? held.items : settledItems).slice(before)), size: parts.size }
     this.#store?.putFoldSnapshot(domain, snapshot)
+    // The trees its results name, which the next page opens
+    void this.#modulePrograms?.options.cas.keepWhole().catch(() => {})
     this.#foldSaved.set(domain, key)
     this.#noteUnsaved(domain, null)
     perfCount('session.fold-snapshot.saved')
@@ -13730,6 +13738,10 @@ export class LogSession {
     this.#deferredFoldDomains.add(domain)
     this.#due.in('deferred', this.interests.backgroundFoldMs, () => { void this.flushDeferredFolds().catch(() => undefined) })
   }
+
+  /** What this device played live on `topic` that the log doesn't have yet, kept beside the log (`openLiveTopic`). */
+  keepLive(topic: string, kept: LiveKept): void { if (this.#closing === null) this.#store?.putLive(topic, kept) }
+  async keptLive(topic: string): Promise<LiveKept | undefined> { return this.#store?.live(topic) }
 
   /** Fold any peer entries deferred under focused topic affinity (immediately before queries, views, sync, or focus changes). */
   async flushDeferredFolds(domain?: string): Promise<void> {

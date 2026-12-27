@@ -1,4 +1,4 @@
-import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore, type BytesStoreChange, type BytesStoreCondition, type BytesStoreEntry, type BytesStoreMutation, type BytesStoreWriteOptions } from './bytes-store.js'
+import type { BytesStore, BytesStoreChange, BytesStoreCondition, BytesStoreEntry, BytesStoreMutation, BytesStoreWriteOptions } from './bytes-store.js'
 import {
   assertRecordKey,
   decodeRecordValueSync,
@@ -87,6 +87,8 @@ export interface IndexedDbChangesResult {
  * rescan the store instead of applying deltas.
  */
 export class IndexedDbBytesStore implements BytesStore {
+  readonly conditionalBatchLimit = 2048
+  readonly packsValues = true
   readonly #database: IDBDatabase
   readonly #locks = globalThis.navigator?.locks
   readonly #lockName: string
@@ -301,7 +303,7 @@ export class IndexedDbBytesStore implements BytesStore {
     const key = condition?.key, expected = condition?.expected ?? null
     if (key !== undefined) assertRecordKey(key)
     if (expected !== null && !(expected instanceof Uint8Array)) throw new Error('BYTES_STORE_COMPARE_INVALID')
-    if (condition !== null && changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
+    if (condition !== null && changes.length > this.conditionalBatchLimit) throw new Error('BYTES_STORE_BATCH_LIMIT')
     const before = expected === null ? null : Uint8Array.from(expected)
     const encoded = new Map<string, Uint8Array | null>()
     for (const change of changes) {

@@ -248,6 +248,79 @@ describe('the core of a live run', () => {
   })
 })
 
+describe('a page that is loaded again', () => {
+  const again = async (id: string, seats: (string | null)[], state: Game, kept: LiveReport['kept']): Promise<Side> => {
+    const machine = new Machine(), run = await LiveRun.open(machine, { self: id, neutral: 0, segment: 60 }, state, structuredClone(kept))
+    return { id, run, machine, report: { ...run.view(), sealable: false, lacks: false } }
+  }
+
+  it('goes on from what was played since the log, and the log gets all of it', async () => {
+    const a = await side(A, [A, null])
+    let kept: LiveReport['kept'], given = 0
+    for (let t = 1; t <= 100; t++) {
+      const report = await a.run.step({ now: t, ticks: 1, input: t <= 50 ? t % 3 : 0, alone: true, keep: true })
+      if (report.kept !== undefined) { ({ kept } = report); given += 1 }
+    }
+    // Nobody did anything in the last half: nothing new to keep
+    expect(given).toBeLessThanOrEqual(54)
+    const before = await a.run.sealing(true), b = await again(A, [A, null], start([A, null]), kept)
+    // (The input of step 50 is the last one that isn't 0, and it counts for tick 51 too)
+    expect([b.run.view().tick, b.run.view().closed]).toEqual([52, 52])
+    expect(b.machine.game).toEqual(inOrder(start([A, null]), kept!.rows))
+    // What happened there isn't told again
+    const { out, keeps } = await b.run.step({ now: 0, ticks: 1, input: 0, alone: true })
+    expect([keeps, out!.events]).toEqual([true, ['tick 52']])
+    for (let t = 1; t <= 47; t++) await b.run.step({ now: t, ticks: 1, input: 0, alone: true })
+    expect(await b.run.sealing(true)).toMatchObject({ from: 0, runs: before!.runs, digest: before!.digest })
+  })
+
+  it('goes on also where its last command came into the log meanwhile, and not from another state', async () => {
+    const a = await side(A, [A, null])
+    for (let t = 1; t <= 100; t++) await a.run.step({ now: t, ticks: 1, input: t % 5, alone: true })
+    const { kept, runs, digest } = (await a.run.sealing(false))!, whole = await a.run.sealing(true)
+    const logged = inOrder(start([A, null]), runs)
+    expect([logged.tick, digestOf(logged)]).toEqual([60, digest])
+    const b = await again(A, [A, null], logged, kept)
+    expect([b.run.view().sealed, digestOf(b.machine.game)]).toEqual([60, digestOf(inOrder(start([A, null]), kept.rows))])
+    expect(b.run.view().tick).toBe(whole!.kept.rows.reduce((n, [count]) => n + count, 0))
+    // Somebody else's command came first
+    const c = await again(A, [A, null], { ...logged, sum: 5 }, kept)
+    expect([c.run.view().tick, c.machine.game.sum]).toEqual([60, 5])
+    // What it can't run is no reason not to open
+    const d = await again(A, [A, null], logged, { ...kept, rows: [[1, [0]]] })
+    expect(d.run.view().tick).toBe(60)
+    expect((await d.run.step({ now: 0, ticks: 1, input: 0, alone: true })).tick).toBe(61)
+  })
+
+  it('takes the record of whoever went on meanwhile, and keeps it again itself only when nobody does', async () => {
+    const a = await side(A, [A, B]), b = await side(B, [A, B])
+    let kept: LiveReport['kept']
+    for (let t = 1; t <= 40; t++) {
+      a.report = await a.run.step({ now: t * 30, ticks: 1, input: 1, heard: t > 1 ? [[B, frameOf(b), WRITES]] : [], tell: true, keep: true })
+      if (t <= 30 && a.report.kept !== undefined) ({ kept } = a.report)
+      b.report = await b.run.step({ now: t * 30, ticks: 1, input: 2, heard: [[A, structuredClone(frameOf(a)), WRITES]], tell: true })
+    }
+    // a's page is gone for a while: b keeps the record from where it has it
+    for (let t = 41; t <= 200; t++) b.report = await b.run.step({ now: t * 30, ticks: 1, input: 3, tell: true })
+    expect(b.report.keeps).toBe(true)
+    const c = await again(A, [A, B], start([A, B]), kept)
+    expect(c.run.view()).toMatchObject({ keeps: false, closed: 31 })
+    c.report = await c.run.step({ now: 0, ticks: 0, input: 0, tell: true })
+    for (let t = 201; t <= 240; t++) {
+      b.report = await b.run.step({ now: t * 30, ticks: 1, input: 3, heard: [[A, structuredClone(frameOf(c)), WRITES]], tell: true })
+      const frames = [b.report.frames!.all, ...b.report.frames!.to.map(([, frame]) => frame)]
+      c.report = await c.run.step({ now: (t - 200) * 30, ticks: b.report.tick - c.run.view().tick, input: 0, heard: frames.map(frame => [B, structuredClone(frame), WRITES]), tell: true })
+    }
+    expect([b.report.keeps, c.report.keeps, c.report.counts.dropped.forged]).toEqual([true, false, 0])
+    const mine = (await b.run.sealing(true))!, its = (await c.run.sealing(true))!, flat = (runs: LiveRows): string[] => runs.flatMap(([count, row]) => Array.from({ length: count }, () => JSON.stringify(row)))
+    expect(flat(its.runs).length).toBeGreaterThan(200)
+    expect(flat(mine.runs).slice(0, flat(its.runs).length)).toEqual(flat(its.runs))
+    // With nobody else there it keeps the record at once
+    const d = await again(A, [A, B], start([A, B]), kept)
+    expect((await d.run.step({ now: 0, ticks: 1, input: 0, alone: true })).keeps).toBe(true)
+  })
+})
+
 describe('the clock of a live run', () => {
   const hear = (clock: LiveClock, tick: number, last: number, now: number) => { clock.hear(B, { n: tick, c: 0, i: [last, [[1, 0]]] }, now) }
   it('jumps to who is furthest, holds past the slowest, follows for who watches, and has nothing due in between', () => {
@@ -415,6 +488,29 @@ describe('a live run on a log', () => {
     port1.close(); port2.close()
   }, 55_000)
 
+  it('nothing that was played is lost when the page ends before the log has it', async () => {
+    const { page, apps } = await gamePage(1), [a] = apps as [LogApplicationSession]
+    await accepted(a, { sit: 0 })
+    const options = { topic: 'feed', neutral: 0, hz: 100, segment: 100_000 }
+    const live = await openLiveTopic<Game>(a, options)
+    let shown: Game | undefined
+    for (let i = 0; i < 80; i++) { shown = (await live.step(i % 3))?.picture ?? shown; await new Promise(done => setTimeout(done, 5)) }
+    // (What is done in the last quarter of a second may not be there)
+    for (const end = Date.now() + 2000; Date.now() < end && (await a.session.keptLive('feed'))!.rows.reduce((n, [count]) => n + count, 0) < shown!.tick;) { await live.step(0); await new Promise(done => setTimeout(done, 20)) }
+    const { tick } = shown!
+    expect([tick > 20, live.counts.commands, stateOf(a).tick]).toEqual([true, 0, 0])
+    // No seal, no goodbye
+    live.close()
+    await a.close()
+    const next = await page.open(0, false), on = await openLiveTopic<Game>(next, options)
+    lives.push(on)
+    expect(stateOf(next).tick).toBe(0)
+    expect(on.tick).toBeGreaterThanOrEqual(tick)
+    await on.step(0)
+    await on.seal()
+    expect(stateOf(next).tick).toBeGreaterThanOrEqual(tick)
+  }, 55_000)
+
   it('drives a reducer that declares its commands, here and in a worker', async () => {
     const { apps } = await gamePage(1), [a] = apps as [LogApplicationSession]
     const named = REDUCER.replace('reduce(before, tx, ctx) {', "reduce(before, { payload, ...rest }, ctx) {\n    if (payload.command !== 'live') return { ok: false, code: 'command:unknown' }\n    const tx = { ...rest, payload: payload.arguments }")
@@ -440,9 +536,11 @@ describe('a live run on a log', () => {
     const big = new TextEncoder().encode('big and only read'), hash = await a.cas.put(big, [], 'public'), { port1, port2 } = new MessageChannel()
     let got: Uint8Array | undefined
     serveLiveTopic(port2, { game: async (args, cas) => { got = (await cas.get(args as string, 'public'))?.bytes; await cas.put(new TextEncoder().encode('its own'), [], 'public'); return new Machine() } })
+    let asks = 0
+    port1.addEventListener('message', ({ data }) => { if ((data as { contentAsk?: number }).contentAsk !== undefined) asks += 1 })
     await expect(openLiveTopic(a, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'other' } })).rejects.toThrow('LIVE_PROGRAM_UNKNOWN:other')
     lives.push(await openLiveTopic(a, { topic: 'feed', neutral: 0, worker: port1, program: { name: 'game', args: hash } }))
-    expect(got).toEqual(big)
+    expect([got, asks]).toEqual([big, 1])
     port1.close(); port2.close()
   }, 55_000)
 })

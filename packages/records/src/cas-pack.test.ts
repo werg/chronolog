@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
-import { computeCasHash, encodeCasNode } from './cas.js'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
+import { MemoryBytesStore } from './bytes-store.js'
+import { encodeCasBody, isCompressedCasBody } from './cas-body-encoding.js'
+import { computeCasHash, ContentAddressedStore, encodeCasNode, PUBLIC_CAS_STORE_PREFIX } from './cas.js'
 import {
   CAS_PACK_MAGIC,
   encodeCasPackEnd,
@@ -132,5 +134,41 @@ describe('CLPK v1 streaming CAS subgraph pack', () => {
       chunkedStream(concat([CAS_PACK_MAGIC, encodeCasPackFrame(root), encodeCasPackFrame(mid), encodeCasPackEnd(false)]), 9),
       { ...opts, maxNodes: 1 },
     )).rejects.toThrow('CAS_PACK_LIMIT_EXCEEDED:nodes')
+  })
+
+  it('a node comes as the sender stores it, is hashed and unpacked once, and is stored as it came', async () => {
+    const pages = Array.from({ length: 600 }, (_, i) => encodeCasNode(new Uint8Array(4096).fill(1 + i % 255, 0, 2000 + i)))
+    const hashes = pages.map((_, i) => computeCasHash(new Uint8Array(4096).fill(1 + i % 255, 0, 2000 + i)))
+    const top = encodeCasNode(utf8('top'), hashes), hashTop = computeCasHash(utf8('top'), hashes)
+    const bodies = [top, ...hashes.map((_, i) => encodeCasBody(pages[i]!))]
+    expect(bodies.slice(1).every(isCompressedCasBody)).toBe(true)
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+    resetPerfCounters()
+    const res = await streamDecodeCasPack(chunkedStream(concat([CAS_PACK_MAGIC, ...bodies.map(encodeCasPackFrame), encodeCasPackEnd(true)]), 50_000), {
+      rootHash: hashTop, maxBytes: 16 * 1024 * 1024, maxNodes: 1024, maxNodeBytes: 64 * 1024,
+      onBatch: async batch => { await cas.putManyVerified(batch.map(({ hash, encoded }) => ({ hash, bytes: encoded, partition: 'public' as const }))) },
+    })
+    const counts = perfCounters()
+    expect([counts['cas.hash'], counts['cas.inflate'], counts['cas.deflate'] ?? 0]).toEqual([601, 600, 0])
+    // The bounds count what the nodes are, not how they came
+    expect(res.totalBytes).toBe(top.byteLength + pages.reduce((sum, { byteLength }) => sum + byteLength, 0))
+    expect(await store.get(`${PUBLIC_CAS_STORE_PREFIX}${hashes[7]!}`)).toEqual(bodies[8])
+    expect(await cas.getRaw(hashes[7]!, 'public')).toEqual(pages[7])
+  })
+
+  it('refuses a body that does not unpack, one of another node, and one past the bounds before it is unpacked', async () => {
+    const node = encodeCasNode(new Uint8Array(4096).fill(7)), hash = computeCasHash(new Uint8Array(4096).fill(7)), body = encodeCasBody(node)
+    const decode = (frame: Uint8Array, more: object = {}) => streamDecodeCasPack(chunkedStream(concat([CAS_PACK_MAGIC, encodeCasPackFrame(frame), encodeCasPackEnd(true)]), 64), {
+      rootHash: hash, maxBytes: 1024 * 1024, maxNodes: 64, maxNodeBytes: 64 * 1024, onBatch: async () => {}, ...more,
+    })
+    expect((await decode(body)).nodeCount).toBe(1)
+    const broken = body.slice()
+    broken[body.length - 3]! ^= 0xff
+    await expect(decode(broken)).rejects.toThrow('CAS_PACK_INVALID')
+    await expect(decode(encodeCasBody(encodeCasNode(new Uint8Array(4096).fill(8))))).rejects.toThrow('CAS_PACK_INVALID')
+    resetPerfCounters()
+    await expect(decode(body, { maxNodeBytes: 1000 })).rejects.toThrow('CAS_PACK_LIMIT_EXCEEDED:node')
+    await expect(decode(body, { maxBytes: 1000 })).rejects.toThrow('CAS_PACK_LIMIT_EXCEEDED:bytes')
+    expect(perfCounters()['cas.inflate'] ?? 0).toBe(0)
   })
 })

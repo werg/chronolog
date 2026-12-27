@@ -1050,7 +1050,7 @@ export class DerivationTable implements DeriveHost {
     if (run.workingSets !== undefined && run.workingSets.length > 0) {
       for (const set of run.workingSets) for (const root of [set.from, ...set.to]) if (root !== null) remember(this.#pagesHeld, root, true)
       const bytes = encodeMachineHotPages(run.workingSets)
-      if (bytes !== null) hotPagesRef = casRef(await this.#options.cas.put(bytes, [], partition))
+      if (bytes !== null) hotPagesRef = casRef(await this.#options.cas.put(bytes, [], partition, { soon: true }))
     }
     const answer: DerivationAnswer = { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [],
       reads: run.reads, ...(doesQueryLog(d) ? { view } : {}), ...(hotPagesRef !== undefined ? { hotPagesRef } : {}), ...(run.usage !== undefined ? { usage: run.usage } : {}) }
@@ -1062,9 +1062,10 @@ export class DerivationTable implements DeriveHost {
   /**
    * What `execute` answers, its output and reads stored. A worker leaves out of its answer the nodes
    * it holds to be in this store, and a remembered run names nodes it stored before. Another tab may
-   * have deleted them, and nobody else has them. Storing the output goes by the store's catalogue, so
-   * by then this store has seen every deletion and has another identity: the run is asked for again,
-   * under that one, and brings all of its content.
+   * have deleted them, and nobody else has them. The store's catalogue names every deletion: after one
+   * this store has another identity, so the run is asked for again, under that one, and brings all of
+   * its content. Whoever is shown the answer doesn't wait until it is stored; whatever keeps it does
+   * (`ContentAddressedStore.stored`).
    */
   async #stored<R extends { readonly output: JsonValue; readonly reads: JsonValue }>(partition: CasPartition, execute: () => Promise<R>) {
     const cas = this.#options.cas
@@ -1075,9 +1076,9 @@ export class DerivationTable implements DeriveHost {
       // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
       const outputBytes = utf8(canonicalJson(run.output))
       const readsBytes = utf8(canonicalJson(run.reads, READ_SET_LIMITS))
-      const outputRoot = casRef(await cas.put(outputBytes, contentResourceHashes([run.output]), partition))
-      const readsRoot = casRef(await cas.put(readsBytes, contentResourceHashes([run.reads]), partition))
-      if (cas.readCacheIdentity === store) return { run, outputRoot, readsRoot }
+      const outputRoot = casRef(await cas.put(outputBytes, contentResourceHashes([run.output]), partition, { soon: true }))
+      const readsRoot = casRef(await cas.put(readsBytes, contentResourceHashes([run.reads]), partition, { soon: true }))
+      if (await cas.observeSweeps() === store) return { run, outputRoot, readsRoot }
       perfCount('derivation.content-deleted')
     }
     // This device's fault, not the run's outcome: the fold waits and tries again

@@ -87,7 +87,13 @@ const FRAMES = 18
 const STILL_HERE_MS = 1000
 const WATCH_MS = 10_000
 
-/** Open a live run of `topic` from its state in the log. Everybody who takes part opens one with the same options. */
+/** What was played is kept on this device so often, until the log has it (`LiveKept`). */
+const KEEP_MS = 250
+
+/**
+ * Open a live run of `topic` from its state in the log, and from what this device played since, if its page ended before that was in the
+ * log. Everybody who takes part opens one with the same options.
+ */
 export async function openLiveTopic<P = unknown>(app: LogApplicationSession, options: LiveTopicOptions): Promise<LiveTopic<P>> {
   const { topic, command = 'live', named, hz = 30, worker, program: own, onFault, signal, ...rest } = options
   const { session } = app, domain = session.domainOf(topic)
@@ -119,13 +125,15 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
     return program
   }
   const at = { domain, topic, label: session.getEngine(domain).label, command, ...(named === undefined ? {} : { named }), maxFuel }
-  let known = await logged(), run: LiveRunner, view: LiveView
+  let run: LiveRunner, view: LiveView
+  const kept = await session.keptLive(topic)
+  let known = await logged()
   if (worker !== undefined) {
     const named = own as { readonly name: string; readonly args?: unknown } | undefined
     const source = named === undefined ? { binding: session.bindings().find(b => b.domain === domain && b.topics.includes(topic)) ?? bound().binding, logId: session.logId, at } : { program: named.name, args: named.args }
-    ;({ run, view } = await connectLiveRun(worker, source, runOptions, known, app.cas, spent))
+    ;({ run, view } = await connectLiveRun(worker, source, runOptions, known, app.cas, spent, kept))
   } else {
-    const here = await LiveRun.open(own as LiveProgram | undefined ?? reducerProgram(boundReduce(bound, at, spent)), runOptions, known)
+    const here = await LiveRun.open(own as LiveProgram | undefined ?? reducerProgram(boundReduce(bound, at, spent)), runOptions, known, kept)
     run = here
     view = here.view()
   }
@@ -169,7 +177,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
 
   // Frames: only while somebody else is there, only so often, and only if there is something to say
   const counts = { steps: 0, frames: 0, commands: 0, refused: 0 }
-  let toldAt = -Infinity, told = '', lacks = true
+  let toldAt = -Infinity, told = '', lacks = true, keptAt = -Infinity
   /** The next step has something to show, whatever is due. */
   let fresh = true
   const others = (): boolean => topicPresenceViewers(app.presence.list(), topic).some(entry => entry.device !== app.id)
@@ -199,8 +207,10 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
   let sealing: Promise<void> | null = null, refusals = 0, notBefore = 0
   const seal = async (all: boolean): Promise<void> => {
     for (;;) {
-      const input = await run.sealing(all, most()), before = view.sealed
-      if (input === null || stop.signal.aborted) return
+      const part = await run.sealing(all, most()), before = view.sealed
+      if (part === null || stop.signal.aborted) return
+      const { kept, ...input } = part
+      session.keepLive(topic, kept)
       const { outcome, rejectionCode } = await (await app.write(topic, command, named === true ? { command, arguments: input } : input)).materialized({ signal: stop.signal })
       if (outcome === 'accepted') { counts.commands += 1; refusals = 0 }
       else {
@@ -233,8 +243,9 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
     counts.steps += 1
     const news = heard
     heard = []
-    const report: LiveReport = await run.step({ now: at, ticks, input, heard: news, silenced: silenced.splice(0), alone: !company, tell, most: most() })
+    const report: LiveReport = await run.step({ now: at, ticks, input, heard: news, silenced: silenced.splice(0), alone: !company, tell, keep: !watches && at - keptAt >= KEEP_MS, most: most() })
     view = report
+    if (report.kept !== undefined && !stop.signal.aborted) { keptAt = at; session.keepLive(topic, report.kept) }
     lacks ||= report.lacks
     if (report.frames !== undefined) {
       const { all, to } = report.frames, says = JSON.stringify([report.tick, report.closed])

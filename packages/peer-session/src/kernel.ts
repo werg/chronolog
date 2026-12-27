@@ -176,6 +176,8 @@ export {
   type QuarantinedJetInfo,
 } from '@chronolog/materializer'
 export { contentResourceHashes } from '@chronolog/records'
+// Content for another thread of this device, all that a turn asks for in one message
+export { giveContent, PortBytesStore } from '@chronolog/records'
 // A node's stored and transferred body: its canonical bytes, or a compressed frame of them. Hosts
 // that keep content at rest as frames (a shared image store) write and check them with these.
 export { encodeCasBody, decodeCasBody, isCompressedCasBody, compressedCasBodyPlainLength, CAS_COMPRESSION_MIN_BYTES } from '@chronolog/records'

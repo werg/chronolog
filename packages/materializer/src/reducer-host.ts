@@ -11,7 +11,7 @@
  * - A caller may pass a bare `QuickJsSandbox` as `sandbox`.
  */
 import type { MachineWorkingSet } from './machine-bridge.js'
-import { CasMissingNodeError, casTransferBatches } from '@chronolog/records'
+import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, getOwn, optionKeys, perfCount } from '@chronolog/canonical'
 import { TopicPage, applyWorkerJetReport, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type TopicSource, type WireJetReport, type WireJets } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
@@ -208,14 +208,14 @@ export type ToWorker =
   /** `jets`: the session registry's live worker-safe jets for this call (`jetsForWorker`), on a worker only. */
   | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore; readonly domains?: ReducerInvocationInput['domains'] } }
   /** A derivation run (`ReducerSandbox.runJob`); `hostReads` names the session callbacks it may ask. */
-  | { readonly t: 'job'; readonly id: number; readonly sid: number; readonly cid: number; readonly job: DerivationJob; readonly hostReads: readonly HostReadKind[]; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
+  | { readonly t: 'job'; readonly id: number; readonly sid: number; readonly cid: number; readonly job: DerivationJob; readonly hostReads: readonly HostReadKind[]; readonly packs?: boolean; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
   /** A compute task (`@chronolog/kernel` compute-pool.ts): no sandbox, CAS or host reads; answered with `done`. */
   | { readonly t: 'compute'; readonly id: number; readonly kind: string; readonly input: unknown; readonly jets?: WireJets; readonly loopback?: { readonly jets?: JetRegistry } }
   | { readonly t: 'cas'; readonly rid: number; readonly values: readonly (Uint8Array | null)[] }
   | { readonly t: 'read'; readonly rid: number; readonly reply: HostReadReply }
 
 export interface WirePut { readonly bytes: Uint8Array; readonly links: readonly string[]; readonly partition: CasPartition }
-/** A durable CAS write of a job (a stored node body, possibly compressed: `putManyVerified` checks it). */
+/** A durable CAS write of a job (a stored node body, possibly compressed), hashed by our own worker: `ContentAddressedStore.adopt`. */
 export interface WireDurablePut { readonly hash: string; readonly bytes: Uint8Array; readonly partition: CasPartition }
 
 export type FromWorker =
@@ -235,7 +235,7 @@ export type FromWorker =
     readonly value?: unknown
     readonly error?: WireError
     readonly puts: readonly WirePut[]
-    /** A job's durable writes, stored before its answer is returned. */
+    /** A job's durable writes, which can be read in the session before its answer is returned, and are stored right after. */
     readonly durable?: readonly WireDurablePut[]
     readonly reads: readonly string[]
     /** The topics the call read (or found missing) in its mirror since it last said so: those it asked for, the session knows. */
@@ -1040,7 +1040,7 @@ class WorkerSandbox implements ReducerSandbox {
       // A derivation job is long work from its start: by default it waits behind everything else;
       // one a call waits on takes that call's priority and never queues (`DeriveScheduling`)
       if (env.background === true && !this.#host.parallel) throw new ComputeSkippedError(job.kind)
-      const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true, checkpoint: resumesAt(job) })
+      const worker = await this.#host.acquire(env.priority ?? 'long', { nested: env.nested === true, checkpoint: resumesAt(job), job: true })
       this.#host.markJob(worker)
       try {
         if (env.background === true && worker.loopback) throw new ComputeSkippedError(job.kind)
@@ -1065,11 +1065,12 @@ class WorkerSandbox implements ReducerSandbox {
     const jets = this.#jetsFor(worker)
     const message: ToWorker = worker.loopback
       ? { t: 'job', id, sid: this.#sid, cid, job, hostReads, loopback: { cas: env.cas } }
-      : { t: 'job', id, sid: this.#sid, cid, job, hostReads, ...(jets === undefined ? {} : { jets }) }
+      : { t: 'job', id, sid: this.#sid, cid, job, hostReads, packs: env.cas.packsValues, ...(jets === undefined ? {} : { jets }) }
     const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid, { late: reply => { this.#applyJets(reply) } })
     this.#applyJets(reply)
-    // What the run stored durably is stored before its answer, as in process
-    for (const batch of casTransferBatches(reply.durable ?? [])) await env.cas.putManyVerified(batch)
+    // What the run stored can be read here before its answer, and is stored while that is shown (`ContentAddressedStore.stored`).
+    // The worker is ours and has just hashed it
+    env.cas.adopt(reply.durable ?? [])
     settle(env.cas, reply)
     return answer(reply, hostFailure) as DerivationJobResult
   }
@@ -1518,8 +1519,10 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
 
   /**
    * The endpoint for one call: a free worker; the in-process endpoint while no worker listens (a
-   * worker loading its module graph never delays a session's first materialization) or none can;
-   * otherwise the first worker to free up, most urgent call first, while one more starts for each
+   * worker loading its module graph never delays a session's first materialization) or none can. Only
+   * a derivation job (`job`) waits for the worker that is starting: it may run for seconds, and here
+   * it would hold up everything else, the sending of the entry it belongs to first of all. Else
+   * the first worker to free up, most urgent call first, while one more starts for each
    * call waiting as far as the cap allows. A `nested` call (its parent is suspended on it) never
    * queues behind other work: it takes a free worker, a worker started for it, or the in-process
    * endpoint. Two more cases run in process instead of queuing: a call past the nested-worker
@@ -1528,7 +1531,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
    * (`#armLongFallback`). An `opportunistic` task takes a free worker or is skipped. Where a call
    * runs never changes its result.
    */
-  async acquire(priority: ComputePriority = 'ingest', options: { readonly inProcess?: boolean; readonly nested?: boolean; readonly opportunistic?: string; readonly checkpoint?: string | undefined } = {}): Promise<PoolWorker> {
+  async acquire(priority: ComputePriority = 'ingest', options: { readonly inProcess?: boolean; readonly nested?: boolean; readonly opportunistic?: string; readonly checkpoint?: string | undefined; readonly job?: boolean } = {}): Promise<PoolWorker> {
     if (this.#closed) throw new Error('REDUCER_HOST_CLOSED')
     // `inProcess`: the in-process endpoint (a call that must keep this thread's jets)
     if (options.inProcess === true || this.#options.spawn === undefined || this.#degraded || !this.#started) return this.#take(this.#loopbackWorker(), priority)
@@ -1542,7 +1545,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     if (options.opportunistic !== undefined) throw new ComputeSkippedError(options.opportunistic)
     if (!this.#workers.some(w => w.ready)) {
       if (!this.#workers.some(w => w.starting)) this.#spawnWorker()
-      return this.#take(this.#loopbackWorker(), priority)
+      if (options.job !== true || this.#degraded || !this.#workers.some(w => w.starting)) return this.#take(this.#loopbackWorker(), priority)
     }
     if (options.nested === true) return this.#nestedCall(priority)
     const starting = this.#workers.filter(w => w.starting).length

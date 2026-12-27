@@ -152,6 +152,8 @@ const MAX_CAS = 4
  * store before the job answers.
  */
 class SessionBackedStore implements BytesStore {
+  /** As the session's store does, which keeps what a job writes as it comes from here. */
+  packsValues = false
   readonly #fetch: (keys: readonly string[]) => Promise<readonly (Uint8Array | null)[]>
   /** What the running job wrote, which the session stores once it ends: until then it is read from here. */
   durable: WireDurablePut[] | null = null
@@ -538,6 +540,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
           return
         }
         const cas = casFor(message.cid)
+        cas.backing.packsValues = message.packs === true
         await jets.prepare(message.jets)
         await run(message.id, cas, call(cas, jets), true)
         return

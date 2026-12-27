@@ -516,6 +516,8 @@ export interface TransferredCasNode {
   readonly hash: string
   readonly encoded: Uint8Array
   readonly partition: 'public' | 'private'
+  /** What it links, in an answer to who asked for that (`getContent`'s `links`). */
+  readonly links?: readonly string[]
 }
 
 export interface PutContentBody {
