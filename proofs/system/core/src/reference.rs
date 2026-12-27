@@ -23,7 +23,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
 use wasmi::{
-    AsContextMut, Caller, CompilationMode, Config, Engine, Error, Extern, ExternType, Func, Global, Linker, Memory, Module, ResumableCall,
+    AsContextMut, Caller, CompilationMode, Config, Engine, Error, Extern, ExternType, Func, FuncType, Global, Linker, Memory, Module, ResumableCall,
     ResumableCallHostTrap, Store, TrapCode, Val, ValType,
 };
 
@@ -586,11 +586,19 @@ fn instantiate(ctx: &Rc<Ctx>, proc: &mut JobProcess, tid: u32) -> Result<Live, S
         },
     );
     let mut linker = <Linker<Data>>::new(store.engine());
+    let mut linked: BTreeMap<(&str, &str), FuncType> = BTreeMap::new();
     for import in program.module.imports() {
         let (module, field) = (import.module(), import.name());
         let ExternType::Func(ty) = import.ty() else {
             return Err(Stop::Fault(alloc::format!("LinkError: non-function import {module}.{field}")));
         };
+        // A module may import one function twice
+        if let Some(before) = linked.insert((module, field), ty.clone()) {
+            if before != *ty {
+                return Err(Stop::Unsupported(alloc::format!("{module}.{field}, imported with two types,")));
+            }
+            continue;
+        }
         if program.dynamic && module == "env" && crate::dylink::is_dl_import(field) {
             let static_name = match field {
                 "dlopen" => "dlopen",

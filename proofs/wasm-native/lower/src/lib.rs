@@ -11,7 +11,9 @@ use chronolog_wasm_compiler::{
     ir::{ConstExpr, ConvOp, I32BinOp, I32UnOp, I64BinOp, I64UnOp, LoadKind, Op, StoreKind},
 };
 
+mod float;
 pub mod program;
+mod slots;
 pub mod stops;
 use program::*;
 
@@ -82,6 +84,8 @@ enum I {
     /// Of 64 bits, without a sign. `true`: the rest.
     Div(bool, Reg, V, V),
     Select(Reg, V, V, V),
+    /// A sum or a product, and which: `program::floats`.
+    Float(Class, u64, Reg, V, V),
     Load {
         d: Reg,
         a: V,
@@ -133,6 +137,7 @@ impl I {
             | I::Shift(_, _, _, a, b)
             | I::Mul(_, _, a, b)
             | I::Div(_, _, a, b)
+            | I::Float(_, _, _, a, b)
             | I::Show(a, b)
             | I::Sha(a, b)
             | I::Store { a, v: b, .. } => {
@@ -151,6 +156,7 @@ impl I {
             | I::Shift(_, _, d, ..)
             | I::Mul(_, d, ..)
             | I::Div(_, d, ..)
+            | I::Float(_, _, d, ..)
             | I::Select(d, ..)
             | I::Load { d, .. }
             | I::Get(d, _) => Some(d),
@@ -180,6 +186,7 @@ impl End {
 }
 
 /// A function on its way: blocks over slots.
+#[derive(Clone)]
 struct Fun {
     blocks: Vec<(Vec<I>, End)>,
     at: Block,
@@ -1136,10 +1143,12 @@ impl Lower<'_> {
                     g.mov(dst, v);
                 }
                 other => {
-                    g.end(End::Never(format!("the instruction {other:?}")));
-                    return Ok(false);
+                    let known = g.float_conversion(other, dst, R(src));
+                    debug_assert!(known);
                 }
             },
+            Op::FloatUn { op, dst, src } => g.float_unary(op, dst, R(src)),
+            Op::FloatBin { op, dst, lhs, rhs } => g.float_binary(op, dst, R(lhs), R(rhs)),
             ref other => {
                 let name = format!("{other:?}");
                 g.end(End::Never(format!(
@@ -1682,6 +1691,8 @@ fn join(
 /// Writes functions down as lines.
 #[derive(Default)]
 struct Out {
+    /// From how many slots on the values of a function share them.
+    room: Reg,
     first: u32,
     lines: Vec<Inst>,
     missing: Vec<(u32, String)>,
@@ -1733,7 +1744,7 @@ impl Out {
             return Err(format!("slot {r} is read before it is written"));
         }
         // Slots in the order of their use, after the parameters and results
-        let spare = pack(f)?;
+        let spare = pack(f, self.room)?;
         // Blocks that only go on to another one have no line, unless they cost fuel
         let mut alias: Vec<Block> = (0..f.blocks.len()).collect();
         for b in 0..alias.len() {
@@ -2006,6 +2017,10 @@ impl Out {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Div, a, d, b, [if rest { 0 } else { u64::MAX }, 0, 0]);
             }
+            I::Float(class, flags, d, a, b) => {
+                let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
+                self.put(class, a, d, b, [flags, 0, 0]);
+            }
             I::Select(d, a, b, c) => {
                 let (a, b, c) = (
                     self.reg(a, spare),
@@ -2095,7 +2110,8 @@ impl Out {
 }
 
 /// Numbers the slots that are still in use, so that a frame has room for them. Returns the first that is free: four are left for constants.
-fn pack(f: &mut Fun) -> Result<Reg, String> {
+/// With more than `room` of them, values share theirs.
+fn pack(f: &mut Fun, room: Reg) -> Result<Reg, String> {
     let keep = f.params.max(f.results);
     let mut to = vec![NONE; f.regs as usize];
     let mut next = keep;
@@ -2125,6 +2141,14 @@ fn pack(f: &mut Fun) -> Result<Reg, String> {
                 name(r)
             }
         });
+    }
+    if next + 4 >= room {
+        f.regs = next;
+        let before = cfg!(debug_assertions).then(|| f.clone());
+        next = slots::share(f, keep);
+        if let Some(before) = before {
+            slots::agree(&before, f, keep).expect("every value is where it is read");
+        }
     }
     if next + 4 >= BRIDGE {
         Err(format!("a function with {next} slots"))
@@ -2168,6 +2192,12 @@ pub fn facts(module: Option<&[u8; 32]>) -> Vec<(u64, u64)> {
 
 /// Lowers a module. What can't be lowered at all is an error; what can't be proved yet only matters if a run comes to it.
 pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
+    unit_with(m, role, BRIDGE)
+}
+
+/// The same, and the values of a function share their slots from `room` slots on. Everybody has to take the same number: this one is for tests, where small functions share too.
+#[doc(hidden)]
+pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
         Role::Guest => GUEST,
@@ -2304,6 +2334,7 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
     let mut out = Out {
         first: if role == Role::Guest { GUEST_LINES } else { 0 },
         traps: (role == Role::Guest).then_some(l.funcs),
+        room,
         ..Default::default()
     };
     let (mut entries, mut calls) = (vec![], vec![]);
@@ -2398,7 +2429,11 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
         Role::Guest => (NOWHERE as usize - out.missing.len(), GUEST_ROOM as usize),
     };
     if out.here() as usize >= lines || globals.len() > most_globals {
-        return Err("a program with too many lines or globals".into());
+        return Err(format!(
+            "a program with too many lines or globals: {} and {}",
+            out.here(),
+            globals.len()
+        ));
     }
     if role == Role::Closing {
         out.lines.iter_mut().for_each(|i| i.fuel = 0);

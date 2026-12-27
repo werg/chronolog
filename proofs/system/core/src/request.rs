@@ -7,7 +7,8 @@ use crate::cas::cas_node_hash;
 use crate::host::{base64_decode, Executable, Limits, UserAnswer};
 use crate::json::{parse, Json};
 use crate::statement::Invocation;
-use crate::vfs::{CasNode, VfsEntry};
+use crate::content::CasNode;
+use crate::vfs::VfsEntry;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -66,8 +67,10 @@ pub fn read(text: &str, base: &Path) -> Read<(Invocation, Vec<u8>)> {
                     size: maybe(e, "size", int)?,
                     page_root: maybe(e, "pageRoot", string)?,
                     page_size: maybe(e, "pageSize", int)?,
+                    blob: maybe(e, "ref", string)?,
                     target: maybe(e, "target", string)?,
                     updated_at_ms: maybe(e, "updatedAtMs", int)?,
+                    mtime_ns: maybe(e, "mtimeNs", string)?,
                 }),
             };
             inv.drive.entries.insert(path.clone(), entry);

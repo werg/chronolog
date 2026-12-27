@@ -4,6 +4,7 @@
 //! - [`meter`]: the deterministic metering rewriter every engine runs.
 //! - [`host`]: the provable host imports (`posix/v1` profile) and the process tree.
 //! - [`vfs`]: the file namespace over a witnessed drive.
+//! - [`packages`], [`content`], [`cbor`]: the packages in it, and the nodes that files and packages are read from.
 //! - [`statement`]: what a run is stated as, whose name both guests commit and the TypeScript builder recomputes.
 //! - `request` (native only): the witness of a run, as the TypeScript builder writes it.
 //!
@@ -19,10 +20,13 @@ extern crate std;
 
 pub mod admission;
 pub mod cas;
+pub mod cbor;
+pub mod content;
 pub mod dylink;
 pub mod host;
 pub mod json;
 pub mod meter;
+pub mod packages;
 pub mod schedule;
 pub mod shared_maps;
 pub mod sockets;
@@ -78,12 +82,11 @@ pub fn setup(inv: Invocation) -> Result<(Header, Shared, Launch, Vec<u8>), Strin
 /// The same for a guest that holds its programs in another form (`Invocation::header_by`).
 pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result<(Header, Shared, Launch, Vec<u8>), String> {
     let header = inv.header_by(root)?;
-    let names = inv.packages.iter().map(|(n, _)| n.clone()).collect();
     let mut sh = Shared {
         time_ms: inv.time_ms,
         intent_id: core::mem::take(&mut inv.intent_id),
         max_memory_bytes: inv.max_memory_bytes,
-        vfs: vfs::Vfs::new(core::mem::take(&mut inv.drive), names, inv.package_inodes, inv.time_ms),
+        vfs: vfs::Vfs::new(core::mem::take(&mut inv.drive), inv.packages.clone(), inv.package_inodes, inv.time_ms),
         packages: core::mem::take(&mut inv.packages),
         executables: core::mem::take(&mut inv.executables),
         writes_allowed: core::mem::take(&mut inv.writes),
@@ -186,7 +189,8 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         if let Some(node) = sh.vfs.tmp_nodes.get("/.chronolog_cwd") {
             // A path is short (PATH_MAX), and text
             if node.kind == vfs::NodeKind::File && node.bytes.len() <= 4096 {
-                let raw = js_trim(json::decode_utf8(&node.bytes).unwrap_or(""));
+                let bytes = node.bytes.whole().map_err(|e| alloc::format!("HOST_FAULT: {e:?}"))?;
+                let raw = js_trim(json::decode_utf8(&bytes).unwrap_or(""));
                 if raw.starts_with('/') {
                     r.cwd = vfs::norm_path(raw);
                 }
