@@ -478,10 +478,10 @@ fn a_proof_in_a_run_is_for_who_folds_it() {
         ))
         .unwrap()
     };
-    let of = || Invocation { by: [b'b'; 32], proven: Some(|_, _, _| true), ..asked() };
+    let of = || Invocation { by: [b'b'; 32], proven: Some(|_, _, _| true), max_fuel: 100_000_000, ..asked() };
     let module = journal(32);
     let theirs = exec::run(of(), &module).unwrap();
-    assert!(format!("{:?}", theirs.result.outcome).contains('1'));
+    assert_eq!(format!("{:?}", theirs.result.outcome), "Exit(1)");
     let program = program(&module, &of());
     let run = program.run(&request_of(&module, of()), MOST).unwrap();
     assert_eq!(lower::output(&run.shown, 0), theirs.stated.names.run);
