@@ -29,7 +29,7 @@ export {
 } from './continuation-chain.js'
 export * from './job-slices.js'
 export * from './quickjs-interpreter-artifact.js'
-export * from './module-roots.js'
+export { moduleRoots, parseModuleRoots, type ModuleRoots, type RunModule } from './module-roots.js'
 export * from './wasm-sandbox.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 export { lowerWasmThreads } from './wasm-threads-lowering.js'
