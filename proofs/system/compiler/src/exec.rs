@@ -21,7 +21,7 @@ use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, 
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
-use chronolog_wasi_proof_core::{classify, conclude, setup, End};
+use chronolog_wasi_proof_core::{classify, conclude, fit, setup, End};
 
 const PAGE_SIZE: usize = 65_536;
 const COPY_PAGE: usize = 4096;
@@ -219,7 +219,7 @@ impl LiveInstance {
         if end > self.memory.len() as u64 {
             return Err(TrapKind::MemoryOutOfBounds);
         }
-        Ok(start as usize..end as usize)
+        Ok(fit(start)..fit(end))
     }
 
     /// Execute until the instance returns, traps, exits, or yields a cooperative [`Turn`].
@@ -467,7 +467,7 @@ impl LiveInstance {
                     if cur.checked_add(d).is_none_or(|next| next > max_pages) {
                         self.slots[base + dst as usize] = Val::I32(-1);
                     } else {
-                        self.memory.resize((cur + d) as usize * PAGE_SIZE, 0);
+                        self.memory.resize(fit(cur + d) * PAGE_SIZE, 0);
                         self.slots[base + dst as usize] = Val::I32(cur as i32);
                     }
                 }

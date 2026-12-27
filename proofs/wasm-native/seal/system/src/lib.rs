@@ -17,7 +17,7 @@ use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, 
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
-use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
+use chronolog_wasi_proof_core::{classify, conclude, fit, root_process, setup_by, End};
 use chronolog_wasm_lower::program::{ASKED, Border, Ended, Space, CALL, FUEL_BIT, LAST_NUMBERS, MEMORY, MOST_ARGUMENTS, OWNER, OWNER_MASK};
 use runtime::{bear, bytes, claim, enter, give, must, no, number, room, say, see};
 
@@ -97,7 +97,7 @@ impl Facts {
         let begins = [self.word(), self.word()];
         let table = self.word();
         let imports = (0..self.word())
-            .map(|_| Import { module: self.text(), field: self.text(), params: self.word() as usize })
+            .map(|_| Import { module: self.text(), field: self.text(), params: fit(self.word()) })
             .collect();
         Known {
             hash,
@@ -276,7 +276,7 @@ impl LiveInstance {
         let len = room(self.module.most_pages as u32) as u64 * PAGE_SIZE;
         // What lies further is out of this module's sight
         must(len < 1 << 31);
-        self.len = len as usize;
+        self.len = fit(len);
     }
 
     fn answer_pending(&mut self, value: u32, writes: &[(usize, &[u8])]) {
@@ -374,7 +374,7 @@ impl LiveInstance {
             0 => Why::Returned,
             ASKED => Why::Asked,
             CALL.. => {
-                let import = (why - CALL) as usize;
+                let import = fit(why - CALL);
                 let params = self.module.imports[import].params;
                 must(params <= MOST_ARGUMENTS);
                 let from = 8 * Border::Arguments as u32;

@@ -105,6 +105,25 @@ impl Invocation {
         self.program_limits.max_memory_bytes.unwrap_or(self.max_memory_bytes).min(self.max_memory_bytes)
     }
 
+    /// No list names anything twice. A statement and a run could each take another of two values.
+    pub fn names_once(&self) -> bool {
+        fn once<T: Ord>(names: impl Iterator<Item = T>) -> bool {
+            let mut seen = alloc::collections::BTreeSet::new();
+            names.into_iter().all(|name| seen.insert(name))
+        }
+        fn keys<T>(pairs: &[(String, T)]) -> bool {
+            once(pairs.iter().map(|(name, _)| name))
+        }
+        keys(&self.env)
+            && keys(&self.packages)
+            && keys(&self.answers)
+            && keys(&self.users)
+            && once(self.writes.iter())
+            && once(self.executables.iter().map(|e| (&e.package, &e.bin)))
+            && self.executables.iter().all(|e| keys(&e.env))
+            && self.drive.dirs.values().all(|names| once(names.iter()))
+    }
+
     fn sorted_writes(&self) -> Vec<String> {
         let mut writes = self.writes.clone();
         writes.sort_by(|a, b| crate::json::js_cmp(a, b));
@@ -320,11 +339,15 @@ impl Invocation {
             } else {
                 None
             };
-            inv.drive.entries.insert(path, entry);
+            if inv.drive.entries.insert(path, entry).is_some() {
+                return None;
+            }
         }
         for _ in 0..r.u32()? {
             let dir = r.string()?;
-            inv.drive.dirs.insert(dir, r.strs()?);
+            if inv.drive.dirs.insert(dir, r.strs()?).is_some() {
+                return None;
+            }
         }
         for _ in 0..r.u32()? {
             // What the prover says: a node is hashed once the run looks at it
@@ -360,7 +383,7 @@ impl Invocation {
         if inv.salt != [0; 32] && inv.by == [0; 32] {
             return None;
         }
-        if inv.max_fuel == 0 || inv.max_fuel > (1 << 53) - 1 {
+        if inv.max_fuel == 0 || inv.max_fuel > (1 << 53) - 1 || !inv.names_once() {
             return None;
         }
         Some((inv, module, &bytes[r.p..]))

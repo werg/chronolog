@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: package-browser-${{ github.ref }}
-  cancel-in-progress: true # a newer push replaces the run of an older one
+  # On main a run that has begun ends, or none ever would where many push; of those that wait only the newest stays
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   qualify:

@@ -639,7 +639,7 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
         let start = r.pos;
         let op = r.byte()?;
         let sub = skip_immediates(&mut r, op)?;
-        let simd_entry = if op == 0xfd { SIMD_TABLE[sub as usize] } else { 0 };
+        let simd_entry = if op == 0xfd { SIMD_TABLE[crate::fit(sub as u64)] } else { 0 };
         cost += if simd_entry != 0 { 1 + i64::from((simd_entry >> 4) & 3) } else { op_fuel(op) };
         if op == 0xfc && (sub == 8 || sub == 10 || sub == 11) {
             bulk_charge_sequence(&mut segment, m.fuel_global, scratch_i32);

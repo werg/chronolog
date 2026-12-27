@@ -21018,5 +21018,505 @@
   "output": {
    "stdout": "{\"error\":\"chronolog:unauthorized\"}\n"
   }
+ },
+ {
+  "name": "folder-of-a-child",
+  "scenario": {
+   "module": "wat/content.wasm",
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "drive": {
+    "files": {},
+    "refs": {
+     "/note.txt": "kept by reference\n"
+    },
+    "updatedAtMs": 1765000000000
+   },
+   "args": [
+    "content",
+    "s:{\"package\":\"tool\",\"args\":[\"tool\",\"env\",\"PWD\"],\"stdin\":\"\"}",
+    "s:{\"package\":\"tool\",\"args\":[\"tool\",\"env\",\"PWD\"],\"stdin\":\"\",\"cwd\":\"/tmp\"}",
+    "s:{\"package\":\"tool\",\"args\":[\"tool\",\"env\",\"PWD\"],\"stdin\":\"\",\"cwd\":\"/tmp\",\"env\":{\"A\":\"1\"}}",
+    "s:{\"package\":\"tool\",\"args\":[\"tool\",\"env\",\"PWD\"],\"stdin\":\"\",\"cwd\":\"/tmp\",\"env\":{\"PWD\":\"/x\"}}"
+   ],
+   "packages": {
+    "tool": {
+     "module": "tool.wasm"
+    }
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/content.wasm",
+   "args": [
+    "content",
+    "s:{\"package\":\"tool\",\"args\":[\"tool\",\"env\",\"PWD\"],\"stdin\":\"\"}",
+    "s:{\"package\":\"tool\",\"args\":[\"tool\",\"env\",\"PWD\"],\"stdin\":\"\",\"cwd\":\"/tmp\"}",
+    "s:{\"package\":\"tool\",\"args\":[\"tool\",\"env\",\"PWD\"],\"stdin\":\"\",\"cwd\":\"/tmp\",\"env\":{\"A\":\"1\"}}",
+    "s:{\"package\":\"tool\",\"args\":[\"tool\",\"env\",\"PWD\"],\"stdin\":\"\",\"cwd\":\"/tmp\",\"env\":{\"PWD\":\"/x\"}}"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {
+    "tool": "cas:sha256-f56daa325cfdb0d4d39bc9d2f39414ea6f433ba214d55523234ac8a4f41ec6ce"
+   },
+   "executables": [
+    {
+     "package": "cas:sha256-e212de1341ed40efa0b0ba9e91760123cc25525a9e6aeabab76ed9a5cf889184",
+     "bin": "content",
+     "module": "wat/content.wasm",
+     "env": {}
+    },
+    {
+     "package": "cas:sha256-f56daa325cfdb0d4d39bc9d2f39414ea6f433ba214d55523234ac8a4f41ec6ce",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": true,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "7adf41c07f55b4f25289937ab08908af81a12e407bf27c434dd7f46948a4caa3",
+  "leaves": [
+   "78b73ae907a58f37545e65b08e789f145050fda5d3000beb10cd75a2ea1b6ead",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "5510b355f09b5db4ee7d44eb850a474b76642068b25ee7870f92d7e2d7cb2a7a",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "a917a03cafa244291001a05e337c7a60d1cd9b995c6c74a051003f7b1e0b2176",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "71a35dcbb071f05d34a27ebe68018c691fc3eca2a4044974e4e5451cd0242f29",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "c58d0f1cacd521a585db6b52acc48c6988d91baf3a6743c01a7d69f172bdc9c4",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "55397bc360a8a063fc9ab58e70c5d2013be10e4416fa8bdf6d3d8f6c83456257",
+  "output": {
+   "stdout": "{\"ok\":true,\"exitCode\":0,\"stdoutBase64\":\"UFdEPS9tbnQK\",\"stderrBase64\":\"\"}\n{\"ok\":true,\"exitCode\":0,\"stdoutBase64\":\"UFdEPS9tbnQK\",\"stderrBase64\":\"\"}\n{\"ok\":true,\"exitCode\":0,\"stdoutBase64\":\"UFdEPS90bXAK\",\"stderrBase64\":\"\"}\n{\"ok\":true,\"exitCode\":0,\"stdoutBase64\":\"UFdEPS94Cg==\",\"stderrBase64\":\"\"}\n"
+  }
+ },
+ {
+  "name": "shared-from-4-gib",
+  "scenario": {
+   "module": "wat/shared-far.wasm",
+   "args": [
+    "far"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "drive": {
+    "files": {
+     "/f": "theirs----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------second"
+    },
+    "updatedAtMs": 1765000000000
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/shared-far.wasm",
+   "args": [
+    "far"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-3163660cfd60b730b08837a80db649fb1cb45db8a24c3125da85ca17f76cd869",
+     "bin": "far",
+     "module": "wat/shared-far.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": true,
+    "entries": {
+     "/f": {
+      "kind": "file",
+      "ino": 2,
+      "version": 1,
+      "mode": 420,
+      "size": 4102,
+      "pageSize": 4096,
+      "updatedAtMs": 1765000000001,
+      "pageRoot": "cas:sha256-0194082bbb15b824cae96d305f072b90c33744b8d3a9a50f5b72df67f2084dd8"
+     }
+    },
+    "dirs": {},
+    "nodes": [
+     {
+      "bytesBase64": "eyJ2IjoxLCJwYWdlU2l6ZSI6NDA5NiwiYnl0ZUxlbmd0aCI6NDEwMiwiZGVwdGgiOjEsInRyZWVSb290IjoiNGJkN2EwMGQwMjRiZjBjNzI4MzM2YTkzY2JjNjNmNmIyMDRlODdhMmM1MjgzMGJhYjY4MTA4MjI1OGNjMzI3ZCJ9",
+      "links": [
+       "4bd7a00d024bf0c728336a93cbc63f6b204e87a2c52830bab681082258cc327d"
+      ]
+     }
+    ]
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "2d5387395b9d1b298c2b44a9becd7df194f11fbe21d09330b40da1bb4cf66a4a",
+  "leaves": [
+   "9158e89dc21578843a9e0d140f9f348d82c3c840e519054a75840e8f5f87b8b7",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "399b143d3abc40eb85043424fc947fc82be8cb8858ff9cfcb955819ff106ca49",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "85305d271e297b533688cd9d8ce2d8616640b2712e665c489b362e964a31b8e6",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "ee3530a07af42806899e5c16067250758b4499eeea1adae78aea78860ce049c3",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "8055b77cd5e356dc51464be0e702a1ccc4ec7671284847126e8502daec666a24",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "1ff998cf4f5f02153e91ec7d4e3e97b55cafb9b7e54fe0cb0aa5f244d1d88bf9",
+  "output": {
+   "stdout": "000000\n000000\nparent\n"
+  }
+ },
+ {
+  "name": "far-sums",
+  "scenario": {
+   "module": "wat/far-sums.wasm",
+   "args": [
+    "far"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/far-sums.wasm",
+   "args": [
+    "far"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-d1260ea4b8293b4f15912b9c29f1512214fefbf7f39acd4caca576bc531e45d9",
+     "bin": "far",
+     "module": "wat/far-sums.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "3a404ef2b7c0acd1123dfd1052806042d27ede2f64badfc8a020d40d70a084c5",
+  "leaves": [
+   "876a3bc6639320985b02c7f1813d0163b86fb3e5b5ba6bca7773b702579d9a22",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "399b143d3abc40eb85043424fc947fc82be8cb8858ff9cfcb955819ff106ca49",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "6e9241568e37870b964913c542bc8aaeb9e59c8521927cff84ca1110cc05f001",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "cee494e14e3d9e7091cac35f087d111e331529c5223dbc44ff4241f62eeea8a2",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "2cf80977be9b0188b0d928d411d43870c795534fd29621cde1da468505dd124f",
+  "output": {
+   "stdout": "35\ndgram\nbytes\n01\n35\ndgram\nbytes\n01\n"
+  }
+ },
+ {
+  "name": "own-pipe",
+  "scenario": {
+   "module": "wat/own-pipe.wasm",
+   "args": [
+    "own"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/own-pipe.wasm",
+   "args": [
+    "own"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-650ff909103ba1bdd0c6d378324fd852e89bc6445d9bda9ff7b6bb0576f8a054",
+     "bin": "own",
+     "module": "wat/own-pipe.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "933533a377ee869e9524d1bb2bfe593b418d9623eb1d5e62edc6bf2f1addc4a4",
+  "leaves": [
+   "c6db92e4d2d069622238b2b7a4cf240ccee232c35174f245f6ad44eeb5dcd94c",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "46aff931b1b73c3f37c68e0ceee4a5ce8311001ef82b380ceae91ec2803ba464",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "ae6ae364cab3bd9a533b5b2369b7a37556a535003b9dec4ca24bddd0628b3664",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "bcbdc97bfa01d61951eff62efe37d969d88f2444d8bb33bc35b43a3ea282b14f",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "ea12696e8fa123cd3766690c6e280637e4ee763d931e1ff482d942f2039fe34f",
+  "output": {
+   "stdout": "000065536\n060000000\n000065536\n000065536\n000065536\n000065536\n000065536\n000065536\n000065536\n",
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "own-pipe-stops",
+  "scenario": {
+   "module": "wat/own-pipe-stops.wasm",
+   "args": [
+    "own"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/own-pipe-stops.wasm",
+   "args": [
+    "own"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-f09572c7e8fc3f9c22363a58c5a9db531bbdf408526b4bb2afed00c105e63e80",
+     "bin": "own",
+     "module": "wat/own-pipe-stops.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "681a631427178e712f10d18b07c8d1ecc8a116355dcaf883eac18d54fafd6f6d",
+  "leaves": [
+   "f688b249c3fd280fbe303ad8dd260c012760c62cc4ab3d17a6c67ac3c24eda37",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "46aff931b1b73c3f37c68e0ceee4a5ce8311001ef82b380ceae91ec2803ba464",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "ae6ae364cab3bd9a533b5b2369b7a37556a535003b9dec4ca24bddd0628b3664",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "bcbdc97bfa01d61951eff62efe37d969d88f2444d8bb33bc35b43a3ea282b14f",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "0f3e653c74ac9a80689e3770c2b837f7cdb03f2f933d8ecb6132d2a7c5997ac4",
+  "output": {
+   "stdout": "000065536\n060000000\n000065536\n000065536\n000065536\n000065536\n000065536\n000065536\n000065536\n",
+   "exitCode": 0
+  }
+ },
+ {
+  "name": "own-pipe-stops-waits",
+  "scenario": {
+   "module": "wat/own-pipe-stops.wasm",
+   "args": [
+    "own",
+    "waits"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/own-pipe-stops.wasm",
+   "args": [
+    "own",
+    "waits"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-f09572c7e8fc3f9c22363a58c5a9db531bbdf408526b4bb2afed00c105e63e80",
+     "bin": "own",
+     "module": "wat/own-pipe-stops.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "935f2939fcb57b0c87585b42c2f9240cb1d8d2e3cc59d9219199309e00543455",
+  "leaves": [
+   "f688b249c3fd280fbe303ad8dd260c012760c62cc4ab3d17a6c67ac3c24eda37",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "8c1f5a6baa270d2eb03ca30e7e5c3c463188657faaa74da67d9f8594c87d44b3",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "cd7c078b546e8448325cf660e2c4348fb1ba0499c4cfc93577deee65c8243c8f",
+   "f3cad6683709df5890ab7362daa9780906efa11f67d21b8027debed8c493fbbf",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "3ef06611a2ee0c70f8df6f2b9f9d254490d5fd71c6955b6cd9e0b0b6f8d77b6c",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "1c84acacae3008e1966914ced7da8b219a175ddc5a64ec81de9d18b8a9b99d55",
+  "output": {
+   "rejected": "wasi:deadlock"
+  }
  }
 ]

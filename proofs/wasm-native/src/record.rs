@@ -794,7 +794,7 @@ impl WordIPVerifierChannel<B128> for Channel {
         assert!(elems.len().is_power_of_two());
         let log = elems.len().ilog2();
         match *word {
-            Index::Known(w) => elems[w.0 as usize & (elems.len() - 1)],
+            Index::Known(w) => elems[usize::try_from(w.0 & (elems.len() as u64 - 1)).expect("a place in it")],
             Index::Of { cell, from, bits } => look(elems, bits_of(cell, from, log.min(bits))),
         }
     }

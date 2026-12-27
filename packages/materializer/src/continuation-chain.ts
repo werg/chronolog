@@ -1,4 +1,4 @@
-import { equalBytes, utf8 } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef, computeCasHash, contentResourceHashes, parseCasRef,
@@ -6,6 +6,7 @@ import {
 } from '@chronolog/records'
 import type { DeriveRequest } from './derive-bridge.js'
 import type { DerivationAnswer, DerivationTable } from './derivation-table.js'
+import { jobSlice, putJobEnd, putJobState, putSlicedJob, readJobState, type SlicedJob, type ToldSlice } from './job-slices.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import type { FuelMeter } from './wasm-sandbox.js'
 import {
@@ -403,6 +404,37 @@ export class ContinuationChain {
         frontier = next
       }
       signal?.throwIfAborted()
+      this.#frontier = frontier
+      return this.frontier
+    } finally { this.#busy = false }
+  }
+
+  /**
+   * Goes on by slices that were proved, without running anything (docs/WASM_NATIVE_JOBS.md). The definition's `fn` is the job's module, its input `job` what is asked of it (`putSlicedJob`), and its
+   * work for one step what a slice may use. A step's state is the checkpoint that the runtime has there, so it can go on from it. `holds` throws if a run by this name isn't proved. All slices or none.
+   */
+  async advanceFromSlices(job: SlicedJob, slices: readonly ToldSlice[], holds: (run: Uint8Array, index: number) => Promise<void>): Promise<ContinuationFrontier> {
+    if (slices.length < 1 || slices.length > MAX_CONTINUATION_STEPS_PER_CALL) invalid('BUDGET')
+    if (this.#busy) invalid('BUSY')
+    this.#busy = true
+    try {
+      const { fn, inputs, quantumWork } = this.definition, cas = this.#cas, asked = await putSlicedJob(cas, job)
+      if (fn !== job.module || !inputs.some(i => i.name === 'job' && i.ref === asked)) invalid('JOB_BINDING')
+      let frontier = this.#frontier, state = frontier.stateRef === asked ? null : await readJobState(cas, job, frontier.stateRef)
+      if ((state?.slices ?? 0) !== frontier.sequence || (state === null && frontier.stateRef !== asked)) invalid('JOB_STATE')
+      for (const [i, told] of slices.entries()) {
+        if (frontier.status !== 'runnable') invalid('NOT_RUNNABLE')
+        if (told.quantumFuel !== quantumWork) invalid('QUANTUM')
+        const { run, done, state: next } = jobSlice(job, state, told)
+        await holds(run.run, i)
+        const stateRef = next === null ? await putJobEnd(cas, asked, told, done) : await putJobState(cas, job, next, quantumWork)
+        const step: ContinuationStep = {
+          format: CONTINUATION_STEP_FORMAT, definition: this.definitionRef, predecessor: frontier.ref, sequence: done.slices, stateRef, status: next === null ? 'terminated' : 'runnable',
+          intentionsRef: null, derivationHash: bytesToHex(run.run), outputRef: stateRef, readsRef: asked,
+        }
+        frontier = Object.freeze({ ref: casRef(await cas.put(encoded(json(step)), links(json(step)), 'public')), sequence: step.sequence, stateRef, status: step.status })
+        state = next
+      }
       this.#frontier = frontier
       return this.frontier
     } finally { this.#busy = false }
