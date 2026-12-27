@@ -3,6 +3,9 @@
 //! A claim is about bits, and what is committed are elements of 128 bits, so a claim has to be switched from one to the other ("ring switching", [DP24](https://eprint.iacr.org/2024/504)). A
 //! verifier does that with 128 numbers and as many Frobenius maps of each, too much inside of another proof to do it for every claim. So claims come together before: a sumcheck over the seven
 //! coordinates within an element brings all claims to the same ones, and a second one, over the whole array, to the same place in it. That one claim is switched, and a third sumcheck leaves the point.
+//!
+//! The pinned columns lie in arrays of their own, one for each module that a run knows. What each has at that place is one claim as well, so they are added up with random factors before the switch, which there
+//! is once, however many arrays there are: it is half of what a small proof's check costs inside of another one. A factor goes to the side of the place, where the switch is linear over all of the field.
 
 use binius_alloc::{Allocator, VecLike};
 use binius_core::{ValueTable, Word};
@@ -507,43 +510,43 @@ where
         channel.send_public_claim(*together * own(&place, i).1);
     }
 
-    let factors: Vec<_> = (0..arrays.len())
-        .map(|i| {
+    let by = after_one(pinned.iter().map(|_| channel.sample()));
+    let factors: Vec<_> = (by.iter().enumerate())
+        .map(|(i, by)| {
             let place = own(&place, i).0;
             let (lo, hi) = place.split_at(place.len().min(LOW));
             (
                 eq_ind_partial_eval::<B128>(lo),
-                eq_ind_partial_eval::<B128>(hi),
+                scaled_eq_ind_partial_eval::<B128>(hi, *by),
             )
         })
         .collect();
-    let mut all_sums = vec![];
+    let mut sums = vec![B128::ZERO; 1 << LOW];
     for (array, factors) in arrays.iter().zip(&factors) {
-        let sums = time("array bits", || fold_bits::<P>(of_array(*array), &[factors]).remove(0));
-        channel.send_many(&sums);
-        all_sums.push(sums);
+        let own = time("array bits", || fold_bits::<P>(of_array(*array), &[factors]).remove(0));
+        sums.iter_mut().zip(own).for_each(|(sum, own)| *sum += own);
     }
+    channel.send_many(&sums);
     let switch = eq_ind_partial_eval::<B128>(&channel.sample_many(LOW));
-    let by = after_one(pinned.iter().map(|_| channel.sample()));
-    let products = arrays.iter().zip(&factors).zip(all_sums).enumerate();
-    let products = products.map(|(i, ((array, (lo, hi)), sums))| {
-        let turned = TensorAlgebra::<B1, B128>::new(sums).transpose().elems;
-        let target = (turned.iter().zip(switch.as_ref()))
-            .map(|(a, b)| *a * *b)
-            .sum();
+    let products = arrays.iter().zip(&factors).enumerate();
+    let mut products = products.map(|(i, (array, (lo, hi)))| {
         let len = 1 << array.log_len();
         let weights = time("switch", || rs_eq_ind_from_factors::<A, P>(alloc, len, lo, hi, &switch));
+        let both = [time("array copy", || FieldBuffer::from_view_in(alloc, *array)), weights];
         Product {
-            both: [time("array copy", || FieldBuffer::from_view_in(alloc, *array)), weights],
+            // The tables have what the others leave of it
+            target: if i == 0 { B128::ZERO } else { inner(&both) },
+            both,
             size: sizes[i],
-            target,
-            by: by[i],
+            by: B128::ONE,
         }
-    });
-    let products = products.collect();
+    }).collect::<Vec<_>>();
+    let turned = TensorAlgebra::<B1, B128>::new(sums).transpose().elems;
+    let all: B128 = turned.iter().zip(switch.as_ref()).map(|(a, b)| *a * *b).sum();
+    products[0].target = all - products[1..].iter().map(|p| p.target).sum::<B128>();
     let (mut point, left) = time("second sumcheck", || product_sumcheck(products, log_rows, channel, alloc));
     let weights: Vec<B128> = (left.iter().enumerate())
-        .map(|(i, [_, weight])| *weight * own(&point, i).1 * by[i])
+        .map(|(i, [_, weight])| *weight * own(&point, i).1)
         .collect();
     let rows = point.split_off(LOG_LANES);
     let (lanes, mask) = time("lanes at a point", || committed.at(&rows));
@@ -581,7 +584,7 @@ pub struct Known<E> {
     place: Vec<E>,
     together: Vec<E>,
     switch: Vec<E>,
-    /// The factor of each array after the switch.
+    /// The factor of each array before the switch.
     by: Vec<E>,
     lanes: Vec<E>,
     weights: Vec<E>,
@@ -638,8 +641,11 @@ impl<E: FieldOps<Scalar = B128>> Known<E> {
             let (place, none) = of(i, &self.place);
             channel.assert_zero(together * none - self.together[i].clone())?;
             let (at, none) = of(i, &at);
-            let weight = ring_switch::eval_rs_eq(1 << place.len(), &place, &at, &switch);
-            channel.assert_zero(weight * none * self.by[i].clone() - self.weights[i].clone())?;
+            // One coordinate more than the array has: a claim's other coordinates are zero in the array, and count as their distance from 1
+            let len = 1 << place.len();
+            let place = [place, vec![E::one() - self.by[i].clone()]].concat();
+            let weight = ring_switch::eval_rs_eq(len, &place, &at, &switch);
+            channel.assert_zero(weight * none - self.weights[i].clone())?;
         }
         Ok(())
     }
@@ -723,18 +729,13 @@ where
     }
     channel.assert_zero(sum)?;
 
-    let mut turned = vec![];
-    for here in here {
-        let sums = channel.recv_many(1 << LOW)?;
-        channel.assert_zero(here - evaluate_inplace_scalars(sums.clone(), &point))?;
-        turned.push(TensorAlgebra::<B1, C::Elem>::new(sums).transpose().elems);
-    }
-    let switch = channel.sample_many(LOW);
     let by = after_one(pin_sizes.iter().map(|_| channel.sample()));
-    let turned = turned
-        .into_iter()
-        .map(|t| evaluate_inplace_scalars(t, &switch));
-    let sum = turned.zip(&by).map(|(t, by)| by.clone() * t).sum();
+    let here = here.into_iter().zip(&by).map(|(here, by)| here * by.clone()).sum::<C::Elem>();
+    let sums = channel.recv_many(1 << LOW)?;
+    channel.assert_zero(here - evaluate_inplace_scalars(sums.clone(), &point))?;
+    let turned = TensorAlgebra::<B1, C::Elem>::new(sums).transpose().elems;
+    let switch = channel.sample_many(LOW);
+    let sum = evaluate_inplace_scalars(turned, &switch);
     let (mut point, mut sum) = product_rounds(shape.log_len(), sum, channel)?;
     let rows = point.split_off(LOG_LANES);
     let lanes = channel.recv_many(LANES)?;

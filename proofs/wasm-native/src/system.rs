@@ -108,11 +108,10 @@ impl Soundness {
         }
     }
 
-    /// Before a system is made: by the code of the tables, which is the longest.
+    /// Before a system is made: by the code of the tables, which is the longest. No array of pinned columns has more rows ([`Shape::new`]), however many there are.
     pub fn before(chips: &[(Chip, usize)], shards: usize, log_inverse_rate: usize) -> Self {
         let of: Vec<_> = chips.iter().map(|(c, n)| (c, *n)).collect();
-        let wide = shape(chips, &vec![0; chips.len()], log_inverse_rate);
-        Self::of(&of, shards, log_inverse_rate, wide.log_domain())
+        Self::of(&of, shards, log_inverse_rate, committed(chips, log_inverse_rate).log_domain())
     }
 }
 
@@ -182,10 +181,14 @@ fn shape(chips: &[(Chip, usize)], arrays: &[usize], log_inverse_rate: usize) -> 
     Shape::new(lens.collect(), (0..n.unwrap_or(0)).map(of).collect(), log_inverse_rate)
 }
 
-/// How many words the tables of these chips commit to, as a power of two, whatever is pinned.
-pub fn log_committed(chips: &[(Chip, usize)], log_inverse_rate: usize) -> usize {
+/// The form of what the tables of these chips commit to, whatever is pinned: pinned columns lie in arrays of their own, none of which is longer.
+fn committed(chips: &[(Chip, usize)], log_inverse_rate: usize) -> Shape {
     let lens = chips.iter().map(|(c, n)| c.n_committed() << (n - 1));
-    Shape::new(lens.collect(), vec![], log_inverse_rate).log_len() + 1
+    Shape::new(lens.collect(), vec![], log_inverse_rate)
+}
+/// How many words that is, as a power of two.
+pub fn log_committed(chips: &[(Chip, usize)], log_inverse_rate: usize) -> usize {
+    committed(chips, log_inverse_rate).log_len() + 1
 }
 
 /// Chips with the number of rows of each, as a power of two. A clone shares everything but the roots, so there can be one for each choice of modules ([`System::with_roots`]).
