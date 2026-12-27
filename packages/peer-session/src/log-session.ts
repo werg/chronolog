@@ -2988,14 +2988,16 @@ export class LogSession {
   /** Domains whose state a checkpoint is bringing, until it is here or was refused (`arrived`). */
   readonly #arriving = new Map<string, { readonly done: Promise<void>; readonly end: () => void }>()
 
-  /** A checkpoint is bringing `domains`, until the answer is called. */
+  /** A checkpoint is bringing `domains`: each until it is here (`catchUpFromBoot`), and all until the answer is called. */
   #bringing(domains: readonly string[]): () => void {
-    if (domains.length === 0) return () => undefined
-    let resolve!: () => void
-    const done = new Promise<void>(ok => { resolve = ok })
-    const coming = { done, end: () => { for (const domain of domains) if (this.#arriving.get(domain) === coming) this.#arriving.delete(domain); resolve() } }
-    for (const domain of domains) this.#arriving.set(domain, coming)
-    return coming.end
+    const ends = domains.map(domain => {
+      let resolve!: () => void
+      const done = new Promise<void>(ok => { resolve = ok })
+      const coming = { done, end: () => { if (this.#arriving.get(domain) === coming) this.#arriving.delete(domain); resolve() } }
+      this.#arriving.set(domain, coming)
+      return coming.end
+    })
+    return () => { for (const end of ends) end() }
   }
 
   /**
@@ -6257,6 +6259,8 @@ export class LogSession {
         if (!page && response.cursors?.[domain] !== undefined && !this.#at.cursors.has(domain)) {
           await this.#takeBootDelta(domain, response, response.bestCheckpoints[domain] ?? null)
         }
+        // It holds all that the answer said of the domain. What the pull finds is news, as for any device
+        if (this.#at.cursors.has(domain)) this.#arriving.get(domain)?.end()
       } finally { this.holdForCheckpoint(domain, false) }
       await this.#pullDomain(domain, page)
     })

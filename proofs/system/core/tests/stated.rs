@@ -158,3 +158,14 @@ fn a_slice_is_shown_as_one() {
         assert_eq!(shown(&no), None);
     }
 }
+
+#[test]
+fn an_environment_is_shown_as_it_was_stated() {
+    use chronolog_run_statement::environment;
+    let shown = |bytes: &[u8]| chronolog_wasi_proof_core::view::view(Field::Environment, bytes).map(|v| v.canonical_string());
+    assert_eq!(shown(&environment(7, "ab", &[]).unwrap()).unwrap(), r#"{"id":"ab","timeMs":7,"variables":{}}"#);
+    assert_eq!(shown(&environment(7, "ab", &[("PWD", "/mnt"), ("A", "b=c")]).unwrap()).unwrap(), r#"{"id":"ab","timeMs":7,"variables":{"A":"b=c","PWD":"/mnt"}}"#);
+    // No id, and a variable without a value
+    assert_eq!(shown(&7u64.to_le_bytes()), None);
+    assert_eq!(shown(b"\x07\0\0\0\0\0\0\0ab\0PWD\0"), None);
+}
