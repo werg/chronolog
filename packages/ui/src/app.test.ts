@@ -268,7 +268,7 @@ describe('an app in a Worker of its own, as a browser runs it', () => {
     vi.stubGlobal('Worker', TextWorker)
     let ready = () => {}
     const slow = new Promise<void>(resolve => { ready = resolve }), world = { known: async () => { await slow; return known() }, concerns: () => true, send: async () => null, close() {} }
-    const served = await provedApp(bundled(lean, 'throw new Error("broken")'), () => world)({ app: { onChange: () => () => {} } as unknown as LogApplicationSession }), told: Shown[] = []
+    const served = await provedApp(bundled(lean, 'throw new Error("broken")'), () => world)({ app: { onChange: () => () => {}, onStatus: () => () => {}, session: { authority: null } } as unknown as LogApplicationSession }), told: Shown[] = []
     closing.push(() => { served.close() })
     served.subscribe(m => told.push(m as Shown))
     const opened = served.methods['app.open']('tab')

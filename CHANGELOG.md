@@ -8,6 +8,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **New package `@chronolog/ui`: apps written and proved in Lean** ([PROVABLE_APPS.md](docs/PROVABLE_APPS.md)), with Material UI and Radix UI. The owner of a log says in words what each command means, and a Guard beside the key sends only what
+  stood where somebody acted. A log or a device takes an app only if two kernels take its proof. It comes from the ledger's repository, without what is about money there. `chronolog-ui` tries, proves and releases an app.
+  - An app over one ledger is also one over any number of them, in one log or in several (`App.many`, `several`). What was proved of it holds for each.
+  - A text that came without a key right after a click (dictation, an emoji, some keyboards) was counted to that click, and so not sent if the click had sent something. It is a press of its own now.
+  - What somebody does on a screen that is long out of date is answered with "Please look again" where it sends something, and just works where it doesn't. Both were dropped without a word.
+  - An app is drawn again when it changes who takes part in the log, or what they may do. Before, it waited for some topic to change.
+  - `safeLit` shows in a proof that a text of the source is safe to read, in no time. A trial that can't start says why.
+- `@chronolog/peer-session/canonical` exports `compileWasm`, `compileWasmSync` and `instantiateWasm`.
 - **`app.privateStep` makes a step of a private topic and its proof** ([PRIVATE_STATE.md](docs/PRIVATE_STATE.md#the-owners-side)), without a command line. The device runs the program, and what it says goes into the log at once (`shown`). The Wasm-native proof is made meanwhile, on the session's run
   lane if it has one, and follows (`proven`). Nothing waits for it. The prover is WebAssembly and is loaded with the first proof. `proveWasmNative` and `WasiRunLane.prove` make a proof of any run that has one.
 - **Breaking: `zk verify` checks Wasm-native proofs only**, and no receipts of RISC Zero or SP1. `--portable`, `--vk`, `--step-vk`, `--compiler-vk` and `--aggregator-vk` are gone. `--trust` names a hidden program's commitment. A program asks with the new call `chronolog_proc.zk_verify_module`.

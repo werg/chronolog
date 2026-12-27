@@ -43,6 +43,10 @@ A `HistoryLaw` speaks of all that an app sends, links to and shows pictures of, 
 | `noDisputedOutbound` | Nothing goes out while the log is in dispute |
 | `conjoin` | Several laws at once |
 
+**Apps made of apps keep what was proved of them.** `App.together` puts an app over a ledger, one over a topic and the owner's acts on one page. `App.many` makes of an app over one ledger the same over any number (`Signed.many`),
+which needn't be known when it is written: each command stands under the name of the one that it is for, and is signed for that one alone. What goes out for a part is just what that app would send by itself
+(`App.Part.run`), so every theorem about what it sends holds there without being proved anew.
+
 No axioms count but Lean's three (`propext`, `Classical.choice`, `Quot.sound`).
 
 ## 4. Letting an app in

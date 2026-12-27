@@ -42,10 +42,61 @@ example : (means twins "ann" (.remove "a" "Old draft")).map (fun s => (s.kind, s
 /-- A name that joins letters or emoji is fine, and nothing that nobody would see. -/
 example : [safeText "👩\u200d💻 “ship it”", safeText "Old\u200d draft", safeText "\u202etfard dlO", safeText "two\nlines", safeLines "two\nlines"] = [true, false, false, false, true] := by decide
 
+example : (safeText "👩\u200d💻 “ship it”" && safeLines "two\nlines") = true := by simp only [safeText, safeLines, safeLit, Bool.and_self]
+set_option linter.unusedSimpArgs false in
+example : safeText "two\nlines" = false := by
+  fail_if_success (simp only [safeText, safeLit]; done)
+  decide
+
 /-- Even an app that tries to send a disallowed command (removing Bob's card) is stopped by the Guard's `means` check. -/
 example : rules.means known.state "bob" (.remove "a" "Write the plan") = none := by decide
 
+/-! One app over several of a kind: the smallest program elsewhere, which takes numbers, and an app that gives it one. -/
+def till : Signed where
+  State := Nat
+  Command := Nat
+  means has _ n := if n ≤ has then some { title := "Give " ++ n.repr } else none
+  bytes has n once := some (⟨#[has.toUInt8, n.toUInt8]⟩ ++ once)
+def giving : App till where
+  Model := Nat
+  Happens := Unit
+  start := 0
+  next _ m _ := m + 1
+  view _ _ := .el "Button" {} [.sendHere "onClick" .action (3 : Nat) (some ())] .nothing
+def shops : List (At Nat) := [⟨"Club", "ann", 5⟩, ⟨"Shop", "ann", 2⟩]
+def says (all : List (At Nat)) (name : String) (n : Nat) : Option Sentence := till.many.means all "" (⟨name, n⟩ : To Nat)
+/-- It says which one it is for, and the bytes come of that one. -/
+example : (says shops "Club" 3).map (·.title) = some "Club: Give 3" := by decide
+example : (till.many.bytes shops (⟨"Club", (3 : Nat)⟩ : To Nat) .empty).map (·.data) = some #[5, 3] := by decide
+/-- What one of them can't do, nothing goes out for, though another could. The same if two have one name, if there is none, or if a name could be taken for words. -/
+example : [says shops "Shop" 3, says (shops ++ shops) "Club" 3, says shops "Bank" 3, says [⟨"Club: Give 1, or", "ann", 5⟩] "Club: Give 1, or" 3].map Option.isNone = [true, true, true, true] := by decide
+/-- A command of a form has more to it than a button says, so it stands on a sheet under the name. -/
+example : (Sentence.on "Club" { kind := .form, title := "Offer", fields := [⟨"What", "a"⟩] }).sheet = ["Club: Offer", "What", "a", "Club: Offer"] := by decide
+/-- What is kept for one of them is that one's alone. -/
+def pressed : List (To Nat) := giving.many.next ⟨shops, ""⟩ giving.many.start (⟨"Club", ()⟩ : To Unit)
+example : [To.of 0 pressed "Club", To.of 0 pressed "Shop"] = [1, 0] := by decide
+theorem till_plain : till.Plain := by
+  intro s me c w h
+  simp only [till] at h; split at h <;> cases h
+  exact .inr ⟨rfl, rfl⟩
+/-- It can be pressed, and is for the one under whose name it stands. -/
+example : ∃ tr sent m, Guard.Run giving.many tr sent ⟨shops, ""⟩ m ∧ (sent.filterMap (App.manySent "Club")).length = 1 ∧ (sent.filterMap (App.manySent "Shop")).length = 0 := by
+  have start := Guard.Run.start (p := giving.many) ⟨shops, ""⟩
+  have did : (giving.many.view ⟨shops, ""⟩ giving.many.start).Did [] (.send .action (⟨"Club", (3 : Nat)⟩ : To Nat) (some (⟨"Club", ()⟩ : To Unit))) := by
+    refine .inl ⟨.inr ⟨.inl ⟨rfl, _, List.mem_cons_self, ?_⟩, .inl rfl⟩, .inl rfl⟩
+    exact ⟨rfl, rfl⟩
+  exact ⟨_, _, _, .didSend (read := .place ["Club: Give 3"]) (sentence := { title := "Club: Give 3" }) start did (by decide) (by decide), rfl, rfl⟩
+
 end Checks
+
+/-- info: 'Ui.App.many_part' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Ui.App.many_part
+/-- info: 'Ui.App.together_ledger' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Ui.App.together_ledger
+/-- info: 'Ui.App.Part.run' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Ui.App.Part.run
+/-- info: 'Ui.Signed.many_same_effect' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms Ui.Signed.many_same_effect
 
 /-- info: 'Board.keeps' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms Board.keeps

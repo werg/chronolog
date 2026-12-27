@@ -12,6 +12,15 @@ import { GuardWorkerController, type Did, type GuardFrame, type GuardStepResult 
 export type { Did, Known, Loaded, PendingSheet, Sign }
 export const same = sameData
 
+/**
+ * Tells of a change in a log: the topics that changed, or null if it is who takes part and what they may do. A session says that by its status (`onChange` is for topics), and its status says much else too.
+ */
+function onMoved(app: LogApplicationSession, tell: (topics: readonly string[] | null) => void): () => void {
+  let rules = app.session.authority?.version
+  const ends = [app.onChange(change => { tell(change.changedTopics) }), app.onStatus(() => { const now = app.session.authority?.version; if (now !== rules) { rules = now; tell(null) } })]
+  return () => { for (const end of ends) end() }
+}
+
 /** What somebody hears of a press that sent nothing. Null: they need not hear of it, since the same press sent something. */
 export const said = (why: Refusal): string | null => (
   why.reason === 'unread' ? `Nothing was sent, because this could not be read there, or is not part of it: ${why.unread.map(t => t || 'a control without a name').join(', ')}`
@@ -64,9 +73,12 @@ export interface PasskeyHere { readonly creator: string; readonly has: boolean }
 /** Where an app's state is and its commands go. What it says is what the app goes by, so this is trusted. */
 export interface World {
   /** If a passkey signs. `use`: with its public key, as the approval window gave it. */
-  readonly passkey?: PasskeyHere & { use(publicKey: Uint8Array): Promise<void> }
+  readonly passkey?: PasskeyHere & { use(publicKey: Uint8Array): Promise<void> } | undefined
   known(): Promise<Known | null>
+  /** Whether it is another when these topics have changed. It is read again anyway when it changes who takes part in the log, or what they may do. */
   concerns(topics: readonly string[]): boolean
+  /** If something of it lies outside this page's log: `changed` is called when that is another. Gives how to end that. */
+  readonly watch?: ((changed: () => void) => () => void) | undefined
   send(id: string, command: Data, sign: Sign, ask: Ask): Promise<string | null>
   close(): void
 }
@@ -95,17 +107,62 @@ export function together<C extends WorkerContext>(ledger: MakeWorld<C>, topic: M
   return async (context, later) => {
     const worlds = { ledger: await ledger(context, later), topic: await topic(context, later), log: await log(context, later) }, all = Object.values(worlds)
     return {
-      ...worlds.ledger.passkey && { passkey: worlds.ledger.passkey },
+      get passkey() { return worlds.ledger.passkey },
       async known() {
         const [ledger, topic, log] = await Promise.all(all.map(w => w.known()))
         return ledger && topic && log ? { me: topic.me, state: { ledger: ledger.state, topic: topic.state, log: log.state } } : null
       },
       concerns: topics => all.some(w => w.concerns(topics)),
+      watch(changed) { const ends = all.map(w => w.watch?.(changed)); return () => { for (const end of ends) end?.() } },
       async send(id, command, sign, ask) {
         const [to, it] = command as readonly [keyof typeof worlds, Data]
         return await worlds[to].send(id, it, sign, ask)
       },
       close() { for (const w of all) w.close() },
+    }
+  }
+}
+
+/** One of several of a kind, such as a ledger in another log. `name`: what the page calls it, without a colon, and no two the same. */
+export interface One<C extends WorkerContext = WorkerContext> { readonly name: string; readonly context: C; readonly world: MakeWorld<C> }
+/**
+ * For an app over any number of a kind (`Signed.many`): a command goes to the one that it names, and what that one has says what it means.
+ * `those` is asked each time, so there can be more of them, or fewer, while the page is open. One that can't be read now isn't shown, and nothing goes there.
+ */
+export function several<C extends WorkerContext>(those: (context: C) => Promise<readonly One<C>[]>): MakeWorld<C> {
+  return async (context, later) => {
+    const open = new Map<string, { readonly of: One<C>; readonly world: World; readonly end: () => void }>(), watching = new Set<() => void>(), changed = () => { for (const tell of watching) tell() }
+    let last: Promise<readonly string[]> = Promise.resolve([])
+    const drop = (name: string): void => { const it = open.get(name); open.delete(name); it?.end(); it?.world.close() }
+    /** One after the other, so that nothing is opened twice. */
+    const look = async (): Promise<readonly string[]> => {
+      const now = await those(context), names = new Set(now.map(it => it.name))
+      if (names.size !== now.length || [...names].some(name => name.includes(':'))) throw new Error('What a page calls each of them has to be without a colon, and no two the same')
+      for (const [name, { of }] of open) if (!now.some(it => it.name === name && it.context === of.context)) drop(name)
+      for (const of of now) {
+        if (open.has(of.name)) continue
+        const world = await of.world(of.context, later), { app } = of.context
+        const ends = [app === context.app ? null : onMoved(app, topics => { if (topics === null || world.concerns(topics)) changed() }), world.watch?.(changed)]
+        open.set(of.name, { of, world, end: () => { for (const end of ends) end?.() } })
+      }
+      return [...names]
+    }
+    const lacks = (): World['passkey'] => { const all = [...open.values()].flatMap(it => it.world.passkey ?? []); return all.find(it => !it.has) ?? all[0] }
+    await (last = look())
+    return {
+      get passkey() { return lacks() },
+      async known() {
+        const names = await (last = last.then(look, look))
+        const all = await Promise.all(names.map(async name => { const it = await open.get(name)?.world.known().catch(() => null); return it ? [{ name, me: it.me, state: it.state }] : [] }))
+        return { me: '', state: all.flat() }
+      },
+      concerns: topics => [...open.values()].some(it => it.of.context.app === context.app && it.world.concerns(topics)),
+      watch(tell) { watching.add(tell); return () => { watching.delete(tell) } },
+      async send(id, command, sign, ask) {
+        const { name, it } = command as { readonly name: string; readonly it: Data }, to = open.get(name)
+        return to ? await to.world.send(id, it, sign, ask) : `${name} isn\u2019t there any more`
+      },
+      close() { for (const name of [...open.keys()]) drop(name); watching.clear() },
     }
   }
 }
@@ -227,9 +284,11 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       await heard(operationId, why)
     }
     const world = await makeWorld(context, heard)
-    const stop = app.onChange(change => {
-      if (waiting.size > 0 || (source.topic !== undefined && change.changedTopics.includes(source.topic))) look().catch(() => {})
-      if (tabs.size > 0 && world.concerns(change.changedTopics)) refresh().catch(() => {})
+    const elsewhere = world.watch?.(() => { if (tabs.size > 0) refresh().catch(() => {}) })
+    const stop = onMoved(app, topics => {
+      if (waiting.size > 0 || (source.topic !== undefined && topics?.includes(source.topic))) look().catch(() => {})
+      // What somebody may do can be in any world, so each is asked again
+      if (tabs.size > 0 && (topics === null || world.concerns(topics))) refresh().catch(() => {})
     })
     await look()
     const open = (id: string): Tab => {
@@ -299,7 +358,7 @@ export function provedApp<C extends WorkerContext>(source: Source, makeWorld: Ma
       methods: { 'app.open': methods.open, 'app.did': methods.did, 'app.confirm': methods.confirm, 'app.cancel': methods.cancel, 'app.propose': methods.propose, 'app.answer': methods.answer, 'app.passkey': methods.passkey, 'app.usePasskey': methods.usePasskey, 'app.picture': picture, 'app.close': methods.close, 'app.others': methods.others, 'app.choose': methods.choose, 'app.ask': methods.ask },
       access: { 'app.open': 'read', 'app.did': 'write', 'app.confirm': 'write', 'app.cancel': 'write', 'app.propose': 'write', 'app.answer': 'write', 'app.passkey': 'read', 'app.usePasskey': 'write', 'app.picture': 'read', 'app.close': 'read', 'app.others': 'read', 'app.choose': 'read', 'app.ask': 'read' } as const,
       subscribe(tell: (shown: unknown) => void) { hear.add(tell); return () => { hear.delete(tell) } },
-      close() { over = true; stop(); world.close(); for (const id of [...tabs.keys()]) dropTab(id) },
+      close() { over = true; stop(); elsewhere?.(); world.close(); for (const id of [...tabs.keys()]) dropTab(id) },
     }
   }
 }

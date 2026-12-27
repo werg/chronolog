@@ -72,7 +72,8 @@ export async function buildTry(asked: TryAsked): Promise<Readonly<Record<string,
     "import * as lean from 'made:device'", "import code from 'made:code'", `import quickJs from ${JSON.stringify(quickJs)}`, `import { overTopic, tryApp } from ${JSON.stringify(part('try'))}`,
     ...over ? [`import { over } from ${JSON.stringify(over.module)}`, ...more.map((file, i) => `import f${i} from ${JSON.stringify(`made:${file}`)}`)] : ["import reducer from 'made:reducer'"],
     ...checked.map(file => `import ${file} from 'made:${file}'`),
-    `await tryApp({ lean, code }, ${over ? `over({ ${more.map((file, i) => `${JSON.stringify(file)}: f${i}`).join(', ')} }, ${name})` : "overTopic('app', reducer)"}, { module: ${name}${given ? `, release: { ${checked.join(', ')} }` : ''} }, quickJs)`,
+    // A Worker that fails while it starts tells its tab nothing by itself
+    `await tryApp({ lean, code }, ${over ? `over({ ${more.map((file, i) => `${JSON.stringify(file)}: f${i}`).join(', ')} }, ${name})` : "overTopic('app', reducer)"}, { module: ${name}${given ? `, release: { ${checked.join(', ')} }` : ''} }, quickJs).catch(error => { self.postMessage(String(error?.stack ?? error)); throw error })`,
   ].join('\n')
   const [worker, page] = await Promise.all([
     bundle(code, { ...(given ? { ...given, ...await checkers() } : {}), ...over?.files, device: made.device, code: `export default ${JSON.stringify(made.device)}`, reducer: `export default ${JSON.stringify(made.reducer)}` }),

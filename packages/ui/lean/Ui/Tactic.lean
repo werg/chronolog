@@ -1,4 +1,5 @@
 import Ui.Core
+import Ui.Read
 
 /-! # To prove something of a screen -/
 
@@ -19,5 +20,18 @@ syntax "shown" "[" ident,* "]" : tactic
 macro_rules
   | `(tactic| shown []) => `(tactic| simp [ui])
   | `(tactic| shown [$ds,*]) => `(tactic| simp [ui, $[$ds:ident],*])
+
+/-- A text that stands in the source is safe if its letters are. -/
+theorem safe_ofList {lines : Bool} (cs : List Char) (h : (cs.zip (' ' :: cs)).all (safeAfter lines) = true) : safe lines (String.ofList cs) = true := by
+  rw [safe, String.toList_ofList, h]
+
+open Lean Meta in
+/-- `safeText`, `safeLines` and `safe` of a text in the source, if it is safe. `decide` shows the same, but takes the text apart byte by byte (`String.toList`), which can keep Lean busy for longer than all the rest of an app. -/
+simproc safeLit (safe _ _) := fun e => do
+  let_expr safe lines s := e | return .continue
+  let some lit := (match ← whnfR s with | .lit (.strVal x) => some x | _ => none) | return .continue
+  let some l := (match ← whnfR lines with | .const ``true _ => some true | .const ``false _ => some false | _ => none) | return .continue
+  if !Ui.safe l lit then return .continue
+  return .done { expr := mkConst ``true, proof? := mkApp3 (mkConst ``safe_ofList) (toExpr l) (toExpr lit.toList) (← mkEqRefl (mkConst ``true)) }
 
 end Ui

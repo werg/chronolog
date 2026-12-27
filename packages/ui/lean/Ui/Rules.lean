@@ -390,11 +390,12 @@ def App.together {t : Together} (l : App (t.ledger : World)) (p : App (t.topic :
     | .topic => .named "topic" ((p.view ⟨k.state.topic, k.me⟩ m.topic).map .topic .topic)
     | .log => .named "log" ((a.view ⟨k.state.log, k.me⟩ m.log).map .log .log))
 
-private theorem did_all {words : List String} {out : Outcome E C} : ∀ {vs : List (View E C)}, (View.all vs).Did words out → ∃ v ∈ vs, v.Did words out
+/-- Whatever somebody does on several of them, they do on one. -/
+theorem View.did_all {words : List String} {out : Outcome E C} : ∀ {vs : List (View E C)}, (View.all vs).Did words out → ∃ v ∈ vs, v.Did words out
   | v :: vs, h => by
     rcases h with ⟨h, _⟩ | ⟨h, _⟩
     · exact ⟨v, List.mem_cons_self, h⟩
-    · obtain ⟨u, hu, d⟩ := did_all (vs := vs) h; exact ⟨u, List.mem_cons_of_mem _ hu, d⟩
+    · obtain ⟨u, hu, d⟩ := View.did_all (vs := vs) h; exact ⟨u, List.mem_cons_of_mem _ hu, d⟩
 /-- **Each command comes of its own part, and only while that can be seen.** So what is proved of the screen of a part holds for the whole. -/
 theorem App.together_did {t : Together} {l : App (t.ledger : World)} {p : App (t.topic : World)} {a : App (t.log : World)} {shows}
     {k : Known (t : World)} {m : (App.together l p a shows).Model} {words : List String} {kind : PlaceKind} {c : (t : World).Command} {after}
@@ -402,7 +403,7 @@ theorem App.together_did {t : Together} {l : App (t.ledger : World)} {p : App (t
       | .ledger c => .ledger ∈ shows k m ∧ ∃ after, (l.view ⟨k.state.ledger, k.me⟩ m.ledger).Did words (.send kind c after)
       | .topic c => .topic ∈ shows k m ∧ ∃ after, (p.view ⟨k.state.topic, k.me⟩ m.topic).Did words (.send kind c after)
       | .log c => .log ∈ shows k m ∧ ∃ after, (a.view ⟨k.state.log, k.me⟩ m.log).Did words (.send kind c after) := by
-  obtain ⟨_, hv, did⟩ := did_all did
+  obtain ⟨_, hv, did⟩ := View.did_all did
   obtain ⟨x, hx, rfl⟩ := List.mem_map.mp hv
   cases x
   · obtain ⟨was, d, e⟩ := View.map_did (v := l.view ⟨k.state.ledger, k.me⟩ m.ledger) did

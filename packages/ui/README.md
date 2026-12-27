@@ -62,7 +62,18 @@ theorem keeps : app.KeepsHistory promise := (Owner.under_silent Board.silent).ke
 ```
 
 Only an administrator sees them. `Owner.under_did` says that nothing of that part writes to the topic. For `Together`, `App.together` makes one app of three, and what is proved of each holds for the whole
-(`App.together_did`, `App.Quiet.together`).
+(`App.together_did`, `App.together_ledger`, `App.Quiet.together`).
+
+An app over a `Signed` is also one over any number of them, such as all ledgers that somebody has. The page names them, and `several` (`@chronolog/ui/device`) says where each is:
+
+```lean
+def rules : Signed := Pay.rules.many
+theorem same_effect : rules.SameEffect := Signed.many_same_effect plain Pay.same_effect
+def app : App rules := Pay.app.many
+theorem keeps : app.KeepsHistory (quiet rules) := (App.Quiet.many Pay.silent).keeps
+```
+
+`plain` says that all commands stand on a button or on a sheet, since the name of the one that a command is for has to be read with it. By `App.many_part`, what is proved of all that `Pay` sends holds for each of them.
 
 State and commands are plain data: structures, inductive types, lists, options, numbers, texts and bytes, without functions or proofs in them.
 

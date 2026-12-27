@@ -57,11 +57,11 @@ export class Approvals {
     go().catch((error: unknown) => { if (blocked(error)) later(); else answer(null, reason(error)) })
   }
 
-  /** Before the app can show anything: whose it is. The key is public, and this device keeps it. */
-  async passkey(): Promise<void> {
+  /** Before the app can show anything: whose it is. The key is public, and this device keeps it. An app over several logs has a key in each: one after the other. `last`: the one before. */
+  async passkey(last: string | null = null): Promise<void> {
     const here = await this.#call('app.passkey', [this.#tab]) as PasskeyHere | null
-    if (!here || here.has) return
-    const use = (key: Uint8Array) => this.#call('app.usePasskey', [this.#tab, key])
+    if (!here || here.has || here.creator === last) return
+    const use = async (key: Uint8Array) => { await this.#call('app.usePasskey', [this.#tab, key]); await this.passkey(here.creator) }
     let kept: string | null
     try { kept = localStorage.getItem(KEPT + here.creator) } catch { kept = null }
     if (kept !== null) {

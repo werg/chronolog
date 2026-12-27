@@ -9,7 +9,8 @@ import { serveView, type PortLike } from './app-side.js'
 import { GuardWorkerController, type Did, type GuardFrame, type GuardStepResult } from './workers.js'
 
 export type Places = ReadonlyMap<string, Node>
-export type Which = (node: Node, texts: readonly string[]) => boolean
+/** `at`: where it is. The names that the app gave to what is around it are in that (`View.named`). */
+export type Which = (node: Node, texts: readonly string[], at: string) => boolean
 
 const under = (xs: readonly Inside[]): string[] => xs.flatMap(x => (typeof x === 'string' ? [x] : 'slot' in x ? under(x.inside) : []))
 /** What can be read on an element. The renderer puts the owner's words on what sends. */
@@ -21,7 +22,7 @@ export function textsOf(places: Places, at: string): string[] {
   return [...node.is.says.map(([, text]) => text), ...lies(node.inside)].filter(text => text !== '')
 }
 export function find(places: Places, el: string, which: Which = () => true): string {
-  const at = [...places].find(([p, n]) => n.el === el && which(n, textsOf(places, p)))?.[0]
+  const at = [...places].find(([p, n]) => n.el === el && which(n, textsOf(places, p), p))?.[0]
   if (at === undefined) throw new Error(`There is no such ${el} among ${[...new Set([...places.values()].map(n => n.el))].join(', ')}`)
   return at
 }
