@@ -87,8 +87,8 @@ pub extern "C" fn name_of(of: usize, size: usize) -> i32 {
     })
 }
 #[no_mangle]
-pub extern "C" fn writable(of: usize, size: usize) -> i32 {
-    view(of).writable(text(size)) as i32
+pub extern "C" fn rows(of: usize) -> usize {
+    view(of).rows()
 }
 /// 1: something is mounted there. 2: and below it.
 #[no_mangle]

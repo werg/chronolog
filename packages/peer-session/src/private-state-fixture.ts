@@ -15,6 +15,7 @@ import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../../mate
 import { type OpenFields, runWasiProcessForProof, showWasiProcessRun } from '../../materializer/src/wasi-process-proof.js'
 import { privateStateRun } from './private-state.js'
 import { readableRun } from './run-axioms.js'
+import { asSlice } from './slice-stand-in.js'
 import { KEPT_CODE_REF, PRIVATE_BALANCE_REF, PRIVATE_HISTORY_REF, PRIVATE_NOTES_REF, RUN_AXIOMS_REF } from './sealed-programs.generated.js'
 import { standInReceipt } from './sealed-stand-in.js'
 
@@ -61,14 +62,15 @@ export async function topicOf(name: 'kept-code' | 'private-balance' | 'private-h
     return res.value
   }
   /** Runs the program sealed and gives its proof but for the receipt, or why it refused. */
-  const prove = async (stdin: Uint8Array, { author = ANN, says, at = topic, opens, args, module, rules }: { /** Says that the run went by these. */ rules?: string; author?: string; says?: JsonValue; at?: string; opens?: readonly RunField[]; args?: readonly string[]; module?: string } = {}) => {
+  const prove = async (stdin: Uint8Array, { author = ANN, says, at = topic, opens, args, module, rules, slice }: { /** Its outcome, if it is to be a slice of a job and no whole run. */ slice?: Uint8Array; /** Says that the run went by these. */ rules?: string; author?: string; says?: JsonValue; at?: string; opens?: readonly RunField[]; args?: readonly string[]; module?: string } = {}) => {
     const to = privateStateRun({ log: LOG, topic: at, author, ...(says === undefined ? {} : { says }) }), salt = new Uint8Array(32).fill(7 + seq)
     const made = await runWasiProcessForProof({
       cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: module ?? program, maxFuel: 100_000_000, maxMemoryBytes: 256 * 65536 },
       inputs: { args: [...args ?? to.args], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(stdin) }, context: {}, partition: 'public', salt, place: to.place,
     })
     const fields = { ...made.fields, ...(rules === undefined ? {} : { rules: utf8(rules) }) }, stated = stateRun(salt, fields)
-    const run = { ...made, fields, stated, journal: runJournal(stated.run, made.journal.subarray(32)) }
+    const whole = { ...made, fields, stated, journal: runJournal(stated.run, made.journal.subarray(32)) }
+    const run = slice === undefined ? whole : asSlice(whole, salt, slice)
     const { exitCode, stderr } = run.output as { exitCode: number; stderr: string }
     const sealed = showWasiProcessRun(run, opens ?? to.opens)
     return {

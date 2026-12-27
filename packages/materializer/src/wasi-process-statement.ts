@@ -1,4 +1,4 @@
-import { concatBytes, decodeUtf8, hexToBytes, PROCESS_RULES, RUN_ENDS, runArgs, runEnvironment, runFuel, runLimits, runOutcome, setOwn, utf8, type RunField } from '@chronolog/canonical'
+import { concatBytes, decodeUtf8, hexToBytes, PROCESS_RULES, readOutcome, runArgs, runEnvironment, runFuel, runLimits, runOutcome, setOwn, utf8, type RunField } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, parseCasRef, type ChronologProgramLimits } from '@chronolog/records'
 import type { WasiProcV3Descriptor, WasiProcV3Reads } from './wasi-proc-v3.js'
@@ -234,13 +234,17 @@ export function wasiProcessFuel(open: OpenFields): { readonly used: number; read
 }
 /** The runtime's output of a run whose answer is open, as the run itself returned it. */
 export function wasiProcessOutput(open: OpenFields): JsonValue {
-  const outcome = shown(open, 'outcome'), end = RUN_ENDS[outcome[0]!]!
+  const read = readOutcome(shown(open, 'outcome'))
+  if (read === null) throw new Error('WASI_PROCESS_OUTCOME_INVALID')
+  const { slice, end, code, signal } = read
+  // It says how a part of a job ended, from whatever state that part began. Even a refusal would be an answer
+  if (slice) throw new Error(`WASI_PROCESS_SLICE:${end}`)
   if (end !== 'exit' && end !== 'signal') return { rejected: `wasi:${end}` }
   const effects = record(shown(open, 'effects')), byReference = Array.isArray(effects.byReference) ? effects.byReference : []
   const stream = (name: typeof STREAMS[number]): Record<string, JsonValue> => byReference.includes(name)
     ? { [name]: '', [`${name}Ref`]: casRef(computeBlobDagHash(shown(open, name))) } : { [name]: decodeUtf8(shown(open, name)) }
   return {
-    exitCode: new DataView(outcome.buffer, outcome.byteOffset, outcome.length).getInt32(1, true), ...(end === 'signal' ? { signal: outcome[5]! } : {}),
+    exitCode: code, ...(end === 'signal' ? { signal } : {}),
     ...stream('stdout'), ...stream('stderr'), ...(effects.cwd === undefined ? {} : { cwd: effects.cwd }),
     commands: effects.commands ?? [], writes: effects.writes ?? {},
     usage: { wasmOps: wasiProcessFuel(open).instructions, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 },

@@ -7,7 +7,7 @@ import { resolveExecutableIdentity, resolveExecutableWasm, validateWasiProcV3Rea
 import { CAS_BLOB_CHUNK_BYTES, casRef, computeBlobDagHash, putBlobDag, putPackageDag } from '@chronolog/records'
 import binaryen from 'binaryen'
 import { describe, expect, it, vi } from 'vitest'
-import { bytesToBase64, bytesToHex, hexToBytes, PUBLIC_RUN, RUN_ENDS, RUN_FIELDS, runOutcome, stateRun, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, hexToBytes, PUBLIC_RUN, RUN_ENDS, RUN_FIELDS, runOutcome, SLICE_ENDS, sliceOutcome, stateRun, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
@@ -405,6 +405,9 @@ describe('a proof of a program that throws or catches', () => {
     await expect(adopt(command)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     // Nor does a run stand in for the program that took other proofs: nothing shows that these are what the program had in its hands
     await expect(adopt(restated(command, { given: new Uint8Array(64).fill(7) }))).rejects.toThrow('WASI_PROCESS_TAKES_PROOFS')
+    // Nor does a slice of a job, from whatever state it began, however it ended: neither as an answer nor as a refusal, which would be one too
+    for (const end of SLICE_ENDS) await expect(adopt(restated(command, { outcome: sliceOutcome(end) }))).rejects.toThrow(`WASI_PROCESS_SLICE:${end}`)
+    await expect(adopt(restated(command, { outcome: new Uint8Array([7, 0, 0, 0, 0, 0]) }))).rejects.toThrow('WASI_PROCESS_OUTCOME_INVALID')
     expect(get.mock.calls.map(([hash]) => casRef(hash))).not.toContain(cxx)
     const check = (executables: typeof named) => checkProvedPrograms(st.cas, 'public', executables)
     await expect(check(named)).resolves.toBeUndefined()
