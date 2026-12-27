@@ -35,6 +35,7 @@ const modules: readonly LeanExportModule[] = [
     cwd: directory,
     constants: ['contractHash', 'bodyHash'],
   })),
+  { name: 'WasmNativeMemory', target: 'wasm-native-memory.export', namespace: 'Chronolog.WasmNative', cwd: directory, constants: [] },
 ]
 const registered = new Set(modules.flatMap(m => [`${m.name}.lean`, m.target]))
 for (const file of await readdir(directory)) {
