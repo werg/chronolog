@@ -11,7 +11,7 @@ use std::{
 
 use chronolog_run_statement::{Digest, limits};
 use chronolog_wasi_proof_core::{cas::blob_dag_hash, host, statement::Invocation};
-use chronolog_wasm_compiler::{TargetArch, compile_module};
+use chronolog_wasm_compiler::{CompiledModule, TargetArch, compile_module};
 use rand::CryptoRng;
 use sha2::{Digest as _, Sha256};
 
@@ -31,6 +31,8 @@ use crate::{
 const SEAL: &[u8] = include_bytes!("../seal.wasm");
 /// The reference's own system, which answers the calls of programs (`seal/system`). It's part of what a verifier knows, like the other two.
 const SYSTEM: &[u8] = include_bytes!("../system.wasm");
+/// The same for one slice of a job.
+const SLICES: &[u8] = include_bytes!("../slices.wasm");
 const TRANSLATE: &[u8] = include_bytes!("../translate.wasm");
 /// The memory that a module can have at most, so that only what it says itself keeps it from growing. A run that went over its limit has no proof.
 const ALL_MEMORY: u64 = 1 << 32;
@@ -118,17 +120,33 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     let mut facts = Words::default();
     facts.word(all.len() as u64);
     let mut guest = None;
+    let runs = |m: &CompiledModule| lower::unit(m, Role::Run);
     for one in all {
-        let program = known(one, one == module, &mut facts)?;
+        let program = known(one, (one == module).then_some(&runs), &mut facts)?;
         guest = guest.or(program);
     }
-    let first_cell = Space::Facts.first_cell();
-    let cells = (first_cell..).zip(facts.0).filter(|(_, v)| *v != 0);
     Ok(Program {
         first: first.clone(),
         guest,
         hidden: false,
-        facts: cells.collect(),
+        facts: facts.cells(),
+        pinned: true,
+    })
+}
+/// The same for one slice of a job ([`crate::slices`]).
+pub(crate) fn of_slices(module: &[u8]) -> Result<Program, Error> {
+    static ONCE: OnceLock<Unit> = OnceLock::new();
+    let first = ONCE.get_or_init(|| unit(SLICES, Role::System).expect("a module of our own"));
+    let stops = lower::stops::stops(module)?;
+    let runs = |m: &CompiledModule| lower::slices::unit_of_slices(m, &stops);
+    let mut facts = Words::default();
+    facts.word(1);
+    let guest = known(module, Some(&runs), &mut facts)?;
+    Ok(Program {
+        first: first.clone(),
+        guest: Some(guest.ok_or("a program that doesn't begin has no slices")?),
+        hidden: false,
+        facts: facts.cells(),
         pinned: true,
     })
 }
@@ -137,6 +155,11 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
 #[derive(Default)]
 struct Words(Vec<u64>);
 impl Words {
+    /// As the first cells of [`Space::Facts`].
+    fn cells(self) -> Vec<(u64, u64)> {
+        let all = (Space::Facts.first_cell()..).zip(self.0);
+        all.filter(|(_, v)| *v != 0).collect()
+    }
     fn word(&mut self, word: u64) {
         self.0.push(word);
     }
@@ -149,8 +172,10 @@ impl Words {
     }
 }
 
+/// Makes the lines of a program that runs.
+type Lines<'a> = &'a dyn Fn(&CompiledModule) -> Result<Unit, String>;
 /// Says what the system has to know of a module (`Facts::known` in `seal/system`). With `runs` its lines are there.
-fn known(module: &[u8], runs: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
+fn known(module: &[u8], runs: Option<Lines>, facts: &mut Words) -> Result<Option<Unit>, Error> {
     facts.bytes(&blob_dag_hash(module));
     let compiled = |child| compile_module(module, ALL_MEMORY, child, TargetArch::PortableIr);
     let (root, child) = match (compiled(false), compiled(true)) {
@@ -162,11 +187,11 @@ fn known(module: &[u8], runs: bool, facts: &mut Words) -> Result<Option<Unit>, E
         (Err(e), _) | (_, Err(e)) => return Err(format!("not a module by the rules: {e:?}").into()),
     };
     let header = &root.header;
-    let unit = if runs && header.segments_fit && header.start_func.is_some() {
-        Some(lower::unit(&root, Role::Run)?)
-    } else {
-        None
-    };
+    let begins = header.segments_fit && header.start_func.is_some();
+    let unit = runs
+        .filter(|_| begins)
+        .map(|lines| lines(&root))
+        .transpose()?;
     let flags = [
         true,
         header.segments_fit,
@@ -450,7 +475,7 @@ pub fn run(
 }
 
 /// `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
-fn prove_run(
+pub(crate) fn prove_run(
     program: &Program,
     run: &Run,
     open: bool,

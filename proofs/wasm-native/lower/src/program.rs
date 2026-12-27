@@ -90,6 +90,8 @@ pub enum Space {
     Image = 13,
     /// Where a program and the system that runs it meet ([`Border`]).
     Border = 14,
+    /// Where a program can stop, and its lines for that ([`crate::slices::sites`]).
+    Sites = 15,
 }
 
 /// The first cell of the memory that a frame's word names.

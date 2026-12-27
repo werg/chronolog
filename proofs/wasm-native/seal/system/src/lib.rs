@@ -252,6 +252,8 @@ impl LiveInstance {
             }
             let depth = match why {
                 Why::Returned => return Err(End::Returned),
+                #[cfg(feature = "slices")]
+                Why::Saved => no(),
                 Why::Call(import, args) => {
                     match self.call(host, import, args)? {
                         Some(how) => return Ok(Some(how)),
@@ -312,6 +314,8 @@ impl LiveInstance {
                 let from = 8 * Border::Arguments as u32;
                 Why::Call(import, (0..params as u32).map(|i| number(Space::Border, from + 8 * i)).collect())
             }
+            #[cfg(feature = "slices")]
+            chronolog_wasm_lower::slices::SAVED => Why::Saved,
             _ => Why::Ended(Ended::ALL.into_iter().find(|e| *e as u64 == why).unwrap_or_else(|| no())),
         }
     }
@@ -322,12 +326,26 @@ enum Why {
     Returned,
     Ended(Ended),
     Call(usize, Vec<u64>),
+    /// It stands at one of its stops, for a slice is over.
+    #[cfg(feature = "slices")]
+    Saved,
 }
 
 include!(concat!(env!("OUT_DIR"), "/job.rs"));
 
+#[cfg(feature = "slices")]
+mod slices;
+
 #[no_mangle]
 pub extern "C" fn _start() {
+    #[cfg(feature = "slices")]
+    slices::main();
+    #[cfg(not(feature = "slices"))]
+    whole();
+}
+/// A whole run, with all that the reference has for it.
+#[cfg_attr(feature = "slices", allow(dead_code))]
+fn whole() {
     let mut facts = Facts(0);
     let known = (0..facts.word()).map(|_| facts.known()).collect();
     let ctx = Rc::new(CoreCtx { known, programs: Default::default(), counters: Default::default() });

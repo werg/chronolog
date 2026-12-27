@@ -32,6 +32,7 @@ binius-verifier = { git = "https://github.com/binius-zk/binius64", rev = "bd4114
 blake3 = "=1.8.9"
 bytes = "1"
 chronolog-run-statement = { path = "../system/run-statement" }
+state = { package = "chronolog-wasm-state", path = "state" }
 chronolog-wasi-proof-core = { path = "../system/core" }
 chronolog-wasm-lower = { path = "lower" }
 chronolog-wasm-compiler = { path = "../system/compiler" }

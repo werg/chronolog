@@ -29,6 +29,7 @@ pub mod meter;
 pub mod packages;
 pub mod schedule;
 pub mod shared_maps;
+pub mod slices;
 pub mod sockets;
 pub mod statement;
 pub mod vfs;

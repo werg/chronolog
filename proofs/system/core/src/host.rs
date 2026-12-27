@@ -646,6 +646,14 @@ impl Shared {
             .ok_or_else(|| Stop::Fault(alloc::format!("WITNESS_MISSING: executable {package} {bin}")))
     }
 
+    /// How much was written to both outputs, also by the slices before.
+    pub fn written(&self, sink: usize) -> [u64; 2] {
+        [self.sinks[sink].stdout_total, self.sinks[sink].stderr_total]
+    }
+    pub fn wrote_before(&mut self, sink: usize, written: [u64; 2]) {
+        [self.sinks[sink].stdout_total, self.sinks[sink].stderr_total] = written;
+    }
+
     fn new_sink(&mut self) -> usize {
         self.sinks.push(Sink::default());
         self.sinks.len() - 1
@@ -1603,6 +1611,15 @@ impl Process {
         let table = sh.fresh_table(stdin);
         let sink = sh.new_sink();
         Process::build(launch, table, sink, 0)
+    }
+
+    /// What it hasn't read of its input. It has that as its first descriptor.
+    pub fn unread<'a>(&self, sh: &'a Shared) -> &'a [u8] {
+        match self.entry(sh, 0).map(|e| (&e.data, e.offset)) {
+            Some((Content::Held(bytes), at)) => bytes.get(at.max(0) as usize..).unwrap_or(&[]),
+            // Of a job in slices neither is so
+            _ => unreachable!("input that isn't held"),
+        }
     }
 
     fn entry<'a>(&self, sh: &'a Shared, fd: i32) -> Option<&'a OpenFd> {

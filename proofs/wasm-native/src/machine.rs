@@ -1123,6 +1123,15 @@ pub struct Run {
     /// Inputs of the rows of every chip.
     rows: Vec<Vec<u64>>,
     pub logs: Vec<Option<usize>>,
+    /// What its cells had in the end. Only a prover knows that.
+    end: std::sync::Arc<Machine>,
+}
+impl Run {
+    /// What this cell had in the end, if the run touched any cell near it.
+    pub fn left(&self, at: u64) -> u64 {
+        let place = self.end.places.get(&(at / BLOCK as u64));
+        place.map_or(0, |p| self.end.blocks[*p][at as usize % BLOCK].value)
+    }
 }
 
 /// Every cell that was touched, by blocks: a frame uses few of its 4096 slots, and what a run touches lies far apart.
@@ -1740,6 +1749,7 @@ impl Runs for Program {
             fuel: now >> FUEL_BIT,
             rows,
             logs,
+            end: m.into(),
         })
     }
 
@@ -1850,6 +1860,10 @@ impl Spaces for Program {
             let at = memory_of(guest.map_or(ALONE, |u| u.who));
             span(at, pages * 8192, self.hidden);
             span(Space::Table.first_cell(), table, self.hidden);
+            let sites = Space::Sites.first_cell();
+            if guest.is_some_and(|u| u.image.iter().any(|(at, _)| *at >= sites)) {
+                span(sites, chronolog_wasm_lower::slices::sites::ALL, false);
+            }
             if self.hidden {
                 let words = self
                     .guest

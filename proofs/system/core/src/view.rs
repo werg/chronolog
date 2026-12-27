@@ -1,7 +1,7 @@
 //! The fields of a run (docs/RUN_STATEMENT.md) as JSON, for whoever reads them: `zk verify --json`, and programs that check other runs. A run is known by its bytes and never by this.
 use crate::json::{decode_utf8, parse, Json};
 use alloc::{format, string::String, vec::Vec};
-use chronolog_run_statement::Field;
+use chronolog_run_statement::{Field, SLICE};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -50,8 +50,15 @@ pub fn view(field: Field, bytes: &[u8]) -> Option<Json> {
         Field::Fuel => pair(bytes, ["all", "instructions"])?,
         Field::Outcome => {
             let [end, code @ .., signal] = <[u8; 6]>::try_from(bytes).ok()?;
-            let end = ["exit", "signal", "trapped", "fuel_exhausted", "stack_exhausted", "module_rejected", "deadlock"].get(end as usize)?;
-            object(alloc::vec![("end", Json::Str((*end).into())), ("code", Json::Int(i32::from_le_bytes(code).into())), ("signal", Json::Int(signal.into()))])
+            let slice = end & SLICE != 0;
+            let ends = ["exit", "signal", "trapped", "fuel_exhausted", "stack_exhausted", "module_rejected", "deadlock", "suspended"];
+            let end = ends[..if slice { 8 } else { 7 }].get(usize::from(end & !SLICE))?;
+            let mut all = alloc::vec![("end", Json::Str((*end).into())), ("code", Json::Int(i32::from_le_bytes(code).into())), ("signal", Json::Int(signal.into()))];
+            if slice {
+                // Only a part of a job, from whatever state it began
+                all.push(("slice", Json::Bool(true)));
+            }
+            object(all)
         }
         Field::Given => {
             bytes.len().is_multiple_of(64).then_some(())?;

@@ -20,6 +20,8 @@ unsafe extern "C" {
     fn put(space: u32, to: u32, from: *const u64, n: u32) -> i32;
     #[link_name = "source_push"]
     fn pages(most: u32, _: u32, _: u32, _: u32) -> i32;
+    #[link_name = "sha1"]
+    fn time(fuel: u32, _: u32, _: u32) -> i32;
 }
 
 /// The program goes on where the border says, until it comes back. Only for the system that runs programs, like the next two.
@@ -31,6 +33,16 @@ pub fn enter() {
 pub fn give(to: Border, words: &[u64]) {
     // SAFETY: it only reads the words
     unsafe { put(Space::Border as u32, 8 * to as u32, words.as_ptr(), 8 * words.len() as u32) };
+}
+/// Words at the border that only slices of jobs have.
+pub fn give_at(word: u32, words: &[u64]) {
+    // SAFETY: it only reads the words
+    unsafe { put(Space::Border as u32, 8 * word, words.as_ptr(), 8 * words.len() as u32) };
+}
+/// Counts so much fuel in the machine's time.
+pub fn pay(fuel: u64) {
+    must(fuel < 1 << 31);
+    unsafe { time(fuel as u32, 0, 0) };
 }
 /// How many pages the program's memory has, and from now on it may have so many.
 pub fn room(most: u32) -> u32 {
