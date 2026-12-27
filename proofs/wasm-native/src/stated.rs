@@ -262,7 +262,7 @@ pub fn look_at_process(
     of: Invocation,
     max_steps: u64,
 ) -> Result<(u64, Digest), Error> {
-    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None)?.0);
+    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None, Default::default())?.0);
     name_of(module, of, run).map(|(run, name)| (run.steps, name))
 }
 
@@ -544,6 +544,18 @@ pub fn run(
     if program.hidden != secret.is_some() {
         return Err("only a hidden program has a secret".into());
     }
+    let run = program
+        .run_within(&given(secret, of), max_steps, of.max_fuel)
+        .map_err(|e| format!("no proof: {e:?}"))?;
+    let shown = lower::output(&run.shown, 0);
+    let (name, known_by) = shown.split_at_checked(32).ok_or("a run without a name")?;
+    let name = name.try_into()?;
+    let known_by = secret.map(|_| known_by.try_into()).transpose()?;
+    Ok((run, name, known_by))
+}
+
+/// What a run finds in its memory: what it's asked, and what of its secret its name needs.
+pub fn given(secret: Option<&Secret>, of: &Question) -> Vec<(u64, u64)> {
     let args: Vec<&[u8]> = of.args.iter().map(|a| &a[..]).collect();
     let (salt, module) = secret.map_or(([0; 32], [0; 32]), |s| (s.salt, s.module));
     let len = |field: &[u8]| (field.len() as u64).to_le_bytes();
@@ -557,19 +569,11 @@ pub fn run(
         &of.environment,
         &of.place,
     ];
-    let given = [
+    [
         lower::input(&args, &of.input),
         lower::request(&request.concat()),
     ]
-    .concat();
-    let run = program
-        .run_within(&given, max_steps, of.max_fuel)
-        .map_err(|e| format!("no proof: {e:?}"))?;
-    let shown = lower::output(&run.shown, 0);
-    let (name, known_by) = shown.split_at_checked(32).ok_or("a run without a name")?;
-    let name = name.try_into()?;
-    let known_by = secret.map(|_| known_by.try_into()).transpose()?;
-    Ok((run, name, known_by))
+    .concat()
 }
 
 /// Proves these rows, whatever they are: [`verify`] says whether they are a run. `open`: whoever knows what the proof says can run it again, so that the sizes of its tables tell nothing new.
@@ -587,7 +591,7 @@ pub fn prove_run(
         if !open {
             let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
             let (class, n) = class_for(kind(program), &rows, least, most_words)?;
-            let shards = run.split_into(n, of_class(kind(program), class, n), &mut rng);
+            let shards = run.split_into(n, of_class(kind(program), class, n), &mut rng).of(program);
             let sizes = Sizes::Class(class);
             let setup = Setup::new(program, lines, &sizes, n, 1, true)?;
             break 'made (sizes, shards, setup);
@@ -597,7 +601,7 @@ pub fn prove_run(
             let tables = with_rows(&shards.sizes, &shards.seconds).into_iter().chain(known);
             log_committed(&tables.collect::<Vec<_>>(), 1)
         };
-        let mut shards = run.shards(most_words, |s| 1 << committed(s) <= most_words, &mut rng);
+        let mut shards = run.shards(most_words, |s| 1 << committed(s) <= most_words, &mut rng).of(program);
         // Empty rows where the program is long and the run short
         while committed(&shards) < least {
             shards.sizes[LINES] = shards.sizes[LINES].map(|n| n + 1);
@@ -629,7 +633,7 @@ pub fn prove_open(
     let lines = lines.as_ref();
     let least = lines.map_or(0, KnownLines::log_words);
     let (class, n) = class_for(kind, &rows, least, most_words)?;
-    let shards = run.split_into(n, of_class(kind, class, n), &mut rng);
+    let shards = run.split_into(n, of_class(kind, class, n), &mut rng).of(program);
     let setup = Setup::new(program, lines, &Sizes::Class(class), n, log_inverse_rate, false)?;
     let boundary = program.boundary(&run.shown);
     let proofs = setup.prove(&boundary, run, &shards, rng);
@@ -663,7 +667,7 @@ pub fn run_translation(
     let program = translation();
     let given = lower::request(&[&secret.salt, module].concat());
     let run = program
-        .run(&given, max_steps)
+        .run_within(&given, max_steps, u64::MAX)
         .map_err(|e| format!("no proof: {e:?}"))?;
     let shown = lower::output(&run.shown, 0);
     let known_by = shown.try_into().map_err(|_| "not a commitment")?;

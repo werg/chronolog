@@ -153,7 +153,7 @@ pub fn run(
     let whole = slice.from.map_or(&of.stdin, |was| &was.unread).clone();
     let given = lower::request(&asked(module, of, slice));
     let run = program
-        .run(&given, max_steps)
+        .run_within(&given, max_steps, u64::MAX)
         .map_err(|e| format!("no proof: {e:?}"))?;
     let name = lower::output(&run.shown, 0);
     let name = name.try_into().map_err(|_| "a slice without a name")?;
