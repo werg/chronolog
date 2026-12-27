@@ -65,6 +65,30 @@ fn each_holds_for_its_run_and_its_program() {
     }
 }
 
+/// Somebody stopped the program, enlarged the balance in its memory, and proved its last slice from there. That proof is right (docs/WASM_NATIVE_JOBS.md), and it is of no run.
+#[test]
+fn the_last_slice_of_a_job_is_no_run() {
+    quiet();
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/private-balance-last-slice");
+    let [proof, run] = ["proof.bin", "run.bin"].map(|f| std::fs::read(here.join(f)).unwrap());
+    let module = module("private-balance");
+    let slices = chronolog_wasm_native::slices::program(&module).unwrap();
+    let (_, shards) = wire::read(&proof).unwrap();
+    let as_slice = chronolog_wasm_native::stated::Proof {
+        run: run[..].try_into().unwrap(),
+        program: None,
+        shards,
+    };
+    chronolog_wasm_native::stated::verify(&slices, &as_slice).unwrap();
+    assert!(!takes(&proof, &run, By::Module(&module)));
+    let whole = fixture(PUBLIC);
+    assert!(!takes(&proof, &whole.run, By::Module(&module)));
+    for name in [HIDDEN_RUN, HIDDEN_PROGRAM] {
+        let f = fixture(name);
+        assert!(!takes(&proof, &f.run, f.by()) && !takes(&proof, &run, f.by()));
+    }
+}
+
 #[test]
 fn none_holds_for_another_run_or_another_program() {
     quiet();
@@ -212,7 +236,10 @@ fn no_bytes_can_be_missing_or_more() {
         for more in [1, 16, 32] {
             let mut longer = shards.clone();
             longer.proofs[0].resize(shards.proofs[0].len() + more, 0);
-            assert!(!takes(&wire::write(with, &longer), &f.run, f.by()), "{more} more");
+            assert!(
+                !takes(&wire::write(with, &longer), &f.run, f.by()),
+                "{more} more"
+            );
         }
         // Another number of shards, also with the same proof twice
         let one = shards.proofs[0].clone();
@@ -250,12 +277,16 @@ fn a_table_of_another_size_is_refused() {
     quiet();
     let f = fixture(PUBLIC);
     let (with, shards) = wire::read(&f.proof).unwrap();
-    let Sizes::Each(each) = &shards.sizes else {
+    let Sizes::Each(each, seconds) = &shards.sizes else {
         panic!("a public run has each table's size")
     };
     let with = |sizes: Sizes| {
         let proofs = shards.proofs.clone();
-        takes(&wire::write(with, &Shards { sizes, proofs }), &f.run, f.by())
+        takes(
+            &wire::write(with, &Shards { sizes, proofs }),
+            &f.run,
+            f.by(),
+        )
     };
     assert!(with(shards.sizes.clone()));
     for k in 0..each.len() {
@@ -266,7 +297,15 @@ fn a_table_of_another_size_is_refused() {
         for other in others {
             let mut sizes = each.clone();
             sizes[k] = other;
-            assert!(!with(Sizes::Each(sizes)), "{k} {other:?}");
+            assert!(!with(Sizes::Each(sizes, seconds.clone())), "{k} {other:?}");
+        }
+        // Another second table, or one where there is none
+        for other in [3, each[k].map_or(4, |n| n.saturating_sub(1))] {
+            let mut sizes = seconds.clone();
+            sizes.retain(|(of, _)| *of != k);
+            sizes.push((k, other));
+            sizes.sort();
+            assert!(sizes == *seconds || !with(Sizes::Each(each.clone(), sizes)), "{k} {other}");
         }
     }
     for sizes in [
@@ -275,8 +314,14 @@ fn a_table_of_another_size_is_refused() {
         [&each[..], &[None]].concat(),
         vec![Some(31); each.len()],
     ] {
-        assert!(!with(Sizes::Each(sizes)));
+        assert!(!with(Sizes::Each(sizes, seconds.clone())));
     }
+    for i in 0..seconds.len() {
+        let mut less = seconds.clone();
+        less.remove(i);
+        assert!(!with(Sizes::Each(each.clone(), less)));
+    }
+    assert!(!with(Sizes::Each(each.clone(), [&seconds[..], &[(255, 3)]].concat())));
     let f = fixture(HIDDEN_PROGRAM);
     let (with, shards) = wire::read(&f.proof).unwrap();
     let Sizes::Class(class) = shards.sizes else {
@@ -286,7 +331,11 @@ fn a_table_of_another_size_is_refused() {
         let sizes = Sizes::Class(other);
         let proofs = shards.proofs.clone();
         assert!(
-            !takes(&wire::write(with, &Shards { sizes, proofs }), &f.run, f.by()),
+            !takes(
+                &wire::write(with, &Shards { sizes, proofs }),
+                &f.run,
+                f.by()
+            ),
             "{other}"
         );
     }

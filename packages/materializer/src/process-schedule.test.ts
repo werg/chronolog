@@ -85,8 +85,11 @@ describe('the schedule of a job', () => {
     expect(s.ready).toEqual([])
     s.read(1, pipe, PROCESS_PIPE_ATOMIC, true)
     expect(s.ready).toEqual([a])
-    // From one that cannot be stopped it takes more than it holds otherwise
-    expect(s.mayWrite(1, pipe, 1_000_000, true, 1 << 26)).toBe(1_000_000)
+    // One whose program cannot stop writes on instead of waiting, if another process could read it
+    expect(s.mayWrite(1, pipe, 1_000_000, false, true)).toBe(10 + 100 + PROCESS_PIPE_ATOMIC)
+    expect(s.mayWrite(1, pipe, 1_000_000, true, true)).toBe(1_000_000)
+    s.close(a, { pipe, end: 'read' })
+    expect(s.mayWrite(1, pipe, 1_000_000, true, true)).toBe(10 + 100 + PROCESS_PIPE_ATOMIC)
   })
 
   it('has an end of a pipe closed only with the last descriptor of the last process', () => {

@@ -88,7 +88,7 @@ fn operand(value: Option<ConstExpr>, globals: &[GlobalDef]) -> Option<ConstExpr>
 /// `admission::may_run_whole`).
 pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: TargetArch) -> Result<CompiledModule, Stop> {
     let admitted = admission::admit(bytes, max_memory_bytes)?;
-    let asks = admission::asks(bytes, false, child);
+    let asks = admission::asks(bytes, admitted.dynamic, child);
     let whole = asks.is_none();
     let asks = asks.unwrap_or_default();
     let module_hash = blob_dag_hash(bytes);
@@ -104,6 +104,7 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
     let mut data_segments: Vec<DataSegment> = Vec::new();
     let mut start_func: Option<u32> = None;
     let mut has_memory_export = false;
+    let mut table_export = None;
     let mut imports_fork = false;
     let mut funcs: Vec<CompiledFunc> = Vec::new();
     let mut stats = CompileStats { wasm_bytes: bytes.len(), ..Default::default() };
@@ -190,6 +191,8 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
                         start_func = Some(e.index);
                     } else if e.name == "memory" && e.kind == ExternalKind::Memory {
                         has_memory_export = true;
+                    } else if e.name == "__indirect_function_table" && e.kind == ExternalKind::Table {
+                        table_export = Some(e.index);
                     }
                 }
             }
@@ -262,6 +265,7 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
         has_memory,
         has_memory_export,
         start_func,
+        linker_table: table_export.filter(|_| admitted.dynamic).and_then(|t| tables.get(t as usize)).map(|t| t.initial),
         num_imports: imports.len() as u32,
         num_defined_funcs: funcs.len() as u32,
         num_globals: globals.len() as u32,

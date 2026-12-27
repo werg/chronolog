@@ -138,7 +138,7 @@ if (process.argv[2] === 'fixtures') {
     const run = await runWasiProcessForProof({
       cas, partition: 'public', allowSp1HostImports: true, context: {},
       descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, await bytes(module), 'public')).hash), ...limits },
-      inputs: { args: [name === 'cxx-exceptions' ? 'cxx' : name], stdinBase64: bytesToBase64(stdin ?? new Uint8Array()), cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) },
+      inputs: { args: [name === 'cxx-exceptions' ? 'cxx' : name], stdinBase64: bytesToBase64(stdin ?? new Uint8Array()), timeMs: 0, intentId: '0'.repeat(64) },
     })
     await writeFile(resolve(out, `${name}.json`), JSON.stringify(run.input))
     console.log(name, bytesToHex(run.journal), JSON.stringify(run.output).slice(0, 200))

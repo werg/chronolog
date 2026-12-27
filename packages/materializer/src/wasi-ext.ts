@@ -588,8 +588,8 @@ export interface ExtSpawnOptions {
 /** How the processes of a job share one host (`runJob`): each stops where it has to wait, and the schedule says who goes on. */
 export interface ExtScheduler<F extends FileDescription> {
   readonly schedule: ProcessSchedule
-  /** What a pipe takes from this process before it waits: more from one that cannot be stopped there. */
-  readonly capacity: number
+  /** The program has no form that stops where it waits, on any device (`ProcessSchedule.roomFor`). */
+  readonly stays?: boolean
   /**
    * Starts the child, whose PID is the schedule's next, with the table it is to have, and stops for it if it runs first. `path` counts from
    * the directory of that table. An errno when it cannot. `replaces`: the program takes the place of this process (`proc_exec`) and no child is made.
@@ -757,7 +757,8 @@ export class WasiExt<F extends FileDescription> {
       vectors.push(memory.subarray(base, base + len))
       total += len
     }
-    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, total), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0, () => undefined)
+    // A longer one than a pipe holds is refused, however long it is
+    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, Math.min(total, PROCESS_PIPE_CAPACITY + 1)), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0, () => undefined)
     return this.stream(ep, fd, vectors, total, out, write, 0)
   }
 
@@ -898,7 +899,7 @@ export class WasiExt<F extends FileDescription> {
     const n = path === PTMX ? null : own === undefined ? node.ino - PTS_INO : [...ptys].find(([, { terminal }]) => terminal === own)?.[0]
     // The one that the job is at is its host's
     if (n === undefined) return undefined
-    halts?.('a pseudo-terminal')
+    halts?.(path)
     if (this.endpoints.size >= MAX_JOB_ENDPOINTS) return MFILE
     const [pty, { input, output, unopened }] = n === null ? this.net.pty(schedule, pid) : [n, ptys.get(n)!] as const
     const ep = this.net.create(reads === writes ? 'both' : reads ? 'read' : 'write', n === null ? { pty, master: true, reads: output, writes: input } : { pty, reads: input, writes: output })
@@ -987,7 +988,7 @@ export class WasiExt<F extends FileDescription> {
    * Puts a datagram in: 4 bytes with its length and 4 with that of the sender's address, and then both. It goes in whole or waits.
    */
   private sendDatagram(ep: Endpoint, fd: number, bytes: Uint8Array, out: number, to: string | undefined, flags: number, fds: readonly Passed<unknown>[] = []): number {
-    const { schedule, capacity, stop } = this.host.scheduler, { pid } = this.table
+    const { schedule, stop, stays = false } = this.host.scheduler, { pid } = this.table
     const target = to === undefined ? this.connected(ep) : this.net.at(ep.domain, DGRAM, to)
     if (target === undefined) return to !== undefined || ep.peerAddress !== undefined ? CONNREFUSED : DESTADDRREQ
     if (ep.address === undefined && ep.domain === INET && !this.net.bind(ep, '0.0.0.0:0')) return ADDRINUSE
@@ -996,8 +997,9 @@ export class WasiExt<F extends FileDescription> {
     if (target.peerAddress !== undefined && this.connected(target) !== ep) return ep.domain === INET ? CONNREFUSED : PERM
     const frame = new Uint8Array(8 + from.byteLength + bytes.byteLength), view = new DataView(frame.buffer)
     if (frame.byteLength > PROCESS_PIPE_CAPACITY) return MSGSIZE
-    if (Math.max(capacity, PROCESS_PIPE_CAPACITY) - schedule.state(target.reads!).length < frame.byteLength) {
-      if ((flags & DONT_WAIT) !== 0 || this.table.nonblock.has(fd) || schedule.interrupted(pid) || this.signalled()) return AGAIN
+    const waits = (flags & DONT_WAIT) === 0 && !this.table.nonblock.has(fd) && !schedule.interrupted(pid) && !this.signalled()
+    if (schedule.roomFor(pid, target.reads!, waits && stays) < frame.byteLength) {
+      if (!waits) return AGAIN
       schedule.waitForRoom(pid, target.reads!, frame.byteLength)
       return stop('again')
     }
@@ -1320,7 +1322,7 @@ export class WasiExt<F extends FileDescription> {
    */
   private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean, keep = false, begins?: (size: number) => void,
     through?: { readonly grows: number; readonly put: (bytes: Uint8Array) => void }): number {
-    const { schedule, capacity, stop } = this.host.scheduler, { pid, sent } = this.table, thread = schedule.thread ?? pid
+    const { schedule, stop, stays } = this.host.scheduler, { pid, sent } = this.table, thread = schedule.thread ?? pid
     let size = 0
     if (wait && schedule.interrupted(pid)) {
       // A write that had put something in answers with that; anything else only says that there is a signal
@@ -1337,7 +1339,7 @@ export class WasiExt<F extends FileDescription> {
       // A write that waits goes in as room comes, and answers with all of it, as on Linux
       const grows = through?.grows ?? 1
       for (size = sent.get(thread) ?? 0; ;) {
-        const free = schedule.mayWrite(pid, pipe, (total - size) * grows, waits, capacity), room = free === 'EPIPE' ? free : Math.floor(free / grows)
+        const free = schedule.mayWrite(pid, pipe, (total - size) * grows, waits, stays), room = free === 'EPIPE' ? free : Math.floor(free / grows)
         if (room === 'EPIPE') { if (size === 0) return PIPE; else break }
         if (room < Math.min(total - size, 1)) {
           // One that a signal ends has written what has gone in

@@ -149,6 +149,19 @@ describe('processes side by side', () => {
     if (shell === 'whole') expect((await run(as(shell, asks(false)), packages, limited)).stdout).toBe('1000000 0 0 ')
   })
 
+  it('end alike whichever of them can stop', async () => {
+    const shells = [
+      PIPELINE,
+      // Writes into a pipe of its own what that holds, and then a byte more that nobody but it could read
+      `(drop (call $pipe (i32.const 16))) (call $num (call $write (i32.load (i32.const 20)) (i32.const 65536))) ${PIPELINE.replaceAll('(i32.const 16)', '(i32.const 24)').replaceAll('(i32.const 20)', '(i32.const 28)')}
+        (call $num (call $write (i32.load (i32.const 20)) (i32.const 1)))`,
+    ], ends = [{ exitCode: 0, stdout: '1000000 0 0 ' }, { rejected: 'wasi:deadlock' }]
+    for (const [i, shell] of shells.entries()) for (const forms of [0, 1, 2, 3, 4, 5, 6, 7]) {
+      const form = (bit: number) => (forms & bit) === 0 ? 'stops' : 'whole'
+      expect(await run(as(form(1), shell), { a: as(form(2), writes(20)), b: as(form(4), COUNTS) }), `${i} ${forms}`).toMatchObject(ends[i]!)
+    }
+  })
+
   it('hand a line to a dynamic program that waits for it, and get its answer', async () => {
     const main = new Uint8Array(readFileSync(new URL('./fixtures/dynamic-linking/main.wasm', import.meta.url)))
     const shell = `(drop (call $pipe (i32.const 16) (i32.const 0)))

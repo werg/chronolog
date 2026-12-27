@@ -9,7 +9,7 @@
 //!
 //! A query shows one number of each lane. The last rows of the array, as many as there are queries, are random (the pad of `binius_iop::basefold::layout`), so these numbers say nothing either.
 
-use std::borrow::BorrowMut;
+use std::{borrow::BorrowMut, mem::MaybeUninit};
 
 use binius_alloc::{Allocator, GlobalAllocator, VecLike};
 use binius_core::Word;
@@ -42,12 +42,11 @@ use binius_math::{
     reed_solomon::ReedSolomonCode,
 };
 use binius_transcript::{ProverTranscript, VerifierTranscript, fiat_shamir::Challenger};
-use binius_utils::rand::par_rand;
 use binius_verifier::{
     config::B128,
 };
 use digest::Output;
-use rand::{CryptoRng, rngs::StdRng};
+use rand::{CryptoRng, SeedableRng, rngs::StdRng};
 use rayon::prelude::*;
 
 use crate::{
@@ -75,6 +74,56 @@ pub struct Shape {
 }
 
 /// Where the pinned columns lie. They have an array of their own, with as many rows as that of the tables and as few lanes as hold them, so one point for the rows opens both. Nothing hides them.
+/// Elements that make a task of their own, where little is done with each.
+pub const TASK: usize = 1 << 12;
+
+/// Two words of a table as what is committed to.
+pub fn element([low, high]: &[Word; 2]) -> B128 {
+    B128::new(low.as_u64() as u128 | (high.as_u64() as u128) << 64)
+}
+
+/// The same number everywhere, by all threads: memory that is written for the first time costs more than what is written.
+pub fn filled<P: PackedField<Scalar = B128>, A: Allocator>(
+    alloc: &A,
+    log_len: usize,
+    with: P,
+) -> FieldVec<P, A> {
+    let n = 1 << log_len.saturating_sub(P::LOG_WIDTH);
+    let mut all = alloc.alloc::<P>(n);
+    let empty = &mut all.spare_capacity_mut()[..n];
+    let parts = empty.par_chunks_mut(TASK);
+    parts.for_each(|part| part.fill(MaybeUninit::new(with)));
+    // SAFETY: all of them were written.
+    unsafe { all.set_len(n) };
+    FieldBuffer::new(log_len, all)
+}
+
+/// `n` random things into an empty vector. Each task has a generator of its own, by a seed that `rng` gives.
+fn randoms<T: Send>(
+    to: &mut impl VecLike<T>,
+    n: usize,
+    rng: &mut impl CryptoRng,
+    of: impl Fn(&mut StdRng) -> T + Sync,
+) {
+    assert_eq!(to.len(), 0);
+    let seeds: Vec<[u8; 32]> = (0..n.div_ceil(TASK))
+        .map(|_| {
+            let mut seed = [0; 32];
+            rng.fill_bytes(&mut seed);
+            seed
+        })
+        .collect();
+    let empty = &mut to.spare_capacity_mut()[..n];
+    empty.par_chunks_mut(TASK).zip(seeds).for_each(|(part, seed)| {
+        let mut rng = StdRng::from_seed(seed);
+        part.iter_mut().for_each(|to| {
+            to.write(of(&mut rng));
+        });
+    });
+    // SAFETY: all of them were written.
+    unsafe { to.set_len(n) };
+}
+
 struct Pins {
     /// Elements of each table, 0 for one without.
     lens: Vec<usize>,
@@ -175,10 +224,122 @@ impl Shape {
         self.fri.rs_code().log_len()
     }
 
-    /// Says the root of the hash tree, which is all that a proof begins with.
+    /// The lanes' codewords, made in the place of the array that `lanes` begins with. They are the largest thing that a prover has, so they are only there while leaves are hashed.
+    fn encode<P, N>(&self, lanes: Vec<P>, ntt: &N) -> FieldVec<P, GlobalAllocator>
+    where
+        P: PackedField<Scalar = B128>,
+        N: AdditiveNTT<Field = B128> + Sync,
+    {
+        self.fri.rs_code().encode_batch_in_place(ntt, self.backwards(lanes), LOG_LANES)
+    }
+    /// So the pad is the lowest coefficients.
+    fn backwards<P: PackedField<Scalar = B128>>(
+        &self,
+        mut lanes: Vec<P>,
+    ) -> FieldVec<P, GlobalAllocator> {
+        let row = LANES >> P::LOG_WIDTH;
+        let (low, high) = lanes.split_at_mut(1 << (self.log_len() - 1 - P::LOG_WIDTH));
+        (low.par_chunks_mut(row))
+            .zip(high.par_chunks_mut(row).rev())
+            .with_min_len(TASK / row)
+            .for_each(|(a, b)| a.swap_with_slice(b));
+        FieldBuffer::new(self.log_len(), lanes)
+    }
+    /// What `encode` has at these places. Every layer of the transform halves what a place depends on, so the last ones are done for each place by itself. And it takes a few lanes after the other: at
+    /// this point there is no room for a codeword of all of them, least of all in one piece.
+    fn encode_at<P, N>(&self, array: &[P], ntt: &N, places: &[usize]) -> Vec<Vec<B128>>
+    where
+        P: PackedField<Scalar = B128>,
+        N: AdditiveNTT<Field = B128> + Sync,
+    {
+        let code = self.fri.rs_code();
+        // With 230 places, each on its own, this is as much as one layer for a code of a million
+        let last = 12.min(code.log_dim());
+        let log_few = 2.max(P::LOG_WIDTH);
+        let (row, few) = (LANES >> P::LOG_WIDTH, 1 << (log_few - P::LOG_WIDTH));
+        let mut out = vec![Vec::with_capacity(LANES); places.len()];
+        for from in (0..row).step_by(few) {
+            let n = array.len() / row * few;
+            let mut all = Vec::with_capacity(n << code.log_inv_rate());
+            all.spare_capacity_mut()[..n]
+                .par_chunks_mut(few)
+                .zip(array.par_chunks(row).rev())
+                .with_min_len(TASK / row)
+                .for_each(|(to, lanes)| {
+                    to.write_copy_of_slice(&lanes[from..][..few]);
+                });
+            // SAFETY: the rows are as many as in the array, and each was written.
+            unsafe { all.set_len(n) };
+            let mut all = FieldBuffer::new(code.log_dim() + log_few, all);
+            all.repeat_extend(code.log_len() + log_few);
+            ntt.forward_transform(all.as_mut_view(), code.log_inv_rate(), last + log_few);
+            let at = |place: &usize| {
+                let mut block = place >> last;
+                let mut part = all.as_ref()[(block * few) << last..][..few << last].to_vec();
+                for left in (0..last).rev() {
+                    let by = P::broadcast(ntt.twiddle(code.log_len() - 1 - left, block));
+                    let high = part.split_off(few << left);
+                    part.iter_mut().zip(&high).for_each(|(low, high)| *low += *high * by);
+                    let bit = place >> left & 1;
+                    if bit == 1 {
+                        part.iter_mut().zip(&high).for_each(|(low, high)| *low += *high);
+                    }
+                    block = block << 1 | bit;
+                }
+                part
+            };
+            let parts: Vec<Vec<P>> = places.par_iter().map(at).collect();
+            out.iter_mut().zip(parts).for_each(|(out, part)| out.extend(P::iter_slice(&part)));
+        }
+        out
+    }
+    /// Room for an array, zeros so far, and for the codewords that it becomes.
+    fn room<P: PackedField<Scalar = B128>>(&self) -> Vec<P> {
+        let n = 1 << (self.log_len() - P::LOG_WIDTH);
+        let mut all = Vec::with_capacity(n << self.fri.rs_code().log_inv_rate());
+        let empty = all.spare_capacity_mut()[..n].par_chunks_mut(TASK);
+        empty.for_each(|part| part.fill(MaybeUninit::new(P::zero())));
+        // SAFETY: all of them were written.
+        unsafe { all.set_len(n) };
+        all
+    }
+
+    /// The tables in their places, and the random rows. `tables`: the words of each, two to an element.
+    fn lay_out<P: PackedField<Scalar = B128>>(
+        &self,
+        tables: &[&[Word]],
+        pad: &[B128],
+        array: &mut [P],
+    ) {
+        let mut array = FieldBuffer::new(self.log_len(), array);
+        for (i, (table, len)) in tables.iter().zip(&self.lens).enumerate() {
+            let (log, offset) = self.place(i);
+            // What is after the table's own elements are its pinned columns
+            let words = table[..2 * len].as_chunks::<2>().0;
+            // Another table may lie in what this one leaves of its place
+            let whole = len >> P::LOG_WIDTH;
+            let from = offset << log;
+            let mut done = 0;
+            if from.is_multiple_of(P::WIDTH) {
+                let to = &mut array.as_mut()[from >> P::LOG_WIDTH..][..whole];
+                to.par_chunks_mut(TASK)
+                    .zip(words.par_chunks(TASK << P::LOG_WIDTH))
+                    .for_each(|(to, from)| {
+                        for (to, from) in to.iter_mut().zip(from.chunks_exact(P::WIDTH)) {
+                            *to = P::from_fn(|i| element(&from[i]));
+                        }
+                    });
+                done = whole << P::LOG_WIDTH;
+            }
+            (done..*len).for_each(|k| array.set(from + k, element(&words[k])));
+        }
+        self.layout.pad().zip(pad).for_each(|(i, x)| array.set(i, *x));
+    }
+
+    /// Says the root of the hash tree, which is all that a proof begins with. `tables`: the words of each, two to an element.
     pub fn commit<P, A, N>(
         &self,
-        tables: &[FieldSlice<'_, P>],
+        tables: &[&[Word]],
         transcript: &mut ProverTranscript<Drawn>,
         ntt: &N,
         mut rng: impl CryptoRng,
@@ -190,55 +351,22 @@ impl Shape {
         N: AdditiveNTT<Field = B128> + Sync,
     {
         assert!(P::LOG_WIDTH <= LOG_LANES);
-        let mut array = FieldBuffer::<P, _>::zeros_in(alloc, self.log_len());
-        for (i, (table, len)) in tables.iter().zip(&self.lens).enumerate() {
-            let (log, offset) = self.place(i);
-            // What is after the table's own elements are its pinned columns
-            assert!(table.log_len() >= log);
-            // Another table may lie in what this one leaves of its place
-            let whole = len >> P::LOG_WIDTH;
-            let from = offset << log;
-            if from.is_multiple_of(P::WIDTH) {
-                array.as_mut()[from >> P::LOG_WIDTH..][..whole]
-                    .copy_from_slice(&table.as_ref()[..whole]);
-            }
-            let done = if from.is_multiple_of(P::WIDTH) {
-                whole << P::LOG_WIDTH
-            } else {
-                0
-            };
-            (done..*len).for_each(|k| array.set(from + k, table.get(k)));
-        }
-        for i in self.layout.pad() {
-            array.set(i, B128::random(&mut rng));
-        }
+        let pad: Vec<B128> = self.layout.pad().map(|_| B128::random(&mut rng)).collect();
         let log_rows = self.log_rows();
-        let mask = par_rand::<StdRng, _, _>(
-            1 << (log_rows - P::LOG_WIDTH),
-            &mut rng,
-            |mut rng: StdRng| P::random(&mut rng),
-        );
         let mut masks = alloc.alloc::<P>(1 << (log_rows - P::LOG_WIDTH));
-        masks.extend_from_slice(&mask.collect::<Vec<_>>());
+        randoms(&mut masks, 1 << (log_rows - P::LOG_WIDTH), &mut rng, |rng| P::random(rng));
         let mask = FieldBuffer::new(log_rows, masks);
 
-        // Backwards, so that the pad is the lowest coefficients
         let row = LANES >> P::LOG_WIDTH;
         let code = self.fri.rs_code();
-        let mut lanes = alloc.alloc::<P>(array.as_ref().len() << code.log_inv_rate());
-        lanes.resize(array.as_ref().len(), P::zero());
-        lanes
-            .par_chunks_mut(row)
-            .zip(array.as_ref().par_chunks(row).rev())
-            .for_each(|(to, from)| to.copy_from_slice(from));
-        let lanes = FieldBuffer::new(self.log_len(), lanes);
-        let lanes = code.encode_batch_in_place(ntt, lanes, LOG_LANES);
+        let mut lanes = self.room::<P>();
+        self.lay_out(tables, &pad, &mut lanes);
+        let lanes = self.encode(lanes, ntt);
         let mask_code = encode_interleaved(&self.fri, 0, ntt, mask.as_view(), alloc);
 
         let masks = mask_code.as_view();
-        let salts: Vec<B128> = (0..1usize << code.log_len())
-            .map(|_| B128::random(&mut rng))
-            .collect();
+        let mut salts: Vec<B128> = Vec::with_capacity(1 << code.log_len());
+        randoms(&mut salts, 1 << code.log_len(), &mut rng, |rng| B128::random(rng));
         let leaves = lanes
             .as_ref()
             .par_chunks(row)
@@ -248,12 +376,13 @@ impl Shape {
         let (commitment, tree) = hasher.commit_iterated(leaves, LEAF);
         transcript.message().write(&commitment.root);
         Committed {
-            array,
+            array: None,
+            pad,
             mask,
-            lanes,
             mask_code,
             salts,
             tree,
+            alloc: *alloc,
         }
     }
 
@@ -434,14 +563,16 @@ impl<E: FieldOps> At<E> {
 
 /// What the prover keeps of the tables.
 pub struct Committed<P: PackedField<Scalar = B128>, A: Allocator> {
-    array: FieldVec<P, A>,
+    /// Not there until they are opened: it has nothing that the tables themselves don't.
+    array: Option<FieldVec<P, GlobalAllocator>>,
+    pad: Vec<B128>,
     mask: FieldVec<P, A>,
-    lanes: FieldVec<P, A>,
     mask_code: FieldVec<P, A>,
     /// One random number in each leaf, hashed and never opened into anything: without it whoever guesses the tables could check the guess against the hash of a leaf beside an opened one, whose
     /// lanes and mask follow from the guess and the codeword that is opened there.
     salts: Vec<B128>,
     tree: Tree<A>,
+    alloc: A,
 }
 
 impl<P, A> Committed<P, A>
@@ -450,8 +581,24 @@ where
     <P as WideMul>::Output: Send,
     A: Allocator,
 {
+    /// Lays the tables out for the opening. Nothing needs them any more after that.
+    pub fn lay_out(&mut self, shape: &Shape, tables: &[&[Word]]) {
+        let mut array = filled(&GlobalAllocator, shape.log_len(), P::zero());
+        shape.lay_out(tables, &self.pad, array.as_mut());
+        self.array = Some(array);
+    }
+    /// The lanes of these leaves.
+    fn leaves<N>(&self, shape: &Shape, ntt: &N, places: &[usize]) -> Vec<Vec<B128>>
+    where
+        N: AdditiveNTT<Field = B128> + Sync,
+    {
+        shape.encode_at(self.laid_out().as_ref(), ntt, places)
+    }
+    fn laid_out(&self) -> &FieldVec<P, GlobalAllocator> {
+        self.array.as_ref().expect("tables that are laid out")
+    }
     pub fn array(&self) -> FieldSlice<'_, P> {
-        self.array.as_view()
+        self.laid_out().as_view()
     }
 
     /// What each lane and the mask have at a point for the rows.
@@ -464,7 +611,7 @@ where
             a.iter_mut().zip(b).for_each(|(a, b)| *a += b);
             a
         };
-        let sums = (self.array.as_ref().par_chunks(words << 8))
+        let sums = (self.laid_out().as_ref().par_chunks(words << 8))
             .zip(eq.as_ref().par_chunks(1 << 8))
             .map(|(rows, eq)| {
                 let mut sums = none();
@@ -486,16 +633,17 @@ where
     }
 
     /// Shows that all of it comes down to `at`.
-    pub fn open<N>(
+    pub fn open<N, B>(
         &self,
         shape: &Shape,
         pinned: Option<&Pinned<P>>,
         at: &At<B128>,
         transcript: &mut ProverTranscript<Drawn>,
         ntt: &N,
-        alloc: &A,
+        alloc: &B,
     ) where
         N: AdditiveNTT<Field = B128> + Sync,
+        B: Allocator,
     {
         let words = LANES >> P::LOG_WIDTH;
         let weights: Vec<P> = (at.weights().chunks(P::WIDTH))
@@ -505,7 +653,7 @@ where
         one.resize(self.mask.as_ref().len(), P::zero());
         one.par_iter_mut()
             .zip(self.mask.as_ref())
-            .zip(self.array.as_ref().par_chunks(words << P::LOG_WIDTH))
+            .zip(self.laid_out().as_ref().par_chunks(words << P::LOG_WIDTH))
             .for_each(|((to, mask), rows)| {
                 *to = *mask
                     + P::from_scalars(rows.chunks(words).map(|row| {
@@ -539,6 +687,8 @@ where
         let mut channel = Opening {
             transcript,
             tables: self,
+            shape,
+            ntt,
             pinned,
             alloc,
         };
@@ -554,11 +704,13 @@ pub enum Of<T, O> {
 }
 
 /// Proves BaseFold's part, and opens the leaves of the tables where it reads the codeword that they come down to.
-struct Opening<'a, P: PackedField<Scalar = B128>, A: Allocator> {
+struct Opening<'a, P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N> {
     transcript: &'a mut ProverTranscript<Drawn>,
     tables: &'a Committed<P, A>,
+    shape: &'a Shape,
+    ntt: &'a N,
     pinned: Option<&'a Pinned<P>>,
-    alloc: &'a A,
+    alloc: &'a B,
 }
 type Hashes<'t, A> = ProverMerkleTranscriptChannel<
     &'t mut ProverTranscript<Drawn>,
@@ -567,13 +719,14 @@ type Hashes<'t, A> = ProverMerkleTranscriptChannel<
     Suite,
     A,
 >;
-impl<P: PackedField<Scalar = B128>, A: Allocator> Opening<'_, P, A> {
-    fn own(&mut self) -> Hashes<'_, A> {
+impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N> Opening<'_, P, A, B, N> {
+    fn own(&mut self) -> Hashes<'_, B> {
         let hasher = Hasher::with_allocator(*self.alloc);
         ProverMerkleTranscriptChannel::with_merkle_prover(self.transcript, hasher)
     }
 }
-impl<P: PackedField<Scalar = B128>, A: Allocator> IPProverChannel<B128> for Opening<'_, P, A> {
+impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N: AdditiveNTT<Field = B128> + Sync> IPProverChannel<B128>
+    for Opening<'_, P, A, B, N> {
     fn send_one(&mut self, elem: B128) {
         self.transcript.send_one(elem);
     }
@@ -590,7 +743,8 @@ impl<P: PackedField<Scalar = B128>, A: Allocator> IPProverChannel<B128> for Open
         IPProverChannel::sample(self.transcript)
     }
 }
-impl<P: PackedField<Scalar = B128>, A: Allocator> WordIPProverChannel<B128> for Opening<'_, P, A> {
+impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N: AdditiveNTT<Field = B128> + Sync> WordIPProverChannel<B128>
+    for Opening<'_, P, A, B, N> {
     type Word = Word;
     fn observe_words(&mut self, words: &[Word]) {
         WordIPProverChannel::<B128>::observe_words(self.transcript, words);
@@ -599,10 +753,10 @@ impl<P: PackedField<Scalar = B128>, A: Allocator> WordIPProverChannel<B128> for 
         WordIPProverChannel::<B128>::sample_bits(self.transcript, bits)
     }
 }
-impl<P: PackedField<Scalar = B128>, A: Allocator> MerkleIPProverChannel<B128>
-    for Opening<'_, P, A>
+impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator, N: AdditiveNTT<Field = B128> + Sync> MerkleIPProverChannel<B128>
+    for Opening<'_, P, A, B, N>
 {
-    type Commitment = Of<(), <Hashes<'static, A> as MerkleIPProverChannel<B128>>::Commitment>;
+    type Commitment = Of<(), <Hashes<'static, B> as MerkleIPProverChannel<B128>>::Commitment>;
 
     fn send_merkle_commitment<Q: PackedField<Scalar = B128>>(
         &mut self,
@@ -621,22 +775,24 @@ impl<P: PackedField<Scalar = B128>, A: Allocator> MerkleIPProverChannel<B128>
             return self.own().send_openings(own, data, indices);
         }
         // What `recv_openings` reads, for leaves that aren't a power of two
-        let (tables, hasher) = (self.tables, Hasher::with_allocator(*self.alloc));
+        let (tables, hasher) = (self.tables, Hasher::with_allocator(self.tables.alloc));
         let layer = (hasher.scheme()).optimal_verify_layer(indices.len(), tables.tree.log_len);
         let mut advice = self.transcript.decommitment();
         advice.write_slice(hasher.layer(&tables.tree, layer));
-        for index in indices {
-            let index = index.as_u64() as usize;
-            let leaf = tables.lanes.chunk(LOG_LANES, index);
+        let places: Vec<usize> = (indices.iter())
+            .map(|i| usize::try_from(i.as_u64()).expect("a place in the tables"))
+            .collect();
+        let leaves = tables.leaves(self.shape, self.ntt, &places);
+        for (index, leaf) in places.into_iter().zip(leaves) {
             let (mask, salt) = (tables.mask_code.get(index), tables.salts[index]);
-            advice.write_scalar_iter(leaf.iter_scalars().chain([mask, salt]));
+            advice.write_scalar_iter(leaf.into_iter().chain([mask, salt]));
             hasher.prove_opening(&tables.tree, layer, index, &mut advice);
         }
         let Some(p) = self.pinned else { return };
         let hasher = Hasher::with_allocator(GlobalAllocator);
         advice.write_slice(hasher.layer(&p.tree, layer));
         for index in indices {
-            let index = index.as_u64() as usize;
+            let index = usize::try_from(index.as_u64()).expect("a place in the tables");
             let leaf = (0..1 << p.log_lanes).map(|lane| p.lanes.get(index << p.log_lanes | lane));
             advice.write_scalar_iter(leaf);
             hasher.prove_opening(&p.tree, layer, index, &mut advice);
@@ -761,7 +917,7 @@ mod tests {
         ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
     };
     use binius_hash::hash_serialize;
-    use rand::{SeedableRng, rng, rngs::StdRng};
+    use rand::{Rng, SeedableRng, rng, rngs::StdRng};
 
     use super::*;
     use crate::system::Packed;
@@ -773,29 +929,27 @@ mod tests {
         let shape = Shape::new(lens.to_vec(), vec![(0, 0); lens.len()], 1);
         let pool = BufferPool::new();
         let mut rng = StdRng::from_rng(&mut rng());
-        let tables: Vec<_> = lens
+        let tables: Vec<Vec<Word>> = lens
             .iter()
-            .map(|len| {
-                let mut all: Vec<_> = (0..*len).map(|_| B128::random(&mut rng)).collect();
-                all.resize(len.next_power_of_two(), B128::ZERO);
-                FieldBuffer::<Packed>::from_values(&all)
-            })
+            .map(|len| (0..2 * len).map(|_| Word(rng.next_u64())).collect())
             .collect();
-        let views: Vec<_> = tables.iter().map(|t| t.as_view()).collect();
+        let views: Vec<_> = tables.iter().map(|t| &t[..]).collect();
         let ntt =
             NeighborsLastMultiThread::new(GaoMateerPreExpanded::generate(shape.log_domain()), 1);
         let mut transcript = ProverTranscript::new(Drawn::default());
         let mut committed = shape.commit(&views, &mut transcript, &ntt, &mut rng, &&pool);
+        committed.lay_out(&shape, &views);
         // Each table is where the shape says
         for (i, (table, len)) in tables.iter().zip(lens).enumerate() {
             let (log, offset) = shape.place(i);
             let from = offset << log;
-            assert!((0..*len).all(|k| committed.array.get(from + k) == table.get(k)));
+            let own = |k: usize| table[2 * k].0 as u128 | (table[2 * k + 1].0 as u128) << 64;
+            assert!((0..*len).all(|k| committed.array().get(from + k) == B128::new(own(k))));
         }
         let mut point = |n| -> Vec<_> { (0..n).map(|_| B128::random(&mut rng)).collect() };
         let (rows, by_lane) = (point(shape.log_rows()), point(LOG_LANES));
         let (lanes, mask) = committed.at(&rows);
-        let within = |low: &[B128]| evaluate(&committed.array, &[low, &rows].concat());
+        let within = |low: &[B128]| evaluate(committed.laid_out(), &[low, &rows].concat());
         assert_eq!(
             evaluate(&FieldBuffer::<B128>::from_values(&lanes), &by_lane),
             within(&by_lane)
@@ -829,19 +983,17 @@ mod tests {
     fn a_leaf_beside_an_opened_one_tells_nothing() {
         let lens = [5000, 300];
         let shape = Shape::new(lens.to_vec(), vec![(0, 0); 2], 1);
-        let tables: Vec<FieldBuffer<B128>> = lens
-            .iter()
-            .map(|n| FieldBuffer::from_values(&vec![B128::new(7); n.next_power_of_two()]))
-            .collect();
-        let views: Vec<_> = tables.iter().map(|t| t.as_view()).collect();
+        let tables = lens.map(|n| vec![Word(7); 2 * n]);
+        let views = tables.each_ref().map(|t| &t[..]);
         let ntt = NeighborsLastMultiThread::new(GaoMateerPreExpanded::generate(shape.log_domain()), 1);
         let mut transcript = ProverTranscript::new(Drawn::default());
-        let all = shape.commit(&views, &mut transcript, &ntt, StdRng::seed_from_u64(1), &GlobalAllocator);
+        let mut all = shape.commit::<B128, _, _>(&views, &mut transcript, &ntt, StdRng::seed_from_u64(1), &GlobalAllocator);
+        all.lay_out(&shape, &views);
         let hasher = Hasher::with_allocator(GlobalAllocator);
         let leaves = hasher.layer(&all.tree, all.tree.log_len);
-        for i in [0, 1, 77] {
-            let lanes = all.lanes.chunk(LOG_LANES, i);
-            let known: Vec<B128> = lanes.iter_scalars().chain([all.mask_code.get(i)]).collect();
+        let places = [0, 1, 77, (1 << shape.fri.rs_code().log_len()) - 1];
+        for (i, lanes) in places.into_iter().zip(all.leaves(&shape, &ntt, &places)) {
+            let known: Vec<B128> = lanes.into_iter().chain([all.mask_code.get(i)]).collect();
             let guess = hash_serialize::<B128, LeafHash>(&known).unwrap();
             assert_ne!(guess, leaves[i]);
             let salted = [known, vec![all.salts[i]]].concat();
@@ -857,14 +1009,14 @@ mod tests {
         assert!(!opens(&lens, |_, at| at.lanes[3] += B128::ONE));
         // Another array, with what it has there: its codeword isn't the one in the leaves
         assert!(!opens(&lens, |all, at| {
-            all.array.set(77, B128::ZERO);
+            all.array.as_mut().unwrap().set(77, B128::ZERO);
             let (lanes, mask) = all.at(&at.rows);
             let lanes = FieldBuffer::<B128>::from_values(&lanes);
             at.value = mask + at.mask * evaluate(&lanes, &at.lanes);
         }));
         // Leaves that aren't those of the tree
         assert!(!opens(&lens, |all, _| {
-            all.lanes.as_mut().iter_mut().for_each(|w| *w += *w * *w)
+            all.mask_code.as_mut().iter_mut().for_each(|w| *w += *w * *w)
         }));
     }
 }

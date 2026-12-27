@@ -53,7 +53,11 @@ fn main() {
     let proof =
         stated::prove_process(&program, &module, asked(good), MOST, 1 << 25, rng()).unwrap();
     let shards = proof.shards.proofs.len();
-    println!("proved in {:?}, {shards} shards", start.elapsed());
+    let bytes: usize = proof.shards.proofs.iter().map(Vec::len).sum();
+    println!(
+        "proved in {:?}, {shards} shards, {bytes} bytes",
+        start.elapsed()
+    );
     let start = Instant::now();
     stated::verify(&program, &proof).unwrap();
     println!("verified in {:?}", start.elapsed());

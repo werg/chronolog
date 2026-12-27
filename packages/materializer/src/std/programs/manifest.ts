@@ -54,7 +54,7 @@ export const STANDARD_PROGRAMS: readonly StandardProgramEntry[] = [
   { name: 'chronolog/release-channel', release: 6, file: 'release-channel.mjs', builtins: ['chronolog:crypto'] },
   { name: 'chronolog/upgrade-planner', release: 2, file: 'upgrade-planner.mjs', builtins: [] },
   { name: 'chronolog/votes', release: 3, file: 'votes.mjs', builtins: [] },
-  { name: 'chronolog/private-state', release: 8, file: 'private-state.mjs', builtins: ['chronolog:crypto', 'chronolog:blob', 'chronolog:derive', 'chronolog:prolly'] },
+  { name: 'chronolog/private-state', release: 10, file: 'private-state.mjs', builtins: ['chronolog:crypto', 'chronolog:blob', 'chronolog:derive', 'chronolog:prolly'] },
   { name: 'chronolog/quotas', release: 2, file: 'quotas.mjs', builtins: [] },
   { name: 'chronolog/effects', file: 'effects.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'], closed: true, ref: 'EFFECTS_PROGRAM_REF', standard: false },
 ]

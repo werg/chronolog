@@ -1,0 +1,17 @@
+[package]
+name = "chronolog-zk"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "zk: checks the proof of a run inside the Chronolog OS (docs/WASI_PROCESS_PROOFS.md)"
+
+[[bin]]
+name = "zk"
+path = "src/main.rs"
+
+[dependencies]
+chronolog-run-statement = { path = "../run-statement" }
+chronolog-wasi-proof-core = { path = "../core" }
+serde_json = "1"
+sha2 = { version = "0.10.9", default-features = false }

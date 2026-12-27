@@ -82,7 +82,7 @@ const ALLOWED_PROC_IMPORTS: &[&str] = &[
     "log_query", "sql_query", "sql_exec", "source_query", "source_push", "user_lookup", "topic_write",
     "cas_get", "cas_put", "sha256", "sha1", "deflate_raw", "inflate_raw",
     "spawn", "last_out_len", "read_last_out", "poll_event", "await_input",
-    "tty_size", "present_frame", "zk_verify",
+    "tty_size", "present_frame", "zk_verify", "zk_verify_module",
 ];
 /// Dynamic-linking host functions imported from `env` (`DL_FUNCTIONS` in `wasm-instrumentation.ts`):
 /// `(name, i32_param_count)`, each returning one `i32`.
@@ -639,7 +639,7 @@ fn instrument_function_body(body: &[u8], type_param_count: u32, m: &FunctionMete
         let start = r.pos;
         let op = r.byte()?;
         let sub = skip_immediates(&mut r, op)?;
-        let simd_entry = if op == 0xfd { SIMD_TABLE[sub as usize] } else { 0 };
+        let simd_entry = if op == 0xfd { SIMD_TABLE[crate::fit(sub as u64)] } else { 0 };
         cost += if simd_entry != 0 { 1 + i64::from((simd_entry >> 4) & 3) } else { op_fuel(op) };
         if op == 0xfc && (sub == 8 || sub == 10 || sub == 11) {
             bulk_charge_sequence(&mut segment, m.fuel_global, scratch_i32);

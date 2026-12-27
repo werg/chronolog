@@ -13,19 +13,21 @@ fn hex(d: &[u8]) -> String {
 }
 const FUEL: [u8; 16] = [9, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
 fn run(salt: &Digest) -> [Digest; 16] {
+    run_with(salt, PROCESS_RULES, &outcome(End::Exit, -2, 0))
+}
+fn run_with(salt: &Digest, rules: &str, outcome: &[u8; 6]) -> [Digest; 16] {
     let args = args([&b"add"[..], "ü".as_bytes()]).unwrap();
     let environment =
         environment(1_700_000_000_000, "id", &[("B", "2"), ("A", "1=1")]).unwrap();
     let limits = limits(1 << 40, 1 << 26);
-    let outcome = outcome(End::Exit, -2, 0);
     leaves(hash, salt, |f| match f {
         Field::Program => &[7; 32],
-        Field::Rules => PROCESS_RULES.as_bytes(),
+        Field::Rules => rules.as_bytes(),
         Field::Args => &args,
         Field::Input => &[0, 255],
         Field::Environment => &environment,
         Field::Limits => &limits,
-        Field::Outcome => &outcome,
+        Field::Outcome => outcome,
         Field::Stdout => b"done\n",
         Field::Fuel => &FUEL,
         _ => &[],
@@ -43,6 +45,35 @@ fn a_run_has_the_name_that_all_give_it() {
             "0587b01695b7c0e66319714650aaab70d5f3a39075ec2e087fc0b3a39f5e8f4a",
             "406ed63f82b5094433ec207bff536b4792a14411d544b918566663987d9830bc",
             "0159b08bff7c36c51b5460c1963188b596fcb4c4aec9b138e920d44602f06d93",
+        ]
+    );
+}
+
+#[test]
+fn a_slice_says_that_it_is_one_whatever_it_ended_with() {
+    let ends = [
+        End::Exit,
+        End::Signal,
+        End::Trapped,
+        End::FuelExhausted,
+        End::StackExhausted,
+        End::ModuleRejected,
+        End::Deadlock,
+    ];
+    for (n, end) in ends.into_iter().enumerate() {
+        assert_eq!(outcome(end, 0, 0), [n as u8, 0, 0, 0, 0, 0]);
+        let slice = slice_outcome(SliceEnd::Ended(end), 0, 0);
+        assert_eq!(slice, [0x80 | n as u8, 0, 0, 0, 0, 0]);
+    }
+    let suspended = |code| slice_outcome(SliceEnd::Suspended, code, 0);
+    assert_eq!(suspended(0), [0x87, 0, 0, 0, 0, 0]);
+    let last = slice_outcome(SliceEnd::Ended(End::Exit), -2, 0);
+    let name = |o| hex(&names(hash, &run_with(&[3; 32], "a slice", &o)).run);
+    assert_eq!(
+        [name(last), name(suspended(1))],
+        [
+            "4ebd72ffcefbcb13fb84624797eab22a598cfdce7fc2e5fae1fc355c694810ac",
+            "55d84bf47b03e44c71d9a6ca1e02f502304afba1486aeee4c402493b93eb8c38"
         ]
     );
 }
@@ -100,4 +131,10 @@ fn a_journal_says_by_which_image_a_run_took_other_proofs() {
         !stands_by(&journal(&run, &by), &[3; 32]) && !stands_by(&[run, [0; 32]].concat(), &[0; 32])
     );
     assert!(!stands_by(&[], &by) && !stands_by(&[0; 33], &by) && !stands_by(&[2; 96], &by));
+}
+
+#[test]
+fn the_rules_of_slices_change_with_those_of_runs() {
+    let of_runs = chronolog_run_statement::PROCESS_RULES;
+    assert_eq!(chronolog_run_statement::SLICE_RULES, of_runs.replacen(' ', " quantum ", 1));
 }

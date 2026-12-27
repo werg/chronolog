@@ -20,6 +20,14 @@ unsafe extern "C" {
     fn put(space: u32, to: u32, from: *const u64, n: u32) -> i32;
     #[link_name = "source_push"]
     fn pages(most: u32, _: u32, _: u32, _: u32) -> i32;
+    #[link_name = "sha1"]
+    fn time(fuel: u32, _: u32, _: u32) -> i32;
+    #[link_name = "topic_write"]
+    fn look(memory: u32, _: u32, _: u32, _: u32) -> i32;
+    #[link_name = "spawn"]
+    fn begin(from: u32, to: u32, at: u32, _: u32) -> i32;
+    #[link_name = "deflate_raw"]
+    fn say_of_another(kind: u32, what: *const Claimed, _: u32, _: u32) -> i32;
 }
 
 /// The program goes on where the border says, until it comes back. Only for the system that runs programs, like the next two.
@@ -30,11 +38,55 @@ pub fn enter() {
 /// Puts words at the border.
 pub fn give(to: Border, words: &[u64]) {
     // SAFETY: it only reads the words
-    unsafe { put(Space::Border as u32, 8 * to as u32, words.as_ptr(), 8 * words.len() as u32) };
+    unsafe {
+        put(
+            Space::Border as u32,
+            8 * to as u32,
+            words.as_ptr(),
+            8 * words.len() as u32,
+        )
+    };
+}
+/// Words at the border that only slices of jobs have.
+pub fn give_at(word: u32, words: &[u64]) {
+    // SAFETY: it only reads the words
+    unsafe {
+        put(
+            Space::Border as u32,
+            8 * word,
+            words.as_ptr(),
+            8 * words.len() as u32,
+        )
+    };
+}
+/// Counts so much fuel in the machine's time.
+pub fn pay(fuel: u64) {
+    must(fuel < 1 << 31);
+    unsafe { time(fuel as u32, 0, 0) };
 }
 /// How many pages the program's memory has, and from now on it may have so many.
 pub fn room(most: u32) -> u32 {
     unsafe { pages(most, 0, 0, 0) as u32 }
+}
+
+/// From now on the window shows the memory with this number.
+pub fn see(memory: u32) {
+    // What is seen there changes with it, as if the call had written it
+    unsafe { look(memory, 0, 0, 0) };
+}
+/// The slots, globals and memory with the number `to`, which nobody has had so far, are those of `from`: as they were at this time before the run, or as they are now.
+pub fn bear(from: u32, to: u32, at: Option<u32>) {
+    unsafe { begin(from, to, at.unwrap_or(0), 0) };
+}
+
+/// Its lines are read as whole words that lie at a multiple of their size.
+#[repr(C, align(64))]
+struct Claimed([[u8; 32]; 2]);
+/// Says that there is another proof by who has this image, of the run with this name. It is for whoever folds that proof into this one to check: alone, a proof of this run doesn't hold.
+pub fn claim(image: &[u8; 32], name: &[u8; 32]) {
+    let what = Claimed([*image, *name]);
+    // SAFETY: it only reads them
+    unsafe { say_of_another(1, &what, 0, 0) };
 }
 
 pub fn no() -> ! {
@@ -77,7 +129,12 @@ unsafe impl GlobalAlloc for Pieces {
             }
             let at = NEXT.next_multiple_of(size.min(ALIGN));
             match at.checked_add(size) {
-                Some(to) if to as u64 <= (core::arch::wasm32::memory_size(0) as u64 * 65536).min(OWN) => NEXT = to,
+                Some(to)
+                    if to as u64
+                        <= (core::arch::wasm32::memory_size(0) as u64 * 65536).min(OWN) =>
+                {
+                    NEXT = to
+                }
                 _ => no(),
             }
             at as *mut u8
@@ -180,6 +237,12 @@ impl Message {
             at += p.len();
         }
         out
+    }
+    /// All of it, with what ends it.
+    pub fn words(&mut self) -> &mut [u64] {
+        let n = self.blocks.len() * 8;
+        // SAFETY: a block is 8 words, and they lie one after the other
+        unsafe { core::slice::from_raw_parts_mut(self.blocks.as_mut_ptr().cast(), n) }
     }
     pub fn at(&mut self, from: usize, n: usize) -> &mut [u8] {
         must(from.checked_add(n).is_some_and(|to| to <= self.len));

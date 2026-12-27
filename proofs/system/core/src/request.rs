@@ -99,6 +99,9 @@ pub fn read(text: &str, base: &Path) -> Read<(Invocation, Vec<u8>)> {
         };
         inv.users.push((string(u, "key")?, answer));
     }
+    if !inv.names_once() {
+        return Err(String::from("request: a name given twice"));
+    }
     Ok((inv, module))
 }
 

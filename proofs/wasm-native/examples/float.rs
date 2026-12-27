@@ -74,7 +74,8 @@ fn cost(body: &str, ty: &str, rounds: usize, hiding: bool) -> [f64; 6] {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let n = 1usize << args[0].parse::<usize>().unwrap();
+    // One round less, so that the comparisons after the loop have room in the same table
+    let n = (1usize << args[0].parse::<usize>().unwrap()) - 16;
     for op in &args[1..] {
         let (ty, name) = op.split_once('.').unwrap();
         let one = |to: &str, from: &str| match name {

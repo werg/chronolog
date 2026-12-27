@@ -1,8 +1,8 @@
 # Wasm-native proofs of runs with files and several programs
 
-Status: runs of one program with arguments, environment, files, clocks and descriptors have proofs (`stated::prove_process`). Runs that start other programs, fork or load libraries are designed here and have none yet. It belongs to the prototype in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
+Status: runs with arguments, environment, files, clocks and descriptors have proofs (`stated::prove_process`), also when they start other programs, fork, wait, and use pipes, sockets, signals and shared memory. Loaded libraries, threads and hidden sets of programs are designed here and have none yet. It belongs to the prototype in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
 
-A proof shows the same name as the reference gives ([RUN_STATEMENT.md](RUN_STATEMENT.md)), or there is no proof. The reference is `proofs/system`, and `proofs/system/cases.json` is the measure: 183 of its cases have a name. 58 runs of one program that need more than the closing module of `seal.wasm` were proved one by one, checked, and had the reference's name. `examples/cases.rs` does that again: `PROVE=1 cargo run --release --example cases [=name]..`.
+A proof shows the same name as the reference gives ([RUN_STATEMENT.md](RUN_STATEMENT.md)), or there is no proof. The reference is `proofs/system`, and `proofs/system/cases.json` is the measure: 183 of its cases have a name. The 151 of them that the compiled reference follows were proved one by one, checked, and had the reference's name. `examples/cases.rs` does that again: `PROVE=1 cargo run --release --example cases [=name]..`. With `REQUESTS=folder` it takes recorded commands instead.
 
 ## The choice: prove the reference's own system
 
@@ -22,6 +22,10 @@ Before it was built, records of programs' calls were run through the reference's
 | `posix-paths-outside` | paths | 322,583 | 5.6 s |
 | `posix-links-times` | links and times of files | 548,368 | 8.4 s, two shards |
 | `drive-write` | reads and writes files | 601,699 | 11.9 s, two shards |
+| `spawn-json` | a program starts another one | 453,580 | 5.5 s, 4 cores of an x86 machine, as below |
+| `pipeline-sealed` | three programs with pipes | 313,359 | 10.6 s, two shards |
+| `echo hello` | the shell of the sandbox | 1,294,025 | 13.4 s, three shards |
+| `cp README.md R2.md` | the shell of the sandbox, with files of its packages | 1,856,442 | 18.8 s, four shards |
 
 A shard has 1.2 to 1.4 MB and is checked in about 0.3 s. The system has 305,000 lines. All lines that everybody knows are pinned: a verifier commits to them once, and a run only pays for those that it reads.
 
@@ -47,13 +51,14 @@ The verifier has the system's lines, because they belong to what a proof is chec
 
 ## Starting and forking: cells are inherited
 
-Not built yet. A new process has a program's first memory and globals, and a forked one those of its parent. Both are one mechanism, and neither copies anything.
+A new process has a program's first memory and globals, and a forked one those of its parent. Both are one mechanism, and neither copies anything.
 
 Slots, globals and memory lie in regions of 2^30 cells, each at a multiple of that. A line that only the system has says: the region *to* is what the region *from* was at time *T*. When a process first touches a cell there, a row opens it with the value that the same cell of the other region has at *T*. The row reads that cell at *T*, as any access would. So the memory argument, which shows for each read that it takes the last value before it, shows here that the copy is exact. Cells that nobody touches cost nothing.
 
+- **Each region is born once.** All births of a kind of region form one line, in which each one says which was before it and is greater. The line begins above the regions that the verifier gives, and ends at a number that nobody else has, which the system bears last of all. Whether a birth is there twice therefore doesn't rest on the system's code.
 - **Each cell is opened once.** Two rows for the same cell would read the parent's cell at the same time. The accesses of a cell are one line of rising times, and that has each time once.
 - **Nothing else opens such a cell.** The spaces whose cells begin with zero or with the program's data are given by the verifier, and no region that is inherited lies in them. A page that a process adds has rows of its own, which need the time when it was added. If the parent added a page after *T*, its cells weren't there at *T*, and there is nothing to read.
-- **A program's first state** belongs to a number that the verifier gives it. The first instance of a program is that state itself. Every other one inherits from it as it was before the run: a run begins at time 2^14, and the earlier times are for this, one for each number.
+- **A program's first state** belongs to a number that the verifier gives it. The first instance of a program is that state itself; that no second one takes it is what the system's own code sees to. Every other one inherits from it as it was before the run: a run begins at time 2^14, and the earlier times are for this, one for each number.
 - **A fork of a fork** reads a cell that is itself inherited, and so on.
 
 The tables of functions and the bytes for `memory.init` are never changed (instructions that change a table are refused), so all processes of a program share them.
@@ -74,11 +79,15 @@ The reference refuses files over 16 MiB, and so does this.
 
 **Hidden.** A hidden program today is a file with one commitment, and a translation shows once that it comes from a module. Here the file has all programs of the run, and the translation compiles the whole set. A set is translated once and serves all runs that may start these programs. The commitment says nothing of how many there are.
 
-**How much a proof can hold.** The numbers of lines have room for about 15 million. The CPython of the sandbox (3.13, without the newer exceptions) is 1,025,000 lines, and the system 305,000. A proof puts all lines into a table, whether they ran or not, so for short runs of large programs the table costs more than the run. It could be shared by all runs of a program, by committing to it once. That is a matter of its own. A function may have 4,096 slots at most; `chronolog-shell` has one with 4,454 and is refused until that is wider. Programs with WebAssembly's exceptions are refused by the rules of the reference itself.
+**How much a proof can hold.** The numbers of lines have room for about 15 million. The CPython of the sandbox (3.13, without the newer exceptions) is 1,025,000 lines, and the system 305,000. A proof puts all lines into a table, whether they ran or not, so for short runs of large programs the table costs more than the run. It could be shared by all runs of a program, by committing to it once. That is a matter of its own. Programs with WebAssembly's exceptions are refused by the rules of the reference itself.
 
 ## What hiding leaves open
 
-As for a run of one program, only the class of the size and the number of shards show. All processes, calls, files and programs are rows of the same tables, so their number shows only in that. That there is a system at all shows, as said above. The number of proofs that a run took could show in how it is folded; that belongs to `zk_verify` and is not part of this.
+As for a run of one program, only the class of the size and the number of shards show. All processes, calls and files are rows of the same tables, so their number shows only in that. That there is a system at all shows, as said above.
+
+**The programs that a run may start show today, also with a salt.** The verifier makes the system's facts and lines from their modules, so whoever checks a proof has to be told which they are. Hidden sets of programs close this: then a commitment stands for all of them, and says nothing of how many there are.
+
+The number of proofs that a run took could show in how it is folded; that belongs to `zk_verify` and is not part of this.
 
 ## What a cheating prover could try
 
@@ -95,6 +104,7 @@ Each line has a test that makes these rows, in the manner of `tests/cheats.rs`, 
 | | a cell of a child opened as zero | no space that begins with zero has it |
 | | a cell of a child opened twice | the parent's cell has only one access at *T* |
 | | a page of the child that the parent added later | the page's time |
+| | a region that is born twice, or is there already | the line of births rises |
 | | a birth that the system didn't say, or one with another time | a row of inheritance looks up the line's message, which has *T* |
 | | fewer pages counted for the charge | the system reads them |
 | order | another process runs first, or a wait ends early | the system's own code decides, in proved steps |
@@ -116,7 +126,7 @@ These shared cases have a name by the reference's interpreter, and its compiled 
 | Cases | Reason |
 | --- | --- |
 | `large-file` | a changed file over 16 MiB or the memory limit |
-| `log-device`, `log-as-files`, `log-in-the-root` | the log as a device or as files |
+| `log-device`, `log-in-the-root` | the log as a device or as files |
 | `memory-missing`, `memory-empty` | a call of a program without memory |
 | `spawn-request-fuel-fraction`, `spawn-request-fuel-unsafe` | a request in JSON with a number that isn't whole or is too large |
 | `posix-cannot-start` | the start of a program that can't start |
@@ -132,8 +142,8 @@ A proof tells the difference between "refused" and "false" as little as before: 
 
 1. The machine: numbers of processes in the frame, fuel in the time, the call to the system. Done.
 2. The system with one process: environment, grants, clocks, random numbers, the drive. Done.
-3. Several programs: `chronolog_proc.spawn`, `posix_spawn`, exec, waiting, budgets, pipes.
-4. Fork.
+3. Several programs: `chronolog_proc.spawn`, `posix_spawn`, exec, waiting, budgets, pipes. Done.
+4. Fork. Done. Turns of more than 100 million fuel while others wait are still refused.
 5. Loaded libraries, then threads.
 6. Hidden sets of programs.
 

@@ -1,6 +1,9 @@
 //! Compared with the runtime (`bench/pausing/pages.ts` writes `pages.txt`), and what nobody may be told.
 use sha2::{Digest as _, Sha256};
-use state::{Broken, Children, Digest, HOLE, Nodes, PAGE, Page, Pages, State, follow, page};
+use state::{
+    Broken, Children, Digest, HOLE, Nodes, PAGE, PAGE_AT, PAGE_END, PAGE_HEAD, PAGE_WORDS, Page,
+    Pages, State, follow, page, put_page,
+};
 use std::collections::BTreeMap;
 
 fn sha(parts: &[&[u8]]) -> Digest {
@@ -248,4 +251,20 @@ fn every_part_of_a_state_is_in_its_name() {
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), 9);
+}
+
+/// The message of a page, put together word by word, is the one that is hashed.
+#[test]
+fn a_page_lies_in_its_message_as_it_is_hashed() {
+    for seed in 1..=3u32 {
+        let bytes: [u8; PAGE] = std::array::from_fn(|i| {
+            ((i as u32).wrapping_mul(seed.wrapping_mul(2654435761)) >> 24) as u8
+        });
+        let mut whole = [&PAGE_HEAD[..], &bytes, &PAGE_END, &[0x80]].concat();
+        whole.resize(8 * (PAGE_AT + PAGE_WORDS), 0);
+        let mut words = [u64::MAX; PAGE_WORDS];
+        put_page(&mut words, &bytes);
+        let put: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(put, whole[8 * PAGE_AT..]);
+    }
 }

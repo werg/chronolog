@@ -146,3 +146,15 @@ fn a_run_checks_other_proofs() {
         assert!(checks(by, true, "", &name).unwrap().output().contains("\"exitCode\":8"));
     }
 }
+
+#[test]
+fn a_slice_is_shown_as_one() {
+    use chronolog_run_statement::{outcome, slice_outcome, End, SliceEnd};
+    let shown = |bytes: &[u8]| chronolog_wasi_proof_core::view::view(Field::Outcome, bytes).map(|v| v.canonical_string());
+    assert_eq!(shown(&outcome(End::Exit, 0, 0)).unwrap(), r#"{"code":0,"end":"exit","signal":0}"#);
+    assert_eq!(shown(&slice_outcome(SliceEnd::Ended(End::Exit), 0, 0)).unwrap(), r#"{"code":0,"end":"exit","signal":0,"slice":true}"#);
+    assert_eq!(shown(&slice_outcome(SliceEnd::Suspended, 0, 0)).unwrap(), r#"{"code":0,"end":"suspended","signal":0,"slice":true}"#);
+    for no in [[7, 0, 0, 0, 0, 0], [0x88, 0, 0, 0, 0, 0]] {
+        assert_eq!(shown(&no), None);
+    }
+}

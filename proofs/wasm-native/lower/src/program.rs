@@ -5,10 +5,15 @@ pub const FRAME: u64 = 4096;
 pub const RETURN: u32 = 4095;
 pub const SLOTS: u64 = 1 << 60;
 pub const GLOBALS: u64 = 2 << 60;
-/// Where nothing is: no proof goes on from there.
-pub const NOWHERE: u32 = 0xff_ffff;
-/// Lines and globals of a program begin here if another module closes its runs. That one begins at 0.
-pub const GUEST_LINES: u32 = 1 << 20;
+/// A line is known by its number in its module, in so many bits, and above them by the number of the module among those of a run. Lines only say the first, so they are the same wherever a module stands; a row
+/// goes on in the module that it is in. Only [`Class::Settle`] and [`Class::Go`] go to another one.
+pub const LINE_BITS: u32 = 24;
+pub const LINE_MASK: u64 = (1 << LINE_BITS) - 1;
+/// Where nothing is, in any module: no proof goes on from there.
+pub const NOWHERE: u32 = LINE_MASK as u32;
+/// Of a program whose runs another module closes, which is the first one.
+pub const GUEST_LINES: u64 = 1 << LINE_BITS;
+/// Globals of a program begin here if another module closes its runs. That one begins at 0.
 pub const GUEST_GLOBALS: u32 = 1024;
 /// How many it can have.
 pub const GUEST_ROOM: u32 = 1 << 20;
@@ -41,7 +46,7 @@ pub const FUEL_BIT: u32 = 33;
 /// What a line can cost by itself. One that costs more has a [`Class::Look`] before it.
 pub const LINE_FUEL: u64 = 15;
 
-/// How a run ended that did not exit, and the line where that is written down: each has three, after those by which a program begins and exits. Rows of the machine lead there, so these places are the same for
+/// How a run ended that did not exit, and the line where that is written down: each has three, after those by which a program begins and exits. Rows of the machine lead there, so these places are the same in
 /// all programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -55,7 +60,7 @@ pub enum Ended {
 impl Ended {
     pub const ALL: [Self; 3] = [Self::Trapped, Self::TooDeep, Self::Stopped];
     pub const fn line(self) -> u32 {
-        GUEST_LINES + 5 + 3 * (self as u32 - 1)
+        5 + 3 * (self as u32 - 1)
     }
 }
 /// Frames of the module that closes a run come first.
@@ -90,7 +95,22 @@ pub enum Space {
     Image = 13,
     /// Where a program and the system that runs it meet ([`Border`]).
     Border = 14,
+    /// Where a program can stop, and its lines for that ([`crate::slices::sites`]).
+    Sites = 15,
 }
+
+/// Cells that one owner or one memory has lie in regions of so many bits, each at a multiple of its size: a [`Class::Bear`] says of a whole region that it begins as another one was.
+pub const REGION: u32 = 30;
+/// The regions of what has this number as an owner and as a memory: slots, globals of the owner, those of the memory, and the memory itself. As the first one's place, and the bit where the number begins.
+pub const REGIONS: [(u64, u32); 4] = [
+    (SLOTS, OWNER),
+    (GLOBALS, OWNER),
+    (GLOBALS, MEMORY),
+    (memory_of(0), WINDOW + 1 - 3),
+];
+
+/// Nobody has the last two numbers. The very last one is the end of the line of births, and the one before is what it begins as.
+pub const LAST_NUMBERS: [u64; 2] = [NUMBERS - 2, NUMBERS - 1];
 
 /// The first cell of the memory that a frame's word names.
 pub const fn memory_of(who: u64) -> u64 {
@@ -114,13 +134,17 @@ pub enum Border {
     SystemFrame = 6,
     /// How much fuel there may be in the time before the program has used up what it was given: only for whoever makes the proof, who has to stop it there.
     Allowed = 7,
-    Arguments = 8,
+    /// The time from which on the program's turn is over.
+    Due = 8,
+    Arguments = 9,
 }
 impl Border {
     pub const fn cell(self) -> u64 {
         Space::Border.first_cell() + self as u64
     }
 }
+/// The program has asked whether others go on, as [`Border::Why`] has it.
+pub const ASKED: u64 = 4;
 /// The first import of a program, as [`Border::Why`] has it.
 pub const CALL: u64 = 16;
 /// Calls of the system have fewer arguments.
@@ -147,7 +171,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Go, Settle, Halt, FSum, FMul
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Due, Go, Bear, Claim, Settle, Halt, FSum, FMul
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,9 +197,9 @@ impl Inst {
         let to = (self.b as u64) << 24 | (self.next as u64) << 36;
         self.a as u64 | (self.d as u64) << 12 | to | self.fuel << 60
     }
-    pub fn tuple(&self, line: u32, reads: u64) -> Vec<u64> {
+    pub fn tuple(&self, line: u64, reads: u64) -> Vec<u64> {
         vec![
-            line as u64,
+            line,
             self.class as u64,
             self.fields(),
             self.c[0],
@@ -225,6 +249,20 @@ pub mod floats {
         pub const DEMOTE: u64 = 1 << 38;
         /// Of `f64`, to an `f32`.
         pub const NARROW: u64 = 1 << 37;
+        /// Where else to go, if a comparison holds: 24 bits from here on.
+        pub const WHERE: u32 = 1;
+        /// How `a` compares to `b`, by `a - b`. A row that isn't one has none of the following flags up to `MAX`.
+        pub const ORDER: u64 = 1 << 43;
+        /// One of the two, or the canonical NaN.
+        pub const PICK: u64 = 1 << 44;
+        /// The comparison holds if it is less, if it is equal, or if what these say isn't so. Neither is for a NaN.
+        pub const LESS: u64 = 1 << 45;
+        pub const EQUAL: u64 = 1 << 46;
+        pub const NOT: u64 = 1 << 47;
+        /// The greater one of the two.
+        pub const MAX: u64 = 1 << 48;
+        /// An `f64`, of which goes away what it has no place for, and nothing is rounded up. All nine bits together.
+        pub const DIRECTED: u64 = 0x1ff << 25;
 
         pub const F64: u64 = 0;
         pub const F32: u64 = TO_F32 | OF_F32 | B_F32;
@@ -232,6 +270,19 @@ pub mod floats {
         /// The sum of two `f64`, rounded once to an `f32`. For whole numbers of 64 bits: such a sum is 0 or at least 1.
         pub const F64_TO_F32: u64 = TO_F32 | NARROW;
         pub const DOWN: u64 = F64_TO_F32 | DEMOTE;
+
+        /// 1 if it is so (`LESS`, `EQUAL`, `NOT`) and 0 if not.
+        pub const fn compare(so: u64, narrow: bool) -> u64 {
+            SUB | ORDER | so | if narrow { OF_F32 | B_F32 } else { 0 }
+        }
+        /// Whether these are the flags of a comparison.
+        pub const fn compares(flags: u64) -> bool {
+            flags & (ORDER | PICK) == ORDER
+        }
+        /// The lesser one of two, or the greater.
+        pub const fn pick(max: bool, narrow: bool) -> u64 {
+            SUB | ORDER | PICK | if max { MAX } else { 0 } | if narrow { F32 } else { 0 }
+        }
     }
 
     /// What a row of the chip for products does.
@@ -261,7 +312,6 @@ pub mod floats {
 #[derive(Clone, Debug, Default)]
 pub struct Unit {
     pub lines: Vec<Inst>,
-    pub first_line: u32,
     /// Where its frames can be, from and to: what lies further is too deep.
     pub stack: (u64, u64),
     /// Those of its memory, from the first number that the machine doesn't have for itself on, and after them those of its owner.
@@ -289,6 +339,10 @@ pub const HEADER: usize = 8;
 pub const LINE: usize = 5;
 
 impl Unit {
+    /// Where its lines begin in a run.
+    pub fn first_line(&self) -> u64 {
+        ((self.who & OWNER_MASK) >> OWNER) << LINE_BITS
+    }
     /// Where its first cell of memory is.
     pub fn first_cell(&self) -> u64 {
         match (self.system, self.own) {
@@ -494,6 +548,8 @@ pub struct Program {
     pub first: Unit,
     /// The program, if its runs are closed. A verifier doesn't have it if it is hidden.
     pub guest: Option<Unit>,
+    /// Those that a run may start besides, with a system: each has lines, tables and numbers of its own.
+    pub others: Vec<Unit>,
     pub hidden: bool,
     /// What the verifier tells whoever closes the run: cells of [`Space::Facts`].
     pub facts: Vec<(u64, u64)>,
@@ -504,7 +560,11 @@ impl Program {
     /// What a verifier has of it.
     pub fn known(&self) -> impl Iterator<Item = &Unit> {
         let guest = self.guest.as_ref().filter(|_| !self.hidden);
-        [&self.first].into_iter().chain(guest)
+        [&self.first].into_iter().chain(guest).chain(&self.others)
+    }
+    /// Everything that has lines.
+    pub fn units(&self) -> Vec<&Unit> {
+        [&self.first].into_iter().chain(&self.guest).chain(&self.others).collect()
     }
 }
 

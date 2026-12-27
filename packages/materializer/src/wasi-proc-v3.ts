@@ -33,6 +33,7 @@ import {
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
+import type { WasiProcessProofProfile } from './wasi-process-verifier.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
@@ -40,7 +41,7 @@ import {
 import { watchedCalls } from './wasi-watch.js'
 import { madeWith, posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU } from './process-signals.js'
-import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
+import { PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet, type RunMount } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
@@ -216,8 +217,6 @@ const POSIX_HELD_MEMORY_BYTES = 1024 * 1024 * 1024
  * worker's, holds 3000 of the largest (those of functions with many locals), Firefox's and WebKit's over 8000.
  */
 const MAX_STACKED_UNITS = 1024, HOST_FRAME_UNITS = 8
-/** What a pipe takes from a process that cannot stop until it is read: the unpacked archive it writes before `tar` starts. */
-const UNSTOPPED_PIPE_BYTES = 64 * 1024 * 1024
 /** The processes of a job that have an instance at one time. */
 const MAX_LIVE_INSTANCES = 32
 /** A run's stdout or stderr past this refuses it (`wasi:output_too_large`). */
@@ -521,7 +520,6 @@ async function storePureWasiProcV3Memo(drvHash: string, result: WasiProcV3RunRes
 /** Tests: forget every compiled module (the next run compiles its modules again). */
 export function clearCompiledWasiProcV3Modules(): void {
   compiledV3Cache.clear()
-  compiledV3Bytes = 0
   ownV3Cache.clear()
   compiledSideCache.clear()
   takenV3Cache.clear()
@@ -588,12 +586,14 @@ export function clearPureWasiProcV3Memo(): void {
 
 /**
  * Up to `limit` bytes of programs, the least recently used let go first; the last one stays however
- * large it is. What it holds changes how long a run takes, never what it does.
+ * large it is. Of the largest no more than half the limit counts: one that has no room beside the
+ * others (Bun's, 400 MB) would push them out, and be pushed out by the next of them, each time it is
+ * started. What it holds changes how long a run takes, never what it does.
  */
 export class ProgramCache<V extends { readonly bytes: Uint8Array }> {
   readonly #kept = new Map<string, V>()
   #bytes = 0
-  constructor(private readonly limit: number) {}
+  constructor(private readonly limit: () => number) {}
 
   get(key: string): V | undefined {
     const hit = this.#kept.get(key)
@@ -613,8 +613,11 @@ export class ProgramCache<V extends { readonly bytes: Uint8Array }> {
     this.#bytes += value.bytes.byteLength - (this.#kept.get(key)?.bytes.byteLength ?? 0)
     this.#kept.delete(key)
     this.#kept.set(key, value)
+    const limit = this.limit()
     for (const [oldest, { bytes }] of this.#kept) {
-      if (this.#bytes <= this.limit || oldest === key) return
+      if (this.#bytes <= limit || oldest === key) return
+      const largest = Math.max(...[...this.#kept.values()].map(program => program.bytes.byteLength))
+      if (this.#bytes - Math.max(0, largest - limit / 2) <= limit) return
       this.#kept.delete(oldest)
       this.#bytes -= bytes.byteLength
     }
@@ -656,9 +659,10 @@ const callsProcesses = (bytes: Uint8Array): boolean => importsFunction(bytes, (m
 
 /**
  * What a program is run for: `child`, one that another started, always stops where it waits; `root` does if it has the calls to
- * wait for another process; `plain`, in a resident process's step, never does.
+ * wait for another process, and is alone in its job if not. So whoever is in a job with others runs in the form that stops, unless
+ * its program has none on any device (`runsWhole`).
  */
-type ProgramUse = 'plain' | 'root' | 'child'
+type ProgramUse = 'root' | 'child'
 
 /**
  * Up to this size a program is compiled where it is started (`posix-processes-v1`). Stopping to
@@ -669,29 +673,12 @@ const COMPILE_IN_PLACE_BYTES = 16 * 1024 * 1024
 // source builds, whoever vouches for what. A build a run took (its own kept one, a claimed or a
 // pinned one) is cached apart, by its stored root, so a run is given it only when its own builds
 // name it again.
-const compiledV3Cache = new Map<string, CompiledV3Module>()
-let compiledV3Bytes = 0
+const compiledV3Cache = new ProgramCache<CompiledV3Module>(() => Math.max(32 * 1024 * 1024, Math.floor(keptProgramBytes() / 2)))
 /** The programs runs built themselves: apart, so that a hundred small ones do not push out the tools. */
-const ownV3Cache = new ProgramCache<CompiledV3Module>(256 * 1024 * 1024)
+const ownV3Cache = new ProgramCache<CompiledV3Module>(() => 256 * 1024 * 1024)
 const compiledSideCache = new Map<string, OpenLibrary>()
 const takenV3Cache = new Map<string, CompiledV3Module>()
 const takenSideCache = new Map<string, OpenLibrary>()
-
-function cacheSetV3(key: string, mod: CompiledV3Module): void {
-  const prev = compiledV3Cache.get(key)
-  if (prev !== undefined) {
-    compiledV3Bytes -= prev.bytes.byteLength
-    compiledV3Cache.delete(key)
-  }
-  compiledV3Cache.set(key, mod)
-  compiledV3Bytes += mod.bytes.byteLength
-  const budget = Math.max(32 * 1024 * 1024, Math.floor(keptProgramBytes() / 2))
-  while (compiledV3Cache.size > 1 && compiledV3Bytes > budget) {
-    const oldestKey = compiledV3Cache.keys().next().value!
-    compiledV3Bytes -= compiledV3Cache.get(oldestKey)!.bytes.byteLength
-    compiledV3Cache.delete(oldestKey)
-  }
-}
 
 function cacheSet<V>(cache: Map<string, V>, key: string, value: V, limit = MAX_COMPILED_CACHE): void {
   if (cache.size >= limit && !cache.has(key)) cache.delete(cache.keys().next().value!)
@@ -1040,18 +1027,13 @@ const inHand = (bytes: Uint8Array): ProgramSource => ({ held: () => true, read: 
 function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes: number, asked: ProgramUse, builds?: RunBuilds, own = false): CompiledV3Module {
   const plainKey = `${source}:${maxMemoryBytes}`, stoppingKey = `${plainKey}:stopping`, use = deepPrograms.has(plainKey) ? 'child' : asked
   const fits = (mod: CompiledV3Module | undefined): mod is CompiledV3Module => mod !== undefined &&
-    (mod.dynamic || mod.runsWhole === true || (use === 'plain' ? mod.stoppable === undefined : (use === 'child' || mod.coop) === (mod.stoppable !== undefined)))
+    (mod.dynamic || mod.runsWhole === true || (use === 'child' || mod.coop) === (mod.stoppable !== undefined))
   if (own || program.held()) for (const key of use === 'child' ? [stoppingKey, plainKey] : [plainKey, stoppingKey]) {
-    const hit = own ? ownV3Cache.get(key) : compiledV3Cache.get(key)
-    if (!fits(hit)) continue
-    if (!own) {
-      compiledV3Cache.delete(key)
-      compiledV3Cache.set(key, hit)
-    }
-    return hit
+    const hit = (own ? ownV3Cache : compiledV3Cache).get(key)
+    if (fits(hit)) return hit
   }
   // A build kept beyond one run is taken instead of lowering and metering the source again.
-  if (!own) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : use === 'plain' ? [ANY_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
+  if (!own) for (const lowerings of use === 'child' ? [CHILD_BUILDS] : [ANY_BUILDS, ['stopping'] as const]) {
     const stored = builds?.takeMain(source, maxMemoryBytes, lowerings) ?? null
     if (stored === null) break
     let taken = takenV3Cache.get(`${stored.lowering}:${stored.root}`)
@@ -1064,7 +1046,7 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
     if (use !== 'child' && taken.stoppable !== undefined || fits(taken)) return taken
   }
   const bytes = program.read()
-  const lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || use === 'root' && callsProcesses(bytes) ? 'stopping' : 'static'
+  const lowering: MainLowering = isDynamicMain(bytes) ? 'main' : use === 'child' || callsProcesses(bytes) ? 'stopping' : 'static'
   const build = mainBuild(bytes, maxMemoryBytes, lowering, own)
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
@@ -1072,7 +1054,7 @@ function compileV3Module(source: string, program: ProgramSource, maxMemoryBytes:
   if (own) ownV3Cache.set(key, mod)
   else {
     builds?.made(wasiProcV3BuildKey(source, { maxMemoryBytes, lowering }), build)
-    cacheSetV3(key, mod)
+    compiledV3Cache.set(key, mod)
   }
   return mod
 }
@@ -2297,7 +2279,7 @@ export interface WasiProcV3Observer {
   /** Optional import wrapper (used by process-proof capture to guard unprovable imports on scheduled runs too). */
   readonly wrapImports?: (imports: WebAssembly.Imports, isRoot: boolean) => WebAssembly.Imports
   /** A proof that the run checked itself (`chronolog_proc.zk_verify`), and what it was told: 1 that it holds. */
-  readonly proofChecked?: (proof: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
+  readonly proofChecked?: (proof: { readonly profile: WasiProcessProofProfile; readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
   /** The store that the run's files are read from, those of its packages and of the drive, in place of the run's own. */
   readonly filesFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
   /** The same for the content that it asks for by hash (`cas_get`). */
@@ -2831,10 +2813,9 @@ function buildProcessHost(
     chargeOps(WASI_PROC_V3_PROCESS_START_FUEL)
     syncFuelToWasm()
   }
-  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. The proof guest shows none. */
+  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. */
   const deviceAt = (full: string) => {
-    const { schedule, signals, halts } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
-    if (node !== undefined) halts?.(full)
+    const { schedule, signals } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
     return node === undefined ? null : { ...node, size: 0, mode: node.kind === 'dir' ? 0o755 : 0o666, updatedAtMs: 0, readOnly: false }
   }
   const ext = new WasiExt(table, {
@@ -2872,9 +2853,8 @@ function buildProcessHost(
 
   /** What the directory at `path` has. */
   const directory = (path: string): ReturnType<DemandVfs['readdir']> => {
-    const { schedule, signals, halts } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
+    const { schedule, signals } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
     if (signals === undefined || items === null || (path !== '/dev' && path !== '/dev/pts')) return items
-    halts?.(path)
     return [...items, ...table.net.devicesIn(path, schedule.placeOf(table.pid)!.session)].sort((a, b) => (a.name < b.name ? -1 : 1))
   }
 
@@ -3688,7 +3668,9 @@ function* runJob(
     const turn: ProcessTurn = {
       stop: null, over: -1n, fork: null, inside: own.mod.stoppable === undefined ? 1 : 0,
       scheduler: {
-        schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
+        schedule, stop,
+        // Not where a proof is asked for: writing on would hide a wait, which no such program may have there
+        stays: own.mod.runsWhole === true && !shared.exactTraps,
         time: shared.time,
         signalled: () => table.signals.next(schedule.thread ?? pid) !== 0,
         tables: () => [...procs.values()].map(p => p.state.table),
@@ -4674,7 +4656,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             return loadWasiFault(cas, error, readPart, hydrated, options.fetchMissing).catch(() => false).then(loaded => {
               // Why it could not be loaded is this device's matter and never the program's: the loop meets the failure itself
               if (!loaded) throw error
-              void faults.after(error)
+              void faults.after(error, true)
               perfCount('wasi-proc-v3.fault-pause')
             })
           },
@@ -4686,7 +4668,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         if (descriptor.queriesLog === true) {
           const cfsHints = isRecord(inputs.chronologFs) ? inputs.chronologFs : {}
           vfs.setChronologFs(new ChronologFs({
-            cas,
+            cas: shared.cas,
             partition: readPart,
             content,
             charge: bytes => { shared.charge(bytes) },

@@ -27,12 +27,16 @@ mod device;
 pub mod dylink;
 pub mod host;
 pub mod json;
+pub mod log;
+mod log_files;
 pub mod meter;
 pub mod packages;
 pub mod schedule;
 pub mod script;
 pub mod shared_maps;
+pub mod side_atomics;
 pub mod signals;
+pub mod slices;
 pub mod sockets;
 pub mod staging;
 pub mod statement;
@@ -48,6 +52,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use host::{Instance, Launch, Process, Shared, Stop};
 use statement::{Header, Invocation, ModuleIdentity, Outcome, RunResult, Stated};
+
+/// A size or a place in memory. In a guest these have 32 bits, and a cast would cut a larger number off: the run would go on with
+/// another number than the runtime's, and its proof would say so. Here such a run ends without a proof (`tools/check-proof-casts.ts`
+/// finds each cast that doesn't come by here).
+pub fn fit(n: u64) -> usize {
+    usize::try_from(n).expect("a size that this machine has")
+}
 
 /// How execution of one instance's `_start` ended, as seen by the engine.
 pub enum End {
@@ -95,20 +106,19 @@ pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result
         vfs: vfs::Vfs::new(core::mem::take(&mut inv.drive), inv.packages.clone(), inv.package_inodes, inv.time_ms),
         packages: core::mem::take(&mut inv.packages),
         executables: core::mem::take(&mut inv.executables),
-        writes_allowed: core::mem::take(&mut inv.writes),
-        queries_log: inv.queries_log,
         proven: inv.proven.filter(|_| inv.by != [0; 32]).map(|proven| (proven, inv.by)),
-        answers: core::mem::take(&mut inv.answers).into_iter().collect(),
         users: core::mem::take(&mut inv.users).into_iter().collect(),
         ..Default::default()
     };
-    sh.vfs.log_files = inv.queries_log;
+    sh.vfs.log.asks = inv.queries_log;
+    sh.vfs.log.writes_allowed = core::mem::take(&mut inv.writes);
+    sh.vfs.log.answers = core::mem::take(&mut inv.answers).into_iter().collect();
     sh.posix_processes = inv.processes.as_deref() == Some("posix-processes-v1");
     if sh.posix_processes {
         sh.vfs.enable_posix();
     }
     for text in inv.args.iter().chain(inv.env.iter().map(|(_, value)| value)).chain(sh.packages.iter().map(|(_, package)| package)) {
-        sh.heard.extend(vfs::parse_cas_ref(text));
+        sh.vfs.log.heard.extend(vfs::parse_cas_ref(text));
     }
     sh.superuser = inv.env.iter().any(|(name, value)| name == "UID" && value == "0");
     sh.set_limit(inv.max_fuel);
@@ -157,6 +167,9 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
     if sh.holds_much() {
         return Err(outside("a run that may hold more than 1 GiB in files"));
     }
+    if sh.vfs.log.asks_much(header.max_fuel, sh.used()) {
+        return Err(outside("so many questions to the log, or so late, that the runtime may refuse them"));
+    }
     let outcome = match result {
         Ok(code) => Outcome::Exit(code),
         Err(Stop::Exit(code)) => Outcome::Exit(code),
@@ -196,9 +209,9 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         r.stderr.bytes = err.to_vec();
         r.cwd = core::mem::take(&mut sh.last);
         r.commands = sh.vfs.staged_commands(false).map_err(stopped)?;
-        r.writes = core::mem::take(&mut sh.staged);
+        r.writes = core::mem::take(&mut sh.vfs.log.staged);
     }
-    r.reads = statement::reads_json(&sh.vfs.read_entries, &sh.vfs.read_dirs, &sh.log_reads, &sh.user_reads, sh.vfs.read_mounted);
+    r.reads = statement::reads_json(&sh.vfs.read_entries, &sh.vfs.read_dirs, &sh.vfs.log.reads, &sh.user_reads, sh.vfs.read_mounted);
     // What is no text goes by reference, and of an output that is too large first stdout, then stderr, then all files
     if !r.stdout.bytes.is_empty() && (r.stdout.text().is_none() || !statement::fits(&r)) {
         r.stdout.by_reference();

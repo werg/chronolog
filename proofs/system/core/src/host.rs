@@ -10,7 +10,7 @@
 //! through [`Spawner`], exactly as the runtime runs it.
 //!
 //! Outside the profile (stops with [`Stop::Unsupported`]; the prover refuses instead of proving a
-//! different program): the log as files (`/src` and the like), `deflate_raw`/`inflate_raw`, and JSON numbers that are not
+//! different program): `/proc` and writes to the log as files, `deflate_raw`/`inflate_raw`, and JSON numbers that are not
 //! safe integers.
 
 use crate::content::{Content, Hash};
@@ -361,6 +361,11 @@ impl Table {
     }
 }
 
+/// What a call of the host costs that moves `bytes` and `items`.
+fn host_fuel(bytes: u64, items: u64) -> u64 {
+    HOST_CALL_FUEL + if bytes > 0 { HOST_CALL_FUEL + bytes / HOST_BYTES_PER_FUEL } else { 0 } + list_fuel(items)
+}
+
 // --- The run ------------------------------------------------------------------------------
 
 /// Everything one run shares across its process tree.
@@ -388,7 +393,6 @@ pub struct Shared {
     pub packages: Vec<(String, String)>,
     pub executables: Vec<Executable>,
     pub(crate) spawn_count: u32,
-    pub writes_allowed: Vec<String>,
     /// The run's first process was started with `UID=0`: it writes files whatever their mode.
     pub superuser: bool,
     /// `descriptor.processes === 'posix-processes-v1'`: POSIX descriptor allocation, signals, modes and spawn limits.
@@ -405,13 +409,6 @@ pub struct Shared {
     pub killed_pids: Vec<u32>,
     /// Signal that ended the root process (other than `SIGXCPU`), if any.
     pub root_signal: Option<i32>,
-    /// Staged topic writes, in first-write topic order.
-    pub staged: Vec<(String, Vec<Json>)>,
-    pub queries_log: bool,
-    /// Recorded topic query answers by `canonicalJson([topic, query])`.
-    pub answers: BTreeMap<String, Json>,
-    pub log_reads: Vec<Json>,
-    pub(crate) log_seen: BTreeSet<String>,
     pub users: BTreeMap<String, UserAnswer>,
     pub user_reads: BTreeMap<String, String>,
     /// Of the job that runs.
@@ -420,8 +417,6 @@ pub struct Shared {
     pub(crate) proven: Option<(crate::statement::Proven, [u8; 32])>,
     /// The proofs that the run took, each once: the image and the SHA-256 of the journal.
     pub(crate) given: Vec<([u8; 32], [u8; 32])>,
-    /// The content that the run has heard of (`admittedCas`): what its question names, then what answers and the content it reads name, and what it makes.
-    pub(crate) heard: BTreeSet<Hash>,
 }
 
 impl Shared {
@@ -620,6 +615,18 @@ impl Shared {
         self.charge_call(inst, bytes, 0)
     }
 
+    /// `dl_param_counts` of a program without libraries: how many entries its table has from one on, and for each that fits that nothing is known of it, since it is the program's own (`dylink.rs`).
+    pub fn param_counts_of_none(&mut self, inst: &mut dyn Instance, table: u32, args: &[u64]) -> HostResult {
+        let [from, count, out] = [0, 1, 2].map(|i| args.get(i).map_or(0, |&v| v as u32));
+        let there = table.saturating_sub(from);
+        let length = count.min(there);
+        self.charge_host(inst, u64::from(length))?;
+        let to = out as usize..out as usize + length as usize;
+        let Some(counts) = inst.memory().get_mut(to) else { return Ok(0) };
+        counts.fill(255);
+        Ok(there)
+    }
+
     /// Read a file from the VFS for `dlopen` (`DynamicLinkHost.readFile`), recording VFS reads and
     /// charging `HOST_CALL_FUEL + hostBytesFuel(st.size)` exactly as `wasi-proc-v3.ts` does.
     #[cfg(feature = "reference")]
@@ -654,8 +661,7 @@ impl Shared {
     }
     /// `chargeHost(bytes, items)`: a call, the bytes it moves and the list it walks.
     fn charge_call(&mut self, inst: &mut dyn Instance, bytes: u64, items: u64) -> Result<(), Stop> {
-        let extra = if bytes > 0 { HOST_CALL_FUEL + bytes / HOST_BYTES_PER_FUEL } else { 0 };
-        self.pay(inst, HOST_CALL_FUEL + extra + list_fuel(items))
+        self.pay(inst, host_fuel(bytes, items))
     }
     fn pay(&mut self, inst: &mut dyn Instance, units: u64) -> Result<(), Stop> {
         if units == 0 {
@@ -694,6 +700,14 @@ impl Shared {
             .iter()
             .position(|e| e.package == package && e.bin == bin)
             .ok_or_else(|| Stop::Fault(alloc::format!("WITNESS_MISSING: executable {package} {bin}")))
+    }
+
+    /// How much was written to both outputs, also by the slices before.
+    pub fn written(&self, sink: usize) -> [u64; 2] {
+        [self.sinks[sink].stdout_total, self.sinks[sink].stderr_total]
+    }
+    pub fn wrote_before(&mut self, sink: usize, written: [u64; 2]) {
+        [self.sinks[sink].stdout_total, self.sinks[sink].stderr_total] = written;
     }
 
     fn new_sink(&mut self) -> usize {
@@ -907,7 +921,7 @@ impl Shared {
             Ok(path) => path,
             Err(errno) => return Ok(errno),
         };
-        Ok(match self.vfs.stat(&path)?.map(|st| st.kind) {
+        Ok(match self.vfs.shown(&path)?.map(|st| st.kind) {
             None => ERRNO_NOENT,
             Some(NodeKind::Dir) => {
                 self.enter(table, &path, false);
@@ -948,21 +962,23 @@ impl Shared {
         self.all_maps.get(&pid).map_or(FutexWord::Local(at), |pm| pm.word(at))
     }
 
-    fn target_len(&self, target: SharedTarget) -> usize {
-        match target {
-            SharedTarget::File { desc, .. } => self.descs[desc].size() as usize,
-            SharedTarget::Anon(idx) => self.anon_buffers[idx].len(),
-        }
+    /// How many of the `len` bytes at `from` a mapped file or buffer has. A place may lie past 4 GiB, where a `usize` of a guest ends.
+    fn target_has(&self, target: SharedTarget, from: u64, len: u64) -> usize {
+        let size = match target {
+            SharedTarget::File { desc, .. } => self.descs[desc].size(),
+            SharedTarget::Anon(idx) => self.anon_buffers[idx].len() as u64,
+        };
+        crate::fit(len.min(size.saturating_sub(from)))
     }
     /// What a mapped file or buffer has at `from`, all of which must be there.
-    fn target_part(&self, target: SharedTarget, from: usize, len: usize) -> Result<Vec<u8>, Stop> {
+    fn target_part(&self, target: SharedTarget, from: u64, len: usize) -> Result<Vec<u8>, Stop> {
         match target {
             SharedTarget::File { desc, .. } => {
                 let mut out = alloc::vec![0; len];
-                self.descs[desc].data.read(from as u64, &mut out)?;
+                self.descs[desc].data.read(from, &mut out)?;
                 Ok(out)
             }
-            SharedTarget::Anon(idx) => Ok(self.anon_buffers[idx][from..from + len].to_vec()),
+            SharedTarget::Anon(idx) => Ok(self.anon_buffers[idx][crate::fit(from)..][..len].to_vec()),
         }
     }
 
@@ -991,10 +1007,10 @@ impl Shared {
         let mut taken = Vec::new();
         for (addr, offset, target, from, to) in todo {
             self.charge_host(inst, to - from)?;
-            let at = (u64::from(addr) + (from - offset)) as usize;
-            let len = (to - from) as usize;
-            let there = len.min(self.target_len(target).saturating_sub(from as usize));
-            let slice = if there > 0 { self.target_part(target, from as usize, there)? } else { Vec::new() };
+            let at = crate::fit(u64::from(addr) + (from - offset));
+            let len = crate::fit(to - from);
+            let there = self.target_has(target, from, to - from);
+            let slice = if there > 0 { self.target_part(target, from, there)? } else { Vec::new() };
             let mem = inst.memory();
             if there > 0 {
                 mem[at..at + there].copy_from_slice(&slice);
@@ -1021,8 +1037,7 @@ impl Shared {
                         continue;
                     }
                 }
-                let content_len = self.target_len(m.target);
-                let shown = (m.len as usize).min(content_len.saturating_sub(m.offset as usize));
+                let shown = self.target_has(m.target, m.offset, u64::from(m.len));
                 if shown > 0 {
                     out.push((m.clone(), shown));
                 }
@@ -1040,7 +1055,7 @@ impl Shared {
             for (m, shown) in &written {
                 let start = m.addr as usize;
                 let slice = &mem[start..start + *shown];
-                let content = self.target_part(m.target, m.offset as usize, *shown)?;
+                let content = self.target_part(m.target, m.offset, *shown)?;
                 for (from, to) in shared_maps::diff_blocks(&content, slice) {
                     changes.push((m.clone(), from, to, slice[from..to].to_vec()));
                 }
@@ -1055,21 +1070,21 @@ impl Shared {
                 SharedTarget::Anon(idx) => {
                     self.charge_host(inst, len)?;
                     let buf = &mut self.anon_buffers[idx];
-                    let end = (off + len) as usize;
+                    let end = crate::fit(off + len);
                     if end > buf.len() {
                         buf.resize(end, 0);
                     }
-                    buf[off as usize..end].copy_from_slice(&bytes);
+                    buf[crate::fit(off)..end].copy_from_slice(&bytes);
                     ERRNO_SUCCESS
                 }
                 SharedTarget::File { desc, .. } => {
                     let old = self.descs[desc].size();
                     let end = off + len;
                     Process::change_file(self, inst, desc, old.max(end), len, |_, data| {
-                        if end as usize > data.len() {
-                            data.resize(end as usize, 0);
+                        if crate::fit(end) > data.len() {
+                            data.resize(crate::fit(end), 0);
                         }
-                        data[off as usize..end as usize].copy_from_slice(&bytes);
+                        data[crate::fit(off)..crate::fit(end)].copy_from_slice(&bytes);
                     })?
                 }
             };
@@ -1117,10 +1132,6 @@ impl Shared {
         next
     }
 
-    fn askable(&self, topic: &str) -> bool {
-        self.staged.iter().any(|(t, _)| t == topic)
-    }
-
     /// What was written to `/dev/chronolog` of a request that isn't whole yet.
     pub(crate) fn device_request(&mut self, desc: usize) -> &mut Vec<u8> {
         &mut self.descs[desc].request
@@ -1135,38 +1146,7 @@ impl Shared {
 
     /// `askTopic(topic, query)`.
     pub(crate) fn ask_topic(&mut self, topic: &str, query: Json) -> Result<Json, Stop> {
-        let error = |e: &str| Json::Object(alloc::vec![(String::from("error"), Json::Str(String::from(e)))]);
-        if !self.queries_log {
-            return Ok(error("PROC_LOG_QUERY_DISABLED"));
-        }
-        if self.askable(topic) {
-            return Ok(error("vm:read_after_write"));
-        }
-        let key = Json::Array(alloc::vec![Json::Str(String::from(topic)), query.clone()]).canonical_string();
-        canonical_limits(&key)?;
-        let ans = self.answers.get(&key).cloned().ok_or_else(|| Stop::Fault(alloc::format!("WITNESS_MISSING: answer {key}")))?;
-        if self.log_seen.insert(key) {
-            // `RepeatedQueries`: from here on the runtime counts the work they repeat
-            if self.log_seen.len() > PROVEN_QUERIES {
-                return unsupported("more than 255 questions to the log");
-            }
-            // The program gets the answer as it is written and the statement names it in canonical order: they are to be one
-            let said = ans.canonical_string();
-            if ans.stringify_string() != said {
-                return Err(Stop::Fault(alloc::format!("WITNESS_FORGED: an answer of {topic} in another order")));
-            }
-            let digest = vfs::digest_str(&said);
-            self.log_reads.push(Json::Object(alloc::vec![
-                (String::from("topic"), Json::Str(String::from(topic))),
-                (String::from("query"), query),
-                (String::from("answer"), Json::Str(digest)),
-            ]));
-            // The same answer names nothing new another time
-            if let Some(value) = ans.get("value") {
-                content_named(value, &mut self.heard);
-            }
-        }
-        Ok(ans)
+        self.vfs.log.ask(topic, query)
     }
 
     /// The program that a process starts (`startable`), whose start is paid here. Under `posix-processes-v1` it hears of one
@@ -1200,9 +1180,9 @@ impl Shared {
         if self.posix_processes {
             self.vfs.held += json_bytes(&entry) + 2 * topic.len() as u64;
         }
-        match self.staged.iter_mut().find(|(t, _)| t == topic) {
+        match self.vfs.log.staged.iter_mut().find(|(t, _)| t == topic) {
             Some((_, list)) => list.push(entry),
-            None => self.staged.push((String::from(topic), alloc::vec![entry])),
+            None => self.vfs.log.staged.push((String::from(topic), alloc::vec![entry])),
         }
     }
 }
@@ -1218,18 +1198,6 @@ fn json_bytes(value: &Json) -> u64 {
         }
     }
     1024 + of(value)
-}
-
-/// The questions a run may ask before the runtime counts what they repeat (`FREE_QUERIES`).
-const PROVEN_QUERIES: usize = 255;
-
-/// `canonicalJson`'s default bounds (65,536 bytes; nesting and node counts are far above any
-/// accepted request here): exceeding them throws.
-fn canonical_limits(text: &str) -> Result<(), Stop> {
-    if text.len() > 65_536 {
-        return unsupported("a question of more than 64 KiB");
-    }
-    Ok(())
 }
 
 /// `guestJson(text)`: text that is no JSON is refused.
@@ -1367,7 +1335,7 @@ fn pieces(sh: &mut Shared, inst: &mut dyn Instance, ptr: u32, count: u32, most: 
         if base + take > mem.len() as u64 {
             return outside();
         }
-        parts.push(base as usize..(base + take) as usize);
+        parts.push(crate::fit(base)..crate::fit(base + take));
         total += take;
     }
     Ok((parts, total))
@@ -1391,7 +1359,7 @@ fn get_u32(mem: &[u8], ptr: u64) -> Result<u32, Stop> {
         return outside();
     }
     let mut b = [0u8; 4];
-    b.copy_from_slice(&mem[ptr as usize..ptr as usize + 4]);
+    b.copy_from_slice(&mem[crate::fit(ptr)..crate::fit(ptr) + 4]);
     Ok(u32::from_le_bytes(b))
 }
 fn get_i32(mem: &[u8], ptr: u64) -> Result<i32, Stop> {
@@ -1401,7 +1369,7 @@ fn set_bytes(mem: &mut [u8], src: &[u8], ptr: u64) -> Result<(), Stop> {
     if src.len() as u64 + ptr > mem.len() as u64 {
         return outside();
     }
-    mem[ptr as usize..ptr as usize + src.len()].copy_from_slice(src);
+    mem[crate::fit(ptr)..crate::fit(ptr) + src.len()].copy_from_slice(src);
     Ok(())
 }
 /// `GuestMemory.range(ptr, len)`.
@@ -1497,7 +1465,7 @@ fn resolve_path(sh: &mut Shared, path: &str, follow: bool) -> Result<Result<Stri
             Ok(at) => at,
             Err(errno) => return Ok(Err(errno)),
         };
-        match sh.vfs.stat(&at)? {
+        match sh.vfs.shown(&at)? {
             None => return Ok(Err(ERRNO_NOENT)),
             Some(st) if st.kind != NodeKind::Dir => return Ok(Err(ERRNO_NOTDIR)),
             Some(_) => {}
@@ -1519,11 +1487,11 @@ const PAGE: u64 = 65536;
 
 /// `length` bytes of the vectors in a row, from the one at `from`.
 fn gather(mem: &[u8], vectors: &[(u64, u64)], from: u64, length: u64) -> Vec<u8> {
-    let (mut skip, mut bytes) = (from, Vec::with_capacity(length as usize));
+    let (mut skip, mut bytes) = (from, Vec::with_capacity(crate::fit(length)));
     for &(base, len) in vectors {
         let part = len.saturating_sub(skip).min(length - bytes.len() as u64);
         let at = base + skip.min(len);
-        bytes.extend_from_slice(&mem[at as usize..(at + part) as usize]);
+        bytes.extend_from_slice(&mem[crate::fit(at)..crate::fit(at + part)]);
         skip = skip.saturating_sub(len);
     }
     bytes
@@ -1637,6 +1605,15 @@ impl Process {
         Process::build(launch, table, sink, 0)
     }
 
+    /// What it hasn't read of its input. It has that as its first descriptor.
+    pub fn unread<'a>(&self, sh: &'a Shared) -> &'a [u8] {
+        match self.entry(sh, 0).map(|e| (&e.data, e.offset)) {
+            Some((Content::Held(bytes), at)) => bytes.get(crate::fit(at.max(0) as u64)..).unwrap_or(&[]),
+            // Of a job in slices neither is so
+            _ => unreachable!("input that isn't held"),
+        }
+    }
+
     fn entry<'a>(&self, sh: &'a Shared, fd: i32) -> Option<&'a OpenFd> {
         self.table.files.get(&fd).map(|&i| &sh.descs[i])
     }
@@ -1706,7 +1683,7 @@ impl Process {
             Ok(found) => found,
             Err(errno) => return Ok(Err(errno)),
         };
-        if slash && sh.vfs.stat(&full)?.is_some_and(|st| st.kind != NodeKind::Dir) {
+        if slash && sh.vfs.shown(&full)?.is_some_and(|st| st.kind != NodeKind::Dir) {
             return Ok(Err(ERRNO_NOTDIR));
         }
         Ok(Ok(full))
@@ -1761,7 +1738,7 @@ impl Process {
             return Ok(Some(Stat { kind: NodeKind::Dir, ino: 10, size: 0, mode: 0o755, updated_at_ms: 0, mtime_ns: None, target: None, read_only: false, committed: false }));
         }
         let path = sh.descs[i].path.clone();
-        sh.vfs.stat(&path)
+        sh.vfs.shown(&path)
     }
 
     /// `fd` is new: whether a program that takes this one's place gets it.
@@ -1825,7 +1802,7 @@ impl Process {
         if rc != ERRNO_SUCCESS {
             return Ok(rc);
         }
-        let rc = Self::change_file(sh, inst, index, size, gained, |_, data| data.resize(size as usize, 0))?;
+        let rc = Self::change_file(sh, inst, index, size, gained, |_, data| data.resize(crate::fit(size), 0))?;
         if rc == ERRNO_SUCCESS {
             let after = sh.descs[index].size();
             sh.on_file_changed(self.table.pid, index, inst, before, after, size, 0)?;
@@ -1864,7 +1841,24 @@ impl Process {
         if field != "proc_exit" && inst.memory().is_empty() {
             return unsupported("a call of a program without memory");
         }
-        match self.answer(sh, sp, inst, module, field, args) {
+        let owed = |sh: &mut Shared| core::mem::take(&mut sh.vfs.log.files.owed);
+        if !owed(sh).is_empty() {
+            return unsupported("source that is read outside of a call");
+        }
+        let answer = self.answer(sh, sp, inst, module, field, args);
+        if sh.vfs.log.uncounted() {
+            let used = sh.used() + sh.left().saturating_sub(inst.fuel().max(0) as u64);
+            sh.vfs.log.count(used);
+        }
+        // The runtime charges for each directory of `/src` as it reads it, and where the fuel ends there it has read no more
+        let units: u64 = owed(sh).into_iter().map(|bytes| host_fuel(bytes, 0)).sum();
+        if units > 0 {
+            if matches!(answer, Err(Stop::FuelExhausted | Stop::FuelLimit)) || sh.sync_from(inst).is_err() || units > sh.left() {
+                return unsupported("the end of the fuel while /src is read");
+            }
+            sh.pay(inst, units)?;
+        }
+        match answer {
             Err(Stop::Refused { errno, read }) => {
                 sh.charge_host(inst, read)?;
                 Ok(if module == "chronolog_proc" { -2i32 as u32 } else { errno })
@@ -1899,7 +1893,7 @@ impl Process {
                     set_bytes(mem, item, ptr)?;
                     let nul = ptr + item.len() as u64;
                     if nul < mem.len() as u64 {
-                        mem[nul as usize] = 0;
+                        mem[crate::fit(nul)] = 0;
                     }
                     ptr += item.len() as u64 + 1;
                 }
@@ -2211,7 +2205,7 @@ impl Process {
                     }
                     return Ok(ERRNO_NOENT);
                 }
-                let Some(st) = sh.vfs.stat(&full)? else { return Ok(ERRNO_NOENT) };
+                let Some(st) = sh.vfs.shown(&full)? else { return Ok(ERRNO_NOENT) };
                 write_filestat(inst.memory(), u64::from(u(4)), &st)?;
                 Ok(ERRNO_SUCCESS)
             }
@@ -2365,7 +2359,7 @@ impl Process {
                 }
                 sh.charge_host(inst, (tl + rl) as u64)?;
                 let topic = read_str(inst.memory(), u(0), u(1))?;
-                if !sh.writes_allowed.iter().any(|t| *t == topic) {
+                if !sh.vfs.log.may_write(&topic) {
                     return Ok(-3i32 as u32);
                 }
                 let Ok(text) = read_str(inst.memory(), u(2), u(3)) else { return Ok(-2i32 as u32) };
@@ -2414,7 +2408,7 @@ impl Process {
                 if !topic_ok(&topic, if sql { "db" } else { "source" }) {
                     return Ok(-2i32 as u32);
                 }
-                if !sh.writes_allowed.iter().any(|t| *t == topic) {
+                if !sh.vfs.log.may_write(&topic) {
                     return Ok(-3i32 as u32);
                 }
                 let req = parse_object(&read_str(inst.memory(), u(2), u(3))?)?;
@@ -2439,6 +2433,10 @@ impl Process {
                 let unsupported = || Err(Stop::Unsupported(String::from("chronolog_proc.zk_verify")));
                 let (rl, jl) = (u(1) as usize, u(3) as usize);
                 let mem = inst.memory();
+                // Our own proofs may be larger, and are for another checker
+                if valid(mem, s(0), rl as i64) && mem[u(0) as usize..][..rl].starts_with(b"wasm-native/") {
+                    return unsupported();
+                }
                 if rl == 0 || rl > 1024 * 1024 || jl > 32 * 1024 || !valid(mem, s(0), rl as i64) || !valid(mem, s(2), jl as i64) || (s(4) != 0 && !valid(mem, s(4), 32)) {
                     return Ok(-2i32 as u32);
                 }
@@ -2462,12 +2460,12 @@ impl Process {
             ("chronolog_proc", "cas_get") => {
                 let name = read_str(inst.memory(), u(0), u(1))?;
                 let Some(hash) = vfs::parse_cas_ref(&name).or_else(|| vfs::parse_hex32(&name)) else { return Ok(-2i32 as u32) };
-                if !sh.heard.contains(&hash) {
+                if !sh.vfs.log.heard.contains(&hash) {
                     return Ok(-3i32 as u32);
                 }
                 // The runtime has it or gives no answer, and so it is with the witness
                 let node = sh.vfs.packages.nodes.get(&hash)?.clone();
-                sh.heard.extend(&node.links);
+                sh.vfs.log.heard.extend(&node.links);
                 sh.charge_host(inst, node.bytes.len() as u64)?;
                 self.write_out(inst, node.bytes.clone(), u(2), u(3))
             }
@@ -2479,7 +2477,7 @@ impl Process {
                     _ => None,
                 };
                 let Some(mut links) = links else { return Ok(-2i32 as u32) };
-                if links.iter().any(|link| !sh.heard.contains(link)) {
+                if links.iter().any(|link| !sh.vfs.log.heard.contains(link)) {
                     return Ok(-3i32 as u32);
                 }
                 if bytes.len() > MAX_NODE_BYTES {
@@ -2489,7 +2487,7 @@ impl Process {
                 links.sort_unstable();
                 links.dedup();
                 let hash = crate::cas::cas_node_hash(&bytes, &links);
-                sh.heard.insert(hash);
+                sh.vfs.log.heard.insert(hash);
                 set_bytes(inst.memory(), crate::cas::hex(&hash).as_bytes(), u64::from(u(4)))?;
                 Ok(64)
             }
@@ -2881,6 +2879,9 @@ impl Process {
                 if sh.vfs.stat(&full)?.is_some() {
                     return Ok(ERRNO_EXIST);
                 }
+                if sh.vfs.shows_log(&full) {
+                    return Ok(ERRNO_PERM);
+                }
                 sh.sync_vfs_clock();
                 sh.vfs.write_file_shared(&full, Content::default(), false, Some(vfs::MODE_FIFO | i64::from(s(3) & !self.table.umask)))
             }
@@ -2972,7 +2973,7 @@ impl Process {
                 let (none, draws) = (d.path == "/dev/null", d.path.ends_with("random"));
                 let (parts, total) = pieces(sh, inst, iovs, iovs_len, if none { 0 } else { u64::MAX })?;
                 sh.charge_call(inst, total, if draws { total.div_ceil(32) } else { 0 })?;
-                let bytes = if draws { self.random(sh, total as usize) } else { Vec::new() };
+                let bytes = if draws { self.random(sh, crate::fit(total)) } else { Vec::new() };
                 let (mem, mut at) = (inst.memory(), 0);
                 for part in parts {
                     if draws {
@@ -3035,8 +3036,8 @@ impl Process {
                 let end = start + total;
                 sh.holds_pages(start, total);
                 let rc = Self::change_file(sh, inst, i, old.max(end), total, |mem, data| {
-                    data.resize(old.max(end) as usize, 0);
-                    let mut at = start as usize;
+                    data.resize(crate::fit(old.max(end)), 0);
+                    let mut at = crate::fit(start);
                     for part in parts {
                         data[at..at + part.len()].copy_from_slice(&mem[part.clone()]);
                         at += part.len();
@@ -3086,7 +3087,7 @@ impl Process {
         let path = sh.descs[i].path.clone();
         let items = match sh.descs[i].package_dir.clone() {
             Some(items) => items,
-            None => match sh.vfs.readdir(&path)? {
+            None => match sh.vfs.listed(&path)? {
                 Some(items) => items,
                 None => return Ok(vfs::ERRNO_NOENT),
             },
@@ -3100,7 +3101,7 @@ impl Process {
             let mem = inst.memory();
             let mut k = cookie as u64;
             while k < items.len() as u64 && off < cap {
-                let it = &items[k as usize];
+                let it = &items[crate::fit(k)];
                 let name = it.name.as_bytes();
                 let mut header = [0u8; 24];
                 header[0..8].copy_from_slice(&(k + 1).to_le_bytes());
@@ -3109,14 +3110,14 @@ impl Process {
                 header[20..24].copy_from_slice(&u32::from(filetype(it.kind, it.fifo)).to_le_bytes());
                 if cap - off < 24 {
                     // A truncated final dirent, even inside its header.
-                    set_bytes(mem, &header[..(cap - off) as usize], u64::from(buf) + off)?;
+                    set_bytes(mem, &header[..crate::fit(cap - off)], u64::from(buf) + off)?;
                     off = cap;
                     break;
                 }
                 set_bytes(mem, &header, u64::from(buf) + off)?;
                 off += 24;
                 let copy = (name.len() as u64).min(cap - off);
-                set_bytes(mem, &name[..copy as usize], u64::from(buf) + off)?;
+                set_bytes(mem, &name[..crate::fit(copy)], u64::from(buf) + off)?;
                 off += copy;
                 if copy < name.len() as u64 {
                     break;
@@ -3180,6 +3181,32 @@ impl Process {
         let excl = oflags & 4 != 0;
         let trunc = oflags & 8 != 0;
         let append = fdflags & 1 != 0;
+        let writes = rights == 0 || rights & RIGHT_FD_WRITE != 0;
+        let reads = rights == 0 || rights & RIGHT_FD_READ != 0;
+        if let Some(device) = sh.vfs.job_device(&full) {
+            if creat && excl {
+                return Ok(ERRNO_EXIST);
+            }
+            if device.kind != NodeKind::Dir {
+                // What is behind it is not in the statement: a terminal, or an exchange with the outside
+                return if want_dir { Ok(ERRNO_NOTDIR) } else { unsupported(&full) };
+            }
+            if creat || trunc {
+                return Ok(vfs::ERRNO_ISDIR);
+            }
+            self.install(sh, fd, OpenFd::new(FdKind::Dir, &full, false, false, Vec::new()));
+            return Ok(ERRNO_SUCCESS);
+        }
+        if sh.vfs.shows_log(&full) {
+            let opened = match sh.vfs.open_log(&full, oflags, writes)? {
+                Ok(opened) => opened,
+                Err(errno) => return Ok(errno),
+            };
+            let kind = if opened.stat.kind == NodeKind::Dir { FdKind::Dir } else { FdKind::File };
+            let desc = OpenFd { data: opened.content, base: true, file: sh.descs.len(), write_only: !reads, ..OpenFd::new(kind, &full, false, append, Vec::new()) };
+            self.install(sh, fd, desc);
+            return Ok(ERRNO_SUCCESS);
+        }
         let mut st = sh.vfs.stat(&full)?;
         let is_new = st.is_none();
         if st.is_some() && creat && excl {
@@ -3241,9 +3268,8 @@ impl Process {
         if sealed && (trunc || rights & RIGHT_FD_WRITE != 0) {
             return Ok(ERRNO_ACCES);
         }
-        let reads = rights == 0 || rights & RIGHT_FD_READ != 0;
         if sh.posix_processes && vfs::is_fifo(st.kind, st.mode) {
-            let writes = !sealed && (rights == 0 || rights & RIGHT_FD_WRITE != 0);
+            let writes = !sealed && writes;
             let rc = self.open_fifo(sh, &full, fd, reads, writes, fdflags & 4 != 0);
             if rc == ERRNO_SUCCESS {
                 self.next_fd = fd + 1;
@@ -3274,7 +3300,7 @@ impl Process {
                 return Ok(rc);
             }
         }
-        let writable = !st.read_only && !sealed && (rights == 0 || rights & RIGHT_FD_WRITE != 0);
+        let writable = !st.read_only && !sealed && writes;
         let file = shared.map_or(sh.descs.len(), |i| sh.descs[i].file);
         let desc = OpenFd { data, base, file, write_only: !reads, ..OpenFd::new(FdKind::File, &full, writable, append, Vec::new()) };
         self.install(sh, fd, desc);
@@ -3289,7 +3315,7 @@ impl Process {
         }
         let p = u64::from(ptr as u32);
         let mem = inst.memory();
-        mem[p as usize..p as usize + 24].fill(0);
+        mem[crate::fit(p)..crate::fit(p) + 24].fill(0);
         let ft = if kind != EndpointKind::Socket {
             sockets::FILETYPE_UNKNOWN
         } else if sock_type == sockets::DGRAM {
@@ -3333,7 +3359,7 @@ impl Process {
         }
         let p = u64::from(ptr as u32);
         let mem = inst.memory();
-        mem[p as usize..p as usize + 64].fill(0);
+        mem[crate::fit(p)..crate::fit(p) + 64].fill(0);
         set_u64(mem, p + 8, u64::from(id))?;
         let ft = if kind != EndpointKind::Socket {
             sockets::FILETYPE_UNKNOWN
@@ -3404,7 +3430,7 @@ impl Process {
             }
             return Ok(ERRNO_NOENT);
         }
-        let Some(st) = sh.vfs.stat(&full)? else { return Ok(ERRNO_NOENT) };
+        let Some(st) = sh.vfs.shown(&full)? else { return Ok(ERRNO_NOENT) };
         let mem = inst.memory();
         Self::write_posix_mode(mem, u64::from(out_ptr), &st)?;
         write_filestat(mem, u64::from(out_ptr), &st)?;
@@ -3624,7 +3650,8 @@ impl Process {
         }
         if kind == EndpointKind::Socket && sock_type == sockets::DGRAM {
             if write {
-                let bytes = gather(inst.memory(), &vectors, 0, total);
+                // A longer one than a pipe holds is refused, however long it is
+                let bytes = gather(inst.memory(), &vectors, 0, total.min(PROCESS_PIPE_CAPACITY as u64 + 1));
                 return self.send_dgram(sh, inst, id, fd, &bytes, out, None, 0, &[]);
             }
             return self.recv_dgram(sh, inst, id, fd, &vectors, out, 0, None, None);
@@ -3849,7 +3876,7 @@ impl Process {
                     }
                 };
                 if let (0, 1.., Some((to, fds))) = (size, room, passes) {
-                    sh.pass(self.table.net, to, fds, room as usize);
+                    sh.pass(self.table.net, to, fds, crate::fit(room));
                 }
                 sh.schedule.put(pipe, &gather(inst.memory(), vectors, size, room));
                 size += room;
@@ -3864,7 +3891,7 @@ impl Process {
             let mem = inst.memory();
             for &(base, len) in vectors {
                 let part = len.min(bytes.len() as u64 - size);
-                mem[base as usize..(base + part) as usize].copy_from_slice(&bytes[size as usize..(size + part) as usize]);
+                mem[crate::fit(base)..crate::fit(base + part)].copy_from_slice(&bytes[crate::fit(size)..crate::fit(size + part)]);
                 size += part;
             }
         }
@@ -3955,9 +3982,9 @@ impl Process {
         let mem = inst.memory();
         let mut size = 0usize;
         for &(base, len) in vectors {
-            let take = (len as usize).min(length.saturating_sub(size));
+            let take = crate::fit(len.min(length.saturating_sub(size) as u64));
             let src_start = 8 + addr_len + size;
-            mem[base as usize..base as usize + take].copy_from_slice(&frame[src_start..src_start + take]);
+            mem[crate::fit(base)..crate::fit(base) + take].copy_from_slice(&frame[src_start..src_start + take]);
             size += take;
         }
         set_u32(mem, u64::from(out as u32), size as u32)?;
@@ -4740,7 +4767,7 @@ impl Process {
         let target = match &package {
             Some(p) => sh.package_ref(p).map(String::from),
             None => match req.get("program").and_then(Json::as_str).and_then(|named| vfs::parse_cas_ref(named).or_else(|| vfs::parse_hex32(named))) {
-                Some(hash) if sh.heard.contains(&hash) => {
+                Some(hash) if sh.vfs.log.heard.contains(&hash) => {
                     let named = crate::cas::cas_ref(&hash);
                     // The statement says of the programs of packages what they are, and of no others
                     if !sh.packages.iter().any(|(_, package)| *package == named) {
@@ -4891,7 +4918,7 @@ impl Startable<'_> {
                 None => sh.vfs.read_overlay(path).0,
             },
         };
-        let mut head = alloc::vec![0; file.len().min(SCRIPT_HEAD as u64) as usize];
+        let mut head = alloc::vec![0; crate::fit(file.len().min(SCRIPT_HEAD as u64))];
         file.read(0, &mut head)?;
         sh.vfs.note_read(path);
         Ok(head)
@@ -5001,32 +5028,6 @@ pub(crate) fn write_entry(command: &str, arguments: Json) -> Json {
 /// `JSON.stringify(ans.error !== undefined ? {ok: false, error} : {ok: true, value: value ?? null})`.
 /// `DEFAULT_CAS_MAX_CHUNK_BYTES`.
 const MAX_NODE_BYTES: usize = 4 * 1024 * 1024;
-
-/// `contentResourceHashes`: the content that a value names, in references and in descriptors.
-pub(crate) fn content_named(value: &Json, names: &mut BTreeSet<Hash>) {
-    match value {
-        Json::Str(text) => names.extend(vfs::parse_cas_ref(text)),
-        Json::Array(items) => items.iter().for_each(|item| content_named(item, names)),
-        Json::Object(fields) => {
-            names.extend(described(value, fields));
-            fields.iter().for_each(|(_, field)| content_named(field, names));
-        }
-        _ => {}
-    }
-}
-/// `contentHash` of an object: a small one with one of three profiles.
-fn described(value: &Json, fields: &[(String, Json)]) -> Option<Hash> {
-    let hash = |name| value.get(name).and_then(Json::as_str).and_then(vfs::parse_hex32);
-    let named = match value.get("profile")?.as_str()? {
-        "authored-content-v1" => hash("applicationId").and(hash("id")),
-        "chronolog-blob-v2" | "chronolog-content-map/v1" => hash("hash"),
-        _ => None,
-    }?;
-    let len16 = |text: &str| text.encode_utf16().count();
-    let characters: usize = fields.iter().map(|(name, field)| len16(name) + field.as_str().map_or(0, len16)).sum();
-    let plain = fields.iter().all(|(_, field)| !matches!(field, Json::Array(_) | Json::Object(_)));
-    (plain && fields.len() <= 16 && characters <= 1024).then_some(named)
-}
 
 fn answer_bytes(ans: &Json) -> Vec<u8> {
     let mut out = String::new();

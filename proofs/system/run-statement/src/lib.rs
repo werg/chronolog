@@ -10,6 +10,8 @@ pub type Digest = [u8; 32];
 pub const FORM: [u8; 16] = *b"chronolog/run/v1";
 /// The `rules` of a process. Whoever changes what a run does gives them another name, and proofs under the old one count no more.
 pub const PROCESS_RULES: &str = "wasi-proc-v3.2 chronolog-wasm-rules/v3";
+/// Of one slice of a job (docs/WASM_NATIVE_JOBS.md). It changes with the one above.
+pub const SLICE_RULES: &str = "wasi-proc-v3.2 quantum chronolog-wasm-rules/v3";
 
 /// The first eight are the question, the others the answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,6 +185,28 @@ pub enum End {
 pub fn outcome(end: End, code: i32, signal: u8) -> [u8; 6] {
     let c = code.to_le_bytes();
     [end as u8, c[0], c[1], c[2], c[3], signal]
+}
+
+/// Added to the number of an end if the run is a slice of a longer one (docs/WASM_NATIVE_JOBS.md). Everybody can prove the last slice of a job from a state of their own making, and it exits like any
+/// program. So no slice has an outcome that a whole run can have, and who compares with `Exit` refuses it.
+pub const SLICE: u8 = 0x80;
+/// How a slice ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SliceEnd {
+    /// The job ended in it, like this.
+    Ended(End),
+    /// The job goes on from the slice's `state`.
+    Suspended,
+}
+/// `outcome` of a slice. If it is suspended, the code says what the job waits for.
+pub fn slice_outcome(end: SliceEnd, code: i32, signal: u8) -> [u8; 6] {
+    let mut out = outcome(End::Exit, code, signal);
+    out[0] = SLICE
+        | match end {
+            SliceEnd::Ended(end) => end as u8,
+            SliceEnd::Suspended => 7,
+        };
+    out
 }
 
 /// What a proof of a run shows: its name. If the run could take other proofs for shown, then the image by which it did follows, since no program knows its own.

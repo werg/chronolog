@@ -1,12 +1,12 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
+import { bytesToHex } from '@chronolog/canonical'
 import {
-  QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, WASI_PROCESS_REFERENCE_IMAGE_ID,
-  putWasiProcessProof, putWasiProcV3Descriptor, runWasiProcessForProof, wasiProcessProofBundle,
+  QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcessProof, putWasiProcV3Descriptor, wasiProcessProofBundle,
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
-import type * as VerifierWasm from '../../materializer/src/receipt-verifier-wasm.js'
-import { earlier, scenarioStore, seedDrive, type Case } from '../../materializer/src/wasi-process-proof-fixture.js'
+import type * as VerifierWasm from '../../materializer/src/wasm-native-checker-wasm.js'
+import { runScenario, scenarioStore, seedDrive, type Case } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 
 /** Runs `zk verify` on the proof file the command names, as a shell does, and keeps the verdict. */
@@ -24,20 +24,19 @@ export default {
 `
 const materializer = new URL('../../materializer/', import.meta.url)
 const chunk = vi.hoisted(() => ({ asked: 0, reachable: true }))
-vi.mock('../../materializer/src/receipt-verifier-wasm.js', async original => {
+vi.mock('../../materializer/src/wasm-native-checker-wasm.js', async original => {
   const real = await original<typeof VerifierWasm>()
-  return { get RECEIPT_VERIFIER_WASM() { chunk.asked++; if (!chunk.reachable) throw new TypeError('Failed to fetch dynamically imported module'); return real.RECEIPT_VERIFIER_WASM } }
+  return { get WASM_NATIVE_CHECKER_WASM() { chunk.asked++; if (!chunk.reachable) throw new TypeError('Failed to fetch dynamically imported module'); return real.WASM_NATIVE_CHECKER_WASM } }
 })
 
-/** The committed reference proof of the `pipeline` case, as a `zk verify` bundle. `forged`: with one bit of its receipt changed. */
-async function pipelineBundle(forged = false): Promise<string> {
+/** The committed proof of `private-balance`, as a `zk verify` bundle. `forged`: with one bit of it changed. */
+async function balanceBundle(forged = false): Promise<string> {
   const cases = JSON.parse(readFileSync(new URL('../../../proofs/system/cases.json', import.meta.url), 'utf8')) as Case[]
-  const st = await scenarioStore(cases.find(c => c.name === 'pipeline')!.scenario)
-  // The receipt is of a run by the rules before. `zk` checks receipts and says by which rules a run went, and whoever asks it decides
-  const run = await earlier('pipeline', await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' }))
-  const receipt = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/proofs/pipeline/receipt.bin', import.meta.url)))
+  const { saltHex: _salt, placeHex: _place, ...scenario } = cases.find(c => c.name === 'private-balance')!.scenario
+  const st = await scenarioStore(scenario), run = await runScenario(scenario)
+  const receipt = new Uint8Array(readFileSync(new URL('../../../proofs/wasm-native/fixtures/private-balance-public/proof.bin', import.meta.url)))
   if (forged) receipt[receipt.length - 9]! ^= 1
-  const certificate = await putWasiProcessProof(st.cas, { profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt, run })
+  const certificate = await putWasiProcessProof(st.cas, { profile: 'wasm-native/v1', engine: 'program', image: bytesToHex(run.fields.program), receipt, run })
   return JSON.stringify(await wasiProcessProofBundle(st.cas, certificate))
 }
 
@@ -51,7 +50,7 @@ describe('verifying a process proof inside a reducer', () => {
       const descriptor = await putWasiProcV3Descriptor(cas, {
         format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(zk.hash), maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 500_000_000,
       }, 'public')
-      const good = await seedDrive(cas, { files: { '/proof.json': await pipelineBundle() } }), bad = await seedDrive(cas, { files: { '/proof.json': await pipelineBundle(true) } })
+      const good = await seedDrive(cas, { files: { '/proof.json': await balanceBundle() } }), bad = await seedDrive(cas, { files: { '/proof.json': await balanceBundle(true) } })
       const module = await putPackageDag(cas, {
         name: 'test/zk-verify', version: '1.0.0', runtime: 'esm-quickjs',
         files: { 'index.mjs': REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'],
@@ -86,7 +85,7 @@ describe('verifying a process proof inside a reducer', () => {
       const refused = await writer.authorCommand({ topic: 'forged', command: 'verify', input: { treeRoot: bad } })
       expect(refused.provisionalOutcome?.status).toBe('accepted')
       const no = await writer.query('forged', null)
-      expect(no).toMatchObject({ exitCode: 1, stderr: 'zk: receipt does not verify\n' })
+      expect(no).toMatchObject({ exitCode: 1, stderr: 'zk: the proof does not hold\n' })
       await writer.syncWithHost()
 
       const other = replica('reader')

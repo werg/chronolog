@@ -16,10 +16,15 @@ use chronolog_wasm_compiler::{
 
 pub use chronolog_wasm_compiler::stops;
 mod float;
+#[cfg(test)]
+mod passes;
 pub mod program;
+pub mod slices;
 mod slots;
+mod tables;
 mod vector;
 use program::*;
+use slices::{Mark, Slices};
 
 pub type Reg = u32;
 
@@ -120,6 +125,10 @@ enum I {
     Sha(V, V),
     /// One step of BLAKE3.
     Blake(V, V, V),
+    /// The region that begins at the second cell was the one at the first when it was then: [`Class::Bear`].
+    Bear(V, V, V),
+    /// Of what kind, and where the eight words begin that say what another proof shows: [`Class::Claim`].
+    Claim(V, V),
     Fuel(u64),
     /// The same, by what a register has.
     Pay(V),
@@ -128,16 +137,24 @@ enum I {
     Frame(Reg, u64),
     /// Goes to the system, and goes on here.
     Settle,
+    /// The number of the line where a block begins.
+    Line(Reg, Block),
 }
 
 #[derive(Clone, Debug)]
 enum End {
     Jump(Block),
+    /// Goes on there after a call, which ends the block. While that is under way the program may stop, and then the other one is what reads the slots.
+    Site(Block, Block),
     Br(Cc, bool, V, V, Block, Block),
+    /// By a comparison of floating point: its flags as those of `I::Float`.
+    BrFloat(u64, V, V, Block, Block),
     Return,
     Halt,
     /// To this line, with this frame. Only the system goes so.
     Go(V, V),
+    /// To the first block once the program has cost as much as its turn may, with what these lines cost, and else to the second.
+    Due(Block, Block),
     /// The run is over, and this function goes on.
     Settle,
     /// By the rules.
@@ -163,12 +180,13 @@ impl I {
             | I::Float(_, _, _, a, b)
             | I::Show(a, b)
             | I::Sha(a, b)
+            | I::Claim(a, b)
             | I::Store { a, v: b, .. } => {
                 f(a);
                 f(b);
             }
-            I::Select(_, a, b, c) | I::Blake(a, b, c) => [a, b, c].into_iter().for_each(f),
-            I::Get(..) | I::Call(_) | I::Fuel(_) | I::Settle | I::Time(_) | I::Frame(..) => {}
+            I::Select(_, a, b, c) | I::Blake(a, b, c) | I::Bear(a, b, c) => [a, b, c].into_iter().for_each(f),
+            I::Get(..) | I::Call(_) | I::Fuel(_) | I::Settle | I::Time(_) | I::Frame(..) | I::Line(..) => {}
         }
     }
     fn def(&mut self) -> Option<&mut Reg> {
@@ -183,6 +201,7 @@ impl I {
             | I::Select(d, ..)
             | I::Load { d, .. }
             | I::Get(d, _)
+            | I::Line(d, _)
             | I::Time(d)
             | I::Frame(d, _) => Some(d),
             _ => None,
@@ -196,7 +215,7 @@ impl I {
 
 impl End {
     fn uses(&mut self, mut f: impl FnMut(&mut V)) {
-        if let End::Br(_, _, a, b, ..) | End::Go(a, b) = self {
+        if let End::Br(_, _, a, b, ..) | End::BrFloat(_, a, b, ..) | End::Go(a, b) = self {
             f(a);
             f(b);
         }
@@ -204,7 +223,7 @@ impl End {
     fn to(&self) -> [Option<Block>; 2] {
         match self {
             End::Jump(a) => [Some(*a), None],
-            End::Br(.., a, b) => [Some(*a), Some(*b)],
+            End::Br(.., a, b) | End::BrFloat(.., a, b) | End::Due(a, b) | End::Site(a, b) => [Some(*a), Some(*b)],
             _ => [None; 2],
         }
     }
@@ -221,6 +240,8 @@ struct Fun {
     /// How much deeper its frame is than its caller's.
     step: u64,
     place: Place,
+    /// Blocks whose lines somebody has to find. They have some of their own.
+    marks: Vec<(Block, Mark)>,
     /// The first slot that isn't its own.
     top: Reg,
     /// For each of the compiler's slots the one of its upper half, if it holds vectors. Empty in a function without any.
@@ -232,6 +253,8 @@ struct Fun {
 struct Place {
     memory: u64,
     table: Space,
+    /// So many entries of other modules come before its table.
+    entries: u64,
     /// Its first global, of those that the machine has for it.
     globals: u32,
     who: u64,
@@ -239,6 +262,10 @@ struct Place {
     free: bool,
 }
 impl Place {
+    /// The address of its table.
+    fn table(&self) -> u64 {
+        self.table.base() + 8 * self.entries
+    }
     /// Of our own modules there is one, whatever memory they look into.
     fn of_memory(&self, g: u32) -> Far {
         let g = self.globals + FIRST_GLOBAL + g;
@@ -257,6 +284,7 @@ impl Place {
 const FIRST: Place = Place {
     memory: Space::Memory.base() | 1 << WINDOW,
     table: Space::Table,
+    entries: 0,
     globals: 0,
     who: 0,
     free: false,
@@ -269,6 +297,7 @@ const GUEST: Place = Place {
 const OWN: Place = Place {
     memory: Space::OwnMemory.base(),
     table: Space::OwnTable,
+    entries: 0,
     globals: 0,
     who: 0,
     free: true,
@@ -296,6 +325,7 @@ impl Fun {
             results: 0,
             step,
             place,
+            marks: vec![],
             top: BRIDGE,
             high: vec![],
         }
@@ -782,10 +812,13 @@ struct Lower<'m> {
     types: Vec<u64>,
     /// Whether a table has functions of the program only.
     table_deep: Vec<bool>,
+    /// More about each table, if the program writes to one.
+    lists: Vec<tables::Lists>,
     /// Where the bytes of each data segment are among the cells of the tables, and the global that says how many it still has.
     data: Vec<Option<(u64, u32)>>,
     /// The number of its first own global.
     globals: u32,
+    slices: Option<Slices<'m>>,
 }
 
 /// Where the number of a memory begins in that of a page: an address has 16 bits less there.
@@ -813,7 +846,11 @@ impl Lower<'_> {
         }
     }
 
-    fn function(&self, f: &CompiledFunc) -> Result<Fun, String> {
+    fn function(&self, number: u32, f: &CompiledFunc) -> Result<Fun, String> {
+        let stops = match &self.slices {
+            Some(all) => all.of(number, f)?,
+            None => BTreeMap::new(),
+        };
         let mut starts = vec![false; f.ops.len() + 1];
         starts[0] = true;
         for (i, op) in f.ops.iter().enumerate() {
@@ -867,7 +904,27 @@ impl Lower<'_> {
             if !open {
                 continue;
             }
+            let site = stops.get(&(i as u32));
+            if let (Some(site), Op::ChargeFuel(n)) = (site, op) {
+                g.between(f, number, site, *n as u64);
+                continue;
+            }
             open = self.op(f, &mut g, op, &|t| block_of[t as usize], i as u32)?;
+            if let Some(site) = site {
+                let step = match op {
+                    Op::CallDirect { func, .. } => self.step(*func),
+                    Op::CallIndirect { table, .. } => self.table_steps[*table as usize],
+                    _ => return Err("a stop at what is no call".into()),
+                };
+                // What comes back is read by whoever goes on
+                let is = &mut g.blocks[g.at].0;
+                let call = is
+                    .iter()
+                    .rposition(|i| matches!(i, I::Call(_) | I::CallR(..)));
+                let results = is.split_off(call.ok_or("a call without its line")? + 1);
+                g.after_call(f, number, site, step);
+                g.blocks[g.at].0 = results;
+            }
         }
         Ok(g)
     }
@@ -884,7 +941,12 @@ impl Lower<'_> {
         match *op {
             Op::EnterDepth(_) | Op::ExitDepth(_) => {}
             Op::ChargeFuel(_) | Op::ChargeFuelBulk(_) if self.place.free => {}
-            Op::ChargeFuel(n) => g.i(I::Fuel(n as u64)),
+            Op::ChargeFuel(n) => {
+                g.i(I::Fuel(n as u64));
+                if f.asks.binary_search(&at).is_ok() {
+                    g.ask();
+                }
+            }
             Op::ChargeFuelBulk(n) => g.bulk_fuel(R(n)),
             Op::ConstI32(d, v) => g.mov(d, K(v as u32 as u64)),
             Op::ConstI64(d, v) => g.mov(d, K(v as u64)),
@@ -1012,7 +1074,7 @@ impl Lower<'_> {
                 let trap = g.trap("a call to what isn't there");
                 g.check(Cc::Lt, R(idx), K(len), trap);
                 let at = g.shift(Sh::Shl, true, R(idx), K(3));
-                let entry = g.load(at, self.place.table.base() + 8 * first, 8);
+                let entry = g.load(at, self.place.table() + 8 * first, 8);
                 // line(24) | type(16) | frame(24)
                 let kind = g.shift(Sh::ShrU, true, entry, K(24));
                 let kind = g.alu(Alu::And, true, kind, K(KINDS));
@@ -1087,14 +1149,8 @@ impl Lower<'_> {
             }
             Op::ConstRef(d, _, f) => g.mov(d, K(f.map_or(0, |f| f as u64 + 1))),
             Op::RefIsNull { dst, src } => return self.set(g, Cc::Eq, true, dst, R(src), K(0)),
-            Op::TableGet { dst, table, idx } => {
-                let (first, len) = self.tables[table as usize];
-                let trap = g.trap("an entry that a table doesn't have");
-                g.check(Cc::Lt, R(idx), K(len), trap);
-                let at = g.shift(Sh::Shl, true, R(idx), K(3));
-                let entry = g.load(at, self.place.table.base() + 8 * first, 8);
-                g.mov(dst, entry);
-            }
+            Op::TableGet { dst, table, idx } => self.table_get(g, dst, table, idx),
+            Op::TableSet { table, idx, val } => self.table_set(g, table, idx, val),
             Op::MemorySize(d) => g.i(I::Get(d, self.of_memory(PAGES))),
             Op::MemoryGrow { dst, delta } => {
                 let most = g.of_memory(MOST);
@@ -1178,7 +1234,7 @@ impl Lower<'_> {
                 g.mov(to, R(dst));
                 g.mov(from, R(src));
                 g.mov(n, R(len));
-                let data = self.place.table.base() + 8 * first;
+                let data = self.place.table() + 8 * first;
                 g.copy_up(to, self.place.memory, from, data, n);
             }
             Op::DataDrop(seg) => {
@@ -1322,15 +1378,8 @@ impl Lower<'_> {
 
     /// How deep the functions of a table lie. One number for all of them for now, since the arguments are placed before it is known which one is called.
     fn table_step(&self, table: u32) -> u64 {
-        let mut steps: Vec<u64> = self
-            .m
-            .elements
-            .iter()
-            .filter(|e| e.table_idx == Some(table))
-            .flat_map(|e| &e.items)
-            .flatten()
-            .map(|f| self.step(*f))
-            .collect();
+        let of = self.functions_of(table);
+        let mut steps: Vec<u64> = of.iter().map(|f| self.step(*f)).collect();
         steps.sort_unstable();
         steps.dedup();
         match steps[..] {
@@ -1348,7 +1397,48 @@ struct Facts {
     known: Vec<(u32, V, u32)>,
     sets: Vec<Option<(u32, Comparison, [u32; 2])>>,
 }
-type Comparison = (Cc, bool, V, V);
+#[derive(Clone, Copy)]
+enum Comparison {
+    Whole(Cc, bool, V, V),
+    /// By `program::floats::sum`.
+    Float(u64, V, V),
+}
+impl Comparison {
+    fn of(i: &I) -> Option<Self> {
+        match *i {
+            I::Set(cc, wide, _, a, b) => Some(Self::Whole(cc, wide, a, b)),
+            I::Float(Class::FSum, flags, _, a, b) if floats::sum::compares(flags) => {
+                Some(Self::Float(flags, a, b))
+            }
+            _ => None,
+        }
+    }
+    fn operands(self) -> [V; 2] {
+        match self {
+            Self::Whole(_, _, a, b) | Self::Float(_, a, b) => [a, b],
+        }
+    }
+    /// This, or that it isn't so.
+    fn unless(self, not: bool) -> Self {
+        match self {
+            Self::Whole(cc, wide, a, b) if not => Self::Whole(cc.not(), wide, a, b),
+            Self::Float(flags, a, b) if not => Self::Float(flags ^ floats::sum::NOT, a, b),
+            is => is,
+        }
+    }
+    fn set(self, d: Reg) -> I {
+        match self {
+            Self::Whole(cc, wide, a, b) => I::Set(cc, wide, d, a, b),
+            Self::Float(flags, a, b) => I::Float(Class::FSum, flags, d, a, b),
+        }
+    }
+    fn branch(self, yes: Block, no: Block) -> End {
+        match self {
+            Self::Whole(cc, wide, a, b) => End::Br(cc, wide, a, b, yes, no),
+            Self::Float(flags, a, b) => End::BrFloat(flags, a, b, yes, no),
+        }
+    }
+}
 impl Facts {
     fn new(regs: usize) -> Self {
         Self {
@@ -1375,7 +1465,7 @@ impl Facts {
     }
     fn set(&self, r: Reg) -> Option<Comparison> {
         let (block, is, count) = self.sets[r as usize]?;
-        (block == self.block && [is.2, is.3].map(|v| self.count(v)) == count).then_some(is)
+        (block == self.block && is.operands().map(|v| self.count(v)) == count).then_some(is)
     }
     fn write(&mut self, d: Reg, i: &I) {
         self.writes[d as usize] += 1;
@@ -1383,11 +1473,14 @@ impl Facts {
         self.sets[d as usize] = None;
         match *i {
             I::Mov(_, v) => self.known[d as usize] = (self.block, v, self.count(v)),
-            I::Set(cc, w, _, a, b) if a != R(d) && b != R(d) => {
-                let count = [self.count(a), self.count(b)];
-                self.sets[d as usize] = Some((self.block, (cc, w, a, b), count));
+            _ => {
+                if let Some(is) = Comparison::of(i)
+                    && !is.operands().contains(&R(d))
+                {
+                    let count = is.operands().map(|v| self.count(v));
+                    self.sets[d as usize] = Some((self.block, is, count));
+                }
             }
-            _ => {}
         }
     }
 }
@@ -1484,9 +1577,9 @@ impl Fun {
                 i.uses(|v| facts.find(v));
                 // A comparison with 0 of a comparison
                 if let I::Set(cc @ (Cc::Eq | Cc::Ne), _, d, R(r), K(0)) = i
-                    && let Some((of, wide, a, b)) = facts.set(r)
+                    && let Some(is) = facts.set(r)
                 {
-                    i = I::Set(if cc == Cc::Eq { of.not() } else { of }, wide, d, a, b);
+                    i = is.unless(cc == Cc::Eq).set(d);
                 }
                 if let Some(v) = compute(&i) {
                     i = I::Mov(*i.def().unwrap(), K(v));
@@ -1522,16 +1615,9 @@ impl Fun {
             end.uses(|v| facts.find(v));
             if let End::Br(cc @ (Cc::Eq | Cc::Ne), w, a, b, yes, no) = end {
                 if let (R(r), K(0)) = (*a, *b)
-                    && let Some((of, wide, x, y)) = facts.set(r)
+                    && let Some(is) = facts.set(r)
                 {
-                    *end = End::Br(
-                        if *cc == Cc::Eq { of.not() } else { of },
-                        wide,
-                        x,
-                        y,
-                        *yes,
-                        *no,
-                    );
+                    *end = is.unless(*cc == Cc::Eq).branch(*yes, *no);
                 } else if let (K(x), K(y)) = (*a, *b) {
                     *end = End::Jump(if holds(*cc, *w, x, y) { *yes } else { *no });
                 }
@@ -1595,8 +1681,10 @@ impl Fun {
             place[*r as usize] = i as u32;
         }
         let size = among.len().div_ceil(64);
+        // Came out small in 32 bits, live registers would be taken for dead ones
+        let room = size.checked_mul(n).expect("a function too large");
         let bits = |all: &[Reg], ends: &mut dyn Iterator<Item = usize>| {
-            let mut bits = vec![0u64; size * n];
+            let mut bits = vec![0u64; room];
             let mut from = 0;
             for (b, to) in ends.enumerate() {
                 for r in &all[from..to] {
@@ -1712,7 +1800,8 @@ impl Fun {
             for j in (0..block.len()).rev() {
                 if let I::Mov(d, R(s)) = block[j] {
                     let once = counts[s as usize] == [1, 1];
-                    join(block, end, j, d, s, once, || {
+                    // What read `s` reads `d` from now on, so that `d` may no longer be one that is read only once
+                    counts[d as usize][1] += join(block, end, j, d, s, once, || {
                         s < returned || live.has(&after, s)
                     });
                 }
@@ -1723,7 +1812,7 @@ impl Fun {
 }
 
 /// `s = f(..); ..; d = s` becomes `d = f(..); ..`, if `s` ends in this block and nothing touches `d` meanwhile.
-/// `once`: `s` is written and read nowhere else. `after`: whether it is read after this block.
+/// `once`: `s` is written and read nowhere else. `after`: whether it is read after this block. Returns how many more reads of `d` there are.
 fn join(
     block: &mut [I],
     end: &mut End,
@@ -1732,12 +1821,12 @@ fn join(
     s: Reg,
     once: bool,
     after: impl Fn() -> bool,
-) {
+) -> u32 {
     let Some(first) = (0..j)
         .rev()
         .find(|k| block[*k].def().is_some_and(|x| *x == s))
     else {
-        return;
+        return 0;
     };
     let reads = |i: &mut I, r: Reg| {
         let mut any = false;
@@ -1748,19 +1837,19 @@ fn join(
     if (first + 1..j).any(|k| reads(&mut block[k], d) || block[k].def().is_some_and(|x| *x == d))
         || block[first].def().is_some_and(|x| *x == d)
     {
-        return;
+        return 0;
     }
     if once {
         *block[first].def().unwrap() = d;
         block[j] = I::Mov(d, R(d));
-        return;
+        return 0;
     }
     // `s` is read until it is written again or the block ends, and `d` must hold the same as long
     let mut last = block.len();
     let mut d_changed = false;
     for (k, i) in block.iter_mut().enumerate().skip(j + 1) {
         if reads(i, s) && d_changed {
-            return;
+            return 0;
         }
         if i.def().is_some_and(|x| *x == s) {
             last = k;
@@ -1771,27 +1860,29 @@ fn join(
     if last == block.len() {
         let mut at_end = after();
         if at_end {
-            return;
+            return 0;
         }
         end.uses(|v| at_end |= *v == R(s));
         if at_end && d_changed {
-            return;
+            return 0;
         }
-        end.uses(|v| {
-            if *v == R(s) {
-                *v = R(d)
-            }
-        });
     }
-    let rename = |v: &mut V| {
+    let mut more = 0;
+    let mut rename = |v: &mut V| {
         if *v == R(s) {
-            *v = R(d)
+            *v = R(d);
+            more += 1;
         }
     };
     *block[first].def().unwrap() = d;
     for i in block.iter_mut().take(last + 1).skip(first + 1) {
-        i.uses(rename);
+        i.uses(&mut rename);
     }
+    if last == block.len() {
+        end.uses(&mut rename);
+    }
+    // The move itself is `d = d` now, which goes
+    more - 1
 }
 
 /// Writes functions down as lines.
@@ -1799,11 +1890,12 @@ fn join(
 struct Out {
     /// From how many slots on the values of a function share them.
     room: Reg,
-    first: u32,
     lines: Vec<Inst>,
     missing: Vec<(u32, String)>,
     /// The index of the first function of the program, if its traps have a proof.
     traps: Option<usize>,
+    /// Where the lines of [`Fun::marks`] are.
+    marks: Vec<(Mark, u32)>,
     /// Lines whose next one is the start of a function or a block.
     fuel: u64,
 }
@@ -1816,7 +1908,7 @@ const UNPLACED: u32 = 1 << 31;
 
 impl Out {
     fn here(&self) -> u32 {
-        self.first + self.lines.len() as u32
+        self.lines.len() as u32
     }
     fn put(&mut self, class: Class, a: Reg, d: Reg, b: Reg, c: [u64; 3]) {
         let more = [Class::Look, Class::Pay, Class::Settle, Class::Halt].contains(&class);
@@ -1868,15 +1960,20 @@ impl Out {
         {
             return Err(format!("slot {r} is read before it is written"));
         }
+        if !f.marks.is_empty() {
+            f.frames_are_whole()?;
+        }
         // Slots in the order of their use, after the parameters and results
         let spare = pack(f, self.room)?;
-        // Blocks that only go on to another one have no line, unless they cost fuel
+        // Blocks that only go on to another one have no line, unless they cost fuel or are looked for
         let mut alias: Vec<Block> = (0..f.blocks.len()).collect();
+        let mut marked = vec![false; f.blocks.len()];
+        f.marks.iter().for_each(|(b, _)| marked[*b] = true);
         for b in 0..alias.len() {
             let mut t = b;
             for _ in 0..alias.len() {
                 match &f.blocks[t] {
-                    (is, End::Jump(n)) if is.is_empty() => t = *n,
+                    (is, End::Jump(n)) if is.is_empty() && !marked[t] => t = *n,
                     _ => break,
                 }
             }
@@ -1884,7 +1981,8 @@ impl Out {
         }
         let mut reached = vec![false; f.blocks.len()];
         let mut order = vec![];
-        let mut work = vec![alias[0]];
+        let mut work: Vec<Block> = f.marks.iter().map(|(b, _)| *b).collect();
+        work.push(alias[0]);
         while let Some(b) = work.pop() {
             if !std::mem::replace(&mut reached[b], true) {
                 order.push(b);
@@ -1892,15 +1990,22 @@ impl Out {
             }
         }
         let base = self.lines.len();
+        let mut lines_of = vec![];
         let mut place = vec![0u32; f.blocks.len()];
         for b in order {
             place[b] = self.here();
             let (is, end) = f.blocks[b].clone();
+            let to = |t: Block| UNPLACED | alias[t] as u32;
             for i in is {
+                if let I::Line(d, t) = i {
+                    self.put(Class::Li, 0, d, 0, [to(t) as u64, 0, 0]);
+                    lines_of.push(self.lines.len() - 1);
+                    continue;
+                }
                 self.line(i, spare, calls, steps);
             }
-            let to = |t: Block| UNPLACED | alias[t] as u32;
             match end {
+                End::Site(t, _) => self.go_on(to(t)),
                 End::Jump(t) => {
                     if self.fuel > 0 || self.here() == place[b] {
                         self.put(Class::Li, 0, spare, 0, [0; 3]);
@@ -1925,9 +2030,23 @@ impl Out {
                         }
                     }
                 }
+                End::Due(stop, on) => {
+                    let mut much = 0;
+                    if self.fuel > LINE_FUEL {
+                        much = std::mem::take(&mut self.fuel) << FUEL_BIT;
+                    }
+                    self.put(Class::Due, 0, 0, 0, [Border::Due.cell(), to(stop) as u64, much]);
+                    self.lines.last_mut().unwrap().next = to(on);
+                }
                 End::Go(line, frame) => {
                     let (line, frame) = (self.reg(line, spare), self.reg(frame, spare + 1));
                     self.put(Class::Go, line, 0, frame, [0; 3]);
+                }
+                End::BrFloat(flags, x, y, yes, no) => {
+                    let (x, y) = (self.reg(x, spare), self.reg(y, spare + 1));
+                    // Its result goes to a slot that nobody reads
+                    self.put(Class::FSum, x, spare, y, [flags, to(yes) as u64, 0]);
+                    self.lines.last_mut().unwrap().next = to(no);
                 }
                 End::Return => self.put(Class::Ret, RETURN, 0, 0, [f.step.wrapping_neg(), 0, 0]),
                 End::Halt => self.put(Class::Halt, 0, 0, 0, [0; 3]),
@@ -1935,7 +2054,8 @@ impl Out {
                     self.settle();
                 }
                 End::Trap(_) if self.traps.is_some() => {
-                    if self.fuel > 0 {
+                    // All traps are one line, and a block that somebody has to find needs one of its own
+                    if self.fuel > 0 || marked[b] && self.here() == place[b] {
                         self.put(Class::Li, 0, spare, 0, [0; 3]);
                     }
                     let to = Ended::Trapped.line();
@@ -1959,17 +2079,26 @@ impl Out {
                 }
             }
         }
+        let find = |t: u32| {
+            if t & UNPLACED != 0 {
+                place[(t & !UNPLACED) as usize]
+            } else {
+                t
+            }
+        };
+        for i in lines_of {
+            let line = &mut self.lines[i].c[0];
+            *line = find(*line as u32) as u64;
+        }
+        (self.marks).extend(f.marks.iter().map(|(b, m)| (*m, place[*b])));
         for i in &mut self.lines[base..] {
-            let find = |t: u32| {
-                if t & UNPLACED != 0 {
-                    place[(t & !UNPLACED) as usize]
-                } else {
-                    t
-                }
-            };
             i.next = find(i.next);
-            if matches!(i.class, Class::BrI | Class::BrR) {
+            if matches!(i.class, Class::BrI | Class::BrR | Class::Due) {
                 i.c[1] = (find(i.c[1] as u32) ^ i.next) as u64;
+            }
+            if i.class == Class::FSum && i.c[1] != 0 {
+                let other = find(std::mem::take(&mut i.c[1]) as u32) ^ i.next;
+                i.c[0] |= (other as u64) << floats::sum::WHERE;
             }
             if matches!(i.class, Class::Call | Class::CallR) {
                 i.c[0] = find(i.c[0] as u32) as u64;
@@ -1980,7 +2109,7 @@ impl Out {
     }
 
     /// A way into a function that is `step` away, for a caller that knows it only to be in the next frame: takes the arguments there and brings the results back.
-    fn bridge(&mut self, entry: u32, step: u64, of: &FuncSig) -> u32 {
+    fn bridge(&mut self, entry: u32, step: u64, of: &FuncSig) -> (u32, u32) {
         let upper = vector::upper(of);
         let [params, results] = [of.params.len(), of.results.len()].map(|n| 0..n as Reg);
         let at = self.here();
@@ -1991,6 +2120,7 @@ impl Out {
         }
         self.call(Class::Call, 0, d, b, step - FRAME);
         self.lines.last_mut().unwrap().next = entry;
+        let back = self.here();
         // The function goes back by all of its step, so this is the caller's frame, and only one slot of it is free
         for i in results.chain(upper[1].iter().copied()) {
             self.put(Class::Get, 0, BRIDGE, 0, frame(step, i));
@@ -1998,7 +2128,7 @@ impl Out {
         }
         self.put(Class::Get, 0, BRIDGE, 0, frame(FRAME, RETURN));
         self.put(Class::Ret, BRIDGE, 0, 0, [0; 3]);
-        at
+        (at, back)
     }
 
     /// The fields `d` and `b` of a line that begins a call.
@@ -2014,6 +2144,10 @@ impl Out {
 
     /// After the last line. A call goes on there when it comes back.
     fn go_on(&mut self, to: u32) {
+        if self.lines.last().unwrap().class == Class::Settle {
+            // That one goes to the first line of all, and whoever comes back does so to the next one
+            self.put(Class::Li, 0, BRIDGE, 0, [0; 3]);
+        }
         let last = self.lines.last_mut().unwrap();
         if matches!(last.class, Class::Call | Class::CallR) {
             last.c[0] = to as u64
@@ -2076,6 +2210,7 @@ impl Out {
             Far::OfMemory(g) => [GLOBALS + g as u64, MEMORY_MASK, 0],
         };
         match i {
+            I::Line(..) => unreachable!("its place is known when all lines are there"),
             I::Fuel(n) => self.fuel += n,
             I::Pay(v) => {
                 let v = self.reg(v, spare);
@@ -2237,6 +2372,18 @@ impl Out {
                 );
                 self.put(Class::Blake, a, 0, b, [c as u64, 0, 0]);
             }
+            I::Bear(a, b, c) => {
+                let (a, b, c) = (
+                    self.reg(a, spare),
+                    self.reg(b, spare + 1),
+                    self.reg(c, spare + 2),
+                );
+                self.put(Class::Bear, a, 0, b, [c as u64, 0, 0]);
+            }
+            I::Claim(a, b) => {
+                let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
+                self.put(Class::Claim, a, 0, b, [0; 3]);
+            }
             I::Show(a, b) => {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Show, a, 0, b, [0; 3]);
@@ -2341,9 +2488,36 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
 /// The same, and the values of a function share their slots from `room` slots on. Everybody has to take the same number: this one is for tests, where small functions share too.
 #[doc(hidden)]
 pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, String> {
+    build(m, role, room, At::default(), None)
+}
+
+/// Where a program stands among those of a run.
+#[derive(Clone, Copy, Debug)]
+pub struct At {
+    /// The owner and the memory that have what it begins with.
+    pub number: u64,
+    /// So many entries of tables come before its own.
+    pub entries: u64,
+}
+impl Default for At {
+    fn default() -> Self {
+        Self { number: 1, entries: 0 }
+    }
+}
+/// The word of a frame of a program, without its place.
+pub const fn who(number: u64) -> u64 {
+    PROGRAM | number << OWNER | number << MEMORY
+}
+
+/// The same for a program that isn't the first one of a run.
+pub fn beside(m: &CompiledModule, at: At) -> Result<Unit, String> {
+    build(m, Role::Run, BRIDGE, at, None)
+}
+
+fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Option<Slices<'m>>) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
-        Role::Guest | Role::Run => GUEST,
+        Role::Guest | Role::Run => Place { who: who(at.number), entries: at.entries, ..GUEST },
         Role::Closing => OWN,
         Role::System => SYSTEM,
     };
@@ -2406,6 +2580,11 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
             lengths.push(n);
         }
     }
+    let lists = tables::lists(m, |n| table(n).0);
+    // The instances of a module have one table between them
+    if role == Role::Run && !lists.is_empty() {
+        return Err("a program beside the system that writes to a table".into());
+    }
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
     let ends = if guest { 3 } else { 0 };
     let landing = (role == Role::System) as usize;
@@ -2418,20 +2597,16 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
         tables,
         table_steps: vec![],
         types,
-        table_deep: vec![true; m.tables.len()],
+        table_deep: vec![],
+        lists,
         data,
         globals: place.globals + FIRST_GLOBAL + LENGTHS + lengths.len() as u32,
+        slices,
     };
-    for e in &m.elements {
-        if let Some(t) = e.table_idx
-            && e.items
-                .iter()
-                .flatten()
-                .any(|f| (*f as usize) < m.imports.len())
-        {
-            l.table_deep[t as usize] = false;
-        }
-    }
+    let of_system = |f: &u32| (*f as usize) < m.imports.len();
+    l.table_deep = (0..m.tables.len() as u32)
+        .map(|t| !l.functions_of(t).iter().any(of_system))
+        .collect();
     l.table_steps = (0..m.tables.len() as u32)
         .map(|t| l.table_step(t))
         .collect();
@@ -2508,13 +2683,15 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
             }
         });
     }
-    for f in &m.funcs {
-        all.push(l.function(f)?);
+    for (n, f) in (0..).zip(&m.funcs) {
+        all.push(l.function(n, f)?);
+    }
+    if l.slices.is_some() {
+        all.push(l.between_slices(start)?);
     }
 
     let steps: Vec<u64> = all.iter().map(|f| f.step).collect();
     let mut out = Out {
-        first: if guest { GUEST_LINES } else { 0 },
         traps: guest.then_some(l.funcs),
         room,
         ..Default::default()
@@ -2526,8 +2703,8 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
     for (line, f) in calls {
         out.lines[line].next = entries[f];
     }
-    assert_eq!(entries[0], out.first, "a program begins at its first line");
-    if guest {
+    assert_eq!(entries[0], 0, "a program begins at its first line");
+    if ends > 0 {
         let lines = Ended::ALL.map(Ended::line);
         assert_eq!(entries[2..5], lines, "rows of the machine lead there");
     }
@@ -2552,18 +2729,24 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
         let shift = (at & 7) * 8;
         *cell = *cell & !(0xff << shift) | (byte as u64) << shift;
     };
+    // From where to where its memory may have something else than zeros at first
+    let mut data_at = (u64::MAX, 0);
     for (d, place_of) in m.data_segments.iter().zip(&l.data) {
         let Some(at) = &d.offset else {
             if let Some((first, _)) = place_of {
-                let at = place.table.base() + 8 * first;
+                let at = place.table() + 8 * first;
                 let bytes = d.bytes.iter().enumerate();
                 bytes.for_each(|(i, byte)| put(at + i as u64, *byte));
             }
             continue;
         };
         let at = constant(at, &own)?;
-        if at + d.bytes.len() as u64 > pages as u64 * 65536 {
+        let end = at + d.bytes.len() as u64;
+        if end > pages as u64 * 65536 {
             return Err("data outside of the memory".into());
+        }
+        if end > at {
+            data_at = (data_at.0.min(at), data_at.1.max(end));
         }
         d.bytes
             .iter()
@@ -2571,48 +2754,65 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
             .for_each(|(i, byte)| put(memory_at + at + i as u64, *byte));
     }
     let mut bridges = BTreeMap::new();
+    // What a table has for a function
+    let mut entry_of = |t: u32, f: u32| {
+        let type_of = m.func_type_indices[f as usize] as usize;
+        let kind = l.types[type_of];
+        let (entry, step) = (entries[l.callee(f)], l.step(f));
+        let far = l.table_steps[t as usize];
+        let entry = if step == far {
+            entry
+        } else {
+            let of = &m.types[type_of];
+            *bridges.entry((entry, step)).or_insert_with(|| {
+                let (at, back) = out.bridge(entry, step, of);
+                if l.slices.is_some() {
+                    out.bridge_between_slices(f - m.imports.len() as u32, step, back);
+                }
+                at
+            })
+        };
+        if far >> 24 != 0 {
+            return Err("a function with too large a frame".to_string());
+        }
+        Ok(entry as u64 | kind << 24 | far << 40)
+    };
+    let mut put_cell = |cell: u64, v: u64| {
+        let at = place.table() + 8 * cell;
+        let bytes = v.to_le_bytes().into_iter().enumerate();
+        bytes.for_each(|(k, b)| put(at + k as u64, b));
+    };
     for e in &m.elements {
         let (Some(t), Some(at)) = (e.table_idx, &e.offset) else {
             continue;
         };
         let at = constant(at, &own)?;
-        if at + e.items.len() as u64 > l.tables[t as usize].1 {
+        let (first, len) = l.tables[t as usize];
+        if at + e.items.len() as u64 > len {
             return Err("elements outside of the table".into());
         }
         for (i, f) in e.items.iter().enumerate() {
-            let at = place.table.base() + 8 * (l.tables[t as usize].0 + at + i as u64);
-            let mut put = |entry: u64| {
-                let bytes = entry.to_le_bytes().into_iter().enumerate();
-                bytes.for_each(|(k, b)| put(at + k as u64, b));
-            };
-            let Some(f) = f else {
-                // It takes back what an earlier segment put there
-                put(0);
-                continue;
-            };
-            let type_of = m.func_type_indices[*f as usize] as usize;
-            let kind = l.types[type_of];
-            let (entry, step) = (entries[l.callee(*f)], l.step(*f));
-            let entry = if step == l.table_steps[t as usize] {
-                entry
-            } else {
-                let of = &m.types[type_of];
-                *(bridges.entry((entry, step))).or_insert_with(|| out.bridge(entry, step, of))
-            };
-            let far = l.table_steps[t as usize];
-            if far >> 24 != 0 {
-                return Err("a function with too large a frame".into());
+            let i = at + i as u64;
+            // Null takes back what an earlier segment put there
+            put_cell(first + i, f.map_or(Ok(0), |f| entry_of(t, f))?);
+            if let Some(lists) = l.lists.get(t as usize) {
+                put_cell(lists.names + i, f.map_or(0, |f| f as u64 + 1));
             }
-            put(entry as u64 | kind << 24 | far << 40);
         }
     }
+    for (t, lists) in l.lists.iter().enumerate() {
+        let Some(first) = lists.entries else { continue };
+        for f in l.functions_of(t as u32) {
+            put_cell(first + f as u64 + 1, entry_of(t as u32, f)?);
+        }
+    }
+    let mut image: Vec<_> = image.into_iter().filter(|(_, v)| *v != 0).collect();
+    if l.slices.is_some() {
+        image.extend(l.table_of_sites(start, &out.marks, data_at)?);
+    }
     // Every number of a line has one meaning
-    let (lines, most_globals) = match role {
-        Role::Closing | Role::System => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
-        // Lines that rows of the machine lead to belong to a program whose runs are closed
-        Role::Open => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
-        Role::Guest | Role::Run => (NOWHERE as usize - out.missing.len(), GUEST_ROOM as usize),
-    };
+    let lines = NOWHERE as usize - out.missing.len();
+    let most_globals = if guest { GUEST_ROOM } else { GUEST_GLOBALS } as usize;
     if out.here() as usize >= lines || globals.len() + FIRST_GLOBAL as usize > most_globals {
         return Err(format!(
             "a program with too many lines or globals: {} and {}",
@@ -2633,7 +2833,6 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
     };
     Ok(Unit {
         lines: out.lines,
-        first_line: out.first,
         stack,
         globals,
         of_memory,
@@ -2644,9 +2843,22 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
         memory_pages: pages,
         max_pages: most,
         table_len,
-        image: image.into_iter().filter(|(_, v)| *v != 0).collect(),
+        image,
         missing: out.missing,
     })
+}
+
+impl Fun {
+    /// A place where the program makes way for others if its turn is over: the system decides that, and then the program goes on right here.
+    fn ask(&mut self) {
+        let (stop, on) = (self.block(), self.block());
+        self.end(End::Due(stop, on));
+        self.at = stop;
+        self.set_global(ENDED, K(ASKED));
+        self.i(I::Settle);
+        self.end(End::Jump(on));
+        self.at = on;
+    }
 }
 
 /// The system's first line: a program comes here. It keeps where that goes on, and goes back to where the system went to the program.
@@ -2735,6 +2947,49 @@ fn system_import(name: &str, place: Place) -> Option<Fun> {
             f = Fun::new(4, 4, FRAME, place);
             f.i(I::Put(R(0), GUEST.of_memory(MOST)));
             f.i(I::Get(0, GUEST.of_memory(PAGES)));
+            f.end(End::Return);
+        }
+        // pay(fuel, _, _): so much more is in the time
+        "sha1" => {
+            f = Fun::new(3, 3, FRAME, place);
+            f.i(I::Pay(R(0)));
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        // see(number, _, _, _): from now on the upper half of its addresses is the memory with this number. It is part of the word of every frame, and whoever goes back from here takes it along
+        "topic_write" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let (back, frame) = (f.reg(), f.reg());
+            f.i(I::Get(back, Far::Frame(0, RETURN, false)));
+            f.i(I::Frame(frame, !MEMORY_MASK));
+            let caller = f.alu(Alu::Sub, true, R(frame), K(FRAME));
+            let number = f.shift(Sh::Shl, true, R(0), K(MEMORY as u64));
+            let caller = f.alu(Alu::Xor, true, caller, number);
+            f.mov(0, K(0));
+            f.end(End::Go(R(back), caller));
+        }
+        // bear(from, to, at, _): the owner and the memory `to` begin as `from` was at this time, or as it is now
+        "spawn" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let (now, at) = (f.reg(), f.reg());
+            f.i(I::Time(now));
+            f.i(I::Select(at, R(2), R(now), R(2)));
+            for (first, bit) in REGIONS {
+                let [from, to] = [0, 1].map(|r| {
+                    let number = f.shift(Sh::Shl, true, R(r), K(bit as u64));
+                    f.alu(Alu::Xor, true, number, K(first))
+                });
+                f.i(I::Bear(from, to, R(at)));
+            }
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        // claim(kind, at, _, _): there is another proof, which shows these 64 bytes. Nobody checks that here
+        "deflate_raw" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let words = f.alu(Alu::Add, true, R(1), K(place.memory));
+            f.i(I::Claim(R(0), words));
+            f.mov(0, K(0));
             f.end(End::Return);
         }
         "sha256" => {
@@ -2900,6 +3155,6 @@ pub fn output(shown: &Shown, which: usize) -> Vec<u8> {
     let mut out: Vec<u8> = (0..n.div_ceil(8))
         .flat_map(|i| find(SHOWN_OUTPUT[which] + i).to_le_bytes())
         .collect();
-    out.truncate(n as usize);
+    out.truncate(usize::try_from(n).expect("what is shown fits into memory"));
     out
 }

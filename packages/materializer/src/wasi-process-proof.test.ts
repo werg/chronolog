@@ -73,6 +73,24 @@ describe('wasi-proc-v3 process proof statements', () => {
     }, 60_000)
   }
 
+  it('takes an answer of more than 64 KiB, and none that the log gives in another order', async () => {
+    const asks = scenario('asks-300'), run = (value: JsonValue) => runScenario({ ...asks, args: ['asks', '1'], answers: [{ topic: 't', query: { n: 10000 }, value }] })
+    const { input } = await run('x'.repeat(100_000))
+    expect(input.answers.map(a => a.answerJson.length)).toEqual([100_012])
+    await expect(run({ b: 1, a: 'x'.repeat(100_000) })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:answer_order')
+  }, 60_000)
+
+  it('proves no run whose input chooses what the folders of the log show', async () => {
+    const st = await scenarioStore(scenario('log-source'))
+    const run = (inputs: JsonValue) => runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic, moduleName: st.moduleName })
+    await expect(run(st.inputs)).resolves.toMatchObject({ output: { exitCode: 0 } })
+    const inputs = { ...st.inputs, chronologFs: { sourceTopic: 'source' } }
+    await expect(run(inputs)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronologFs')
+    // Nor is a proof of the run without them an answer to whoever asked with them
+    const proof = await putWasiProcessProof(st.cas, { ...REFERENCE, receipt: new Uint8Array([1]), run: await run(st.inputs) })
+    await expect(adoptWasiProcessProof(st.cas, 'public', st.descriptor, inputs, proof)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronologFs')
+  }, 60_000)
+
   it('proves no run with an unknown processes profile', async () => {
     const cat = { ...scenario('drive-cat'), args: ['tool', 'cat', '/mnt/f'] }
     const st = await scenarioStore(cat)

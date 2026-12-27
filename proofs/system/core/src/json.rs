@@ -7,29 +7,85 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt::Write;
 
-pub fn string(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+/// How many bytes at the start stand in a JSON string as they are. They are read eight at a time: a run of the shell writes thousands of them for the packages it may use, and in a proof every step counts.
+fn plain(bytes: &[u8]) -> usize {
+    const ONES: u64 = u64::MAX / 255;
+    const TOPS: u64 = ONES << 7;
+    // The top bit of each byte that is less than `n`, which is at most 128, and maybe of others above the first such byte
+    let below = |word: u64, n: u64| word.wrapping_sub(ONES * n) & !word & TOPS;
+    let words = bytes.chunks_exact(8);
+    let mut at = bytes.len() - words.remainder().len();
+    for (i, word) in words.enumerate() {
+        let word = u64::from_le_bytes(word.try_into().unwrap());
+        let found = below(word, 0x20) | below(word ^ ONES * b'"' as u64, 1) | below(word ^ ONES * b'\\' as u64, 1);
+        if found != 0 {
+            return i * 8 + found.trailing_zeros() as usize / 8;
         }
+    }
+    while at < bytes.len() && bytes[at] >= 0x20 && !matches!(bytes[at], b'"' | b'\\') {
+        at += 1;
+    }
+    at
+}
+
+pub fn string(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
+    out.push('"');
+    let mut rest = s;
+    loop {
+        // Whatever ends it is ASCII, so the text can be cut there
+        let (as_it_is, then) = rest.split_at(plain(rest.as_bytes()));
+        out.push_str(as_it_is);
+        let Some(&c) = then.as_bytes().first() else { break };
+        match c {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            8 => out.push_str("\\b"),
+            0xc => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let _ = write!(out, "\\u{c:04x}");
+            }
+        }
+        rest = &then[1..];
     }
     out.push('"');
 }
 
+/// The number that a field's name is, if objects list it before the names that are none.
+pub fn array_index(name: &str) -> Option<u32> {
+    let digits = name.as_bytes();
+    let plain = digits == b"0" || digits.first().is_some_and(|first| (b'1'..=b'9').contains(first)) && digits.iter().all(u8::is_ascii_digit);
+    name.parse().ok().filter(|n| plain && *n != u32::MAX)
+}
+
 /// JavaScript's `a < b` on strings: UTF-16 code unit order.
 pub fn js_cmp(a: &str, b: &str) -> Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
+    // Bytes have the order of code points, which is another one only where one of them needs two units
+    let at = a.bytes().zip(b.bytes()).position(|(a, b)| a != b);
+    match at.map(|at| (a.as_bytes()[at], b.as_bytes()[at])) {
+        None => a.len().cmp(&b.len()),
+        Some((a, b)) if a < 0xee && b < 0xee => a.cmp(&b),
+        _ => a.encode_utf16().cmp(b.encode_utf16()),
+    }
+}
+
+/// Members of an object, by the order of their names and each written by whoever has it: for what would be a large tree only to be written once.
+pub fn object<K, V>(out: &mut String, members: impl Iterator<Item = (K, V)>, name: impl Fn(&K) -> &str, value: impl Fn(&V, &mut String)) {
+    let mut members: Vec<(K, V)> = members.collect();
+    members.sort_by(|a, b| js_cmp(name(&a.0), name(&b.0)));
+    out.push('{');
+    for (i, (k, v)) in members.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        string(out, name(k));
+        out.push(':');
+        value(v, out);
+    }
+    out.push('}');
 }
 
 /// A small JSON value tree for the statement objects.
@@ -166,6 +222,22 @@ impl Json {
         let mut s = String::new();
         self.canonical(&mut s);
         s
+    }
+    /// Whether JavaScript lists the fields of each object like this once their canonical order was theirs: the names that are numbers
+    /// (array indices) before all others and by what they are, whatever else is done to the object.
+    pub fn is_settled(&self) -> bool {
+        match self {
+            Json::Array(items) => items.iter().all(Json::is_settled),
+            Json::Object(fields) => {
+                let before = |a: &str, b: &str| match (array_index(a), array_index(b)) {
+                    (Some(a), Some(b)) => a < b,
+                    (None, None) => js_cmp(a, b).is_lt(),
+                    (a, _) => a.is_some(),
+                };
+                fields.is_sorted_by(|(a, _), (b, _)| before(a, b)) && fields.iter().all(|(_, value)| value.is_settled())
+            }
+            _ => true,
+        }
     }
     pub fn stringify_string(&self) -> String {
         let mut s = String::new();
@@ -455,4 +527,62 @@ pub fn base64(bytes: &[u8]) -> String {
 /// `decodeUtf8`: a fatal `TextDecoder` that keeps a leading byte order mark.
 pub fn decode_utf8(bytes: &[u8]) -> Option<&str> {
     core::str::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Character by character, as `JSON.stringify` is defined.
+    fn slowly(s: &str) -> String {
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' | '\\' => out.extend(['\\', c]),
+                '\u{8}' => out += "\\b",
+                '\u{c}' => out += "\\f",
+                '\n' => out += "\\n",
+                '\r' => out += "\\r",
+                '\t' => out += "\\t",
+                c if c < ' ' => out += &alloc::format!("\\u{:04x}", c as u32),
+                c => out.push(c),
+            }
+        }
+        out + "\""
+    }
+
+    #[test]
+    fn names_have_the_order_of_their_units() {
+        let texts = ["", "a", "ab", "b", "\u{7f}", "\u{80}", "\u{d7ff}", "\u{e000}", "\u{ffff}", "\u{10000}", "\u{10ffff}", "a\u{ffff}", "a\u{10000}", "\u{10000}b", "\u{10001}"];
+        for a in texts {
+            for b in texts {
+                assert_eq!(js_cmp(a, b), a.encode_utf16().cmp(b.encode_utf16()), "{a:?} {b:?}");
+            }
+        }
+        let members = || texts.iter().rev().enumerate().map(|(i, name)| (String::from(*name), i as i64));
+        let mut out = String::new();
+        object(&mut out, members(), |k| k, |v, out| Json::Int(*v).canonical(out));
+        assert_eq!(out, Json::Object(members().map(|(k, v)| (k, Json::Int(v))).collect()).canonical_string());
+    }
+
+    #[test]
+    fn a_string_is_escaped_wherever_it_has_to_be() {
+        let check = |s: &str| {
+            let mut out = String::from("x");
+            string(&mut out, s);
+            assert_eq!(out[1..], slowly(s), "{s:?}");
+        };
+        // Every character that a byte holds, and some that take more, at each place of the words
+        let others = ['é', '€', '😀', '\u{7f}', '\u{2028}'];
+        for c in (0..=255u8).map(char::from).chain(others) {
+            for before in 0..17 {
+                for after in [0, 1, 7, 8, 9] {
+                    let text = |n| "a!\u{7e}é#[]z".chars().cycle().take(n).collect::<String>();
+                    check(&(text(before) + &String::from(c) + &text(after)));
+                    check(&(text(before) + &String::from_iter([c, '"', c, '\u{1}', c]) + &text(after)));
+                }
+            }
+        }
+        check("");
+    }
 }

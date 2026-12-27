@@ -32,6 +32,7 @@ binius-verifier = { git = "https://github.com/binius-zk/binius64", rev = "bd4114
 blake3 = "=1.8.9"
 bytes = "1"
 chronolog-run-statement = { path = "../system/run-statement" }
+state = { package = "chronolog-wasm-state", path = "state" }
 chronolog-wasi-proof-core = { path = "../system/core" }
 chronolog-wasm-lower = { path = "lower" }
 chronolog-wasm-compiler = { path = "../system/compiler" }
@@ -49,3 +50,9 @@ opt-level = 2
 
 [profile.release]
 debug = 1
+
+# To make proofs with: `cargo build --profile prover`. The arithmetic is in small functions of upstream's crates, and a proof takes three quarters of the time that it takes in `release`. But every test
+# program would take a minute more to build.
+[profile.prover]
+inherits = "release"
+lto = "thin"

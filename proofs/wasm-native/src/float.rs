@@ -311,7 +311,8 @@ struct Out {
     to_f32: Bit,
 }
 impl Out {
-    fn word(&self, c: &mut Chip, z: &Lin) -> Lin {
+    /// `others`: other words that it can be instead, and when. `sign` belongs to all that isn't among these.
+    fn word(&self, c: &mut Chip, z: &Lin, sign: &Lin, others: &[(Bit, Lin)]) -> Lin {
         let nan64 = &self.nan ^ &self.nan32;
         let mut inf = Lin::default();
         for i in 23..63 {
@@ -321,38 +322,45 @@ impl Out {
         }
         inf = &(&inf ^ &nan64.at(51)) ^ &self.nan32.at(22);
         let none = Lin::default();
-        let zero = self.zero.as_ref().map_or(none.clone(), Bit::mask);
-        let special = self.special.mask();
-        let narrow = self.narrow.mask();
-        let wide = &(&(&special ^ &zero) ^ &narrow) ^ u64::MAX;
-        let args = vec![
-            special.clone(),
-            inf.clone(),
-            narrow.clone(),
-            wide.clone(),
-            z.clone(),
+        let mut choices = vec![
+            (self.special.clone(), &inf ^ sign),
+            (self.narrow.clone(), &z.shr(29) ^ sign),
         ];
-        let out = c.found(args, |x| {
-            (x[0] & x[1]) | (x[2] & x[4] >> 29) | (x[3] & x[4])
+        choices.extend(self.zero.iter().map(|zero| (zero.clone(), sign.clone())));
+        choices.extend_from_slice(others);
+        let wide = choices.iter().fold(ONE, |rest, (on, _)| &rest ^ on);
+        choices.push((wide, z ^ sign));
+        let choices: Vec<_> = choices.iter().map(|(on, v)| (on.mask(), v)).collect();
+        let args = choices
+            .iter()
+            .flat_map(|(on, v)| [on.clone(), (*v).clone()]);
+        let out = c.found(args.collect(), |x| {
+            x.chunks(2).fold(0, |out, x| out | x[0] & x[1])
         });
-        c.assert_and(&special, &(&out ^ &inf), &none);
-        c.assert_and(&narrow, &(&out ^ &z.shr(29)), &none);
-        c.assert_and(&wide, &(&out ^ z), &none);
-        if self.zero.is_some() {
-            c.assert_and(&zero, &out, &none);
+        for (on, v) in &choices {
+            c.assert_and(on, &(&out ^ *v), &none);
         }
         out
     }
 }
 
-/// `n`, which has its first bit at 62 (or an exponent of 0), rounded and put together with its exponent less one: the first bit is what makes it one more. `up` is added to half of the last place less
-/// one: whether the last place is odd, but for what isn't in `n`.
-fn round(c: &mut Chip, n: &Lin, up: &Bit, to_f32: &Lin, exponent: &Num) -> Lin {
-    // Half of the last place, less one: 9 ones, or 38 for an f32
-    let half = |d: usize| &Lin::constant(below(9) >> d) ^ &to_f32.sar(28).shr(26 + d);
+/// Half of the last place, less one, moved down by `d`: 9 ones, or 38 for an f32.
+fn half_less_one(to_f32: &Lin, d: usize) -> Lin {
+    &Lin::constant(below(9) >> d) ^ &to_f32.sar(28).shr(26 + d)
+}
+/// `n`, which has its first bit at 62 (or an exponent of 0), rounded and put together with its exponent less one: the first bit is what makes it one more. `up` is added to `half`, moved down by as
+/// many bits as asked: whether the last place is odd, but for what isn't in `n`. `lowest` is the lowest bit of `half`.
+fn round(
+    c: &mut Chip,
+    n: &Lin,
+    up: &Bit,
+    half: impl Fn(usize) -> Lin,
+    lowest: &Bit,
+    exponent: &Num,
+) -> Lin {
     let t = c.found(vec![n.clone(), half(0), up.at(0)], |x| x[0] + x[1] + x[2]);
-    assert_sum(c, &t, |d| n.shr(d), half, &Lin::default());
-    c.assert_zero(&(&(&bit(&t, 0) ^ &bit(n, 0)) ^ &!up).at(0));
+    assert_sum(c, &t, |d| n.shr(d), &half, &Lin::default());
+    c.assert_zero(&(&(&bit(&t, 0) ^ &bit(n, 0)) ^ &(up ^ lowest)).at(0));
     let e = |d: usize| place(exponent, 52 - d);
     let z = c.found(vec![t.shr(10), e(0)], |x| x[0].wrapping_add(x[1]));
     assert_sum(c, &z, |d| t.shr(10 + d), e, &Lin::default());
@@ -370,10 +378,15 @@ fn ones(x: &Lin, n: usize, from: usize) -> Num {
     (from..from + n).map(|i| bit(x, i)).collect()
 }
 
-/// `a + b`, by the flags of [`sum`]. `found` is what [`find_sum`] gives.
-pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
+/// `a + b`, or how `a` compares to `b`, by the flags of [`sum`]. `found` is what [`find_sum`] gives. The second word is what the constant says of where to go, if a comparison holds.
+///
+/// A comparison is the difference, before it is rounded: whether there is none, and its sign.
+pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> [Lin; 2] {
     let none = Lin::default();
     let flag = |f: u64| bit(k, f.trailing_zeros() as usize);
+    let operands = [a.clone(), b.clone()];
+    let (order, pick) = (flag(sum::ORDER), flag(sum::PICK));
+    let directed = flag(sum::DIRECTED);
     let (to_f32, of_f32) = (flag(sum::TO_F32), flag(sum::OF_F32));
     let (promote, demote) = (flag(sum::PROMOTE), flag(sum::DEMOTE));
     let alone = &promote ^ &demote;
@@ -413,10 +426,10 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
 
     // The larger one first; of two that are as large, the one without a sign, so that nothing is +0
     let key = |x: &Operand| &(&x.word().shl(1) ^ &x.sign().at(0)) ^ 1;
-    let order = c
+    let borrows = c
         .add_carries(&key(&a), &(&key(&b) ^ u64::MAX), &Lin::constant(1))
         .1;
-    let less = !&bit(&order, 63);
+    let less = !&bit(&borrows, 63);
     let t = c.and(&less.mask(), &(&a.word() ^ &b.word()));
     let e = |x: &Operand| -> Num {
         let own = (0..11).map(|i| &x.bit(52 + i) ^ &bit(&t, 52 + i));
@@ -460,7 +473,16 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
     let other = number(&[(promote.clone(), 0x380), (flag(sum::NARROW), 0xc80)], 12);
     let moved = Add::new(12, least(&e1, &n1), other, ZERO);
     let less_up = |w: &Lin| Add::new(52, moved.sum(w), not(&wider(&up_by, 12)), ONE);
-    let w2 = c.sums(&[0, 12, 24, 52], |w| sums(&[&far, &moved, &less_up(w)]));
+    // Between them, as sums of a single bit each: where else to go, if what is found at the end holds. That is the top bit of what is found, so that it can be over all these
+    let starts: Vec<u32> = [0, 12].into_iter().chain(24..=48).chain([52]).collect();
+    let holds = bit(&words[0], 63);
+    let all = words[0].top();
+    let w2 = c.sums(&starts, |w| {
+        let [a, b, carry_in] = sums(&[&far, &moved, &less_up(w)]);
+        let to = &k.shl(39).shr(16) ^ &k.bit_at(0, 23);
+        [&a ^ &to, &(&b ^ &all.shl(24)) ^ &all.shl(48), carry_in]
+    });
+    let other_way = w2.shl(16).shr(40);
     let exponent = less_up(&w2).sum(&w2);
     c.assert_zero(&(&!&less_up(&w2).carry(&w2)).at(0));
     let far = far.carry(&w2);
@@ -472,10 +494,11 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
     let less_alone = found.bit();
     bits.and(&alone, &less, &less_alone);
     let (n1, n2) = (&n1 ^ &less_alone, &n2 ^ &(&alone ^ &less_alone));
-    let differ = &s1 ^ &s2;
-    let (minus, no_sum) = (found.bit(), found.bit());
-    bits.and(&differ, &!&m1, &minus);
-    bits.and(&differ, &m2, &no_sum);
+    let minus = &s1 ^ &s2;
+    // Infinities that are the same are equal, but have no difference
+    let (without, no_sum) = (found.bit(), found.bit());
+    bits.and(&minus, &!&order, &without);
+    bits.and(&without, &m2, &no_sum);
 
     // The smaller one, moved down: nothing is lost by the first digit. The lowest bit says whether something was
     let first = |v: usize| &small(&|x| fraction(x, 9 - v as isize)) ^ &n2.at(61 - v);
@@ -508,8 +531,7 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
     c.assert_zero(&(&bit(&s, 0) ^ &lost).at(0));
 
     // Moved up until its first bit is at 62, or the exponent is the least
-    let zero = found.bit();
-    c.assert_and(&zero.mask(), &s, &none);
+    let zero = !&bit(&c.add_carries(&s, &ones64, &none).1, 63);
     let y = c.found(vec![s.clone(), place(&up[1].bits.clone(), 0)], |x| {
         x[0] << (8 * x[1])
     });
@@ -529,10 +551,13 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
         bits.and(&!&bit(&n, 62), e, &ZERO);
     }
 
-    // To even
-    let change = found.bit();
-    bits.and(&to_f32, &(&bit(&n, 10) ^ &bit(&n, 39)), &change);
-    let z = round(c, &n, &(&bit(&n, 10) ^ &change), k, &e);
+    // To even, or not at all: then nothing is added
+    let up = [found.bit(), found.bit()];
+    bits.and(&(&!&to_f32 ^ &directed), &bit(&n, 10), &up[0]);
+    bits.and(&to_f32, &bit(&n, 39), &up[1]);
+    let from = sum::DIRECTED.trailing_zeros() as usize;
+    let half = |d: usize| &half_less_one(k, d) ^ &k.shl(55 - from).shr(55 + d);
+    let z = round(c, &n, &(&up[0] ^ &up[1]), half, &!&directed, &e);
 
     // Infinite from here on; and a fraction, or two infinities that differ, are no number
     let limit = number(
@@ -549,15 +574,29 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
             no_sum.at(12),
         ]
     });
-    let (special, nan) = (found.bit(), found.bit());
-    bits.or(&m1, &over.carry(&w3), &special);
+    let [large, special, nan, no_number] = std::array::from_fn(|_| found.bit());
+    bits.or(&m1, &over.carry(&w3), &large);
+    bits.and(&large, &!&order, &special);
     bits.and(&m1, &bit(&w3, 63), &nan);
+    bits.and(&pick, &nan, &no_number);
+    let special = &special ^ &no_number;
+    let picked = &pick ^ &no_number;
     let [narrow, nan32, sign, sign32] = std::array::from_fn(|_| found.bit());
-    bits.and(&to_f32, &!&special, &narrow);
+    bits.and(&to_f32, &!&(&special ^ &picked), &narrow);
     bits.and(&to_f32, &nan, &nan32);
     bits.and(&s1, &!&nan, &sign);
     bits.and(&to_f32, &sign, &sign32);
+
+    // How they compare. Zeros that differ have the sign of the first one, so the lesser of two goes by the sign alone
+    let [less, equal, if_less, if_equal, first] = std::array::from_fn(|_| found.bit());
+    bits.and(&sign, &!&zero, &less);
+    bits.and(&zero, &!&nan, &equal);
+    bits.and(&flag(sum::LESS), &less, &if_less);
+    bits.and(&flag(sum::EQUAL), &equal, &if_equal);
+    bits.and(&picked, &(&sign ^ &flag(sum::MAX)), &first);
     bits.into(c);
+    let so = &(&if_less ^ &if_equal) ^ &flag(sum::NOT);
+    c.assert_zero(&(&holds ^ &so).at(0));
     let out = Out {
         special,
         nan,
@@ -566,8 +605,14 @@ pub fn sum(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &Lin) -> Lin {
         zero: None,
         to_f32,
     };
-    let out = out.word(c, &z);
-    &(&out ^ &(&sign ^ &sign32).at(63)) ^ &sign32.at(31)
+    let sign = &(&sign ^ &sign32).at(63) ^ &sign32.at(31);
+    let [a, b] = operands;
+    let others = [
+        (first.clone(), a),
+        (&picked ^ &first, b),
+        (&order ^ &pick, holds.at(0)),
+    ];
+    [out.word(c, &z, &sign, &others), other_way]
 }
 
 fn widened(x: u64) -> u64 {
@@ -577,6 +622,10 @@ const FRACTION: u64 = (1 << 52) - 1;
 
 /// What the row of a sum brings along beside its operands.
 pub fn find_sum(a: u64, b: u64, k: u64) -> u64 {
+    work_out(a, b, k).0
+}
+/// And what comes out if it isn't rounded.
+fn work_out(a: u64, b: u64, k: u64) -> (u64, u64) {
     let on = |f: u64| k & f != 0;
     let alone = on(sum::PROMOTE | sum::DEMOTE);
     let a = if on(sum::OF_F32) { widened(a) } else { a };
@@ -601,8 +650,7 @@ pub fn find_sum(a: u64, b: u64, k: u64) -> u64 {
         first(x, !(alone && less)) << 9,
         first(y, !alone || less) << 9,
     );
-    let differ = (x ^ y) >> 63 == 1;
-    let minus = differ && !m1;
+    let minus = (x ^ y) >> 63 == 1;
     let by = d.min(63);
     // The lowest bit is among those that are lost
     let kept = g >> by & !1;
@@ -627,25 +675,47 @@ pub fn find_sum(a: u64, b: u64, k: u64) -> u64 {
         .into_iter()
         .for_each(|v| found.digit(v));
     found.bit(alone && less);
-    found.bit(minus);
-    let no_sum = found.bit(differ && m2);
-    found.bit(s == 0);
+    let without = found.bit(minus && !on(sum::ORDER));
+    let no_sum = found.bit(without && m2);
     found.num(exponent, 12);
-    let narrow = on(sum::TO_F32);
-    found.bit(narrow && (n >> 10 ^ n >> 39) & 1 == 1);
-    let z = rounded(n, narrow, |even| even).wrapping_add(exponent << 52);
+    let (narrow, directed) = (on(sum::TO_F32), on(sum::DIRECTED));
+    found.bit(!narrow && !directed && n >> 10 & 1 == 1);
+    found.bit(narrow && n >> 39 & 1 == 1);
+    let z = if directed {
+        n >> 10
+    } else {
+        rounded(n, narrow, |even| even)
+    }
+    .wrapping_add(exponent << 52);
     let limit = match () {
         _ if narrow => 255,
         _ if on(sum::PROMOTE) => 1151,
         _ => 2047,
     };
-    let special = found.bit(m1 || z >> 52 >= limit);
+    let large = found.bit(m1 || z >> 52 >= limit);
+    let special = found.bit(large && !on(sum::ORDER));
     let nan = found.bit(m1 && (x & FRACTION != 0 || no_sum));
-    found.bit(narrow && !special);
+    let no_number = found.bit(nan && on(sum::PICK));
+    let picked = on(sum::PICK) && !nan;
+    found.bit(narrow && !special && !no_number && !picked);
     found.bit(narrow && nan);
     let sign = found.bit(x >> 63 == 1 && !nan);
     found.bit(narrow && sign);
-    found.words[0]
+    let less = found.bit(sign && s != 0);
+    let equal = found.bit(s == 0 && !nan);
+    let if_less = found.bit(less && on(sum::LESS));
+    let if_equal = found.bit(equal && on(sum::EQUAL));
+    found.bit(picked && sign != on(sum::MAX));
+    let to = match () {
+        _ if nan => 0x7ff8 << 48,
+        _ if special => 0x7ff << 52,
+        _ => z,
+    };
+    let holds = if_less ^ if_equal ^ on(sum::NOT);
+    (
+        found.words[0] | (holds as u64) << 63,
+        to | (sign as u64) << 63,
+    )
 }
 /// `up`: what is added beside half of the last place less one, by whether the last place is odd.
 fn rounded(n: u64, narrow: bool, up: impl Fn(bool) -> bool) -> u64 {
@@ -855,7 +925,7 @@ pub fn product(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &[Lin; 3]) -> Lin
     let even = and(&mut bits, &mut found, &(&bit(&n, 10) ^ &change), &!&inexact);
     let more = and(&mut bits, &mut found, &mul, &inexact);
     let up = or(&mut bits, &mut found, &lost, &(&even ^ &more));
-    let z = round(c, &n, &up, k, &e);
+    let z = round(c, &n, &up, |d| half_less_one(k, d), &ONE, &e);
 
     let limit = number(&[(ONE, 0x801), (to_f32.clone(), 0x700)], 12);
     let over = Add::new(0, ones(&z, 12, 52), limit, ZERO);
@@ -882,8 +952,8 @@ pub fn product(c: &mut Chip, a: &Lin, b: &Lin, k: &Lin, found: &[Lin; 3]) -> Lin
         zero: Some(zero),
         to_f32,
     };
-    let out = out.word(c, &z);
-    &(&out ^ &(&sign ^ &sign32).at(63)) ^ &sign32.at(31)
+    let sign = &(&sign ^ &sign32).at(63) ^ &sign32.at(31);
+    out.word(c, &z, &sign, &[])
 }
 fn fraction_of(x: &Operand, up: isize) -> Lin {
     &fraction(&x.x, up) ^ &fraction(&x.y, up)
@@ -961,7 +1031,7 @@ pub fn find_product(a: u64, b: u64, k: u64) -> [u64; 3] {
         _ => (63, 0, true),
     };
     let n = whole >> down;
-    let lost = whole & below(down as usize) != 0;
+    let lost = whole & below(usize::try_from(down).expect("at most 63")) != 0;
 
     let mut found = Finds::default();
     found.num(up_a, 6);
@@ -1010,6 +1080,19 @@ pub fn find_product(a: u64, b: u64, k: u64) -> [u64; 3] {
     [found.words[0], found.words[1], quotient]
 }
 
+/// Whether a comparison holds, and so whether its row goes the other way.
+pub fn holds(a: u64, b: u64, k: u64) -> bool {
+    let of = |x: u64| {
+        if k & sum::OF_F32 != 0 {
+            f32::from_bits(x as u32) as f64
+        } else {
+            f64::from_bits(x)
+        }
+    };
+    let (a, b) = (of(a), of(b));
+    (k & sum::LESS != 0 && a < b || k & sum::EQUAL != 0 && a == b) != (k & sum::NOT != 0)
+}
+
 /// The sum itself, for whoever makes the rows. None of this has to be right for a proof to be: the constraints are.
 pub fn sum_of(a: u64, b: u64, k: u64) -> u64 {
     let single = |x: u64| f32::from_bits(x as u32);
@@ -1028,6 +1111,33 @@ pub fn sum_of(a: u64, b: u64, k: u64) -> u64 {
             x.to_bits() as u64
         }
     };
+    if k & sum::PICK != 0 {
+        let less = |a: i64, b: i64| (a < b) != (a < 0 && b < 0) && a != b;
+        let wide = k & sum::TO_F32 == 0;
+        let nan = if wide {
+            double(a).is_nan() || double(b).is_nan()
+        } else {
+            single(a).is_nan() || single(b).is_nan()
+        };
+        // By their bits, where -0 comes before +0
+        let first = if wide {
+            less(a as i64, b as i64)
+        } else {
+            less(a as i32 as i64, b as i32 as i64)
+        };
+        return match () {
+            _ if nan && wide => 0x7ff8 << 48,
+            _ if nan => 0x7fc0_0000,
+            _ if first != (k & sum::MAX != 0) => a,
+            _ => b,
+        };
+    }
+    if k & sum::ORDER != 0 {
+        return holds(a, b, k) as u64;
+    }
+    if k & sum::DIRECTED != 0 {
+        return work_out(a, b, k).1;
+    }
     match k & !sum::SUB {
         sum::TO_F64 => to_f64(single(a) as f64),
         sum::DOWN => to_f32(double(a) as f32),

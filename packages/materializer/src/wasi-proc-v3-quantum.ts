@@ -9,7 +9,7 @@ import {
 import { isScript, programOf, SCRIPT_HEAD } from './script-line.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGNALS_NOT_ENDING, SIGSEGV, SIGWINCH, SIGXCPU } from './process-signals.js'
 import {
-  DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
+  DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
   type OutsideWait, type PipeBytes, type PipeEnd, type ProcessEnd, type ProcessScheduleState, type StoredBytes,
 } from './process-schedule.js'
 import { IN_CLOSE_WRITE, watchedCalls, type StoredWatches } from './wasi-watch.js'
@@ -52,7 +52,7 @@ import {
 import { BLOB_FILE_MAX_BYTES, PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredContent } from './paged-file.js'
 import { answering, eachCall, type GuestCallError, GuestMemory, guestObject, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
-import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
+import { HostFaultError, isHostAllocationFailure, MissingContentNodesError, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import type { FetchMissing } from './derivation-job.js'
 import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer,
@@ -148,7 +148,7 @@ const MAX_STDIO_BYTES = 4 * 1024 * 1024
  * What a checkpoint keeps of a stream: as much as an output holds (`WASI_PROC_V3_OUTPUT_LIMITS`),
  * less where that would begin inside a character.
  */
-const KEPT_STDIO_BYTES = 65_536
+export const KEPT_STDIO_BYTES = 65_536
 /** The longest part of a text that an output too large for its limits keeps (`fitStepOutput`), in UTF-16 units. */
 const STEP_TEXT_TAIL = 32_768
 
@@ -531,7 +531,7 @@ const isPackagedProgram = (of: unknown): of is PackagedProgram => of !== null &&
   HEX64_RE.test(String((of as { source?: unknown }).source)) && ['command', 'file'].filter(k => typeof (of as Record<string, unknown>)[k] === 'string').length === 1
 
 /** A checkpoint: of one process with its image here, or of a job (`StoredWasiHostState.job`) with an image for each process. */
-interface StoredMerkleCheckpoint extends Partial<StoredImage> {
+export interface StoredMerkleCheckpoint extends Partial<StoredImage> {
   readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT
   readonly index: string
   /** What the first process used, and in `childFuel` all others that there were. */
@@ -3160,7 +3160,7 @@ function buildQuantumWasiHost(init: {
         return { kind: 'file', path: SHARED_MEMORY_PATH, data: new Uint8Array(0), content, offset: 0, writable: true, append: false, dirty: false, detached: true }
       },
       scheduler: {
-        schedule, capacity: PROCESS_PIPE_CAPACITY, stop, outside: true,
+        schedule, stop, outside: true,
         signalled: () => me.asksSignals && signalled(),
         signals,
         until(nanoseconds) {
@@ -5098,6 +5098,12 @@ interface StepQueries {
  */
 const stepStops = new Map<string, readonly MissingDependencyError[]>()
 const STEPS_REMEMBERED = 16
+/**
+ * The nodes that steps of a program stopped for before they ran, by the program and its packages: every step looks up again what its
+ * process has open, and holds none of it at its start.
+ */
+const openingNodes = new Map<string, Set<string>>()
+const OPENING_NODES = 4096
 
 /** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
 interface QuantumAttempts {
@@ -5127,9 +5133,10 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   }
   const faults = new FaultReadAhead(cas, readPart, treeRoot, options.packages ?? {})
   const stopsKey = JSON.stringify([readPart, options.programRef, treeRoot, options.quantum.checkpointRoot ?? null, options.packages ?? {}])
-  const load = async (error: MissingDependencyError): Promise<boolean> => {
+  const openingKey = JSON.stringify([readPart, options.programRef, options.packages ?? {}])
+  const load = async (error: MissingDependencyError, before = false): Promise<boolean> => {
     if (!await loadWasiFault(cas, error, readPart, hydrated, options.fetchMissing)) return false
-    await faults.after(error)
+    await faults.after(error, before)
     return true
   }
   const stoppedFor: MissingDependencyError[] = []
@@ -5155,7 +5162,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         // Why it could not be loaded is this device's matter and never the program's: the attempt ends
         // for the missing content, and the loop meets the failure itself
         if (!loaded) throw error
-        void faults.after(error)
+        void faults.after(error, true)
         perfCount('wasi-proc-v3.fault-pause')
         stoppedFor.push(error)
       })
@@ -5182,9 +5189,13 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     const before = stepStops.get(stopsKey) ?? []
     // What a stop reads ahead is found through the packages
     if (before.length > 0) await cas.ensureLoadedMany(Object.values(options.packages ?? {}).map(ref => parseCasRef(ref)), readPart).catch(() => undefined)
+    const opening = openingNodes.get(openingKey)
+    if (opening !== undefined) await cas.ensureLoadedMany([...opening], readPart).catch(() => undefined)
+    // Asked for in one request each 128, where the first run waited for one after another
+    await cas.ensureLoadedMany(before.flatMap(error => error instanceof MissingContentNodesError ? error.nodes : [error.hash]), readPart).catch(() => undefined)
     for (const error of before) {
       // What cannot be loaded now, the step stops for again if it reads it
-      if (await load(error).catch(() => false)) stoppedFor.push(error)
+      if (await load(error, true).catch(() => false)) stoppedFor.push(error)
     }
     // What a step stops for says what this device holds. Content it lacked is progress each time; a
     // compile or a page may be missing again. Its queries are counted by the step.
@@ -5223,6 +5234,13 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         }
         perfCount('wasi-proc-v3.fault-restart')
         stoppedFor.push(error)
+        if (error instanceof MissingContentNodesError) {
+          const known = openingNodes.get(openingKey) ?? new Set<string>()
+          if (known.size + error.nodes.length <= OPENING_NODES) for (const node of error.nodes) known.add(node)
+          openingNodes.delete(openingKey)
+          openingNodes.set(openingKey, known)
+          if (openingNodes.size > STEPS_REMEMBERED) openingNodes.delete(openingNodes.keys().next().value!)
+        }
       }
     }
     throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
@@ -6649,7 +6667,7 @@ export async function putLiveCheckpoint(
   return { ref: (await putPlainCheckpoint(cas, partition, { ...at, image, links: [...new Set([parseCasRef(memoryRoot), hash])] }, contentLinks, [])).ref, memoryRoot }
 }
 
-async function putCheckpoint(cas: ContentAddressedStore, partition: CasPartition, header: StoredMerkleCheckpoint, links: string[], blobs: readonly StagedContent[]): Promise<string> {
+export async function putCheckpoint(cas: ContentAddressedStore, partition: CasPartition, header: StoredMerkleCheckpoint, links: string[], blobs: readonly StagedContent[]): Promise<string> {
   for (const blob of blobs) await putStagedContent(cas, blob, partition)
   let encoded = utf8(stoppedText(header))
   if (encoded.byteLength > 65_536) {

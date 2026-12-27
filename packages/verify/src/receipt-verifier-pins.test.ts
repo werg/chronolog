@@ -16,7 +16,7 @@ import {
   SP1_RECEIPT_VERIFIER_CAS_REF, SP1_RECEIPT_VERIFIER_METERED_SHA256, SP1_RECEIPT_VERIFIER_SHA256, SP1_RECEIPT_VERIFIER_SOURCES_SHA256,
 } from '../../materializer/src/sp1-receipt-verifier-artifact.js'
 import {
-  WASM_NATIVE_CHECKER_CAS_REF, WASM_NATIVE_CHECKER_METERED_SHA256, WASM_NATIVE_CHECKER_SHA256, WASM_NATIVE_CHECKER_SOURCES_SHA256,
+  WASI_PROCESS_ZK_COMMAND_SHA256, WASM_NATIVE_CHECKER_CAS_REF, WASM_NATIVE_CHECKER_METERED_SHA256, WASM_NATIVE_CHECKER_SHA256, WASM_NATIVE_CHECKER_SOURCES_SHA256,
 } from '../../materializer/src/wasm-native-checker-artifact.js'
 import {
   WASI_SP1_AGGREGATOR_ELF_SHA256,
@@ -82,6 +82,7 @@ it('the shipped Wasm-native checker is the pinned build and its metered form', a
   expect(bytesToHex(sha256Sync(metered)), WASM_NATIVE_REPAIR).toBe(WASM_NATIVE_CHECKER_METERED_SHA256)
   expect(packedMatches(await readFile(`${root}packages/materializer/src/wasm-native-checker-wasm.ts`, 'utf8'), embeddedWasmNativeCheckerBefore, metered), WASM_NATIVE_REPAIR).toBe(true)
   expect(bytesToHex(sha256Sync(instrumentWasmModule(raw).bytes)), WASM_NATIVE_REPAIR).toBe(WASM_NATIVE_CHECKER_METERED_SHA256)
+  expect(bytesToHex(sha256Sync(await asset('wasi-process-zk.wasm'))), WASM_NATIVE_REPAIR).toBe(WASI_PROCESS_ZK_COMMAND_SHA256)
 })
 
 const SP1_GUEST_REPAIR = 'stale SP1 guests: run node tools/build-sp1-guests.ts'

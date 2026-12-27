@@ -274,3 +274,53 @@ fn compile_speed_and_ir_density_smoke() {
         compiled.stats.max_frame_slots,
     );
 }
+
+/// A program that could load libraries and loads none asks the linker for one thing, and its run is the same as the reference with libraries has it. Then it can't fork there, and so not here.
+#[test]
+fn a_program_that_loads_no_library_runs_like_with_the_linker() {
+    let program = |body: &str| {
+        wat::parse_str(format!(
+            r#"(module
+              (import "env" "dl_param_counts" (func $counts (param i32 i32 i32) (result i32)))
+              (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+              (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+              (memory (export "memory") 1)
+              (table (export "__indirect_function_table") 7 funcref)
+              (func (export "_start") {body}))"#
+        ))
+        .unwrap()
+    };
+    let same = |body: &str| {
+        let module = program(body);
+        let of = || Invocation {
+            args: vec!["counts".into()],
+            time_ms: 1_765_584_000_000,
+            intent_id: "42".repeat(32),
+            max_fuel: 100_000_000,
+            max_memory_bytes: 16 * 1024 * 1024,
+            salt: [0x11; 32],
+            processes: Some("posix-processes-v1".into()),
+            ..Default::default()
+        };
+        let theirs = chronolog_wasi_proof_core::reference::run(of(), &module);
+        let ours = exec::run(of(), &module);
+        match (&theirs, &ours) {
+            (Ok(a), Ok(b)) => assert_eq!(a.output(), b.output(), "{body}"),
+            (a, b) => assert_eq!(a.as_ref().err(), b.as_ref().err(), "{body}"),
+        }
+        ours.map(|f| f.output().to_string())
+    };
+    let exits = |body: &str, code: u32| {
+        let out = same(body).unwrap();
+        assert!(out.contains(&format!("\"exitCode\":{code}")), "{body}: {out}");
+    };
+    // How many there are, though fewer are asked for, and what is written where
+    exits("(call $exit (call $counts (i32.const 2) (i32.const 3) (i32.const 100)))", 5);
+    exits("(drop (call $counts (i32.const 2) (i32.const 3) (i32.const 100))) (call $exit (i32.popcnt (i32.load (i32.const 100))))", 24);
+    exits("(call $exit (call $counts (i32.const 9) (i32.const 3) (i32.const 100)))", 0);
+    // No room for them, or just enough
+    exits("(call $exit (call $counts (i32.const 0) (i32.const -1) (i32.const 65530)))", 0);
+    exits("(call $exit (call $counts (i32.const 0) (i32.const -1) (i32.const 65529)))", 7);
+    exits("(call $exit (call $counts (i32.const 9) (i32.const 1) (i32.const -1)))", 0);
+    same("(drop (call $counts (i32.const 0) (i32.const 0) (i32.const 0))) (call $exit (call $fork (i32.const 0) (i32.const 8)))").unwrap_err();
+}

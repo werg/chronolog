@@ -19,7 +19,7 @@ const CALLS: &[(&str, &[(&str, &str)])] = &[
     ("chronolog_proc", &[
         ("log_query", "iiiiii"), ("sql_query", "iiiiii"), ("sql_exec", "iiii"), ("source_query", "iiiiii"), ("source_push", "iiii"),
         ("user_lookup", "iiiii"), ("topic_write", "iiii"), ("cas_get", "iiii"), ("cas_put", "iiiii"), ("sha256", "iii"), ("sha1", "iii"),
-        ("deflate_raw", "iiii"), ("inflate_raw", "iiii"), ("spawn", "iiii"), ("last_out_len", ""), ("read_last_out", "ii"), ("zk_verify", "iiiii"),
+        ("deflate_raw", "iiii"), ("inflate_raw", "iiii"), ("spawn", "iiii"), ("last_out_len", ""), ("read_last_out", "ii"), ("zk_verify", "iiiii"), ("zk_verify_module", "iiiiii"),
     ]),
     ("wasi_ext", &[
         ("pipe", "ii"), ("dup2", "iii"), ("posix_spawn", "iiiiiii"), ("proc_exec", "iiiiii"), ("waitpid", "iii"), ("map_shared", "iiiiI"), ("map_move", "iii"), ("munmap", "ii"),
