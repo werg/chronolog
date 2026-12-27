@@ -12,10 +12,35 @@ pub const GUEST_LINES: u32 = 1 << 20;
 pub const GUEST_GLOBALS: u32 = 1024;
 /// How many it can have.
 pub const GUEST_ROOM: u32 = 1 << 20;
-/// Some of its first globals: pages of memory, the fuel of instructions that lines don't have, and that of calls of the system.
-pub const GUEST_PAGES: u32 = GUEST_GLOBALS;
-pub const GUEST_FUEL: u32 = GUEST_GLOBALS + 1;
+/// Where its memory's number of pages stands, among the cells that belong to a memory.
+pub const GUEST_PAGES: u32 = GUEST_GLOBALS + FIRST_GLOBAL;
+/// The fuel of calls of the system.
 pub const GUEST_CALLS: u32 = GUEST_GLOBALS + 6;
+/// So many numbers of globals are the machine's, before those of a program.
+pub const FIRST_GLOBAL: u32 = 8;
+
+/// The word that says where a frame lies: its place in 30 bits, whose slots and globals it uses in the next 14, whose memory in 14 more, and whether it is a frame of a program at all. Only lines of
+/// the system change more of it than the place.
+pub const PLACE: u32 = 30;
+pub const OWNER: u32 = 30;
+pub const MEMORY: u32 = 44;
+/// Numbers of owners and of memories are smaller.
+pub const NUMBERS: u64 = 1 << 14;
+pub const OWNER_MASK: u64 = (NUMBERS - 1) << OWNER;
+pub const MEMORY_MASK: u64 = (NUMBERS - 1) << MEMORY;
+/// What of it says where a slot is.
+pub const SLOT_MASK: u64 = (1 << MEMORY) - 1;
+/// A frame of a program. Without this bit it is one of the module that closes runs.
+pub const PROGRAM: u64 = 1 << 58;
+/// Owner and memory of a program that has a machine with nobody but the closing module.
+pub const ALONE: u64 = PROGRAM | 1 << OWNER | 1 << MEMORY;
+/// An address of 8 bits has this bit if it is in the memory of whoever the frame says. That one's number comes in from here on, one bit further.
+pub const WINDOW: u32 = 35;
+/// Of the word for the time: rows and their accesses below, and from this bit on the fuel that all lines so far have cost.
+pub const FUEL_BIT: u32 = 33;
+/// What a line can cost by itself. One that costs more has a [`Class::Look`] before it.
+pub const LINE_FUEL: u64 = 15;
+
 /// How a run ended that did not exit, and the line where that is written down: each has three, after those by which a program begins and exits. Rows of the machine lead there, so these places are the same for
 /// all programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,11 +62,12 @@ impl Ended {
 pub const OWN_FRAMES: u64 = 1024;
 /// How deep the rules let calls go. A call of the system has a frame of its own here, so at that depth it has no proof.
 pub const FRAMES: u64 = 65_536 + 1;
-/// The frames of such a program. No frame is between them and the first ones.
+/// The frames of such a program, which end with a bit that no slot's place has. The first ones are those of the closing module.
 pub const GUEST_STACK: (u64, u64) = {
-    let first = (OWN_FRAMES + 1) * FRAME;
-    (first, first + FRAMES * FRAME)
+    let end = 1 << (PLACE - 1);
+    (end - FRAMES * FRAME, end)
 };
+const _: () = assert!(OWN_FRAMES * FRAME < GUEST_STACK.0);
 
 /// Spaces that are addressed by bytes, from `n << 56` on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -82,7 +108,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Settle, Halt
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Settle, Halt
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,7 +131,8 @@ pub const DEEPER: std::ops::Range<u32> = 12..CALLS_DEEPER;
 
 impl Inst {
     pub fn fields(&self) -> u64 {
-        self.a as u64 | (self.d as u64) << 12 | (self.b as u64) << 24 | (self.next as u64) << 36
+        let to = (self.b as u64) << 24 | (self.next as u64) << 36;
+        self.a as u64 | (self.d as u64) << 12 | to | self.fuel << 60
     }
     pub fn tuple(&self, line: u32, reads: u64) -> Vec<u64> {
         vec![
@@ -148,8 +175,12 @@ pub struct Unit {
     pub first_line: u32,
     /// Where its frames can be, from and to: what lies further is too deep.
     pub stack: (u64, u64),
+    /// Those of its memory, from the first number that the machine doesn't have for itself on, and after them those of its owner.
     pub globals: Vec<u64>,
+    pub of_memory: usize,
     pub first_global: u32,
+    /// Its owner and its memory, as in a frame's word.
+    pub who: u64,
     /// Whether it closes a run, and its memory and table are those of that part.
     pub own: bool,
     pub memory_pages: u32,
@@ -167,12 +198,23 @@ pub const HEADER: usize = 8;
 pub const LINE: usize = 5;
 
 impl Unit {
+    /// The word of the frame that it begins with.
+    pub fn first_frame(&self) -> u64 {
+        self.who | self.stack.0
+    }
     /// Every cell that isn't zero at first.
     pub fn cells(&self) -> impl Iterator<Item = (u64, u64)> {
-        let first = GLOBALS + self.first_global as u64;
+        let first = GLOBALS + (self.first_global + FIRST_GLOBAL) as u64;
         let globals = self.globals.iter().enumerate();
         globals
-            .map(move |(i, v)| (first + i as u64, *v))
+            .map(move |(i, v)| {
+                let of = if i < self.of_memory {
+                    MEMORY_MASK
+                } else {
+                    OWNER_MASK
+                };
+                (first + (self.who & of) + i as u64, *v)
+            })
             .chain(self.image.iter().copied())
             .filter(|(_, v)| *v != 0)
     }
@@ -202,7 +244,7 @@ impl Unit {
         .for_each(|w| lines.put(w));
         for i in &self.lines {
             lines.put(i.fields());
-            lines.put(i.class as u64 | i.fuel << 8);
+            lines.put(i.class as u64);
             i.c.into_iter().for_each(|c| lines.put(c));
         }
         [lines.0, image.0]
@@ -357,8 +399,6 @@ pub struct Program {
 /// What a proof shows of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Shown {
-    /// The fuel of all lines. What bulk instructions cost beside it is one of `values`.
-    pub fuel: u64,
     /// What the program showed, by key.
     pub values: Vec<(u64, u64)>,
 }

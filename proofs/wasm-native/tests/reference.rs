@@ -60,7 +60,7 @@ fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
     for ((c, _), t) in used.iter().zip(&columns) {
         c.check(t).unwrap_or_else(|e| panic!("{e}"));
     }
-    let took = run.shown.fuel + value(lower::SHOWN_FUEL);
+    let took = value(lower::SHOWN_FUEL);
     assert_eq!(
         (took, took + value(lower::SHOWN_CALLS)),
         (instructions, fuel)

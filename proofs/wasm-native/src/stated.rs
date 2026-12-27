@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     Error,
     lower::{self, Role},
-    machine::{COMMITMENT, HIDDEN, Program, Run, Runs, Unit, chips},
+    machine::{COMMITMENT, HIDDEN, MOST_STEPS, Program, Run, Runs, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::System,
 };
@@ -167,6 +167,10 @@ fn system(program: &Program, sizes: &Sizes, shards: usize) -> Result<System, Err
         || sizes[HIDDEN].iter().any(|n| n.is_some() && !program.hidden)
     {
         return Err("sizes that no proof has".into());
+    }
+    // One is before the first step
+    if steps(&sizes, shards) >= MOST_STEPS - 1 {
+        return Err("more steps than the time has room for".into());
     }
     Ok(System::new(
         all.into_iter()
@@ -327,4 +331,35 @@ pub fn verify_hidden(known_by: &Commitment, proof: &Proof) -> Result<(), Error> 
 
 pub fn verify_translation(of: &Translation) -> Result<(), Error> {
     holds(&translation(), &of.program, &of.shards)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With more rows the number of steps would run into the fuel.
+    #[test]
+    fn the_steps_fit_below_the_fuel() {
+        let sizes = |log| {
+            let mut each = vec![Some(3); chips().len()];
+            each[HIDDEN].fill(None);
+            each[0] = Some(log);
+            Sizes::Each(each)
+        };
+        let refused = |log, shards| {
+            system(&translation(), &sizes(log), shards)
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert_eq!(
+            refused(29, 1).unwrap(),
+            "more steps than the time has room for"
+        );
+        assert_eq!(
+            refused(14, 1 << 15).unwrap(),
+            "more steps than the time has room for"
+        );
+        let all = of_class(Kind::Known, 24, 1);
+        assert!(steps(&all, 512) < MOST_STEPS);
+    }
 }
