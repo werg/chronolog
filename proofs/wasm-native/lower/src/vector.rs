@@ -4,7 +4,7 @@
 
 use chronolog_wasm_compiler::{
     CompiledFunc,
-    ir::{CompiledModule, ConstExpr, FuncSig, Op, ValType},
+    ir::{CompiledModule, ConstExpr, ConvOp, FloatBinOp, FloatUnOp, FuncSig, Op, ValType},
 };
 
 use super::{Alu, BRIDGE, Cc, End, FIRST_GLOBAL, Far, Fun, I, K, LOW, Lower, NONE, R, Reg, Sh, V};
@@ -514,7 +514,7 @@ impl Fun {
         let h = if not { self.xor(h, K(tops(w))) } else { h };
         self.filled(w, h)
     }
-    fn least(&mut self, w: u32, signed: bool, most: bool, a: V, b: V) -> V {
+    fn lanes_least(&mut self, w: u32, signed: bool, most: bool, a: V, b: V) -> V {
         let h = self.less(w, signed, a, b);
         let m = self.filled(w, h);
         if most {
@@ -735,6 +735,101 @@ impl Fun {
         self.or(x, y)
     }
 
+    /// The lanes, each from a register for itself, one after another. What they don't fill is zero.
+    fn joined(&mut self, w: u32, lanes: &[V]) -> Pair {
+        let mut all = [K(0); 2];
+        for (i, v) in lanes.iter().enumerate() {
+            let at = i as u32 * w;
+            let x = self.up(*v, at % 64);
+            let half = (at / 64) as usize;
+            all[half] = self.or(all[half], x);
+        }
+        all
+    }
+    /// Lane by lane, with what one number of that kind takes. These may go through several blocks.
+    fn float_lanes(&mut self, sub: u8, v: Pair) -> Option<Pair> {
+        enum Of {
+            One(FloatUnOp),
+            To(u32, ConvOp),
+        }
+        use {ConvOp::*, FloatUnOp::*, Of::*};
+        let (w, op) = match sub {
+            0x67 => (32, One(F32Ceil)),
+            0x68 => (32, One(F32Floor)),
+            0x69 => (32, One(F32Trunc)),
+            0x6a => (32, One(F32Nearest)),
+            0xe3 => (32, One(F32Sqrt)),
+            0x74 => (64, One(F64Ceil)),
+            0x75 => (64, One(F64Floor)),
+            0x7a => (64, One(F64Trunc)),
+            0x94 => (64, One(F64Nearest)),
+            0xef => (64, One(F64Sqrt)),
+            0x5e => (64, To(32, F32DemoteF64)),
+            0x5f => (32, To(64, F64PromoteF32)),
+            0xf8 => (32, To(32, I32TruncSatF32S)),
+            0xf9 => (32, To(32, I32TruncSatF32U)),
+            0xfa => (32, To(32, F32ConvertI32S)),
+            0xfb => (32, To(32, F32ConvertI32U)),
+            0xfc => (64, To(32, I32TruncSatF64S)),
+            0xfd => (64, To(32, I32TruncSatF64U)),
+            0xfe => (32, To(64, F64ConvertI32S)),
+            0xff => (32, To(64, F64ConvertI32U)),
+            _ => return None,
+        };
+        let to = if let To(to, _) = op { to } else { w };
+        let mut lanes = vec![];
+        for i in 0..128 / w.max(to) {
+            let x = self.lane(w, i, v);
+            let d = self.reg();
+            match op {
+                One(op) => self.float_unary(op, d, x),
+                To(_, op) => assert!(self.float_conversion(op, d, x)),
+            }
+            lanes.push(R(d));
+        }
+        Some(self.joined(to, &lanes))
+    }
+    fn float_pairs(&mut self, sub: u8, a: Pair, b: Pair) -> Option<Pair> {
+        use FloatBinOp::*;
+        const COMPARED: [[FloatBinOp; 6]; 2] = [
+            [F32Eq, F32Ne, F32Lt, F32Gt, F32Le, F32Ge],
+            [F64Eq, F64Ne, F64Lt, F64Gt, F64Le, F64Ge],
+        ];
+        const OTHERS: [[FloatBinOp; 6]; 2] = [
+            [F32Add, F32Sub, F32Mul, F32Div, F32Min, F32Max],
+            [F64Add, F64Sub, F64Mul, F64Div, F64Min, F64Max],
+        ];
+        let (wide, i) = match sub {
+            0x41..=0x46 => (0, sub - 0x41),
+            0x47..=0x4c => (1, sub - 0x47),
+            0xe4..=0xeb => (0, sub - 0xe4),
+            0xf0..=0xf7 => (1, sub - 0xf0),
+            _ => return None,
+        };
+        let (w, i) = ([32, 64][wide], i as usize);
+        let mut lanes = vec![];
+        for at in 0..128 / w {
+            let (x, y) = (self.lane(w, at, a), self.lane(w, at, b));
+            let d = self.reg();
+            let less = COMPARED[wide][2];
+            lanes.push(if sub < 0x80 {
+                self.float_binary(COMPARED[wide][i], d, x, y);
+                self.times(R(d), K(ALL >> (64 - w)))
+            } else if i < 6 {
+                self.float_binary(OTHERS[wide][i], d, x, y);
+                R(d)
+            } else {
+                // `pmin` and `pmax`: the second one if it is less or greater, and else the first as it is
+                let (l, r) = if i == 6 { (y, x) } else { (x, y) };
+                self.float_binary(less, d, l, r);
+                let e = self.reg();
+                self.i(I::Select(e, y, x, R(d)));
+                R(e)
+            });
+        }
+        Some(self.joined(w, &lanes))
+    }
+
     /// None: there is no proof of it yet.
     fn vector_unary(&mut self, sub: u8, v: Pair) -> Option<Pair> {
         // Of one half, or of two: lanes that become twice as large
@@ -787,7 +882,7 @@ impl Fun {
                     self.widened(w, i < 2, v)
                 }));
             }
-            _ => return None,
+            _ => return self.float_lanes(sub, v),
         };
         Some(v.map(|v| {
             if op == 1 {
@@ -853,7 +948,7 @@ impl Fun {
                     0x96..=0x99 => (16, sub - 0x96),
                     _ => (32, sub - 0xb6),
                 };
-                each(&mut |g, a, b| g.least(w, i % 2 == 0, i > 1, a, b))
+                each(&mut |g, a, b| g.lanes_least(w, i % 2 == 0, i > 1, a, b))
             }
             0x7b | 0x9b => {
                 let w = if sub == 0x7b { 8 } else { 16 };
@@ -916,7 +1011,7 @@ impl Fun {
                     self.lanes_times(2 * w, x, y)
                 }))
             }
-            _ => None,
+            _ => self.float_pairs(sub, a, b),
         }
     }
 
@@ -933,8 +1028,8 @@ impl Fun {
         let [least, most] = [least, most].map(|x| K(x * ones(2 * w)));
         [a, b].map(|v| {
             let [x, y] = v.map(|v| {
-                let v = self.least(2 * w, true, true, v, least);
-                let v = self.least(2 * w, true, false, v, most);
+                let v = self.lanes_least(2 * w, true, true, v, least);
+                let v = self.lanes_least(2 * w, true, false, v, most);
                 self.packed(w, v)
             });
             let y = self.up(y, 32);

@@ -81,6 +81,70 @@ fn operands() -> Vec<[u64; 4]> {
     }
     all
 }
+/// Lanes that are numbers of both formats at their limits: zeros, the least and the largest ones, halves, bounds of whole numbers, infinities and NaNs of all kinds.
+fn floats() -> Vec<[u64; 4]> {
+    let one = [
+        0.0,
+        1.0,
+        0.5,
+        1.5,
+        2.5,
+        0.49999999999999994,
+        3.7,
+        1e-45,
+        1e-40,
+        1.1754944e-38,
+        3.4028235e38,
+        16777217.0,
+        8388608.5,
+        2147483647.0,
+        2147483648.0,
+        4294967295.0,
+        4294967296.0,
+        2147483648.5,
+        5e-324,
+        2.2250738585072014e-308,
+        f64::MAX,
+        4503599627370496.5,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    let mut wide: Vec<u64> = one
+        .iter()
+        .flat_map(|v| [v.to_bits(), (-v).to_bits()])
+        .collect();
+    wide.extend([0x7ff0_0000_0000_0001, 0xfff8_0000_0000_0123]);
+    let mut narrow: Vec<u32> = one
+        .iter()
+        .flat_map(|v| [*v as f32, -*v as f32])
+        .map(f32::to_bits)
+        .collect();
+    narrow.extend([0x7f80_0001, 0xffc0_0123, 1, 0x807f_ffff, 0x3eff_ffff]);
+    let (n, m) = (wide.len(), narrow.len());
+    let mut all = vec![];
+    for i in 0..n {
+        for by in [0, 1, 2, 7, 22] {
+            all.push([
+                wide[i],
+                wide[(i + 3) % n],
+                wide[(i + by) % n],
+                wide[(5 * i + by) % n],
+            ]);
+        }
+    }
+    for i in 0..m {
+        for by in [0, 1, 2, 7, 22] {
+            let two = |a: usize, b: usize| narrow[a % m] as u64 | (narrow[b % m] as u64) << 32;
+            all.push([
+                two(i, i + 1),
+                two(i + 9, 3 * i),
+                two(i + by, i + 1),
+                two(5 * i + by, 7 * i),
+            ]);
+        }
+    }
+    all
+}
 fn hex(all: &[u64]) -> String {
     let bytes = all.iter().flat_map(|v| v.to_le_bytes());
     bytes.map(|b| format!("\\{b:02x}")).collect()
@@ -196,6 +260,41 @@ fn of_one_vector() {
             &format!(
                 "(i32x4.splat ({op} (i8x16.replace_lane 9 (v128.or (local.get $a) (i8x16.splat (i32.const 1))) (i32.const 0))))"
             ),
+        );
+    }
+}
+
+#[test]
+fn of_floats() {
+    let shapes = ["f32x4", "f64x2"];
+    let two = "eq ne lt gt le ge add sub mul div min max pmin pmax";
+    let one = "ceil floor trunc nearest sqrt";
+    let mut all: Vec<_> = of(&shapes, two)
+        .into_iter()
+        .map(|op| format!("({op} (local.get $a) (local.get $b))"))
+        .collect();
+    let to = [
+        of(
+            &["f32x4"],
+            "demote_f64x2_zero convert_i32x4_s convert_i32x4_u",
+        ),
+        of(
+            &["f64x2"],
+            "promote_low_f32x4 convert_low_i32x4_s convert_low_i32x4_u",
+        ),
+        of(
+            &["i32x4"],
+            "trunc_sat_f32x4_s trunc_sat_f32x4_u trunc_sat_f64x2_s_zero trunc_sat_f64x2_u_zero",
+        ),
+    ];
+    let ones = of(&shapes, one).into_iter().chain(to.concat());
+    all.extend(ones.map(|op| format!("({op} (local.get $a))")));
+    assert_eq!(all.len(), 28 + 10 + 10);
+    let cases = [floats(), operands()].concat();
+    for body in all {
+        assert!(
+            matches!(agree(&body, &over(&cases, &body), false), Outcome::Exit(0)),
+            "{body}"
         );
     }
 }
@@ -339,19 +438,11 @@ fn loads_and_stores() {
     }
 }
 
-/// What needs floating point has no proof yet, and says which instruction it is.
 #[test]
 fn a_run_with_some_of_all_has_a_proof() {
     let cases = &operands()[180..200];
     let body = "(v128.xor (i8x16.swizzle (local.get $a) (local.get $b)) (i16x8.q15mulr_sat_s (i8x16.narrow_i16x8_s (local.get $a) (local.get $b)) (i8x16.shr_s (local.get $b) (local.get $n))))";
     agree("some of all", &over(cases, body), true);
-    for op in ["f32x4.add", "f64x2.lt", "f32x4.pmin"] {
-        let module = over(cases, &format!("({op} (local.get $a) (local.get $b))"));
-        let program = stated::program(&module).unwrap();
-        let why = stated::run(&program, None, &asked().0, 1 << 24)
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(why.contains("the instruction SimdBinary"), "{why}");
-    }
+    let body = "(f64x2.sqrt (f64x2.pmax (f64x2.mul (local.get $a) (local.get $b)) (f64x2.promote_low_f32x4 (f32x4.add (local.get $a) (local.get $b)))))";
+    agree("of floats", &over(&floats()[100..120], body), true);
 }

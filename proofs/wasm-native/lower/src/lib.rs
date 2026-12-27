@@ -13,6 +13,7 @@ use chronolog_wasm_compiler::{
     },
 };
 
+mod float;
 pub mod program;
 mod slots;
 pub mod stops;
@@ -86,6 +87,8 @@ enum I {
     /// Of 64 bits, without a sign. `true`: the rest.
     Div(bool, Reg, V, V),
     Select(Reg, V, V, V),
+    /// A sum or a product, and which: `program::floats`.
+    Float(Class, u64, Reg, V, V),
     Load {
         d: Reg,
         a: V,
@@ -137,6 +140,7 @@ impl I {
             | I::Shift(_, _, _, a, b)
             | I::Mul(_, _, a, b)
             | I::Div(_, _, a, b)
+            | I::Float(_, _, _, a, b)
             | I::Show(a, b)
             | I::Sha(a, b)
             | I::Store { a, v: b, .. } => {
@@ -155,6 +159,7 @@ impl I {
             | I::Shift(_, _, d, ..)
             | I::Mul(_, d, ..)
             | I::Div(_, d, ..)
+            | I::Float(_, _, d, ..)
             | I::Select(d, ..)
             | I::Load { d, .. }
             | I::Get(d, _) => Some(d),
@@ -1172,10 +1177,12 @@ impl Lower<'_> {
                     g.mov(dst, v);
                 }
                 other => {
-                    g.end(End::Never(format!("the instruction {other:?}")));
-                    return Ok(false);
+                    let known = g.float_conversion(other, dst, R(src));
+                    debug_assert!(known);
                 }
             },
+            Op::FloatUn { op, dst, src } => g.float_unary(op, dst, R(src)),
+            Op::FloatBin { op, dst, lhs, rhs } => g.float_binary(op, dst, R(lhs), R(rhs)),
             ref other => return self.vector(g, other),
         }
         Ok(true)
@@ -2038,6 +2045,10 @@ impl Out {
             I::Div(rest, d, a, b) => {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Div, a, d, b, [if rest { 0 } else { u64::MAX }, 0, 0]);
+            }
+            I::Float(class, flags, d, a, b) => {
+                let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
+                self.put(class, a, d, b, [flags, 0, 0]);
             }
             I::Select(d, a, b, c) => {
                 let (a, b, c) = (
