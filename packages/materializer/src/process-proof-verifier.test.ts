@@ -53,3 +53,24 @@ it('a runtime that compiles nothing gets it as a module', async () => {
   installProcessProofVerifier(await WebAssembly.compile(readFileSync(new URL('../assets/wasm-native-checker-metered.wasm', import.meta.url))))
   expect(await run('verify')).toMatchObject({ output: { exitCode: 0 } })
 }, 120_000)
+
+it('zk_verify tells 0 for RISC Zero and SP1 proofs without loading the verifier', async () => {
+  const { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } = await import('./wasi-proc-v3.js')
+  const { ZK_VERIFY_FUEL } = await import('./process-proof-verifier.js')
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  for (const magic of ['CGZ1\\00\\00\\00\\01', 'risc0-receipt-v1']) {
+    const bytes = wat(`(module
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (import "chronolog_proc" "zk_verify" (func $holds (param i32 i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 64) "${magic}")
+      (func (export "_start")
+        (call $exit (i32.add (i32.const 10) (call $holds (i32.const 64) (i32.const 16) (i32.const 0) (i32.const 32) (i32.const 32))))))`)
+    const out = await executeWasiProcV3({
+      cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, bytes, 'public')).hash), maxMemoryBytes: 64 * 1024 * 1024, maxFuel: ZK_VERIFY_FUEL * 2 },
+      inputs: { args: ['verify'] }, context: {}, partition: 'public',
+    })
+    expect(out).toMatchObject({ output: { exitCode: 10 } })
+  }
+  expect(chunk.asked).toBe(0)
+}, 120_000)
