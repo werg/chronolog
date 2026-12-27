@@ -269,7 +269,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const stores = new Map([[alice, new MemoryBytesStore()], [bob, new MemoryBytesStore()]])
     const ran = (): number => {
       const counted = perfCounters()
-      return (counted['wasi-proc-v3.run.canonical'] ?? 0) + (counted['wasi-proc-v3.run.engine'] ?? 0)
+      return counted['wasi-proc-v3.run'] ?? 0
     }
     /** `use` on a session of `id` over its own store, as a page that opens and closes; answers how many programs ran meanwhile. */
     const visit = async (id: typeof alice, use: (app: LogApplicationSession) => Promise<void>): Promise<number> => {

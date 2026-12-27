@@ -9,7 +9,7 @@
  *   independent decoder, for valid streams and for every malformed stream zlib accepts;
  * - a direct call of `inflateRawBounded`, the decoder the import runs, for malformed streams zlib
  *   refuses (fflate accepts some of them on purpose, so that every host answers alike);
- * - the same guest run by the portable executor and by a jet-supplied engine (`runWithEngine`),
+ * - the same guest run by the portable executor and with a caller's instantiation (`instantiate`),
  *   with the registry auditing every candidate against the portable executor.
  */
 import { createHash } from 'node:crypto'
@@ -17,15 +17,13 @@ import { constants as zlibConstants, deflateRawSync, inflateRawSync } from 'node
 import binaryen from 'binaryen'
 import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { ZERO_USAGE } from '@chronolog/kernel'
 import {
   executeWasiProcV3,
   WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE,
   type WasiProcV3Descriptor,
-  type WasiProcV3JetInput,
+  type WasiProcV3Instantiate,
 } from '@chronolog/materializer'
-import { JetRegistry } from '@chronolog/peer-session'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, deflateRawDeterministic, inflateRawBounded, MemoryBytesStore } from '@chronolog/records'
 
@@ -145,53 +143,43 @@ function stdinFor(stream: Uint8Array, cap: number): string {
 interface Harness {
   readonly cas: ContentAddressedStore
   readonly descriptor: WasiProcV3Descriptor
-  readonly registry: JetRegistry
+  /** A locally supplied instantiation: the same host imports, a separately compiled module. */
+  readonly instantiate: WasiProcV3Instantiate
   engineRuns: number
 }
 
 async function harness(): Promise<Harness> {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const hash = await cas.put(wasmFromWat(GUEST_WAT), [], 'public')
-  const registry = new JetRegistry({ auditSampleRate: 1 })
   const h: Harness = {
-    cas, registry, engineRuns: 0,
+    cas, engineRuns: 0,
+    instantiate: (bytes, imports) => {
+      h.engineRuns++
+      return new WebAssembly.Instance(new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>), imports)
+    },
     descriptor: {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(hash),
       maxMemoryBytes: 24 * 1024 * 1024, maxFuel: 2_000_000,
     },
   }
-  // A locally supplied engine: the same host imports, a separately compiled module.
-  registry.register<WasiProcV3JetInput, undefined, unknown>({
-    jetId: 'inflate-raw-engine', version: '1', programHash: hash, profileId: WASI_PROC_V3_PROFILE,
-    async invoke({ runWithEngine }) {
-      const value = await runWithEngine((bytes, imports) => {
-        h.engineRuns++
-        return new WebAssembly.Instance(new WebAssembly.Module(bytes as Uint8Array<ArrayBuffer>), imports)
-      })
-      return { value, usage: ZERO_USAGE, maxCallDepth: 0 }
-    },
-  })
   return h
 }
 
 /** Run the guest on both execution paths, require identical results, and return its stdout. */
 async function guestStdout(h: Harness, stream: Uint8Array, cap: number): Promise<string> {
-  const run = (jetRegistry?: JetRegistry) => executeWasiProcV3({
+  const run = (instantiate?: WasiProcV3Instantiate) => executeWasiProcV3({
     cas: h.cas, partition: 'public', context: {}, descriptor: h.descriptor,
     inputs: { stdinBase64: stdinFor(stream, cap) },
-    ...(jetRegistry === undefined ? {} : { jetRegistry }),
+    ...(instantiate === undefined ? {} : { instantiate }),
   })
   const portable = await run()
   expect(portable.output).toMatchObject({ exitCode: 0, stderr: '' })
   expect(portable.reads.pure).toBe(true)
-  const before = { engineRuns: h.engineRuns, audits: h.registry.diagnostics().audits }
-  const engine = await run(h.registry)
-  // The jet engine ran, its candidate was audited against the portable executor, and it agreed.
-  expect(h.engineRuns).toBe(before.engineRuns + 1)
-  expect(h.registry.diagnostics().audits).toBe(before.audits + 1)
-  expect(h.registry.divergences()).toEqual([])
-  expect(h.registry.isQuarantined('inflate-raw-engine')).toBe(false)
-  expect(canonicalJson(engine as unknown as JsonValue)).toBe(canonicalJson(portable as unknown as JsonValue))
+  const before = h.engineRuns
+  const supplied = await run(h.instantiate)
+  // The supplied instance ran, and agreed with the run without one.
+  expect(h.engineRuns).toBe(before + 1)
+  expect(canonicalJson(supplied as unknown as JsonValue)).toBe(canonicalJson(portable as unknown as JsonValue))
   return (portable.output as { readonly stdout: string }).stdout
 }
 

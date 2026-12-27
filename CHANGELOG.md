@@ -17,10 +17,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - The session's option `sp1Prover`, the client of SP1's prover, notes about verifying keys and proofs of compilation are gone, and `advanceFromSp1Chain` of a `ContinuationChain` (`advanceFromSlices` moves it by our own proofs).
   - A batch is a certificate with a list (`batchRef`), and no entry of its own. Its proof is checked once for all runs in it.
   - A run whose program calls `zk_verify` on something that is no proof of ours is told 0.
-- **Breaking: the protocol's number is 8.** A log's registry names the verifier of process proofs `wasm-native`, so a genesis has other facts. `PQ_STARK_PROOF_SYSTEMS` has the names of RISC Zero and SP1 no more.
+- **Breaking: the protocol's number is 8.** A log's registry names the verifier of process proofs `wasm-native`, so a genesis has other facts.
+- **Breaking: removed, with no replacement.** The machine emulator (`chronolog:machine`, `riscv-linux-v1`, `machineProvider`); a host descriptor (`chronolog-host-descriptor/v1`, profile `esm-quickjs`) is what remains of its descriptor, and working sets are `chronolog-hot-pages/v1`. Native engines for whole processes (`jetRegistry`, `auditMode`, `jetDiagnostics`, `runWithEngine`, jets on reducer workers, `runWithJets`, jet manifests). `finality-sovereign`.
+- **Breaking: `JetRegistry` is `VerifierJetRegistry`**, for finality verifier jets alone. A jet's `invoke` returns its answer (no `JetOutcome`), and the application option is `finalityJets`.
+
+- **A run that may be stopped joins one that already computes the same**, instead of running it again: a program launched with a signal while its start ahead still computes runs once. Stopping it ends its own waiting only.
 - **Runs whose libraries share C++ exceptions or `longjmp` with other modules have proofs** ([WASI_DYNAMIC_LINKING.md](docs/WASI_DYNAMIC_LINKING.md#exceptions-across-modules)), as most of numpy, SciPy and matplotlib need it.
 - A folded run has up to 256 parts, for some 200 million steps. `print(1+1)` in Python has 88 million and takes 128.
 - **What a library's constructor does is proved as the runtime does it**: its fuel counts when nobody catches what it throws, it starts no threads, and where it asks for children while others could run, or calls deeper than 504 units, there is no proof.
+- **Breaking for batch programs: a fact pays for the evidence that its step may need** ([The words](docs/BATCH_PROGRAMS.md#the-words)), at the most that others can make of it: 113 units of fuel for each new step of a path, and
+  0.0125 for each byte that stands there. So the fuel of a fact bounds what a judge elsewhere has to be shown, at 80 bytes a unit, and nobody can cheaply make a step that is too large for it. A program has to give more fuel in its `bound`.
 - `buildTry` of `@chronolog/ui` also returns `wasm/quickjs.wasm`, which the page fetches for its new log. A server that had only the other files answered 404. A file can now be bytes (`string | Buffer`).
 - **A draft that only its author can finish** ([DRAFTS.md](docs/DRAFTS.md#when-it-goes-out-and-when-it-ends)): `app.draft({ updates, untilEnd: true })`, for what means nothing before its end, like a shape that is being dragged. A page loads the code of drafts with its first draft.
 

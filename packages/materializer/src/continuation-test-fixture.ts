@@ -4,8 +4,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, contentResourceHashes } from '@chronolog/records'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { DerivationTable, type DerivationClaim, type DerivePolicy } from './derivation-table.js'
-import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
-import { putMachineDescriptor, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE } from './machine-derivation.js'
+import { putHostDescriptor, HOST_DESCRIPTOR_FORMAT, HOST_PROFILE } from './host-descriptor.js'
 import { ContinuationChain, CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT,
   putContinuationDefinition, putContinuationSeed, type ContinuationDefinition } from './continuation-chain.js'
 import type { ContinuationSeed } from './continuation-chain.js'
@@ -14,10 +13,8 @@ export async function continuationFixture(options: { stopAt?: number; finish?: '
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
   const put = async (value: JsonValue) => `cas:sha256-${await cas.put(utf8(canonicalJson(value)), contentResourceHashes([value]), 'public')}`
-  const emulator = `cas:sha256-${await cas.put(new Uint8Array(readFileSync(new URL('../assets/machine/riscv-reactor.wasm', import.meta.url))), [], 'public')}`
   const host = `cas:sha256-${await cas.put(new Uint8Array(readFileSync(new URL('./fixtures/continuation-counter.mjs', import.meta.url))), [], 'public')}`
-  const fn = await putMachineDescriptor(cas, { format: MACHINE_DESCRIPTOR_FORMAT, profile: MACHINE_PROFILE, emulator,
-    builtin: MACHINE_BUILTIN_ID, host: { module: host, imports: {} }, maxRamBytes: 1 << 20, maxFuel: 1_000_000 })
+  const fn = await putHostDescriptor(cas, { format: HOST_DESCRIPTOR_FORMAT, profile: HOST_PROFILE, host: { module: host, imports: {} }, maxFuel: 1_000_000 })
   const revision = await put({ revision: 1 }), authorityRef = await put({ authorized: true })
   const definition: ContinuationDefinition = { format: CONTINUATION_DEFINITION_FORMAT, logId: 'a'.repeat(64), topic: 'vm/test',
     incarnation: 'b'.repeat(64), revision, fn, inputs: [], quantumWork: 100,

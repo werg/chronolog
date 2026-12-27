@@ -6,7 +6,7 @@
  * abort terminates it and the run rejects with the signal's reason. The worker computes what the
  * run computes in process (the same code, the same content): it reads content from the session's
  * store, asks the session the run's topic queries, and hands back what it wrote with its answer.
- * (Local jets, which only make a run faster, stay on the session's thread.) A terminated worker
+ * A terminated worker
  * leaves nothing behind: it never wrote to the session's store, and the next run starts on a new
  * one. A run that ends gives its worker back for the next, with the content the run read held and
  * checked: the worker's runs share one store while the session's store is the same and has deleted
@@ -26,7 +26,6 @@ export interface WasiRunJob {
   readonly context: JsonValue
   readonly partition: CasPartition
   readonly drvHash?: string
-  readonly auditMode?: boolean
   readonly queryTopic?: ProcTopicQueryFn
 }
 

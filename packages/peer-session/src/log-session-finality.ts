@@ -4,7 +4,7 @@
  * each as an author; the votes reach the runtime as the session's `VoteBook`s link them.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { encodeKernelCbor, type JetRegistry } from '@chronolog/kernel'
+import { encodeKernelCbor, type VerifierJetRegistry } from '@chronolog/kernel'
 import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, STANDARD_FINALITY_JETS, type AnchorQuorumProgram } from './finality-anchor-quorum.js'
 import { FinalityRuntime, type BindingSegmentInput, type DomainDecisionRecord, type FinalityVerifierReport } from './finality-runtime.js'
 import { settlementOf, type DomainDecisions, type FactDecision, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
@@ -59,7 +59,7 @@ export class SessionFinality {
   readonly #programs = new Map<string, AnchorQuorumProgram>()
 
   constructor(options: {
-    readonly jets?: JetRegistry | null
+    readonly jets?: VerifierJetRegistry | null
     readonly onProgramReady?: (domain: string) => void
     readonly onReport?: (r: FinalityVerifierReport) => void
     readonly loadBody?: (ref: string) => Promise<Uint8Array>

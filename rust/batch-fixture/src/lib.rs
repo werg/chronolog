@@ -10,6 +10,7 @@
 //! `["set", key, value]` writes a row; a value of `0xc0` and 32 bytes names a content by its hash, and one of 8 bytes is an amount.
 //! `["offer", key, value]` leaves a row in a topic that it only adds to.
 //! `["cap", key, most, amount]` adds the amount to a row that has `most` or less. `["put", name, value]` adds to the table `notes`, and `["empty"]` empties it.
+//! `["look", key, what, n, fuel]` asks how long a row is, or for `n` names or all of the table `notes`.
 //! `["ask", hash, message, instructions, program]` answers what that program says to the message.
 //! `["spin", fuel, units, row]` reads the row and works; it may take so much fuel. `["keep", …, row]` tries to know how often it was called.
 //! `["all", …]` is in below.rs.
@@ -143,7 +144,7 @@ fn names(fact: &Fact, split: u64) -> Vec<(String, Vec<u8>, How)> {
         }
         "set" | "del" | "cap" => one(How::Write),
         "offer" => one(How::Add),
-        "get" => one(How::Read),
+        "get" | "look" => one(How::Read),
         "chase" => one(How::Fixed),
         "put" | "empty" => vec![row(NOTES.as_bytes().to_vec(), How::Write)],
         "judge" if args.len() > 2 => vec![row(bytes(&args, 2), How::Read)],
@@ -187,18 +188,19 @@ fn many(args: &[V]) -> impl Iterator<Item = Vec<u8>> {
 fn count(payload: &[u8]) -> u64 {
     let extra = match op(payload) {
         Some((word, args)) => match &*word {
-            "pay" | "give" => 200,
-            "set" | "offer" | "del" | "cap" | "get" | "put" | "empty" | "chase" | "keep" | "signed" | "unnamed" => 200,
-            "many" => 50 * number(&args, 1).min(MANY),
+            "pay" | "give" => 900,
+            "set" | "offer" | "del" | "cap" | "get" | "put" | "empty" | "chase" | "keep" | "signed" | "unnamed" => 900,
+            "many" => 900 + 200 * number(&args, 1).min(MANY),
             "spin" | "walk" => return number(&args, 0),
             "judge" => 250_000,
-            "all" => 2_000,
+            "look" => return number(&args, 3),
+            "all" => 8_000,
             "ask" => number(&args, 2).div_ceil(10_000) + 100 + bytes(&args, 3).len() as u64 / 10,
             "bad" if matches!(args.get(1).and_then(|v| v.t()), Some("memory")) => 1_000 + number(&args, 2).saturating_mul(1_000),
             "bad" => 1_000,
-            _ => 0,
+            _ => 900,
         },
-        None => 0,
+        None => 900,
     };
     100u64.saturating_add(payload.len() as u64 / 10).saturating_add(extra)
 }
@@ -466,6 +468,15 @@ fn run(f: &Fact, split: u64) -> Res<V> {
                 code = if found > 0 { "accepted" } else { "absent" };
             }
             "get" => answer = get(named[0].0, &named[0].1).unwrap_or_default(),
+            "look" => {
+                let (topic, notes) = (named[0].0, [Step::Text(NOTES)]);
+                let n = match args[1].t() {
+                    Some("size") => topic.size(&[Step::Bytes(&named[0].1)]) as usize,
+                    Some("list") => topic.list(&notes, number(&args, 2) as u32, &[]).map_or(0, |all| all.len()),
+                    _ => topic.get(&notes).map_or(0, |all| all.len()),
+                };
+                answer = (n as u64).to_le_bytes().into();
+            }
             "chase" => {
                 let next = plain(named[0].0, &named[0].1);
                 // Where a row leads is not known from the bytes

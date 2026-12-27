@@ -10,7 +10,7 @@ import { computeCasHash } from '@chronolog/records'
  *     const out = derive({ fn, inputs, context })
  *     const { output, reads } = derive({ fn, inputs, context, reads: true })
  *
- * `fn` names a descriptor (a CAS reference whose profile says how it runs, see `machine-derivation`);
+ * `fn` names a descriptor (a CAS reference whose profile says how it runs, see `host-descriptor`);
  * `inputs` are the derivation's inputs (its identity: the claim key); `context` is state the run
  * may read besides (a topic state, such as a drive), which is not part of the claim key: a claimed
  * output says what it read of the context, and the descriptor's own `valid` query decides whether
@@ -76,7 +76,7 @@ export interface DeriveReadEntry {
  * there), and whether it read nothing of its context or the log (`pure`). Built from the answer's
  * stored read set and the request's context, which the replica checked against each other, so an
  * executing and a trusting replica report the same. At most `MAX_DERIVE_READ_ENTRIES` paths.
- * A descriptor whose read set names no drive paths (a pinned process, a machine) reports none.
+ * A descriptor whose read set names no drive paths (a pinned process) reports none.
  */
 export interface DeriveReadSet {
   readonly entries: Readonly<Record<string, DeriveReadEntry | null>>
@@ -158,7 +158,7 @@ export class DeriveKeyMemo {
 /**
  * What the asking invocation reads of the log: its topics, the programs that answer queries on
  * them, and the import map they resolve through. A descriptor that queries the log
- * (`MachineDescriptor.queriesLog`) runs against it, so its host's `ctx.query` sees exactly what the
+ * (`HostDescriptor.queriesLog`) runs against it, so its host's `ctx.query` sees exactly what the
  * reducer's would; any other descriptor never sees it.
  */
 export interface DeriveView {

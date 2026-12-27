@@ -5,7 +5,7 @@ A program built for WASI Preview 1 runs in Chronolog so that every device comes 
 ## Commands inside reducers
 
 `putWasiProcV3Descriptor()` stores a grant: one exact program and its fixed limits. Bind its
-reference in the topic's `config.derive.descriptors`, just as for a machine descriptor.
+reference in the topic's `config.derive.descriptors`, just as for any derivation descriptor.
 
 ```ts
 import { casRef, putBlobDag } from '@chronolog/records'
@@ -1414,8 +1414,6 @@ shared terminal spawned with `deliver: 'writers'` becomes read-only for guests w
 `setPermissions { pid, permissions: { deliver: 'members', signal: 'members' } }`, while members go
 on typing. Test: `proc-tree-history.test.ts`.
 
-## Optional execution engines for wasi-proc-v3
+## Waits of resident programs
 
-An explicitly registered program jet can call `await input.runWithEngine(instantiate)`. Its synchronous `instantiate(meteredBytes, imports, wasmHash)` returns an object with WebAssembly-compatible exports for memory, the mutable fuel and depth globals, and `_start`. The hash is SHA-256 over the *instrumented* bytes. Changes to the memory cap or instrumentation therefore select a new artifact. The engine must also segregate machine code by engine version, target and compiler flags.
-
-The host supplies the WASI and Chronolog imports, VFS, log queries, child spawns and accounting. Engines receive a copy of the instrumented program. Throw an error with `code: 'WASI_JET_UNSUPPORTED'` to retry the invocation from scratch using JavaScript WebAssembly. Audits use that independent executor and quarantine divergent jets. A fresh run with `auditMode: true` bypasses the jet and the result cache. The runtime loads no native dependencies by default. Quanta of resident programs use the portable executor and support [fenced HTTP waits and timers](PROC_HTTP.md).
+Quanta of resident programs support [fenced HTTP waits and timers](PROC_HTTP.md).

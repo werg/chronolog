@@ -10,10 +10,9 @@
  *   same host runs its calls on an in-process endpoint: the same messages, proxies and host reads.
  * - A caller may pass a bare `QuickJsSandbox` as `sandbox`.
  */
-import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, getOwn, optionKeys, perfCount } from '@chronolog/canonical'
-import { TopicPage, applyWorkerJetReport, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type TopicSource, type WireJetReport, type WireJets } from '@chronolog/kernel'
+import { TopicPage, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type TopicSource } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
@@ -133,14 +132,11 @@ export interface WireSandboxOptions {
   readonly sqlite: boolean
   /** The session loads heavy builtins on demand (`QuickJsSandboxOptions.builtins`): so does the worker. */
   readonly builtins?: boolean
-  /** The session's runtime has a `chronolog:machine` provider: the worker loads the machine through it (a `builtin` host read). */
-  readonly machine?: boolean
   /**
    * The session's runtime has a `chronolog:sqlite` provider: the worker takes SQLite's compiled
    * module from it (a `builtin` host read, answered after the module is posted), never its own.
    */
   readonly sessionSqlite?: boolean
-  readonly auditMode?: boolean
   readonly watchdogMs?: number
   readonly unmeteredWatchdogMs?: number
 }
@@ -171,7 +167,7 @@ export interface WireTopics {
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive' | 'authorityGrants'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive' | 'authorityGrants'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
@@ -182,8 +178,6 @@ export interface WireInvocation {
   /** Topics have programs that answer queries (`WireTopic.binding`). */
   readonly bound: boolean
   readonly observeReads: boolean
-  /** The caller takes the working sets of the machines the call ran (`onMachineWorkingSets`): sent back with its answer. */
-  readonly observeWorkingSets?: true
   /** A query that may ask for other domains. Their states stay with the session: one that does ask ends with `DOMAINS_ELSEWHERE`, and runs again in process. */
   readonly domains?: true
 }
@@ -203,12 +197,11 @@ export type ToWorker =
   /** About the programs a worker keeps between their steps: how long from now on, and at once at most `bytes` of them. */
   | { readonly t: 'keep'; readonly idleMs?: number; readonly bytes?: number }
   | { readonly t: 'merkle-memory'; readonly rootHash: string; readonly bytes: Uint8Array; readonly leafPages?: readonly (readonly [string, number])[] }
-  /** `jets`: the session registry's live worker-safe jets for this call (`jetsForWorker`), on a worker only. */
-  | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore; readonly domains?: ReducerInvocationInput['domains'] } }
+  | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly loopback?: { readonly cas: ContentAddressedStore; readonly domains?: ReducerInvocationInput['domains'] } }
   /** A derivation run (`ReducerSandbox.runJob`); `hostReads` names the session callbacks it may ask. */
-  | { readonly t: 'job'; readonly id: number; readonly sid: number; readonly cid: number; readonly job: DerivationJob; readonly hostReads: readonly HostReadKind[]; readonly packs?: boolean; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
+  | { readonly t: 'job'; readonly id: number; readonly sid: number; readonly cid: number; readonly job: DerivationJob; readonly hostReads: readonly HostReadKind[]; readonly packs?: boolean; readonly loopback?: { readonly cas: ContentAddressedStore } }
   /** A compute task (`@chronolog/kernel` compute-pool.ts): no sandbox, CAS or host reads; answered with `done`. */
-  | { readonly t: 'compute'; readonly id: number; readonly kind: string; readonly input: unknown; readonly jets?: WireJets; readonly loopback?: { readonly jets?: JetRegistry } }
+  | { readonly t: 'compute'; readonly id: number; readonly kind: string; readonly input: unknown }
   | { readonly t: 'cas'; readonly rid: number; readonly values: readonly (Uint8Array | null)[] }
   | { readonly t: 'read'; readonly rid: number; readonly reply: HostReadReply }
 
@@ -222,7 +215,7 @@ export type FromWorker =
   /** A host read of call `id` (`HOST_READS`), answered with `{ t: 'read', rid, reply }`; `topics` as in `done`. */
   | { readonly t: 'read'; readonly rid: number; readonly id: number; readonly read: HostRead; readonly topics: readonly string[] }
   /** A builtin a sandbox's calls used (`BuiltinRuntime.noteUse`), for the session's runtime (prefetch hints). */
-  | { readonly t: 'use'; readonly sid: number; readonly builtin: 'chronolog:machine' | 'chronolog:sqlite'; readonly logId: string | null }
+  | { readonly t: 'use'; readonly sid: number; readonly builtin: 'chronolog:sqlite'; readonly logId: string | null }
   /** A compiled WASI continuation module produced on a worker: broadcast to sibling workers. */
   | { readonly t: 'wasm-continuation'; readonly moduleHash: string; readonly module: WebAssembly.Module }
   /** The programs this worker keeps between their steps, whenever they change (`KeptPrograms`). */
@@ -238,11 +231,7 @@ export type FromWorker =
     readonly reads: readonly string[]
     /** The topics the call read (or found missing) in its mirror since it last said so: those it asked for, the session knows. */
     readonly topics?: readonly string[]
-    /** The working sets of the machines the call ran, when it was asked for them (`observeWorkingSets`). */
-    readonly workingSets?: readonly MachineWorkingSet[]
     readonly perf: Readonly<Record<string, number>>
-    /** What the call's jets did on a worker, for the session registry (`applyWorkerJetReport`). */
-    readonly jets?: WireJetReport
   }
 
 // ---- host reads: what a worker asks the session while a call runs ----
@@ -265,9 +254,8 @@ export type FromWorker =
  *   cannot be read, so it is not taken but built again.
  * - `missing`: content a WASI derivation job lacks and the session's store too (`fetchMissing`): the session asks
  *   the log for it, and the job reads it from the store.
- * - `builtin`: the worker loads `chronolog:machine` through the session's runtime
- *   (`builtins.load`), so its state and load progress show where the application looks; and
- *   `chronolog:sqlite`, whose compiled module the session posts to the worker before it answers
+ * - `builtin`: the worker loads `chronolog:sqlite` through the session's runtime
+ *   (`builtins.load`), whose compiled module the session posts to the worker before it answers
  *   (one download and compile per device, `PoolWorker.ensureSqlite`).
  * The worker keeps each answer for the rest of the call. Only the final attempt's meter and result
  * are reported, so outcome, state and fuel are those of the in-process sandbox. To add a kind, add
@@ -281,7 +269,7 @@ export interface HostReadPayloads {
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string } | { readonly key: string; readonly programRef: string; readonly format: string }
   readonly missing: MissingContent
-  readonly builtin: { readonly builtin: 'chronolog:machine' | 'chronolog:sqlite' }
+  readonly builtin: { readonly builtin: 'chronolog:sqlite' }
 }
 export type HostReadKind = keyof HostReadPayloads
 export type HostRead = { readonly [K in HostReadKind]: { readonly kind: K; readonly payload: HostReadPayloads[K] } }[HostReadKind]
@@ -400,7 +388,7 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
   },
   builtin: {
     offered: (context: HostReadContext): boolean =>
-      context.builtins?.provider('chronolog:machine') !== undefined || context.builtins?.provider('chronolog:sqlite') !== undefined,
+      context.builtins?.provider('chronolog:sqlite') !== undefined,
     async serve({ input, builtins }: HostReadContext, { builtin }: HostReadPayloads['builtin']): Promise<unknown> {
       if (builtins === undefined) throw new Error(`BUILTIN_PROVIDER_MISSING:${builtin}`)
       const driver = await builtins.load(builtin, { logId: input?.logId ?? null })
@@ -520,8 +508,6 @@ interface Pending {
   readonly reject: (error: Error) => void
   /** Rejected by `abortCalls` while the worker still runs it: its reply only drains the worker. */
   aborted?: boolean
-  /** Applies what a reply reports beyond its answer (its jets' divergences), also for an aborted call. */
-  readonly late?: (reply: Done) => void
 }
 
 interface SandboxMirror {
@@ -704,8 +690,7 @@ class PoolWorker {
 
   /**
    * Reject one sandbox's calls in flight; a worker left with none no longer holds the process. A
-   * worker thread still runs them: it stays busy (`draining`) until each reply arrives, and what a
-   * reply reports beyond its answer (a jet divergence its audit found) still applies.
+   * worker thread still runs them: it stays busy (`draining`) until each reply arrives.
    */
   abortCalls(sid: number, reason: Error): void {
     let dropped = false
@@ -749,11 +734,11 @@ class PoolWorker {
     }
   }
 
-  call(id: number, context: HostReadContext, cas: ContentAddressedStore | null, message: ToWorker, sid: number, options: { readonly transfer?: readonly ArrayBuffer[]; readonly late?: (reply: Done) => void; readonly topicsRead?: Pending['topicsRead'] } = {}): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
+  call(id: number, context: HostReadContext, cas: ContentAddressedStore | null, message: ToWorker, sid: number, options: { readonly transfer?: readonly ArrayBuffer[]; readonly topicsRead?: Pending['topicsRead'] } = {}): Promise<{ readonly reply: Done; readonly hostFailure: Pending['hostFailure'] }> {
     return new Promise((resolve, reject) => {
       if (this.#dead) { reject(new Error('REDUCER_WORKER_FAILED: stopped')); return }
       if (this.#live() === 0) this.endpoint.setBusy?.(true)
-      this.#pending.set(id, { context, cas, sid, resolve, reject, ...(options.late === undefined ? {} : { late: options.late }), ...(options.topicsRead === undefined ? {} : { topicsRead: options.topicsRead }) })
+      this.#pending.set(id, { context, cas, sid, resolve, reject, ...(options.topicsRead === undefined ? {} : { topicsRead: options.topicsRead }) })
       try { this.#send(message, id, this.loopback ? undefined : options.transfer) } catch (error) {
         this.#pending.delete(id)
         if (this.#live() === 0) this.endpoint.setBusy?.(false)
@@ -838,9 +823,9 @@ class PoolWorker {
     if (pending === undefined) return
     this.#pending.delete(message.id)
     if (pending.aborted === true) {
-      // An aborted call's late reply: its caller is gone, but what it found (a divergence) holds
+      // An aborted call's late reply: its caller is gone
       this.draining--
-      try { pending.late?.(message) } finally { this.#host.workerDrained(this) }
+      this.#host.workerDrained(this)
       return
     }
     if (this.#live() === 0) this.endpoint.setBusy?.(false)
@@ -892,9 +877,7 @@ function wireOptions(options: QuickJsSandboxOptions): WireSandboxOptions {
   return {
     sqlite: options.sqliteDriver !== undefined,
     ...(options.builtins === undefined ? {} : { builtins: true }),
-    ...(options.builtins?.provider('chronolog:machine') === undefined ? {} : { machine: true }),
     ...(options.builtins?.provider('chronolog:sqlite') === undefined ? {} : { sessionSqlite: true }),
-    ...(options.auditMode === undefined ? {} : { auditMode: options.auditMode }),
     ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
     ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),
   }
@@ -912,10 +895,9 @@ function invocationPriority(input: ReducerInvocationInput): ComputePriority {
  * (the parity tests compare them). A compute task's are kept apart (`pool.worker:`, `#taskOn`):
  * they count work the session also does itself (its signature checks), and would double it.
  */
-function settle(cas: ContentAddressedStore, reply: Done, onCasRead?: (hash: string) => void, onWorkingSets?: (sets: readonly MachineWorkingSet[]) => void): void {
+function settle(cas: ContentAddressedStore, reply: Done, onCasRead?: (hash: string) => void): void {
   for (const put of reply.puts) cas.putSync(put.bytes, put.links, put.partition)
   if (onCasRead !== undefined) for (const hash of reply.reads) onCasRead(hash)
-  if (onWorkingSets !== undefined && reply.workingSets !== undefined) onWorkingSets(reply.workingSets)
   for (const [name, n] of Object.entries(reply.perf)) perfCount(name, n)
 }
 
@@ -946,47 +928,16 @@ class WorkerSandbox implements ReducerSandbox {
 
   get sqliteBuiltinId(): string | null { return this.#options.sqliteDriver?.builtinId ?? null }
   get disposed(): boolean { return this.#disposed }
-  /** The options' heavy builtins, jets and audit mode, as a `QuickJsSandbox` reports them. */
+  /** The options' heavy builtins, as a `QuickJsSandbox` reports them. */
   get builtins(): QuickJsSandboxOptions['builtins'] { return this.#options.builtins }
-  get jetRegistry(): QuickJsSandboxOptions['jetRegistry'] { return this.#options.jetRegistry }
-  get auditMode(): boolean { return this.#options.auditMode === true }
   get backgroundRuns(): number { return this.#host.parallel ? Math.min(MAX_BACKGROUND_RUNS, this.#host.cap >> 1) : 0 }
-
-  /**
-   * Whether this sandbox's calls must run in process: its jet registry holds a live jet a reducer
-   * call can reach (`riscv-linux-v1` machines, `wasm-pure` modules, ...) that workers cannot run
-   * (not worker-safe, or a worker could not build it lately), so a worker would run the canonical
-   * engine many times slower. Worker-safe jets go with the call (`#jetsFor`). `wasi-proc-v3` jets
-   * are decided per job (`DerivationTable`).
-   */
-  #jetStaysHere(): boolean {
-    const registry = this.#options.jetRegistry
-    return registry !== undefined &&
-      registry.list().some(j => j.profileId !== 'wasi-proc-v3' && !registry.isQuarantined(j.jetId) && !this.jetRunsOnWorkers(j))
-  }
-
-  /** Whether `jet` can run on this host's workers (`WorkerReducerHost.jetRunsOnWorkers`). */
-  jetRunsOnWorkers(jet: ChronologJet): boolean {
-    return this.#host.jetRunsOnWorkers(jet)
-  }
-
-  /** The jets a call on `worker` takes: none in process (the session's registry is used there) or in audit mode. */
-  #jetsFor(worker: PoolWorker): WireJets | undefined {
-    if (worker.loopback || this.#options.auditMode === true) return undefined
-    return jetsForWorker(this.#options.jetRegistry, this.#host.jetsUnavailable)
-  }
-
-  #applyJets(reply: Done): void {
-    const registry = this.#options.jetRegistry
-    if (reply.jets !== undefined && registry !== undefined) applyWorkerJetReport(registry, reply.jets, this.#host.jetsUnavailable)
-  }
 
   async invoke(input: ReducerInvocationInput): Promise<ReducerInvocationResult> {
     let domainsHere = false
     for (;;) {
       if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
       if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
-      const worker = await this.#host.acquire(invocationPriority(input), { inProcess: this.#jetStaysHere() || domainsHere, nested: input.nested === true })
+      const worker = await this.#host.acquire(invocationPriority(input), { inProcess: domainsHere, nested: input.nested === true })
       try {
         if (this.#disposed) throw new Error('SANDBOX_DISPOSED')
         if (this.#aborted) throw new Error('REDUCER_CALLS_ABORTED')
@@ -1009,17 +960,14 @@ class WorkerSandbox implements ReducerSandbox {
     // synchronous step and mirror updates arrive in order. Execution views are structured-cloneable data.
     const mirror = worker.open(this.#sid, this.#options), source = topicSource(input.topics)
     const wire = encodeInvocation(input, mirror, this.#options.builtins)
-    const jets = this.#jetsFor(worker)
     const message: ToWorker = worker.loopback
       ? { t: 'invoke', id, sid: this.#sid, cid, input: wire, loopback: { cas: input.cas, ...(input.domains === undefined ? {} : { domains: input.domains }) } }
-      : { t: 'invoke', id, sid: this.#sid, cid, input: input.domains === undefined ? wire : { ...wire, domains: true }, ...(jets === undefined ? {} : { jets }) }
+      : { t: 'invoke', id, sid: this.#sid, cid, input: input.domains === undefined ? wire : { ...wire, domains: true } }
     const { reply, hostFailure } = await worker.call(id, { input, builtins: this.#options.builtins }, input.cas, message, this.#sid, {
-      late: reply => { this.#applyJets(reply) },
       topicsRead: names => { want(mirror, names); for (const name of names) source?.note?.(name) },
     })
     if (reply.error?.kind === 'error' && reply.error.code === DOMAINS_ELSEWHERE) throw new DomainsElsewhere(reply.error.message)
-    settle(input.cas, reply, input.onCasRead, input.onMachineWorkingSets)
-    this.#applyJets(reply)
+    settle(input.cas, reply, input.onCasRead)
     this.#host.ran(this, input)
     return answer(reply, hostFailure) as ReducerInvocationResult
   }
@@ -1058,12 +1006,10 @@ class WorkerSandbox implements ReducerSandbox {
     worker.open(this.#sid, this.#options)
     const context: HostReadContext = { job: env, builtins: this.#options.builtins }
     const hostReads = hostReadKinds(context)
-    const jets = this.#jetsFor(worker)
     const message: ToWorker = worker.loopback
       ? { t: 'job', id, sid: this.#sid, cid, job, hostReads, loopback: { cas: env.cas } }
-      : { t: 'job', id, sid: this.#sid, cid, job, hostReads, packs: env.cas.packsValues, ...(jets === undefined ? {} : { jets }) }
-    const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid, { late: reply => { this.#applyJets(reply) } })
-    this.#applyJets(reply)
+      : { t: 'job', id, sid: this.#sid, cid, job, hostReads, packs: env.cas.packsValues }
+    const { reply, hostFailure } = await worker.call(id, context, env.cas, message, this.#sid)
     // What the run stored can be read here before its answer, and is stored while that is shown (`ContentAddressedStore.stored`).
     // The worker is ours and has just hashed it
     env.cas.adopt(reply.durable ?? [])
@@ -1100,7 +1046,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, authorityGrants, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, derive: _derive, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, authorityGrants, ...rest } = input
   if (stateTopic !== undefined) want(mirror, [stateTopic])
   const sent = topicDelta(mirror, topics, topicBindings)
   const stateRef: WireInvocation['state'] = stateTopic !== undefined && state !== null && typeof state === 'object' && mirror.topics.get(stateTopic)?.value === state
@@ -1113,7 +1059,6 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, 
     authorHolds: getOwn(authorityGrants, input.tx?.author ?? '') ?? [],
     bound: topicBindings !== undefined,
     observeReads: input.onCasRead !== undefined,
-    ...(input.onMachineWorkingSets !== undefined ? { observeWorkingSets: true as const } : {}),
   }
   if (mirror.imports !== imports) { mirror.imports = imports; out.imports = imports }
   if (mirror.builtins !== builtins) { mirror.builtins = builtins; out.builtins = builtins }
@@ -1180,8 +1125,6 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   readonly #waiters: Record<ComputePriority, Waiter[]> = { own: [], ingest: [], verify: [], long: [] }
   /** The last task of each compute chain (`ComputeRunOptions.chain`). */
   readonly #chains = new Map<string, Promise<unknown>>()
-  /** Jets a worker reported it could not build: their runs stay on the session thread for a while (backing off). */
-  readonly jetsUnavailable = new UnavailableJets()
   /** Calls whose parent waits on them (`acquire`'s `nested`), each with a worker starting for it; served first. */
   readonly #nested: Waiter[] = []
   /** When queued `own` and `ingest` calls run in process if every counted worker then runs long work (`#armLongFallback`). */
@@ -1277,11 +1220,6 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     if (this.#degraded || this.#closed) return
     this.#started = true
     if (this.#sandboxes.size > 0 && this.#workers.length === 0) this.#spawnWorker()
-  }
-
-  /** Whether `jet` can run on this host's workers: worker-safe, and no worker failed to build it lately. */
-  jetRunsOnWorkers(jet: ChronologJet): boolean {
-    return jetRunsOnWorkers(jet) && !this.jetsUnavailable.has(jet.jetId)
   }
 
   degrade(cause: string): void {
@@ -1529,7 +1467,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
    */
   async acquire(priority: ComputePriority = 'ingest', options: { readonly inProcess?: boolean; readonly nested?: boolean; readonly opportunistic?: string; readonly checkpoint?: string | undefined; readonly job?: boolean } = {}): Promise<PoolWorker> {
     if (this.#closed) throw new Error('REDUCER_HOST_CLOSED')
-    // `inProcess`: the in-process endpoint (a call that must keep this thread's jets)
+    // `inProcess`: the in-process endpoint (a call that must run on this thread)
     if (options.inProcess === true || this.#options.spawn === undefined || this.#degraded || !this.#started) return this.#take(this.#loopbackWorker(), priority)
     const free = this.#free(options.checkpoint)
     if (free !== undefined) {
@@ -1698,7 +1636,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   }
 
   /** A worker's sandbox used a builtin: the session's runtime records it (its prefetch hints read it). */
-  noteUse(sid: number, builtin: 'chronolog:machine' | 'chronolog:sqlite', logId: string | null): void {
+  noteUse(sid: number, builtin: 'chronolog:sqlite', logId: string | null): void {
     this.#runtimes.get(sid)?.noteUse(builtin, logId)
   }
 
@@ -1735,11 +1673,8 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
 
   async #runTaskNow<O>(kind: string, input: unknown, options: ComputeRunOptions): Promise<O> {
     const priority = options.priority ?? 'verify'
-    // A task given a live jet workers cannot run stays here, as a sandbox's calls do: a worker would run it canonical
-    const jets = options.jets
-    const inProcess = jets !== undefined && jets.list().some(j => !jets.isQuarantined(j.jetId) && !this.jetRunsOnWorkers(j))
     for (;;) {
-      const worker = await this.acquire(priority, { inProcess, ...(options.opportunistic === true ? { opportunistic: kind } : {}) })
+      const worker = await this.acquire(priority, { ...(options.opportunistic === true ? { opportunistic: kind } : {}) })
       try {
         return await this.#taskOn<O>(worker, kind, input, options)
       } catch (error) {
@@ -1754,15 +1689,10 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     const id = this.nextId()
     this.countCall(worker)
     this.#stats.computeTasks++
-    const jets = worker.loopback ? undefined : jetsForWorker(options.jets, this.jetsUnavailable)
-    const message: ToWorker = worker.loopback
-      ? { t: 'compute', id, kind, input, loopback: options.jets === undefined ? {} : { jets: options.jets } }
-      : { t: 'compute', id, kind, input, ...(jets === undefined ? {} : { jets }) }
-    const late = (reply: Done): void => { if (reply.jets !== undefined && options.jets !== undefined) applyWorkerJetReport(options.jets, reply.jets, this.jetsUnavailable) }
-    const { reply } = await worker.call(id, {}, null, message, 0, { ...(options.transfer === undefined ? {} : { transfer: options.transfer }), late })
+    const message: ToWorker = { t: 'compute', id, kind, input }
+    const { reply } = await worker.call(id, {}, null, message, 0, options.transfer === undefined ? {} : { transfer: options.transfer })
     // A worker's counters are its own thread's: kept apart from the session thread's
     for (const [name, n] of Object.entries(reply.perf)) perfCount(`pool.worker:${name}`, n)
-    late(reply)
     if (reply.error !== undefined) throw fromWireError(reply.error)
     return reply.value as O
   }
@@ -1774,7 +1704,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     const parts: Promise<readonly O[]>[] = []
     for (let i = 0; i < items.length; i += size) {
       const part = items.slice(i, i + size)
-      const run: ComputeRunOptions = { ...(options.priority === undefined ? {} : { priority: options.priority }), ...(options.jets === undefined ? {} : { jets: options.jets }) }
+      const run: ComputeRunOptions = options.priority === undefined ? {} : { priority: options.priority }
       parts.push(this.runTask<readonly O[]>(kind, part, run).then(out => {
         assertBatchShape(kind, out, part.length)
         return out

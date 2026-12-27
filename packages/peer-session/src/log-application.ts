@@ -28,7 +28,7 @@ import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogP
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest, OutboxTarget } from '@chronolog/kernel'
-import { SOURCE_TOPICS, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
+import { SOURCE_TOPICS, isComputeRunner, type VerifierJetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, ROOT_TOPIC, type KeyHex, type Path, type PrincipalId, type Step, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -1093,7 +1093,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'finalityJets', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
@@ -1146,14 +1146,12 @@ export interface OpenLogApplicationOptions {
    * `createNodeReducerHostAt(...)` for worker threads in Node.
    */
   readonly reducerHost?: ReducerHost
-  /** Optional local accelerator registry (`JetRegistry`) passed to the sandbox when no custom `sandbox` is supplied. Pass `null` to opt out of any process-wide default registry. */
-  readonly jetRegistry?: JetRegistry | null
-  /** When true, bypass all registered jets and execute canonical WebAssembly modules directly. */
-  readonly auditMode?: boolean
+  /** The registry finality verifier jets are asked from first (`LogSessionOptions.finalityJets`). */
+  readonly finalityJets?: LogSessionOptions['finalityJets']
   /**
-   * The device's heavy builtins (`chronolog:sqlite`, `chronolog:machine`), loaded when a program
+   * The device's heavy builtins (`chronolog:sqlite`), loaded when a program
    * first needs one or a hint asks (docs/PERFORMANCE.md, "Lazy builtins"). Default: the given
-   * sandbox's runtime, else `createBuiltinRuntime({ providers: [machineProvider()] })`.
+   * sandbox's runtime, else `createBuiltinRuntime()`.
    * One runtime may serve every session of a page's worker.
    */
   readonly builtins?: BuiltinRuntime
@@ -1543,8 +1541,8 @@ export class LogApplicationSession {
   #hints: LogBuiltinHints | null = null
   /**
    * The heavy builtins this session's programs load on demand, with their load state and progress
-   * (`state()`, `progress('chronolog:machine')`, `subscribe()`): "Loading the Linux machine (34 of
-   * 52 MB)" instead of a page that looks frozen.
+   * (`state()`, `progress('chronolog:sqlite')`, `subscribe()`): "Loading SQLite (1 of 2 MB)"
+   * instead of a page that looks frozen.
    */
   builtins!: BuiltinRuntime
   readonly #changeListeners = new Set<(change: LogChange) => void>()
@@ -1896,23 +1894,19 @@ export class LogApplicationSession {
     if (options.peers !== undefined) import('./log-peer-mesh.js').catch(() => undefined)
     // Loaded on open: the package's passive entries never pull in the reducer runtime.
     // bench/checks/page-size.check.ts counts these (`ON_OPEN`)
-    const [, , { LogBuiltinHints: Hints }, { machineProvider }] = await Promise.all([
+    const [, , { LogBuiltinHints: Hints }] = await Promise.all([
       import('@chronolog/materializer/reducer-host-local'),
       Promise.all([preloadMLDSA65(), preloadStateTree()]),
       import('./log-builtin-hints.js'),
-      import('./machine-provider.js'),
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
-      createBuiltinRuntime({ providers: [machineProvider()] })
-    const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
+      createBuiltinRuntime()
     // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
     const reducerHost = options.reducerHost ?? defaultReducerHost()
     // The one worker pool also runs compute tasks (signature checks of a catch-up) where it has workers
     const computePool = isComputeRunner(reducerHost) && reducerHost.cap > 0 ? reducerHost : null
     const sandbox = options.sandbox ?? reducerHost.sandbox({
       builtins,
-      ...(resolvedJetRegistry !== undefined ? { jetRegistry: resolvedJetRegistry } : {}),
-      ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
     })
     let hints: LogBuiltinHints | null = null
     const prefetchReporter: { report?: (error: unknown) => void } = {}
@@ -1949,7 +1943,7 @@ export class LogApplicationSession {
       ...(computePool !== null ? { computePool } : {}),
       // Finality asks the session's registry first; opted out of the process default, an empty one
       // of its own (the standard verifier jets still answer, from the finality runtime's registry)
-      ...(options.jetRegistry !== undefined ? { finalityJets: options.jetRegistry ?? new JetRegistry() } : {}),
+      ...(options.finalityJets !== undefined ? { finalityJets: options.finalityJets } : {}),
     })
     if (options.lockboxes !== undefined) await session.ingestPeerLockboxes(options.lockboxes)
     const app = new LogApplicationSession(session, options, cas, sandbox)
@@ -1966,7 +1960,6 @@ export class LogApplicationSession {
     if (options.host != null && session.authority?.latest().registers.wrapKeys.has(session.identity.id) !== true) void import('./log-entrance.js').catch(() => undefined)
     hints = app.#hints = new Hints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
-      ...(derive !== undefined ? { derive } : {}),
       ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
     })
     await hints.open()
@@ -2110,18 +2103,8 @@ export class LogApplicationSession {
     }
   }
 
-  /** Diagnostics for any `JetRegistry` attached to this session (`null` when no jets are registered). */
-  jetDiagnostics(): { readonly auditMode: boolean; readonly registry: ReturnType<JetRegistry['diagnostics']> | null } {
-    const sb = this.#sandbox as { readonly jetRegistry?: JetRegistry }
-    const registry = sb.jetRegistry ?? (this.#openOptions.jetRegistry === null ? undefined : (this.#openOptions.jetRegistry ?? undefined))
-    return {
-      auditMode: this.#openOptions.auditMode === true,
-      registry: registry?.diagnostics() ?? null,
-    }
-  }
-
   /** The standard finality verifier jets this session's decisions use (`LogSession.finalityJetDiagnostics`). */
-  finalityJetDiagnostics(): ReturnType<JetRegistry['diagnostics']> | null {
+  finalityJetDiagnostics(): ReturnType<VerifierJetRegistry['diagnostics']> | null {
     return this.session.finalityJetDiagnostics()
   }
 
@@ -2611,7 +2594,6 @@ export class LogApplicationSession {
       if (early !== null) this.#operations.delete(early)
       throw error
     }
-    this.#hints?.authored([first, ...rest])
     const record = recordOf(authored.entry), id = authored.entry.request!.id
     this.#operations.set(id, record)
     // Kept by its request's id, its fact's, and those of its commands, which programs see (`tx.opId`)
@@ -6449,7 +6431,6 @@ export class LogApplicationSession {
       this.#checkSoon()
       this.#silentSinceMs = null
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
-      this.#hints?.afterSync()
       answered = true
       await this.#chooseHosts()
       if (await this.#hosts?.served() === true) this.#atOtherHost()

@@ -448,10 +448,9 @@ signs the batches it commits, so a Raft commit is verifiable evidence.
 
 ### Jets
 
-Every fast path goes through the kernel `JetRegistry` (`packages/kernel/src/contracts.ts`,
-`chronolog-jet-manifest/v1`). There is no second mechanism. A jet is registered under
-`(programHash, profileId)` of the standard verifier program it accelerates:
-- `decideVotes` is the `anchor-quorum` verifier's jet, with a `host-js` abi;
+The one fast path is a verifier jet, a native implementation of a verifier program, held in the
+kernel `VerifierJetRegistry` (`packages/kernel/src/contracts.ts`) under the program's hash:
+- `decideVotes` is the `anchor-quorum` verifier's jet;
 - weighted and `bft-qc` signature-batch jets register the same way, if they are needed.
 
 The runtime asks the registry by the binding's program hash. An unregistered or quarantined
@@ -459,7 +458,7 @@ program always runs in the sandbox. Equivalence is shown two ways:
 - a differential property test over random vote chains, held-fact sets, segments and late
   injections (pinned program against jet, decision for decision);
 - in production, the registry's deterministic audit sampling (`auditSampleRate`), which runs the
-  pinned program beside the jet and quarantines a jet on divergence (`jetDiagnostics`).
+  pinned program beside the jet and quarantines a jet on divergence (`finalityJetDiagnostics`).
 
 The authority fold runs the incremental Datalog engine with no jet: a Rust jet was slower on
 every incremental case ([measured](AUTHORITY_MODEL.md#10-performance)).
@@ -570,7 +569,7 @@ An interpreter is one body, and its ref is the hash of it (profile `reducer-sand
 
 **What stays with the device** is the host's side: the functions that the build calls and is called by, JSON views, what a tick costs, the memory that an instance begins with, how the heap is measured (setting the limit collects garbage first), and the stack sizes. Its name is `DEFAULT_RUNTIME_MANIFEST.js` (`quickjs-bridge@1`), and changes with any of them. A device whose bridge has another name than the one an interpreter is written for can't judge that interpreter: it waits (`UNSUPPORTED_REDUCER_RUNTIME`) and goes on once its client has that bridge. The shims of `chronolog:` modules stay with the device as well. A binding names each by its own id (`builtins`). Clock, time zone, environment and files answer the same everywhere to a build that is loaded.
 
-**Runs beside the reducers.** The device host of a machine (`chronolog:derive`, profile `riscv-linux-v1`) runs under the interpreter that its descriptor names (`host.interpreter`), so a claim on it says the same everywhere. A converter of a release line runs under the one of the binding that it converts for.
+**Runs beside the reducers.** The host of a host descriptor (`chronolog:derive`, profile `esm-quickjs`) runs under the interpreter that its descriptor names (`host.interpreter`), so a claim on it says the same everywhere. A converter of a release line runs under the one of the binding that it converts for.
 
 **The build that clients come with** is `packages/materializer/wasm/quickjs.wasm`: quickjs-ng 0.19.0 with the interface of quickjs-emscripten 0.32.0, with changes of ours. `packages/materializer/quickjs/` is its recipe: `engine.patch` for quickjs-ng (no random numbers from the system, and five faults with closures and scopes), `interface.patch` for quickjs-emscripten, and `build.sh`, which pins the sources and the compiler by commit and gives the same bytes each time (CI builds them again when any of this changes). `quickjs.manifest.json` beside the build has the hashes, which `pnpm check:quickjs` compares.
 

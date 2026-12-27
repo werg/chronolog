@@ -269,9 +269,8 @@ for use offline. When a part arrives never changes a result.
 ## Lazy builtins
 
 Small builtins (`chronolog:crypto`, `cas`, `wasm`, `pages`, `prolly`) are part of the sandbox.
-Heavy ones come from a provider and load only when needed. `chronolog:sqlite` is about 1.3 MB of
-WebAssembly. `chronolog:machine` is a small bridge, but its emulator, device host and images are
-content of 0.4 MB to tens of MB. A device holds them in one `BuiltinRuntime`
+The heavy one, `chronolog:sqlite` (about 1.3 MB of
+WebAssembly), comes from a provider and loads only when needed. A device holds it in one `BuiltinRuntime`
 (`@chronolog/materializer/builtin-runtime`); one runtime can serve every session of a page's
 worker.
 
@@ -297,14 +296,12 @@ worker.
   - `{ module }`: a module the host injected statically (Cloudflare Workers, no fetch);
   - `{ load }`: the caller compiles it.
 
-  `machineProvider({ load?, content? })` returns the bridge id and names images to prefetch.
   Neither changes replay: outcomes, usage and state roots are identical whether a builtin was
   preloaded, prefetched, loaded lazily mid-replay or loaded after a failed attempt
   (`packages/verify/src/lazy-builtins.property.test.ts`).
-- **State and progress.** `session.builtins.state()` lists each builtin's code and every content
-  prefetch. Each entry has a phase (`idle | fetching | compiling | ready | failed`), loaded and
-  total bytes, the reason it started and its error. `progress(builtin)` sums code and content
-  ("Loading the Linux machine (34 of 52 MB)"), and `subscribe(listener)` reports every change.
+- **State and progress.** `session.builtins.state()` lists each builtin's code: its phase
+  (`idle | fetching | compiling | ready | failed`), loaded and total bytes, the reason it started
+  and its error. `progress(builtin)` answers one entry, and `subscribe(listener)` reports every change.
 
 ### Programs started early
 
@@ -328,21 +325,16 @@ A start decides nothing: a program that does not start is reported by its first 
 ### Hints (page logs, `log-builtin-hints.ts`)
 
 A hint only starts a load early. No fold waits on one. Prefetches run at low priority (idle time,
-`fetch` priority `low`), one content item at a time. They never block boot. They are skipped when
+`fetch` priority `low`). They never block boot. They are skipped when
 `navigator.connection.saveData` is set or when the page passes `prefetch: false`, and are aborted
-when the session closes. Content is deduplicated by hash across every log the runtime serves.
+when the session closes.
 
 From strongest to weakest:
 
 1. **Declared.** As soon as the session knows the log's bindings (restored at open, from a
-   checkpoint's authority, or pulled before the domains fold), it scans each binding:
-   - A builtin a bound program imports (its module closure, among the builtins the binding grants)
-     has its code prefetched.
-   - A binding with a `riscv-linux-v1` descriptor (`config.derive.descriptors`) declares the machine.
-     Descriptor metadata is read before its closure: machine code (emulator reactor, device-host
-     package and imports) is fetched at high priority under the `execute` derive policy, low under
-     `trust`, and never under `claims-only`. A `wasi-proc-v3` command does not load the machine or
-     SQLite provider; its accepted evaluator loads when that derivation first executes.
+   checkpoint's authority, or pulled before the domains fold), it scans each binding: a builtin a
+   bound program imports (its module closure, among the builtins the binding grants) has its code
+   prefetched.
 2. **Explicit.** These name builtins whose code is prefetched at boot:
    - the page's `prefetch: ['chronolog:sqlite', ...]` option;
    - the hosting service's boot answer (`BootResponse.prefetch`, set by `LogService({ prefetch })`).
@@ -351,22 +343,8 @@ From strongest to weakest:
    `Link: <…/sqlite-cas.wasm>; rel=preload; as=fetch; crossorigin` header, so the browser fetches
    the module beside the boot.
 3. **Recent activity.** The session remembers, per log on the device (`chronolog-log-builtins/<logId>`
-   in its store), which builtins programs used and which vm topics this device wrote to.
-   `RECENT_USE_MS` is 14 days.
-   - **Code:** a builtin used on this log within 14 days is prefetched at the next open.
-   - **Machine images:** images are prefetched only for a vm topic this device will run soon. That
-     holds when this device authored a command on the topic within 14 days, or when its policy
-     runs machines (`execute`) and the boot answer's tail holds a command on the
-     topic (public domains: facts after the checkpoints, not yet folded here). Images are never
-     prefetched because the topic is merely bound, or because someone else ran it (a claim).
-     Priority is high under `execute` and low otherwise.
-
-     Which images: the provider's `content(use)` decides, from the topic's current state and the
-     sessions this device's commands named (`input.session`). The default `machineImageContent`
-     takes the topic's `image` and the `machine` record of each session this device ran. A
-     record's `hotPages` working set (page hashes, or one manifest node that links them) comes
-     first, each page alone (`closure: false`) at high priority, and later pages are left to
-     on-demand faults. Without `hotPages` it fetches the roots with everything they link.
+   in its store), which builtins programs used. A builtin used on this log within 14 days
+   (`RECENT_USE_MS`) is prefetched at the next open.
 
 ## CAS body compression
 
@@ -440,9 +418,7 @@ high; wall times are indicative, the test pins counters only):
   two steps. Sequential warm calls never
   start a second worker (pinned: `workerCalls` +N, `spawned` and `waited` unchanged).
 - WASI derivations (`wasi-proc-v3`, `wasi-process`) run as derivation jobs on the pool
-  (`ReducerSandbox.runJob`); a worker runs them with the session's live worker-safe jets
-  (docs/KERNEL_WORKER.md "Jets on workers"). Not measured here: no jet ships in this repository;
-  Chronolog OS's wasmtime WASI jet on a worker is the case to measure (queued).
+  (`ReducerSandbox.runJob`).
 - A derivation holds two workers (the suspended reduce and its run) and the pool adds a spare, so
   the long-call scenario ran on 3 workers; a call that finds them all busy waits for the next one to
   load (≈ 0.5 s from source in Node).
@@ -759,9 +735,6 @@ in-process endpoint, which serves the same protocol.
   scheduling only: it is never posted, keyed or hashed.
 - **Order.** Tasks with the same `chain` run one after another, so one domain's fold stays
   sequential at any pool size. `runBatch` returns results in input order.
-- **Jets.** One dispatch wherever a run happens (`worker-jets.ts`): the session registry sends a
-  worker its live worker-safe jets and audit rate; the worker resolves and audits as the session
-  would, and reports hits, audits and quarantines back.
 - **Messages.** Structured clones; a `transfer` list moves buffers. No SharedArrayBuffer.
 
 **Signature checks run on the pool first.** A worker checks signatures with the one acceptance
