@@ -38,6 +38,24 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 the sibling leaf, and confirm the guess. Name proofs were safe even before, because their rows always hold a 256-bit secret (the run's salt, or a hidden program's). `System` with `hiding` alone was not.
 **Fixed in `ab86c0fb2`:** a random salt of 128 bits in each leaf, hashed and never combined (`wide.rs` `a_leaf_beside_an_opened_one_tells_nothing`), for about 4 KB per proof.
 
+## Cells that nobody opened
+
+A line `Rest` (`machine.rs`, chip "rest") says of cells A to L that no row of the whole run opened any of them. The system uses it for pages of a job's saved memory that a slice never touched: they keep their hash, and are neither
+brought nor looked at.
+
+1. **What opens a cell.** Every access takes a tuple `MEM(cell, value, time)` away and puts one back, so each cell that is used has a first tuple. Three chips push one: `cells`, with a link of `CHAIN`; `grown cells`, with a link of
+   `GROWN_CHAIN`, for a page that a `Grow` line added; and `inherited`, for a region that a `Bear` line began. No others do.
+2. **Links only rise.** A row of the first two chips pulls the number `before`, pushes `cell`, and holds `before < cell` over 64 bits. A `Rest` row pulls `before`, pushes L, and holds `before < A` and `A <= L`. So it is a rising link too.
+3. **How many cross a place.** The bus is balanced, so for each number c the links from below c to c or above are as many as the verifier's beginnings below c less its ends below c. A space from s to e, exclusive, begins at `s - 1` and
+   ends at `e`. So for c in one space it is one link, and between two spaces none, if at least one number lies between the end of one space and the first cell of the next. `spaces()` has to hold that, and a test checks it.
+4. **So there is no room.** A link that opens c crosses c. So does a `Rest` with A <= c <= L, since `before < A <= c`. Both can't be.
+5. **Over a border.** A `Rest` that begins before its memory or ends after it would cross a place where no link does. An empty or reversed range would be a link that doesn't rise, and could make up for a second one: 2. forbids it. That
+   a place has one memory and several users (threads, or a copy that was mapped as shared) changes nothing: the cell is the same, and is opened once.
+6. **What the line doesn't say.** It speaks of one chain. The pages that a module begins with are opened on `CHAIN` only, since `memory.grow` adds only pages above them, and all others on `GROWN_CHAIN` only. A `Rest` on `GROWN_CHAIN` over a
+   module's first pages holds and says nothing about them. So whoever uses it splits the range there, by the module that it compiled itself. And it says nothing about a region that was born, whose cells `inherited` opens: slices have one
+   process and none is born in them, and stages with more of them need another rule first.
+7. **Cells of the image** are always opened, since the verifier's tuple for their first value has to be taken. So no `Rest` can cover one, and pages with a module's data are always looked at.
+
 ## Error in bits
 
 These are upper bounds as powers of two, from the code's own sizes:
