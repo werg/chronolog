@@ -345,7 +345,7 @@ po2 19 and 9.6 GB at po2 20, and every receipt is about 225 KB. The
 
 By the present guests, on GitHub's computers with 4 threads: `notes` 5 min 36 s (268,843 user cycles),
 `drive-mv-dir` 11 min 58 s (518,494), `private-balance` 5 min 02 s (193,272) and `bound-code` 14 min 07 s
-(1,152,572), all jets and with receipts of 223 KB. The committed receipts are in `proofs/wasi/fixtures/proofs`.
+(1,152,572), all jets. `pipeline` took 38 min 23 s on the reference (2,783,222). Each receipt has 223 KB. The committed receipts are in `proofs/wasi/fixtures/proofs`.
 `tools/test-receipt-verifier.ts` names every one that there has to be, and those that the present guests have
 yet to prove (`TODO`). Tests that need one of these are `todo` and name it.
 

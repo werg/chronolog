@@ -83,7 +83,7 @@ describe('hidden process runs', () => {
 })
 
 describe('a run that takes other proofs', () => {
-  it.todo('has those that hold in its own proof, and no proof where one does not [receipt proofs/pipeline]', async () => {
+  it('has those that hold in its own proof, and no proof where one does not', async () => {
     const at = new URL('../../../proofs/wasi/fixtures/proofs/pipeline/', import.meta.url), file = (name: string) => new Uint8Array(readFileSync(new URL(name, at)))
     // Checks the proof in its input, of 32 bits of length and a receipt, then a journal, twice, and exits with the answer plus 10
     const bytes = wat(`(module
