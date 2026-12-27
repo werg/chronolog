@@ -47,6 +47,8 @@ function fence(row: ProcessRow) {
 }
 
 interface FixtureProgram {
+  /** What a step may use. */
+  readonly maxFuel?: number
   readonly maxMemoryBytes?: number
 }
 
@@ -76,7 +78,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   const std = await seedStandardModules(app.cas)
   const descriptor = await putWasiProcV3Descriptor(app.cas, {
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-    program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: memory.maxMemoryBytes, maxFuel: 100_000,
+    program: await putWasmContinuationProgram(app.cas, program), maxMemoryBytes: memory.maxMemoryBytes, maxFuel: options.maxFuel ?? 100_000,
   })
   expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
   expect((await app.session.bindTopic({
@@ -672,6 +674,55 @@ describe('proc-tree exchanges through /dev/http', () => {
       expect(await (await reopen(mode)).query('procs', { query: 'get', arguments: { pid: 'a' } })).toEqual(done)
     }
   })
+})
+
+describe('large bodies through /dev/http', () => {
+  type Row = ProcessRow & { readonly exchanges?: readonly ListedExchange[]; readonly incarnation: number; readonly exitCode: number }
+  const MiB = 1024 * 1024, PIECE = 65_536, BODY = 20 * MiB, m = '(local.get $m)', n = '(local.get $n)', s = '(local.get $s)'
+  const url = 'https://example.org/', asks = { method: 'POST', url, headers: [] }, answer = { status: 200, headers: [], url }
+  /** Writes the body in pieces that begin with their number, then counts the bytes of the answer. */
+  const upload = program(`(local.set $m (call $open '/dev/http' (i32.const 0))) (drop (call $put ${m} '{"method":"POST","url":"${url}","length":${BODY}}\n'))
+    (loop $l (i32.store (i32.const ${PIECE}) ${n}) (if (call $put ${m} (i32.const ${PIECE}) (i32.const ${PIECE})) (then (unreachable)))
+      (br_if $l (i32.lt_u (local.tee $n (i32.add ${n} (i32.const 1))) (i32.const ${BODY / PIECE}))))
+    (local.set $n (i32.const 0))
+    (loop $l (if (i32.gt_s (local.tee $s (call $get ${m})) (i32.const 0)) (then (local.set $n (i32.add ${n} ${s})) (br $l)))) ${num(n)}`)
+
+  it('sends 20 MiB and gets 16 MiB in one part, each blob of a size that a page can read and store, the same on every replica', async context => {
+    const { app, get, member, reopen } = await fixture(context, upload, {}, { maxFuel: 1_000_000, maxMemoryBytes: 32 * MiB })
+    const owner = await member('owner'), row = async () => { await app.sync(); return await get() as Row }
+    const halt = { mode: 'quantum', maxFuel: 1_000_000_000, quantumFuel: 2000, onSuspend: 'checkpoint' }
+    /** Steps it until it waits or ends: the row, and how many steps that took. */
+    const go = async (quantumFuel: number) => {
+      let now = await row(), steps = 0
+      for (; now.status === 'yielded'; now = await row(), steps++) expect(await owner.submit('step', { fence: fence(now), quantumFuel })).toMatchObject({ outcome: 'accepted' })
+      return { now, steps }
+    }
+    expect(await owner.submit('spawn', { halt })).toMatchObject({ outcome: 'accepted' })
+    const { now: asking, steps } = await go(2000)
+    // Checkpoints on the way had what there was of the body
+    expect(steps).toBeGreaterThan(2)
+    const sent = new Uint8Array(BODY), numbers = new DataView(sent.buffer)
+    for (let i = 0; i < BODY / PIECE; i++) numbers.setUint32(i * PIECE, i, true)
+    const digest = exchangeDigest(asks, { sha256: bytesToHex(sha256Sync(sent)), size: BODY })
+    expect(asking).toMatchObject({ status: 'waiting', exchanges: [{ id: 1, digest, ...asks, body: { bytes: BODY }, n: 0 }] })
+    const { refs } = asking.exchanges![0]!.body!
+    expect(refs).toHaveLength(5)
+    // Who has executed it, and who only has the log
+    for (const { content } of [owner.replica, await reopen('trust')]) {
+      for (const [i, ref] of refs.entries()) {
+        const part = await content.get(ref.slice('cas:sha256-'.length), { maxBytes: 4 * MiB })
+        expect(Buffer.compare(part as Uint8Array, sent.subarray(i * 4 * MiB, (i + 1) * 4 * MiB))).toBe(0)
+      }
+    }
+    const content = await owner.replica.content.put(new Uint8Array(16 * MiB).fill(1), { visibility: 'public' }) as unknown as { readonly hash: string }
+    expect(await owner.submit('deliver', { kind: 'http', incarnation: asking.incarnation, step: true, answers: [{
+      id: 1, digest, n: 0, approval: 'once', via: 'direct', signer: owner.who.id,
+      parts: [{ head: answer }, { data: { bodyRef: `cas:sha256-${content.hash}`, content: content as unknown as JsonValue }, size: 16 * MiB }, { end: true }],
+    }] })).toMatchObject({ outcome: 'accepted' })
+    const { now: done } = await go(200_000)
+    expect(done).toMatchObject({ status: 'exited', exitCode: 0, stdout: `${canonicalJson(answer).length + 1 + 16 * MiB} ` })
+    for (const mode of ['execute', 'trust'] as const) expect(await (await reopen(mode)).query('procs', { query: 'get', arguments: { pid: 'a' } })).toEqual(done)
+  }, 120_000)
 })
 
 describe('a job that watches the drive (inotify)', () => {

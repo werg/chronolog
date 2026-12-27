@@ -17,6 +17,8 @@ export const HTTP_DEVICE = '/dev/http'
 /** The exchanges that a job may have open. */
 export const MAX_EXCHANGES = 256
 const MAX_LINE_BYTES = 65_536, MAX_BODY_BYTES = 64 * 1024 * 1024, MAX_URL_CHARACTERS = 8192, MAX_HEADERS = 256
+/** A body is in blobs of this size, since a page reads and stores none of over 16 MiB (`MAX_BLOB_BYTES`). */
+const BODY_PART_BYTES = 4 * 1024 * 1024
 /** Headers that take more than this in a process's record are a blob. */
 const INLINE_HEADERS_BYTES = 2048
 /** What the exchanges in a process's record may take, and how many it names: the others come once some of these are over. */
@@ -29,7 +31,8 @@ export interface ExchangeRequest {
   readonly method: string
   readonly url: string
   readonly headers: readonly (readonly [string, string])[] | { readonly ref: string; readonly size: number }
-  readonly body: { readonly ref: string; readonly sha256: string; readonly size: number } | null
+  /** Its bytes are those of the blobs one after the other. */
+  readonly body: { readonly refs: readonly string[]; readonly bytes: number } | null
 }
 /** An exchange that waits for parts of its answer: how many have come, with how many bytes of the body, and how many of those are read. */
 export interface ListedExchange extends ExchangeRequest { readonly id: number; readonly n: number; readonly got: number; readonly taken: number }
@@ -196,7 +199,7 @@ export class Exchanges {
     return at
   }
   /** The bytes of all bodies that a request has here or asks for with. */
-  #bodies(): number { return [...this.#open.values()].reduce((sum, { writes, asks }) => sum + (writes?.request.length ?? asks?.body?.size ?? 0), 0) }
+  #bodies(): number { return [...this.#open.values()].reduce((sum, { writes, asks }) => sum + (writes?.request.length ?? asks?.body?.bytes ?? 0), 0) }
 
   #send(x: Exchange, { method, url, headers }: Request, bytes: Uint8Array, schedule: ProcessSchedule): void {
     const unstored: Uint8Array[] = []
@@ -204,9 +207,10 @@ export class Exchanges {
       unstored.push(blob)
       return { ref: casRef(computeBlobDagHash(blob)), size: blob.byteLength }
     }
-    const body = bytes.byteLength === 0 ? null : { ...store(bytes), sha256: bytesToHex(sha256Sync(bytes)) }
+    const size = bytes.byteLength, parts = Array.from({ length: Math.ceil(size / BODY_PART_BYTES) }, (_, i) => bytes.subarray(i * BODY_PART_BYTES, (i + 1) * BODY_PART_BYTES))
+    const body = size === 0 ? null : { refs: parts.map(part => store(part).ref), bytes: size }
     const text = utf8(canonicalJson(headers, LINE_LIMITS))
-    const asks = { digest: requestDigest({ method, url, headers }, body), method, url, headers: text.byteLength > INLINE_HEADERS_BYTES ? store(text) : headers, body }
+    const asks = { digest: requestDigest({ method, url, headers }, body && { sha256: bytesToHex(sha256Sync(bytes)), size }), method, url, headers: text.byteLength > INLINE_HEADERS_BYTES ? store(text) : headers, body }
     x.line = { parts: [], size: 0 }
     delete x.writes
     Object.assign(x, { sent: true, asks })
@@ -308,7 +312,7 @@ export class Exchanges {
   get held(): number { return [...this.#open.values()].reduce((sum, { line }) => sum + ENTRY_BYTES + line.size, 0) }
 }
 
-const refsOf = (asks: ExchangeRequest | undefined): string[] => asks === undefined ? [] : [...asks.body === null ? [] : [asks.body.ref], ...'ref' in asks.headers ? [asks.headers.ref] : []]
+const refsOf = (asks: ExchangeRequest | undefined): string[] => asks === undefined ? [] : [...asks.body?.refs ?? [], ...'ref' in asks.headers ? [asks.headers.ref] : []]
 /** What a checkpoint that keeps `state` links for it. */
 export const exchangeContents = (state: StoredExchanges | undefined): { readonly refs: readonly string[]; readonly bodies: readonly StoredContent[] } => ({
   refs: (state?.open ?? []).flatMap(({ asks }) => refsOf(asks)), bodies: (state?.open ?? []).flatMap(({ writes }) => writes === undefined ? [] : [writes.body]),

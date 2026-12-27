@@ -1,7 +1,7 @@
 // `/dev/http` (docs/PROC_HTTP.md): what a program sees of its exchanges with the outside is the same in one step and in many, and on a device
 // that has only the checkpoint, whatever way the parts of an answer come.
 import { afterEach, describe, expect, it } from 'vitest'
-import { bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, computeBlobDagHash, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { requestDigest, type AnswerPart } from './wasi-exchange.js'
 import { clearWarmContinuationInstances, type WasiProcV3QuantumOutput } from './wasi-proc-v3-quantum.js'
@@ -60,7 +60,7 @@ describe('an exchange', () => {
     const body = { sha256: bytesToHex(sha256Sync(utf8('hello'))), size: 5 }, headers = [['accept', 'text/plain']] as const
     const asks = { method: 'POST', url: 'https://a.example/x?q=1', headers }
     expect(waits.map(({ exchanges }) => exchanges)).toEqual([[0, 0, 0], [2, 4, 4], [3, 8, 8]].map(([n, got, taken]) =>
-      [{ id: 1, digest: requestDigest(asks, body), ...asks, body: { ref: casRef(computeBlobDagHash(utf8('hello'))), ...body }, n, got, taken }]))
+      [{ id: 1, digest: requestDigest(asks, body), ...asks, body: { refs: [casRef(computeBlobDagHash(utf8('hello')))], bytes: 5 }, n, got, taken }]))
     expect(waits.map(({ waitReason }) => waitReason)).toEqual(['input', 'input', 'input'])
     expect(waits[1]!.stdout).toBe(`0 3 0 64 ${HEAD}one `)
     expect(end).toMatchObject({ status: 'exited', exitCode: 0, stdout: `0 3 0 64 ${HEAD}one two threeEOF ` })
@@ -70,9 +70,13 @@ describe('an exchange', () => {
   it('has its large headers and its body in the store', async () => {
     const step = await job(program(`${open()} ${put(m, `{"method":"PUT","url":"${URL}","headers":[["a","${'v'.repeat(3000)}"]],"length":2}\nab`)} ${$('all', m)}`))
     const [asked] = (await step({ quantumFuel: 100_000 })).exchanges!
-    const read = async (at: { readonly ref: string; readonly size: number }) => { const bytes = await readBlobDag(step.cas, parseCasRef(at.ref), 'public'); expect(bytes!.byteLength).toBe(at.size); return new TextDecoder().decode(bytes!) }
-    expect(await read(asked!.body!)).toBe('ab')
-    expect(JSON.parse(await read(asked!.headers as never))).toEqual([['a', 'v'.repeat(3000)]])
+    const read = async (ref: string) => decodeUtf8((await readBlobDag(step.cas, parseCasRef(ref), 'public'))!), { headers, body } = asked!
+    if (!('ref' in headers)) throw new Error('the headers are in the record')
+    expect(body).toMatchObject({ refs: [expect.any(String)], bytes: 2 })
+    expect(await read(body!.refs[0]!)).toBe('ab')
+    const text = await read(headers.ref)
+    expect(JSON.parse(text)).toEqual([['a', 'v'.repeat(3000)]])
+    expect(headers.size).toBe(text.length)
   })
 
   it('takes each part once and in order, however often it is delivered', async () => {

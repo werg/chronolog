@@ -51,13 +51,13 @@ The record of the process lists what is out, first by number: up to 64 exchanges
 
 ```json
 "exchanges": [{ "id": 3, "digest": "9f…", "method": "POST", "url": "https://example.org/v1/messages",
-  "headers": [["content-type", "application/json"]], "body": { "ref": "cas:sha256-…", "sha256": "5e…", "size": 812 },
+  "headers": [["content-type", "application/json"]], "body": { "refs": ["cas:sha256-…", "cas:sha256-…"], "bytes": 5242880 },
   "n": 2, "got": 4096, "taken": 1024 }]
 ```
 
-- `id` counts up from 1 in the life of a process. `body` is `null` without one, and else a blob in the process topic's partition. `sha256` is the SHA-256 of the body itself, `ref` names the blob.
-- `headers` with more than 2 KiB of JSON are a blob themselves, `{ "ref", "size" }`: the same array.
-- `digest` is the SHA-256 (hex) of `chronolog/http/request/v3:` and the canonical JSON of `{ method, url, headers, body }`, with the headers themselves and `body` as `{ sha256, size }` or `null`.
+- `id` counts up from 1 in the life of a process. `body` is `null` without one. Else its bytes are those of the blobs `refs`, one after the other: 4 MiB each and the rest in the last, in the process topic's partition. (A page reads and stores no blob of over 16 MiB, and a body has up to 64.)
+- `headers` with more than 2 KiB of JSON are one blob, `{ "ref", "size" }`: the same array, never over 64 KiB, since the first line isn't.
+- `digest` is the SHA-256 (hex) of `chronolog/http/request/v3:` and the canonical JSON of `{ method, url, headers, body }`, with the headers themselves and `body` as `{ sha256, size }`, of all its bytes, or `null`.
 - `n` parts of the answer have come, with `got` bytes of the body, of which the program has read `taken`.
 
 The field is missing when nothing is out. `waitReason` is `input` for a job that waits for nothing but answers.
