@@ -596,7 +596,11 @@ fn a_program_without_a_proof_is_not_started() {
     let (known, run) = start(child("(call $exit (i32.const 3))"));
     assert_eq!(known, 1);
     run.unwrap();
-    let (known, run) = start(child("(table.set (i32.const 0) (ref.func $exit)) (call $exit (i32.const 3))"));
+    let writes = child("(table.set (i32.const 0) (ref.func $exit)) (call $exit (i32.const 3))");
+    let (known, run) = start(writes.clone());
     assert_eq!(known, 0);
     assert!(run.is_err());
+    // As the first program it is refused by what it does. `modules.rs` makes none for that reason
+    let why = stated::process(&writes, &[]).err().unwrap().to_string();
+    assert!(why.contains("writes to a table"), "{why}");
 }
