@@ -15,6 +15,8 @@ const bounds: Readonly<Record<string, { maxStates?: number; maxDepth?: number; t
   'ProcessSchedule-steps': { maxStates: 150_000, timeout: 120_000 },
   'ProcessSchedule-stops': { maxStates: 250_000, timeout: 180_000 },
   'ProcessSchedule-writes': { maxStates: 350_000, timeout: 180_000 },
+  ProgramNotice: { timeout: 120_000 },
+  'SideBySide-share': { timeout: 120_000 },
   'SideBySide-steady': { maxDepth: 100 },
   TerminalInput: { maxStates: 150_000 },
   VerifierFinality: { maxStates: 600_000, timeout: 180_000 },
