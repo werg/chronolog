@@ -29,7 +29,7 @@ const names = process.argv.slice(2).filter(arg => !arg.startsWith('--')), words 
 const asks = await Promise.all((names.length > 0 ? names : ['private-balance']).map(async name => {
   const of = cases.find(c => c.name === name)
   assert(of !== undefined, `there is no case ${name}`)
-  return { ...await ask(of, new Uint8Array(await readFile(`${root}proofs/wasi/fixtures/${of.scenario.module}`))), ...(words === undefined ? {} : { mostWords: 2 ** Number(words.slice('--words='.length)) }) }
+  return { ...await ask(of, new Uint8Array(await readFile(`${root}proofs/system/fixtures/${of.scenario.module}`))), ...(words === undefined ? {} : { mostWords: 2 ** Number(words.slice('--words='.length)) }) }
 }))
 if (process.argv.includes('--node')) {
   const { make } = (await import(pathToFileURL(`${output}/probe.mjs`).href)) as { make: typeof makeOf }

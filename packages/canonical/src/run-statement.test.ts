@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { expect, it } from 'vitest'
-import { PROCESS_RULES, PUBLIC_RUN, handOverRun, openRun, runArgs, runEnvironment, runFuel, runJournal, runKey, readOutcome, runLimits, runOutcome, SLICE_ENDS, sliceOutcome, RUN_ENDS, stateRun, takeRun } from './run-statement.js'
+import { PROCESS_RULES, PUBLIC_RUN, handOverRun, openRun, runArgs, runEnvironment, runFuel, runKey, readOutcome, runLimits, runOutcome, SLICE_ENDS, sliceOutcome, RUN_ENDS, stateRun, takeRun } from './run-statement.js'
 
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex')
 const bytes = (text: string): Uint8Array => new Uint8Array(Buffer.from(text))
@@ -73,9 +73,4 @@ it('hands a run over with the fields that are open', () => {
   for (const bad of [[part(0, -1)], [all, Uint8Array.of(0)], [part(0, 512), two, part(516, 561), part(516, 561)], [part(0, 512), two, part(561), part(516, 561)]]) {
     expect(takeRun(new Uint8Array(Buffer.concat(bad)))).toBeNull()
   }
-})
-
-it('shows the name of a run, and the image by which it took other proofs', () => {
-  const { run } = stateRun(salt, fields), by = new Uint8Array(32).fill(2)
-  expect([runJournal(run), runJournal(run, new Uint8Array(32)), runJournal(run, by)].map(hex)).toEqual([hex(run), hex(run), hex(run) + hex(by)])
 })

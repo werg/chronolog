@@ -8,7 +8,7 @@ import process from 'node:process'
 import console from 'node:console'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const [wasm = `${root}proofs/wasi/artifacts/wasm-native-checker.wasm`, fixtures = `${root}proofs/wasm-native/fixtures`] = process.argv.slice(2)
+const [wasm = `${root}packages/materializer/assets/wasm-native-checker.wasm`, fixtures = `${root}proofs/wasm-native/fixtures`] = process.argv.slice(2)
 const MOST = 96, read = (file: string) => new Uint8Array(readFileSync(file)), code = await WebAssembly.compile(read(wasm))
 const hex = (text: string) => Uint8Array.from(text.match(/../gu) ?? [], b => Number.parseInt(b, 16))
 let wrong = 0
@@ -53,7 +53,7 @@ for (const dir of readdirSync(fixtures).sort()) {
   else if (has('program.bin')) await ask(what, 'chronolog_zk_verify_image', [proof, read(at('run.bin')), read(at('program.bin'))])
   else if (dir === 'spawn-program-folded') {
     const known: Uint8Array[] = []
-    for (const module of ['wasi/fixtures/wat/content', 'system/fixtures/tool']) known.push(await ask(`${dir}, the root of ${module}`, 'chronolog_zk_root', [read(`${root}proofs/${module}.wasm`), 4, 0], 35))
+    for (const module of ['wat/content', 'tool']) known.push(await ask(`${dir}, the root of ${module}`, 'chronolog_zk_root', [read(`${root}proofs/system/fixtures/${module}.wasm`), 4, 0], 35))
     await ask(`${what}, by the roots that were made here`, 'chronolog_zk_verify_roots', [proof, read(at('run.bin')), Buffer.concat(known)])
   }
   // Of many modules, whose roots are from a list

@@ -4,7 +4,7 @@
 //!
 //! The output must be byte-identical to the TypeScript rewriter: the metered module, not the
 //! source, is what every engine runs, so fuel, call depth, `memory.grow` refusal and NaN
-//! canonicalization come from these bytes. `proofs/wasi/host` checks the two rewriters agree on
+//! canonicalization come from these bytes. `core/tests/cases.rs` checks the two rewriters agree on
 //! every fixture and on a generated corpus.
 
 use crate::stops::Asks;

@@ -23,7 +23,7 @@ enum Wait {
     Zero,
     Always,
 }
-const WAITS: [(&str, &str, Wait); 16] = [
+const WAITS: [(&str, &str, Wait); 17] = [
     ("wasi_snapshot_preview1", "fd_read", Wait::Waits),
     ("wasi_snapshot_preview1", "fd_write", Wait::Waits),
     ("wasi_snapshot_preview1", "poll_oneoff", Wait::Waits),
@@ -35,6 +35,7 @@ const WAITS: [(&str, &str, Wait); 16] = [
     ("wasi_ext", "sock_send_fds", Wait::Waits),
     ("wasi_ext", "sock_recv_fds", Wait::Waits),
     ("wasi_ext", "fifo_opened", Wait::Waits),
+    ("wasi_ext", "epoll_wait", Wait::Waits),
     ("chronolog_proc", "await_input", Wait::Zero),
     ("wasi_ext", "fork", Wait::Stops),
     ("wasi_ext", "posix_spawn", Wait::Stops),

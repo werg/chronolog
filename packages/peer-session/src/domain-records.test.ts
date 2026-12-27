@@ -119,8 +119,8 @@ describe('genesis', () => {
     await expect(service.openLog({ genesis: forge({ limits: { fuel: MAX_FACT_FUEL + 1 } }) })).rejects.toThrow('SETTINGS_INVALID: /: limits.fuel')
     // A verifier the standard registry does not name, or one the domain does not list
     await expect(service.openLog({ genesis: forge({ order: { verifier: 'bft-qc', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
-    await expect(service.openLog({ genesis: forge({ order: { verifier: 'risc0', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
-    await expect(service.openLog({ genesis: forge({ allows: ['risc0'] }) })).rejects.toThrow('REGISTRY_NAME_UNLISTED')
+    await expect(service.openLog({ genesis: forge({ order: { verifier: 'wasm-native', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
+    await expect(service.openLog({ genesis: forge({ allows: ['wasm-native'] }) })).rejects.toThrow('REGISTRY_NAME_UNLISTED')
     await expect(service.openLog({ genesis: forge({ order: { verifier: 'Bad Name', policy: 'none' } }) })).rejects.toThrow('SETTINGS_INVALID: /: unknown verifier')
     const unknownRights = { ...genesis, rights: programRef(utf8('another')) }
     await expect(service.openLog({ genesis: { ...unknownRights, logId: genesisLogId(unknownRights) } })).rejects.toThrow('RIGHTS_UNKNOWN')
@@ -204,7 +204,7 @@ describe('domain relations', () => {
   })
 
   it('a seal keeps what holds in a domain, whatever changes above it, and nobody holds up the topic above with it but where less there would reach it', () => {
-    const { apply, base } = authority(), t = T0 + 500, group = 'ab'.repeat(32), low = [...STANDARD_USES].filter(name => name !== 'risc0')
+    const { apply, base } = authority(), t = T0 + 500, group = 'ab'.repeat(32), low = [...STANDARD_USES].filter(name => name !== 'wasm-native')
     const parts = ['settings.order', 'settings.readers', 'settings.limits', 'settings.allows'] as const
     const holds = (regs: AuthorityRegisters, domain: string) => { const { verifier } = regs.domainFinality.get(domain)!.at(-1)!; return [verifier, regs.domainPrivacy.get(domain)!.at(-1)!.privacy, fuelOf(regs.domains.get(domain)!.limits), guestLimitsOf(regs, domain).perKey, domainUsesAt(regs, domain, t + 9)] }
     const sealed = ok(apply(owner, t, parts.map(action => ({ relation: 'seal', action, resource: 'chat' })), base)), was = holds(base, 'chat')
@@ -246,7 +246,7 @@ describe('domain relations', () => {
     for (const [topic, own, code] of [
       ['team/ledger', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'], ['team', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'], ['shop', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'], ['account', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'], ['account/x', { order: NOTARY }, 'DOMAIN_NAME_TAKEN'],
       ['shop/till', { order: NOTARY }, 'ok'], ['notes', { readers: { group } }, 'ok'], ['notes', { readers: { group: 'cd'.repeat(32) } }, 'ok'], ['notes', { limits: { fuel: 5 } }, 'AUTHORITY_UNKNOWN_DOMAIN'], ['notes', {}, 'AUTHORITY_UNKNOWN_DOMAIN'],
-      ['notes', { order: NOTARY, limits: { fuel: MAX_FACT_FUEL } }, 'SETTINGS_WIDER'], ['notes', { order: NOTARY, allows: ['risc0'] }, 'REGISTRY_NAME_UNLISTED'], ['votes/notes', { order: NOTARY }, 'AUTHORITY_MALFORMED'], ['notes/', { order: NOTARY }, 'AUTHORITY_MALFORMED'],
+      ['notes', { order: NOTARY, limits: { fuel: MAX_FACT_FUEL } }, 'SETTINGS_WIDER'], ['notes', { order: NOTARY, allows: ['wasm-native'] }, 'REGISTRY_NAME_UNLISTED'], ['votes/notes', { order: NOTARY }, 'AUTHORITY_MALFORMED'], ['notes/', { order: NOTARY }, 'AUTHORITY_MALFORMED'],
     ] as const) expect([topic, own, refused(apply(owner, t + 1, [say(topic, own)], bound))]).toEqual([topic, own, code])
     // What is above a domain can't begin one either: the names below would be in another
     expect(refused(apply(owner, t + 1, [say('team', { order: NOTARY })], regs))).toBe('DOMAIN_NAME_TAKEN')
@@ -344,7 +344,7 @@ describe('domain relations', () => {
     const rotated = programRef(utf8('a third build'))
     // A new finality entry; a name of another kind, or none at all, is no verifier
     const regs = ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: other, profile: ANCHOR_QUORUM_PROFILE }]))
-    expect(refused(apply(owner, t + 1, [{ relation: 'settings', topic: '/', order: { verifier: 'risc0', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
+    expect(refused(apply(owner, t + 1, [{ relation: 'settings', topic: '/', order: { verifier: 'wasm-native', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
     expect(refused(apply(owner, t + 1, [{ relation: 'settings', topic: '/', order: { verifier: 'no-such', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNKNOWN')
     // An entry keeps its kind
     expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'aq-2', ref: other, profile: 'x' }], regs))).toBe('AUTHORITY_MALFORMED')
@@ -352,14 +352,14 @@ describe('domain relations', () => {
     expect(domainUsesAt(regs, '/', t + 1)).toEqual(STANDARD_USES)
     expect(refused(apply(owner, t + 1, [{ relation: 'settings', topic: '/', order: { verifier: 'aq-2', policy: 'none' } }], regs))).toBe('REGISTRY_NAME_UNLISTED')
     // Once the domain lists its names, a binding names only a listed one
-    const listed = ok(apply(owner, t + 1, [{ relation: 'settings', topic: '/', allows: ['anchor-quorum', 'risc0'] }], regs))
-    expect(domainUsesAt(listed, '/', t + 2)).toEqual(['anchor-quorum', 'risc0'])
+    const listed = ok(apply(owner, t + 1, [{ relation: 'settings', topic: '/', allows: ['anchor-quorum', 'wasm-native'] }], regs))
+    expect(domainUsesAt(listed, '/', t + 2)).toEqual(['anchor-quorum', 'wasm-native'])
     expect(domainUsesAt(listed, '/', t + 1)).toEqual(STANDARD_USES)
     expect(refused(apply(owner, t + 2, [{ relation: 'settings', topic: '/', order: { verifier: 'aq-2', policy: 'none' } }], listed))).toBe('REGISTRY_NAME_UNLISTED')
     // A list must name entries that exist, and keep the verifier in force
     expect(refused(apply(owner, t + 2, [{ relation: 'settings', topic: '/', allows: ['anchor-quorum', 'no-such'] }], listed))).toBe('REGISTRY_NAME_UNKNOWN')
     // One encoding per set: names ascending and distinct
-    expect(refused(apply(owner, t + 2, [{ relation: 'settings', topic: '/', allows: ['risc0', 'anchor-quorum'] }], listed))).toBe('AUTHORITY_MALFORMED')
+    expect(refused(apply(owner, t + 2, [{ relation: 'settings', topic: '/', allows: ['wasm-native', 'anchor-quorum'] }], listed))).toBe('AUTHORITY_MALFORMED')
     expect(refused(apply(owner, t + 2, [{ relation: 'settings', topic: '/', allows: ['anchor-quorum', 'anchor-quorum'] }], listed))).toBe('AUTHORITY_MALFORMED')
     expect(refused(apply(owner, t + 2, [{ relation: 'settings', topic: '/', allows: ['aq-2'] }], listed))).toBe('REGISTRY_NAME_UNLISTED')
     expect(refused(apply(writer, t + 2, [{ relation: 'settings', topic: '/', allows: ['anchor-quorum', 'aq-2'] }], listed))).toBe('AUTHORITY_UNAUTHORIZED')
@@ -375,9 +375,9 @@ describe('domain relations', () => {
     // Seals: a sealed entry never rotates, a sealed list never changes (and nothing lifts a seal)
     const sealed = ok(apply(owner, t + 11, [{ relation: 'seal', action: 'registry:aq-2', resource: 'authority' }, { relation: 'seal', action: 'settings.allows', resource: '/' }], later))
     expect(refused(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref: other, profile: ANCHOR_QUORUM_PROFILE }], sealed))).toBe('AUTHORITY_SEALED')
-    expect(refused(apply(owner, t + 12, [{ relation: 'settings', topic: '/', allows: ['anchor-quorum', 'aq-2', 'risc0'] }], sealed))).toBe('AUTHORITY_SEALED')
+    expect(refused(apply(owner, t + 12, [{ relation: 'settings', topic: '/', allows: ['anchor-quorum', 'aq-2', 'wasm-native'] }], sealed))).toBe('AUTHORITY_SEALED')
     // The nearest accepted change: an unsealed entry still rotates
-    ok(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'proof', name: 'risc0', ref: other, profile: 'risc0/v1' }], sealed))
+    ok(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'proof', name: 'wasm-native', ref: other, profile: 'wasm-native/v1' }], sealed))
   })
 
   it('no program is ever bound in the authority domain, whatever its topic is called', () => {
@@ -490,9 +490,9 @@ describe('domain relations', () => {
     const { apply, applyChanged } = authority()
     const t = T0 + 1_100
     const verifierRef = programRef(utf8('a verifier'))
-    const regs = ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'risc0/v1' }]))
-    expect(regs.registry.get('sequence')).toEqual([{ from: t + 1, registry: 'proof', ref: verifierRef, profile: 'risc0/v1' }])
-    expect(refused(apply(writer, t, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'risc0/v1' }]))).toBe('AUTHORITY_UNAUTHORIZED')
+    const regs = ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'wasm-native/v1' }]))
+    expect(regs.registry.get('sequence')).toEqual([{ from: t + 1, registry: 'proof', ref: verifierRef, profile: 'wasm-native/v1' }])
+    expect(refused(apply(writer, t, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'wasm-native/v1' }]))).toBe('AUTHORITY_UNAUTHORIZED')
     // A body that comes along hashes to the ref, and has a limit
     const source = utf8('a program')
     expect(refused(apply(owner, t, [{ relation: 'registry_entry', registry: 'interpreter', name: 'qjs', ref: verifierRef, profile: 'quickjs', body: source }]))).toBe('PROGRAM_BODY_MISMATCH')
@@ -501,8 +501,8 @@ describe('domain relations', () => {
     expect(ok(apply(owner, t, [{ relation: 'registry_entry', registry: 'interpreter', name: 'mine', ref: programRef(source), profile: 'quickjs', body: source }])).registry.get('mine')![0]!.ref).toBe(programRef(source))
     // A seal on the entry's name, on the authority domain
     const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'registry:sequence', resource: 'authority' }]))
-    expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'risc0/v2' }], sealed))).toBe('AUTHORITY_SEALED')
-    expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'other', ref: verifierRef, profile: 'risc0/v2' }], sealed))).toBe('ok')
+    expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'sequence', ref: verifierRef, profile: 'wasm-native/v2' }], sealed))).toBe('AUTHORITY_SEALED')
+    expect(refused(apply(owner, t + 1, [{ relation: 'registry_entry', registry: 'proof', name: 'other', ref: verifierRef, profile: 'wasm-native/v2' }], sealed))).toBe('ok')
     expect(applyChanged({ relation: 'seal', action: 'registry:sequence', resource: 'authority' }, t, { resource: 'notes' })).toBe('AUTHORITY_MALFORMED')
     const entry: AuthorityAssertion = { relation: 'registry_entry', registry: 'proof', name: 'x', ref: verifierRef, profile: 'p' }
     expect(applyChanged(entry, t, {})).toBe('ok')

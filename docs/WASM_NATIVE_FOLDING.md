@@ -80,8 +80,8 @@ So a folded proof takes a device no longer than one of a single shard, whatever 
 
 - **Our verifier as a Wasm program in our own machine.** It works, and needs nothing new. But a check is about 150,000 products in GF(2^128) and 20,000 compressions. As instructions of the machine that is
   millions of steps (a product of 128 bits takes hundreds of instructions of 64 bits), over 2^26 words. Rows of our own chips take one row a product and one a compression.
-- **Wrapping in RISC Zero or SP1.** Their recursion is mature, and a Groth16 end makes a proof of 200 bytes. But the verifier would run as RISC-V, with the same cost of products of 128 bits, and their proofs of
-  a big guest take minutes on a GPU. A checker would then pin a second system with its own trusted setup (Groth16) or a STARK of 200 KB or more. And the hash inside would be theirs, not BLAKE3.
+- **Wrapping in another system** (RISC Zero, SP1). Their recursion is mature, and a Groth16 end makes a proof of 200 bytes. But the verifier would run as RISC-V, with the same cost of products of 128 bits, and a checker
+  would pin a second system, with a trusted setup of its own (Groth16) or a STARK of 200 KB or more.
 - **Upstream's flat circuit** (above): a checker would walk through 10 million constraints at every check.
 
 ### What upstream has that we could take

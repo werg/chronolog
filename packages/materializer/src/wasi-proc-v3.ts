@@ -34,7 +34,6 @@ import {
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
-import type { WasiProcessProofProfile } from './wasi-process-verifier.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import {
   CapturedOutput, ENTRY_BYTES, HeldMemory, jsonBytes, NODE_BYTES, type HeldVisitor,
@@ -55,11 +54,11 @@ import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFunction, isDynamicMain, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
-import { chronologCalls } from './wasi-chronolog-calls.js'
+import { type ChronologCallHost, chronologCalls } from './wasi-chronolog-calls.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { baseDirectory, type Directory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, isRoot, openingRights, opensToRead, leaveDirectories, namesDirectory, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
-import { isScript, programOf, SCRIPT_HEAD } from './script-line.js'
+import { programOf, SCRIPT_HEAD, startsAnother } from './script-line.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { lowerWasmThreads } from './wasm-threads-lowering.js'
 import { tightenWasmModule } from './wasm-tight.js'
@@ -1310,7 +1309,7 @@ function scriptCommand(
       if (st?.kind !== 'file') return ERRNO_NOEXEC
       const head = new Uint8Array(Math.min(SCRIPT_HEAD, st.size))
       files.open(path).readInto(0, head)
-      return isScript(head) ? { script: head, path } : ERRNO_NOEXEC
+      return startsAnother(head) ? { head, path } : ERRNO_NOEXEC
     },
   })
   return typeof found === 'number' ? null : { ref: packages[found.program.command]!, bin: found.program.command, args: found.args }
@@ -1383,7 +1382,7 @@ function parentOf(p: string): string {
 
 type Listing = { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly mode?: number }[]
 
-/** The one-shot file namespace. Exported for the proof host's parity vector (proofs/wasi/fixtures/vfs-moves.json). */
+/** The one-shot file namespace. Exported for the proof host's parity vector (proofs/system/fixtures/vfs-moves.json). */
 export class DemandVfs {
   readonly #cas: ContentAddressedStore
   /** Where the pages of the files a run changes are read from. */
@@ -2292,7 +2291,7 @@ export interface WasiProcV3Observer {
   /** Optional import wrapper (used by process-proof capture to guard unprovable imports on scheduled runs too). */
   readonly wrapImports?: (imports: WebAssembly.Imports, isRoot: boolean) => WebAssembly.Imports
   /** A proof that the run checked itself (`chronolog_proc.zk_verify`), and what it was told: 1 that it holds. */
-  readonly proofChecked?: (proof: { readonly profile: WasiProcessProofProfile; readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
+  readonly proofChecked?: ChronologCallHost['proofChecked']
   /** The store that the run's files are read from, those of its packages and of the drive, in place of the run's own. */
   readonly filesFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
   /** The same for the content that it asks for by hash (`cas_get`). */
@@ -2763,28 +2762,28 @@ function buildProcessHost(
     read({ path, called, command }) {
       if (command === null) {
         const found = readable(() => fileProgram(path))
-        return typeof found === 'number' ? found : found instanceof Uint8Array ? { script: found, path: called } : { program: found }
+        return typeof found === 'number' ? found : found instanceof Uint8Array ? { head: found, path: called } : { program: found }
       }
       const program = childProgram(shared.packages[command]!, command)
       if (program !== null) return { program }
       // A command that is no program may be a script, whose file its interpreter finds in `/bin`
       const file = `/bin/${command}`, st = readable(() => shared.vfs.stat(file))
       if (st === null || typeof st === 'number' || st.kind !== 'file') return ERRNO_NOEXEC
-      const script = readable(() => headOf(file, st.size))
-      if (typeof script === 'number' || !isScript(script)) return ERRNO_NOEXEC
-      chargeHost(script.length)
-      return { script, path: path.startsWith('/pkg/') ? file : called }
+      const head = readable(() => headOf(file, st.size))
+      if (typeof head === 'number' || !startsAnother(head)) return ERRNO_NOEXEC
+      chargeHost(head.length)
+      return { head, path: path.startsWith('/pkg/') ? file : called }
     },
   })
-  /** The program in the file at `path`, or the head of a script that may be run, or an errno. */
+  /** The program in the file at `path`, or the head of one that may be run and starts another, or an errno. */
   const fileProgram = (path: string): ResolvedProgram | Uint8Array | number => {
     const st = shared.vfs.stat(path)!
     if (st.size > WASM_ENGINE_LIMITS.module_size) return ERRNO_NOEXEC
-    const script = headOf(path, st.size)
-    chargeHost(script.length)
-    if (isScript(script)) return mayRun(st.mode) ? script : ERRNO_ACCES
+    const head = headOf(path, st.size)
+    chargeHost(head.length)
+    if (startsAnother(head)) return mayRun(st.mode) ? head : ERRNO_ACCES
     const unusable = mayRun(st.mode) ? ERRNO_NOEXEC : ERRNO_ACCES
-    if (!isWasmMagic(script)) return unusable
+    if (!isWasmMagic(head)) return unusable
     chargeHost(st.size)
     const file = shared.vfs.open(path), { knownRoot } = file
     let root = knownRoot, program: ProgramSource = { held: () => true, read: () => file.bytes() }
@@ -2859,6 +2858,11 @@ function buildProcessHost(
       const content = shared.vfs.file(new Uint8Array(0))
       content.truncate(size)
       return { kind: 'file', path: SHARED_MEMORY_PATH, writable: true, append: false, offset: 0, data: new Uint8Array(0), content, detached: true }
+    },
+    stream(file) {
+      if (file.kind === 'stdout' || file.kind === 'stderr') return { write: true, filled: false, ended: false, waits: false }
+      const left = fdSize(file) - file.offset
+      return file.kind === 'stdin' ? { write: false, filled: left > 0, ended: left <= 0, waits: false } : undefined
     },
   })
 
@@ -3629,7 +3633,7 @@ const STOPPING_CALLS: Readonly<Record<string, readonly string[]>> = { wasi_snaps
 
 /** The calls at which a process may have to let others go on. */
 const WAITING_CALLS: Readonly<Record<string, readonly string[]>> = {
-  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds', 'fifo_opened'],
+  wasi_snapshot_preview1: ['fd_read', 'fd_write', 'poll_oneoff', 'sched_yield'], wasi_ext: ['posix_spawn', 'waitpid', 'futex_wait', 'sock_accept', 'sock_send', 'sock_recv', 'sock_send_fds', 'sock_recv_fds', 'fifo_opened', 'epoll_wait'],
 }
 
 /**
@@ -3667,6 +3671,7 @@ function* runJob(
       turn.leaves = true
       if (turn.inside === 0) runtime.sliceGlobal!.value = LEAVES
     },
+    waits(signals) { net.signalled(signals) },
     ...(halts === undefined ? {} : { halts: () => { halts('a stopped process') } }),
   }, () => net.terminals(), net.hungUp)
 

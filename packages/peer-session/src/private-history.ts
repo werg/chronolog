@@ -40,11 +40,11 @@ const HASH = /^[0-9a-f]{64}$/u
 const same = (a: Uint8Array | undefined, b: Uint8Array): boolean => a !== undefined && bytesToHex(a) === bytesToHex(b)
 const no: (code: string, at?: number) => never = (code, at) => { throw new Error(`PRIVATE_HISTORY_${code}${at === undefined ? '' : `: step ${at}`}`) }
 
-/** Checks the receipt with the pinned verifier. */
+/** Checks the proof with the pinned verifier. */
 export const verifySealedBundle: VerifySealed<SealedBundle> = async ({ certificate, blobs }, { place, image }) => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   for (const blob of Object.values(blobs)) await putBlobDag(cas, base64ToBytes(blob), 'public')
-  const { open: opened } = await verifyWasiProcessProof(cas, certificate, { place: hexToBytes(place), ...(image === undefined ? {} : { trustedJetImages: new Set([image]) }) })
+  const { open: opened } = await verifyWasiProcessProof(cas, certificate, { place: hexToBytes(place), ...(image === undefined ? {} : { hiddenPrograms: new Set([image]) }) })
   return { opened }
 }
 

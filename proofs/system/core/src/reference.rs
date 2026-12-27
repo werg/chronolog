@@ -1,7 +1,7 @@
 //! Reference engine: a job of `wasmi` instances, run by the rules of `ProcessSchedule` as the runtime runs it
 //! (`runJob`, docs/WASI_PROCESSES.md).
 //!
-//! Used by the RISC Zero reference guest (`#![no_std]`) and natively by `chronolog-wasi-prover`. A process that waits
+//! What proofs are compared with (feature `reference`). A process that waits
 //! or starts another stops at that call (`call_resumable`) and goes on from it. The engine cannot copy a stopped
 //! instance, so a forked process runs its parent's program from the start, with the answers its parent got, up to the
 //! `fork`: the same instructions give it the same memory and the same frames.

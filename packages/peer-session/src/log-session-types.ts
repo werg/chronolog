@@ -992,7 +992,7 @@ export interface LogSessionOptions {
      */
     readonly derive?: {
       readonly policy: DerivePolicy
-      /** Which jet images this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
+      /** Which hidden programs, and which roots of modules, this replica trusts when it takes a process proof in place of a run. The verifier itself is a part of this package and loads when something needs it. */
       readonly processProofs?: NonNullable<DerivationTableOptions['processProofs']>
       /**
        * Which answers taken from claims this replica runs itself (`VerificationPolicy`), before a
@@ -1009,20 +1009,6 @@ export interface LogSessionOptions {
        * before the abort takes effect.
        */
       readonly runLane?: NonNullable<DerivationTableOptions['runLane']>
-      /**
-       * Opt-in background SP1 prover worker (`wasi-sp1-prover serve`). When configured, every
-       * locally executed public-domain `wasi-proc-v3` derivation is proved asynchronously in a
-       * deduplicated concurrency-1 background queue and published on-log via
-       * `wasiProcessProofClaimNote` (plus `wasiSp1VkNote` if this device's word counts and it
-       * has not given it on the build yet).
-       */
-      readonly sp1Prover?: {
-        readonly url: string
-        readonly bearerToken?: string
-        readonly allowSp1HostImports?: boolean
-        readonly onProved?: (info: { readonly domain: string; readonly drvHash: string; readonly vkHash: string }) => void
-        readonly onError?: (error: unknown) => void
-      }
     }
   }
   /**

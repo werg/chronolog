@@ -174,8 +174,8 @@ prover. Proofs are therefore the strongest form of laziness, and the session tak
 evidence like claims.
 
 - **Carrier.** A fact part `proof` names a derivation and a proof certificate stored as content:
-  `['wasi-process', derivationHash, certificateRef]`. The certificate node links the receipt,
-  journal, output and read set. An attester may put `proof: certificateRef` in its claim's context
+  `['wasi-process', derivationHash, certificateRef]`. The certificate node links the proof and
+  the run that it shows. An attester may put `proof: certificateRef` in its claim's context
   instead, so one part carries both. Proofs need no decider standing: they are checked, not
   believed.
 - **Index.** The claim index also indexes proofs per derivation. Log sessions pass them to each

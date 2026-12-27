@@ -52,7 +52,7 @@ fn case(name: &str) -> (Vec<u8>, Invocation) {
     let cases: Value = serde_json::from_slice(&cases).unwrap();
     let mut cases = cases.as_array().unwrap().iter();
     let input = &cases.find(|c| c["name"] == name).unwrap()["input"];
-    let (of, module) = request::read(&input.to_string(), &here.join("../wasi/fixtures")).unwrap();
+    let (of, module) = request::read(&input.to_string(), &here.join("../system/fixtures")).unwrap();
     (module, of)
 }
 /// The verifier gives the lines by itself here, so that every number is there to be looked at.
@@ -183,7 +183,7 @@ fn wasm(name: &str) -> Vec<u8> {
 /// Wherever a program writes or reads, it is in its own frames, globals, tables and memory, and nowhere does it go on but in its own lines. Only imports and ends reach the border.
 #[test]
 fn lines_of_a_program_name_only_what_is_its_own() {
-    let modules = ["system/fixtures/tool", "system/fixtures/pipeline", "wasi/fixtures/sum", "wasi/fixtures/notes", "wasi/fixtures/filter"].map(wasm);
+    let modules = ["system/fixtures/tool", "system/fixtures/pipeline", "system/fixtures/sum", "system/fixtures/notes", "system/fixtures/filter"].map(wasm);
     let far = module("", "(drop (i64.load offset=4294967295 (i32.const -1))) (i64.store offset=4294967295 (i32.const -1) (i64.const 1))");
     for module in modules.iter().chain([&far]) {
         let program = stated::process(module, &[]).unwrap();
@@ -277,7 +277,7 @@ fn folders_of_the_log_are_the_runtimes() {
 fn named_by_the_runtime(cases: &[Value], name: &str) {
     let (module, of) = case(name);
     let (_, said) = stated::run_process(&program(&module, &of), &module, of, MOST).unwrap();
-    let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["journal"].as_str().unwrap();
+    let theirs = cases.iter().find(|c| c["name"] == name).unwrap()["run"].as_str().unwrap();
     assert_eq!(said.iter().map(|b| format!("{b:02x}")).collect::<String>(), theirs, "{name}");
 }
 
@@ -577,7 +577,7 @@ fn a_proof_in_a_run_is_for_who_folds_it() {
 /// A module's lines are the same wherever it stands among those of a run, so one table of them serves every run that may start it.
 #[test]
 fn lines_say_nothing_of_their_modules_place() {
-    for name in ["system/fixtures/tool", "wasi/fixtures/filter"] {
+    for name in ["system/fixtures/tool", "system/fixtures/filter"] {
         let module = compile_module(&wasm(name), 1 << 32, true, TargetArch::PortableIr).unwrap();
         let [first, other] = [1, 77].map(|number| lower::beside(&module, number).unwrap());
         assert_eq!(first.lines, other.lines, "{name}");

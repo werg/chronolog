@@ -8,7 +8,7 @@ import { RUN_AXIOMS_READS, runAxiomsArgs, runAxiomsInput } from './run-axioms.js
 import { saidBy } from './said-by.js'
 import { PRIVATE_BALANCE_REF } from './sealed-programs.generated.js'
 
-vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
+vi.mock('../../materializer/src/process-proof-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
 it('a run that is right in everything but its rules counts for nobody who reads it', async () => {
   const from = { head: privateHead(h(1), amount(100n)) }, t = await topicOf('private-balance', from), wasm = (name: string) => t.put(new Uint8Array(readFileSync(new URL(`../wasm/${name}.wasm`, import.meta.url))))

@@ -20,7 +20,7 @@ fn cases() -> Vec<Value> {
 }
 fn read(case: &Value) -> (Vec<u8>, Invocation) {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let (of, module) = request::read(&case["input"].to_string(), &here.join("../wasi/fixtures")).unwrap();
+    let (of, module) = request::read(&case["input"].to_string(), &here.join("../system/fixtures")).unwrap();
     (module, of)
 }
 fn program(module: &[u8], of: &Invocation) -> Program {
@@ -62,7 +62,7 @@ fn threads_run_as_by_the_reference() {
         let program = program(&module, &of);
         let looked = stated::look_at_process(&program, &module, of, MOST);
         let how = match looked {
-            Ok((steps, name)) if hex(&name) == case["journal"].as_str().unwrap()[..64] => {
+            Ok((steps, name)) if hex(&name) == case["run"].as_str().unwrap() => {
                 println!("{}: {steps} steps", case["name"]);
                 continue;
             }

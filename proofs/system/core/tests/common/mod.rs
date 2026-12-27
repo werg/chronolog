@@ -5,8 +5,8 @@ use chronolog_wasi_proof_core::{reference, request, statement::Invocation, vfs::
 
 /// The shared case `name`.
 pub fn case(name: &str) -> (Invocation, Vec<u8>) {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
-    let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("../../system/cases.json")).unwrap()).unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
+    let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("../cases.json")).unwrap()).unwrap();
     let case = cases.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap();
     request::read(&case["input"].to_string(), &dir).unwrap()
 }

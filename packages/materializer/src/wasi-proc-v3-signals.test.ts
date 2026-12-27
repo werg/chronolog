@@ -211,7 +211,7 @@ it('sends a parent that takes SIGCHLD the end of a child, which ends another wai
   expect(await run(body(0))).toEqual({ rejected: 'wasi:deadlock' })
 })
 
-/** The program of the process proofs (`proofs/wasi/fixtures/posix-v1/groups.wat`), which says what each number is. */
+/** The program of the process proofs (`proofs/system/fixtures/posix-v1/groups.wat`), which says what each number is. */
 const GROUPS = '01 01 02 01 02 01 71 63 28 71 59 59 00 71 00 15 00 15 71 10 10 05 05 71 09 63 00 15 15 71 '
 it('keeps process groups and sessions, and gives a signal to a whole group', async () => {
   const groups = new Uint8Array(await readFile(new URL('../../../proofs/system/fixtures/posix-v1/groups.wasm', import.meta.url)))

@@ -3,16 +3,13 @@ import type { LogSessionOptions, VerificationPolicy, VerifySetting } from './log
 
 type Options = NonNullable<LogSessionOptions['modules']>['derive']
 type ProcessProofs = NonNullable<NonNullable<Options>['processProofs']>
-type Sp1Prover = NonNullable<NonNullable<Options>['sp1Prover']>
-export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'processProofs', 'verify', 'runLane', 'sp1Prover'])
-export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['trustedJetImages', 'vkWords', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings', 'moduleRoots'])
-export const SP1_PROVER_OPTIONS = optionKeys<Sp1Prover>()(['url', 'bearerToken', 'allowSp1HostImports', 'onProved', 'onError'])
+export const DERIVE_OPTIONS = optionKeys<NonNullable<Options>>()(['policy', 'processProofs', 'verify', 'runLane'])
+export const PROCESS_PROOF_OPTIONS = optionKeys<ProcessProofs>()(['hiddenPrograms', 'moduleRoots'])
 
 /** Refuses a key it does not know (`OPTION_UNKNOWN:<key>`), at each level. */
 export function assertDeriveOptions(options: Options, where: string): void {
   assertKnownOptions(options, DERIVE_OPTIONS, where)
   assertKnownOptions(options?.processProofs, PROCESS_PROOF_OPTIONS, `${where}.processProofs`)
-  assertKnownOptions(options?.sp1Prover, SP1_PROVER_OPTIONS, `${where}.sp1Prover`)
 }
 
 /** An entry names its author by id. A policy with a whole key in it would trust nobody, and nobody would hear why. */
@@ -28,20 +25,15 @@ function signersById(signers: Iterable<string>): ReadonlySet<string> {
  */
 export function captureLogDeriveOptions(options: Options): Options {
   if (options === undefined) return undefined
-  const { policy, processProofs, verify, sp1Prover } = options, images = processProofs?.trustedJetImages, vkSigners = processProofs?.trustedVkSigners, vkWords = processProofs?.vkWords, compileProofs = processProofs?.compileProofs, trustedVkBindings = processProofs?.trustedVkBindings
+  const { policy, processProofs, verify } = options
   return {
     ...options,
     policy: policy.mode === 'execute' ? { ...policy } : { ...policy, trustedSigners: policy.trustedSigners === '*' ? '*' : signersById(policy.trustedSigners) },
     ...(verify === undefined ? {} : { verify: captureVerify(verify) }),
-    ...(sp1Prover === undefined ? {} : { sp1Prover: { ...sp1Prover } }),
     ...(processProofs === undefined ? {} : {
       processProofs: {
         ...processProofs,
-        ...(images === undefined ? {} : { trustedJetImages: new Set(images) }),
-        ...(vkSigners === undefined ? {} : { trustedVkSigners: vkSigners === '*' ? '*' : signersById(vkSigners) }),
-        ...(vkWords === undefined ? {} : { vkWords: vkWords.map(c => structuredClone(c)) }),
-        ...(compileProofs === undefined ? {} : { compileProofs: compileProofs.map(c => structuredClone(c)) }),
-        ...(trustedVkBindings === undefined ? {} : { trustedVkBindings: new Map(trustedVkBindings) }),
+        ...(processProofs.hiddenPrograms === undefined ? {} : { hiddenPrograms: new Set(processProofs.hiddenPrograms) }),
         ...(processProofs.moduleRoots === undefined ? {} : { moduleRoots: new Map(processProofs.moduleRoots) }),
       },
     }),

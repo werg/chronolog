@@ -29,14 +29,14 @@ Nobody has data to keep yet, so there are no two formats side by side: each chan
 ## A and C. The rules, and SIMD
 
 [WASM_RULES.md](WASM_RULES.md) says what a program means: which modules are refused, what each instruction costs, call depth,
-NaN bits, `memory.grow` and outcomes. A receipt names the module and those rules, never the bytes an engine made of the
-module. The tables are in [`wasm-rules.ts`](../packages/materializer/src/wasm-rules.ts) and, for the proof program, in
+NaN bits, `memory.grow` and outcomes. A proof names the module and those rules, never the bytes an engine made of the
+module. The tables are in [`wasm-rules.ts`](../packages/materializer/src/wasm-rules.ts) and, for the reference in Rust, in
 [`meter.rs`](../proofs/system/core/src/meter.rs).
 
-`proofs/wasi/fixtures/rules-corpus.json` holds small modules with the outcome, output and fuel of each, among them every one of
+`proofs/system/fixtures/rules-corpus.json` holds small modules with the outcome, output and fuel of each, among them every one of
 the 236 SIMD instructions on numbers at their limits and on NaNs with odd bits. The metered module, the pausing pass in its
-forms and the reference guest's engine all run it: `packages/verify/src/wasm-rules-corpus.test.ts` and the tests of
-`proofs/wasi/host`. A new rule or instruction gets a case there first
+forms and the reference in Rust all run it: `packages/verify/src/wasm-rules-corpus.test.ts` and the tests of
+`proofs/system`. A new rule or instruction gets a case there first
 (`npx tsx tools/generate-wasm-rules-corpus.ts`).
 
 A NaN is made canonical only where its bits are read. A local that only arithmetic writes and reads (`sum = sum + a[i] * b[i]`) is
@@ -56,9 +56,7 @@ Node 24 on a DGX Spark (`bench/pausing/pass.ts`, 2026-12-24):
 - Build with it what gains from it, each with a number before and after: OpenBLAS kernels and numpy's loops, zlib and zstd, SHA-256 and
   BLAKE3, ripgrep's search. A kernel that gains under a fifth keeps its scalar form. The compiler's own vectorizing is switched on for
   packages where it pays, not for all: it makes code larger.
-- A jet refuses a module with SIMD, and the reference guest proves it. wasm2c writes SIMD as SIMDe calls, which would have to be pinned with
-  the jet.
-- The corpus on ARM browsers. On x86-64, Chromium 158, Firefox 159 and WebKit 27.2 all pass 32/32 cases × 5 forms (`node tools/test-wasm-rules-browsers.mjs`; Chromium uses the full `chromium` channel because Playwright's `chromium_headless_shell` 158 crashes on Wasm OOB traps on Linux 7.0).
+- The corpus on ARM browsers. On x86-64, Chromium 158, Firefox 159 and WebKit 27.2 all pass 32/32 cases × 5 forms (`node tools/test-wasm-rules-browsers.ts`; Chromium uses the full `chromium` channel because Playwright's `chromium_headless_shell` 158 crashes on Wasm OOB traps on Linux 7.0).
 
 ## B. Fuel after a crash
 
@@ -192,12 +190,8 @@ or wrote outside it.
 
 ### Proofs
 
-The reference guest runs the same schedule (`proofs/system/core/src/schedule.rs`), one process at a time. wasmi suspends a call when a
-host function traps and resumes it (`call_resumable`), so a process that waits is a suspended call, and nothing nests in the
-guest either. `fork` cannot copy a suspended call: the guest runs the program again up to the `fork` with the recorded answers of
-its host calls. That is slow for a program that forks often. A turn's end is a stop between two instructions, which the guest
-does not know: it refuses a run in which a process used a whole turn while others were ready. A jet still proves runs of a
-single program.
+Proofs go by the same schedule ([proofs/system](../proofs/system/README.md#turns)), one process at a time, and end a turn where the runtime does. A program that the runtime may be unable to stop has no proof if it computes for a whole
+turn while others wait.
 
 ### Limits after that
 

@@ -80,8 +80,8 @@ fn case(name: &str) -> (Vec<u8>, Invocation, String) {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cases: Value = serde_json::from_slice(&std::fs::read(here.join("../system/cases.json")).unwrap()).unwrap();
     let case = cases.as_array().unwrap().iter().find(|c| c["name"] == name).unwrap();
-    let (of, module) = request::read(&case["input"].to_string(), &here.join("../wasi/fixtures")).unwrap();
-    (module, of, case["journal"].as_str().unwrap()[..64].into())
+    let (of, module) = request::read(&case["input"].to_string(), &here.join("../system/fixtures")).unwrap();
+    (module, of, case["run"].as_str().unwrap().into())
 }
 
 #[test]

@@ -62,7 +62,7 @@ fn a_change_shows_in_its_own_field() {
     assert_eq!(changed(|_, r| (r.outcome, r.cwd) = (Outcome::Trapped, Some("/tmp".into()))), [Field::Outcome, Field::Stdout, Field::Fuel]);
 }
 
-/// Programs of packages that a run doesn't have can't be started. RISC Zero, SP1 and the native prover don't get the same list of them, and still have to give one name.
+/// Programs of packages that a run doesn't have can't be started. The runtime and the prover don't get the same list of them, and still have to give one name.
 #[test]
 fn only_programs_that_can_be_started_are_granted() {
     let program = |package: &str| Executable { package: package.into(), bin: "a".into(), module: b"m".to_vec(), env: vec![], limits: Limits::default() };

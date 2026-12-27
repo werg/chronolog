@@ -12,10 +12,9 @@ import { executeWasiProcV3, putWasiProcV3Descriptor, type WasiProcV3Output, wasi
 import { runWasiProcessForProof } from './wasi-process-run.js'
 import { adoptWasiProcessProof, putWasiProcessProof } from './wasi-process-proof.js'
 import { type Case, CASES, FIXTURES, restated, type Scenario, scenarioStore } from './wasi-process-proof-fixture.js'
-import { standInReceipt } from '../../peer-session/src/sealed-stand-in.js'
-import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
+import { standInProof } from '../../peer-session/src/sealed-stand-in.js'
 
-vi.mock('./wasi-process-verifier.js', async real => (await import('../../peer-session/src/sealed-stand-in.js')).standInVerifier(await real()))
+vi.mock('./process-proof-verifier.js', async real => (await import('../../peer-session/src/sealed-stand-in.js')).standInVerifier(await real()))
 afterEach(() => { clearWarmContinuationInstances() })
 
 const own = (file: string): Buffer => readFileSync(resolve(FIXTURES, '../../system/fixtures', file))
@@ -95,6 +94,35 @@ describe('a copy of a job that may use less', () => {
   })
 })
 
+describe('an ELF file', () => {
+  /** What the job and the one-shot run of a scenario print, which is the same. */
+  const said = async (name: string): Promise<string[]> => {
+    const s = scenario(name), { cas, descriptor, inputs, context } = await scenarioStore(s)
+    const { output } = await executeWasiProcV3({ cas, descriptor, inputs, context, partition: 'public' }), { stdout } = output as unknown as WasiProcV3Output
+    const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(new Uint8Array(own('process-calls.wasm')), { maxMemoryBytes: s.maxMemoryBytes, stackMemoryBytes: 1 << 20, allowWasi: true, residency: true }), 'public')
+    const job = (await executeWasiProcV3({
+      cas, partition: 'public', context, descriptor: { ...descriptor, program, maxFuel: 1_000_000_000 },
+      inputs: { ...inputs, timeMs: 1_000, quantum: { entry: '_start', argv: [...s.args], env: inputs.env ?? {}, quantumFuel: 500_000_000 } },
+    })).output as unknown as WasiProcV3QuantumOutput
+    expect(job).toMatchObject({ status: 'exited', exitCode: 0, stdout })
+    return stdout.trimEnd().split('\n')
+  }
+
+  it('starts `ld.so`, told what it was called, and where it is, and with what', async () => {
+    const loaded = (...args: string[]): string[] => ['--argv0', ...args].map(arg => `told '${arg}'`), lines = await said('calls-elf')
+    expect(lines.slice(0, 24)).toEqual([
+      ...['/bin/greet', '/pkg/greet', '/usr/bin/greet'].flatMap(path => [...loaded('called', path === '/pkg/greet' ? '/bin/greet' : path, 'with', 'two words'), `start ${path}: 0, 0`]),
+      // As the interpreter of a script it is called by its own name
+      ...loaded('/usr/bin/greet', '/usr/bin/greet', '/bin/of-greet', 'with', 'two words').slice(0, 6),
+    ])
+    expect(lines).toEqual(expect.arrayContaining([...loaded('called', '/mnt/run', 'x'), 'start /mnt/run: 0, 0', 'start no-right: 2, 0', 'start s4: 0, 0', 'start s5: 32, 0', 'start bare: 45, 0']))
+  }, 60_000)
+
+  it('is one for another machine without that command', async () => {
+    expect(await said('calls-elf-without-loader')).toEqual(expect.arrayContaining(['start /bin/greet: 45, 0', 'start /bin/of-greet: 45, 0', 'start run: 45, 0', 'start no-right: 2, 0', 'start s4: 45, 0']))
+  }, 60_000)
+})
+
 describe('a script', () => {
   it('has a first line that says what it says on Linux', () => {
     const lines = JSON.parse(own('script-lines.json').toString()) as { file: string; interpreter?: string; argument?: string }[]
@@ -116,8 +144,8 @@ describe('a script', () => {
     // A run that is asked for directly looks its program up by its first argument, here a path, and `grants` says so. All else is the same
     const grants = Buffer.from(Buffer.from(direct.fields.grants).toString().replace('"bin":"/bin/process-calls"', '"bin":"process-calls"'))
     expect(Buffer.from(run.fields.grants).toString()).toBe(grants.toString())
-    expect(run.journal).toEqual(restated(direct, { grants: new Uint8Array(grants) }).journal)
-    const proof = await putWasiProcessProof(cas, { profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: standInReceipt(run.journal), run })
+    expect(run.stated.run).toEqual(restated(direct, { grants: new Uint8Array(grants) }).stated.run)
+    const proof = await putWasiProcessProof(cas, { proof: standInProof(run.stated.run), run })
     await expect(adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof)).resolves.toMatchObject({ output: { exitCode: 0 } })
     // A relative name counts from `/`, where every run begins
     const s = scenario('calls-scripts'), near = await scenarioStore({ ...s, packages: { ...s.packages, near: { files: { main: '#!bin/process-calls near\n' }, bin: { near: 'main' } } } })
