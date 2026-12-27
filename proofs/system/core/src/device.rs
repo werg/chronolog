@@ -125,7 +125,7 @@ fn dispatch(sh: &mut Shared, call: &str, topic: &str, request: Json) -> Result<A
         "sql_query" | "sql_exec" if !topic_ok(topic, "db") => return refuse("db:invalid_topic"),
         "source_query" | "source_push" if !topic_ok(topic, "source") => return refuse("source:invalid_topic"),
         "topic_write" | "sql_exec" | "source_push" => {
-            if !sh.writes_allowed.iter().any(|allowed| allowed == topic) {
+            if !sh.vfs.log.may_write(topic) {
                 return refuse(UNAUTHORIZED);
             }
             let named = |field: &str| request.get(field).and_then(Json::as_str).filter(|name| !name.is_empty()).map(String::from);

@@ -82,6 +82,13 @@ describe('wasi-proc-v3 process proof statements', () => {
     expect(other!.journal).not.toEqual(without!.journal)
   }, 60_000)
 
+  it('proves no run whose input chooses what the folders of the log show', async () => {
+    const st = await scenarioStore(scenario('log-source'))
+    const run = (inputs: JsonValue) => runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic, moduleName: st.moduleName })
+    await expect(run(st.inputs)).resolves.toMatchObject({ output: { exitCode: 0 } })
+    await expect(run({ ...st.inputs, chronologFs: { sourceTopic: 'source' } })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronologFs')
+  }, 60_000)
+
   it('proves no run with an unknown processes profile', async () => {
     const cat = { ...scenario('drive-cat'), args: ['tool', 'cat', '/mnt/f'] }
     const st = await scenarioStore(cat)

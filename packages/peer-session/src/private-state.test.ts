@@ -63,9 +63,28 @@ describe('a private state with one head', () => {
     expect(t.state()).toEqual({ head: privateHead(h(2), amount(60n)), steps: 1, says: { taken: '40' }, waits: {}, by: [x, y] })
   }, 60_000)
 
+  it('shows a run before its proof is there, as its author\'s word, and moves only by the proof', async () => {
+    const t = await purse(), start = { head: privateHead(first.key, first.state) }, says = { to: 'ben' }
+    const one = await t.prove(takes(30n), { says }), two = await t.prove(advanceInput({ key: h(2), state: amount(70n), nextKey: h(3), asks: amount(70n) }))
+    expect(await t.send('advance', { run: one.handed, says }, BEN)).toBe('private-state:args')
+    expect(await t.send('advance', { run: one.handed })).toBe('private-state:args')
+    expect(await t.send('advance', { run: (await t.prove(takes(30n), { at: 'other' })).handed })).toBe('private-state:run')
+    // The next step goes on from one that has no proof yet. Said twice is said once
+    for (const made of [{ run: one.handed, says }, { run: two.handed }, { run: two.handed }]) expect(await t.send('advance', made)).toBe('ok')
+    const word = (run: string, taken: string) => ({ run, does: 'advance', said: expect.objectContaining({ says: { taken } }) as unknown })
+    expect(t.state()).toEqual({ ...start, unproven: { [ANN]: [word(one.id, '30'), word(two.id, '70')] } })
+    expect(await t.send('advance', { proof: two.proof })).toBe('private-state:stale')
+    expect(await t.send('advance', { proof: one.proof, says })).toBe('ok')
+    expect(t.state()).toEqual({ head: privateHead(h(2), amount(70n)), steps: 1, says: { taken: '30' }, unproven: { [ANN]: [word(two.id, '70')] } })
+    expect(await t.send('advance', { proof: two.proof })).toBe('ok')
+    expect(t.state()).toEqual({ head: privateHead(h(3), amount(0n)), steps: 2, says: { taken: '70' } })
+  }, 60_000)
+
   it('never takes a word where it wants proofs', async () => {
-    const start = { head: privateHead(first.key, first.state) }, t = await purse(), { proof, id } = await t.prove(takes(30n))
-    expect(await t.send('advance', { run: proof })).toBe('private-state:proof')
+    const start = { head: privateHead(first.key, first.state) }, t = await purse(), { proof, handed, id } = await t.prove(takes(30n))
+    expect(await t.send('advance', { run: proof })).toBe('private-state:run')
+    expect(await t.send('advance', { run: handed })).toBe('ok')
+    expect(t.state()).toMatchObject(start)
     expect(await t.send('vouch', { author: ANN, run: id })).toBe('private-state:unknown_command')
     for (const config of [{ members: [ANN], needs: 1, checker: CHECKER }, { members: [ANN, ANN], needs: 2 }, { members: [ANN], needs: 0 }, {}]) {
       const open = await topicOf('private-balance', start, 'purse', PRIVATE_BALANCE_REF, config)

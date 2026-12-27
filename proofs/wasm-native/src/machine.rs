@@ -1281,6 +1281,16 @@ pub struct Run {
     rows: Vec<Vec<u64>>,
     long: Option<std::sync::Arc<Long>>,
     pub logs: Vec<Option<usize>>,
+    /// Where it ended. Only a prover knows that.
+    end: std::sync::Arc<State>,
+}
+impl Run {
+    /// What this cell had in the end, if the run touched any cell near it.
+    pub fn left(&self, at: u64) -> u64 {
+        let m = &self.end.m;
+        let place = m.places.get(&(at / BLOCK as u64));
+        place.map_or(0, |p| m.blocks[*p][within::<BLOCK>(at)].value)
+    }
 }
 
 /// What is left of a run whose rows are too many to keep: enough to make any of them again.
@@ -1294,7 +1304,7 @@ struct Long {
     /// How many each has in all.
     rows: Vec<usize>,
     lines_read: Vec<u64>,
-    end: State,
+    end: std::sync::Arc<State>,
     past: Past,
     /// The rows of the end, if there aren't too many to keep.
     last: Option<Vec<Vec<u64>>>,
@@ -1327,6 +1337,7 @@ struct State {
     /// The rows of births. Each says how often it's looked up, which is known at the end, so none is made again.
     bears: Vec<u64>,
     shown: Shown,
+    /// Those since it began, or since it was made again: nobody asks such a state for them.
     claims: Vec<[u64; 9]>,
     point: Point,
 }
@@ -1334,8 +1345,6 @@ struct State {
 struct Point {
     unit: usize,
     pc: u64,
-    /// How often it was asked whether a turn is over.
-    turns: usize,
     frame: u64,
     now: u64,
     before: u64,
@@ -1343,6 +1352,8 @@ struct Point {
     /// Whether the program was stopped for what it cost.
     stopped: bool,
     ended: bool,
+    /// How many places that end turns it has passed.
+    turns: usize,
 }
 
 /// So many cells of `reads` are looked at together.
@@ -1362,8 +1373,8 @@ struct Snap {
     point: Point,
     lineage: [u64; 4],
     over: Vec<usize>,
-    /// How much there was of what only grows: blocks, births, begun cells, pages, rows of births, shown values, claims.
-    lens: [usize; 7],
+    /// How much there was of what only grows: blocks, births, begun cells, pages, rows of births, shown values.
+    lens: [usize; 6],
     /// What these blocks, by their places, and these parts of `reads` had before anything after this changed them. The first of a place counts.
     blocks: Vec<(usize, Box<[Cell; BLOCK]>)>,
     reads: Vec<([usize; 2], Vec<u64>)>,
@@ -1404,7 +1415,7 @@ impl Past {
             point: state.point,
             lineage: m.lineage,
             over: m.over.clone(),
-            lens: [m.blocks.len(), m.births.len(), m.begun.len(), state.born.len(), state.bears.len(), state.shown.values.len(), state.claims.len()],
+            lens: [m.blocks.len(), m.births.len(), m.begun.len(), state.born.len(), state.bears.len(), state.shown.values.len()],
             blocks: vec![],
             reads: vec![],
         });
@@ -1434,7 +1445,7 @@ impl Past {
     /// The state then, from how the run ended.
     fn state(&self, n: usize, end: &State) -> State {
         let snap = &self.snaps[n];
-        let [blocks, births, begun, born, bears, shown, claims] = snap.lens;
+        let [blocks, births, begun, born, bears, shown] = snap.lens;
         let mut was: Vec<&[Cell; BLOCK]> = end.m.blocks[..blocks].iter().map(|b| &**b).collect();
         let mut reads = end.reads.clone();
         for snap in self.snaps[n..].iter().rev() {
@@ -1472,7 +1483,7 @@ impl Past {
             born,
             bears: end.bears[..bears].to_vec(),
             shown: Shown { values: end.shown.values[..shown].to_vec(), listed: None },
-            claims: end.claims[..claims].to_vec(),
+            claims: vec![],
             point: snap.point,
         }
     }
@@ -1692,7 +1703,7 @@ impl Machine {
     }
     /// A cell that was touched, as it is.
     fn seen(&self, at: u64) -> &Cell {
-        &self.blocks[self.places[&(at / BLOCK as u64)]][at as usize % BLOCK]
+        &self.blocks[self.places[&(at / BLOCK as u64)]][within::<BLOCK>(at)]
     }
     /// All cells of these blocks in order, touched or not.
     fn all(&self) -> Vec<(u64, &Cell)> {
@@ -1740,17 +1751,18 @@ struct Span {
 
 /// What can be done with a program.
 pub trait Runs {
-    /// Runs the program. `input` has the first values of standard input and arguments.
-    fn run(&self, input: &[(u64, u64)], max_steps: u64) -> Result<Run, Stop> {
-        self.run_within(input, max_steps, u64::MAX)
-    }
-    /// The same, and it stops where the program has cost more than `max_fuel`.
+    /// Runs the program, and keeps all rows. `input` has the first values of standard input and arguments.
+    fn run(&self, input: &[(u64, u64)], max_steps: u64) -> Result<Run, Stop>;
+    /// The same, but it keeps no more rows than there is room for, and stops where the program has cost more than `max_fuel`.
     fn run_within(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64) -> Result<Run, Stop>;
     /// What the verifier puts on the bus for a run of this program that shows `shown`.
     fn boundary(&self, shown: &Shown) -> Boundary;
 }
 
 impl Runs for Program {
+    fn run(&self, input: &[(u64, u64)], max_steps: u64) -> Result<Run, Stop> {
+        self.passes(input, max_steps, u64::MAX, None, Keep { rows: usize::MAX, ..Default::default() })
+    }
     fn run_within(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64) -> Result<Run, Stop> {
         self.passes(input, max_steps, max_fuel, None, Keep::default())
     }
@@ -1873,13 +1885,13 @@ impl Pieces for Program {
             point: Point {
                 unit,
                 pc: begin.system.map_or(begin.first_line(), u64::from),
-                turns: 0,
                 frame: begin.first_frame(),
                 now: START,
                 before: 0,
                 steps: 0,
                 stopped: false,
                 ended: false,
+                turns: 0,
             },
         }
     }
@@ -1896,7 +1908,7 @@ impl Pieces for Program {
             } as u64;
         let system = self.first.system.is_some();
         let State { m, reads, born, bears, shown, claims, point } = state;
-        let Point { mut unit, mut pc, mut turns, mut frame, mut now, mut before, mut steps, mut stopped, mut ended } = *point;
+        let Point { mut unit, mut pc, mut frame, mut now, mut before, mut steps, mut stopped, mut ended, mut turns } = *point;
         let max_steps = steps.saturating_add(n);
         while !ended && steps < max_steps {
             if now < std::mem::replace(&mut before, now) {
@@ -2203,10 +2215,10 @@ impl Pieces for Program {
                     let due = m.read(k0, now);
                     row!(class, i.c, due);
                     later += k2;
-                    if (later >= due[0]) != (m.lie == Some(Lie::Turn(turns))) {
+                    turns += 1;
+                    if (later >= due[0]) != (m.lie == Some(Lie::Turn(turns - 1))) {
                         next ^= k1 as u32;
                     }
-                    turns += 1;
                 }
                 Class::Go => {
                     let a = m.read(slot(i.a), now);
@@ -2303,7 +2315,7 @@ impl Pieces for Program {
             }
             (pc, frame, now) = (module | next as u64, next_frame, later);
         }
-        *point = Point { unit, pc, turns, frame, now, before, steps, stopped, ended };
+        *point = Point { unit, pc, frame, now, before, steps, stopped, ended, turns };
         Ok(())
     }
 
@@ -2436,7 +2448,7 @@ impl Passes for Program {
         let (steps, fuel) = (state.point.steps, state.point.now >> FUEL_BIT);
         if quiet {
             let logs = vec![None; N_CHIPS];
-            return Ok((Run { shown, claims, steps, fuel, rows, long: None, logs }, wanted));
+            return Ok((Run { shown, claims, steps, fuel, rows, long: None, logs, end: state.into() }, wanted));
         }
         past.flush(&mut state);
         let mut n = count(&rows, &gone);
@@ -2459,6 +2471,7 @@ impl Passes for Program {
             }
         });
         let logs = n.iter().map(|n| (*n > 0).then(|| log_room(*n))).collect();
+        let state = std::sync::Arc::new(state);
         let long = long.then(|| Long {
             input: input.to_vec(),
             max_fuel,
@@ -2467,12 +2480,12 @@ impl Passes for Program {
             before,
             rows: n,
             lines_read,
-            end: state,
+            end: state.clone(),
             past,
             last,
         });
         let long = long.map(Into::into);
-        Ok((Run { shown, claims, steps, fuel, rows, long, logs }, wanted))
+        Ok((Run { shown, claims, steps, fuel, rows, long, logs, end: state }, wanted))
     }
 }
 
@@ -2604,6 +2617,10 @@ impl Spaces for Program {
             let [pages, table] = guest.map_or([0; 2], |u| [u.memory_pages as u64, u.table_len]);
             let at = memory_of(guest.map_or(ALONE, |u| u.who));
             span(at, pages * 8192, self.hidden);
+            let sites = Space::Sites.first_cell();
+            if guest.is_some_and(|u| u.image.iter().any(|(at, _)| *at >= sites)) {
+                span(sites, chronolog_wasm_lower::slices::sites::ALL, false);
+            }
             let others = || self.others.iter();
             span(Space::Table.first_cell(), table + others().map(|u| u.table_len).sum::<u64>(), self.hidden);
             for u in others() {

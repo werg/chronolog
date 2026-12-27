@@ -11,6 +11,7 @@ pub mod opened;
 pub mod opening;
 pub mod record;
 pub mod sizes;
+pub mod slices;
 pub mod stated;
 pub mod system;
 pub mod used;

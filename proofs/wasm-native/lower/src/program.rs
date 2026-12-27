@@ -97,6 +97,8 @@ pub enum Space {
     Image = 13,
     /// Where a program and the system that runs it meet ([`Border`]).
     Border = 14,
+    /// Where a program can stop, and its lines for that ([`crate::slices::sites`]).
+    Sites = 15,
 }
 
 /// Cells that one owner or one memory has lie in regions of so many bits, each at a multiple of its size: a [`Class::Bear`] says of a whole region that it begins as another one was.
