@@ -4105,6 +4105,12 @@ export class LogSession {
           roundHits++
           continue
         }
+        const size = cas.leafSize(h, 'public')
+        if (size !== null) {
+          roundHits++
+          shown?.node(h, size, [], false)
+          continue
+        }
         batch.push(h)
       }
       for (let at = 0; at < batch.length; at += 128) {
@@ -4780,6 +4786,7 @@ export class LogSession {
         const nodes = await parts.read(asked), others = asked.filter((_, i) => nodes[i] === null), open = others.length === 0 ? [] : await cas.getMany(others, 'public', options)
         return nodes.map(node => node ?? open.shift()!)
       },
+      leafSize: (hash, partition) => cas.leafSize(hash, partition),
       getTransferBodies: async (asked, encoding, options) => {
         const nodes = await parts.read(asked), others = asked.filter((_, i) => nodes[i] === null), bodies = others.length === 0 ? [] : [...await cas.getTransferBodies(others, encoding, options)]
         return nodes.map(node => {

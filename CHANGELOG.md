@@ -8,6 +8,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A step of a program with much memory no longer reads that memory to publish it.** The store remembers which nodes link nothing, and their size (`ContentAddressedStore.leafSize`), so
+  the walks before a write or a claim, and the fetch of a checkpoint that is here already, leave the pages of its memory unread. Of `npm install` with 60 MB in use, the small steps
+  take 0.3 to 0.6 s instead of 2.5 to 6 s.
+
 ### On-log modules
 
 ## [0.9.0] - 2026-12-27
