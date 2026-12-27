@@ -1,7 +1,8 @@
 import binaryen from 'binaryen'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { utf8 } from '@chronolog/canonical'
+import { computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { openLiveProcess } from './wasi-proc-v3-live.js'
 import { clearWarmContinuationInstances, LiveProcessRefusedError, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -49,11 +50,43 @@ const WAT = `(module
       (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
       (br $again))))`
 
+const MADE = computeCasHash(utf8('made'))
+/** Of each byte typed: `p` stores a node, `g` reads it, `l` makes a symbolic link in /tmp, `r` reads that, `d` makes one on the drive, `u` removes the first. It prints how the call ended. */
+const KNOWS = `(module
+  (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_symlink" (func $link (param i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_readlink" (func $readlink (param i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+  (import "chronolog_proc" "cas_put" (func $put (param i32 i32 i32 i32 i32) (result i32)))
+  (import "chronolog_proc" "cas_get" (func $get (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 200) "made") (data (i32.const 300) "${MADE}") (data (i32.const 400) "tmp/l") (data (i32.const 410) "mnt/l")
+  (func $does (param $c i32) (result i32)
+    (if (i32.eq (local.get $c) (i32.const 112)) (then (return (call $put (i32.const 200) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 500)))))
+    (if (i32.eq (local.get $c) (i32.const 103)) (then (return (call $get (i32.const 300) (i32.const 64) (i32.const 600) (i32.const 64)))))
+    (if (i32.eq (local.get $c) (i32.const 108)) (then (return (call $link (i32.const 200) (i32.const 4) (i32.const 3) (i32.const 400) (i32.const 5)))))
+    (if (i32.eq (local.get $c) (i32.const 114)) (then (return (call $readlink (i32.const 3) (i32.const 400) (i32.const 5) (i32.const 600) (i32.const 64) (i32.const 700)))))
+    (if (i32.eq (local.get $c) (i32.const 117)) (then (return (call $unlink (i32.const 3) (i32.const 400) (i32.const 5)))))
+    (call $link (i32.const 200) (i32.const 4) (i32.const 3) (i32.const 410) (i32.const 5)))
+  (func (export "_start") (local $n i32)
+    (loop $again
+      (i32.store (i32.const 0) (i32.const 100)) (i32.store (i32.const 4) (i32.const 1))
+      (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
+      (local.set $n (i32.add (call $does (i32.load8_u (i32.const 100))) (i32.const 10)))
+      (i32.store8 (i32.const 100) (i32.add (i32.const 48) (i32.div_u (local.get $n) (i32.const 10))))
+      (i32.store8 (i32.const 101) (i32.add (i32.const 48) (i32.rem_u (local.get $n) (i32.const 10))))
+      (i32.store (i32.const 4) (i32.const 2))
+      (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+      (br $again))))`
+/** What it prints of each: 10 more than the call answered. */
+const STORED = '74', READ = '14', UNKNOWN = '07', OK = '10', MISSING = '54', THERE = '30'
+
 afterEach(() => { clearWarmContinuationInstances() })
 
 type Output = Record<string, JsonValue>
-async function setup(partition: 'public' | 'private') {
-  const module = binaryen.parseText(WAT), store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+async function setup(partition: 'public' | 'private', wat = WAT) {
+  const module = binaryen.parseText(wat), store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
   const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(module.emitBinary(), { allowWasi: true, maxMemoryBytes: 4 << 20, polls: 'io+fuel', residency: true }), partition)
   module.dispose()
   const context = {}
@@ -133,6 +166,32 @@ describe.each(['public', 'private'] as const)('a live process (%s)', partition =
     // The part of its memory that it does not change is in no save
     expect(held).toBeLessThanOrEqual(8 * PAGE)
     expect(() => { live.restore(save) }).toThrow('LIVE_PROCESS_SAVE_GONE')
+  })
+
+  it('knows the content it made and has the link it made in a later step, and neither after going back to before them', async () => {
+    const s = await setup(partition, KNOWS), began = (await s.step({})).checkpointRoot as string, live = await s.open(began)
+    const type = async (texts: string) => { const said: string[] = []; for (const text of texts) said.push((await live.step(s.typed(text))).stdoutDelta); return said }
+    expect(await type('gr')).toEqual([UNKNOWN, MISSING])
+    const before = live.save(), at = await live.digest()
+    for (const [texts, says] of [['pglr', [STORED, READ, OK, OK]], ['lrpg', [OK, OK, STORED, READ]]] as const) {
+      expect(await type(texts)).toEqual(says)
+      const { ref, outputs } = await s.ordinary([...'gr', ...texts], began)
+      expect(outputs.slice(2).map(o => o.stdoutDelta)).toEqual(says)
+      expect(await live.checkpoint()).toBe(ref)
+      // A save has both, and an ordinary process that goes on from the checkpoint
+      const after = live.save()
+      expect(await type('lug')).toEqual([THERE, OK, READ])
+      live.restore(after)
+      expect(await type('rg')).toEqual([OK, READ])
+      expect((await s.ordinary([...'rg'], ref)).outputs.map(o => o.stdoutDelta)).toEqual([OK, READ])
+      // The node is in the store by now, but this process has not heard of it
+      live.restore(before)
+      expect(await live.digest()).toBe(at)
+      expect(await type('gr')).toEqual([UNKNOWN, MISSING])
+      live.restore(before)
+    }
+    await expect(live.step(s.typed('d'))).rejects.toThrow('LIVE_PROCESS_REFUSED:writes')
+    expect(await live.digest()).toBe(at)
   })
 
   it('gives a frame in the step that shows it, unless none is asked for, and comes to the same either way', async () => {

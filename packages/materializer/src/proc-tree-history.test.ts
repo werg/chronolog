@@ -179,7 +179,7 @@ describe('chronolog/proc-tree checkpoints and what it sends', () => {
   it('rejects malformed or out-of-scope drive writes even without a vfsAllow ceiling', async context => {
     const unbounded = await harness(context)
     for (const [command, path] of [['writeFile', 'relative'], ['mkdir', '/a/../b'], ['delete', '/a/./b'],
-      ['writeFile', '/a//b'], ['writeFile', '/a\\b'], ['move', '/a']]) {
+      ['writeFile', '/a//b'], ['writeFile', '/a\\b'], ['symlink', '/a/../b'], ['move', '/a']]) {
       unbounded.commands([{ command: command!, arguments: { path: path! } }])
       expect(await unbounded.run('spawn', { pid: 'sandboxed' })).toMatchObject({ code: 'proc:path_denied' })
     }
@@ -189,6 +189,12 @@ describe('chronolog/proc-tree checkpoints and what it sends', () => {
     expect(await bounded.run('spawn', { pid: 'sandboxed', capabilities: { vfsAllow: ['/mnt'] } })).toMatchObject({ code: 'proc:invalid_capabilities' })
     bounded.commands([{ command: 'writeFile', arguments: { path: '/bot/p' } }])
     expect(await bounded.run('spawn', { pid: 'sandboxed' })).toMatchObject({ ok: true })
+    // A link is where it is made: where it leads is asked of whoever follows it
+    const link = (path: string) => ({ command: 'symlink', arguments: { path, target: '/elsewhere' } })
+    bounded.commands([link('/bot-2/l')])
+    expect(await bounded.run('spawn', { pid: 'links' })).toMatchObject({ code: 'proc:path_denied' })
+    bounded.commands([link('/bot/l')])
+    expect(await bounded.run('spawn', { pid: 'links' })).toMatchObject({ ok: true, applies: [{ commands: [link('/bot/l')] }] })
     // A move's both ends are in scope
     for (const [from, to] of [['/bot/p', '/bot-2/p'], ['/elsewhere', '/bot/q']]) {
       bounded.commands([{ command: 'move', arguments: { from: from!, to: to! } }])

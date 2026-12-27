@@ -4,10 +4,15 @@ import { utf8 } from '@chronolog/canonical'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
 import {
-  executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
+  executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
-import { $, prints, type Packages } from './wasi-job-test-fixture.js'
+import type { JsonValue } from '@chronolog/protocol'
+import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
+import { $, job, LIMITS, prints, steps as jobSteps, type Packages } from './wasi-job-test-fixture.js'
 import { device } from './wasi-proc-v3-test-fixture.js'
+import { compileWasmContinuation } from './wasm-continuation-compiler.js'
+import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { seedStandardModules } from './std-modules.js'
 import { PackageMounts } from './wasi-proc-v3-vfs.js'
 
 // Symbolic links and `/nix` in a one-shot run with `posix-processes-v1`.
@@ -89,13 +94,31 @@ async function run(steps: readonly Step[], { entries = [], over = {}, posix = tr
     format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...(posix ? { processes: WASI_PROC_V3_PROCESSES_V1 } : {}),
     program: casRef((await putBlobDag(cas, program(steps), 'public')).hash), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000_000, ...over,
   }
+  const { output } = await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'] }, context: { drive: { treeRoot: await driveOf(cas, entries) } }, partition: 'public' })
+  return output as { stdout: string; commands?: { command: string; arguments: Record<string, JsonValue> }[] }
+}
+
+async function driveOf(cas: ContentAddressedStore, entries: readonly Entry[]): Promise<string> {
   const values = await Promise.all(entries.map(async ({ text, ...entry }) => ({
     ...entry, version: 1, updatedAtMs: 0, ...(text !== undefined ? { ref: casRef((await putBlobDag(cas, utf8(text), 'public')).hash), size: text.length } : {}),
   })))
   const empty = createEmptyProllyTreeSync(cas, { partition: 'public', keyMode: 'order-keyed' })
-  const drive = casRef(mutateProllyTreeSync(cas, empty, values.map(entry => ({ type: 'set' as const, key: utf8(entry.path), value: utf8(JSON.stringify(entry)) })), { partition: 'public' }))
-  return (await executeWasiProcV3({ cas, descriptor, inputs: { args: ['t'] }, context: { drive: { treeRoot: drive } }, partition: 'public' }))
-    .output as { stdout: string; commands?: { command: string; arguments: object }[] }
+  return casRef(mutateProllyTreeSync(cas, empty, values.map(entry => ({ type: 'set' as const, key: utf8(entry.path), value: utf8(JSON.stringify(entry)) })), { partition: 'public' }))
+}
+
+/** What the steps print in a one-shot run, which a job prints too: in one step, in many, and on devices that have only the checkpoints. What it stages is compared for the first. */
+async function everywhere(steps: readonly Step[], entries?: readonly Entry[]) {
+  const once = await run(steps, entries === undefined ? {} : { entries }), step = await job(program(steps)), context = entries === undefined ? {} : { drive: { treeRoot: await driveOf(step.cas, entries) } }
+  const whole = await step({ quantumFuel: 100_000_000 }, false, { context })
+  expect(whole).toMatchObject({ status: 'exited', exitCode: 0, stdout: once.stdout })
+  const modeless = (commands: typeof once.commands) => commands?.map(({ command, arguments: { mode, ...rest } }) => command === 'mkdir' ? { command, arguments: rest } : { command, arguments: { ...rest, ...(mode === undefined ? {} : { mode }) } })
+  if (entries !== undefined) expect(modeless(whole.commands as never)).toEqual(modeless(once.commands))
+  else for (const cold of [false, true]) {
+    const outputs = await jobSteps(step, 100, cold)
+    expect(outputs.length).toBeGreaterThan(1)
+    expect(outputs.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: once.stdout })
+  }
+  return once
 }
 
 const REGULAR = '04', LINK = '07', DIRECTORY = '03'
@@ -141,6 +164,96 @@ it('starts a program through a link, and says when the link leads nowhere', asyn
   expect((await run([
     ['symlink', '/bin/tool', 'nix/tool'], ['spawn', '/nix/tool'], ['symlink', '/bin/none', 'nix/none'], ['spawn', '/nix/none'],
   ], { cas, over: { packages: { tool: tool.ref } } })).stdout).toBe('00 00 /bin/tool 00 00 44 ')
+})
+
+it('makes, follows, names, moves and removes links in a job as in a one-shot run', async () => {
+  expect((await everywhere([
+    ['mkdir', 'tmp/a'], ['make', 'tmp/a/f'], ['symlink', 'a', 'tmp/dir'], ['symlink', '/tmp/dir/f', 'tmp/l'],
+    ['cat', 'tmp/l'], ['readlink', 'tmp/l'], ['stat', 'tmp/l'], ['lstat', 'tmp/l'], ['stat', 'tmp/dir'], ['lstat', 'tmp/dir/'],
+    // (A call that fails leaves what the one before gave)
+    ['make', 'tmp/dir/g'], ['cat', 'tmp/dir/../a/g'], ['make', 'tmp/dir/../h'], ['cat', 'tmp/h'],
+    ['symlink', 'g', 'tmp/l'], ['create', 'tmp/l'], ['open', 'tmp/l'], ['readlink', 'tmp/a/f'], ['rmdir', 'tmp/dir'],
+    ['rename', 'tmp/l', 'tmp/a/m'], ['readlink', 'tmp/a/m'], ['rename', 'tmp/a/m', 'tmp/h'], ['cat', 'tmp/h'], ['unlink', 'tmp/h'], ['cat', 'tmp/a/f'], ['cat', 'tmp/h'],
+    // A link that leads nowhere is where a file is made; one in a circle is refused
+    ['symlink', 'new', 'tmp/to'], ['stat', 'tmp/to'], ['make', 'tmp/to'], ['cat', 'tmp/new'],
+    ['symlink', 'c', 'tmp/b'], ['symlink', 'b', 'tmp/c'], ['cat', 'tmp/b'], ['symlink', 'x', 'bin/x'], ['symlink', 'x', 'tmp/none/x'], ['symlink', '', 'tmp/x'],
+  ])).stdout).toBe(`00 00 00 00 00 x 00 /tmp/dir/f 00 ${REGULAR} 00 ${LINK} 00 ${DIRECTORY} 00 ${DIRECTORY} 00 00 x 00 00 x 20 20 32 28 xtmp/dir/f 54 00 00 /tmp/dir/f 00 00 x 00 00 x 44  00 44 ${DIRECTORY} 00 00 x 00 00 32  69 44 44 `)
+})
+
+it('stages the links that a job makes, moves and replaces on the drive as a one-shot run does', async () => {
+  const entries: Entry[] = [
+    { path: '/', kind: 'dir' }, { path: '/d', kind: 'dir' }, { path: '/d/f', kind: 'file', text: 'A' },
+    { path: '/l', kind: 'symlink', target: 'd' }, { path: '/m', kind: 'symlink', target: 'd/h' }, { path: '/n', kind: 'symlink', target: 'd/f' }, { path: '/old', kind: 'dir' },
+  ]
+  const { commands } = await everywhere([
+    ['cat', 'mnt/l/f'], ['readlink', 'mnt/l'], ['make', 'mnt/l/g'], ['rmdir', 'mnt/old'], ['symlink', 'd/f', 'mnt/old'], ['cat', 'mnt/old'], ['rename', 'mnt/old', 'tmp/l'], ['mkdir', 'mnt/l'],
+    // A link that was there becomes a file, and one is written through
+    ['unlink', 'mnt/n'], ['make', 'mnt/n'], ['lstat', 'mnt/n'], ['make', 'mnt/m'], ['lstat', 'mnt/m'],
+  ], entries)
+  expect(commands).toEqual([
+    { command: 'delete', arguments: { path: '/old' } }, { command: 'delete', arguments: { path: '/n' } },
+    { command: 'symlink', arguments: { path: '/old', target: 'd/f' } },
+    ...['/d/g', '/d/h', '/n'].map(path => ({ command: 'writeFile', arguments: { path, base64: btoa('x'), mode: 0o644 } })),
+  ])
+})
+
+it('gives a job through a link only what it may reach by name', async () => {
+  const entries: Entry[] = [
+    { path: '/', kind: 'dir' }, { path: '/d', kind: 'dir' }, { path: '/d/f', kind: 'file', text: 'A' }, { path: '/d/in', kind: 'symlink', target: 'f' },
+    { path: '/d/out', kind: 'symlink', target: '../secret' }, { path: '/d/up', kind: 'symlink', target: '..' }, { path: '/secret', kind: 'file', text: 'S' },
+  ]
+  const step = await job(program([
+    ['cat', 'mnt/d/in'], ['open', 'mnt/d/out'], ['cat', 'mnt/d/out'], ['stat', 'mnt/d/up/secret'], ['make', 'mnt/d/out'], ['symlink', '/mnt/new', 'mnt/d/new'], ['make', 'mnt/d/new'], ['symlink', 'f', 'mnt/l'], ['readlink', 'mnt/d/out'],
+  ]))
+  const context = { drive: { treeRoot: await driveOf(step.cas, entries) } }, reads: JsonValue[] = []
+  const output = await step({ quantumFuel: 100_000_000, vfsAllow: ['/mnt/d'] }, false, { context, reads: read => { reads.push(read) } })
+  expect(output).toMatchObject({ status: 'exited', exitCode: 0, stdout: '00 A 32 76  76 00 76 00 76 76 00 ../secret ' })
+  expect(output.commands).toEqual([{ command: 'symlink', arguments: { path: '/d/new', target: '/mnt/new' } }])
+  expect(JSON.stringify(reads)).not.toContain('"/secret"')
+})
+
+it('keeps the links of a job on the drive from step to step, for every device', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
+  const genesis = await createLog(host, {
+    finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'npm', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+  })
+  const open = async (who: typeof identity) => {
+    const app = await LogApplicationSession.open({ genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    return app
+  }
+  const app = await open(identity), std = await seedStandardModules(app.cas)
+  const steps: Step[] = [
+    ['mkdir', 'mnt/m'], ['mkdir', 'mnt/m/.bin'], ['mkdir', 'mnt/m/tool'], ['make', 'mnt/m/tool/cli.js'], ['symlink', '../tool/cli.js', 'mnt/m/.bin/tool'], ['cat', 'mnt/m/.bin/tool'],
+    ['symlink', 'none', 'mnt/m/.bin/old'], ['rename', 'mnt/m/.bin/tool', 'mnt/m/.bin/old'], ['readlink', 'mnt/m/.bin/old'], ['cat', 'mnt/m/.bin/old'],
+    ['rename', 'mnt/m', 'mnt/n'], ['cat', 'mnt/n/.bin/old'], ['symlink', 'n/.bin', 'mnt/bin'], ['cat', 'mnt/bin/old'], ['unlink', 'mnt/bin/old'], ['cat', 'mnt/bin/old'], ['cat', 'mnt/n/tool/cli.js'],
+  ]
+  const { stdout } = await run(steps, { entries: [{ path: '/', kind: 'dir' }] })
+  expect(stdout).toBe('00 00 00 00 00 00 x 00 00 00 ../tool/cli.js 00 x 00 00 x 00 00 x 00 44  00 x ')
+  const descriptor = await putWasiProcV3Descriptor(app.cas, {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, ...LIMITS,
+    program: await putWasmContinuationProgram(app.cas, await compileWasmContinuation(program(steps), { allowWasi: true, residency: true, maxMemoryBytes: LIMITS.maxMemoryBytes, stackMemoryBytes: 64 * 1024 }), 'public'),
+  })
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  await app.sync()
+  const submit = async (command: string, args: JsonValue, topic = 'procs') => {
+    const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }], attest: true })
+    await app.sync()
+    expect((await op.finalized()).outcome).toBe('accepted')
+  }
+  const row = (on: LogApplicationSession) => on.query<{ status: string; stdout?: string }>('procs', { query: 'get', arguments: { pid: 'npm' } })
+  await submit('writeFile', { path: '/there', text: 'A' }, 'vfs')
+  await submit('spawn', { pid: 'npm', capabilities: { vfsAllow: ['/mnt'] }, halt: { mode: 'quantum', quantumFuel: 300 }, spec: { format: 'chronolog-proc-spec/v1', program: { descriptor, entry: '_start' } } })
+  let count = 1
+  for (; (await row(app)).status !== 'exited' && count < 100; count++) await submit('step', { pid: 'npm' })
+  expect(count).toBeGreaterThan(2)
+  expect(await row(app)).toMatchObject({ status: 'exited', stdout })
+  const peer = await open(createLogIdentity()), stat = (on: LogApplicationSession, path: string) => on.query('vfs', { query: 'stat', arguments: { path } })
+  expect(await stat(app, '/bin')).toMatchObject({ kind: 'symlink', target: 'n/.bin' })
+  for (const path of ['/bin', '/n/.bin/old', '/n/tool/cli.js', '/m']) expect(await stat(peer, path)).toEqual(await stat(app, path))
+  expect(await row(peer)).toEqual(await row(app))
 })
 
 it('has neither without the profile', async () => {
