@@ -106,6 +106,12 @@ fn shape(chips: &[(Chip, usize)], log_inverse_rate: usize) -> Shape {
     Shape::new(lens.collect(), pins.collect(), log_inverse_rate)
 }
 
+/// How many words the tables of these chips commit to, as a power of two, whatever is pinned.
+pub fn log_committed(chips: &[(Chip, usize)], log_inverse_rate: usize) -> usize {
+    let lens = chips.iter().map(|(c, n)| c.n_committed() << (n - 1));
+    Shape::new(lens.collect(), vec![(0, 0); chips.len()], log_inverse_rate).log_len() + 1
+}
+
 /// Chips with the number of rows of each, as a power of two.
 pub struct System {
     pub soundness: Soundness,
@@ -260,6 +266,9 @@ impl System {
         2 << self.wide.log_len()
     }
 
+    pub fn n_chips(&self) -> usize {
+        self.chips.len()
+    }
     fn chips(&self) -> Vec<(&Chip, usize)> {
         self.chips.iter().map(|(c, n)| (c, *n)).collect()
     }

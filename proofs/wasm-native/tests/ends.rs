@@ -73,6 +73,13 @@ fn module(items: &str, body: &str) -> Vec<u8> {
     wat::parse_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"))
 }
 const MOST: u64 = 1 << 24;
+/// A program whose lines the verifier gives, so that proofs can be made of chosen rows.
+fn open(module: &[u8]) -> Program {
+    Program {
+        pinned: false,
+        ..stated::program(module).unwrap()
+    }
+}
 fn mine(module: &[u8], of: &Question) -> Result<(Run, Digest), String> {
     let program = stated::program(module).unwrap();
     let (run, name, _) = stated::run(&program, None, of, MOST).map_err(|e| e.to_string())?;
@@ -399,7 +406,7 @@ fn fuel_stays_with_what_took_it() {
         (deep, "(call $f)", 1 << 20, End::StackExhausted),
     ] {
         let module = module(items, &format!("{body} {last}"));
-        let program = stated::program(&module).unwrap();
+        let program = open(&module);
         let of = asked(most);
         let (name, by, _) = by_reference(&module, &of);
         assert_eq!(by, end);
@@ -576,8 +583,8 @@ fn a_run_ends_only_as_the_program_does() {
         change(other.guest.as_mut().unwrap());
         other
     };
-    let within = stated::program(&module("", "(drop (i32.load (i32.const 65532)))")).unwrap();
-    let beyond = stated::program(&module("", "(drop (i32.load (i32.const 65533)))")).unwrap();
+    let within = open(&module("", "(drop (i32.load (i32.const 65532)))"));
+    let beyond = open(&module("", "(drop (i32.load (i32.const 65533)))"));
     assert!(holds(&within, &run_of(&within)));
     assert!(holds(&beyond, &run_of(&beyond)));
     // A trap that is said to be an exit

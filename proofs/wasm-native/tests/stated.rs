@@ -7,7 +7,7 @@ use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     lower,
-    machine::{Run, Runs, Space, chips},
+    machine::{Program, Run, Runs, Space, chips},
     sizes::Sizes,
     stated::{self, Question},
     system::System,
@@ -129,12 +129,18 @@ fn a_hidden_program_has_proofs() {
 fn a_hidden_program_is_the_one_that_was_hashed() {
     let (module, of) = case("private-balance");
     let (program, secret) = stated::hide(&module, [7; 32]).unwrap();
+    // The lines of what closes the run come from the verifier here
+    let open = |program| Program {
+        pinned: false,
+        ..program
+    };
+    let program = open(program);
     let (run, ..) = stated::run(&program, Some(&secret), &of, 1 << 24).unwrap();
     let holds = |run: &Run| {
         let shards = run.split(1, &mut rng());
         let used = chips().into_iter().zip(&shards.sizes);
         let used = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
-        let boundary = stated::hidden().boundary(&run.shown);
+        let boundary = open(stated::hidden()).boundary(&run.shown);
         let system = System::new(used, 1, false, 1);
         let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
         system.verify(&[], &boundary, &proof).is_ok()
@@ -148,9 +154,16 @@ fn a_hidden_program_is_the_one_that_was_hashed() {
     // A constant of a line, one line more, one cell more, one cell with another value, and a longer memory
     assert!(!changed("hidden lines", &|r| r[4] ^= 1));
     assert!(!changed("hidden lines", &|r| {
-        let n = r.len() as u64 / 7;
-        r.extend([1, n, 0, 0, 0, 0, 0])
+        let n = r.len() as u64 / 8;
+        r.extend([1, n, 0, 0, 0, 0, 0, 0])
     }));
+    // A line that the run reads and is said not to be, and the other way around
+    for read in [0, 1] {
+        assert!(!changed("hidden lines", &|r| {
+            let row = r.chunks_mut(8).find(|row| row[7] == read);
+            row.expect("a line like that")[7] ^= 1;
+        }));
+    }
     assert!(!changed("hidden cells", &|r| {
         let n = r.len() as u64 / 4;
         r.extend([1, n, Space::Memory.first_cell() + 5, 1])
