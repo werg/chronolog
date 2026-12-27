@@ -375,7 +375,12 @@ async function gamePage(n: number): Promise<{ page: Page; apps: LogApplicationSe
   return { page, apps: page.apps }
 }
 const stateOf = (app: LogApplicationSession): Game => app.session.getEngine().getTopicState('feed') as Game
-const accepted = async (app: LogApplicationSession, input: unknown) => (await (await app.write('feed', 'live', input)).materialized())
+/** What a write came to, once the service has it too: whoever syncs after that has it. */
+const accepted = async (app: LogApplicationSession, input: unknown) => {
+  const came = await (await app.write('feed', 'live', input)).materialized()
+  await app.sync()
+  return came
+}
 
 describe('a live run on a log', () => {
   it('goes over links unsigned, puts one command in the log for a segment, and a cold device comes to the same state', async () => {
@@ -429,6 +434,8 @@ describe('a live run on a log', () => {
     page.stores[1] = new MemoryBytesStore()
     await b.close()
     const cold = await page.open(1, false)
+    // It shows its checkpoint first, and then what came after it
+    await cold.caughtUp()
     expect(await cold.query('feed', null)).toEqual(stateOf(a))
     // It starts from what the log has, and runs nothing of it again
     const late = await openLiveTopic<Game>(cold, options)
