@@ -7,8 +7,9 @@ use binius_verifier::config::B128;
 use chronolog_wasm_native::{
     chip::halves,
     drawn::{self, How},
-    fold::{self, Checker, Fold, Kind, Part},
+    fold::{self, Fold, Kind, Part},
     record::{Num, Step, Tape, record, zip},
+    system::System,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use steps::run;
@@ -260,8 +261,8 @@ fn a_fold_holds_for_a_proof_that_holds() {
 /// Three shards checked in two folds, and a fold of these that says what a fold of all three would.
 #[test]
 fn folds_of_parts_come_to_the_whole() {
-    // `whole` has no words beside the boundary
-    let (system, boundary, proof) = steps::run_of(&[], false, 3, 1);
+    // `whole` has no words beside the boundary. The proof has pinned columns, whose root is part of what it is about
+    let (system, boundary, proof) = steps::run_of(&[], false, Some(9), 3, 1);
     let common = system.in_common(&[], &boundary, &proof).unwrap();
     let parts = [(0, 2), (2, 1)];
     let tape = |common: &[B128], at: (usize, usize), proof: Option<&[Vec<u8>]>| {
@@ -329,18 +330,39 @@ fn folds_of_parts_come_to_the_whole() {
         assert!(out.is_err() || tape.wrong().is_some());
     }
     // The shards of another run of the same, which is right as well
-    let (_, _, second) = steps::run_of(&[], false, 3, 9);
+    let (_, _, second) = steps::run_of(&[], false, Some(9), 3, 9);
     let second_common = system.in_common(&[], &boundary, &second).unwrap();
     let part = tape(&second_common, parts[1], Some(&second[2..]));
     let mut all = proofs.clone();
     all[1] = (numbers(&part), folds[1].prove(&part, StdRng::seed_from_u64(3)).unwrap());
     bad(&boundary, &all);
 
+    // A proof of the same with another program, which has other pinned columns: right by itself, and by a fold of its own
+    let (foreign, same, other) = steps::run_of(&[], false, Some(8), 3, 1);
+    assert_eq!(same.numbers(|n| n), boundary.numbers(|n| n));
+    let other_common = foreign.in_common(&[], &boundary, &other).unwrap();
+    let own = |of: &System, common: &[B128], n: usize, proof: Option<&[Vec<u8>]>| {
+        let (out, tape) = record(|| fold::part(of, common, 2, n, proof));
+        out.is_ok().then_some(tape).filter(|t| proof.is_none() || t.wrong().is_none())
+    };
+    // The part of our program refuses it, whatever the shared numbers are
+    assert!(own(&foreign, &other_common, 1, Some(&other[2..])).is_some());
+    assert!(own(&system, &other_common, 1, Some(&other[2..])).is_none());
+    assert!(own(&system, &common, 1, Some(&other[2..])).is_none());
+    // The whole refuses the other program's own part, made by the circuit that it belongs to
+    let theirs = Fold::new(&own(&foreign, &zeros, 1, None).unwrap(), 1, false);
+    assert_ne!(theirs.root(), folds[1].root());
+    let part = own(&foreign, &other_common, 1, Some(&other[2..])).unwrap();
+    let mut all = proofs.clone();
+    all[1] = (numbers(&part), theirs.prove(&part, StdRng::seed_from_u64(5)).unwrap());
+    theirs.verify(&all[1].0, &all[1].1).unwrap();
+    bad(&boundary, &all);
+
     let fold = Fold::new(&dry, 2, true);
     let outer = fold.prove(&real, StdRng::seed_from_u64(4)).unwrap();
-    let saved = fold.program.form().bytes();
-    let form = fold::Form::read(&saved).unwrap();
-    let checker = Checker::new(form, fold.root(), 2, true);
+    let form = fold.program.form();
+    assert_eq!(fold::Form::read(&form.bytes()), Some(form));
+    let checker = fold.checker();
     checker.verify(&numbers(&real), &outer).unwrap();
     let mut other = numbers(&real);
     other[0] += B128::ONE;

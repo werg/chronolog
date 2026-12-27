@@ -780,7 +780,7 @@ pub struct Part<'a> {
 
 /// The whole check of a proof whose shards are checked in folds of their own: `parts` in the order of the shards. Everything that a part takes for granted is made here, from the statement and the roots.
 pub fn whole(of: &System, boundary: &[Tuples<Num>; 2], parts: &[Part]) -> Result<(), Error> {
-    let about = of.record_about(&[], boundary, None);
+    let about = of.record_about(&[], boundary, of.known());
     // The last numbers of a part: its roots, and the ratio
     let own = parts.iter().map(|part| {
         let n = 2 * part.shards + 1;
