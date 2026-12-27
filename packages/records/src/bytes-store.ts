@@ -77,10 +77,6 @@ export interface BytesStore {
    * without reading values: what a warm open scans before reading only the values it needs.
    */
   keys?(prefix?: string): Promise<readonly string[]>
-  /** Optional multi-tab delta changelog cursor. */
-  latestChangeSeq?(): Promise<number>
-  /** `reset: true`: the changelog was pruned below `afterSeq`; rescan the whole store, then resume at `latestSeq`. */
-  readChangesSince?(afterSeq: number): Promise<{ readonly latestSeq: number; readonly changes: readonly BytesStoreChange[]; readonly reset?: boolean }>
   /** Stage a stream and atomically publish only after it completes; false leaves an existing store untouched. */
   putStreamIfEmpty?(entries: AsyncIterable<BytesStoreEntry>): Promise<boolean>
   /** Atomically initialize an empty store; false leaves an existing store untouched. */

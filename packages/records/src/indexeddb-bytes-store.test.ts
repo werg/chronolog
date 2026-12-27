@@ -22,7 +22,7 @@ class FakeKeyRange {
   static upperBound(u: Key, open = false) { return new FakeKeyRange(undefined, u, false, open) }
 }
 
-interface StoreData { rows: Map<Key, unknown>; autoIncrement: boolean; next: number }
+interface StoreData { rows: Map<Key, unknown> }
 interface DbData { version: number; stores: Map<string, StoreData> }
 const databases = new Map<string, DbData>()
 let lock: Promise<void> = Promise.resolve()
@@ -46,7 +46,7 @@ class FakeTransaction {
   #run(release: () => void): void {
     const snapshot = new Map(this.names.map(name => {
       const store = this.db.stores.get(name)!
-      return [name, { rows: new Map(store.rows), next: store.next }] as const
+      return [name, { rows: new Map(store.rows) }] as const
     }))
     while (this.#queue.length > 0 && !this.#aborted) this.#queue.shift()!()
     if (this.#aborted) {
@@ -79,16 +79,14 @@ class FakeObjectStore {
   put(value: unknown, key: Key) {
     return this.tx.request(() => {
       this.data.rows.set(key, structuredClone(value))
-      if (this.data.autoIncrement && typeof key === 'number') this.data.next = Math.max(this.data.next, key + 1)
       return key
     })
   }
-  add(value: unknown, key?: Key) {
+  add(value: unknown, key: Key) {
     return this.tx.request(() => {
-      const k = key ?? this.data.next++
-      if (this.data.rows.has(k)) throw new DOMException('exists', 'ConstraintError')
-      this.data.rows.set(k, structuredClone(value))
-      return k
+      if (this.data.rows.has(key)) throw new DOMException('exists', 'ConstraintError')
+      this.data.rows.set(key, structuredClone(value))
+      return key
     })
   }
   delete(target: Key | FakeKeyRange) {
@@ -101,22 +99,18 @@ class FakeObjectStore {
   getAllKeys(range?: FakeKeyRange | null) {
     return this.tx.request(() => [...this.data.rows.keys()].filter(key => (range ?? new FakeKeyRange()).includes(key)).sort(compare))
   }
-  openCursor(range?: FakeKeyRange | null, direction: 'next' | 'prev' = 'next') { return this.#cursor(range, direction) }
-  openKeyCursor(range?: FakeKeyRange | null, direction: 'next' | 'prev' = 'next') { return this.#cursor(range, direction) }
-  #cursor(range: FakeKeyRange | null | undefined, direction: 'next' | 'prev'): FakeRequest {
+  openCursor(range?: FakeKeyRange | null): FakeRequest {
     let current: Key | undefined
     const advance = (): unknown => {
       const keys = [...this.data.rows.keys()]
         .filter(key => (range ?? new FakeKeyRange()).includes(key))
-        .filter(key => current === undefined || (direction === 'next' ? compare(key, current) > 0 : compare(key, current) < 0))
-        .sort((a, b) => direction === 'next' ? compare(a, b) : compare(b, a))
+        .filter(key => current === undefined || compare(key, current) > 0)
+        .sort(compare)
       if (keys.length === 0) return null
       current = keys[0]!
-      const key = current
       return {
-        key, value: this.data.rows.get(key),
+        key: current, value: this.data.rows.get(current),
         continue: () => { this.tx.requeue(() => { request.result = advance(); request.onsuccess?.() }) },
-        delete: () => this.tx.request(() => { this.data.rows.delete(key) }),
       }
     }
     const request = this.tx.request(advance)
@@ -128,9 +122,7 @@ class FakeDatabase {
   onversionchange: (() => void) | null = null
   constructor(readonly data: DbData) {}
   get objectStoreNames() { return { contains: (name: string) => this.data.stores.has(name) } }
-  createObjectStore(name: string, options: { autoIncrement?: boolean } = {}) {
-    this.data.stores.set(name, { rows: new Map(), autoIncrement: options.autoIncrement === true, next: 1 })
-  }
+  createObjectStore(name: string) { this.data.stores.set(name, { rows: new Map() }) }
   transaction(names: string | readonly string[]) {
     const list = typeof names === 'string' ? [names] : [...names]
     for (const name of list) if (!this.data.stores.has(name)) throw new DOMException(name, 'NotFoundError')
@@ -164,15 +156,19 @@ const fakeIndexedDb = {
   },
 }
 
-const changelogRows = (name: string): number => databases.get('chronolog-data:' + name)!.stores.get('changelog')!.rows.size
+/** From here on storing anything under `at` fails; the rest of its transaction must go with it. */
+const failPutAt = (at: string, message: string) => {
+  const put = Object.getOwnPropertyDescriptor(FakeObjectStore.prototype, 'put')!.value as (this: FakeObjectStore, value: unknown, key: Key) => FakeRequest
+  return vi.spyOn(FakeObjectStore.prototype, 'put').mockImplementation(function (this: FakeObjectStore, value, key) {
+    return key === at ? this.tx.request(() => { throw new Error(message) }) : put.call(this, value, key)
+  })
+}
 
 describe('IndexedDbBytesStore', () => {
-  let now = 1_000_000
   beforeEach(() => {
     databases.clear()
     vi.stubGlobal('indexedDB', fakeIndexedDb)
     vi.stubGlobal('IDBKeyRange', FakeKeyRange)
-    vi.spyOn(Date, 'now').mockImplementation(() => now)
   })
   afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks() })
 
@@ -231,14 +227,13 @@ describe('IndexedDbBytesStore', () => {
       transactions.mockClear()
       expect(await a.get(key)).toEqual(bytes(1))
       expect(transactions).not.toHaveBeenCalled()
-      // Another handle (another tab) writes: the next lease sees the new change seq
+      // Another handle (another tab) writes: the next lease sees that bodies were written
       await b.putMany([{ key, value: bytes(2) }, { key: 'head', value: bytes(3) }])
       expect(await a.get(key)).toEqual(bytes(2))
-      const append = vi.spyOn(FakeObjectStore.prototype, 'add').mockImplementation(function (this: FakeObjectStore) {
-        return this.tx.request(() => { throw new Error('forced-abort') })
-      })
+      // The body is put by then, and goes with the rest
+      const failing = failPutAt('cas-generation', 'forced-abort')
       await expect(b.put(key, bytes(4))).rejects.toThrow('forced-abort')
-      append.mockRestore()
+      failing.mockRestore()
       expect(await a.get(key)).toEqual(bytes(2))
       await b.conditionalBatch({ key: 'head', expected: bytes(3) }, [{ key, value: bytes(5) }], { durability: 'strict' })
       expect(await a.get(key)).toEqual(bytes(5))
@@ -253,7 +248,7 @@ describe('IndexedDbBytesStore', () => {
     } finally { await a.close(); await b.close() }
   })
 
-  it('evicts the least recently read body and fences a cache-disabled writer after changelog pruning', async () => {
+  it('evicts the least recently read body and sees what a handle without a cache writes', async () => {
     vi.stubGlobal('navigator', { locks: fakeLocks() })
     // Room for two bodies of one byte under a 72-character key (1 + 144 + 64 bytes each), not three
     const reader = await IndexedDbBytesStore.open('eviction', { readCacheBytes: 2 * 209 })
@@ -263,12 +258,8 @@ describe('IndexedDbBytesStore', () => {
       await writer.putMany([a, b, c].map(key => ({ key, value: bytes(1) })))
       const reads = vi.spyOn(FakeObjectStore.prototype, 'get')
       for (const key of [a, b, a, c, a, b]) expect(await reader.get(key)).toEqual(bytes(1))
-      expect(reads.mock.calls.filter(([key]) => key !== 'floor')).toEqual([[a], [b], [c], [b]])
+      expect(reads.mock.calls.filter(([key]) => key !== 'cas-generation')).toEqual([[a], [b], [c], [b]])
       await writer.put(a, bytes(2))
-      await writer.readChangesSince(4)
-      expect(changelogRows('eviction')).toBe(0)
-      expect(await reader.get(a)).toEqual(bytes(2))
-      expect((await reader.readChangesSince(0)).reset).toBe(true)
       expect(await reader.get(a)).toEqual(bytes(2))
     } finally { await reader.close(); await writer.close() }
   })
@@ -315,19 +306,17 @@ describe('IndexedDbBytesStore', () => {
         ], { durability: 'strict' },
       )))
       expect(winners.filter(Boolean)).toHaveLength(1)
-      const winner = winners.indexOf(true), before = await a.entries(), seq = await a.latestChangeSeq()
+      const winner = winners.indexOf(true), before = await a.entries()
       expect(await b.get('old')).toBeNull()
       expect((await b.keys()).filter(key => key.startsWith('winner/'))).toEqual(['winner/' + winner])
       expect(await b.conditionalBatch({ key: 'revision', expected: null }, [{ key: 'wrong', value: bytes(3) }])).toBe(false)
-      expect(await b.latestChangeSeq()).toBe(seq)
-      const append = vi.spyOn(FakeObjectStore.prototype, 'add').mockImplementation(function (this: FakeObjectStore) {
-        return this.tx.request(() => { throw new Error('batch-change-failed') })
-      })
+      expect(await b.entries()).toEqual(before)
+      const failing = failPutAt('wrong', 'batch-change-failed')
       await expect(a.conditionalBatch({ key: 'revision', expected: bytes(winner) }, [
         { key: 'revision', value: bytes(9) }, { key: 'winner/' + winner, value: null }, { key: 'wrong', value: bytes(3) },
       ])).rejects.toThrow('batch-change-failed')
-      append.mockRestore()
-      expect(await b.entries()).toEqual(before); expect(await b.latestChangeSeq()).toBe(seq)
+      failing.mockRestore()
+      expect(await b.entries()).toEqual(before)
       await expect(a.conditionalBatch({ key: 'revision', expected: bytes(winner) }, [
         { key: 'same', value: null }, { key: 'same', value: bytes(4) },
       ])).rejects.toThrow('BYTES_STORE_DUPLICATE_KEY')
@@ -338,53 +327,19 @@ describe('IndexedDbBytesStore', () => {
     } finally { await a.close(); await b.close() }
   })
 
-  it('prunes entries every live tab acknowledged and keeps the latest seq', async () => {
-    const a = await IndexedDbBytesStore.open('acked'), b = await IndexedDbBytesStore.open('acked')
-    expect((await b.readChangesSince(0)).changes).toEqual([])
-    await a.putMany([{ key: 'k1', value: bytes(1) }, { key: 'k2', value: bytes(2) }, { key: 'k3', value: bytes(3) }])
-    const first = await a.readChangesSince(0)
-    expect(first).toMatchObject({ latestSeq: 3, reset: false })
-    expect(first.changes.map(change => change.key)).toEqual(['k1', 'k2', 'k3'])
-    await a.readChangesSince(3)
-    // b still acknowledges only seq 0, so nothing may be pruned yet.
-    expect(changelogRows('acked')).toBe(3)
-    const caughtUp = await b.readChangesSince(0)
-    expect(caughtUp.changes.map(change => change.seq)).toEqual([1, 2, 3])
-    await b.readChangesSince(3)
-    expect(changelogRows('acked')).toBe(0)
-    // A fully pruned changelog must not report seq 0 (which would replay as a reset).
-    expect(await a.latestChangeSeq()).toBe(3)
-    await a.put('k4', bytes(4))
-    expect(await b.readChangesSince(3)).toEqual({ latestSeq: 4, changes: [{ seq: 4, key: 'k4', deleted: false }], reset: false })
-    await a.close(); await b.close()
-  })
-
-  it('bounds retention and resets a reader whose cursor fell below the floor', async () => {
-    const a = await IndexedDbBytesStore.open('window', { changelogWindow: 2 })
-    const b = await IndexedDbBytesStore.open('window', { changelogWindow: 2 })
-    await b.readChangesSince(0)
-    for (let i = 1; i <= 5; i++) await a.put('k' + String(i), bytes(i))
-    await a.readChangesSince(0)
-    expect(changelogRows('window')).toBe(2)
-    expect(await b.readChangesSince(0)).toEqual({ latestSeq: 5, changes: [], reset: true })
-    expect(await b.readChangesSince(5)).toEqual({ latestSeq: 5, changes: [], reset: false })
-    await a.close(); await b.close()
-  })
-
-  it('releases a closed tab cursor and evicts a cursor past its TTL', async () => {
-    const a = await IndexedDbBytesStore.open('ttl', { cursorTtlMs: 1000 })
-    const closed = await IndexedDbBytesStore.open('ttl', { cursorTtlMs: 1000 })
-    const frozen = await IndexedDbBytesStore.open('ttl', { cursorTtlMs: 1000 })
-    await closed.readChangesSince(0); await frozen.readChangesSince(0)
-    await closed.close()
-    for (let i = 1; i <= 3; i++) await a.put('k' + String(i), bytes(i))
-    await a.readChangesSince(0); await a.readChangesSince(3)
-    expect(changelogRows('ttl')).toBe(3)
-    now += 1001
-    await a.readChangesSince(3)
-    expect(changelogRows('ttl')).toBe(0)
-    expect(await frozen.readChangesSince(0)).toMatchObject({ latestSeq: 3, reset: true })
-    await a.close(); await frozen.close()
+  it('stores a body with one request, however many come, and one more for the whole write', async () => {
+    const store = await IndexedDbBytesStore.open('nothing-beside')
+    const puts = vi.spyOn(FakeObjectStore.prototype, 'put'), adds = vi.spyOn(FakeObjectStore.prototype, 'add')
+    const body = (i: number) => ({ key: 'cas/pub/' + String(i).padStart(64, '0'), value: bytes(i) })
+    try {
+      await store.conditionalBatch(null, Array.from({ length: 1000 }, (_, i) => body(i)))
+      expect(puts.mock.calls.length + adds.mock.calls.length).toBe(1001)
+      puts.mockClear()
+      await store.putMany(Array.from({ length: 100 }, (_, i) => body(1000 + i)))
+      await store.put('head', bytes(1))
+      expect(puts.mock.calls.length + adds.mock.calls.length).toBe(102)
+      expect((await store.keys('cas/')).length).toBe(1100)
+    } finally { await store.close() }
   })
 
   it('preserves cached CAS bodies across non-CAS writes and serves them from getMany', async () => {
@@ -400,7 +355,7 @@ describe('IndexedDbBytesStore', () => {
       const reads = vi.spyOn(FakeObjectStore.prototype, 'get')
       expect(await store.get(key)).toEqual(bytes(42))
       expect(await store.getMany([key, 'ls/log1/f/os/fact1'])).toEqual([bytes(42), bytes(7)])
-      const tableKeys = reads.mock.calls.map(([k]) => k).filter(k => k !== 'floor')
+      const tableKeys = reads.mock.calls.map(([k]) => k).filter(k => k !== 'cas-generation')
       expect(tableKeys).toEqual(['ls/log1/f/os/fact1'])
     } finally { await store.close() }
   })
