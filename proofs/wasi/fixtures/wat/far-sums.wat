@@ -4,6 +4,8 @@
   (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_fdstat_set_flags" (func $flags (param i32 i32) (result i32)))
   (import "wasi_ext" "sock_pair" (func $pair (param i32 i32) (result i32)))
+  ;; Never called: a program that could start another runs in the form that stops, whose pipes hold 64 KiB
+  (import "wasi_ext" "fork" (func (param i32 i32) (result i32)))
   (memory (export "memory") 66 66)
   (data (i32.const 64) "dgram\nbytes\n")
   (func $ok (param i32) (if (local.get 0) (then (unreachable))))

@@ -41,7 +41,7 @@ import {
 import { watchedCalls } from './wasi-watch.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, POSIX_SPAWN_LIMITS, SHARED_MEMORY_PATH, WASI_PACKAGE_NAME_RE, WasiExt, type ExtScheduler } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGXCPU } from './process-signals.js'
-import { PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
+import { PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, RunTime, type ProcessEnd } from './process-schedule.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type LiveSlot, type QuantumObservations, type QuantumProgram, type QuantumWorkingSet, type RunMount } from './wasi-proc-v3-quantum.js'
 import type { ReplayStep } from './wasm-replay-checkpoint.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
@@ -216,6 +216,8 @@ const POSIX_HELD_MEMORY_BYTES = 1024 * 1024 * 1024
  * worker's, holds 3000 of the largest (those of functions with many locals), Firefox's and WebKit's over 8000.
  */
 const MAX_STACKED_UNITS = 1024, HOST_FRAME_UNITS = 8
+/** What a pipe takes from a process that cannot stop until it is read: the unpacked archive it writes before `tar` starts. */
+const UNSTOPPED_PIPE_BYTES = 64 * 1024 * 1024
 /** The processes of a job that have an instance at one time. */
 const MAX_LIVE_INSTANCES = 32
 /** A run's stdout or stderr past this refuses it (`wasi:output_too_large`). */
@@ -3542,7 +3544,7 @@ function* runJob(
     const turn: ProcessTurn = {
       stop: null, over: -1n, fork: null, inside: own.mod.stoppable === undefined ? 1 : 0,
       scheduler: {
-        schedule, stop,
+        schedule, stop, capacity: own.mod.stoppable === undefined ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY,
         time: shared.time,
         signalled: () => state.pending.length > 0,
         tables: () => [...procs.values()].map(p => p.state.table),

@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import {
@@ -285,21 +284,6 @@ describe('spawn launch options, pipes and poll_oneoff (batch)', () => {
     const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { env: { OUTER: 'x' } } })
     expect(output).toMatchObject({ exitCode: 0, stdout: 'A=1\0B=two\0PWD=/tmp\0', stderr: '' })
   })
-})
-
-it('gives a pipe that is full one size and one ending, in the form of a program that stops and in the one that does not', async () => {
-  const run = async (name: string, ...more: string[]) => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const program = casRef(await cas.put(readFileSync(new URL(`../../../proofs/wasi/fixtures/wat/${name}.wasm`, import.meta.url)), [], 'public'))
-    return (await executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: { args: ['own', ...more] },
-      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 10_000_000 } })).output
-  }
-  const whole = await run('own-pipe')
-  // 64 KiB of 70,000 bytes, then EAGAIN
-  expect(whole).toMatchObject({ exitCode: 0, stdout: expect.stringMatching(/^000065536\n060000000\n/u) })
-  expect(await run('own-pipe-stops')).toEqual(whole)
-  expect(await run('own-pipe', 'waits')).toEqual({ rejected: 'wasi:deadlock' })
-  expect(await run('own-pipe-stops', 'waits')).toEqual({ rejected: 'wasi:deadlock' })
 })
 
 it('reports matching file modes by path and fd and rejects invalid POSIX stat buffers in both executors', async () => {

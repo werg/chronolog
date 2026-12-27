@@ -766,12 +766,12 @@ export class ProcessSchedule {
 
   /**
    * How many of `bytes` the process may write now (`put`). 0: none, and with `wait` it waits for room; `EPIPE`: nobody can read
-   * them.
+   * them. `capacity`: what the pipe takes from a process that cannot be stopped where it waits.
    */
-  mayWrite(pid: number, pipe: number, bytes: number, wait: boolean): number | 'EPIPE' {
+  mayWrite(pid: number, pipe: number, bytes: number, wait: boolean, capacity = PROCESS_PIPE_CAPACITY): number | 'EPIPE' {
     const at = this.#pipes.get(pipe)
     if (at === undefined || at.read.size === 0) return 'EPIPE'
-    const room = Math.max(0, PROCESS_PIPE_CAPACITY - at.length), whole = Math.min(bytes, PROCESS_PIPE_ATOMIC)
+    const room = Math.max(0, capacity - at.length), whole = Math.min(bytes, PROCESS_PIPE_ATOMIC)
     if (room >= whole) return Math.min(room, bytes)
     if (wait) this.#block(pid, { kind: 'pipe', ends: [{ pipe, end: 'write' }], room: whole })
     return 0

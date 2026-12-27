@@ -429,7 +429,8 @@ and files with modes and times.
   A package that pins that build (`tool.builds`) needs no `static` one: it serves a first program and a resident step too.
   Of a program that cannot stop it is the plain form.
 - **Programs that cannot stop.** One that changes its table or has passive segments runs whole. (One that opens libraries stops like any other, except [in a constructor](WASI_DYNAMIC_LINKING.md#process-state).) `fork` answers
-  it `ENOSYS`. Where it waits, the others go on from inside its call; the child it starts runs after those that are ready. `waitpid` with `WNOHANG` lets the others go on first. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8
+  it `ENOSYS`. Where it waits, the others go on from inside its call; the child it starts runs after those that are ready,
+  and a pipe takes 64 MiB from it. `waitpid` with `WNOHANG` lets the others go on first. Such calls lie on one another in the host's stack, so at 1,024 units of depth (each process 8
   besides its frames) a start is `EAGAIN`. A run in which one waits or starts another is not provable.
 - <a id="signals-between-processes"></a>**Signals.** `proc_kill(pid, signal)` of a process of the run, 0 to 64: 0 only
   asks whether it is there; `ESRCH` for a PID that is none (one that ended and is not waited for is still there, and takes
