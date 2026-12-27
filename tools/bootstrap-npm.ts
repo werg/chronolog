@@ -1,5 +1,5 @@
 /**
- * One-time npm bootstrap helper for Chronolog's 12 publishable packages.
+ * One-time npm bootstrap helper for Chronolog's publishable packages.
  *
  * npm OIDC Trusted Publishing can only be attached after a package name exists on
  * npmjs.com. Run this script once from a logged-in `npm login` session (after

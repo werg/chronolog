@@ -2,7 +2,13 @@
 
 use std::path::Path;
 
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, content::CasNode, request, statement::Invocation};
+use chronolog_wasi_proof_core::{
+    cas::{blob_dag_hash, cas_ref},
+    content::CasNode,
+    host::Executable,
+    request,
+    statement::{Invocation, Outcome},
+};
 use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
 use chronolog_wasm_native::{
     bus::leftovers,
@@ -607,6 +613,46 @@ fn calls_at_the_greatest_depth() {
     println!("no proof: {none:?}");
     assert_eq!(none.len(), 1);
     assert!(none[0].1.contains('7'));
+}
+
+/// The first instance of a module is its first state, and the next one begins as that was before the run. What the first one's memory grew by isn't in it: the next one grows by itself, and has nothing there.
+#[test]
+fn a_program_started_again_grows_by_itself() {
+    let child = wat::parse_str(
+        r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32))) (memory (export "memory") 1)
+          (func (export "_start")
+            (drop (memory.grow (i32.const 1)))
+            (if (i32.load (i32.const 70000)) (then (call $exit (i32.const 9))))
+            (i32.store (i32.const 70000) (i32.const 3))
+            (call $exit (i32.load (i32.const 70000)))))"#,
+    )
+    .unwrap();
+    // Starts it twice, one after the other, and ends with what both ended with
+    let module = wat::parse_str(
+        r#"(module
+          (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+          (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (data (i32.const 64) "/pkg/other") (data (i32.const 80) "other")
+          (func $ends (result i32)
+            (if (call $spawn (i32.const 64) (i32.const 10) (i32.const 80) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 16)) (then (call $exit (i32.const 99))))
+            (if (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)) (then (call $exit (i32.const 98))))
+            (i32.load8_u (i32.const 33)))
+          (func (export "_start") (call $exit (i32.add (i32.shl (call $ends) (i32.const 2)) (call $ends)))))"#,
+    )
+    .unwrap();
+    let of = || {
+        let other = cas_ref(&blob_dag_hash(&child));
+        let (env, limits) = (vec![], Default::default());
+        let start = Executable { package: other.clone(), bin: "other".into(), module: child.clone(), env, limits };
+        Invocation { packages: vec![("other".into(), other)], executables: vec![start], ..asked() }
+    };
+    let theirs = exec::run(of(), &module).unwrap();
+    assert_eq!(theirs.result.outcome, Outcome::Exit(15));
+    let program = program(&module, &of());
+    let run = program.run(&request_of(&module, of()), MOST).unwrap();
+    assert_eq!(lower::output(&run.shown, 0), theirs.stated.names.run);
+    assert!(sound(&program, &run));
 }
 
 /// A module that the lowering refuses may be one that a run could start. The system is told that its lines aren't there, and a run that does start it has no proof.
