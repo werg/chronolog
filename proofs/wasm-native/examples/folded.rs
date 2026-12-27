@@ -10,8 +10,8 @@ use std::time::Instant;
 use asked::{case, system_case};
 use chronolog_wasm_native::{
     folded::{self, SetUp, What},
-    listed::List,
     machine::{Program, Run},
+    modules::Rooted,
     sizes::{Kind, class_for},
     stated,
 };
@@ -29,7 +29,7 @@ fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
-fn prove(what: What, program: &Program, run: Run, says: &[u8], list: Option<&List>) {
+fn prove(what: What, program: &Program, run: Run, says: &[u8], roots: &[Rooted]) {
     let rows: Vec<usize> = run.n_rows().iter().map(|(_, n)| *n).collect();
     let kind = match what {
         What::Run => Kind::Hidden,
@@ -40,10 +40,12 @@ fn prove(what: What, program: &Program, run: Run, says: &[u8], list: Option<&Lis
     let size = what.size_for(program, &run).unwrap_or_else(|| panic!("no size is large enough: {:?}", run.n_rows()));
     println!("{what:?}: {} steps, {:?}", run.steps, what.sizes()[size]);
     let with = timed("set up", || SetUp::new(what, size).unwrap());
-    let proof = timed("prove", || match list {
-        None => with.prove(program, run, says, rng()).unwrap(),
-        Some(list) => with.prove_process(program, run, says[..32].try_into().unwrap(), list, rng()).unwrap(),
+    let proof = timed("prove", || match what {
+        What::Process => with.prove_process(program, run, says.try_into().unwrap(), rng()).unwrap(),
+        _ => with.prove(program, run, says, rng()).unwrap(),
     });
+    let list = if what == What::Process { folded::list(size, roots).unwrap().known_by().to_vec() } else { vec![] };
+    let says = &[says, &list].concat();
     println!("  {} bytes", proof.proof.len());
     if let Some(dir) = std::env::var_os("SAVE") {
         let dir = std::path::Path::new(&dir).join(format!("{what:?} {size}"));
@@ -64,22 +66,24 @@ fn main() {
     for name in cases {
         if std::env::var_os("SYSTEM").is_some() || std::env::var_os("REQUESTS").is_some() {
             let (of, module) = system_case(&name);
-            assert!(stated::modules(&of).iter().all(|m| *m == module), "{name}: a run with several modules");
-            let program = folded::process(&module).unwrap();
-            let (run, name) = stated::run_process(&program, &module, of, 1 << 28).unwrap();
-            let root = timed("the module's root", || folded::rooted(&module, false).unwrap());
-            let list = folded::list(&[root]).unwrap();
-            prove(What::Process, &program, run, &[name, list.known_by()].concat(), Some(&list));
+            let others = stated::modules(&of);
+            let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
+            let modules = folded::modules(&module, &others);
+            println!("{name}: {} modules", modules.len());
+            let program = folded::process(&modules).unwrap();
+            let (run, name) = timed("run", || stated::run_process(&program, &module, of, 1 << 28).unwrap());
+            let roots = timed("the modules' roots", || modules.iter().map(|(m, exceptions)| folded::rooted(m, *exceptions).unwrap()).collect::<Vec<_>>());
+            prove(What::Process, &program, run, &name, &roots);
             continue;
         }
         let (module, of) = case(&name);
         let (program, secret) = stated::hide(&module, [7; 32]).unwrap();
         if std::env::var_os("TRANSLATE").is_some() {
             let (translates, run, known_by) = stated::run_translation(&module, &secret, 1 << 28).unwrap();
-            prove(What::Translation, &translates, run, &known_by, None);
+            prove(What::Translation, &translates, run, &known_by, &[]);
             continue;
         }
         let (run, name, known_by) = stated::run(&program, Some(&secret), &of, 1 << 28).unwrap();
-        prove(What::Run, &program, run, &[name, known_by.unwrap()].concat(), None);
+        prove(What::Run, &program, run, &[name, known_by.unwrap()].concat(), &[]);
     }
 }

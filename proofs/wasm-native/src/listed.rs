@@ -1,20 +1,17 @@
-//! A list of modules with the roots of their lines and first cells (`known`), and how a fold shows that the roots which it took for granted are on it, without a word about which.
+//! The list of a run's modules by the roots of their lines and first cells (`known`), and how a fold says which one it is of.
 //!
-//! Whoever checks such a fold has the digest of a list. He either made the list himself, from the modules, or has it from where he trusts it. It is never the proof that brings it: anybody can make a
-//! root of lines that no module has.
+//! Whoever checks such a fold makes the list himself, from the modules or from roots that he trusts. It is never the proof that brings it: anybody can make a root of lines that no module has. Each entry
+//! stands for one place of the run, and the circuit has the places in this order, so nobody can say that a module is somewhere else, there twice, or not there.
 
 use binius_verifier::config::B128;
 
 use crate::{
-    Error,
     known::Module,
     record::{self, Num},
     wide::Root,
 };
 
-/// The tree over the list has room for so many entries, as a power of two. It is the same for every list, so a circuit doesn't depend on how many there are.
-pub const LEVELS: usize = 12;
-/// Stands first in what an entry's digest is of, beside the numbers that `batch` has there.
+/// Stands first in every entry, beside the numbers that `batch` has there.
 const MODULE: u64 = 4;
 
 /// Where the lines of a module are made to run, which they depend on.
@@ -66,84 +63,23 @@ impl Entry {
             root: module.root(log_inverse_rate),
         }
     }
-    fn digest(&self) -> [B128; 2] {
-        let label = u128::from(self.form.label()).to_le_bytes();
-        cells(blake3::hash(&[&label[..], &self.root].concat()).into())
-    }
-}
-fn cells(of: [u8; 32]) -> [B128; 2] {
-    [0, 1].map(|i| B128::new(u128::from_le_bytes(of.as_chunks::<16>().0[i])))
 }
 
-/// Entries in some order, which the digest depends on.
-#[derive(Clone, Debug, Default)]
-pub struct List {
-    entries: Vec<Entry>,
-}
+/// The modules of a run by their places, from place 1 on. All that a proof says of them is the digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct List(pub Vec<Entry>);
 impl List {
-    pub fn new(entries: Vec<Entry>) -> Result<Self, Error> {
-        if entries.len() > 1 << LEVELS {
-            return Err("more modules than a list has room for".into());
-        }
-        Ok(Self { entries })
-    }
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
-    }
-    /// Where the entry with this root is.
-    pub fn find(&self, form: Form, root: &Root) -> Option<usize> {
-        self.entries.iter().position(|e| e.root == *root && e.form == form)
-    }
-    /// The leaves of the tree. Nobody knows what has the digest zero, which those have that are empty.
-    fn digests(&self) -> Vec<[B128; 2]> {
-        let mut all: Vec<_> = self.entries.iter().map(Entry::digest).collect();
-        all.resize(1 << LEVELS, [B128::new(0); 2]);
-        all
-    }
-    /// What stands for the list.
-    pub fn digest(&self) -> [B128; 2] {
-        record::path(&self.digests(), 0).1
-    }
-    /// The same as bytes.
+    /// What stands for the list, as bytes: BLAKE3 over all entries.
     pub fn known_by(&self) -> [u8; 32] {
-        let [a, b] = self.digest().map(|half| u128::from(half).to_le_bytes());
-        [a, b].concat().try_into().expect("32 bytes")
-    }
-
-    /// For modules of a run, by their places on the list, what a fold needs to show that they are there.
-    pub fn show(&self, places: &[usize]) -> Result<Vec<Shown>, Error> {
-        let digests = self.digests();
-        let one = |place: &usize| {
-            let entry = self.entries.get(*place).ok_or("a place that the list hasn't")?;
-            Ok(Shown {
-                entry: *entry,
-                place: *place,
-                others: record::path(&digests, *place).0,
-            })
-        };
-        places.iter().map(one).collect()
+        let entry = |e: &Entry| [&u128::from(e.form.label()).to_le_bytes()[..], &e.root].concat();
+        blake3::hash(&self.0.iter().flat_map(entry).collect::<Vec<_>>()).into()
     }
 }
 
-/// An entry and its way up to the digest.
-#[derive(Clone, Debug)]
-pub struct Shown {
-    pub entry: Entry,
-    pub place: usize,
-    pub others: Vec<[B128; 2]>,
-}
-
-/// That the list with this digest has an entry of this form: the root that it has, in cells which only the prover knows. Without one, the same steps over zeros.
-pub fn record(digest: &[Num; 2], form: Form, shown: Option<&Shown>) -> Result<[Num; 2], Error> {
-    let zeros = [B128::new(0); 2];
-    let none = vec![zeros; LEVELS];
-    let (root, place, others) = match shown {
-        None => (zeros, 0, &none),
-        Some(s) if s.others.len() == LEVELS => (cells(s.entry.root), s.place, &s.others),
-        Some(_) => return Err("a list of another size".into()),
-    };
-    let root = root.map(Num::said);
-    let own = record::hash_of(&[&[Num::from(form.label())][..], &root].concat());
-    record::one_of(digest, own, place, others);
-    Ok(root)
+/// The digest of the list with these roots, each in a cell and of the form that its place has: which place it is and which form are constants of the circuit.
+pub fn record(forms: impl Iterator<Item = Form>, roots: &[[Num; 2]]) -> [Num; 2] {
+    let all = forms.zip(roots).flat_map(|(form, root)| [Num::from(form.label()), root[0], root[1]]);
+    let all: Vec<_> = all.collect();
+    assert_eq!(all.len(), 3 * roots.len(), "a form for each place");
+    record::hash_of(&all)
 }

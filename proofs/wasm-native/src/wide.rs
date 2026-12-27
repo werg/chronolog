@@ -316,7 +316,12 @@ impl Shape {
         });
         let schedule = OracleSchedule::from_rounds([specs.collect::<Vec<_>>()]);
         // A row of the pad for each query
-        let layout = layout_rounds(&schedule, queries << LOG_LANES).remove(0);
+        let mut layout = layout_rounds(&schedule, queries << LOG_LANES).remove(0);
+        let pins = pins.into_iter().map(|of| Pins::new(of, log_inverse_rate));
+        let pins: Vec<_> = pins.map(|p| p.expect("columns for each root")).collect();
+        // One code opens all of them, so tables that are smaller than what is pinned have empty rows
+        let least = pins.iter().map(|p| p.size.log_rows).max().unwrap_or(0);
+        layout.log_len = layout.log_len.max(least + LOG_LANES);
         let log_rows = layout.log_len - LOG_LANES;
         let scheme = BinaryMerkleTreeScheme::<B128, Suite>::new();
         // The steps that upstream finds best for a mask beside its message are so for one codeword as well
@@ -327,12 +332,6 @@ impl Shape {
         let (like, _) = FRIParams::optimal_for_batch(&scheme, &[like], log_inverse_rate, queries);
         let code = ReedSolomonCode::new(log_rows, log_inverse_rate);
         let fri = FRIParams::new(code, 0, like.fold_arities().to_vec(), queries);
-        let pins = pins.into_iter().map(|of| Pins::new(of, log_inverse_rate));
-        let pins: Vec<_> = pins.map(|p| p.expect("columns for each root")).collect();
-        assert!(
-            pins.iter().all(|p| p.size.log_rows <= log_rows),
-            "more pinned columns than others"
-        );
         Self {
             lens,
             layout,

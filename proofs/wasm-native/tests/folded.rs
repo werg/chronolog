@@ -10,7 +10,7 @@ use chronolog_wasm_native::{
     machine::{Keep, Passes},
     record::{Num, record},
     stated,
-    listed::Beside,
+    listed::{self, Beside},
 };
 use rand::rng;
 
@@ -95,50 +95,88 @@ fn a_folded_run_holds_for_its_name_alone() {
     assert_eq!(again.proof.len(), len);
 }
 
-/// A command that works on files, by one proof that says its name and which modules it has.
+/// A command that works on files, and one that starts another program: by one proof that says the run's name and which modules it has.
 #[test]
 fn a_folded_run_with_the_system_holds_for_its_name_and_its_modules() {
-    let (of, module) = system_case("drive-mv-dir");
-    let program = folded::process(&module).unwrap();
-    let (run, name) = stated::run_process(&program, &module, of, 1 << 24).unwrap();
-    let root = folded::rooted(&module, false).unwrap();
-    let list = folded::list(&[root]).unwrap();
-    let size = What::Process.size_for(&program, &run).unwrap();
-    let with = SetUp::new(What::Process, size).unwrap();
-    let proof = with.prove_process(&program, &run, &name, &list, rng()).unwrap();
-    let holds = |name: &[u8; 32], roots: &[_], proof: &folded::Folded| {
-        let list = folded::list(roots).unwrap();
-        folded::verify(What::Process, &[*name, list.known_by()].concat(), proof).is_ok()
-    };
-    assert!(holds(&name, &[root], &proof));
-    eprintln!("size {size}, {} steps: {} bytes", run.steps, proof.proof.len());
-
-    // Another run, another list, and one with another module beside it: a proof says just which it was made for
-    let mut other = name;
-    other[31] ^= 1;
-    assert!(!holds(&other, &[root], &proof));
     let (_, theirs) = system_case("filter-count");
     let theirs = folded::rooted(&theirs, false).unwrap();
-    assert_ne!(theirs.root, root.root);
-    assert!(!holds(&name, &[theirs], &proof) && !holds(&name, &[], &proof) && !holds(&name, &[root, theirs], &proof));
-    // The same module as it is for proofs that aren't folded
-    let unfolded = stated::rooted(Beside::System, &module, false).unwrap();
-    assert!(!holds(&name, &[unfolded], &proof));
-    let mut sized = proof.clone();
-    for other in (0..=What::Process.sizes().len()).filter(|other| *other != size) {
-        sized.size = other as u8;
-        assert!(!holds(&name, &[root], &sized));
-    }
-    assert!(folded::verify(What::Run, &[name, list.known_by()].concat(), &proof).is_err());
+    for (case, n) in [("spawn-program", 2), ("drive-mv-dir", 1)] {
+        let (of, module) = system_case(case);
+        let others = stated::modules(&of);
+        let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
+        let modules = folded::modules(&module, &others);
+        assert_eq!(modules.len(), n);
+        let program = folded::process(&modules).unwrap();
+        let (run, name) = stated::run_process(&program, &module, of, 1 << 24).unwrap();
+        let roots: Vec<_> = modules.iter().map(|(m, exceptions)| folded::rooted(m, *exceptions).unwrap()).collect();
+        let size = What::Process.size_for(&program, &run).unwrap();
+        let with = SetUp::new(What::Process, size).unwrap();
+        let proof = with.prove_process(&program, &run, &name, rng()).unwrap();
+        let holds = |name: &[u8; 32], roots: &[_], proof: &folded::Folded| {
+            let says = |list: listed::List| [*name, list.known_by()].concat();
+            folded::list(proof.size.into(), roots).is_ok_and(|list| folded::verify(What::Process, &says(list), proof).is_ok())
+        };
+        assert!(holds(&name, &roots, &proof));
+        eprintln!("{case}: size {size}, {} steps: {} bytes", run.steps, proof.proof.len());
 
-    // Nobody gets a proof by a list that doesn't have the module, nor of another name
-    let without = folded::list(&[theirs]).unwrap();
-    assert!(with.prove_process(&program, &run, &name, &without, rng()).is_err());
-    assert!(with.prove_process(&program, &run, &other, &list, rng()).is_err());
-    // A longer list does as well, and the proof is for that one
-    let both = folded::list(&[theirs, root]).unwrap();
-    let proof = with.prove_process(&program, &run, &name, &both, rng()).unwrap();
-    assert!(holds(&name, &[theirs, root], &proof) && !holds(&name, &[root], &proof));
+        // Another run, and other modules: one less, one more, one twice, another one, and in another order
+        let mut other = name;
+        other[31] ^= 1;
+        assert!(!holds(&other, &roots, &proof));
+        let mut wrong = vec![roots[1..].to_vec(), [&roots[..], &[theirs]].concat(), [&roots[..], &roots[..1]].concat(), [&[theirs], &roots[1..]].concat()];
+        if n > 1 {
+            wrong.push(roots.iter().rev().copied().collect());
+        }
+        for (i, wrong) in wrong.iter().enumerate() {
+            assert!(!holds(&name, wrong, &proof), "{case} {i}");
+        }
+        // The same module as it is for proofs that aren't folded
+        let unfolded = stated::rooted(Beside::System, &module, false).unwrap();
+        assert!(!holds(&name, &[&[unfolded], &roots[1..]].concat(), &proof));
+        let mut sized = proof.clone();
+        for other in (0..=What::Process.sizes().len()).filter(|other| *other != size) {
+            sized.size = other as u8;
+            assert!(!holds(&name, &roots, &sized));
+        }
+        let list = folded::list(size, &roots).unwrap();
+        assert!(folded::verify(What::Run, &[name, list.known_by()].concat(), &proof).is_err());
+        assert!(with.prove_process(&program, &run, &other, rng()).is_err());
+    }
+}
+
+/// Which place a module has is for its size and the order to say, and a run is the same in all of them. Without a module that it needs it has no name, and no proof.
+#[test]
+fn a_run_is_the_same_wherever_its_modules_are() {
+    for case in ["spawn-program", "fuel-limits", "libraries-called"] {
+        let (of, module) = system_case(case);
+        let others = stated::modules(&of);
+        let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
+        let all = folded::modules(&module, &others);
+        assert!(all.len() > 1, "{case}");
+        let name = |program| stated::run_process(&program, &module, system_case(case).0, 1 << 26).map(|(run, name)| (run.steps, name));
+        let (_, own) = name(stated::process(&module, &others).unwrap()).unwrap();
+        assert_eq!(name(folded::process(&all).unwrap()).unwrap().1, own, "{case}");
+        let places: Vec<_> = all.iter().copied().map(Some).collect();
+        let turned: Vec<_> = places.iter().rev().copied().collect();
+        let apart: Vec<_> = places.iter().rev().flat_map(|one| [None, *one, None]).collect();
+        for places in [turned, apart] {
+            assert_eq!(name(stated::in_places(&places).unwrap()).unwrap().1, own, "{case}");
+        }
+        for left in 0..all.len() {
+            let mut places = places.clone();
+            places[left] = None;
+            assert!(name(stated::in_places(&places).unwrap()).is_err(), "{case} without {left}");
+        }
+    }
+}
+
+#[test]
+fn a_run_with_more_modules_than_places_is_refused_and_told_why() {
+    let modules: Vec<Vec<u8>> = (0..17u8).map(|n| [&b"\0asm\x01\0\0\0"[..], &[0, 2, 1, n]].concat()).collect();
+    let all: Vec<_> = modules.iter().map(|m| (&m[..], false)).collect();
+    let why = folded::process(&all).err().unwrap().to_string();
+    println!("{why}");
+    assert!(why.starts_with("too many modules for a folded proof") || why.contains("begin"), "{why}");
 }
 
 /// A run that doesn't keep its rows makes them again while it is proved. It is one that would have few enough to keep them, so it only takes the smallest circuit.

@@ -165,20 +165,34 @@ fn roots_are_taken_for_what_they_are_of() {
 #[test]
 fn a_folded_command_is_taken_for_its_modules_alone() {
     quiet();
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/drive-mv-dir-folded");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/spawn-program-folded");
     let [proof, run] = ["proof.bin", "run.bin"].map(|f| std::fs::read(dir.join(f)).unwrap());
-    let tool = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../system/fixtures/tool.wasm")).unwrap();
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let [tool, content] = ["../../system/fixtures/tool.wasm", "wat/content.wasm"].map(|f| std::fs::read(fixtures.join(f)).unwrap());
     let listed = |beside, module: &[u8]| Listed { beside, root: stated::rooted(beside, module, false).unwrap() };
-    let (own, other) = (listed(Beside::Folded, &tool), listed(Beside::Folded, &module("private-balance")));
+    let (own, started, other) = (listed(Beside::Folded, &tool), listed(Beside::Folded, &content), listed(Beside::Folded, &module("private-balance")));
     let by = |run: &[u8], roots: &[Listed]| takes(&proof, run, By::Roots(roots));
-    assert!(by(&run, &[own]));
-    assert_eq!(std::fs::read(dir.join("roots.bin")).unwrap(), wire::write_root(&own));
-    for wrong in [&[][..], &[other], &[own, other], &[own, own], &[listed(Beside::System, &tool)], &[Listed { beside: Beside::System, ..own }]] {
+    assert!(by(&run, &[own, started]));
+    assert_eq!(std::fs::read(dir.join("roots.bin")).unwrap(), [wire::write_root(&own), wire::write_root(&started)].concat());
+    let unfolded = |module: &[u8]| listed(Beside::System, module);
+    let relabelled = Listed { beside: Beside::System, ..started };
+    for wrong in [
+        &[][..],
+        &[own],
+        &[started],
+        &[started, own],
+        &[own, other],
+        &[own, started, other],
+        &[own, started, started],
+        &[own, started, other, other, other],
+        &[unfolded(&tool), unfolded(&content)],
+        &[own, relabelled],
+    ] {
         assert!(!by(&run, wrong), "{wrong:?}");
     }
     let mut changed = run.clone();
     changed[0] ^= 1;
-    assert!(!by(&changed, &[own]) && !takes(&proof, &run, By::Module(&tool)));
+    assert!(!by(&changed, &[own, started]) && !takes(&proof, &run, By::Module(&tool)));
 }
 
 #[test]

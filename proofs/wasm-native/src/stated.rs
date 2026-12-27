@@ -29,7 +29,7 @@ use crate::{
     listed::Beside,
     modules::{self, Checked, Modules, Outline, Parts, Rooted, Whose},
     sizes::{CLASSES, Sizes, class_for, of_class},
-    system::{MOST_PRODUCTS, Packed, Soundness, System, has_places, log_committed, time},
+    system::{MOST_PRODUCTS, Packed, Pair, Soundness, System, has_places, log_committed, time},
     wide::{Pinned, Root},
 };
 
@@ -699,31 +699,16 @@ pub(crate) struct Class {
     known: Known,
     class: usize,
     pub(crate) shards: usize,
-    /// The tables of the modules from place 1 on. They are others in each run, so the roots that `known` and `system` have for them, which are of empty places, stand for nothing.
-    pub(crate) modules: &'static [[usize; 2]],
     pub(crate) system: Arc<System>,
 }
-/// The proofs of a run's shards, and the system that they are by: with these roots, which are those of the run's modules.
-pub(crate) struct Proved {
-    pub(crate) system: System,
-    pub(crate) roots: Vec<Root>,
-    pub(crate) shards: Vec<Vec<u8>>,
-}
 impl Class {
-    pub(crate) fn new(
-        program: Program,
-        class: usize,
-        shards: usize,
-        modules: &'static [[usize; 2]],
-        log_inverse_rate: usize,
-    ) -> Result<Self, Error> {
-        let known = Known::by(Modules::within(&program, modules)?, log_inverse_rate)?;
+    pub(crate) fn new(program: Program, class: usize, shards: usize, log_inverse_rate: usize) -> Result<Self, Error> {
+        let known = Known::of(&program, log_inverse_rate)?;
         let system = setup(&known.checked, &Sizes::Class(class), shards, log_inverse_rate, false)?;
         Ok(Self {
             known,
             class,
             shards,
-            modules,
             system,
         })
     }
@@ -732,24 +717,59 @@ impl Class {
     }
 
     /// `program`: the one that this is a run of. Unlike the one that a verifier has it knows its own lines.
-    pub(crate) fn prove(&self, program: &Program, run: &Run, mut rng: impl CryptoRng) -> Result<Proved, Error> {
-        let own;
-        let known = if self.modules.is_empty() {
-            &self.known
-        } else {
-            own = Known::by(Modules::within(program, self.modules)?, self.known.log_inverse_rate)?;
-            &own
-        };
-        if known.checked.outline != *self.outline() {
-            return Err("a program of another kind".into());
-        }
+    pub(crate) fn prove(&self, program: &Program, run: &Run, mut rng: impl CryptoRng) -> Vec<Vec<u8>> {
         let sizes = of_class(self.outline().kind(), self.class, self.shards);
         let shards = run.split_into(program, self.shards, sizes, &mut rng);
-        let boundary = self.outline().boundary(&run.shown);
+        prove_shards(&self.system, &self.known, &self.outline().boundary(&run.shown), run, &shards, rng)
+    }
+}
+
+/// The same of runs with the system whose modules have a proof of their own ([`Pair`]): the shards are the same for all of them, whichever modules they know.
+pub(crate) struct Apart {
+    class: usize,
+    pub(crate) shards: usize,
+    /// The tables of the modules from place 1 on.
+    pub(crate) modules: &'static [[usize; 2]],
+    log_inverse_rate: usize,
+    pub(crate) outline: Outline,
+    /// Without roots, since these are others in each run.
+    pub(crate) pair: Pair,
+    /// Of the system, which is in place 0 of every run.
+    pub(crate) own: Root,
+}
+/// The proofs of a run, and the pair that they are by: with the roots of the run's modules.
+pub(crate) struct Proved {
+    pub(crate) pair: Pair,
+    pub(crate) roots: Vec<Root>,
+    pub(crate) proofs: Vec<Vec<u8>>,
+}
+impl Apart {
+    pub(crate) fn new(class: usize, shards: usize, modules: &'static [[usize; 2]], log_inverse_rate: usize) -> Result<Self, Error> {
+        let (outline, Modules(all)) = Modules::within(&in_places(&vec![None; modules.len()])?, modules)?;
+        let sizes = of_class(outline.kind(), class, shards);
+        if steps(&sizes, &[], shards) >= MOST_STEPS - START / TICK {
+            return Err("more steps than the time has room for".into());
+        }
+        let each = tables_of(&outline);
+        let arrays = (0..each.len()).flat_map(|n| [n; 2]).collect();
+        let pair = Pair::new(with_rows(&sizes, &[]), shards, (each.into_iter().flatten().collect(), arrays), log_inverse_rate)?;
+        Ok(Self { class, shards, modules, log_inverse_rate, outline, pair, own: all[0].root(log_inverse_rate) })
+    }
+
+    /// `program`: with its modules in the places of these tables.
+    pub(crate) fn prove(&self, program: &Program, run: &Run, mut rng: impl CryptoRng) -> Result<Proved, Error> {
+        let known = Known::by(Modules::within(program, self.modules)?, self.log_inverse_rate)?;
+        if known.checked.outline != self.outline {
+            return Err("a program of another kind".into());
+        }
+        let sizes = of_class(self.outline.kind(), self.class, self.shards);
+        let shards = run.split_into(program, self.shards, sizes, &mut rng);
         let roots = known.checked.roots.clone();
-        let system = (*self.system).clone().with_roots(roots.clone());
-        let shards = prove_shards(&system, known, &boundary, run, &shards, rng);
-        Ok(Proved { system, roots, shards })
+        let pair = self.pair.clone().with_roots(roots.clone());
+        let pinned: Vec<_> = known.modules.iter().map(|(m, hash)| pinned(m, *hash, self.log_inverse_rate)).collect();
+        let pinned: Vec<&Pinned<Packed>> = pinned.iter().map(|p| &**p).collect();
+        let proofs = pair.prove(&pinned, &self.outline.boundary(&run.shown), |shard| shards.columns(shard), || known.columns(run, 0), rng);
+        Ok(Proved { pair, roots, proofs })
     }
 }
 
@@ -1053,7 +1073,17 @@ pub fn own_roots() -> Result<String, Error> {
         let root: String = roots[0].iter().map(|b| format!("{b:02x}")).collect();
         Ok(format!("{name} {line} {frame} {lines} {cells} {root}\n"))
     };
-    all.into_iter().map(one).collect()
+    let empty = folded::TABLES.into_iter().map(|log_rows| {
+        let nothing = Parts { lines: vec![], cells: vec![], spans: vec![] };
+        let root: String = Rooted::within(nothing, log_rows, folded::INNER)?.root.iter().map(|b| format!("{b:02x}")).collect();
+        let [lines, cells] = log_rows;
+        Ok(format!("empty-{lines}-{cells} 0 0 {lines} {cells} {root}\n"))
+    });
+    all.into_iter().map(one).chain(empty).collect()
+}
+/// The root of a place of a folded run that has no module, in tables of this size.
+pub(crate) fn empty_root([lines, cells]: [usize; 2]) -> Rooted {
+    own_root(&format!("empty-{lines}-{cells}")).module
 }
 
 /// Whether this program has a run with this name.

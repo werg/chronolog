@@ -17,7 +17,7 @@ use crate::{
     drawn::{CHUNK_END, CHUNK_START, HASH_ROOT, IV},
     machine::blake3_rounds,
     record::{Cell, Num, Step, Tape},
-    system::{self, Packed, Shared, System},
+    system::{self, Packed, Pair, Shared, System},
     wide::{Pinned, Root},
 };
 
@@ -810,8 +810,8 @@ impl Part<'_> {
     }
 }
 /// The shard that each of some parts begins with, if the first one begins with shard 0.
-fn begins<'a>(parts: &'a [Part]) -> impl Iterator<Item = usize> + 'a {
-    parts.iter().scan(0usize, |at, part| {
+fn begins<'a>(parts: impl Iterator<Item = &'a Part<'a>>) -> impl Iterator<Item = usize> {
+    parts.scan(0usize, |at, part| {
         let first = *at;
         assert!(first.is_multiple_of(part.shards.next_power_of_two()));
         *at += part.shards;
@@ -831,7 +831,7 @@ pub fn join(in_common: &[B128], first: usize, parts: &[Part]) -> Result<(), Erro
         .map(|own| own[..own.len() - 1].iter().map(|x| Num::public(*x)).collect())
         .collect();
     let mut all = Num::from(B128::new(1));
-    for (i, (part, at)) in parts.iter().zip(begins(parts)).enumerate() {
+    for (i, (part, at)) in parts.iter().zip(begins(parts.iter())).enumerate() {
         let ratio = Num::said(own[i][own[i].len() - 1]);
         part.check(&common, place + Num::from(system::place(at)), &[&roots[i][..], &[ratio]].concat())?;
         all *= ratio;
@@ -841,34 +841,51 @@ pub fn join(in_common: &[B128], first: usize, parts: &[Part]) -> Result<(), Erro
 }
 
 /// The whole check of a proof whose shards are checked in folds of their own: `parts` in the order of the shards. Everything that a part takes for granted is made here, from the statement and the roots.
-/// `known`: the roots of the pinned columns, if they differ from proof to proof, so that the parts say them. `work`: what comes after the shards' proofs, if there are proofs.
-pub fn whole(
-    of: &System,
-    known: Option<&[[Num; 2]]>,
+/// `work`: what comes after the shards' proofs, if there are proofs.
+pub fn whole(of: &System, boundary: &[Tuples<Num>; 2], parts: &[Part], work: Option<&[u8]>) -> Result<(), Error> {
+    let about = of.record_about(&[], boundary, &of.known());
+    together(of, about, boundary, parts.iter().map(|part| (part, of.n_shared(), &[][..])), work)
+}
+
+/// The same of a run whose modules have a proof of their own ([`Pair`]). `parts`: of its shards. `modules`: of the one proof beside them, which comes last and says the roots of the modules.
+pub fn whole_run(
+    of: &Pair,
+    known: &[[Num; 2]],
     boundary: &[Tuples<Num>; 2],
     parts: &[Part],
+    modules: &Part,
     work: Option<&[u8]>,
 ) -> Result<(), Error> {
-    assert!(known.is_none_or(|known| known.len() == of.n_roots()));
-    let about = match known {
-        Some(known) => of.record_about(&[], boundary, known),
-        None => of.record_about(&[], boundary, &of.known()),
-    };
-    let own = parts.iter().map(|part| Ok(part.own()?.into_iter().map(Num::said).collect()));
+    assert_eq!(known.len(), of.modules.n_roots());
+    assert_eq!((parts.iter().map(|p| p.shards).sum(), modules.shards), (of.n_shards(), 1), "all shards, and one proof beside them");
+    let about = of.record_about(boundary, known);
+    let shards = parts.iter().map(|part| (part, of.shards.n_shared(), &[][..]));
+    together(&of.shards, about, boundary, shards.chain([(modules, of.modules.n_shared(), known)]), work)
+}
+
+/// `parts`: with each how many of the random numbers that all have in common it takes, and the roots of pinned columns that it says.
+fn together<'a>(
+    of: &System,
+    about: [Num; 2],
+    boundary: &[Tuples<Num>; 2],
+    parts: impl Iterator<Item = (&'a Part<'a>, usize, &'a [[Num; 2]])>,
+    work: Option<&[u8]>,
+) -> Result<(), Error> {
+    let parts: Vec<_> = parts.collect();
+    let own = parts.iter().map(|(part, ..)| Ok(part.own()?.into_iter().map(Num::said).collect()));
     let own = own.collect::<Result<Vec<Vec<Num>>, Error>>()?;
     let roots: Vec<[Num; 2]> = own
         .iter()
         .flat_map(|own| own[..own.len() - 1].as_chunks::<2>().0)
         .copied()
         .collect();
-    if parts.iter().any(|p| p.proof.is_some() != work.is_some()) {
+    if parts.iter().any(|(p, ..)| p.proof.is_some() != work.is_some()) {
         return Err("proofs without what comes after them".into());
     }
     let shared = of.record_shared(about, &roots, work)?;
-    let known = known.unwrap_or_default().as_flattened();
-    let common = [&about[..], &shared.by_roots, &shared.numbers, known].concat();
     let mut ratios = vec![];
-    for ((part, at), own) in parts.iter().zip(begins(parts)).zip(&own) {
+    for (((part, n, known), at), own) in parts.iter().zip(begins(parts.iter().map(|p| p.0))).zip(&own) {
+        let common = [&about[..], &shared.by_roots, &shared.numbers[..*n], known.as_flattened()].concat();
         part.check(&common, Num::from(system::place(at)), own)?;
         ratios.push(own[own.len() - 1]);
     }

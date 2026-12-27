@@ -102,13 +102,13 @@ fn folded_holds(proof: &Folded, run: [u8; 32], by: By) -> bool {
     })
 }
 
-/// A run with the system says which list its modules are on. The list is made here, of those that the caller names and trusts.
+/// A run with the system says the list of its modules by their places. The list is made here, of those that the caller names and trusts, with nothing in the places that are left.
 fn process_holds(proof: &Folded, run: [u8; 32], all: &[Listed]) -> bool {
     let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::Folded).map(|m| m.root).collect();
     if roots.is_empty() || roots.len() != all.len() {
         return false;
     }
-    folded::list(&roots).is_ok_and(|list| folded::verify(What::Process, &[run, list.known_by()].concat(), proof).is_ok())
+    folded::list(proof.size.into(), &roots).is_ok_and(|list| folded::verify(What::Process, &[run, list.known_by()].concat(), proof).is_ok())
 }
 
 /// Whether what a hidden program is known by was made of a real module, lowered by the rules, and of its hash. Without that a run could be of other code than of the module that its name has.

@@ -184,7 +184,7 @@ fn main() {
     }
 }
 
-/// A command that works on files: a run with the system, by one folded proof. A device makes the root of its module (`roots.bin`) itself.
+/// A command that starts another program: a run with the system, by one folded proof. A device makes the roots of its modules (`roots.bin`) itself.
 fn command(out: &Path) {
     let start = std::time::Instant::now();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
@@ -193,24 +193,28 @@ fn command(out: &Path) {
     let mut all = cases.as_array().expect("a list").iter();
     let input = &all.find(|c| c["name"] == COMMAND).expect("the case")["input"];
     let (asked, module) = request::read(&input.to_string(), &fixtures).expect("a request");
-    let program = folded::process(&module).expect("a program");
+    let others = stated::modules(&asked);
+    let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
+    let modules = folded::modules(&module, &others);
+    let program = folded::process(&modules).expect("a program");
     let (run, name) = stated::run_process(&program, &module, asked, MOST_STEPS).expect("a run");
-    let root = folded::rooted(&module, false).expect("a root");
     let size = What::Process.size_for(&program, &run).expect("a size that is large enough");
     let with = SetUp::new(What::Process, size).expect("a circuit that is in the list");
     let steps = run.steps;
-    let proof = with.prove_process(&program, run, &name, &folded::list(&[root]).expect("a list"), rng()).expect("a proof");
+    let proof = with.prove_process(&program, run, &name, rng()).expect("a proof");
     let bytes = wire::write_folded(What::Process, &proof);
-    let roots = [Listed { beside: Beside::Folded, root }];
+    let one = |(module, exceptions): &(&[u8], bool)| Listed { beside: Beside::Folded, root: folded::rooted(module, *exceptions).expect("a root") };
+    let roots: Vec<Listed> = modules.iter().map(one).collect();
+    let listed: Vec<u8> = roots.iter().flat_map(wire::write_root).collect();
     assert!(holds(&bytes, &name, By::Roots(&roots)));
     let dir = out.join(format!("{COMMAND}-folded"));
     std::fs::create_dir_all(&dir).expect("a directory");
-    for (file, bytes) in [("proof.bin", &bytes[..]), ("run.bin", &name), ("roots.bin", &wire::write_root(&roots[0]))] {
+    for (file, bytes) in [("proof.bin", &bytes[..]), ("run.bin", &name), ("roots.bin", &listed)] {
         std::fs::write(dir.join(file), bytes).expect("written");
     }
     println!("{COMMAND} folded: {steps} steps, {} bytes, {:?}", bytes.len(), start.elapsed());
 }
-const COMMAND: &str = "drive-mv-dir";
+const COMMAND: &str = "spawn-program";
 
 fn by(beside: Beside, module: &[u8]) -> [Listed; 1] {
     [Listed { beside, root: stated::rooted(beside, module, false).expect("a root") }]
