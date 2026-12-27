@@ -5081,7 +5081,9 @@
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
   "hidden": "974fb974f4638d6e331a90d641bf23d561796187668fc2400bfc5d48c09e4175",
-  "refused": "/dev/chronolog"
+  "output": {
+   "stdout": ""
+  }
  },
  {
   "name": "devices-listed",
@@ -20349,6 +20351,594 @@
      }
     ]
    }
+  }
+ },
+ {
+  "name": "device-asks",
+  "scenario": {
+   "module": "wat/device.wasm",
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "queriesLog": true,
+   "answers": [
+    {
+     "topic": "db",
+     "query": {
+      "query": "sql",
+      "arguments": {
+       "sql": "SELECT 1",
+       "params": []
+      }
+     },
+     "value": [
+      {
+       "one": 1
+      }
+     ]
+    },
+    {
+     "topic": "t",
+     "query": null,
+     "value": "é"
+    }
+   ],
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w:{\"call\":\"sql_query\",\"request\":{\"sql\":\"SELECT 1\"}}",
+    "o:",
+    "r:",
+    "r:",
+    "h:{\"call\":\"log_query\",\"topic\":\"t\"}\n",
+    "r:",
+    "w:{\"call\":\"sql_query\",\"request\":{\"sql\":\"SELECT 1\"}}\n",
+    "w:{\"call\":\"log_query\",\"topic\":\"t\"}",
+    "r:"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/device.wasm",
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w:{\"call\":\"sql_query\",\"request\":{\"sql\":\"SELECT 1\"}}",
+    "o:",
+    "r:",
+    "r:",
+    "h:{\"call\":\"log_query\",\"topic\":\"t\"}\n",
+    "r:",
+    "w:{\"call\":\"sql_query\",\"request\":{\"sql\":\"SELECT 1\"}}\n",
+    "w:{\"call\":\"log_query\",\"topic\":\"t\"}",
+    "r:"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": true,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-0f6567fa178f5c8d97ee83d638ea8f17cda2c76b97960f38f01acc7519479de9",
+     "bin": "device",
+     "module": "wat/device.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [
+    {
+     "key": "[\"db\",{\"arguments\":{\"params\":[],\"sql\":\"SELECT 1\"},\"query\":\"sql\"}]",
+     "answerJson": "{\"value\":[{\"one\":1}]}"
+    },
+    {
+     "key": "[\"t\",null]",
+     "answerJson": "{\"value\":\"é\"}"
+    }
+   ],
+   "users": []
+  },
+  "journal": "62a18632459469f0eeeff2dd2ea10e9b6d96a2985c55b7fec21159632e457e35",
+  "leaves": [
+   "d16732e09c867a893674ae832cf7259c42146abadeea45a01b53c666a1673b06",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "3ed674ec6befc0a63dfffc0b30bc5d294e307d0d8cadc5a929d90522a5176681",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "1d01bbf4ac6091efa821d9e8a6499350e2afa3182b0be9c5f702b74bf44ca7c4",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "9c5ea42cb4772246c7172f73dc86091e8ae04f68ba8c6579f2aa5c83a9a2b4c9",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "b10265bf62bc5f411893ba362c4772937d815e2c7b72b3da143b4c9ea43c3711",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "aadbab7799cb8c4e179397f3e44e86a8c07362bb1d4d9640a8505ace81fb5e16",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "ecf685334d2db8a4a0a73d9a207d0acb2331c9d6c5d286b9fcb0748f13e57d79",
+  "output": {
+   "stdout": "{\"value\":[{\"one\":1}]}\n{\"value\":\"é\"}\n{\"value\":\"é\"}\n"
+  }
+ },
+ {
+  "name": "device-in-pieces",
+  "scenario": {
+   "module": "wat/device.wasm",
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "queriesLog": true,
+   "answers": [
+    {
+     "topic": "db",
+     "query": {
+      "query": "sql",
+      "arguments": {
+       "sql": "SELECT 1",
+       "params": []
+      }
+     },
+     "value": [
+      {
+       "one": 1
+      }
+     ]
+    },
+    {
+     "topic": "t",
+     "query": null,
+     "value": "é"
+    }
+   ],
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w: \n{\"call\":\"sql_query\",",
+    "r:",
+    "w:\"request\":{\"sql\":\"SELECT 1\"}}\n",
+    "r:"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/device.wasm",
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w: \n{\"call\":\"sql_query\",",
+    "r:",
+    "w:\"request\":{\"sql\":\"SELECT 1\"}}\n",
+    "r:"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": true,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-0f6567fa178f5c8d97ee83d638ea8f17cda2c76b97960f38f01acc7519479de9",
+     "bin": "device",
+     "module": "wat/device.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [
+    {
+     "key": "[\"db\",{\"arguments\":{\"params\":[],\"sql\":\"SELECT 1\"},\"query\":\"sql\"}]",
+     "answerJson": "{\"value\":[{\"one\":1}]}"
+    }
+   ],
+   "users": []
+  },
+  "journal": "8e6e75c3f90b14772b00c4b75b9c35bfdd11b0351b11d29cba887d8ab7f9637c",
+  "leaves": [
+   "d16732e09c867a893674ae832cf7259c42146abadeea45a01b53c666a1673b06",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "7ebe688d81bf867b98214beaef7028c38d07b26b0fea4d61ed443f6e4a50564f",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "1d01bbf4ac6091efa821d9e8a6499350e2afa3182b0be9c5f702b74bf44ca7c4",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "efb017532a9c9442a7fd72e277ecfe560f02c8c8c83075ce9fd47d873162d17c",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "3594eaf6d6b4e0883acbc491f395ea1898e4bbde72d6c1574d9ef1d0f7db50fc",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "5b0164cc0ba37153713630efae94333d6f245db249c80f25ed477e35f4c5aa95",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "279d307f7311720a1115809b5e7f3167239d4ca1c68c3a5a1ac5b8c7c8fa3781",
+  "output": {
+   "stdout": "{\"value\":[{\"one\":1}]}\n"
+  }
+ },
+ {
+  "name": "device-refuses",
+  "scenario": {
+   "module": "wat/device.wasm",
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "queriesLog": true,
+   "answers": [
+    {
+     "topic": "db",
+     "query": {
+      "query": "sql",
+      "arguments": {
+       "sql": "SELECT 1",
+       "params": []
+      }
+     },
+     "value": [
+      {
+       "one": 1
+      }
+     ]
+    },
+    {
+     "topic": "t",
+     "query": null,
+     "value": "é"
+    }
+   ],
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w:{\"call\":\"sql_query\",\"request\":{\"sql\":\"SELECT 1\"}}\n{\"call\":\"log_query\",\"topic\":\"t\"}\n",
+    "r:",
+    "w:{\n",
+    "r:",
+    "w:{\"call\":\"nope\"}",
+    "r:",
+    "w:{\"call\":\"http\",\"request\":{\"url\":\"https://example.com\"}}",
+    "r:",
+    "w:{\"call\":\"sql_query\",\"topic\":\"other\",\"request\":{}}",
+    "r:",
+    "k:"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/device.wasm",
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w:{\"call\":\"sql_query\",\"request\":{\"sql\":\"SELECT 1\"}}\n{\"call\":\"log_query\",\"topic\":\"t\"}\n",
+    "r:",
+    "w:{\n",
+    "r:",
+    "w:{\"call\":\"nope\"}",
+    "r:",
+    "w:{\"call\":\"http\",\"request\":{\"url\":\"https://example.com\"}}",
+    "r:",
+    "w:{\"call\":\"sql_query\",\"topic\":\"other\",\"request\":{}}",
+    "r:",
+    "k:"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": true,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-0f6567fa178f5c8d97ee83d638ea8f17cda2c76b97960f38f01acc7519479de9",
+     "bin": "device",
+     "module": "wat/device.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "de677f26c718c8ad0323f7901792ff65aa4708178d39d979cb1cb43713a469bb",
+  "leaves": [
+   "d16732e09c867a893674ae832cf7259c42146abadeea45a01b53c666a1673b06",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "1bf5e11c249e208629bfee15fc8ce243845548eaf5a47cc534241f3340f7715b",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "1d01bbf4ac6091efa821d9e8a6499350e2afa3182b0be9c5f702b74bf44ca7c4",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "c75112ed77ec971f11acf747c8df8c02de6a5a1beed09b395eeee2a24a56c698",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "143e1c5d810531feb3444529ec08e429cb6fdbbd566d8606e833ffce20762727",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "5539fe76a42582de21d29d646d6697b34dea68db02709a15738542dd2df53f29",
+  "output": {
+   "stdout": "{\"error\":\"chronolog:invalid_request\"}\n{\"error\":\"chronolog:invalid_request\"}\n{\"error\":\"chronolog:unknown_call\"}\n{\"error\":\"chronolog:unavailable\"}\n{\"error\":\"db:invalid_topic\"}\n!08\n!08\n!08\n"
+  }
+ },
+ {
+  "name": "device-writes",
+  "scenario": {
+   "module": "wat/device.wasm",
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "queriesLog": true,
+   "answers": [
+    {
+     "topic": "db",
+     "query": {
+      "query": "sql",
+      "arguments": {
+       "sql": "SELECT 1",
+       "params": []
+      }
+     },
+     "value": [
+      {
+       "one": 1
+      }
+     ]
+    },
+    {
+     "topic": "t",
+     "query": null,
+     "value": "é"
+    }
+   ],
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w:{\"call\":\"topic_write\",\"topic\":\"t\",\"request\":{\"command\":\"go\",\"arguments\":{\"n\":1}}}",
+    "r:",
+    "w:{\"call\":\"topic_write\",\"topic\":\"u\",\"request\":{\"command\":\"go\",\"arguments\":{\"n\":1}}}",
+    "r:",
+    "w:{\"call\":\"log_query\",\"topic\":\"t\"}",
+    "r:"
+   ],
+   "writes": [
+    "t"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/device.wasm",
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w:{\"call\":\"topic_write\",\"topic\":\"t\",\"request\":{\"command\":\"go\",\"arguments\":{\"n\":1}}}",
+    "r:",
+    "w:{\"call\":\"topic_write\",\"topic\":\"u\",\"request\":{\"command\":\"go\",\"arguments\":{\"n\":1}}}",
+    "r:",
+    "w:{\"call\":\"log_query\",\"topic\":\"t\"}",
+    "r:"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": true,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-0f6567fa178f5c8d97ee83d638ea8f17cda2c76b97960f38f01acc7519479de9",
+     "bin": "device",
+     "module": "wat/device.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [
+    "t"
+   ],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "f5c94de9d6591368bd5b83858e4c5c5df92534be9b8dcb1700b7dde305532a32",
+  "leaves": [
+   "d16732e09c867a893674ae832cf7259c42146abadeea45a01b53c666a1673b06",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "0f369ca74eb36aeffad34ec5fd078f12dbff6f2e2a9cb4a146e7afd6975ff377",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "4b7724198ee63ac51821c5114c5ccedd7288356e98af1c8c195ed3f946af5c50",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "f428f5e9b9226d745df85739cba22842f658f4563deaa52fa1442194ddad217f",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "5074535f927bab62b158af8030650549358a31ebcc3f26565643a832f76305a5",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "6bb81706bcdd886d8a1bd313137da5e62bdb87d1fbce9ddcbde9fa4fdb532b76",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "feef5d9a046cb6723784ac7a06be3deacf7fe7c94054e8dcda87103c0a7d7325",
+  "output": {
+   "stdout": "{\"value\":null}\n{\"error\":\"chronolog:unauthorized\"}\n{\"error\":\"vm:read_after_write\"}\n",
+   "writes": {
+    "t": [
+     {
+      "command": "go",
+      "arguments": {
+       "n": 1
+      }
+     }
+    ]
+   }
+  }
+ },
+ {
+  "name": "device-without-log",
+  "scenario": {
+   "module": "wat/device.wasm",
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "queriesLog": false,
+   "answers": [
+    {
+     "topic": "db",
+     "query": {
+      "query": "sql",
+      "arguments": {
+       "sql": "SELECT 1",
+       "params": []
+      }
+     },
+     "value": [
+      {
+       "one": 1
+      }
+     ]
+    },
+    {
+     "topic": "t",
+     "query": null,
+     "value": "é"
+    }
+   ],
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w:{\"call\":\"sql_query\",\"request\":{\"sql\":\"SELECT 1\"}}",
+    "r:"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/device.wasm",
+   "args": [
+    "device",
+    "/dev/chronolog",
+    "w:{\"call\":\"sql_query\",\"request\":{\"sql\":\"SELECT 1\"}}",
+    "r:"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-0f6567fa178f5c8d97ee83d638ea8f17cda2c76b97960f38f01acc7519479de9",
+     "bin": "device",
+     "module": "wat/device.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "79023a5d46831bfa0bd444a8e069308213ef23660be28e32c82b4967503f2cdb",
+  "leaves": [
+   "d16732e09c867a893674ae832cf7259c42146abadeea45a01b53c666a1673b06",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "14c5b388449bc685cf15e0b643aa8ea80c0758f954f6020937fdbcdc7de912de",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "0382fe6a2384d443a8c3fecc50b51c5e9410814522655a202b4926093172a907",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "6305c957094973628da042bad7ecb1f86c8c594ffe6d2a2a0ee8dda022348bcd",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "94a7040b7ed12674704fdce19bcde496918b8b6de65a26251c6bb2b1f958d145",
+  "output": {
+   "stdout": "{\"error\":\"chronolog:unauthorized\"}\n"
   }
  }
 ]

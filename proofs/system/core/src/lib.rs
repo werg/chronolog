@@ -23,6 +23,7 @@ pub mod calls;
 pub mod cas;
 pub mod cbor;
 pub mod content;
+mod device;
 pub mod dylink;
 pub mod host;
 pub mod json;
