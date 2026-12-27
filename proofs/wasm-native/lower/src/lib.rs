@@ -452,42 +452,52 @@ impl Fun {
 
     /// What a call costs that moves `n` bytes, or none.
     fn call_fuel(&mut self, n: Option<V>) {
-        let Some(n) = n else { return self.pay(K(1)) };
+        let Some(n) = n else {
+            return self.pay(CALLS, K(1));
+        };
         let some = self.reg();
         self.i(I::Set(Cc::Ne, true, some, n, K(0)));
         let more = self.shift(Sh::ShrU, true, n, K(15));
         let fuel = self.alu(Alu::Add, true, R(some), more);
         let fuel = self.alu(Alu::Add, true, fuel, K(1));
-        self.pay(fuel);
+        self.pay(CALLS, fuel);
     }
 
     /// Fuel for bulk instructions depends on their length.
     fn bulk_fuel(&mut self, n: V) {
         let fuel = self.shift(Sh::ShrU, true, n, K(6));
-        self.pay(fuel);
+        self.pay(FUEL, fuel);
     }
-    fn pay(&mut self, fuel: V) {
-        let all = self.global(FUEL);
+    fn pay(&mut self, of: u32, fuel: V) {
+        let all = self.global(of);
         let all = self.alu(Alu::Add, true, all, fuel);
-        self.set_global(FUEL, all);
+        self.set_global(of, all);
     }
 }
 
 // Globals of the machine, before those of the module
 const PAGES: u32 = 0;
-/// Of bulk instructions and of calls of the system.
+/// Of bulk instructions, by their length.
 const FUEL: u32 = 1;
 const READ: u32 = 2;
 /// Bytes that were written to standard output and to the error output.
 const WRITTEN: u32 = 3;
 const CODE: u32 = 5;
+/// The fuel of calls of the system, which is no part of what the instructions took.
+const CALLS: u32 = 6;
 /// How the run ended, if it did not exit ([`Ended`]).
-const ENDED: u32 = 6;
-const FIRST_GLOBAL: u32 = 7;
+const ENDED: u32 = 7;
+const FIRST_GLOBAL: u32 = 8;
+const _: () = assert!(
+    GUEST_PAGES == GUEST_GLOBALS + PAGES
+        && GUEST_FUEL == GUEST_GLOBALS + FUEL
+        && GUEST_CALLS == GUEST_GLOBALS + CALLS
+);
 
-/// Keys of what a run shows. `SHOWN_FUEL`: of calls and bulk instructions, which comes to that of the lines. Bytes of output by eighths under `1 << 32` and `2 << 32`, and these.
+/// Keys of what a run shows. `SHOWN_FUEL`: of bulk instructions, which comes to that of the lines; `SHOWN_CALLS`: of calls of the system. Bytes of output by eighths under `1 << 32` and `2 << 32`, and these.
 pub const SHOWN_CODE: u64 = 3 << 32;
 pub const SHOWN_FUEL: u64 = 4 << 32;
+pub const SHOWN_CALLS: u64 = 7 << 32;
 pub const SHOWN_LENGTH: [u64; 2] = [5 << 32, 6 << 32];
 pub const SHOWN_OUTPUT: [u64; 2] = [1 << 32, 2 << 32];
 
@@ -514,7 +524,7 @@ fn exit(place: Place) -> Fun {
         f.end(End::Jump(look));
         f.at = done;
     }
-    for (key, g) in [(SHOWN_CODE, CODE), (SHOWN_FUEL, FUEL)] {
+    for (key, g) in [(SHOWN_CODE, CODE), (SHOWN_FUEL, FUEL), (SHOWN_CALLS, CALLS)] {
         let v = f.global(g);
         f.i(I::Show(K(key), v));
     }
@@ -2141,8 +2151,8 @@ pub fn lower(m: &CompiledModule) -> Result<Program, String> {
     })
 }
 
-/// Of `Space::Facts`: fuel, exit code, lengths of the outputs, pages of memory, how it ended, and where the program's lines end. Then what the verifier says, if the program isn't hidden: its module's hash.
-const FACTS: [u32; 6] = [FUEL, CODE, WRITTEN, WRITTEN + 1, PAGES, ENDED];
+/// Of `Space::Facts`: what the instructions took, exit code, lengths of the outputs, pages of memory, what calls took, how it ended, and where the program's lines end. Then what the verifier says, if the program isn't hidden: its module's hash.
+const FACTS: [u32; 7] = [FUEL, CODE, WRITTEN, WRITTEN + 1, PAGES, CALLS, ENDED];
 const FACT: u64 = 64;
 
 /// The hash of the program's module, as the verifier puts it among the facts; or that it is hidden.
@@ -2309,7 +2319,8 @@ pub fn unit(m: &CompiledModule, role: Role) -> Result<Unit, String> {
     }
 
     let pages = memory.initial_pages;
-    let mut globals = vec![pages as u64, 0, 0, 0, 0, 0, 0];
+    let mut globals = vec![0; FIRST_GLOBAL as usize];
+    globals[PAGES as usize] = pages as u64;
     let mut own = vec![];
     for g in &m.globals {
         own.push(constant(&g.init, &own)?);

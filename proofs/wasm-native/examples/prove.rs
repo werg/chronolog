@@ -34,17 +34,14 @@ fn main() {
             std::process::exit(1)
         }
     };
-    let calls = run
-        .shown
-        .values
-        .iter()
-        .find(|(k, _)| *k == lower::SHOWN_FUEL)
-        .map_or(0, |(_, v)| *v);
+    let more = [lower::SHOWN_FUEL, lower::SHOWN_CALLS];
+    let more = run.shown.values.iter().filter(|(k, _)| more.contains(k));
+    let more: u64 = more.map(|(_, v)| *v).sum();
     println!(
         "{} steps in {:?}, fuel {}",
         run.steps,
         start.elapsed(),
-        run.shown.fuel + calls
+        run.shown.fuel + more
     );
     for (o, name) in ["stdout", "stderr"].into_iter().enumerate() {
         println!(

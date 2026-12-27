@@ -10,6 +10,7 @@ use chronolog_run_axioms::{
     json::{parse, Json},
     run::SealedRun,
 };
+use chronolog_run_statement::Field;
 use chronolog_sealed_guest::state::{from_hex, hex, Hash, Reader};
 use chronolog_shown::{
     value::{self, Item, Value},
@@ -116,14 +117,11 @@ fn follows(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
     if !r.0.is_empty() {
         return Err(bad);
     }
-    let field = |name: &str| {
-        run.field(name)
-            .and_then(|b| parse(core::str::from_utf8(b).ok()?).ok())
-            .ok_or(of)
-    };
-    let (Json::Array(asked), said, Json::Str(history)) =
-        (field("args")?, field("stdout")?, field("module")?)
-    else {
+    let said = run
+        .field(Field::Stdout)
+        .and_then(|b| parse(core::str::from_utf8(b).ok()?).ok())
+        .ok_or(of)?;
+    let (Some(Json::Array(asked)), Some(history)) = (run.json(Field::Args), run.program()) else {
         return Err(of);
     };
     let rules = match &asked[..] {
@@ -148,12 +146,12 @@ fn follows(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err(of);
     }
     let hash = |of: &Json, name: &str| of.get(name).and_then(Json::as_str).and_then(from_hex);
-    let purpose = format!(
+    let place = format!(
         "[\"chronolog/private-state/v1\",\"{}\",{}]",
         hex(&log),
         text(topic)
     );
-    if hash(&rules, "purpose") != Some(sha(purpose.as_bytes())) {
+    if hash(&rules, "place") != Some(sha(place.as_bytes())) {
         return Err(of);
     }
     if ["program", "image", "code", "axioms"].iter().any(|name| {
@@ -169,9 +167,10 @@ fn follows(args: &[Vec<u8>], input: &[u8]) -> Result<Vec<u8>, &'static str> {
         .and_then(Json::as_int)
         .zip(hash(&said, "words"))
         .ok_or(of)?;
-    let kept = ["program", "image", "code", "axioms"]
+    // The history went by the first four. The laws are said as they are bound: nobody looked at them, and whoever reads this has to know that there are some
+    let kept = ["program", "image", "code", "axioms", "laws", "keeper"]
         .iter()
-        .filter_map(|name| Some((String::from(*name), rules.get(name)?.clone())))
+        .filter_map(|name| Some((String::from(*name), config.get(name)?.clone())))
         .collect();
     let string = |s: String| Json::Str(s);
     let out = vec![

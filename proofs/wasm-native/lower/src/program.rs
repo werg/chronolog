@@ -12,9 +12,10 @@ pub const GUEST_LINES: u32 = 1 << 20;
 pub const GUEST_GLOBALS: u32 = 1024;
 /// How many it can have.
 pub const GUEST_ROOM: u32 = 1 << 20;
-/// Its first two globals: pages of memory, and the fuel that lines don't have.
+/// Some of its first globals: pages of memory, the fuel of instructions that lines don't have, and that of calls of the system.
 pub const GUEST_PAGES: u32 = GUEST_GLOBALS;
 pub const GUEST_FUEL: u32 = GUEST_GLOBALS + 1;
+pub const GUEST_CALLS: u32 = GUEST_GLOBALS + 6;
 /// How a run ended that did not exit, and the line where that is written down: each has three, after those by which a program begins and exits. Rows of the machine lead there, so these places are the same for
 /// all programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

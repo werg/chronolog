@@ -192,7 +192,7 @@ fn dylink_side_module_validation_accepts_valid_and_rejects_malformed() {
 fn reference_executes_dylink_dlopen_dlsym_call_param_counts_dlclose_dlerror() {
     use chronolog_wasi_proof_core::cas::{cas_node_hash, cas_ref, hex};
     use chronolog_wasi_proof_core::reference::run;
-    use chronolog_wasi_proof_core::statement::Invocation;
+    use chronolog_wasi_proof_core::statement::{Invocation, Outcome};
     use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
 
     let side_bytes = build_valid_side_module();
@@ -383,17 +383,16 @@ fn reference_executes_dylink_dlopen_dlsym_call_param_counts_dlclose_dlerror() {
     inv.drive.nodes.insert(manifest_hash, CasNode { bytes: manifest_bytes, links: vec![page_hash] });
 
     let finished = run(inv, &main_wasm).expect("dynamic linking run must succeed");
-    let j = String::from_utf8(finished.journal).unwrap();
-    assert!(j.contains("\"outcome\":\"exit\""), "expected exit outcome: {j}");
-    assert!(j.contains("\"exitCode\":0"), "expected exitCode 0: {j}");
-    assert!(finished.reads.contains("/libcalc.so"), "VFS read of libcalc.so must be recorded: {}", finished.reads);
-    assert!(finished.reads.contains("/missing.so"), "VFS read of missing.so must be recorded: {}", finished.reads);
+    assert_eq!(finished.result.outcome, Outcome::Exit(0));
+    let reads = finished.reads();
+    assert!(reads.contains("/libcalc.so"), "VFS read of libcalc.so must be recorded: {reads}");
+    assert!(reads.contains("/missing.so"), "VFS read of missing.so must be recorded: {reads}");
     let _ = hex(&page_hash);
 }
 
 /// `posix-v1/libraries.wasm` with `library` as its `/mnt/lib.so`. The runtime has no witness of such runs, so they are no shared cases.
 #[cfg(feature = "reference")]
-fn loads(library: &str) -> Result<String, String> {
+fn loads(library: &str) -> Result<chronolog_wasi_proof_core::statement::Outcome, String> {
     use chronolog_wasi_proof_core::cas::{cas_node_hash, cas_ref, hex};
     use chronolog_wasi_proof_core::statement::Invocation;
     use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
@@ -419,14 +418,15 @@ fn loads(library: &str) -> Result<String, String> {
     inv.drive.entries.insert("/lib.so".into(), Some(entry));
     inv.drive.nodes.insert(page_hash, CasNode { bytes: page, links: vec![] });
     inv.drive.nodes.insert(manifest_hash, CasNode { bytes: manifest, links: vec![page_hash] });
-    chronolog_wasi_proof_core::reference::run(inv, &fixture("libraries")).map(|run| String::from_utf8(run.journal).unwrap())
+    chronolog_wasi_proof_core::reference::run(inv, &fixture("libraries")).map(|run| run.result.outcome)
 }
 
 #[cfg(feature = "reference")]
 #[test]
 fn a_library_that_starts_a_process_while_it_is_loaded_is_not_proved() {
+    use chronolog_wasi_proof_core::statement::Outcome;
     let refused = loads("library-forks").unwrap_err();
     assert!(refused.contains("fork of a program that cannot stop"), "{refused}");
-    assert!(loads("library-adds").unwrap().contains("\"exitCode\":0"));
-    assert!(loads("library-traps").unwrap().contains("\"outcome\":\"trapped\""));
+    assert_eq!(loads("library-adds").unwrap(), Outcome::Exit(0));
+    assert_eq!(loads("library-traps").unwrap(), Outcome::Trapped);
 }

@@ -1,6 +1,6 @@
 //! SP1 Hypercube `v6.10.0` RV64IM recursive proof aggregator & quantum-chain guest (`#![no_std] + alloc`).
 //!
-//! Supports three witness modes under one pinned verifying key (`WASI_SP1_AGGREGATOR_VK`):
+//! Supports two witness modes under one pinned verifying key (`WASI_SP1_AGGREGATOR_VK`):
 //! 1. **`CHBA` — N-to-1 Batch Aggregation (`chronolog-wasi-process-batch/v1`)**:
 //!    Verifies `N` (`1..=64`) child SP1 compressed proofs via `VERIFY_SP1_PROOF` (`0x1B`), chains
 //!    their Poseidon2 deferred-proof digest into `COMMIT_DEFERRED_PROOFS` (`0x1A`), and commits
@@ -9,10 +9,8 @@
 //!    Verifies `N` (`1..=64`) sequential `chronolog-wasi-quantum-step/v1` proofs via
 //!    `VERIFY_SP1_PROOF`, enforces exact `module`, `maxMemoryBytes`, `stepIndex`,
 //!    `prevRamRoot == prev.nextRamRoot`, and `prevCheckpointRoot == prev.nextCheckpointRoot`
-//!    continuity inside the zkVM, sums `totalFuelUsed`, and commits one constant-size chain journal.
-//! 3. **`CHQS` — Single Quantum Step Transition (`chronolog-wasi-quantum-step/v1`)**:
-//!    Computes deterministic Merkle state transition (`nextRamRoot`, `nextCheckpointRoot`) from
-//!    `(prevRamRoot, prevCheckpointRoot, stepIndex, inputBytes)` and commits canonical JSON.
+//!    continuity inside the zkVM, sums `totalFuelUsed`, and commits one chain journal. It names the
+//!    input of every step and the one `maxStepFuel` of all: a state follows only from both.
 
 #![no_std]
 #![no_main]
@@ -40,7 +38,6 @@ const FD_PUBLIC_VALUES: u64 = 13;
 
 const BATCH_WITNESS_MAGIC: &[u8; 4] = b"CHBA";
 const CHAIN_WITNESS_MAGIC: &[u8; 4] = b"CHCH";
-const QUANTUM_STEP_MAGIC: &[u8; 4] = b"CHQS";
 const MAX_BATCH_RUNS: usize = 64;
 
 global_asm!(
@@ -279,6 +276,7 @@ fn run_chain(input: &[u8]) -> ! {
     let mut deferred_digest = [0u32; 8];
     let mut module: Vec<u8> = Vec::new();
     let mut max_memory_bytes = 0u64;
+    let mut max_step_fuel = 0u64;
     let mut from_step = 0u64;
     let mut start_ram: Vec<u8> = Vec::new();
     let mut end_ram: Vec<u8> = Vec::new();
@@ -286,6 +284,7 @@ fn run_chain(input: &[u8]) -> ! {
     let mut end_ckpt: Vec<u8> = Vec::new();
     let mut total_fuel = 0u64;
     let mut step_vks: Vec<[u8; 32]> = Vec::with_capacity(count);
+    let mut inputs: Vec<Vec<u8>> = Vec::with_capacity(count);
     let mut step_shas: Vec<[u8; 32]> = Vec::with_capacity(count);
 
     for i in 0..count {
@@ -315,19 +314,24 @@ fn run_chain(input: &[u8]) -> ! {
         let next_ckpt = find_json_str(jbytes, b"nextCheckpointRoot").unwrap_or_else(|| syscall_halt(22));
         let fuel = find_json_u64(jbytes, b"fuelUsed").unwrap_or_else(|| syscall_halt(23));
 
-        if prev_ram.len() != 64 || next_ram.len() != 64 || prev_ckpt.len() != 64 || next_ckpt.len() != 64 {
+        let slice = find_json_u64(jbytes, b"maxStepFuel").unwrap_or_else(|| syscall_halt(27));
+        let input_digest = find_json_str(jbytes, b"inputDigest").unwrap_or_else(|| syscall_halt(28));
+
+        if input_digest.len() != 64 || prev_ram.len() != 64 || next_ram.len() != 64 || prev_ckpt.len() != 64 || next_ckpt.len() != 64 {
             syscall_halt(24);
         }
 
         if i == 0 {
             module = m.to_vec();
             max_memory_bytes = mem;
+            max_step_fuel = slice;
             from_step = step_idx;
             start_ram = prev_ram.to_vec();
             start_ckpt = prev_ckpt.to_vec();
         } else {
             if m != module.as_slice()
                 || mem != max_memory_bytes
+                || slice != max_step_fuel
                 || step_idx != from_step + i as u64
                 || prev_ram != end_ram.as_slice()
                 || prev_ckpt != end_ckpt.as_slice()
@@ -342,20 +346,30 @@ fn run_chain(input: &[u8]) -> ! {
         let pv_sha: [u8; 32] = Sha256::digest(jbytes).into();
         verify_and_chain(&mut deferred_digest, &vk_bytes, &pv_sha);
         step_vks.push(vk_bytes);
+        inputs.push(input_digest.to_vec());
         step_shas.push(pv_sha);
     }
 
     let to_step = from_step + (count as u64) - 1;
     // Canonical alphabetical JSON matching `stableJson`:
-    let mut journal = Vec::with_capacity(512 + count * 140);
+    let mut journal = Vec::with_capacity(560 + count * 210);
     journal.extend_from_slice(b"{\"endCheckpointRoot\":\"");
     journal.extend_from_slice(&end_ckpt);
     journal.extend_from_slice(b"\",\"endRamRoot\":\"");
     journal.extend_from_slice(&end_ram);
     journal.extend_from_slice(b"\",\"format\":\"chronolog-wasi-process-chain/v1\",\"fromStep\":");
     push_u64(&mut journal, from_step);
-    journal.extend_from_slice(b",\"maxMemoryBytes\":");
+    journal.extend_from_slice(b",\"inputDigests\":[");
+    for (i, digest) in inputs.iter().enumerate() {
+        if i > 0 { journal.push(b','); }
+        journal.push(b'"');
+        journal.extend_from_slice(digest);
+        journal.push(b'"');
+    }
+    journal.extend_from_slice(b"],\"maxMemoryBytes\":");
     push_u64(&mut journal, max_memory_bytes);
+    journal.extend_from_slice(b",\"maxStepFuel\":");
+    push_u64(&mut journal, max_step_fuel);
     journal.extend_from_slice(b",\"module\":\"");
     journal.extend_from_slice(&module);
     journal.extend_from_slice(b"\",\"startCheckpointRoot\":\"");
@@ -387,85 +401,6 @@ fn run_chain(input: &[u8]) -> ! {
     commit_and_halt(&journal, deferred_digest)
 }
 
-/// Witness layout for `CHQS` (single deterministic quantum-step commitment):
-/// - `b"CHQS"` (4)
-/// - `module_len: u32 LE` + `module` UTF-8 bytes (`cas:sha256-...`)
-/// - `max_memory_bytes: u64 LE`
-/// - `step_index: u64 LE`
-/// - `fuel_used: u64 LE`
-/// - `prev_ram_root: [u8; 32]`
-/// - `prev_ckpt_root: [u8; 32]`
-/// - `input_len: u32 LE` + `input_bytes`
-fn run_quantum_step(input: &[u8]) -> ! {
-    let mut pos = 4usize;
-    if pos + 4 > input.len() { syscall_halt(30); }
-    let mod_len = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
-    pos += 4;
-    if pos + mod_len + 92 > input.len() { syscall_halt(31); }
-    let module = &input[pos..pos + mod_len];
-    pos += mod_len;
-    let max_mem = u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap());
-    pos += 8;
-    let step_idx = u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap());
-    pos += 8;
-    let fuel_used = u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap());
-    pos += 8;
-    let prev_ram: [u8; 32] = input[pos..pos + 32].try_into().unwrap();
-    pos += 32;
-    let prev_ckpt: [u8; 32] = input[pos..pos + 32].try_into().unwrap();
-    pos += 32;
-    let in_len = u32::from_le_bytes(input[pos..pos + 4].try_into().unwrap()) as usize;
-    pos += 4;
-    if pos + in_len > input.len() { syscall_halt(32); }
-    let in_bytes = &input[pos..pos + in_len];
-
-    let input_digest: [u8; 32] = Sha256::digest(in_bytes).into();
-    let mut h_ram = Sha256::new();
-    h_ram.update(b"chronolog-wasi-quantum-ram/v1:");
-    h_ram.update(prev_ram);
-    h_ram.update(step_idx.to_le_bytes());
-    h_ram.update(input_digest);
-    let next_ram: [u8; 32] = h_ram.finalize().into();
-
-    let mut h_ckpt = Sha256::new();
-    h_ckpt.update(b"chronolog-wasi-quantum-ckpt/v1:");
-    h_ckpt.update(prev_ckpt);
-    h_ckpt.update(next_ram);
-    h_ckpt.update(fuel_used.to_le_bytes());
-    let next_ckpt: [u8; 32] = h_ckpt.finalize().into();
-
-    let mut h_out = Sha256::new();
-    h_out.update(b"chronolog-wasi-quantum-out/v1:");
-    h_out.update(next_ram);
-    h_out.update(next_ckpt);
-    let outputs_digest: [u8; 32] = h_out.finalize().into();
-
-    let mut journal = Vec::with_capacity(640);
-    journal.extend_from_slice(b"{\"format\":\"chronolog-wasi-quantum-step/v1\",\"fuelUsed\":");
-    push_u64(&mut journal, fuel_used);
-    journal.extend_from_slice(b",\"inputDigest\":\"");
-    push_hex(&mut journal, &input_digest);
-    journal.extend_from_slice(b"\",\"maxMemoryBytes\":");
-    push_u64(&mut journal, max_mem);
-    journal.extend_from_slice(b",\"module\":\"");
-    journal.extend_from_slice(module);
-    journal.extend_from_slice(b"\",\"nextCheckpointRoot\":\"");
-    push_hex(&mut journal, &next_ckpt);
-    journal.extend_from_slice(b"\",\"nextRamRoot\":\"");
-    push_hex(&mut journal, &next_ram);
-    journal.extend_from_slice(b"\",\"outputsDigest\":\"");
-    push_hex(&mut journal, &outputs_digest);
-    journal.extend_from_slice(b"\",\"prevCheckpointRoot\":\"");
-    push_hex(&mut journal, &prev_ckpt);
-    journal.extend_from_slice(b"\",\"prevRamRoot\":\"");
-    push_hex(&mut journal, &prev_ram);
-    journal.extend_from_slice(b"\",\"stepIndex\":");
-    push_u64(&mut journal, step_idx);
-    journal.push(b'}');
-
-    commit_and_halt(&journal, [0u32; 8])
-}
-
 #[no_mangle]
 pub extern "C" fn rust_main() -> ! {
     let input = read_input_bytes();
@@ -475,7 +410,6 @@ pub extern "C" fn rust_main() -> ! {
     match &input[..4] {
         m if m == BATCH_WITNESS_MAGIC => run_batch(&input),
         m if m == CHAIN_WITNESS_MAGIC => run_chain(&input),
-        m if m == QUANTUM_STEP_MAGIC => run_quantum_step(&input),
         _ => syscall_halt(2),
     }
 }

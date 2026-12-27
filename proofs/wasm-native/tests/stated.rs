@@ -2,11 +2,8 @@
 
 use std::path::Path;
 
-use chronolog_run_statement::{self as statement, Digest, End, Field, PROCESS_RULES, outcome};
-use chronolog_wasi_proof_core::{
-    cas::blob_dag_hash,
-    statement::{Invocation, RULES_VERSION},
-};
+use chronolog_run_statement::{self as statement, Digest};
+use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     lower,
@@ -17,125 +14,62 @@ use chronolog_wasm_native::{
 };
 use rand::rng;
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
-fn hex(v: &Value) -> [u8; 32] {
-    let s = v.as_str().unwrap();
-    std::array::from_fn(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
-}
-fn base64(s: &str) -> Vec<u8> {
-    let of = |c: u8| {
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-            .iter()
-            .position(|x| *x == c)
-            .unwrap() as u32
-    };
-    let s = s.trim_end_matches('=').as_bytes();
-    s.chunks(4)
-        .flat_map(|c| {
-            (c.iter()
-                .enumerate()
-                .fold(0, |n, (i, c)| n | of(*c) << (18 - 6 * i))
-                .to_be_bytes())[1..c.len()]
-                .to_vec()
-        })
-        .collect()
-}
 /// A case of the other provers' tests: its module, and what it is asked.
 fn case(name: &str) -> (Vec<u8>, Question) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
     let cases: Value =
         serde_json::from_slice(&std::fs::read(fixtures.join("cases.json")).unwrap()).unwrap();
-    let v = &cases
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == name)
-        .unwrap()["input"];
-    let module = std::fs::read(fixtures.join(v["module"].as_str().unwrap())).unwrap();
-    let text = |v: &Value| v.as_str().unwrap().to_string();
-    let args = v["args"].as_array().unwrap();
+    let mut cases = cases.as_array().unwrap().iter();
+    let input = &cases.find(|c| c["name"] == name).unwrap()["input"];
+    let (asked, module) = request::read(&input.to_string(), &fixtures).unwrap();
+    let all = asked.env_list();
+    let variables: Vec<_> = all.iter().filter_map(|v| v.split_once('=')).collect();
+    let time = asked.time_ms as u64;
     let of = Question {
-        salt: hex(&v["saltHex"]),
-        args: args.iter().map(|a| text(a).into_bytes()).collect(),
-        input: base64(v["stdinBase64"].as_str().unwrap()),
-        environment: statement::environment(
-            v["timeMs"].as_u64().unwrap(),
-            v["intentId"].as_str().unwrap(),
-            v["cwd"].as_str().unwrap(),
-            &[("LANG", "C")],
-        )
-        .unwrap(),
+        salt: asked.salt,
+        args: asked.args.into_iter().map(String::into_bytes).collect(),
+        input: asked.stdin,
+        environment: statement::environment(time, &asked.intent_id, &asked.cwd, &variables)
+            .unwrap(),
         place: b"a log, a topic".to_vec(),
-        max_fuel: v["maxFuel"].as_u64().unwrap(),
-        max_memory: v["maxMemoryBytes"].as_u64().unwrap(),
+        max_fuel: asked.max_fuel,
+        max_memory: asked.max_memory_bytes,
     };
     (module, of)
 }
-fn hash(parts: &[&[u8]]) -> Digest {
-    let mut h = Sha256::new();
-    parts.iter().for_each(|p| h.update(p));
-    h.finalize().into()
-}
-/// The run's name by what the reference interpreter does, and the fuel that it took.
+/// The name that the older provers give the run, and the fuel that it took. The question has the environment as bytes, of which this reads the parts.
 fn by_reference(module: &[u8], of: &Question) -> (Digest, u64) {
-    let done = exec::run(
-        Invocation {
-            args: of
-                .args
-                .iter()
-                .map(|a| String::from_utf8(a.clone()).unwrap())
-                .collect(),
-            cwd: "/".into(),
-            stdin: of.input.clone(),
-            max_fuel: of.max_fuel,
-            max_memory_bytes: of.max_memory,
-            ..Default::default()
-        },
-        module,
-    )
-    .unwrap();
-    let output: Value = serde_json::from_str(&done.output).unwrap();
-    let journal: Value = serde_json::from_slice(&done.journal).unwrap();
-    let fuel = journal["fuel"]["used"].as_u64().unwrap();
-    let args = statement::args(of.args.iter().map(|a| &a[..])).unwrap();
-    let limits = statement::limits(of.max_fuel, of.max_memory);
-    let end = match output["rejected"].as_str() {
-        None => End::Exit,
-        Some("wasi:fuel_exhausted") => End::FuelExhausted,
-        other => panic!("{other:?}"),
+    let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+    let (time, rest) = of.environment.split_at(8);
+    let mut rest = rest.split(|b| *b == 0).map(text);
+    let (intent_id, cwd) = (rest.next().unwrap(), rest.next().unwrap());
+    let variables = rest.filter(|v| !v.is_empty());
+    let asked = Invocation {
+        args: of.args.iter().map(|a| text(a)).collect(),
+        env: variables
+            .map(|v| {
+                v.split_once('=')
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .unwrap()
+            })
+            .collect(),
+        cwd,
+        intent_id,
+        time_ms: i64::from_le_bytes(time.try_into().unwrap()),
+        stdin: of.input.clone(),
+        salt: of.salt,
+        place: of.place.clone(),
+        max_fuel: of.max_fuel,
+        max_memory_bytes: of.max_memory,
+        ..Default::default()
     };
-    let code = output["exitCode"].as_i64().unwrap_or(0) as i32;
-    let leaves = statement::leaves(hash, &of.salt, |f| match f {
-        Field::Program => blob_dag_hash(module).to_vec().leak(),
-        Field::Rules => PROCESS_RULES.as_bytes(),
-        Field::Args => args.clone().leak(),
-        Field::Input => &of.input,
-        Field::Environment => &of.environment,
-        Field::Limits => limits.to_vec().leak(),
-        Field::Place => &of.place,
-        Field::Outcome => outcome(end, code, 0).to_vec().leak(),
-        Field::Stdout => output["stdout"]
-            .as_str()
-            .unwrap_or("")
-            .as_bytes()
-            .to_vec()
-            .leak(),
-        Field::Stderr => output["stderr"]
-            .as_str()
-            .unwrap_or("")
-            .as_bytes()
-            .to_vec()
-            .leak(),
-        Field::Fuel => fuel.to_le_bytes().to_vec().leak(),
-        Field::Grants | Field::Effects | Field::Reads | Field::State | Field::Given => &[],
-    });
-    (statement::names(hash, &leaves).run, fuel)
+    let done = exec::run(asked, module).unwrap();
+    (done.stated.names.run, done.result.fuel_used)
 }
 
 #[test]
 fn a_run_has_the_name_that_the_reference_gives_it_and_a_proof() {
-    assert!(PROCESS_RULES.ends_with(RULES_VERSION));
     let (module, of) = case("private-balance");
     let program = stated::program(&module).unwrap();
     let (run, ..) = stated::run(&program, None, &of, 1 << 24).unwrap();
@@ -241,6 +175,7 @@ fn names_agree_at_the_limits() {
     assert_eq!(mine(&bad).unwrap(), by_reference(&module, &bad).0);
     // No arguments and no input at all
     let none = Question {
+        environment: of.environment.clone(),
         max_fuel: of.max_fuel,
         max_memory: of.max_memory,
         ..Default::default()

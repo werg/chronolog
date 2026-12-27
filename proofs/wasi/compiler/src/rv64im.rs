@@ -181,18 +181,18 @@ fn enc_r(opcode: u32, rd: u32, funct3: u32, rs1: u32, rs2: u32, funct7: u32) -> 
 }
 #[inline]
 fn enc_i(opcode: u32, rd: u32, funct3: u32, rs1: u32, imm: i32) -> u32 {
-    debug_assert!((-2048..=2047).contains(&imm), "I-type imm out of range: {imm}");
+    assert!((-2048..=2047).contains(&imm), "I-type imm out of range: {imm}");
     (((imm as u32) & 0xfff) << 20) | (rs1 << 15) | (funct3 << 12) | (rd << 7) | opcode
 }
 #[inline]
 fn enc_s(opcode: u32, funct3: u32, rs1: u32, rs2: u32, imm: i32) -> u32 {
-    debug_assert!((-2048..=2047).contains(&imm), "S-type imm out of range: {imm}");
+    assert!((-2048..=2047).contains(&imm), "S-type imm out of range: {imm}");
     let u = (imm as u32) & 0xfff;
     ((u >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) | ((u & 0x1f) << 7) | opcode
 }
 #[inline]
 fn enc_b(opcode: u32, funct3: u32, rs1: u32, rs2: u32, imm: i32) -> u32 {
-    debug_assert!((-4096..=4094).contains(&imm) && (imm & 1) == 0, "B-type imm out of range: {imm}");
+    assert!((-4096..=4094).contains(&imm) && (imm & 1) == 0, "B-type imm out of range: {imm}");
     let u = imm as u32;
     let b12 = (u >> 12) & 1;
     let b11 = (u >> 11) & 1;
@@ -206,7 +206,7 @@ fn enc_u(opcode: u32, rd: u32, imm20: u32) -> u32 {
 }
 #[inline]
 fn enc_j(opcode: u32, rd: u32, imm: i32) -> u32 {
-    debug_assert!((-1_048_576..=1_048_574).contains(&imm) && (imm & 1) == 0, "J-type imm out of range: {imm}");
+    assert!((-1_048_576..=1_048_574).contains(&imm) && (imm & 1) == 0, "J-type imm out of range: {imm}");
     let u = imm as u32;
     let b20 = (u >> 20) & 1;
     let b10_1 = (u >> 1) & 0x3ff;
@@ -250,11 +250,12 @@ impl Asm {
         }
     }
 
+    /// Whether nothing reads `slot` any more. The operation at `cur_pc` may still be reading it, also where it is the last to.
     #[inline]
     fn is_dead_now(&self, slot: Slot) -> bool {
         self.dead_after_pc
             .get(slot as usize)
-            .is_some_and(|&pc| self.cur_pc >= pc)
+            .is_some_and(|&pc| self.cur_pc > pc)
     }
 
     /// Free cache registers holding single-BB temporaries whose last read was at or before `pc`.
@@ -623,6 +624,26 @@ impl Asm {
         self.raw_store_slot_u64(rs, slot);
     }
 
+    /// Copy `count` whole slots from where `src` points to where `dst` does. `dst` is as before afterwards, `src`, `T0` and `T1` aren't.
+    fn copy_slots(&mut self, dst: u32, src: u32, count: u32) {
+        // As far as an immediate reaches from one address
+        const STRETCH: u32 = 64;
+        for i in 0..count {
+            if i > 0 && i % STRETCH == 0 {
+                self.addi(src, src, STRETCH as i32 * SLOT_BYTES);
+                self.addi(dst, dst, STRETCH as i32 * SLOT_BYTES);
+            }
+            let off = (i % STRETCH) as i32 * SLOT_BYTES;
+            self.ld(T0, src, off);
+            self.ld(T1, src, off + 8);
+            self.sd(T0, dst, off);
+            self.sd(T1, dst, off + 8);
+        }
+        for _ in 0..count.saturating_sub(1) / STRETCH {
+            self.addi(dst, dst, -(STRETCH as i32) * SLOT_BYTES);
+        }
+    }
+
     fn copy_slot_16(&mut self, dst: Slot, src: Slot) {
         if dst == src {
             return;
@@ -926,6 +947,8 @@ fn emit_function(
     direct_call_patches: &mut Vec<(usize, usize)>,
     br_table_offsets: &mut Vec<u32>,
 ) {
+    // A function may pass a vector on that it got from a call, with no operation that says so (`select`)
+    let gives_v128 = |type_idx: u32| module.types[type_idx as usize].results.contains(&ValType::V128);
     let has_v128 = func.local_types.contains(&ValType::V128)
         || module.types[func.type_idx as usize].params.contains(&ValType::V128)
         || func.ops.iter().any(|op| {
@@ -949,6 +972,8 @@ fn emit_function(
                 Op::GlobalGet { idx, .. } | Op::GlobalSet { idx, .. } => {
                     module.globals.get(idx as usize).is_some_and(|g| g.ty == ValType::V128)
                 }
+                Op::CallDirect { func: target, .. } if target >= num_imports => gives_v128(module.funcs[(target - num_imports) as usize].type_idx),
+                Op::CallIndirect { type_idx, .. } => gives_v128(type_idx),
                 _ => false,
             }
         });
@@ -1137,6 +1162,8 @@ fn emit_function(
         })
         .collect();
     a.cur_pc = 0;
+    // Which register is freed follows from the function alone, wherever in the module it stands
+    a.cache_tick = 0;
 
     let caller_frame_bytes = (func.frame_slots as i64) * i64::from(SLOT_BYTES);
 
@@ -1651,18 +1678,13 @@ fn emit_function(
                 a.ld(T5, S10, 16); // ret_dst_ptr
                 if count > 0 {
                     // Copy `count` return slots (16 B each) to caller's `ret_dst_ptr`.
+                    a.bne(T5, ZERO, 8); // root frame has ret_dst_ptr == 0
                     let skip_copy = a.words.len();
-                    a.beq(T5, ZERO, 0); // root frame has ret_dst_ptr == 0
+                    a.emit(0); // over the copies, which may be more than a branch reaches
                     a.slot_addr(T3, src_base);
-                    for i in 0..count {
-                        let off = (i as i32) * SLOT_BYTES;
-                        a.ld(T0, T3, off);
-                        a.ld(T1, T3, off + 8);
-                        a.sd(T0, T5, off);
-                        a.sd(T1, T5, off + 8);
-                    }
+                    a.copy_slots(T5, T3, count);
                     let after = a.pc_off();
-                    a.words[skip_copy] = enc_b(OP_BRANCH, 0, T5, ZERO, (after - (skip_copy as u32 * 4)) as i32);
+                    a.words[skip_copy] = enc_j(OP_JAL, ZERO, (after - (skip_copy as u32 * 4)) as i32);
                 }
                 a.addi(S11, T4, 0);
                 a.add(T6, S6, T6);
@@ -2040,13 +2062,7 @@ fn emit_defined_call_target_in_t6(
     // 2. Copy `argc` argument slots (16 B each) to `callee_base`.
     if argc > 0 {
         a.slot_addr(T4, arg_base);
-        for i in 0..argc {
-            let off = (i as i32) * SLOT_BYTES;
-            a.ld(T0, T4, off);
-            a.ld(T1, T4, off + 8);
-            a.sd(T0, T3, off);
-            a.sd(T1, T3, off + 8);
-        }
+        a.copy_slots(T3, T4, argc);
     }
     // 3. Push explicit call-frame record onto `s10`:
     //    [0]: return_pc_off, [8]: saved_s11, [16]: ret_dst_ptr, [24]: retc

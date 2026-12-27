@@ -15,6 +15,7 @@ name = "bound-code"
 path = "src/bin/bound-code.rs"
 
 [dependencies]
+chronolog-run-statement = { path = "../run-statement" }
 chronolog-sealed-guest = { path = "../sealed-guest" }
 chronolog-shown = { path = "../shown" }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"], optional = true }

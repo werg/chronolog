@@ -11,8 +11,8 @@ use chronolog_wasm_native::{
     system::System,
 };
 
-/// Output, exit code and fuel by the reference, if the run ended well.
-fn reference(wasm: &[u8], args: &[&str], stdin: &[u8]) -> (String, u64) {
+/// Output with the exit code, all fuel, and that of the instructions, by the reference, if the run ended well.
+fn reference(wasm: &[u8], args: &[&str], stdin: &[u8]) -> (String, u64, u64) {
     let inv = Invocation {
         args: args.iter().map(|a| a.to_string()).collect(),
         cwd: "/".into(),
@@ -23,21 +23,11 @@ fn reference(wasm: &[u8], args: &[&str], stdin: &[u8]) -> (String, u64) {
         ..Default::default()
     };
     let done = exec::run(inv, wasm).unwrap();
-    let journal = String::from_utf8(done.journal).unwrap();
-    let used = journal
-        .split("\"used\":")
-        .nth(1)
-        .unwrap()
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap();
-    (done.output, used)
+    (done.output(), done.result.fuel_used, done.result.wasm_ops)
 }
 
 fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
-    let (output, fuel) = reference(wasm, args, stdin);
+    let (output, fuel, instructions) = reference(wasm, args, stdin);
     let program =
         lower::lower(&compile_module(wasm, 1 << 26, false, TargetArch::PortableIr).unwrap())
             .unwrap();
@@ -61,11 +51,6 @@ fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
         output.contains(&format!("\"exitCode\":{}", value(lower::SHOWN_CODE))),
         "{output}"
     );
-    println!(
-        "fuel: {} of lines, {} of calls and bulk instructions, {fuel} by the reference",
-        run.shown.fuel,
-        value(lower::SHOWN_FUEL)
-    );
     let used: Vec<_> = chips()
         .into_iter()
         .zip(&run.logs)
@@ -75,7 +60,11 @@ fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
     for ((c, _), t) in used.iter().zip(&columns) {
         c.check(t).unwrap_or_else(|e| panic!("{e}"));
     }
-    assert_eq!(run.shown.fuel + value(lower::SHOWN_FUEL), fuel);
+    let took = run.shown.fuel + value(lower::SHOWN_FUEL);
+    assert_eq!(
+        (took, took + value(lower::SHOWN_CALLS)),
+        (instructions, fuel)
+    );
     if prove {
         let (system, boundary) = (System::new(used, 1, false, 1), program.boundary(&run.shown));
         let proof = system.prove(&[], &boundary, |_| columns.clone(), rng());

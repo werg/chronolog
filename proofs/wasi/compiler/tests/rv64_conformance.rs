@@ -10,10 +10,11 @@
 //!   `memory` + `resume_pc_off` with zero replay),
 //! - Exact RV64IM cycle counts on `notes.wasm`, `tool.wasm`, and `rules-corpus.json`.
 
-use chronolog_wasi_proof_core::host::{Executable, Instance, Limits, Process, Shared, Spawner, Stop, Turn, UserAnswer, SIGXCPU};
+use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
-use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
-use chronolog_wasi_proof_core::vfs::{CasNode, VfsEntry};
+use chronolog_wasi_proof_core::cas::hex;
+use chronolog_wasi_proof_core::request;
+use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity, Outcome};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, setup, End};
 use chronolog_wasm_compiler::ir::{ConstExpr, ValType};
 use chronolog_wasm_compiler::rv64im::{
@@ -144,13 +145,14 @@ impl Rv64Instance {
             }
         }
         let mut inst = Self {
-            wasm_stack: vec![0u8; stack_bytes(&module.funcs) as usize],
+            // Junk, not zeros: in a guest nobody writes what a program hasn't, and there a prover chooses what stands in it
+            wasm_stack: vec![0xa5u8; stack_bytes(&module.funcs) as usize],
             module,
             image,
             cfg,
             ctx_mem: [0u8; 128],
             host_stack: vec![0u8; HOST_STACK_SIZE],
-            fp_stack: vec![0u8; FP_STACK_SIZE],
+            fp_stack: vec![0xa5u8; FP_STACK_SIZE],
             linear_mem,
             globals,
             tables,
@@ -1186,7 +1188,7 @@ impl Rv64Job {
 fn run_rv64(inv: Invocation, module: &[u8], cfg: Rv64Config) -> Result<(chronolog_wasi_proof_core::Finished, u64, u64), String> {
     let id = ModuleIdentity { module: chronolog_wasi_proof_core::cas::blob_dag_hash(module) };
     let max_memory = inv.program_memory();
-    let (header, mut sh, launch, stdin) = setup(inv);
+    let (header, mut sh, launch, stdin) = setup(inv)?;
     let ctx = Rc::new(Rv64Ctx::new(cfg));
     let compiled = match compile_module(module, max_memory, false, TargetArch::Rv64Im) {
         Ok(c) => Rc::new(c),
@@ -1211,154 +1213,6 @@ fn run_rv64(inv: Invocation, module: &[u8], cfg: Rv64Config) -> Result<(chronolo
 
 // --- Fixture decoding helpers ---
 
-fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            _ => return Err(format!("invalid base64 byte {c}")),
-        } as u32;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Ok(out)
-}
-
-fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) { return Err("odd hex".into()); }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|e| e.to_string())).collect()
-}
-
-fn module_bytes(name: &str, base: &Path) -> Result<Vec<u8>, String> {
-    match name.strip_prefix("base64:") {
-        Some(b) => base64_decode(b),
-        None => std::fs::read(base.join(name)).map_err(|e| format!("{name}: {e}")),
-    }
-}
-
-fn string_map(v: &serde_json::Value) -> Vec<(String, String)> {
-    v.as_object()
-        .map(|m| m.iter().map(|(k, val)| (k.clone(), val.as_str().map(str::to_string).unwrap_or_else(|| val.to_string()))).collect())
-        .unwrap_or_default()
-}
-
-fn opt_int(v: &serde_json::Value, key: &str) -> Result<Option<i64>, String> {
-    match &v[key] {
-        serde_json::Value::Null => Ok(None),
-        n => n.as_i64().map(Some).ok_or_else(|| format!("drive entry {key}")),
-    }
-}
-
-fn opt_str(v: &serde_json::Value, key: &str) -> Result<Option<String>, String> {
-    match &v[key] {
-        serde_json::Value::Null => Ok(None),
-        s => s.as_str().map(|s| Some(s.to_string())).ok_or_else(|| format!("drive entry {key}")),
-    }
-}
-
-fn user_answer(v: &serde_json::Value) -> Result<UserAnswer, String> {
-    let one = |u: &serde_json::Value| -> Result<(String, i64), String> {
-        Ok((u["user"].as_str().ok_or("user.user")?.to_string(), u["uid"].as_i64().ok_or("user.uid")?))
-    };
-    Ok(match v {
-        serde_json::Value::Null => UserAnswer::None,
-        serde_json::Value::Array(items) => UserAnswer::All(items.iter().map(one).collect::<Result<_, _>>()?),
-        u => { let (name, uid) = one(u)?; UserAnswer::One(name, uid) }
-    })
-}
-
-fn limits(v: &serde_json::Value) -> Result<Limits, String> {
-    if v.is_null() { return Ok(Limits::default()); }
-    let field = |k: &str| -> Result<Option<u64>, String> {
-        match &v[k] { serde_json::Value::Null => Ok(None), n => n.as_u64().map(Some).ok_or_else(|| format!("limits.{k}")) }
-    };
-    Ok(Limits { max_memory_bytes: field("maxMemoryBytes")?, max_fuel: field("maxFuel")? })
-}
-
-fn request_value(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec<u8>), String> {
-    let module = module_bytes(v["module"].as_str().ok_or("request.module")?, base)?;
-    let mut inv = Invocation {
-        args: v["args"].as_array().ok_or("request.args")?.iter().map(|a| a.as_str().map(str::to_string).ok_or("request.args")).collect::<Result<_, _>>()?,
-        env: string_map(&v["env"]),
-        cwd: v["cwd"].as_str().ok_or("request.cwd")?.to_string(),
-        stdin: base64_decode(v["stdinBase64"].as_str().unwrap_or(""))?,
-        time_ms: v["timeMs"].as_i64().ok_or("request.timeMs")?,
-        intent_id: v["intentId"].as_str().ok_or("request.intentId")?.to_string(),
-        max_fuel: v["maxFuel"].as_u64().ok_or("request.maxFuel")?,
-        max_memory_bytes: v["maxMemoryBytes"].as_u64().ok_or("request.maxMemoryBytes")?,
-        salt: hex_decode(v["saltHex"].as_str().ok_or("request.saltHex")?)?.try_into().map_err(|_| "saltHex must be 32 bytes")?,
-        purpose: hex_decode(v["purposeHex"].as_str().ok_or("request.purposeHex")?)?.try_into().map_err(|_| "purposeHex must be 32 bytes")?,
-        reference: hex_decode(v["referenceHex"].as_str().ok_or("request.referenceHex")?)?.try_into().map_err(|_| "referenceHex must be 32 bytes")?,
-        package_inodes: v["packageInodes"].as_bool().unwrap_or(false),
-        queries_log: v["queriesLog"].as_bool().unwrap_or(false),
-        processes: v["processes"].as_str().map(str::to_string),
-        packages: string_map(&v["packages"]),
-        ..Default::default()
-    };
-    for e in v["executables"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        inv.executables.push(Executable {
-            package: e["package"].as_str().ok_or("executable.package")?.to_string(),
-            bin: e["bin"].as_str().ok_or("executable.bin")?.to_string(),
-            module: module_bytes(e["module"].as_str().ok_or("executable.module")?, base)?,
-            env: string_map(&e["env"]),
-            limits: limits(&e["limits"])?,
-        });
-    }
-    inv.program_limits = limits(&v["programLimits"])?;
-    inv.writes = v["writes"].as_array().map(|w| w.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    let drive = &v["drive"];
-    inv.drive.mounted = drive["mounted"].as_bool().unwrap_or(false);
-    for (path, e) in drive["entries"].as_object().into_iter().flatten() {
-        let entry = if e.is_null() {
-            None
-        } else {
-            Some(VfsEntry {
-                kind: e["kind"].as_str().ok_or("drive entry kind")?.to_string(),
-                ino: opt_int(e, "ino")?,
-                version: opt_int(e, "version")?,
-                mode: opt_int(e, "mode")?,
-                size: opt_int(e, "size")?,
-                page_root: opt_str(e, "pageRoot")?,
-                page_size: opt_int(e, "pageSize")?,
-                target: opt_str(e, "target")?,
-                updated_at_ms: opt_int(e, "updatedAtMs")?,
-            })
-        };
-        inv.drive.entries.insert(path.clone(), entry);
-    }
-    for (dir, names) in drive["dirs"].as_object().into_iter().flatten() {
-        let names = names.as_array().ok_or("drive dir")?.iter().map(|n| n.as_str().map(str::to_string).ok_or("drive dir")).collect::<Result<_, _>>()?;
-        inv.drive.dirs.insert(dir.clone(), names);
-    }
-    for n in drive["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        let bytes = base64_decode(n["bytesBase64"].as_str().ok_or("drive node")?)?;
-        let links = n["links"].as_array().ok_or("drive node links")?.iter()
-            .map(|l| hex_decode(l.as_str().ok_or("drive node link")?)?.try_into().map_err(|_| String::from("drive node link")))
-            .collect::<Result<Vec<[u8; 32]>, String>>()?;
-        let hash = chronolog_wasi_proof_core::cas::cas_node_hash(&bytes, &links);
-        inv.drive.nodes.insert(hash, CasNode { bytes, links });
-    }
-    for a in v["answers"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        let answer = chronolog_wasi_proof_core::json::parse(a["answerJson"].as_str().ok_or("answer.answerJson")?).map_err(|e| format!("answer: {e:?}"))?;
-        inv.answers.push((a["key"].as_str().ok_or("answer.key")?.to_string(), answer));
-    }
-    for u in v["users"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
-        inv.users.push((u["key"].as_str().ok_or("user.key")?.to_string(), user_answer(&u["value"])?));
-    }
-    Ok((inv, module))
-}
-
 #[test]
 fn rv64im_matches_rules_corpus_unaligned_and_strict_aligned() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
@@ -1370,7 +1224,7 @@ fn rv64im_matches_rules_corpus_unaligned_and_strict_aligned() {
         let mut total_cycles = 0u64;
         for case in cases {
             let name = case["name"].as_str().unwrap();
-            let wasm = base64_decode(case["wasmBase64"].as_str().unwrap()).unwrap();
+            let wasm = chronolog_wasi_proof_core::host::base64_decode(case["wasmBase64"].as_str().unwrap()).unwrap();
             let inv = Invocation {
                 args: vec!["corpus".into()],
                 cwd: "/mnt".into(),
@@ -1388,12 +1242,10 @@ fn rv64im_matches_rules_corpus_unaligned_and_strict_aligned() {
                 Err(e) => failures.push(format!("{name} (unaligned={unaligned_memory}): err: {e}")),
                 Ok((finished, cycles, _)) => {
                     total_cycles += cycles;
-                    let j: serde_json::Value = serde_json::from_slice(&finished.journal).unwrap();
-                    let out: serde_json::Value = serde_json::from_str(&finished.output).unwrap();
-                    let got_outcome = j["outcome"].as_str().unwrap();
-                    let got_exit = j["exitCode"].as_i64();
-                    let got_fuel = j["fuel"]["used"].as_u64().unwrap();
-                    let got_stdout = out["stdout"].as_str().unwrap_or("");
+                    let r = &finished.result;
+                    let got_outcome = r.outcome.name();
+                    let got_exit = if let Outcome::Exit(code) = r.outcome { Some(i64::from(code)) } else { None };
+                    let (got_fuel, got_stdout) = (r.fuel_used, r.stdout.as_str());
                     if got_outcome != exp_outcome || got_exit != exp_exit || got_fuel != exp_fuel || got_stdout != exp_stdout {
                         failures.push(format!(
                             "{name} (unaligned={unaligned_memory}): expected ({exp_outcome}, {exp_exit:?}, fuel={exp_fuel}, stdout={exp_stdout:?}), got ({got_outcome}, {got_exit:?}, fuel={got_fuel}, stdout={got_stdout:?})"
@@ -1423,26 +1275,25 @@ fn rv64im_matches_all_cases_json() {
         } else {
             let s = &case["scenario"];
             serde_json::json!({
-                "format": "chronolog-wasi-proof-input/v3", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
+                "format": request::REQUEST_FORMAT, "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
                 "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
-                "saltHex": "0".repeat(64), "purposeHex": "0".repeat(64), "referenceHex": "0".repeat(64),
+                "saltHex": "0".repeat(64), "placeHex": "", "byHex": "0".repeat(64),
             })
         };
-        let (inv, module) = request_value(&input, &dir).unwrap();
+        let (inv, module) = request::read(&input.to_string(), &dir).unwrap();
         let result = run_rv64(inv, &module, cfg);
         // Programs with threads, or that load libraries, are the reference engine's
         let refused = if name.starts_with("threads-") { Some("wasi_ext.thread_start") } else if name.starts_with("libraries-") { Some("dynamic_linking") } else { case["unprovable"].as_str().or(case["refused"].as_str()) };
         match (case["journal"].as_str().filter(|_| refused.is_none()), refused, result) {
-            (Some(journal), None, Ok((f, cycles, helpers))) if f.journal == journal.as_bytes() => {
+            (Some(journal), None, Ok((f, cycles, helpers))) if hex(&f.journal) == journal => {
                 matched += 1;
                 if matches!(name, "notes" | "drive-cat" | "drive-mv-dir" | "filter-upper" | "sum-sort" | "pipeline" | "fork-pipe") {
-                    let j: serde_json::Value = serde_json::from_slice(&f.journal).unwrap();
-                    let fuel = j["fuel"]["used"].as_u64().unwrap();
+                    let fuel = f.result.fuel_used;
                     eprintln!("  RV64IM {name:14}: fuel={fuel:6}, rv64_cycles={cycles:7} ({:.2} cyc/fuel), host_helpers={helpers}", cycles as f64 / fuel.max(1) as f64);
                 }
             }
             (Some(journal), None, Ok((f, _, _))) => {
-                failures.push(format!("{name}:\n  runtime {journal}\n  rv64im  {}", String::from_utf8_lossy(&f.journal)));
+                failures.push(format!("{name}:\n  runtime {journal}\n  rv64im  {}", hex(&f.journal)));
             }
             (Some(_), None, Err(e)) => failures.push(format!("{name}: rv64im failed: {e}")),
             (_, Some(reason), Err(e)) => {
@@ -1520,6 +1371,7 @@ fn rv64im_direct_fork_clone_without_replay() {
 
 #[path = "fuzz_diff.rs"]
 mod fuzz_gen;
+mod typed_programs;
 
 #[test]
 fn rv64im_matches_ir_across_200_fuzzed_modules() {
@@ -1543,8 +1395,8 @@ fn rv64im_matches_ir_across_200_fuzzed_modules() {
         assert_eq!(
             rv.journal, ir.journal,
             "seed {seed}: RV64IM diverged from IR:\n  IR  {}\n  RV  {}",
-            String::from_utf8_lossy(&ir.journal),
-            String::from_utf8_lossy(&rv.journal)
+            hex(&ir.journal),
+            hex(&rv.journal)
         );
     }
     eprintln!("RV64IM vs IR differential fuzz: 200/200 byte-identical journals (total_rv64_cycles={total_cycles})");
@@ -1565,18 +1417,18 @@ fn rv64im_mode_b_aot_posix_ipc_and_fixtures_parity() {
             .iter()
             .find(|c| c["name"].as_str() == Some(target_name))
             .unwrap_or_else(|| panic!("missing case {target_name} in cases.json"));
-        let expected_journal = case["journal"].as_str().expect("expected journal").as_bytes();
-        let (inv_rv, wasm_rv) = request_value(&case["input"], &dir).unwrap();
-        let (inv_ir, wasm_ir) = request_value(&case["input"], &dir).unwrap();
+        let expected_journal = case["journal"].as_str().expect("expected journal");
+        let (inv_rv, wasm_rv) = request::read(&case["input"].to_string(), &dir).unwrap();
+        let (inv_ir, wasm_ir) = request::read(&case["input"].to_string(), &dir).unwrap();
         let (rv_fin, cycles, helpers) = run_rv64(inv_rv, &wasm_rv, cfg).unwrap_or_else(|e| {
             panic!("{target_name}: rv64im failed: {e}");
         });
         let ir_fin = chronolog_wasm_compiler::exec::run(inv_ir, &wasm_ir).unwrap();
         assert_eq!(
-            rv_fin.journal, expected_journal,
+            hex(&rv_fin.journal), expected_journal,
             "{target_name}: RV64IM journal != TS runtime:\n  TS  {}\n  RV  {}",
-            String::from_utf8_lossy(expected_journal),
-            String::from_utf8_lossy(&rv_fin.journal)
+            expected_journal,
+            hex(&rv_fin.journal)
         );
         assert_eq!(
             rv_fin.journal, ir_fin.journal,
@@ -1604,15 +1456,71 @@ fn rv64im_mode_b_aot_posix_ipc_and_fixtures_parity() {
     let (rv_fin, cycles, helpers) = run_rv64(make_inv(), &wasm, cfg).expect("rv64im posix_ipc_c");
     let ir_fin = chronolog_wasm_compiler::exec::run(make_inv(), &wasm).expect("ir posix_ipc_c");
     assert!(
-        rv_fin.output.contains("C_POSIX_OK sig=10 shm=1379 msg=ACK:C_POSIX_IPC\\n"),
+        rv_fin.output().contains("C_POSIX_OK sig=10 shm=1379 msg=ACK:C_POSIX_IPC\\n"),
         "unexpected posix_ipc_c output: {}",
-        rv_fin.output
+        rv_fin.output()
     );
     assert_eq!(
         rv_fin.journal, ir_fin.journal,
         "posix_ipc_c.wasm: RV64IM journal != SP1 IR:\n  ir {}\n  rv {}",
-        String::from_utf8_lossy(&ir_fin.journal),
-        String::from_utf8_lossy(&rv_fin.journal)
+        hex(&ir_fin.journal),
+        hex(&rv_fin.journal)
     );
     eprintln!("RV64IM Mode B AOT posix_ipc_c.wasm: PASS (cycles={cycles}, helpers={helpers})");
+}
+
+/// A program as the reference engine, the IR and the machine code run it: one journal, with its output and fuel.
+fn agree(what: &str, wasm: &[u8]) -> Result<&'static str, String> {
+    let inv = || Invocation {
+        args: vec!["typed".into()], cwd: "/mnt".into(), intent_id: "0".repeat(64), max_fuel: 3_000_000, max_memory_bytes: 4 * 65_536, ..Default::default()
+    };
+    let expected = chronolog_wasi_proof_core::reference::run(inv(), wasm).map_err(|e| format!("{what}: reference: {e}"))?;
+    let shown = |f: &chronolog_wasi_proof_core::Finished| format!("{} {:?} fuel {}", f.result.outcome.name(), f.result.stdout, f.result.fuel_used);
+    let ir = chronolog_wasm_compiler::exec::run(inv(), wasm).map_err(|e| format!("{what}: IR: {e}"))?;
+    if expected.result.outcome.name() == "module_rejected" {
+        let why = chronolog_wasi_proof_core::meter::instrument_with(wasm, 4 * 65_536, chronolog_wasi_proof_core::meter::LinkingMode::None, chronolog_wasi_proof_core::meter::validate).err();
+        return Err(format!("{what}: rejected {why:?}"));
+    }
+    if ir.journal != expected.journal {
+        return Err(format!("{what}: reference {}, IR {}", shown(&expected), shown(&ir)));
+    }
+    for unaligned_memory in [false, true] {
+        let (rv, ..) = run_rv64(inv(), wasm, Rv64Config { unaligned_memory }).map_err(|e| format!("{what}: rv64: {e}"))?;
+        if rv.journal != expected.journal {
+            return Err(format!("{what}: reference {}, rv64 (unaligned={unaligned_memory}) {}", shown(&expected), shown(&rv)));
+        }
+    }
+    if std::env::var_os("TYPED_SHOWN").is_some() {
+        eprintln!("{what}: {}", shown(&expected));
+    }
+    Ok(expected.result.outcome.name())
+}
+
+#[test]
+fn machine_code_is_the_reference_engine_where_registers_slots_and_types_run_out() {
+    let failures: Vec<String> = typed_programs::written().into_iter().filter_map(|(name, text)| {
+        let wasm = wat::parse_str(&text).unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agree(name, &wasm))).unwrap_or_else(|_| Err(format!("{name}: panicked"))).err()
+    }).collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn machine_code_is_the_reference_engine_on_typed_programs() {
+    let count: u64 = std::env::var("TYPED_PROGRAMS").ok().and_then(|n| n.parse().ok()).unwrap_or(400);
+    let from: u64 = std::env::var("TYPED_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6)) as u64;
+    let results: Vec<(u64, Result<&'static str, String>)> = std::thread::scope(|s| {
+        let parts: Vec<_> = (0..threads).map(|t| s.spawn(move || (from + t..from + count).step_by(threads as usize).map(|seed| {
+            let text = typed_programs::program(seed);
+            let wasm = wat::parse_str(&text).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
+            (seed, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agree(&format!("seed {seed}"), &wasm))).unwrap_or_else(|_| Err(format!("seed {seed}: panicked"))))
+        }).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    let failures: Vec<&String> = results.iter().filter_map(|(_, r)| r.as_ref().err()).collect();
+    assert!(failures.is_empty(), "{} of {count} differ:\n{}", failures.len(), failures.iter().take(12).map(|f| f.as_str()).collect::<Vec<_>>().join("\n"));
+    let exits = results.iter().filter(|(_, r)| matches!(r, Ok("exit"))).count();
+    eprintln!("{count} typed programs, {exits} of them to their end");
+    assert!(exits * 2 > results.len(), "only {exits} of {count} programs ran to their end");
 }

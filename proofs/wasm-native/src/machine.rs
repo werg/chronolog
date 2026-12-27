@@ -1107,8 +1107,8 @@ impl Runs for Program {
         let (mut fuel, mut stopped) = (0u64, false);
         loop {
             if unit == 1 && !stopped {
-                let more = m.cell(GLOBALS | GUEST_FUEL as u64).value;
-                if fuel.saturating_add(more) > max_fuel {
+                let more = [GUEST_FUEL, GUEST_CALLS].map(|g| m.cell(GLOBALS | g as u64).value);
+                if more.iter().fold(fuel, |all, n| all.saturating_add(*n)) > max_fuel {
                     stopped = true;
                     rows[STOPPED].extend([1, pc as u64, frame, now]);
                     (pc, now) = (Ended::Stopped.line(), now + TICK);

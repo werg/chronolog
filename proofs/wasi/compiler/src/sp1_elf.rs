@@ -47,6 +47,11 @@ pub fn stack_bytes(funcs: &[CompiledFunc]) -> u64 {
     per_unit * WASM_MAX_CALL_DEPTH as u64 + 2 * widest
 }
 
+/// What a call of each function adds to the depth.
+pub fn depth_weights(funcs: &[CompiledFunc]) -> Vec<u32> {
+    funcs.iter().map(|f| u32::try_from(f.depth_weight).unwrap_or(u32::MAX)).collect()
+}
+
 /// Compact, `#![no_std]` decodable runtime metadata for one compiled module inside a Mode B bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StampedModuleMeta {
@@ -65,6 +70,8 @@ pub struct StampedModuleMeta {
     pub whole: bool,
     pub memory: Option<MemoryDef>,
     pub func_offsets: Vec<u32>,
+    /// `depth_weights`, one for each of `func_offsets`.
+    pub depth_weights: Vec<u32>,
     pub br_table_offsets: Vec<u32>,
     pub types: Vec<FuncSig>,
     pub func_type_indices: Vec<u32>,
@@ -107,6 +114,7 @@ pub struct StampedModuleView<'a> {
     pub whole: bool,
     pub memory: Option<MemoryDef>,
     pub func_offsets: &'a [u32],
+    pub depth_weights: &'a [u32],
     pub br_table_offsets: &'a [u32],
     pub types: Vec<FuncSig>,
     pub func_type_indices: &'a [u32],
@@ -126,7 +134,7 @@ pub struct BundleMetaView<'a> {
 impl BundleMeta {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = Writer(Vec::new());
-        w.bytes(b"CHB2");
+        w.bytes(b"CHB3");
         w.u32(self.modules.len() as u32);
         for m in &self.modules {
             w.bytes(&m.module_hash);
@@ -153,6 +161,9 @@ impl BundleMeta {
             w.align4();
             for &off in &m.func_offsets {
                 w.u32(off);
+            }
+            for &weight in &m.depth_weights {
+                w.u32(weight);
             }
             w.u32(m.br_table_offsets.len() as u32);
             w.align4();
@@ -231,6 +242,7 @@ impl BundleMeta {
                     whole: m.whole,
                     memory: m.memory,
                     func_offsets: m.func_offsets.to_vec(),
+                    depth_weights: m.depth_weights.to_vec(),
                     br_table_offsets: m.br_table_offsets.to_vec(),
                     types: m.types,
                     func_type_indices: m.func_type_indices.to_vec(),
@@ -250,10 +262,10 @@ impl BundleMeta {
 }
 
 impl<'a> BundleMetaView<'a> {
-    /// Zero-copy decode of a 4-byte-aligned `CHB2` `BundleMeta` slice mapped in `PF_R`.
+    /// Zero-copy decode of a 4-byte-aligned `CHB3` `BundleMeta` slice mapped in `PF_R`.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, String> {
         let mut r = Reader { b: bytes, pos: 0 };
-        if r.slice(4)? != b"CHB2" {
+        if r.slice(4)? != b"CHB3" {
             return Err("BUNDLE_META_BAD_MAGIC".into());
         }
         let n = r.u32()? as usize;
@@ -280,6 +292,7 @@ impl<'a> BundleMetaView<'a> {
             let n_fo = r.u32()? as usize;
             r.align4()?;
             let func_offsets = r.u32_slice(n_fo)?;
+            let depth_weights = r.u32_slice(n_fo)?;
             let n_bt = r.u32()? as usize;
             r.align4()?;
             let br_table_offsets = r.u32_slice(n_bt)?;
@@ -358,6 +371,7 @@ impl<'a> BundleMetaView<'a> {
                 whole,
                 memory,
                 func_offsets,
+                depth_weights,
                 br_table_offsets,
                 types,
                 func_type_indices,
@@ -449,6 +463,7 @@ pub fn stamp_sp1_elf(base_elf: &[u8], modules: &[(&CompiledModule, &Rv64Image)])
             whole: cm.header.whole,
             memory: cm.memory.clone(),
             func_offsets: img.func_offsets.clone(),
+            depth_weights: depth_weights(&cm.funcs),
             br_table_offsets: img.br_table_offsets.clone(),
             types: cm.types.clone(),
             func_type_indices: cm.func_type_indices.clone(),

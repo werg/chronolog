@@ -1,20 +1,22 @@
 //! Runs that end otherwise than by an exit: their names are those that the reference's results have, a proof of each holds, and none is there for an end that didn't come.
 
-use chronolog_run_statement::{self as statement, Digest, End, Field, PROCESS_RULES, outcome};
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, statement::Invocation};
+use chronolog_run_statement::{self as statement, Digest, End, FIELDS, Field};
+use chronolog_wasi_proof_core::{
+    Finished,
+    statement::{Invocation, Outcome},
+};
 use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
     machine::{
-        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, GUEST_STACK, LOAD_TRAPS, Program, Run, Runs,
-        STORE_TRAPS, Space, chips,
+        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, GLOBALS, GUEST_CALLS, GUEST_FUEL, GUEST_STACK,
+        LOAD_TRAPS, Program, Run, Runs, STORE_TRAPS, Space, chips,
     },
     sizes::Sizes,
     stated::{self, Question},
 };
 use rand::rng;
-use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 fn hash(parts: &[&[u8]]) -> Digest {
@@ -22,49 +24,41 @@ fn hash(parts: &[&[u8]]) -> Digest {
     parts.iter().for_each(|p| h.update(p));
     h.finalize().into()
 }
-/// The run's name by what the reference interpreter does, how it ended, and the fuel that it took.
-fn by_reference(module: &[u8], of: &Question) -> (Digest, End, u64) {
-    let done = exec::run(
-        Invocation {
-            cwd: "/".into(),
-            max_fuel: of.max_fuel,
-            max_memory_bytes: of.max_memory,
-            ..Default::default()
-        },
-        module,
-    )
-    .unwrap();
-    let output: Value = serde_json::from_str(&done.output).unwrap();
-    let journal: Value = serde_json::from_slice(&done.journal).unwrap();
-    let fuel = journal["fuel"]["used"].as_u64().unwrap();
-    let end = match output["rejected"].as_str() {
-        None => End::Exit,
-        Some("wasi:trapped") => End::Trapped,
-        Some("wasi:fuel_exhausted") => End::FuelExhausted,
-        Some("wasi:stack_exhausted") => End::StackExhausted,
-        other => panic!("{other:?}"),
+/// What the reference interpreter does with it.
+fn finished(module: &[u8], of: &Question) -> Finished {
+    let asked = Invocation {
+        cwd: "/".into(),
+        salt: of.salt,
+        max_fuel: of.max_fuel,
+        max_memory_bytes: of.max_memory,
+        ..Default::default()
     };
-    let code = output["exitCode"].as_i64().unwrap_or(0) as i32;
-    let text = |name: &str| output[name].as_str().unwrap_or("").as_bytes().to_vec();
-    let leaves = statement::leaves(hash, &of.salt, |f| {
-        let bytes: Vec<u8> = match f {
-            Field::Program => blob_dag_hash(module).to_vec(),
-            Field::Rules => PROCESS_RULES.into(),
-            Field::Limits => statement::limits(of.max_fuel, of.max_memory).to_vec(),
-            Field::Outcome => outcome(end, code, 0).to_vec(),
-            Field::Stdout => text("stdout"),
-            Field::Stderr => text("stderr"),
-            Field::Fuel => fuel.to_le_bytes().to_vec(),
-            _ => vec![],
-        };
-        bytes.leak()
-    });
-    (statement::names(hash, &leaves).run, end, fuel)
+    exec::run(asked, module).unwrap()
+}
+/// The run's name by it, how it ended, and all the fuel that it took.
+fn by_reference(module: &[u8], of: &Question) -> (Digest, End, u64) {
+    let done = finished(module, of);
+    let end = match done.result.outcome {
+        Outcome::Exit(_) => End::Exit,
+        Outcome::Trapped => End::Trapped,
+        Outcome::FuelExhausted => End::FuelExhausted,
+        Outcome::StackExhausted => End::StackExhausted,
+        other => panic!("{}", other.name()),
+    };
+    (done.stated.names.run, end, done.result.fuel_used)
 }
 fn asked(max_fuel: u64) -> Question {
+    // With what the reference adds to it
+    let of = Invocation {
+        cwd: "/".into(),
+        ..Default::default()
+    };
+    let all = of.env_list();
+    let variables: Vec<_> = all.iter().filter_map(|v| v.split_once('=')).collect();
     Question {
         max_fuel,
         max_memory: 1 << 20,
+        environment: statement::environment(0, "", "/", &variables).unwrap(),
         ..Default::default()
     }
 }
@@ -338,6 +332,100 @@ fn a_run_ends_where_its_fuel_does() {
         mine(&forever, &of).unwrap().1,
         by_reference(&forever, &of).0
     );
+}
+
+/// The last fuel goes to a call of the system, or to an instruction: all of it is what the run took, and it says nothing of the instructions.
+#[test]
+fn calls_and_instructions_can_each_use_up_the_fuel() {
+    let write = "(memory.fill (i32.const 1000) (i32.const 65) (i32.const 40000)) (i32.store (i32.const 0) (i32.const 1000)) (i32.store (i32.const 4) (i32.const 40000)) (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))";
+    let stores = "(i32.store (i32.const 0) (i32.const 1))".repeat(9);
+    let of = asked(1 << 20);
+    let until_call = module("", write);
+    let done = finished(&until_call, &of).result;
+    let (all, instructions) = (done.fuel_used, done.wasm_ops);
+    assert_eq!(all - instructions, 3);
+    let name = |module: &[u8], most: u64| {
+        let of = asked(most);
+        let (name, end, fuel) = by_reference(module, &of);
+        assert_eq!(mine(module, &of).unwrap().1, name, "{most}");
+        let done = finished(module, &of);
+        let of_instructions = if end == End::Exit {
+            done.result.wasm_ops
+        } else {
+            0
+        };
+        let said = statement::fuel(fuel, of_instructions);
+        let at = FIELDS.iter().position(|f| *f == Field::Fuel).unwrap();
+        let leaves = statement::leaves(hash, &of.salt, |_| &said);
+        assert_eq!(done.stated.leaves[at], leaves[at], "{most}");
+        (end, fuel)
+    };
+    // There is enough for all instructions, but not for the call
+    for most in instructions..all {
+        assert_eq!(name(&until_call, most), (End::FuelExhausted, most));
+    }
+    assert_eq!(name(&until_call, all), (End::Exit, all));
+    // There is enough for the call and all before it, but not for what comes then. A trap there finds some left, or none
+    for (last, end) in [("", End::Exit), ("(unreachable)", End::Trapped)] {
+        let more = module("", &format!("{write} (loop {stores}) {last}"));
+        let (_, by, full) = by_reference(&more, &of);
+        assert_eq!(by, end);
+        assert!(full > all + 9);
+        for most in [all, full - 1] {
+            assert_eq!(name(&more, most), (End::FuelExhausted, most));
+        }
+        let at_full = if end == End::Exit {
+            end
+        } else {
+            End::FuelExhausted
+        };
+        assert_eq!(name(&more, full), (at_full, full));
+        assert_eq!(name(&more, full + 1), (end, full));
+    }
+    // A proof of each
+    proved(&until_call, &asked(all - 1));
+    proved(&until_call, &asked(all));
+}
+
+/// Fuel of instructions that is said to be of calls, or the other way round, with the same sum: for an exit it would be another name, and for the other ends it would be hidden in the sum.
+#[test]
+fn fuel_stays_with_what_took_it() {
+    let body = "(memory.fill (i32.const 1000) (i32.const 65) (i32.const 640)) (i32.store (i32.const 0) (i32.const 1000)) (i32.store (i32.const 4) (i32.const 640)) (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))";
+    let [fuel, calls] = [GUEST_FUEL, GUEST_CALLS].map(|g| GLOBALS | g as u64);
+    let deep = "(func $f (call $f))";
+    for (items, last, most, end) in [
+        ("", "", 1 << 20, End::Exit),
+        ("", "(unreachable)", 1 << 20, End::Trapped),
+        ("", "(loop $l (br $l))", 1000, End::FuelExhausted),
+        (deep, "(call $f)", 1 << 20, End::StackExhausted),
+    ] {
+        let module = module(items, &format!("{body} {last}"));
+        let program = stated::program(&module).unwrap();
+        let of = asked(most);
+        let (name, by, _) = by_reference(&module, &of);
+        assert_eq!(by, end);
+        let run_of = |program: &Program| stated::run(program, None, &of, MOST).unwrap();
+        let (run, honest, _) = run_of(&program);
+        assert_eq!(honest, name);
+        assert!(holds(&program, &run));
+        for (from, to) in [(fuel, calls), (calls, fuel)] {
+            let mut other = program.clone();
+            let lines = &mut other.guest.as_mut().unwrap().lines;
+            let moved = lines
+                .iter_mut()
+                .filter(|i| matches!(i.class, Class::Get | Class::Put) && i.c[0] == from);
+            assert!(moved.map(|i| i.c[0] = to).count() >= 2);
+            let (run, said, _) = run_of(&other);
+            // Only an exit says how much each took
+            assert_eq!(said != name, end == End::Exit);
+            assert!(!holds(&program, &run), "{end:?}");
+        }
+        // Less for the lines than they cost, where the program ends
+        let mut run = run;
+        let at = run.rows_of("settle").len() - 6;
+        run.rows_of("settle")[at] -= 1;
+        assert!(!fits(&program, &run));
+    }
 }
 
 #[test]

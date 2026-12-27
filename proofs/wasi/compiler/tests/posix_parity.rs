@@ -33,15 +33,15 @@ fn real_c_wasi_posix_ipc_binary_runs_in_sp1_ref_and_matches_reference() {
 
     assert!(
         sp1_fin
-            .output
+            .output()
             .contains("C_POSIX_OK sig=10 shm=1379 msg=ACK:C_POSIX_IPC\\n"),
         "unexpected output: {}",
-        sp1_fin.output
+        sp1_fin.output()
     );
     assert!(
-        sp1_fin.output.contains("\"exitCode\":0"),
+        sp1_fin.output().contains("\"exitCode\":0"),
         "expected exitCode 0: {}",
-        sp1_fin.output
+        sp1_fin.output()
     );
     assert_eq!(counters.forks, 1, "expected exactly 1 O(state) fork()");
 }
