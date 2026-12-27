@@ -19,6 +19,7 @@ pub mod open;
 pub mod program;
 mod slots;
 pub mod stops;
+mod tables;
 mod vector;
 use program::*;
 
@@ -797,6 +798,8 @@ struct Lower<'m> {
     types: Vec<u64>,
     /// Whether a table has functions of the program only.
     table_deep: Vec<bool>,
+    /// More about each table, if the program writes to one.
+    lists: Vec<tables::Lists>,
     /// Where the bytes of each data segment are among the cells of the tables, and the global that says how many it still has.
     data: Vec<Option<(u64, u32)>>,
     /// The number of its first own global.
@@ -1102,14 +1105,8 @@ impl Lower<'_> {
             }
             Op::ConstRef(d, _, f) => g.mov(d, K(f.map_or(0, |f| f as u64 + 1))),
             Op::RefIsNull { dst, src } => return self.set(g, Cc::Eq, true, dst, R(src), K(0)),
-            Op::TableGet { dst, table, idx } => {
-                let (first, len) = self.tables[table as usize];
-                let trap = g.trap("an entry that a table doesn't have");
-                g.check(Cc::Lt, R(idx), K(len), trap);
-                let at = g.shift(Sh::Shl, true, R(idx), K(3));
-                let entry = g.load(at, self.place.table() + 8 * first, 8);
-                g.mov(dst, entry);
-            }
+            Op::TableGet { dst, table, idx } => self.table_get(g, dst, table, idx),
+            Op::TableSet { table, idx, val } => self.table_set(g, table, idx, val),
             Op::MemorySize(d) => g.i(I::Get(d, self.of_memory(PAGES))),
             Op::MemoryGrow { dst, delta } => {
                 let most = g.of_memory(MOST);
@@ -1337,15 +1334,8 @@ impl Lower<'_> {
 
     /// How deep the functions of a table lie. One number for all of them for now, since the arguments are placed before it is known which one is called.
     fn table_step(&self, table: u32) -> u64 {
-        let mut steps: Vec<u64> = self
-            .m
-            .elements
-            .iter()
-            .filter(|e| e.table_idx == Some(table))
-            .flat_map(|e| &e.items)
-            .flatten()
-            .map(|f| self.step(*f))
-            .collect();
+        let of = self.functions_of(table);
+        let mut steps: Vec<u64> = of.iter().map(|f| self.step(*f)).collect();
         steps.sort_unstable();
         steps.dedup();
         match steps[..] {
@@ -2512,6 +2502,11 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
             lengths.push(n);
         }
     }
+    let lists = tables::lists(m, |n| table(n).0);
+    // The instances of a module have one table between them
+    if role == Role::Run && !lists.is_empty() {
+        return Err("a program beside the system that writes to a table".into());
+    }
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
     // Rows of the machine lead to the ends that the first program has, whichever runs. The others have them too, so that a module has the same lines everywhere
     let ends = if guest { 3 } else { 0 };
@@ -2525,20 +2520,15 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         tables,
         table_steps: vec![],
         types,
-        table_deep: vec![true; m.tables.len()],
+        table_deep: vec![],
+        lists,
         data,
         globals: place.globals + FIRST_GLOBAL + LENGTHS + lengths.len() as u32,
     };
-    for e in &m.elements {
-        if let Some(t) = e.table_idx
-            && e.items
-                .iter()
-                .flatten()
-                .any(|f| (*f as usize) < m.imports.len())
-        {
-            l.table_deep[t as usize] = false;
-        }
-    }
+    let of_system = |f: &u32| (*f as usize) < m.imports.len();
+    l.table_deep = (0..m.tables.len() as u32)
+        .map(|t| !l.functions_of(t).iter().any(of_system))
+        .collect();
     l.table_steps = (0..m.tables.len() as u32)
         .map(|t| l.table_step(t))
         .collect();
@@ -2678,39 +2668,50 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
             .for_each(|(i, byte)| put(memory_at + at + i as u64, *byte));
     }
     let mut bridges = BTreeMap::new();
+    // What a table has for a function
+    let mut entry_of = |t: u32, f: u32| {
+        let type_of = m.func_type_indices[f as usize] as usize;
+        let kind = l.types[type_of];
+        let (entry, step) = (entries[l.callee(f)], l.step(f));
+        let far = l.table_steps[t as usize];
+        let entry = if step == far {
+            entry
+        } else {
+            let of = &m.types[type_of];
+            *(bridges.entry((entry, step))).or_insert_with(|| out.bridge(entry, step, of))
+        };
+        if far >> 24 != 0 {
+            return Err("a function with too large a frame".to_string());
+        }
+        Ok(entry as u64 | kind << 24 | far << 40)
+    };
+    let mut put_cell = |cell: u64, v: u64| {
+        let at = place.table() + 8 * cell;
+        let bytes = v.to_le_bytes().into_iter().enumerate();
+        bytes.for_each(|(k, b)| put(at + k as u64, b));
+    };
     for e in &m.elements {
         let (Some(t), Some(at)) = (e.table_idx, &e.offset) else {
             continue;
         };
         let at = constant(at, &own)?;
-        if at + e.items.len() as u64 > l.tables[t as usize].1 {
+        let (first, len) = l.tables[t as usize];
+        if at + e.items.len() as u64 > len {
             return Err("elements outside of the table".into());
         }
         for (i, f) in e.items.iter().enumerate() {
-            let at = place.table() + 8 * (l.tables[t as usize].0 + at + i as u64);
-            let mut put = |entry: u64| {
-                let bytes = entry.to_le_bytes().into_iter().enumerate();
-                bytes.for_each(|(k, b)| put(at + k as u64, b));
-            };
-            let Some(f) = f else {
-                // It takes back what an earlier segment put there
-                put(0);
-                continue;
-            };
-            let type_of = m.func_type_indices[*f as usize] as usize;
-            let kind = l.types[type_of];
-            let (entry, step) = (entries[l.callee(*f)], l.step(*f));
-            let entry = if step == l.table_steps[t as usize] {
-                entry
-            } else {
-                let of = &m.types[type_of];
-                *(bridges.entry((entry, step))).or_insert_with(|| out.bridge(entry, step, of))
-            };
-            let far = l.table_steps[t as usize];
-            if far >> 24 != 0 {
-                return Err("a function with too large a frame".into());
+            let i = at + i as u64;
+            // Null takes back what an earlier segment put there
+            put_cell(first + i, f.map_or(Ok(0), |f| entry_of(t, f))?);
+            if let Some(lists) = l.lists.get(t as usize) {
+                put_cell(lists.names + i, f.map_or(0, |f| f as u64 + 1));
             }
-            put(entry as u64 | kind << 24 | far << 40);
+        }
+    }
+    for (t, lists) in l.lists.iter().enumerate() {
+        let Some(first) = lists.entries else { continue };
+        for f in l.functions_of(t as u32) {
+            put_cell(first + f as u64 + 1, entry_of(t as u32, f)?);
         }
     }
     // Every number of a line has one meaning

@@ -22,9 +22,11 @@ pub fn write(with: With, shards: &Shards) -> Vec<u8> {
     out.push(with as u8);
     match &shards.sizes {
         Sizes::Class(class) => out.extend([0, *class as u8]),
-        Sizes::Each(all) => {
+        Sizes::Each(all, seconds) => {
             out.extend([1, all.len() as u8]);
             out.extend(all.iter().map(|n| n.map_or(NONE, |n| n as u8)));
+            out.push(seconds.len() as u8);
+            out.extend(seconds.iter().flat_map(|(chip, n)| [*chip as u8, *n as u8]));
         }
     }
     out.extend((shards.proofs.len() as u32).to_le_bytes());
@@ -53,7 +55,12 @@ pub fn read(bytes: &[u8]) -> Option<(With, Shards)> {
         0 => Sizes::Class(n as usize),
         1 => {
             let each = take(&mut rest, n as usize)?.iter();
-            Sizes::Each(each.map(|n| (*n != NONE).then_some(*n as usize)).collect())
+            let seconds = take(&mut rest, 1)?[0] as usize;
+            let seconds = take(&mut rest, 2 * seconds)?.as_chunks::<2>().0.iter();
+            Sizes::Each(
+                each.map(|n| (*n != NONE).then_some(*n as usize)).collect(),
+                seconds.map(|s| s.map(usize::from).into()).collect(),
+            )
         }
         _ => return None,
     };
