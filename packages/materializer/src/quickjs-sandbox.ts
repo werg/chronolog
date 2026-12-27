@@ -25,7 +25,7 @@ import {
   type JsonValue,
 } from '@chronolog/protocol'
 import { prollyValueLinks, type ProllyKeyMode, type ProllyMutation, type ProllyRangeEntry } from '@chronolog/prolly'
-import { createEmptyProllyTreeSync, getProllyEntrySync, prollyValueHashesSync, rangeProllyKeysSync, getProllyRootInfoSync, missingBesideSync, missingRangeValuesSync, mutateProllyTreeSync, rangeProllyEntriesSync, type ProllySyncRangeOptions } from '@chronolog/prolly/sync'
+import { createEmptyProllyTreeSync, getProllyEntrySync, prollyValueHashesSync, rangeProllyKeysSync, getProllyRootInfoSync, missingBesideSync, missingRangeValuesSync, mutateProllyTreeSync, prollyChangedKeysSync, rangeProllyEntriesSync, type ProllySyncRangeOptions } from '@chronolog/prolly/sync'
 import {
   casRef,
   openBlobDagSync,
@@ -477,6 +477,11 @@ export interface ReducerInvocationInput {
    */
   readonly local?: boolean
   /**
+   * True for a query whose answer only this device goes by: it may hear that content is not here (`changedKeys` of `chronolog:prolly`). Unset for a command, a
+   * query that a program makes, and an answer that others compare with their own.
+   */
+  readonly ownRead?: boolean
+  /**
    * Who waits for this call, for a pooled host's scheduling (`WorkerReducerHost`): default `own`
    * for a local call, else `ingest`. Scheduling only: never posted to a worker, never part of a
    * key, memo or result.
@@ -857,7 +862,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
   'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesPageSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
-  'chronolog:prolly': ['prollyEmpty', 'prollyGet', 'prollyMutate', 'prollyRange', 'prollyCount', 'prollySpliceTree'],
+  'chronolog:prolly': ['prollyEmpty', 'prollyGet', 'prollyMutate', 'prollyRange', 'prollyCount', 'prollySpliceTree', 'prollyChangedKeys'],
   'chronolog:machine': ['machineOpen', 'machineStep', 'machineRead9p', 'machineComplete9p', 'machineVsockPush', 'machineVsockDrain', 'machineUart', 'machineCheckpoint', 'machineClose'],
   'chronolog:derive': ['deriveRun'],
 }
@@ -2600,6 +2605,26 @@ export class QuickJsSandbox {
                 onMissingCas: h => tripMissing(h, 'cas'),
               }))
               return ctx.newNumber(info.count)
+            })
+            bindFn('prollyChangedKeys', (fromH, toH, optsJsonH) => {
+              const treeArg = (h: QuickJSHandle): string | null => exactString(h) === '' ? null : rootArg(h)
+              const from = treeArg(fromH), to = treeArg(toH), { start, end, limit } = JSON.parse(exactString(optsJsonH)) as { start?: string; end?: string; limit?: number }
+              if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) throw new Error('PROLLY_RANGE_LIMIT_INVALID')
+              const gone = new Error('PROLLY_FROM_GONE')
+              let keys: readonly Uint8Array[]
+              try {
+                keys = metered.run(meterNodes, () => prollyChangedKeysSync(metered.cas, from, to, {
+                  partition: readPartition, ...(start === undefined ? {} : { start: utf8(start) }), ...(end === undefined ? {} : { end: utf8(end) }), ...(limit === undefined ? {} : { limit }),
+                  // An older tree may be nowhere any more. A device may say so to those who ask it, and never to a program whose answer all replicas have to share
+                  onMissingCas: (hash, side, parent) => { if (side === 'from' && input.ownRead === true) throw gone; return tripBeside(hash, parent) },
+                }))
+              } catch (error) {
+                if (error === gone) return ctx.newString('')
+                throw error
+              }
+              const text = JSON.stringify(keys.map(key => decodeUtf8(key)))
+              chargeBytes(text.length)
+              return ctx.newString(text)
             })
             bindFn('prollySpliceTree', (rootH, specJsonH) => {
               if (input.readOnly) throw new Error('PROLLY_READ_ONLY')

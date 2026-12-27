@@ -497,6 +497,70 @@ export function prollyLeafEntriesSync(store: ContentAddressedStore, hashes: read
   })
 }
 
+export interface ProllyChangedKeysOptions {
+  readonly partition?: CasPartition | 'any'
+  readonly start?: Uint8Array
+  readonly end?: Uint8Array
+  /** No more keys than this, and no node is read for others. */
+  readonly limit?: number
+  /** `side`: which of the two trees a node is missing of. */
+  readonly onMissingCas?: (hash: string, side: 'from' | 'to', parent?: string) => never
+}
+/** What a walk has before it: a node (`level` 0 and up) or an entry (-1, `hash` of its value), with its last key, and the last one before it. Null: nobody knows. */
+interface Ahead { readonly hash: string; readonly level: number; readonly key: Uint8Array | null; readonly after: Uint8Array | null; readonly parent?: string }
+
+/**
+ * The keys of a range that only one of two `'order-keyed'` trees has or that have another value in the other one, in order. Null is a tree without anything.
+ * A node that both have is not read, and neither is a value.
+ */
+export function prollyChangedKeysSync(store: ContentAddressedStore, from: string | null, to: string | null, options: ProllyChangedKeysOptions = {}): readonly Uint8Array[] {
+  const { partition = 'any', start, end, limit = Infinity, onMissingCas } = options, changed: Uint8Array[] = []
+  const walk = (root: string | null, side: 'from' | 'to') => {
+    const missing = onMissingCas === undefined ? undefined : (hash: string, parent?: string): never => onMissingCas(hash, side, parent)
+    const header = root === null ? null : getProllyRootInfoSync(store, root, { partition, ...(missing === undefined ? {} : { onMissingCas: missing }) })
+    if (header !== null && header.keyMode !== 'order-keyed') throw new CasContentInvalidError('PROLLY_RANGE_REQUIRES_ORDER_KEYED')
+    // The next one is the last
+    const ahead: Ahead[] = header === null || header.count === 0 ? [] : [{ hash: header.nodeCasHash, level: header.height, key: null, after: null }]
+    return {
+      next(): Ahead | undefined {
+        for (let at = ahead.at(-1); at !== undefined; at = ahead.at(-1)) {
+          if (end !== undefined && ((at.after !== null && compareBytes(at.after, end) >= 0) || (at.level < 0 && compareBytes(at.key!, end) >= 0))) ahead.length = 0
+          else if (start !== undefined && at.key !== null && compareBytes(at.key, start) < 0) ahead.pop()
+          else return at
+        }
+        return undefined
+      },
+      pass(): void { ahead.pop() },
+      open(): void {
+        const { hash, level, after, parent } = ahead.pop()!, node = loadLeafOrBranchSync(store, hash, partition, missing, parent)
+        if (node.level !== level) throw new CasContentInvalidError(`PROLLY_CORRUPT_LEVEL: expected ${level}`)
+        const below = node.kind === 'leaf' ? node.entries.map(entry => ({ hash: entry.valueHash, key: entry.storageKey })) : node.children.map(child => ({ hash: child.casHash, key: child.maxKey }))
+        for (let i = below.length - 1; i >= 0; i--) ahead.push({ ...below[i]!, level: level - 1, after: i === 0 ? after : below[i - 1]!.key, parent: hash })
+      },
+    }
+  }
+  const a = walk(from, 'from'), b = walk(to, 'to')
+  /** Whether `x` is an entry of which the other tree, with `y` next, has nothing. */
+  const alone = (x: Ahead | undefined, y: Ahead | undefined): boolean => x !== undefined && x.level < 0 &&
+    (y === undefined || (y.level < 0 ? compareBytes(x.key!, y.key!) < 0 : y.after !== null && compareBytes(x.key!, y.after) <= 0))
+  while (changed.length < limit) {
+    const x = a.next(), y = b.next()
+    if (x === undefined && y === undefined) break
+    if (alone(x, y)) { changed.push(copyBytes(x!.key!)); a.pass() }
+    else if (alone(y, x)) { changed.push(copyBytes(y!.key!)); b.pass() }
+    else if (x !== undefined && y !== undefined && x.level === y.level && (x.level < 0 || x.hash === y.hash)) {
+      if (x.hash !== y.hash) changed.push(copyBytes(x.key!))
+      a.pass()
+      b.pass()
+    } else {
+      const high = Math.max(x?.level ?? -1, y?.level ?? -1)
+      if (x?.level === high) a.open()
+      if (y?.level === high) b.open()
+    }
+  }
+  return changed
+}
+
 function loadNodesSync(store: ContentAddressedStore, hashes: readonly string[], partition: CasPartition | 'any', onMissingCas?: (hashes: readonly string[]) => never): readonly (ProllyLeafNode | ProllyBranchNode)[] {
   const found = hashes.map(hash => store.getSyncView(hash, partition)), missing = hashes.filter((_, i) => found[i] === null)
   if (missing.length > 0) {

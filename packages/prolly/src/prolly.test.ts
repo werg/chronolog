@@ -40,7 +40,7 @@ import {
   validateChunkerConfig,
   verifyProllyProof,
 } from './index.js'
-import { createEmptyProllyTreeSync, getProllyEntrySync, mutateProllyTreeSync, prollyLeafEntriesSync, prollyRangeNodesSync, rangeProllyEntriesSync } from './sync.js'
+import { createEmptyProllyTreeSync, getProllyEntrySync, getProllyRootInfoSync, mutateProllyTreeSync, prollyChangedKeysSync, prollyLeafEntriesSync, prollyRangeNodesSync, rangeProllyEntriesSync } from './sync.js'
 import type {
   ProllyAbsenceProof,
   ProllyChunkerConfig,
@@ -912,5 +912,47 @@ describe('the nodes and leaves of a range', () => {
     const lacks: string[][] = []
     expect(() => prollyLeafEntriesSync(empty, leaves, { onMissingCas: hashes => { lacks.push([...hashes]); throw new Error('lacks') } })).toThrow('lacks')
     expect(lacks).toEqual([[...leaves]])
+  })
+})
+
+describe('the keys at which two trees differ', () => {
+  const text = (keys: readonly Uint8Array[]): string[] => keys.map(key => new TextDecoder().decode(key))
+  it('are those of a comparison entry by entry, in any range, up to a limit and from or to nothing', () => {
+    const cas = createTestCas(), rng = makeRng(0xc4a), empty = createEmptyProllyTreeSync(cas, { keyMode: 'order-keyed' }), key = () => `k${String(Math.floor(rng() * 4000)).padStart(4, '0')}`
+    for (let round = 0; round < 60; round++) {
+      const was = new Map<string, string>(Array.from({ length: Math.floor(rng() * 3000) }, () => [key(), 'a'])), now = new Map(was)
+      for (let i = Math.floor(rng() ** 3 * 2000); i > 0; i--) if (rng() < 0.5) now.delete(key()); else now.set(key(), rng() < 0.3 ? 'a' : `b${i}`)
+      const tree = (of: ReadonlyMap<string, string>) => mutateProllyTreeSync(cas, empty, [...of].map(([k, v]) => ({ type: 'set', key: utf8(k), value: utf8(v) })))
+      const [from, to] = [was.size === 0 ? null : tree(was), tree(now)], [start, end] = [key(), key()].sort() as [string, string]
+      const all = [...new Set([...was.keys(), ...now.keys()])].filter(k => was.get(k) !== now.get(k)).sort(), within = all.filter(k => k >= start && k < end)
+      expect(text(prollyChangedKeysSync(cas, from, to))).toEqual(all)
+      expect(text(prollyChangedKeysSync(cas, to, from))).toEqual(all)
+      expect(text(prollyChangedKeysSync(cas, from, to, { start: utf8(start), end: utf8(end) }))).toEqual(within)
+      expect(text(prollyChangedKeysSync(cas, from, to, { start: utf8(start), end: utf8(end), limit: 3 }))).toEqual(within.slice(0, 3))
+    }
+  })
+
+  it('are found by the nodes that differ, of which a limit leaves the rest unread', () => {
+    const cas = createTestCas(), key = (i: number) => utf8(`k${String(i).padStart(6, '0')}`), empty = createEmptyProllyTreeSync(cas, { keyMode: 'order-keyed' })
+    const from = mutateProllyTreeSync(cas, empty, Array.from({ length: 50_000 }, (_, i): ProllyMutation => ({ type: 'set', key: key(i), value: utf8(`v${i}`) })))
+    const change = (...at: number[]) => mutateProllyTreeSync(cas, from, at.map((i): ProllyMutation => ({ type: 'set', key: key(i), value: utf8('x') })))
+    const reads = (to: string, options = {}): readonly [found: number, nodes: number] => {
+      const read = new Set<string>(), counting = { getSync: (hash: string, partition: CasPartition | 'any') => { read.add(hash); return cas.getSync(hash, partition) } } as unknown as ContentAddressedStore
+      return [prollyChangedKeysSync(counting, from, to, options).length, read.size]
+    }
+    const one = change(25_000), [found, nodes] = reads(one)
+    expect(found).toBe(1)
+    // Two headers, and on each side one node of each level
+    expect(nodes).toBe(2 + 2 * (getProllyRootInfoSync(cas, one).height + 1))
+    expect(reads(one, { start: key(0), end: key(10_000) })[1]).toBeLessThanOrEqual(nodes)
+    const many = change(...Array.from({ length: 500 }, (_, i) => i * 100))
+    expect(reads(many)[0]).toBe(500)
+    expect(reads(many, { limit: 1 })[1]).toBeLessThan(20)
+  })
+
+  it('say of which tree a node is missing', () => {
+    const cas = createTestCas(), empty = createEmptyProllyTreeSync(cas, { keyMode: 'order-keyed' }), here = mutateProllyTreeSync(cas, empty, [{ type: 'set', key: utf8('a'), value: utf8('b') }])
+    const missing = (from: string, to: string) => { let side = ''; expect(() => prollyChangedKeysSync(cas, from, to, { onMissingCas: (_, of) => { side = of; throw new Error('missing') } })).toThrow('missing'); return side }
+    expect([missing('ab'.repeat(32), here), missing(here, 'ab'.repeat(32))]).toEqual(['from', 'to'])
   })
 })

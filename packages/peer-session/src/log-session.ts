@@ -2336,7 +2336,7 @@ export class LogSession {
       topicPrograms.set(topic, program.hash)
     }
     const read = this.#programReadContext(engine, topic, { states, topicPrograms, authorityTimeMs: position, finalOnly: true })
-    return { value: await this.#faultingIn(read.source, () => program.query(states.get(topic), input, read), read.read), program }
+    return { value: await this.#faultingIn(read.source, () => program.query(states.get(topic), input, { ...read, shared: true }), read.read), program }
   }
 
   /** Asks `questions` of the state `ref` of `domain` as a device does that has nothing yet: the parts it reads for them, in that order, and the answers as a picture. */

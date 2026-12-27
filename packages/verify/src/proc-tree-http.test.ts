@@ -702,7 +702,12 @@ describe('a job that watches the drive (inotify)', () => {
     expect(await send('step', {})).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:input_pending' })
     expect(await send('step', { wake: 'tea' })).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:invalid_wake' })
 
+    const changed = (since: string, paths: string[]) => app.query('vfs', { query: 'changed', arguments: { since, paths } }), { drive } = settled.watching!
+    await vfs('writeFile', { path: '/elsewhere', base64: 'YQ==' })
+    expect(await changed(drive, ['/a'])).toMatchObject({ changed: [] })
     await vfs('writeFile', { path: '/a/new', base64: 'YQ==' })
+    expect(await changed(drive, ['/a'])).toEqual({ treeRoot: await app.query('vfs', { query: 'treeRoot', arguments: {} }), changed: ['/a/new'], more: false })
+    expect(await changed(`cas:sha256-${'ab'.repeat(32)}`, ['/a'])).toMatchObject({ changed: null })
     const wakes = [await submitOnly('step', { wake: 'drive' }), await submitOnly('step', { wake: 'drive' })]
     await sync()
     for (const op of wakes) expect(await provisionally(op.materialized())).toMatchObject({ outcome: 'accepted' })

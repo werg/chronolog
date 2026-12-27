@@ -213,6 +213,11 @@ declare module 'chronolog:prolly' {
   /** `type: string` admits plain JavaScript literals; the host refuses any other than `set` and `delete`. */
   export function mutate(root: string, ops: readonly (ProllyStringMutation | { readonly type: string; readonly key: string; readonly value?: string })[]): string
   export function range(root: string, options?: ProllyRangeQueryOptions): readonly ProllyStringEntry[]
+  /**
+   * The keys that only one of two order-keyed trees has or that have another value in the other one, in order; null is a tree without anything. Only nodes that
+   * differ are read. Null: a read of this device (never a program's call that all replicas make) lacks nodes of `from`.
+   */
+  export function changedKeys(from: string | null, to: string | null, options?: Omit<ProllyRangeQueryOptions, 'prefix'>): readonly string[] | null
   export function count(root: string): number
   export function spliceTree(root: string, spec: ProllySpliceTreeSpec): ProllySpliceTreeResult
 }

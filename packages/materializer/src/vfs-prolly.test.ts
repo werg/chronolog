@@ -28,7 +28,7 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
   const moduleRoots = Object.values(imports).map(ref => ref.slice('cas:sha256-'.length))
   const sandbox = new QuickJsSandbox()
   let state: JsonValue = options.state ?? null
-  let seq = 0
+  let seq = 0, nodesRead = 0
   const reads = new Set<string>()
   const base = {
     imports,
@@ -64,8 +64,10 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     if (out.ok === true) state = out.state ?? null
     return { ok: out.ok, code: out.code, usage: res.usage }
   }
-  const query = async <T>(name: string, args: Record<string, unknown> = {}): Promise<T> => {
-    const res = await sandbox.invoke({ ...base, method: 'query', state, payload: { query: name, arguments: args } as JsonValue, readOnly: true })
+  /** `ownRead`: only this device goes by the answer, as with a session's query. */
+  const query = async <T>(name: string, args: Record<string, unknown> = {}, ownRead = false): Promise<T> => {
+    const res = await sandbox.invoke({ ...base, method: 'query', state, payload: { query: name, arguments: args } as JsonValue, readOnly: true, ...(ownRead ? { ownRead } : {}) })
+    nodesRead = res.usage?.pageReads ?? 0
     if (!res.ok) throw new Error(`${res.code}:${'detail' in res ? String(res.detail) : ''}`)
     return res.value as T
   }
@@ -73,7 +75,7 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     const out = await query<{ base64?: string } | null>('readRange', { path })
     return out === null || out.base64 === undefined ? null : base64ToBytes(out.base64)
   }
-  return { cas, sandbox, moduleRoots, run, query, readFile, reads, state: () => state }
+  return { cas, sandbox, moduleRoots, run, query, readFile, reads, state: () => state, /** By the last query. */ nodesRead: () => nodesRead }
 }
 
 describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
@@ -876,5 +878,61 @@ describe('what a run left on the drive, worked out from its commands (`describeW
     await expect(written({ pageRoot: nowhere })).rejects.toMatchObject({ hash: 'd'.repeat(64) })
     await expect(written({}, 'append')).rejects.toMatchObject({ code: 'WASI_PROC_V3_WRITES_INVALID' })
     await expect(written({})).rejects.toMatchObject({ code: 'WASI_PROC_V3_WRITES_INVALID' })
+  })
+})
+
+describe('what has changed on a drive since it had another tree (`changed`)', () => {
+  interface Changed { readonly treeRoot: string | null; readonly changed: readonly string[] | null; readonly more: boolean }
+  const list = (files: readonly string[], content: string, ref: string): Files => files.map(path => [path, ref, content.length])
+
+  it('names the paths below a directory, or itself and what is in it, up to a limit', async () => {
+    const h = await vfsHarness(), root = () => h.query<string>('treeRoot'), changed = async (since: string | null, paths: readonly string[], limit?: number) => h.query<Changed>('changed', { since, paths, ...(limit === undefined ? {} : { limit }) })
+    expect(await changed(null, ['/'])).toEqual({ treeRoot: null, changed: [], more: false })
+    for (const path of ['/a/f', '/a/s/g', '/a-b', '/b/f', '/a/s/t/h']) expect((await h.run('writeFile', { path, text: 'x' })).ok).toBe(true)
+    const from = await root()
+    expect(await changed(from, ['/'])).toEqual({ treeRoot: from, changed: [], more: false })
+    expect((await changed(null, ['/a'])).changed).toEqual(['/a', '/a/f', '/a/s'])
+    expect((await changed(null, [''])).changed).toEqual(['/', '/a', '/a-b', '/b'])
+    expect((await changed(null, ['/a/', '/b/'])).changed).toEqual(['/a', '/a/f', '/a/s', '/a/s/g', '/a/s/t', '/a/s/t/h', '/b', '/b/f'])
+
+    await h.run('writeFile', { path: '/a/s/g', text: 'y' })
+    await h.run('delete', { path: '/a/s/t' })
+    await h.run('writeFile', { path: '/a-b', text: 'y' })
+    await h.run('chmod', { path: '/b/f', mode: 0o600 })
+    const now = await root()
+    expect(await changed(from, ['/a/'])).toEqual({ treeRoot: now, changed: ['/a/s/g', '/a/s/t', '/a/s/t/h'], more: false })
+    expect((await changed(from, ['/a'])).changed).toEqual([])
+    expect((await changed(from, ['/a/s'])).changed).toEqual(['/a/s/g', '/a/s/t'])
+    expect((await changed(from, ['/b', '/a/s/', '/a'])).changed).toEqual(['/b/f', '/a/s/g', '/a/s/t', '/a/s/t/h'])
+    expect(await changed(from, ['/a/'], 1)).toEqual({ treeRoot: now, changed: ['/a/s/g'], more: true })
+    expect(await changed(from, ['/a/', '/a/s'], 3)).toEqual({ treeRoot: now, changed: ['/a/s/g', '/a/s/t', '/a/s/t/h'], more: false })
+    // What is asked in no such form
+    for (const bad of [{ since: from }, { since: from, paths: ['a'] }, { since: 'x', paths: ['/a'] }]) expect(await h.query('changed', bad)).toBeNull()
+  })
+
+  it('reads the nodes that differ, and passes over what changed further below', async () => {
+    const h = await vfsHarness(), content = 'x', files = Array.from({ length: 20_000 }, (_, i) => `d${String(i % 200).padStart(3, '0')}/s/f${String(i).padStart(5, '0')}`).sort()
+    const blob = (text: string) => putBlobDag(h.cas, utf8(text), 'public').then(({ hash }) => casRef(hash))
+    expect((await h.run('writeTree', { path: '/a', tree: await putFileList(h.cas, list(files, content, await blob(content))) })).ok).toBe(true)
+    const from = await h.query<string>('treeRoot')
+    await h.run('writeFile', { path: '/elsewhere', text: 'y' })
+    const cost = async (paths: readonly string[], limit = 64) => ({ ...await h.query<Changed>('changed', { since: from, paths, limit }), nodes: h.nodesRead() })
+    const beside = await cost(['/a/'])
+    expect(beside.changed).toEqual([])
+    expect(beside.nodes).toBeLessThan(30)
+    await h.run('writeTree', { path: '/a', tree: await putFileList(h.cas, list(files, 'yy', await blob('yy'))) })
+    await h.run('writeFile', { path: '/a/z', text: 'z' })
+    expect(await cost(['/a/'], 1)).toMatchObject({ changed: ['/a/d000/s/f00000'], more: true })
+    expect((await cost(['/a/'], 1)).nodes).toBeLessThan(40)
+    // Each of the 200 directories has another content, and is the same as it was
+    expect((await cost(['/a'])).changed).toEqual(['/a/z'])
+  })
+
+  it('says to who asks this device that the older tree is gone, and to a program that it is missing', async () => {
+    const h = await vfsHarness()
+    await h.run('writeFile', { path: '/a', text: 'x' })
+    const treeRoot = await h.query<string>('treeRoot'), since = casRef('ab'.repeat(32))
+    expect(await h.query('changed', { since, paths: ['/'] }, true)).toEqual({ treeRoot, changed: null, more: false })
+    await expect(h.query('changed', { since, paths: ['/'] })).rejects.toMatchObject({ hash: 'ab'.repeat(32) })
   })
 })

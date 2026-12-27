@@ -56,6 +56,8 @@ export interface ProgramQueryOptions extends ProgramReadContext {
   readonly topic: string
   /** The results the queried topic keeps, for `ctx.results()`. */
   readonly results: readonly WriteResult[]
+  /** Others compare the answer with their own, so it depends on nothing that this device alone has or lacks. */
+  readonly shared?: boolean
   readonly maxFuel?: number
   /** Sibling domains exposed read-only via `ctx.domain(name)` during `query()` (never `reduce()`). */
   readonly domains?: Readonly<Record<string, DomainReadSnapshot>>
@@ -425,6 +427,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
         readOnly: true,
+        ...(queryOptions.shared === true ? {} : { ownRead: true }),
         maxFuel: queryOptions.maxFuel ?? options.queryFuel ?? 10_000_000,
       })
       if (!res.ok) throw new ProgramRejectedError(res.code, res.detail)

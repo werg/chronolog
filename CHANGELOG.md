@@ -25,6 +25,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking:** only the foreground of a terminal may read and set it. A shell that takes its terminal back after a command has to block or ignore SIGTTOU for that, as on Linux. With the end of a session's leader the foreground of its terminal gets SIGHUP: what a job is to leave behind needs a process group of its own. `/dev/tty` is there only for the session that has a terminal.
 - **HTTP as a file** ([PROC_HTTP.md](docs/PROC_HTTP.md#exchanges-through-devhttp)). A program writes a request to `/dev/http` and reads the answer as it comes, up to 256 at once, with `poll`, `dup` and `fork`. The process's record lists what is out (`exchanges`), and the owner's device delivers answers in numbered parts, many in one command and without a fence. `await_http` stays for now.
 - **Programs can watch files** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#watching-files)): `watch_open`, `watch_add` and `watch_remove` are Linux's inotify, for what the job's own programs do and for what others do to the drive. A job that waits for that says in its record what it watches (`watching`) and is woken when the drive changes there. Nothing polls, and a recursive watcher costs nothing for directories in which nothing changed.
+- **What has changed on a drive since then** is a query of `chronolog/vfs`: `changed { since, paths, limit }` compares two trees by the nodes that differ. A program can do the same with `changedKeys(from, to, { start, end, limit })` of `chronolog:prolly`, whose pinned ID is another one with it.
 - A process with a terminal has `COLORTERM=truecolor`.
 - `proc_ids` gives a process whose parent has ended the parent 0 in the same step already, and not only from the next on.
 - **A write goes out before its programs run**, to its peers and to the service, and always in the same way. It used to be held until its run had ended here, ran again whenever
@@ -40,6 +41,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- `chronolog/vfs` release 10: the query `changed` ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#a-long-running-job)).
 - `chronolog/proc-tree` release 14: `watching` in a process's record, and `step { wake: 'drive' }`, which needs no fence ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#a-long-running-job)).
 - `chronolog/proc-tree` release 13: `exchanges` in a process's record, and `deliver { kind: 'http', incarnation, answers }` for them ([PROC_HTTP.md](docs/PROC_HTTP.md#delivering)).
 - **`chronolog-wasm-rules/v3`: `nop`, `block`, `else` and `end` cost no fuel** ([WASM_RULES.md](docs/WASM_RULES.md)). They mark places, and no engine does anything for them. An interpreter's dispatch lies in as many blocks as it has opcodes, so a loop in Node cost five times what it does. Fuel, stored builds (builder v8, pausing compiler v6), proof guests and receipts all change: nothing made under v2 is taken.

@@ -1244,7 +1244,9 @@ processes take the same turns, and the job gives the same output and fuel, howev
   paths, sends `step { pid, wake: 'drive' }`. The command needs no fence: it may come late, twice or from several devices, and changes nothing once the job has seen that drive.
   Each step looks at the drive as it begins, woken or not. It has the leaves of the drive's tree that it saw last, and reads only those with
   another hash: among thousands of watched directories a changed file costs one leaf. What the job wrote itself is known by the step's operation ID (`opId`) in the entries and is not told twice. The root
-  changes with it, though, so a device that does not compare the paths may make one step for nothing. A read set names what was compared by a digest for each part of the drive (`trees`).
+  changes with it, though, so a device that does not compare the paths may make one step for nothing. The drive compares them for it: the query `changed { since, paths, limit }` of
+  `chronolog/vfs`, with `watching.drive` and the paths without their `/mnt`, answers `{ treeRoot, changed, more }`. `changed` has up to `limit` paths (64 if it is left out) that differ between the two trees, and is
+  empty where nothing does. It reads only nodes that differ. It is `null` where the device has nodes of the older tree no more: then wake the job, which looks for itself. A read set names what was compared by a digest for each part of the drive (`trees`).
 - **Terminal and signals.** The processes share the job's terminal. A signal to the job, and Ctrl-C typed at the terminal, go to the
   process group in its foreground: that of the first process, with all that is born into it, until `tty_set_group` puts another there. Each
   takes it at its next boundary. One that [stops or continues](#job-control) does so when it comes, between two steps. The first process leads the terminal's

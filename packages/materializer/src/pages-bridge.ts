@@ -141,9 +141,9 @@ export function diffRoots(fromRoot, toRoot) {
  */
 export const PROLLY_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
-const _prollyEmpty = _h.prollyEmpty, _prollyGet = _h.prollyGet, _prollyMutate = _h.prollyMutate, _prollyRange = _h.prollyRange, _prollyCount = _h.prollyCount, _prollySpliceTree = _h.prollySpliceTree;
+const _prollyEmpty = _h.prollyEmpty, _prollyGet = _h.prollyGet, _prollyMutate = _h.prollyMutate, _prollyRange = _h.prollyRange, _prollyCount = _h.prollyCount, _prollySpliceTree = _h.prollySpliceTree, _prollyChangedKeys = _h.prollyChangedKeys;
 const _parse = JSON.parse, _stringify = JSON.stringify, _Str = String;
-delete _h.prollyEmpty; delete _h.prollyGet; delete _h.prollyMutate; delete _h.prollyRange; delete _h.prollyCount; delete _h.prollySpliceTree;
+delete _h.prollyEmpty; delete _h.prollyGet; delete _h.prollyMutate; delete _h.prollyRange; delete _h.prollyCount; delete _h.prollySpliceTree; delete _h.prollyChangedKeys;
 export function createEmpty(options = {}) {
   return _prollyEmpty(_stringify(options ?? {}));
 }
@@ -165,6 +165,10 @@ export function range(root, options = {}) {
 }
 export function count(root) {
   return _prollyCount(_Str(root));
+}
+export function changedKeys(from, to, options = {}) {
+  const raw = _prollyChangedKeys(from === null ? '' : _Str(from), to === null ? '' : _Str(to), _stringify(options ?? {}));
+  return raw === '' ? null : _parse(raw);
 }
 export function spliceTree(root, spec = {}) {
   return _parse(_prollySpliceTree(_Str(root), _stringify(spec ?? {})));
@@ -192,7 +196,7 @@ export const PROLLY_BUILTIN_DESCRIPTOR = JSON.stringify({
   shim: PROLLY_MODULE_SHIM,
   format: '@chronolog/prolly root header / branch / leaf nodes; value blob links = prollyValueLinks(value): every ASCII cas:sha256-<64 hex> and every canonical CBOR ["cas", bstr(32)] reference it names, sorted and unique',
   transport: 'roots returned as cas:sha256- references, accepted as references or bare hashes; keys and values UTF-8 strings',
-  fuel: 'every CAS node read or written: 1 pageReads/pageWrites + hostBytesFuel(node bytes), charged as the walk proceeds; transfer: casBytes hostBytesFuel(bytes); spliceTree reads each node on the way to the paths it writes once, and no value beside them; range scans stop at limit or fuel',
+  fuel: 'every CAS node read or written: 1 pageReads/pageWrites + hostBytesFuel(node bytes), charged as the walk proceeds; transfer: casBytes hostBytesFuel(bytes); spliceTree reads each node on the way to the paths it writes once, and no value beside them; changedKeys reads the nodes that only one of the trees has, and no value; range scans and changedKeys stop at limit or fuel',
   reads: 'roots read that are neither in the invocation state nor produced/linked during it are reported to onCasRead',
 })
 

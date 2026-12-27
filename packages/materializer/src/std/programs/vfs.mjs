@@ -1,6 +1,7 @@
 import { read as blobRead, size as blobSize } from 'chronolog:blob';
 import { open as openPageFile } from 'chronolog:pages';
 import {
+  changedKeys as prollyChangedKeys,
   createEmpty as prollyEmpty,
   get as prollyGet,
   mutate as prollyMutate,
@@ -41,6 +42,34 @@ function normalizePath(raw) {
 
 function beneath(path, prefix) {
   return prefix === '/' || path === prefix || path.startsWith(prefix + '/');
+}
+
+/** The most paths that `changed` names, and that it looks at together. */
+const CHANGED_PATHS = 4096;
+
+/**
+ * Paths of `dir` and of what is in it (`deep`: everything below it) at which two trees differ: `most` of them, if there are so many. Null where the older
+ * tree cannot be read any more.
+ */
+function changedPaths(since, treeRoot, dir, deep, most) {
+  const prefix = dir === '/' ? '/' : dir + '/';
+  const own = dir === '/' ? [] : prollyChangedKeys(since, treeRoot, { start: dir, end: dir + '\0' });
+  if (own === null) return null;
+  const found = [...own];
+  // '0' comes right after '/'
+  const end = prefix.slice(0, -1) + '0';
+  for (let start = prefix, limit = most; found.length < most; limit = Math.min(CHANGED_PATHS, 4 * limit)) {
+    const keys = prollyChangedKeys(since, treeRoot, { start, end, limit });
+    if (keys === null) return null;
+    for (const key of keys) {
+      const below = deep ? -1 : key.indexOf('/', prefix.length);
+      if (below < 0) found.push(key);
+      // Whatever else has changed in there
+      start = below < 0 ? key + '\0' : key.slice(0, below) + '0';
+    }
+    if (keys.length < limit) break;
+  }
+  return found;
 }
 
 function pathPolicy(ctx) {
@@ -779,6 +808,19 @@ export const vfsComponent = {
     const qKind = q.query ?? q.kind;
     if (qKind === 'describe') return { supportsAssertReads: true };
     if (qKind === 'treeRoot') return cur.treeRoot;
+    if (qKind === 'changed') {
+      const since = q.since ?? null, limit = Number.isSafeInteger(q.limit) && q.limit > 0 ? Math.min(q.limit, CHANGED_PATHS) : 64;
+      const paths = Array.isArray(q.paths) ? q.paths.map(path => ({ dir: path === '' ? '/' : normalizePath(path), deep: typeof path === 'string' && path.endsWith('/') })) : [];
+      if ((since !== null && !TREE_ROOT_REF.test(since)) || paths.length === 0 || paths.some(({ dir }) => dir === null)) return null;
+      const changed = new Set();
+      for (const { dir, deep } of since === cur.treeRoot ? [] : paths) {
+        const found = changedPaths(since, cur.treeRoot, dir, deep, limit + 1);
+        if (found === null) return { treeRoot: cur.treeRoot, changed: null, more: false };
+        for (const path of found) changed.add(path);
+        if (changed.size > limit) break;
+      }
+      return { treeRoot: cur.treeRoot, changed: [...changed].slice(0, limit), more: changed.size > limit };
+    }
     if (qKind === 'stat') {
       const path = normalizePath(q.path);
       if (!path) return null;
@@ -866,6 +908,7 @@ export const vfsComponent = {
         { name: 'conflicts', description: 'List unresolved conflict forks', input: anyObj },
         { name: 'tree', description: 'List directory entries and Prolly tree root', input: anyObj },
         { name: 'treeDigest', description: 'Compute canonical SHA-256 digest of the VFS Prolly root', input: anyObj },
+        { name: 'changed', description: 'Paths that differ from the tree `since` (null: from nothing): { since, paths, limit? } → { treeRoot, changed, more }. `/a` in `paths` is itself and what is in it, `/a/` also all below that; the root is `` and `/`. `changed` is null where nodes of `since` are not here any more', input: anyObj },
         { name: 'treeRoot', description: 'Return the order-keyed Prolly tree root (a cas:sha256- reference)', input: anyObj },
       ],
     };
