@@ -22,9 +22,6 @@ import { HEX64, isRecord, jsCompare, limitsDoc, normalizeWasiProcessInvocation, 
 
 export const WASI_PROCESS_INPUT_FORMAT = 'chronolog-wasi-proof-input/v4' as const
 
-/** What a proof can name as the lowering of a program: of its exceptions, of its threads, or of the first and then the others. */
-export const LOWERINGS: ReadonlySet<string> = new Set([WASM_EXCEPTION_LOWERING, WASM_THREADS_LOWERING, `${WASM_EXCEPTION_LOWERING}+${WASM_THREADS_LOWERING}`])
-
 /**
  * The module a proof names for a program: the program itself, unless it throws or catches or has threads. The guest
  * runs neither exception nor atomic instructions, and neither does the runtime: both run what the lowerings of these names
@@ -182,9 +179,6 @@ function entryWitness(raw: Uint8Array): JsonValue {
  */
 /** Modules the proof runs instantiate, by metered-module hash (compiled once per process). */
 const PROOF_MODULES = new WasmModuleCache('wasi-process-proof')
-
-/** Tests: forget the compiled proof modules. */
-export function clearWasiProcessProofModules(): void { PROOF_MODULES.clear() }
 
 /** A compiled module for `bytes`; a large one not compiled yet stops the run to compile it asynchronously. */
 function proofModule(bytes: Uint8Array, wasmHash: string): WebAssembly.Module {

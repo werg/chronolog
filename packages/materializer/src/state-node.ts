@@ -36,7 +36,6 @@ export const MAX_STATE_NODE_CONTENT = 256
 /** The longest one in a store. A private state's lie sealed there: that takes up to 64 bytes, and 33 for each content. */
 export const MAX_STATE_PART_BYTES = MAX_STATE_NODE_BYTES + 64 + 33 * MAX_STATE_NODE_CONTENT
 export const MAX_STATE_LEVEL = 63
-export const MAX_STATE_NEAR = 0xffff
 
 /** Where a part of a state is found. Two devices may have cut the same state into other parts, so it is never signed or compared. */
 export interface StatePart {

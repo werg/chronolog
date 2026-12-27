@@ -4,7 +4,6 @@ import { encodeKernelCbor } from './cbor-helper.js'
 export const MLDSA65_PUBLIC_KEY_BYTES = 1952
 export const MLDSA65_SIGNATURE_BYTES = 3309
 export const MLKEM768_PUBLIC_KEY_BYTES = 1184
-export const HASH_HEX_RE = /^[0-9a-f]{64}$/u
 
 /** Who may read a domain's entries: everybody (`public`), or a key group, by its name. */
 export type FactLabel = string
