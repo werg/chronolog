@@ -17,6 +17,7 @@ import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
 import { tightenWasmModule } from './wasm-tight.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { WASM_COMPILE_BUDGET } from './wasm-compile-budget.js'
+import { forkSourceOf } from './wasm-fork-build.js'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, wasiProcV3Build, WASI_PROC_V3_DESCRIPTOR_FORMAT,
   WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
@@ -308,6 +309,48 @@ describe('one-shot builds', () => {
     await expect(run(device, store())).rejects.toMatchObject({ hash: computeBlobDagHash(counter) })
   })
 
+  it('a build that stops names its program and leaves it out, and a run that takes it reads the program where that is', async () => {
+    const lowering = 'stopping', build = wasiProcV3Build(counter, { maxMemoryBytes: MEMORY, lowering }), named = computeBlobDagHash(counter)
+    expect(forkSourceOf(build)).toMatchObject({ named, needsProgram: true })
+    const holds = (of: Uint8Array, bytes: Uint8Array) => Buffer.from(of).includes(Buffer.from(bytes))
+    expect(holds(build, counter.subarray(8))).toBe(false)
+    // Lowering makes another module of one that throws, which nobody else has: that one is in the build
+    const throwing = wasiProcV3Build(cxx, { maxMemoryBytes: MEMORY, lowering })
+    expect(forkSourceOf(throwing)).toMatchObject({ named: computeBlobDagHash(cxx), needsProgram: false })
+    expect(holds(throwing, lowerWasmExceptions(cxx))).toBe(true)
+
+    const key = wasiProcV3BuildKey(named, { maxMemoryBytes: MEMORY, lowering })
+    const page = async (pinned: Uint8Array) => {
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), whole = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const pkg = (await putPackageDag(whole, {
+        runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': counter }, wasm: { entry: 'bin/p.wasm', abi: 'wasi-proc-v3' },
+        tool: { bin: { p: 'bin/p.wasm' }, builds: { [key]: casRef((await putBlobDag(cas, pinned)).hash) } },
+      })).hash, node = (await whole.get(pkg, 'public'))!
+      await cas.put(node.bytes, node.links, 'public')
+      const run = async () => {
+        cold()
+        resetPerfCounters()
+        const { output } = await executeWasiProcV3({
+          cas, partition: 'public', context: {}, inputs: { args: ['p'] },
+          descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(pkg), maxMemoryBytes: MEMORY, maxFuel: FUEL },
+        })
+        return { output, taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
+      }
+      return { cas, run }
+    }
+    const { cas, run } = await page(build)
+    // The program is waited for as any content
+    await expect(run()).rejects.toMatchObject({ hash: named })
+    await putBlobDag(cas, counter)
+    const { output, taken } = await run()
+    expect(output).toMatchObject({ stdout: 'ok\n' })
+    expect(taken).toBe(1)
+    // What is of another program is no build of this one: it is built from its source
+    const other = await page(throwing)
+    await putBlobDag(other.cas, counter)
+    expect(await other.run()).toEqual({ output, taken: 0 })
+  })
+
   it('takes the form that stops wherever a program runs: as the first of a run, and started by another', async () => {
     const key = (tool: Uint8Array, lowering: 'static' | 'stopping') => wasiProcV3BuildKey(computeBlobDagHash(tool), { maxMemoryBytes: MEMORY, lowering })
     const parent = wasm(`(module
@@ -372,7 +415,7 @@ describe('one-shot builds', () => {
     const made = tightenWasmModule(counter, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
     expect(bytesToHex(sha256Sync(made)), 'bump WASI_PROC_V3_BUILDER, then this digest').toBe(PINNED_BUILD)
     const stopping = wasiProcV3Build(counter, { maxMemoryBytes: MEMORY, lowering: 'stopping' })
-    expect(bytesToHex(sha256Sync(stopping)), 'bump WASM_CONTINUATION_COMPILER, which its key names, then this digest').toBe(PINNED_STOPPING_BUILD)
+    expect(bytesToHex(sha256Sync(stopping)), 'bump WASI_PROC_V3_BUILDER, or the compiler that its key names too, then this digest').toBe(PINNED_STOPPING_BUILD)
   })
 
   it('asks the session from a reducer worker: find, then built, under the session\'s rules', async () => {
@@ -402,5 +445,5 @@ describe('one-shot builds', () => {
   })
 })
 
-const PINNED_STOPPING_BUILD = '990660dc63a6c1eacf7705a62c16c384df35b14e501847f90a5e15dcbd610219'
+const PINNED_STOPPING_BUILD = '59c79410cca21d1f3efc659a263bc261c2b08427b4e2cddef629a59f36f89e7f'
 const PINNED_BUILD = 'd10a02a6d4761d0338526319cfa6b2d566909d841b18ce5998d44a98a1cbfb4c'

@@ -49,6 +49,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Short runs are claimed together.** What a device's writes came to goes out in one entry 1.5 seconds after the first of them, however often the device syncs meanwhile. Until now each sync sent what it had, so one short write made two entries. Long runs, which others wait for, are claimed at once as before.
   - `sync()` and `syncWithHost()` don't send claims any more. A `LogSession` used without an application puts them into its outbox by itself (`onClaimed`), or at once with `publishAttestations()`. `close()` of an application sends what is owed. `owesClaims` and `owesPromised` are gone.
   - Claims that could not be made, as where what a run came to could not be read, are tried again. They were lost.
+- **Breaking: the build of a program that stops names the program and doesn't hold it again** ([WASI_DYNAMIC_LINKING.md](docs/WASI_DYNAMIC_LINKING.md)). `WASI_PROC_V3_BUILDER` is `v9`, so builds that an image or a package pins have to be made anew. Whoever takes such a build needs the program too, and waits for it as for any content.
 
 ### On-log modules
 
