@@ -19,6 +19,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod admission;
+pub mod calls;
 pub mod cas;
 pub mod cbor;
 pub mod content;
@@ -31,6 +32,7 @@ pub mod schedule;
 pub mod shared_maps;
 pub mod sockets;
 pub mod statement;
+pub mod stops;
 pub mod vfs;
 pub mod view;
 #[cfg(feature = "reference")]

@@ -5,10 +5,10 @@ import {
 } from '../../packages/materializer/src/wasi-process-verifier.js'
 import { FuelMeter } from '../../packages/materializer/src/wasm-sandbox.js'
 
-/** The committed process receipts (`proofs/wasi/fixtures/proofs` + `proofs-sp1`) under the pinned checkers: the same answers and fuel in Node, Chromium and workerd. */
+/** The committed process receipts (`proofs/wasi/fixtures/proofs` + `proofs-sp1`, `proofs/wasm-native/fixtures`) under the pinned checkers: the same answers and fuel in Node, Chromium and workerd. */
 export interface ProbeInput {
-  /** `image`: a jet's or SP1 VK's, 32 bytes. Without it the receipt is one of the RISC Zero reference image. Byte fields accept base64 strings or byte arrays. */
-  proofs: { name: string; profile?: WasiProcessProofProfile; receipt: string | number[]; journal: string | number[]; image?: string | number[] }[]
+  /** `module`: the program of a Wasm-native proof. `image`: a jet's, an SP1 VK's or what a hidden program is known by, 32 bytes. Without them the receipt is one of the RISC Zero reference image. Byte fields accept base64 strings or byte arrays. */
+  proofs: { name: string; profile?: WasiProcessProofProfile; receipt: string | number[]; journal: string | number[]; image?: string | number[]; module?: string | number[] }[]
 }
 
 export interface ProbeResult { fuel: Record<string, number>; refused: number; ms: number }
@@ -27,11 +27,13 @@ export async function probe(
   input: ProbeInput,
   staticModule?: WebAssembly.Module,
   staticSp1Module?: WebAssembly.Module,
+  staticWasmNativeModule?: WebAssembly.Module,
 ): Promise<ProbeResult> {
   const started = performance.now()
   // A runtime that compiles nothing is given the metered modules
   if (staticModule !== undefined) installReceiptVerifierModule(staticModule, 'risc0-wasi/v1')
   if (staticSp1Module !== undefined) installReceiptVerifierModule(staticSp1Module, 'sp1-rv64-wasi/v1')
+  if (staticWasmNativeModule !== undefined) installReceiptVerifierModule(staticWasmNativeModule, 'wasm-native/v1')
   const fuel: Record<string, number> = {}
   let refused = 0
   const refuses = (what: string, run: () => void) => {
@@ -44,7 +46,7 @@ export async function probe(
     name: p.name,
     profile: p.profile ?? 'risc0-wasi/v1',
     proof: {
-      receipt: decodeBytes(p.receipt), journal: decodeBytes(p.journal), ...(p.image === undefined ? {} : { image: decodeBytes(p.image) }),
+      receipt: decodeBytes(p.receipt), journal: decodeBytes(p.journal), ...(p.image === undefined ? {} : { image: decodeBytes(p.image) }), ...(p.module === undefined ? {} : { module: decodeBytes(p.module) }),
     } satisfies ReceiptProof,
   }))
   for (const { name, profile, proof } of proofs) {
@@ -55,7 +57,7 @@ export async function probe(
     verifier.verify(proof, { fuel: again, maxReceiptBytes })
     assert(first.used === again.used, `${name}: another fuel the second time`)
     fuel[name] = first.used
-    const { receipt, journal, image } = proof
+    const { receipt, journal, image, module } = proof as ReceiptProof
     const other = proofs.find(q => q.proof.journal.length !== journal.length || q.proof.journal.some((b, idx) => b !== journal[idx]))!.proof
     refuses(`${name} with a changed receipt`, () => verifier.verify({ ...proof, receipt: changed(receipt, receipt.length - 1) }, { maxReceiptBytes }))
     refuses(`${name} cut short`, () => verifier.verify({ ...proof, receipt: receipt.slice(0, 40) }, { maxReceiptBytes }))
@@ -63,7 +65,9 @@ export async function probe(
     refuses(`${name} with a longer journal`, () => verifier.verify({ ...proof, journal: Uint8Array.from([...journal, 32]) }, { maxReceiptBytes }))
     refuses(`${name} with another run's journal`, () => verifier.verify({ ...proof, journal: other.journal }, { maxReceiptBytes }))
     refuses(`${name} for another image`, () => verifier.verify({ receipt, journal, image: image === undefined ? new Uint8Array(32).fill(1) : changed(image, 0) }, { maxReceiptBytes }))
-    if (image !== undefined) refuses(`${name} as the reference image's`, () => verifier.verify({ receipt, journal }, { maxReceiptBytes }))
+    // A program with one more section that does nothing
+    if (module !== undefined) refuses(`${name} for another program`, () => verifier.verify({ receipt, journal, module: Uint8Array.from([...module, 0, 2, 1, 120]) }, { maxReceiptBytes }))
+    if (image !== undefined || module !== undefined) refuses(`${name} as the reference image's`, () => verifier.verify({ receipt, journal }, { maxReceiptBytes }))
     refuses(`${name} on too little fuel`, () => verifier.verify(proof, { fuel: new FuelMeter(first.used - 1), maxReceiptBytes }))
   }
   return { fuel, refused, ms: Math.round(performance.now() - started) }

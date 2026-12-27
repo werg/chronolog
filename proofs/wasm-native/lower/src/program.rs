@@ -124,13 +124,17 @@ pub enum Border {
     SystemFrame = 6,
     /// How much fuel there may be in the time before the program has used up what it was given: only for whoever makes the proof, who has to stop it there.
     Allowed = 7,
-    Arguments = 8,
+    /// The time from which on the program's turn is over.
+    Due = 8,
+    Arguments = 9,
 }
 impl Border {
     pub const fn cell(self) -> u64 {
         Space::Border.first_cell() + self as u64
     }
 }
+/// The program has asked whether others go on, as [`Border::Why`] has it.
+pub const ASKED: u64 = 4;
 /// The first import of a program, as [`Border::Why`] has it.
 pub const CALL: u64 = 16;
 /// Calls of the system have fewer arguments.
@@ -157,7 +161,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Go, Bear, Settle, Halt, FSum, FMul
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Due, Go, Bear, Settle, Halt, FSum, FMul
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

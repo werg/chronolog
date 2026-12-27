@@ -6,7 +6,7 @@ import {
 } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import type * as VerifierWasm from '../../materializer/src/receipt-verifier-wasm.js'
-import { scenarioStore, seedDrive, type Case } from '../../materializer/src/wasi-process-proof-fixture.js'
+import { EARLIER_RULES, restated, scenarioStore, seedDrive, type Case } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 
 /** Runs `zk verify` on the proof file the command names, as a shell does, and keeps the verdict. */
@@ -33,7 +33,8 @@ vi.mock('../../materializer/src/receipt-verifier-wasm.js', async original => {
 async function pipelineBundle(forged = false): Promise<string> {
   const cases = JSON.parse(readFileSync(new URL('../../../proofs/wasi/fixtures/cases.json', import.meta.url), 'utf8')) as Case[]
   const st = await scenarioStore(cases.find(c => c.name === 'pipeline')!.scenario)
-  const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
+  // The receipt is of a run by the rules before. `zk` checks receipts and says by which rules a run went, and whoever asks it decides
+  const run = restated(await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' }), { rules: EARLIER_RULES })
   const receipt = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/proofs/pipeline/receipt.bin', import.meta.url)))
   if (forged) receipt[receipt.length - 9]! ^= 1
   const certificate = await putWasiProcessProof(st.cas, { profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt, run })

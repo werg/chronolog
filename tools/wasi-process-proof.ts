@@ -1,7 +1,7 @@
 /**
  * Differential fixtures for `wasi-proc-v3` process proofs (`proofs/wasi`, docs/WASI_PROCESS_PROOFS.md).
  *
- *   node --import tsx tools/wasi-process-proof.ts fixtures          regenerate proofs/wasi/fixtures/cases.json
+ *   node --import tsx tools/wasi-process-proof.ts fixtures          regenerate proofs/system/cases.json
  *   node --import tsx tools/wasi-process-proof.ts run <scenario.json> print the journal, output and witness
  *   node --import tsx tools/wasi-process-proof.ts input <case> <out.json>  write a case's witness (absolute module paths)
  *   node --import tsx tools/wasi-process-proof.ts folded <proofs-dir> <out.json>
@@ -29,7 +29,7 @@ import binaryen from 'binaryen'
 import { bytesToBase64, bytesToHex, concatBytes } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { DESCRIPTOR_PASSING } from '../packages/materializer/src/wasi-descriptor-passing-fixture.js'
-import { FIXTURES, generateCases, runScenario, type Case, type Scenario } from '../packages/materializer/src/wasi-process-proof-fixture.js'
+import { CASES, FIXTURES, generateCases, runScenario, type Case, type Scenario } from '../packages/materializer/src/wasi-process-proof-fixture.js'
 import { putShownWasiProcessProof, runWasiProcessForProof, showWasiProcessRun, wasiProcessProofBundle, type WasiProcessEngine, type WasiProcessProofInput } from '../packages/materializer/src/wasi-process-proof.js'
 import { createSp1ProverClient } from '../packages/materializer/src/sp1-prover-client.js'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '../packages/materializer/src/wasi-proc-v3.js'
@@ -41,13 +41,17 @@ import type { JsonValue } from '@chronolog/protocol'
 /** What the provers say of a proof, without what is no part of its certificate. */
 const engineOf = (proof: WasiProcessEngine): WasiProcessEngine => proof.engine === 'reference' ? { profile: proof.profile, engine: proof.engine, image: proof.image }
   : proof.engine === 'jet' ? { profile: proof.profile, engine: proof.engine, image: proof.image, jet: proof.jet }
-    : { profile: proof.profile, engine: proof.engine, image: proof.image, sp1: proof.sp1 }
+    : proof.engine === 'aot' ? { profile: proof.profile, engine: proof.engine, image: proof.image, sp1: proof.sp1 }
+      : { profile: proof.profile, engine: proof.engine, image: proof.image }
 
 if (process.argv[2] === 'fixtures') {
-  const path = resolve(FIXTURES, 'cases.json'), threads = binaryen.parseText(await readFile(resolve(FIXTURES, 'threads.wat'), 'utf8'))
-  threads.setFeatures(binaryen.Features.All)
-  if (threads.validate() !== 1) throw new Error('threads.wat')
-  await writeFile(resolve(FIXTURES, 'threads.wasm'), lowerWasmThreads(threads.emitBinary()))
+  const path = CASES
+  for (const name of ['threads', 'long-threads']) {
+    const threads = binaryen.parseText(await readFile(resolve(FIXTURES, `${name}.wat`), 'utf8'))
+    threads.setFeatures(binaryen.Features.All)
+    if (threads.validate() !== 1) throw new Error(`${name}.wat`)
+    await writeFile(resolve(FIXTURES, `${name}.wasm`), lowerWasmThreads(threads.emitBinary()))
+  }
   const posix = resolve(FIXTURES, 'posix-v1')
   for (const name of await readdir(posix)) if (name.endsWith('.wat')) {
     const program = binaryen.parseText(await readFile(resolve(posix, name), 'utf8'))

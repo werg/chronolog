@@ -13,6 +13,7 @@ use alloc::format;
 use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
+use chronolog_wasi_proof_core::stops::Asks;
 use chronolog_wasi_proof_core::admission;
 use chronolog_wasi_proof_core::cas::blob_dag_hash;
 use chronolog_wasi_proof_core::host::Stop;
@@ -87,7 +88,9 @@ fn operand(value: Option<ConstExpr>, globals: &[GlobalDef]) -> Option<ConstExpr>
 /// `admission::may_run_whole`).
 pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: TargetArch) -> Result<CompiledModule, Stop> {
     let admitted = admission::admit(bytes, max_memory_bytes)?;
-    let whole = admission::may_run_whole(bytes, child).unwrap_or(true);
+    let asks = admission::asks(bytes, false, child);
+    let whole = asks.is_none();
+    let asks = asks.unwrap_or_default();
     let module_hash = blob_dag_hash(bytes);
     let clamp_pages = (max_memory_bytes / 65_536) as u32;
 
@@ -223,7 +226,7 @@ pub fn compile_module(bytes: &[u8], max_memory_bytes: u64, child: bool, target: 
             Payload::CodeSectionEntry(body) => {
                 let func_idx = imports.len() + defined_idx;
                 let type_idx = func_type_indices[func_idx];
-                let compiled = compile_function(body, type_idx, &types, &func_type_indices, &mut stats)?;
+                let compiled = compile_function(body, type_idx, &types, &func_type_indices, asks.get(defined_idx).copied().unwrap_or_default(), &mut stats)?;
                 stats.defined_funcs += 1;
                 stats.ir_ops += compiled.ops.len();
                 stats.max_frame_slots = stats.max_frame_slots.max(compiled.frame_slots);
@@ -331,6 +334,7 @@ struct FuncCompiler<'a> {
     ops: Vec<Op>,
     br_tables: Vec<u32>,
     places: Vec<(u32, u32)>,
+    asks: Vec<u32>,
     ctrl: Vec<CtrlFrame>,
     /// Index of the current stretch's `Op::ChargeFuel(0)` placeholder to backpatch on stretch close.
     stretch_charge_idx: usize,
@@ -765,6 +769,7 @@ fn compile_function(
     type_idx: u32,
     types: &[FuncSig],
     func_type_indices: &[u32],
+    asks: Asks,
     stats: &mut CompileStats,
 ) -> Result<CompiledFunc, Stop> {
     let sig = &types[type_idx as usize];
@@ -795,6 +800,7 @@ fn compile_function(
         ops: Vec::new(),
         br_tables: Vec::new(),
         places: Vec::new(),
+        asks: Vec::new(),
         ctrl: vec![CtrlFrame {
             kind: CtrlKind::Function,
             param_count: 0,
@@ -815,6 +821,9 @@ fn compile_function(
     };
 
     fc.ops.push(Op::EnterDepth(depth_weight));
+    if asks.entry {
+        fc.asks.push(fc.ops.len() as u32);
+    }
     fc.start_stretch();
 
     let mut ops_reader = body.get_operators_reader().map_err(|e| Stop::Fault(format!("OPS: {e}")))?;
@@ -853,6 +862,9 @@ fn compile_function(
                 let loop_label = fc.ops.len() as u32;
                 if !unreach {
                     fc.places.push((loop_label, at));
+                }
+                if asks.loops {
+                    fc.asks.push(loop_label);
                 }
                 fc.start_stretch();
                 fc.ctrl.push(CtrlFrame {
@@ -1406,5 +1418,6 @@ fn compile_function(
         ops: fc.ops,
         br_tables: fc.br_tables,
         places: fc.places,
+        asks: fc.asks,
     })
 }

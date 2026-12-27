@@ -2,6 +2,53 @@
 
 use chronolog_wasi_proof_core::{cas::hex, request, statement::Outcome};
 
+/// Runs a case, and what it finds goes to `failures`.
+fn compare(case: &serde_json::Value, dir: &std::path::Path, failures: &mut Vec<String>) {
+    let name = case["name"].as_str().unwrap();
+    // An unprovable run has no witness: run the bare invocation, which must refuse too.
+    let input = if case["input"].is_object() {
+        case["input"].clone()
+    } else {
+        let s = &case["scenario"];
+        serde_json::json!({
+            "format": "chronolog-wasi-proof-input/v4", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
+            "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
+            "saltHex": "0".repeat(64), "placeHex": "", "byHex": "0".repeat(64),
+        })
+    };
+    let (inv, module) = request::read(&input.to_string(), dir).unwrap();
+    let result = chronolog_wasi_proof_core::reference::run(inv, &module);
+    match (case["journal"].as_str(), case["unprovable"].as_str().or(case["refused"].as_str()), result) {
+        (Some(journal), None, Ok(f)) if hex(&f.journal) == journal => {}
+        // The leaves say which fields differ
+        (Some(_), None, Ok(f)) => {
+            let differing: Vec<_> = chronolog_run_statement::FIELDS.iter().filter(|i| case["leaves"][**i as usize].as_str() != Some(&hex(&f.stated.leaves[**i as usize]))).collect();
+            failures.push(format!("{name}: differs from the runtime in {differing:?}: {} {}", f.output(), f.reads()));
+        }
+        (Some(_), None, Err(e)) => failures.push(format!("{name}: reference failed: {e}")),
+        (_, Some(reason), Err(e)) => {
+            let import = reason.rsplit(':').next().unwrap();
+            if !e.contains(import) {
+                failures.push(format!("{name}: expected a refusal naming {import}, got {e}"));
+            }
+        }
+        (_, Some(_), Ok(_)) => failures.push(format!("{name}: reference proved an unprovable run")),
+        _ => failures.push(format!("{name}: fixture needs journal or unprovable")),
+    }
+    // The same run hidden, for a place, and able to take other proofs
+    if let (Some(name_of), None) = (case["hidden"].as_str(), case["refused"].as_str()) {
+        let mut input = input;
+        input["saltHex"] = "5a".repeat(32).into();
+        input["placeHex"] = "a5".repeat(32).into();
+        input["byHex"] = "e7".repeat(32).into();
+        let (inv, module) = request::read(&input.to_string(), dir).unwrap();
+        let journal = hex(&chronolog_wasi_proof_core::reference::run(inv, &module).unwrap().journal);
+        if journal != format!("{name_of}{}", "e7".repeat(32)) {
+            failures.push(format!("{name}: hidden it has the name {journal}"));
+        }
+    }
+}
+
 /// Differential fixtures shared with `packages/materializer/src/wasi-process-proof.test.ts`:
 /// the TypeScript runtime and this reference engine must commit the same journal bytes.
 #[test]
@@ -10,52 +57,19 @@ fn reference_matches_the_runtime_journals() {
     let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("../../system/cases.json")).unwrap()).unwrap();
     let cases = cases.as_array().unwrap();
     assert!(cases.len() >= 32, "fixture list shrank");
-    let mut failures = Vec::new();
-    for case in cases {
-        let name = case["name"].as_str().unwrap();
-        // An unprovable run has no witness: run the bare invocation, which must refuse too.
-        let input = if case["input"].is_object() {
-            case["input"].clone()
-        } else {
-            let s = &case["scenario"];
-            serde_json::json!({
-                "format": "chronolog-wasi-proof-input/v4", "module": s["module"], "args": s["args"], "env": {}, "cwd": "/mnt",
-                "timeMs": s["timeMs"], "intentId": s["intentId"], "maxFuel": s["maxFuel"], "maxMemoryBytes": s["maxMemoryBytes"], "processes": s["processes"],
-                "saltHex": "0".repeat(64), "placeHex": "", "byHex": "0".repeat(64),
-            })
+    // Some compute for many turns, so several run at once
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let some = || {
+            let mut failures = Vec::new();
+            while let Some(case) = cases.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                compare(case, &dir, &mut failures);
+            }
+            failures
         };
-        let (inv, module) = request::read(&input.to_string(), &dir).unwrap();
-        let result = chronolog_wasi_proof_core::reference::run(inv, &module);
-        match (case["journal"].as_str(), case["unprovable"].as_str().or(case["refused"].as_str()), result) {
-            (Some(journal), None, Ok(f)) if hex(&f.journal) == journal => {}
-            // The leaves say which fields differ
-            (Some(_), None, Ok(f)) => {
-                let differing: Vec<_> = chronolog_run_statement::FIELDS.iter().filter(|i| case["leaves"][**i as usize].as_str() != Some(&hex(&f.stated.leaves[**i as usize]))).collect();
-                failures.push(format!("{name}: differs from the runtime in {differing:?}: {} {}", f.output(), f.reads()));
-            }
-            (Some(_), None, Err(e)) => failures.push(format!("{name}: reference failed: {e}")),
-            (_, Some(reason), Err(e)) => {
-                let import = reason.rsplit(':').next().unwrap();
-                if !e.contains(import) {
-                    failures.push(format!("{name}: expected a refusal naming {import}, got {e}"));
-                }
-            }
-            (_, Some(_), Ok(_)) => failures.push(format!("{name}: reference proved an unprovable run")),
-            _ => failures.push(format!("{name}: fixture needs journal or unprovable")),
-        }
-        // The same run hidden, for a place, and able to take other proofs
-        if let (Some(name_of), None) = (case["hidden"].as_str(), case["refused"].as_str()) {
-            let mut input = input;
-            input["saltHex"] = "5a".repeat(32).into();
-            input["placeHex"] = "a5".repeat(32).into();
-            input["byHex"] = "e7".repeat(32).into();
-            let (inv, module) = request::read(&input.to_string(), &dir).unwrap();
-            let journal = hex(&chronolog_wasi_proof_core::reference::run(inv, &module).unwrap().journal);
-            if journal != format!("{name_of}{}", "e7".repeat(32)) {
-                failures.push(format!("{name}: hidden it has the name {journal}"));
-            }
-        }
-    }
+        let all: Vec<_> = (0..4).map(|_| scope.spawn(some)).collect();
+        all.into_iter().flat_map(|of| of.join().unwrap()).collect()
+    });
     assert!(failures.is_empty(), "{} of {} cases differ:\n{}", failures.len(), cases.len(), failures.join("\n"));
 }
 

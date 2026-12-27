@@ -143,9 +143,17 @@ impl Cpu {
     }
     /// `fuel`: what the row costs, as it is added to the time.
     fn go_for(mut self, next: Lin, frame: Lin, fuel: Lin) -> Chip {
-        let step = &self.on.shl(TICK.ilog2() as usize) ^ &fuel;
+        let later = self.later(&fuel);
+        self.go_at(next, frame, later)
+    }
+    /// The time after a row that costs so much.
+    fn later(&mut self, fuel: &Lin) -> Lin {
+        let step = &self.on.shl(TICK.ilog2() as usize) ^ fuel;
         let (later, over) = self.c.add_carries(&self.time, &step, &Lin::default());
         self.c.assert_zero(&over.shr(63));
+        later
+    }
+    fn go_at(mut self, next: Lin, frame: Lin, later: Lin) -> Chip {
         self.c.flush(
             false,
             tag::STATE,
@@ -421,6 +429,17 @@ fn chip(class: Class) -> Chip {
             m.c.assert_zero(&a.shr(64 - FUEL_BIT as usize));
             let (next, frame) = (m.next(), m.frame.clone());
             m.go_for(next, frame, a.shl(FUEL_BIT as usize))
+        }
+        Due => {
+            // Constants: the cell that says when, where to go then, and what it costs beside
+            let mut m = Cpu::new(class, "due", 3);
+            let due = m.read(m.k[0].clone());
+            let fuel = &m.fields.shr(60).shl(FUEL_BIT as usize) ^ &m.k[2];
+            let later = m.later(&fuel);
+            let reached = m.c.add_carries(&later, &(&due ^ u64::MAX), &Lin::constant(1)).1;
+            let change = m.c.and(&reached.top(), &m.k[1]);
+            let (next, frame) = (&m.next() ^ &change, m.frame.clone());
+            m.go_at(next, frame, later)
         }
         Go => {
             // Only the system has such lines: it goes to a program, or on where it was itself
@@ -1173,14 +1192,16 @@ struct Birth {
 /// Which cells are read for others, and when, in the order of time. A run finds out what it inherits as it goes, and then these reads belong to where it was before: so it runs twice.
 type Plan = Vec<(u64, Vec<u64>)>;
 
-/// For tests: how a prover would begin one cell of a region, against what the region's line says. All else in its rows fits to that.
+/// For tests: a prover that goes against one row. All else in its rows fits to that.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lie {
-    /// With what the other region has there when this one first uses it.
+    /// The cell of a region begins with what the other one has there when this one first uses it.
     Late(u64),
-    /// As if nobody had ever used it.
+    /// It begins as if nobody had ever used it.
     Fresh(u64),
+    /// This one of all places that end turns, by their order in the run, does the opposite.
+    Turn(usize),
 }
 
 #[derive(Clone)]
@@ -1844,6 +1865,16 @@ impl Passes for Program {
                         return Err(Stop::Trap("more fuel than there is room for".into()));
                     }
                     later = now + TICK + (a[0] << FUEL_BIT);
+                }
+                Class::Due => {
+                    let due = m.read(k0, now);
+                    debug_assert_eq!(head.len(), 6);
+                    row!(class, i.c, due);
+                    later += k2;
+                    let turns = rows[class].len() / (6 + 3 + 2);
+                    if (later >= due[0]) != (lie == Some(Lie::Turn(turns))) {
+                        next ^= k1 as u32;
+                    }
                 }
                 Class::Go => {
                     let a = m.read(slot(i.a), now);

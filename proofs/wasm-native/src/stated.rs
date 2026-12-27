@@ -178,7 +178,9 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     };
     let header = &root.header;
     let begins = header.segments_fit && header.start_func.is_some();
-    let unit = at.filter(|_| begins).map(|at| lower::beside(&root, at)).transpose()?;
+    let unit = at.filter(|_| begins);
+    // Only a program that somebody started has others beside it from its first line on, and asks for them
+    let unit = unit.map(|at| lower::beside(if at.number == 1 { &root } else { &child }, at)).transpose()?;
     let flags = [
         true,
         header.segments_fit,

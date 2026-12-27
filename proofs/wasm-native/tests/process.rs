@@ -316,21 +316,12 @@ fn a_child_begins_as_its_parent_was() {
     let region = |number: u64| REGIONS[3].0 ^ number << REGIONS[3].1;
     let cell = region(2) ^ 64 / 8;
     // A prover who lets it begin otherwise has a run of another name, where all but one thing fits
-    let left = |run: &Run| {
-        let shards = run.split(1, &mut rng());
-        let used = chips().into_iter().zip(&shards.sizes);
-        let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
-        let columns = shards.columns(0);
-        let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-        let left = leftovers(&used, &program.boundary(&run.shown));
-        left.into_iter().map(|(tag, ..)| tag).collect::<std::collections::BTreeSet<_>>()
-    };
     const CHAIN: u64 = 4;
     const BIRTH: u64 = 14;
     for (lie, stops) in [(Lie::Late(cell), BIRTH), (Lie::Fresh(cell), CHAIN)] {
         let run = program.passes(&asked, MOST, u64::MAX, Some(lie)).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
-        assert_eq!(left(&run), [stops].into(), "{lie:?}");
+        assert_eq!(uneven(&program, &run), [stops].into(), "{lie:?}");
         let wrong = std::panic::AssertUnwindSafe(|| holds(&program, &run, true));
         assert!(!std::panic::catch_unwind(wrong).unwrap_or(false), "{lie:?}");
     }
@@ -370,6 +361,59 @@ fn a_child_begins_as_its_parent_was() {
     assert_eq!(line[width - 1], n);
     line[width - 1] += 1;
     assert!(!sound(&program, &run));
+}
+
+/// What finds nobody to take it, by kind.
+fn uneven(program: &Program, run: &Run) -> std::collections::BTreeSet<u64> {
+    let shards = run.split(1, &mut rng());
+    let used = chips().into_iter().zip(&shards.sizes);
+    let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
+    let columns = shards.columns(0);
+    let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
+    let left = leftovers(&used, &program.boundary(&run.shown));
+    left.into_iter().map(|(tag, ..)| tag).collect()
+}
+
+/// A program goes on until its turn is over. Whoever cuts it earlier lets the other one write first.
+#[test]
+fn a_turn_ends_where_it_is_over() {
+    let module = wat::parse_str(
+        r#"(module
+          (import "wasi_ext" "fork" (func $fork (param i32 i32) (result i32)))
+          (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+          (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          (memory (export "memory") 1) (data (i32.const 0) "pc")
+          (func $say (param i32)
+            (i32.store (i32.const 64) (local.get 0)) (i32.store (i32.const 68) (i32.const 1))
+            (drop (call $write (i32.const 1) (i32.const 64) (i32.const 1) (i32.const 72))))
+          (func (export "_start") (local $n i32)
+            (drop (call $fork (i32.const 0) (i32.const 16)))
+            (if (i32.eqz (i32.load (i32.const 16))) (then (call $say (i32.const 1)) (call $exit (i32.const 0))))
+            (loop $l (local.set $n (i32.add (local.get $n) (i32.const 1))) (br_if $l (i32.lt_u (local.get $n) (i32.const 10))))
+            (call $say (i32.const 0))
+            (drop (call $wait (i32.load (i32.const 16)) (i32.const 32) (i32.const 0)))))"#,
+    )
+    .unwrap();
+    let theirs = exec::run(asked(), &module).unwrap();
+    let program = program(&module, &asked());
+    let request = request_of(&module, asked());
+    let honest = program.run(&request, MOST).unwrap();
+    let name = |run: &Run| lower::output(&run.shown, 0);
+    assert_eq!(name(&honest), theirs.stated.names.run);
+    assert!(sound(&program, &honest));
+    let places = honest.clone().rows_of("due").len() / 11;
+    println!("{places} places");
+    assert!(places >= 10);
+    const STATE: u64 = 1;
+    let mut others = 0;
+    for n in 0..places {
+        let run = program.passes(&request, MOST, u64::MAX, Some(Lie::Turn(n))).unwrap();
+        assert_eq!(uneven(&program, &run), [STATE].into(), "place {n}");
+        others += (name(&run) != name(&honest)) as usize;
+    }
+    println!("{others} of them give another name");
+    assert!(others > 0);
 }
 
 /// Calls go as deep as the rules let them. From the last frame of all a call of the system has no proof, since it takes a frame itself here. One frame less and one more are as in the reference.

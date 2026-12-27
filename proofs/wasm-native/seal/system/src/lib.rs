@@ -18,7 +18,7 @@ use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{Border, Ended, Space, CALL, FUEL_BIT, MEMORY, MOST_ARGUMENTS, NUMBERS, OWNER, OWNER_MASK};
+use chronolog_wasm_lower::program::{ASKED, Border, Ended, Space, CALL, FUEL_BIT, MEMORY, MOST_ARGUMENTS, NUMBERS, OWNER, OWNER_MASK};
 use runtime::{bear, bytes, enter, give, must, no, number, room, say, see};
 
 const PAGE_SIZE: u64 = 65_536;
@@ -151,6 +151,8 @@ impl CoreCtx {
 
 trait HostDispatch {
     fn call(&mut self, inst: &mut dyn Instance, module: &str, field: &str, args: &[u64]) -> Result<u32, Stop>;
+    /// The program has used its turn, at a place where it can stop. Whether it does.
+    fn turn_over(&mut self, inst: &mut dyn Instance) -> bool;
 }
 
 /// A call that has to wait for others, and its answer once there is one.
@@ -168,6 +170,8 @@ struct LiveInstance {
     /// Bytes of memory that it has.
     len: usize,
     fuel: i64,
+    /// Its turn is over once no more fuel than this is left.
+    turn_end: i64,
     /// Where it goes on, and with which frame. Nothing if it has no function to begin with.
     at: Option<[u64; 2]>,
     started: bool,
@@ -225,8 +229,14 @@ impl Instance for LiveInstance {
     fn set_fuel(&mut self, value: i64) {
         self.fuel = value;
     }
+    fn set_turn_end(&mut self, fuel: i64) {
+        self.turn_end = fuel;
+    }
 }
 impl LiveInstance {
+    /// Its lines ask at every place where its turn can end.
+    const CUTS: bool = true;
+
     fn instantiate(module: Rc<CompiledModule>) -> Result<Self, Stop> {
         if !module.header.segments_fit {
             return Err(Stop::Trapped);
@@ -241,7 +251,7 @@ impl LiveInstance {
                 *frame = with(number, *frame);
             }
         }
-        let mut this = Self { module, number, len: 0, fuel: 0, at, started: false, pending: None, answer: 0 };
+        let mut this = Self { module, number, len: 0, fuel: 0, turn_end: -1, at, started: false, pending: None, answer: 0 };
         if at.is_some() {
             this.measure();
         }
@@ -300,6 +310,9 @@ impl LiveInstance {
             }
             let depth = match why {
                 Why::Returned => return Err(End::Returned),
+                // It goes on right behind that place
+                Why::Asked if host.turn_over(self) => return Ok(Some(Turn::After)),
+                Why::Asked => continue,
                 Why::Call(import, args) => {
                     match self.call(host, import, args)? {
                         Some(how) => return Ok(Some(how)),
@@ -341,7 +354,10 @@ impl LiveInstance {
         let most = used + self.fuel.max(0) as u64;
         give(Border::Line, &[line, frame]);
         give(Border::Answer, &[self.answer as u64]);
-        give(Border::Allowed, &[most]);
+        // A turn without an end is over at a time that no run comes to, and so is one that ends beyond what the time holds
+        let due = self.fuel.checked_sub(self.turn_end).filter(|_| self.turn_end >= 0);
+        let due = due.map(|left| used + left.max(0) as u64).filter(|due| *due < 1 << (64 - FUEL_BIT));
+        give(Border::Allowed, &[most, due.map_or(u64::MAX, |due| due << FUEL_BIT)]);
         enter();
         let [time, line, frame, why] = core::array::from_fn(|i| number(Space::Border, 8 * i as u32));
         let now = time >> FUEL_BIT;
@@ -353,6 +369,7 @@ impl LiveInstance {
         self.measure();
         match why {
             0 => Why::Returned,
+            ASKED => Why::Asked,
             CALL.. => {
                 let import = (why - CALL) as usize;
                 let params = self.module.imports[import].params;
@@ -368,6 +385,7 @@ impl LiveInstance {
 /// Why a program came back.
 enum Why {
     Returned,
+    Asked,
     Ended(Ended),
     Call(usize, Vec<u64>),
 }

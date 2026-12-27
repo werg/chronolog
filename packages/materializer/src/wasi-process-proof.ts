@@ -1,13 +1,14 @@
-import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, handOverRun, hexToBytes, optionKeys, PUBLIC_RUN, runJournal, runKey, RUN_FIELDS, sha256Sync, stateRun, takeRun, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, handOverRun, hexToBytes, optionKeys, PUBLIC_RUN, runJournal, runKey, PROCESS_RULES, RUN_FIELDS, sha256Sync, stateRun, takeRun, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
 import { claimNote, type SaidClaim } from '@chronolog/derivations'
 import type { EntryStatement } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, deflateRawDeterministic, putBlobDag, readBlobDag, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
-import { wasiProcessReceiptVerifier, WASI_PROCESS_MAX_RECEIPT_BYTES, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessProofProfile } from './wasi-process-verifier.js'
+import { wasiProcessReceiptVerifier, WASI_PROCESS_MAX_RECEIPT_BYTES, WASI_PROCESS_VERIFIER_MEMORY, WASM_NATIVE_MAX_MODULE_BYTES, type WasiProcessProofProfile } from './wasi-process-verifier.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
+import { WASM_NATIVE_CHECKER_CAS_REF } from './wasm-native-checker-artifact.js'
 import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_COMPILER_VK, WASI_SP1_QUANTUM_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
 import { isInlineWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
@@ -120,10 +121,17 @@ export const isTrustedSp1Build = (sp1: WasiProcessSp1Build, options: Pick<WasiPr
 /** What made a proof. The image is a claim: verifiers check it against what they trust. */
 export type WasiProcessEngine =
   /** RISC Zero's reference guest or SP1's, which run any program. `image`: RISC Zero's image id, or the hash of SP1's verifying key. */
-  | { readonly profile: WasiProcessProofProfile; readonly engine: 'reference'; readonly image: string }
+  | { readonly profile: Exclude<WasiProcessProofProfile, 'wasm-native/v1'>; readonly engine: 'reference'; readonly image: string }
   /** A translated program. Its image names the program and its memory, so the run has to open both. */
   | { readonly profile: 'risc0-wasi/v1'; readonly engine: 'jet'; readonly image: string; readonly jet: WasiProcessJetBuild }
   | { readonly profile: 'sp1-rv64-wasi/v1'; readonly engine: 'aot'; readonly image: string; readonly sp1: WasiProcessSp1Build }
+  /** Our own proof of a program that all may know. `image`: its hash, which the run has to open. The checker reads the program and works out by itself what a proof of it has to say. */
+  | { readonly profile: 'wasm-native/v1'; readonly engine: 'program'; readonly image: string }
+  /**
+   * The same of a program that stays hidden. `image`: what it is known by. That this is of a real module, and of the one that the run names, is another proof (`verify_translation`), so whoever checks the
+   * run has to have it already (`trustedJetImages`).
+   */
+  | { readonly profile: 'wasm-native/v1'; readonly engine: 'hidden-program'; readonly image: string }
 
 export interface WasiProcessProof {
   readonly format: typeof WASI_PROCESS_PROOF_FORMAT
@@ -138,13 +146,13 @@ export interface WasiProcessProof {
   readonly by?: string
 }
 
-const VERIFIERS: Readonly<Record<WasiProcessProofProfile, string>> = { 'risc0-wasi/v1': RECEIPT_VERIFIER_CAS_REF, 'sp1-rv64-wasi/v1': SP1_RECEIPT_VERIFIER_CAS_REF }
+const VERIFIERS: Readonly<Record<WasiProcessProofProfile, string>> = { 'risc0-wasi/v1': RECEIPT_VERIFIER_CAS_REF, 'sp1-rv64-wasi/v1': SP1_RECEIPT_VERIFIER_CAS_REF, 'wasm-native/v1': WASM_NATIVE_CHECKER_CAS_REF }
 const MAX_RUN_BYTES = 16 * 1024 * 1024
 
-/** A run as one shows it: with `open`, or all fields but `input`, which whoever asked has themselves and which may be large. `place` is open always. */
+/** A run as one shows it: with `open`, or all fields but `input`, which whoever asked has themselves and which may be large. `place` and `rules` are open always: without them a proof is of no use. */
 export function showWasiProcessRun(run: Pick<WasiProcessRun, 'fields' | 'stated' | 'invocation'>, open: readonly RunField[] = RUN_FIELDS.filter(f => f !== 'input')): Uint8Array {
   const shown: Partial<Record<RunField, OpenField>> = {}
-  for (const field of new Set<RunField>(['place', ...open])) shown[field] = { key: runKey(run.invocation.salt, field), bytes: run.fields[field] }
+  for (const field of new Set<RunField>(['place', 'rules', ...open])) shown[field] = { key: runKey(run.invocation.salt, field), bytes: run.fields[field] }
   return handOverRun(run.stated.leaves, shown)
 }
 /** The run that a certificate shows. */
@@ -171,7 +179,7 @@ async function bundled(cas: ContentAddressedStore, refs: Iterable<string>): Prom
 }
 /** A certificate with the blobs it names (base64), for `zk verify`, which checks every blob against its reference. */
 export async function wasiProcessProofBundle(cas: ContentAddressedStore, certificate: WasiProcessProof): Promise<{ readonly certificate: WasiProcessProof; readonly blobs: Readonly<Record<string, string>> }> {
-  return { certificate, blobs: await bundled(cas, [certificate.proof.receiptRef, certificate.runRef]) }
+  return { certificate, blobs: await bundled(cas, [certificate.proof.receiptRef, certificate.runRef, ...(certificate.proof.engine === 'program' ? [casRef(certificate.proof.image)] : [])]) }
 }
 
 /** Put a proof's blobs and build its certificate. `open`: see `showWasiProcessRun`; the owner of a hidden run says which. */
@@ -194,7 +202,8 @@ export async function putShownWasiProcessProof(cas: ContentAddressedStore, input
   if (run === null || !equal(journal, runJournal(run.run, by))) throw new Error('WASI_PROCESS_RUN_INVALID')
   // Everybody has the keys of a public run. Another key belongs to one that has something to hide
   if (engine.profile === 'sp1-rv64-wasi/v1' && Object.entries(run.open).some(([field, { key }]) => !equal(key, runKey(PUBLIC_RUN, field as RunField)))) throw new Error('WASI_PROCESS_PROOF_DOES_NOT_HIDE')
-  if (engine.engine !== 'reference') fitsBuild(engine.engine === 'jet' ? engine.jet : engine.sp1, run)
+  if (engine.engine === 'program') isOf(engine.image, run)
+  else if (engine.engine === 'jet' || engine.engine === 'aot') fitsBuild(engine.engine === 'jet' ? engine.jet : engine.sp1, run)
   const blob = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
   return {
     format: WASI_PROCESS_PROOF_FORMAT,
@@ -210,19 +219,33 @@ function fitsBuild(build: { readonly modules: readonly string[]; readonly maxMem
   if (program === undefined || limits === undefined || !Array.isArray(build.modules) || !build.modules.includes(casRef(bytesToHex(program))) ||
     Number(new DataView(limits.buffer, limits.byteOffset, limits.length).getBigUint64(8, true)) !== build.maxMemoryBytes) throw new Error('WASI_PROCESS_JET_MISMATCH')
 }
-/** The image that a receipt is checked against, once the caller trusts it for this run. Undefined: the verifier's own. */
-async function trustedImage(cas: ContentAddressedStore, by: WasiProcessEngine, run: HandedRun, options: Omit<WasiProcessProofOptions, 'verifiedBatches'>, fuel: FuelMeter): Promise<Uint8Array | undefined> {
+/** Refuses a run that doesn't itself say that it is of this program. */
+function isOf(image: string, run: HandedRun): void {
+  const program = run.open.program?.bytes
+  if (program === undefined || !HEX64.test(image) || bytesToHex(program) !== image) throw new Error('WASI_PROCESS_IMAGE_MISMATCH')
+}
+/** What a receipt is checked against, once the caller trusts it for this run. Nothing: the verifier's own image. */
+async function trustedImage(cas: ContentAddressedStore, by: WasiProcessEngine, run: HandedRun, options: Omit<WasiProcessProofOptions, 'verifiedBatches'>, fuel: FuelMeter): Promise<{ readonly image?: Uint8Array; readonly module?: Uint8Array }> {
+  if (by.profile === 'wasm-native/v1') {
+    if (by.engine === 'program') {
+      isOf(by.image, run)
+      return { module: await readProofBlob(cas, casRef(by.image), WASM_NATIVE_MAX_MODULE_BYTES, fuel) }
+    }
+    if (by.engine !== 'hidden-program') throw new Error('WASI_PROCESS_PROOF_FORMAT')
+    if (options.trustedJetImages?.has(by.image) !== true || !HEX64.test(by.image)) throw new Error('WASI_PROCESS_JET_UNTRUSTED')
+    return { image: hexToBytes(by.image) }
+  }
   if (by.engine === 'reference') {
     const pinned = by.profile === 'risc0-wasi/v1' ? WASI_PROCESS_REFERENCE_IMAGE_ID : WASI_SP1_REFERENCE_VK
     if (by.image !== pinned || !HEX64.test(pinned)) throw new Error('WASI_PROCESS_IMAGE_MISMATCH')
-    return by.profile === 'risc0-wasi/v1' ? undefined : hexToBytes(pinned)
+    return by.profile === 'risc0-wasi/v1' ? {} : { image: hexToBytes(pinned) }
   }
   if (by.engine === 'jet' && by.profile === 'risc0-wasi/v1') {
     const jet: WasiProcessJetBuild | undefined = by.jet
     if (jet === undefined || options.trustedJetImages?.has(by.image) !== true) throw new Error('WASI_PROCESS_JET_UNTRUSTED')
     if (jet.format !== 'chronolog-wasi-jet-build/v2' || jet.translator !== WASI_PROCESS_JET_TRANSLATOR || jet.imageId !== by.image || !HEX64.test(jet.imageId)) throw new Error('WASI_PROCESS_JET_MISMATCH')
     fitsBuild(jet, run)
-    return hexToBytes(jet.imageId)
+    return { image: hexToBytes(jet.imageId) }
   }
   if (by.engine !== 'aot' || by.profile !== 'sp1-rv64-wasi/v1') throw new Error('WASI_PROCESS_PROOF_FORMAT')
   const sp1: WasiProcessSp1Build | undefined = by.sp1
@@ -231,7 +254,7 @@ async function trustedImage(cas: ContentAddressedStore, by: WasiProcessEngine, r
   if (!isValidSp1Build(sp1)) throw new Error(trusted ? 'WASI_PROCESS_JET_MISMATCH' : 'WASI_PROCESS_JET_UNTRUSTED')
   fitsBuild(sp1, run)
   if (!trusted && !(await verifySp1BuildViaCompileProof(cas, sp1, options, fuel))) throw new Error('WASI_PROCESS_JET_UNTRUSTED')
-  return hexToBytes(sp1.vkHash)
+  return { image: hexToBytes(sp1.vkHash) }
 }
 
 export interface VerifyWasiProcessReceiptOptions {
@@ -252,23 +275,25 @@ const VERIFY_WASI_PROCESS_PROOF_OPTIONS = optionKeys<VerifyWasiProcessProofOptio
 /**
  * How far a proof system keeps what a proof is about to itself. `upstream-claim`: RISC Zero puts random rows into the last proof
  * and says that it hides, without a written proof of it. `none`: a compressed SP1 receipt has no random rows, so its openings are
- * values of the run. No profile is `proven` yet, and none may be named so without an argument that others have checked.
+ * values of the run. `own-claim`: the construction is ours, we say why it hides (docs/WASM_NATIVE_PROOFS.md), and nobody outside has reviewed it yet. No profile is `proven` yet, and none may be named
+ * so without an argument that others have checked.
  */
 export const WASI_PROCESS_PROOF_HIDING = {
   'risc0-wasi/v1': 'upstream-claim',
   'sp1-rv64-wasi/v1': 'none',
-} as const satisfies Readonly<Record<WasiProcessProofProfile, 'proven' | 'upstream-claim' | 'none'>>
+  'wasm-native/v1': 'own-claim',
+} as const satisfies Readonly<Record<WasiProcessProofProfile, WasiProcessVerdict['hiding']>>
 
 export interface WasiProcessVerdict {
   /** The run that was proved, by its names. */
   readonly run: HandedRun
   /** What the certificate opens, checked. A field that is missing here is hidden: a checker that needs it refuses. */
   readonly open: OpenFields
-  readonly hiding: 'proven' | 'upstream-claim' | 'none'
+  readonly hiding: 'proven' | 'upstream-claim' | 'own-claim' | 'none'
 }
 
 /**
- * Check a process proof: that the certificate's fields are those of its run, that the run is for `place` and has what the caller expects, that the image is trusted for it
+ * Check a process proof: that the certificate's fields are those of its run, that the run is for `place`, went by this device's rules and has what the caller expects, that the image is trusted for it
  * (the pinned reference guest, or a translated program that the caller trusts), and at last the receipt, with the pinned verifier (Wasm, metered by `fuel`).
  */
 export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: WasiProcessProof, options: VerifyWasiProcessProofOptions = {}): Promise<WasiProcessVerdict> {
@@ -277,15 +302,17 @@ export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: 
   const { profile } = proof.proof, fuel = options.fuel ?? new FuelMeter(8_000_000)
   const { run, open } = await shownRun(cas, proof.runRef, fuel)
   if (open.place === undefined || !equal(open.place, options.place ?? new Uint8Array())) throw new Error('WASI_PROCESS_PLACE_MISMATCH')
+  // By other rules the same program does something else, and a prover of those has pinned guests, too
+  if (!has(run, { rules: utf8(PROCESS_RULES) })) throw new Error('WASI_PROCESS_RULES_MISMATCH')
   // A name that no run has, or one without its bytes, would compare nothing
   if (options.expect !== undefined && !Object.entries(options.expect).every(([field, bytes]) => (RUN_FIELDS as readonly string[]).includes(field) && bytes instanceof Uint8Array)) throw new Error('WASI_PROCESS_EXPECT_INVALID')
   if (options.expect !== undefined && !has(run, options.expect)) throw new Error('WASI_PROCESS_RUN_MISMATCH')
   if (proof.by !== undefined && (profile !== 'risc0-wasi/v1' || proof.by !== WASI_PROCESS_REFERENCE_IMAGE_ID)) throw new Error('WASI_PROCESS_REFERENCE_MISMATCH')
-  const image = await trustedImage(cas, proof.proof, run, options, fuel)
+  const against = await trustedImage(cas, proof.proof, run, options, fuel)
   // Bindings first (cheap); the metered receipt check last
   const receipt = await readProofBlob(cas, proof.proof.receiptRef, WASI_PROCESS_MAX_RECEIPT_BYTES[profile], fuel)
   const journal = runJournal(run.run, proof.by === undefined ? undefined : hexToBytes(proof.by))
-  await verifyWasiProcessReceipt({ receipt, journal, ...(image === undefined ? {} : { image }) }, { profile, fuel })
+  await verifyWasiProcessReceipt({ receipt, journal, ...against }, { profile, fuel })
   return { run, open, hiding: WASI_PROCESS_PROOF_HIDING[profile] }
 }
 
@@ -295,7 +322,7 @@ export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: 
  * (already trusted) jet / SP1 Mode B verifying key image.
  */
 export async function verifyWasiProcessReceipt(
-  input: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array },
+  input: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array; readonly module?: Uint8Array },
   options: VerifyWasiProcessReceiptOptions = {},
 ): Promise<void> {
   assertKnownOptions(options, VERIFY_WASI_PROCESS_RECEIPT_OPTIONS, 'verifyWasiProcessReceipt')

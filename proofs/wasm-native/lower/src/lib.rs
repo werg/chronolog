@@ -14,10 +14,10 @@ use chronolog_wasm_compiler::{
     },
 };
 
+pub use chronolog_wasm_compiler::stops;
 mod float;
 pub mod program;
 mod slots;
-pub mod stops;
 mod vector;
 use program::*;
 
@@ -140,6 +140,8 @@ enum End {
     Halt,
     /// To this line, with this frame. Only the system goes so.
     Go(V, V),
+    /// To the first block once the program has cost as much as its turn may, with what these lines cost, and else to the second.
+    Due(Block, Block),
     /// The run is over, and this function goes on.
     Settle,
     /// By the rules.
@@ -206,7 +208,7 @@ impl End {
     fn to(&self) -> [Option<Block>; 2] {
         match self {
             End::Jump(a) => [Some(*a), None],
-            End::Br(.., a, b) => [Some(*a), Some(*b)],
+            End::Br(.., a, b) | End::Due(a, b) => [Some(*a), Some(*b)],
             _ => [None; 2],
         }
     }
@@ -894,7 +896,12 @@ impl Lower<'_> {
         match *op {
             Op::EnterDepth(_) | Op::ExitDepth(_) => {}
             Op::ChargeFuel(_) | Op::ChargeFuelBulk(_) if self.place.free => {}
-            Op::ChargeFuel(n) => g.i(I::Fuel(n as u64)),
+            Op::ChargeFuel(n) => {
+                g.i(I::Fuel(n as u64));
+                if f.asks.binary_search(&at).is_ok() {
+                    g.ask();
+                }
+            }
             Op::ChargeFuelBulk(n) => g.bulk_fuel(R(n)),
             Op::ConstI32(d, v) => g.mov(d, K(v as u32 as u64)),
             Op::ConstI64(d, v) => g.mov(d, K(v as u64)),
@@ -1935,6 +1942,14 @@ impl Out {
                         }
                     }
                 }
+                End::Due(stop, on) => {
+                    let mut much = 0;
+                    if self.fuel > LINE_FUEL {
+                        much = std::mem::take(&mut self.fuel) << FUEL_BIT;
+                    }
+                    self.put(Class::Due, 0, 0, 0, [Border::Due.cell(), to(stop) as u64, much]);
+                    self.lines.last_mut().unwrap().next = to(on);
+                }
                 End::Go(line, frame) => {
                     let (line, frame) = (self.reg(line, spare), self.reg(frame, spare + 1));
                     self.put(Class::Go, line, 0, frame, [0; 3]);
@@ -1978,7 +1993,7 @@ impl Out {
                 }
             };
             i.next = find(i.next);
-            if matches!(i.class, Class::BrI | Class::BrR) {
+            if matches!(i.class, Class::BrI | Class::BrR | Class::Due) {
                 i.c[1] = (find(i.c[1] as u32) ^ i.next) as u64;
             }
             if matches!(i.class, Class::Call | Class::CallR) {
@@ -2694,6 +2709,22 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         image: image.into_iter().filter(|(_, v)| *v != 0).collect(),
         missing: out.missing,
     })
+}
+
+impl Fun {
+    /// A place where the program makes way for others if its turn is over: the system decides that, and then the program goes on right here.
+    fn ask(&mut self) {
+        let (stop, on) = (self.block(), self.block());
+        self.end(End::Due(stop, on));
+        self.at = stop;
+        self.set_global(ENDED, K(ASKED));
+        self.i(I::Settle);
+        // The line that it comes back to
+        let d = self.reg();
+        self.mov(d, K(0));
+        self.end(End::Jump(on));
+        self.at = on;
+    }
 }
 
 /// The system's first line: a program comes here. It keeps where that goes on, and goes back to where the system went to the program.

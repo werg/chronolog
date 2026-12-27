@@ -13,7 +13,7 @@ A run has 16 fields. Each becomes a leaf. The first eight are the question, the 
 | | Field | Its bytes |
 | --- | --- | --- |
 | 0 | `program` | the module's hash, 32 bytes |
-| 1 | `rules` | the interpreter and the version of its rules, as text: `wasi-proc-v3 chronolog-wasm-rules/v3` for a process |
+| 1 | `rules` | the interpreter and the version of its rules, as text: `wasi-proc-v3.1 chronolog-wasm-rules/v3` for a process. Whoever changes what a run does gives them another name, and whoever reads a run compares it (`PROCESS_RULES`) |
 | 2 | `args` | each argument and a zero after it, as the program gets them |
 | 3 | `input` | standard input as it is |
 | 4 | `environment` | the time in milliseconds (8 bytes, lowest first), the id that random numbers come from, the folder, and each variable as `name=value`; a zero after each text. Variables are in the order of their names' bytes |
@@ -33,7 +33,7 @@ A run has 16 fields. Each becomes a leaf. The first eight are the question, the 
 - **A key** is the SHA-256 of the run's salt and the field's number. The salt of a public run is zero, so everybody has its keys. Any other salt hides all fields: whoever has one field's key and bytes can check that field and learns nothing of the others.
 - **There is no public and no sealed form.** A public run is one whose fields are all open.
 - **The question** is the SHA-256 of the first eight leaves, **the answer** that of the others, and **the run's name** the SHA-256 of these two. Two devices that answer the same public question compare answers.
-- **A proof shows the name and nothing else.** Whoever checks it has the 16 leaves too, and has those fields opened that matter to them: `place` always, or the proof could have been made for another use.
+- **A proof shows the name and nothing else.** Whoever checks it has the 16 leaves too, and has those fields opened that matter to them: `place` and `rules` always, or the proof could have been made for another use or by other rules.
 
 The fields hold bytes that a program can hash as they lie there. Only `grants`, `effects` and `reads` are JSON if they aren't empty, since they are lists of things with names. The form before this one was JSON with hex inside, and a proof of a small run spent 90% of its steps on writing it. `private-balance` with its journal took 173,804 steps, with its name 32,319.
 
