@@ -3,7 +3,7 @@
  * axioms. The run is made of random values, as nothing here depends on what made it.
  */
 import { readFileSync } from 'node:fs'
-import { bytesToBase64, handOverRun, type RunField, runJournal, runKey, runOutcome, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, handOverRun, type RunField, PROCESS_RULES, runJournal, runKey, runOutcome, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
 import { runWasiProcessForProof, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
@@ -19,7 +19,7 @@ const program = casRef((await putBlobDag(cas, new Uint8Array(readFileSync(new UR
 const salt = sha256Sync(utf8('salt'))
 
 async function says(input: JsonValue, output: JsonValue, axioms: readonly RunAxiom[]): Promise<boolean> {
-  const values = { input: utf8(JSON.stringify(input)), stdout: utf8(JSON.stringify(output)), outcome: runOutcome('exit'), given: new Uint8Array() }, { leaves, run } = stateRun(salt, values)
+  const values = { rules: utf8(PROCESS_RULES), input: utf8(JSON.stringify(input)), stdout: utf8(JSON.stringify(output)), outcome: runOutcome('exit'), given: new Uint8Array() }, { leaves, run } = stateRun(salt, values)
   const open = Object.fromEntries(Object.entries(values).map(([field, bytes]) => [field, { key: runKey(salt, field as RunField), bytes }]))
   const shown = handOverRun(leaves, open), journal = runJournal(run), receipt = standInReceipt(journal)
   const { output: said } = await runWasiProcessForProof({

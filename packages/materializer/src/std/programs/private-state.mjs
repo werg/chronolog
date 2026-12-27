@@ -3,6 +3,7 @@ import { read, size } from 'chronolog:blob';
 import { derive } from 'chronolog:derive';
 import { createEmpty, get, mutate, range } from 'chronolog:prolly';
 import { addNote, NO_NOTES, PRIVATE_STATE_FORMAT, privateStateArgs, privateStatePlace, seeRun } from '../../../../canonical/src/private-state.ts';
+import { PROCESS_RULES } from '../../../../canonical/src/process-rules.ts';
 
 /**
  * A state that the log knows only as commitments (docs/PRIVATE_STATE.md). A sealed run of a public program shows that it was changed by the program's rules.
@@ -38,9 +39,13 @@ function proven(bundle, place, checker, image) {
   return run.rejected || run.exitCode !== 0 ? no('proof', String(run.rejected ?? run.stderr).slice(0, 200)) : { ok: true, ...JSON.parse(run.stdout ?? '') };
 }
 const same = (a, b) => a !== undefined && canonicalJson(a) === canonicalJson(b);
+/** By other rules the same program does something else. */
+const byTheRules = opened => (opened.rules === PROCESS_RULES ? null : no('rules', 'the run went by other rules than those of today, or does not say by which'));
 const ENDED = { code: 0, end: 'exit', signal: 0 };
 /** What a run said, if it is by the topic's program, for this author and these words, and ended well. */
 function saidIn(opened, program, author, says, axioms) {
+  const other = byTheRules(opened);
+  if (other !== null) return other;
   if (opened.program !== program) return no('program', 'the run is by another program, or does not say by which');
   if (!same(opened.args, privateStateArgs(author, canonicalJson(says), axioms === undefined ? undefined : canonicalJson(axioms)))) return no('args', 'the run is by somebody else, or for other words');
   if (!same(opened.outcome, ENDED) || typeof opened.stdout !== 'string') return no('refused', 'the program refused, or the run does not show what it said');
@@ -90,6 +95,8 @@ function keep(state, tx, ctx, { law: at, proof }) {
   if (said === null) return no('proof', 'the command names no proof, or one that is too large');
   const shown = proven(said, placeOf(tx), checker, keeper.image);
   if (!shown.ok) return shown;
+  const other = byTheRules(shown.opened);
+  if (other !== null) return other;
   if (shown.opened.program !== keeper.program) return no('program', 'the run is by another program, or does not say by which');
   if (!same(shown.opened.args, ['kept-code', lawText(law)])) return no('args', 'the run is about another law');
   if (!same(shown.opened.outcome, ENDED) || typeof shown.opened.stdout !== 'string') return no('refused', 'the program refused, or the run does not show what it said');

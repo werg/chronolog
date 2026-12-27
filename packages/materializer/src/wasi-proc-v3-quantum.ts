@@ -61,7 +61,7 @@ import { AdmittedContent } from './admitted-content.js'
 import { chronologCalls } from './wasi-chronolog-calls.js'
 import { ChronologFs, type ControlFile, type SourceForks, type SourceWork, type TopicWrite } from './wasi-chronolog-fs.js'
 import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
-import { baseDirectory, isRoot, opensToRead, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
+import { baseDirectory, isRoot, openingRights, opensToRead, leaveDirectories, namesDirectory, chronologFileContent, descriptorRights, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, unnameable, isFifo, MODE_FIFO, openChronologVirtualPath, opensToWrite, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
@@ -3411,9 +3411,8 @@ function buildQuantumWasiHost(init: {
       if (entry === undefined) return 8
       view.setUint8(p, entry.kind === 'file' ? 4 : entry.kind === 'chronolog' || entry.kind === 'device' ? 2 : 3)
       view.setUint16(p + 2, entry.append ? 1 : 0, true)
-      const rights = descriptorRights(entry)
-      view.setBigUint64(p + 8, rights, true)
-      view.setBigUint64(p + 16, rights, true)
+      view.setBigUint64(p + 8, descriptorRights(entry), true)
+      view.setBigUint64(p + 16, openingRights(me.ext.table.files, fd), true)
       return 0
     },
     fd_fdstat_set_flags: (fd: number, flags: number) => {

@@ -1,5 +1,5 @@
 // Checks the committed process receipts with the pinned checker in Node, Chromium and workerd
-// (test/receipt-verifier). Every proof in proofs/wasi/fixtures/proofs takes part.
+// (test/receipt-verifier). Every proof in proofs/wasi/fixtures/proofs, proofs-sp1 and proofs/wasm-native/fixtures takes part.
 //
 //   node tools/test-receipt-verifier.ts     CHRONOLOG_WORKERD: the workerd binary, when it is no dependency
 //
@@ -28,6 +28,7 @@ const output = `${root}artifacts/receipt-verifier`
 const assets = `${root}packages/materializer/assets`
 const fixtures = `${root}proofs/wasi/fixtures/proofs`
 const sp1Fixtures = `${root}proofs/wasi/fixtures/proofs-sp1`
+const wasmNativeFixtures = `${root}proofs/wasm-native/fixtures`
 await mkdir(output, { recursive: true })
 
 /** A run's journal is its name; a batch's or a chain's is text. */
@@ -66,7 +67,20 @@ const sp1Proofs = await Promise.all((await readdir(sp1Fixtures)).sort().map(asyn
 })))
 assert(risc0Proofs.some(p => p.image === undefined) && risc0Proofs.some(p => p.image !== undefined), 'a proof on the reference image and one on a jet')
 assert(sp1Proofs.length > 0, 'at least one SP1 Mode B receipt')
-const proofs = [...risc0Proofs, ...sp1Proofs]
+/** By name, the program of each: one that is hidden has a commitment beside it. */
+const WASM_NATIVE = { 'private-balance-hidden-program': 'private-balance', 'private-balance-hidden-run': 'private-balance', 'private-balance-public': 'private-balance', 'private-notes-public': 'private-notes' }
+assert.deepEqual((await readdir(wasmNativeFixtures)).sort(), Object.keys(WASM_NATIVE), 'the Wasm-native proofs are those that there have to be')
+const wasmNativeProofs = await Promise.all(Object.entries(WASM_NATIVE).map(async ([name, program]) => {
+  const base64 = async (file: string) => (await readFile(file)).toString('base64'), dir = `${wasmNativeFixtures}/${name}`
+  return {
+    name: `wasm-native:${name}`,
+    profile: 'wasm-native/v1' as const,
+    receipt: await base64(`${dir}/proof.bin`),
+    journal: await base64(`${dir}/run.bin`),
+    ...(existsSync(`${dir}/program.bin`) ? { image: await base64(`${dir}/program.bin`) } : { module: await base64(`${root}packages/peer-session/wasm/${program}.wasm`) }),
+  }
+}))
+const proofs = [...risc0Proofs, ...sp1Proofs, ...wasmNativeProofs]
 const input = { proofs }
 
 const entry = `${root}test/receipt-verifier/probe.ts`
@@ -80,6 +94,7 @@ report.metered = await probe(
   input,
   await globalThis.WebAssembly.compile(await readFile(`${assets}/receipt-verifier-metered.wasm`)),
   await globalThis.WebAssembly.compile(await readFile(`${assets}/sp1-receipt-verifier-metered.wasm`)),
+  await globalThis.WebAssembly.compile(await readFile(`${assets}/wasm-native-checker-metered.wasm`)),
 )
 
 const js = await readFile(`${output}/browser.mjs`)
@@ -104,15 +119,17 @@ try {
   await new Promise<void>(resolveClose => { server.close(() => resolveClose()) })
 }
 
-await build({ entryPoints: [`${root}test/receipt-verifier/worker.ts`], bundle: true, platform: 'browser', format: 'esm', target: 'es2022', external: ['./verifier.wasm', './sp1-verifier.wasm'], outfile: `${output}/worker.mjs` })
+await build({ entryPoints: [`${root}test/receipt-verifier/worker.ts`], bundle: true, platform: 'browser', format: 'esm', target: 'es2022', external: ['./verifier.wasm', './sp1-verifier.wasm', './wasm-native.wasm'], outfile: `${output}/worker.mjs` })
 await copyFile(`${assets}/receipt-verifier-metered.wasm`, `${output}/verifier.wasm`)
 await copyFile(`${assets}/sp1-receipt-verifier-metered.wasm`, `${output}/sp1-verifier.wasm`)
+await copyFile(`${assets}/wasm-native-checker-metered.wasm`, `${output}/wasm-native.wasm`)
 await writeFile(`${output}/workerd.capnp`, `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
  services = [(name = "proof", worker = (compatibilityDate = "2026-11-10", modules = [
   (name = "worker.mjs", esModule = embed "worker.mjs"),
   (name = "verifier.wasm", wasm = embed "verifier.wasm"),
-  (name = "sp1-verifier.wasm", wasm = embed "sp1-verifier.wasm")
+  (name = "sp1-verifier.wasm", wasm = embed "sp1-verifier.wasm"),
+  (name = "wasm-native.wasm", wasm = embed "wasm-native.wasm")
  ]))],
  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "proof")]
 );

@@ -52,6 +52,7 @@ export * from './wasi-run-lane.js'
 
 export * from './receipt-verifier-artifact.js'
 export * from './sp1-receipt-verifier-artifact.js'
+export * from './wasm-native-checker-artifact.js'
 export * from './sp1-guest-artifacts.js'
 export * from './sp1-prover-client.js'
 export * from './sp1-vk-setup.js'
