@@ -62,7 +62,8 @@ the parent's counter is brought up to date however a child ends, as the runtime 
 The drive is a committed prolly tree, bound through the read set: each entry
 the run opened, stat'ed, listed or deleted, with the digest of what it saw (`vfsEntryDigest`:
 kind, inode, version, mode, size, page root, target and mtime), and each listing with the digest
-of its child names. A replica checks the read set against its own drive the same way it checks
+of its child names. A run that moved a directory in `/mnt`, or tried to, also says whether there was a drive at all (`mountedDrive`): without one that
+is refused, and no path shows it. A replica checks the read set against its own drive the same way it checks
 a replayed run's (`validateWasiProcV3Reads`, prolly lookups without Wasm). The effects are the
 staged commands and writes, which the reducer applies as it does for an executed run.
 
@@ -242,12 +243,14 @@ A run may call `chronolog_proc.zk_verify(receipt, journal, image)`, whether it i
 receipt. So the run's receipt has the other proof in it: whoever checks it needs neither the other receipt nor its journal, and it is as large as before, however many there were. The witness has the
 proofs the run checked (`proofs`), and `chronolog-wasi-prover` checks each of them before it starts. The statement names each once, in `given`.
 
+- **That there is such a proof, not that the program held it.** The guest checks the other proof by what it says and by which image, and never sees its receipt. Anything could have stood in the receipt's place, and a device that runs
+  the program would then get 0. So a run that took proofs is no answer to a derivation: `adoptWasiProcessProof` refuses it (`WASI_PROCESS_TAKES_PROOFS`) and the device runs the program. `verifyWasiProcessProof` and
+  `zk verify` say what was proved, `given` included.
 - **By which image.** Image 0 means the reference image, which a guest can't know of itself. It takes the one it is told, and that is right only if it is the checker's own. So the journal names it behind the
   run's name, and a checker refuses another one. The other proof's journal, if it names an image, has to name the same.
 - **A hidden run always names the image**, also if it took no proof: otherwise the journal would tell. A public run names it only if it took one.
 - **Only proofs that hold.** No guest can show that there is no proof. Where a device would answer 0 or -3, the run isn't provable (`WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify`).
-- **SP1's proofs are taken by SP1's guests** (`allowSp1HostImports`), and RISC Zero's by RISC Zero's. A program names an SP1 proof's key itself, so an SP1 journal is the run's name alone. An SP1 guest can also show
-  that a receipt is damaged, which is an answer of 0.
+- **SP1's proofs are taken by SP1's guests** (`allowSp1HostImports`), and RISC Zero's by RISC Zero's. A program names an SP1 proof's key itself, so an SP1 journal is the run's name alone.
 - **What a hidden run shows of it.** The receipt ends in the recursion program `resolve` and not in `join`, so it tells that other proofs were checked. How many and which, it doesn't, unless `given` is opened. A program that is to be believed
   prints or checks their `place`.
 
@@ -351,9 +354,7 @@ differential fuzzer) plus three reproducibly built `#![no_std]` RV64IM guests
 gated by `packages/verify/src/receipt-verifier-pins.test.ts`):
 - **`wasi-sp1-base`** (`proofs/wasi/sp1/guest-base`): Mode B base host ELF stamped per module in
   0.3–9 ms with zero LLVM, hardware `SHA_EXTEND`/`SHA_COMPRESS` precompile (`sha2-sp1`), zero-copy
-  `CHB2` `BundleMetaView`, `CHMH` pre-hashed child executables, sparse 4 KiB page copy in
-  `fork_clone()`, zero-touch monotonic bump allocation, deterministic `chronolog_proc.inflate_raw`,
-  and provable recursive `chronolog_proc.zk_verify` via `VERIFY_SP1_PROOF` (`0x1B`) + KoalaBear
+  `CHB2` `BundleMetaView`, `CHMH` pre-hashed child executables, `fork()` by copying the state, monotonic bump allocation, and provable recursive `chronolog_proc.zk_verify` via `VERIFY_SP1_PROOF` (`0x1B`) + KoalaBear
   Poseidon2 `COMMIT_DEFERRED` (`0x1A`).
 - **`wasi-sp1-ref`** (`proofs/wasi/sp1/guest-ref`, pinned `WASI_SP1_REFERENCE_VK`): universal SP1
   reference guest running any arbitrary Wasm module under one pinned VK with zero `trustedJetImages`
@@ -389,14 +390,12 @@ card, beside other work; peak memory was 15 GB, and 37 to 47 GB for the runs abo
 | `call-fork` (O(state) `fork()` + `waitpid`, zero replay) | 1,030 | 558,756 (60) | 562,690 | 1 min 48 s | 811,717 B |
 | `fuel-limits` (3-module bundle, `SIGXCPU` budget) | 250,861 | 1,067,335 (80) | 977,311 | 2 min 16 s | 799,066 B |
 | `cxx-exceptions` (42 KB lowered C++ EH) | 6,574 | 153,331 (62) | 190,870 | 2 min 03 s | 809,668 B |
-| `inflate-smoke` (provable `chronolog_proc.inflate_raw`) | 123 | 304,944 (160) | 383,316 | 2 min 01 s | 812,312 B |
 | `zk-verify-smoke` (provable recursive `chronolog_proc.zk_verify` of `notes`) | 20,000,201 | 36,538,942 (25,562) | 42,960,429 | 15 min 58 s | 809,343 B |
-| `zk-verify-neg` (one good receipt, a corrupted and a cut one) | 60,000,263 | 72,862,227 (51,022) | 85,652,995 | 30 min 02 s | 810,739 B |
 | `compile-notes` (proof-carrying Mode B compilation of `notes.wasm`) | — | 34,038,622 (51,850) | 49,680,973 | 16 min 28 s | 815,900 B |
 | `chain-3` (recursive 3-step quantum chain `ramRoot_0 -> ramRoot_3`) | — | — | — | 2 min 46 s | 809,759 B |
 | `batch-3` (recursive `wasi-sp1-aggregator` folding `notes` + `pipeline` + `call-fork`) | — | — | — | 2 min 57 s | 798,110 B |
 
-All 20 committed SP1 receipts live in `proofs/wasi/fixtures/proofs-sp1/` in deterministic `CGZ1`
+All 16 committed SP1 receipts live in `proofs/wasi/fixtures/proofs-sp1/` in deterministic `CGZ1`
 framing (`CGZ1 || u32_le(rawLen) || raw_deflate || u32_le(adler32)`, 794–823 KB vs 1,272,546 B
 raw, fitting within a single 1 MiB CAS leaf and the 1 MiB in-OS `chronolog_proc.zk_verify` buffer).
 They are verified by the pinned import-free `wasm32` checker `sp1-receipt-verifier-metered.wasm`
@@ -480,7 +479,7 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 ## What is not covered
 
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, `zk_verify` in a public run or of a proof that doesn't hold, spawning a program by CAS reference, and non-integer JSON numbers in topic answers. A program may import
+  `inflate_raw`, `zk_verify` of a proof that doesn't hold, spawning a program by CAS reference, and non-integer JSON numbers in topic answers. A program may import
   them: the guest refuses the run once one is called.
 - **Jobs whose order the guest does not know.** One in which a process uses 100,000,000 fuel in one turn while others are ready:
   the runtime lets them go on in between. And one in which a program starts another or waits that the runtime may be unable to stop
@@ -540,8 +539,8 @@ Chromium, and Cloudflare `workerd`).
 1. **`wasi-sp1-base` (Mode B base host ELF)**: `proofs/wasi/compiler` compiles Wasm modules directly
    to RV64IM machine code in a single deterministic pass and stamps them into `wasi-sp1-base` in ~1 ms
    (no `wasm2c`, no LLVM). Supports multi-process pipelines (`call-fork`, `pipe`, `pipeline`),
-   `chronolog_proc.inflate_raw`, and recursive `chronolog_proc.zk_verify` with full `CGZ1` + Adler-32
-   validation so corrupted or truncated receipts genuinely prove `zk_verify == 0`.
+   and recursive `chronolog_proc.zk_verify` of proofs that hold. SP1 says nothing of memory that nothing was written to: the
+   prover chooses what it holds. So whatever a program expects to be zero is written as zero, its memory first of all.
 2. **`wasi-sp1-ref` (Universal reference guest)**: Runs any Wasm module under one pinned verifying
    key (`WASI_SP1_REFERENCE_VK`) with zero `trustedJetImages` allowlist or VK attestation.
 3. **`wasi-sp1-compiler` (Proof-carrying Mode B compiler)**: Runs `compile_module` + `emit_rv64im` +
@@ -574,7 +573,6 @@ Measured with earlier guests, whose instruction counts were up to 13% lower.
 | `heavy-sum-sort` (32 KiB, 11.18M Wasm fuel) | Mode B (multi-shard) | 34,392,412 | 31,949,399 | 14.73 s (2.34M insns/s) | 806.8 KiB |
 | `compile-notes` (Mode B self-compile) | `wasi-sp1-compiler` | 29,686,336 | 44,362,477 | 18.55 s | 808.7 KiB |
 | `zk-verify-smoke` (recursive `zk_verify=1`) | Mode B + deferred | — | — | 18.46 s | 807.6 KiB |
-| `zk-verify-neg` (valid=1, corrupt=0, trunc=0) | Mode B + deferred | — | — | 42.33 s | 802.4 KiB |
 
 ### Prover Worker, On-Log Plumbing & In-OS `zk`
 
@@ -595,7 +593,8 @@ Measured with earlier guests, whose instruction counts were up to 13% lower.
   to native RV64IM with per-function yield/resume dispatch (`AQCK` v1 / `CHQA`), folding directly
   into `wasi-sp1-aggregator` (`chain-aot-3`: 542k–587k total insns/step vs 809k–873k in the IR
   quantum guest, ~1.9x faster on `wat/float.wasm`). `ContinuationChain.advanceFromSp1Chain` advances
-  a `ContinuationChain` frontier directly from a verified `WasiProcessChainProof`.
+  a `ContinuationChain` frontier directly from a verified `WasiProcessChainProof`. Whether the program has ended is read from the
+  last checkpoint (`endCheckpoint`), whose root the proof names. Steps count only by the pinned `WASI_SP1_QUANTUM_VK`, unless `trustedStepVks` names others.
 - **On-log plumbing & opt-in orchestration**: `DerivationClaimIndex` auto-ingests
   `chronolog-wasi-process-proof/v3`, `chronolog-wasi-process-batch-proof/v1`,
   `chronolog-wasi-sp1-vk/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
@@ -603,11 +602,8 @@ Measured with earlier guests, whose instruction counts were up to 13% lower.
   DAGs and drive Prolly nodes from cold CAS; `LogSession` and `PastReads` filter words on builds
   through live `authorityView` + withdrawn-entry checks and support opt-in background proving via
   `modules.derive.sp1Prover`.
-- **Host extensions & quantum VFS**: `wasi-sp1-base` supports `chronolog_proc.inflate_raw`, exact
-  bit-for-bit `fflate@0.8.3` level-6 `chronolog_proc.deflate_raw` (`deflate-smoke`, 311/311
-  differential fuzz parity), recursive `chronolog_proc.zk_verify` (with `CGZ1` + Adler-32
-  validation), and `chronolog_proc.cas_get` / `cas_put` (via hash-verified `SP1X` `admittedCas`
-  trailer without modifying `proofs/wasi/core/`). `wasi-sp1-quantum` supports both `CHQW` v1 and
+- **Other proofs & quantum VFS**: `wasi-sp1-base` supports recursive `chronolog_proc.zk_verify`, and refuses
+  `cas_get`, `cas_put`, `deflate_raw` and `inflate_raw`, as RISC Zero's guests do. `wasi-sp1-quantum` supports both `CHQW` v1 and
   `/mnt` read-only VFS `CHQ2` v2 + `chronolog_proc.sha256` with persistent open file descriptors
   across `CQCK` v2 checkpoints.
 - **4-layer verification & CI**: Layer 1 `specs/tla/Sp1ProofTrust.tla`, Layer 3 `DstCluster`
@@ -617,4 +613,5 @@ Measured with earlier guests, whose instruction counts were up to 13% lower.
   (`sp1-guests` two-path ELF reproducibility matrix via `node tools/build-sp1-guests.mjs --guest all --check`).
 - **In-OS `zk verify`**: Verifies `chronolog-wasi-process-proof/v2` (`risc0-wasi/v1` + `sp1-rv64-wasi/v1`),
   `chronolog-wasi-process-batch-proof/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
-  `chronolog-wasi-process-chain-proof/v1` (`--step-vk`, `--compiler-vk`, `--aggregator-vk`).
+  `chronolog-wasi-process-chain-proof/v1` (`--step-vk`, `--compiler-vk`, `--aggregator-vk`). The aggregator folds the proofs of
+  any key, so a batch with others than the reference's is refused unless `--vk` names each (with commas between), and a chain unless its steps are by the pinned quantum guest or by `--step-vk`.

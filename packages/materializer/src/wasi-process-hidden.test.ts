@@ -46,6 +46,9 @@ describe('hidden process runs', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), run = await hidden()
     await expect(putWasiProcessProof(cas, { ...REFERENCE, receipt: none, run })).rejects.toThrow('WASI_PROCESS_OPEN_FIELDS_MISSING')
     await expect(putWasiProcessProof(cas, { ...REFERENCE, profile: 'sp1-rv64-wasi/v1', receipt: none, run, open: ['stdout'] })).rejects.toThrow('WASI_PROCESS_PROOF_DOES_NOT_HIDE')
+    // One that hides nothing has a proof by SP1 as well
+    const st = await scenarioStore(count), shown = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
+    await expect(putWasiProcessProof(cas, { ...REFERENCE, profile: 'sp1-rv64-wasi/v1', receipt: none, run: shown })).resolves.toMatchObject({ profile: 'sp1-rv64-wasi/v1' })
     const proof = await putWasiProcessProof(cas, { ...REFERENCE, receipt: none, run, open: ['stdout'] })
     const refuse = (o: Parameters<typeof verifyWasiProcessProof>[2], why: string) => expect(verifyWasiProcessProof(cas, proof, o)).rejects.toThrow(why)
     await refuse({}, 'WASI_PROCESS_PLACE_MISMATCH')
@@ -135,13 +138,15 @@ describe('a run that takes other proofs', () => {
       inputs: { args: ['check'], stdinBase64: bytesToBase64(Buffer.concat([key, new Uint8Array(new Uint32Array([journal.length, ...receipts.map(r => r.length)]).buffer), journal, ...receipts])) },
       context: {}, partition: 'public', allowSp1HostImports: true,
     })
-    const good = await run(receipt, receipt.with(-1 + receipt.length, receipt.at(-1)! ^ 1), receipt.slice(0, 8))
-    expect(good.output).toMatchObject({ exitCode: 0, stdout: '100\n' })
+    const good = await run(receipt, receipt, receipt)
+    expect(good.output).toMatchObject({ exitCode: 0, stdout: '111\n' })
     expect(bytesToHex(good.fields.given)).toBe(bytesToHex(key) + bytesToHex(sha256Sync(journal)))
     // The run rests on no image but those it names: its journal is its name
     expect(good.journal).toEqual(good.stated.run)
     expect(good.input.byHex).toBe('0'.repeat(64))
-    // No SP1 guest can check a RISC Zero receipt
-    await expect(run(receipt, receipt, file('proofs/pipeline/receipt.bin'))).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
+    // An SP1 guest can't show that a receipt is none, nor check one of RISC Zero
+    for (const other of [receipt.with(-1, receipt.at(-1)! ^ 1), receipt.slice(0, 8), file('proofs/pipeline/receipt.bin')]) {
+      await expect(run(receipt, receipt, other)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
+    }
   }, 60_000)
 })

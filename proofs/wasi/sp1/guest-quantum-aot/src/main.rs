@@ -46,8 +46,8 @@ use core::panic::PanicInfo;
 use sha2::{Digest, Sha256};
 
 const PAGE_SIZE: usize = 65_536;
-const WASM_STACK_BYTES: usize = 2 * 1024 * 1024;
-const FP_STACK_BYTES: usize = 128 * 1024;
+/// A record for every call that nests to the limit, and those on the way out. The frames themselves take `stack_bytes` of the program.
+const FP_STACK_BYTES: usize = (WASM_MAX_CALL_DEPTH as usize + 4) * QUANTUM_CALL_FRAME_BYTES as usize;
 
 // --- SP1 v6.10.0 syscalls --------------------------------------------------------------------
 const SYS_HALT: u64 = 0x0000_0000;
@@ -112,7 +112,33 @@ unsafe impl GlobalAlloc for BumpAlloc {
         *self.0.get() = next;
         aligned as *mut u8
     }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let at = self.alloc(layout);
+        if !at.is_null() {
+            zero(at, layout.size());
+        }
+        at
+    }
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+/// Write `len` zeros at `at`, which is 8-byte aligned, sixteen words with a round: programs' whole memories are made so.
+unsafe fn zero(at: *mut u8, len: usize) {
+    let end = at.add(len & !127);
+    let mut p = at;
+    if p != end {
+        asm!(
+            "1:",
+            "sd zero, 0({p})", "sd zero, 8({p})", "sd zero, 16({p})", "sd zero, 24({p})",
+            "sd zero, 32({p})", "sd zero, 40({p})", "sd zero, 48({p})", "sd zero, 56({p})",
+            "sd zero, 64({p})", "sd zero, 72({p})", "sd zero, 80({p})", "sd zero, 88({p})",
+            "sd zero, 96({p})", "sd zero, 104({p})", "sd zero, 112({p})", "sd zero, 120({p})",
+            "addi {p}, {p}, 128",
+            "bne {p}, {end}, 1b",
+            p = inout(reg) p, end = in(reg) end, options(nostack),
+        );
+    }
+    core::ptr::write_bytes(p, 0, len & 127);
 }
 
 #[panic_handler]
@@ -127,19 +153,10 @@ fn syscall_halt(code: u64) -> ! {
     }
 }
 
-fn alloc_fresh_zeroed(len: usize) -> Vec<u8> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let mut v = Vec::with_capacity(len);
-    unsafe { v.set_len(len) };
-    v
-}
-
-fn alloc_fresh_zeroed_u64(len: usize) -> Vec<u64> {
-    if len == 0 {
-        return Vec::new();
-    }
+/// Memory that nothing was written to. SP1 doesn't say what stands there: the prover chooses it, for every address but 0
+/// (`MemoryGlobalChip`). So this is only for what is written before it is read. Memory that a program expects to be zero is
+/// `vec![0; n]`, which writes the zeros (`BumpAlloc::alloc_zeroed`).
+fn alloc_unwritten<T: Copy>(len: usize) -> Vec<T> {
     let mut v = Vec::with_capacity(len);
     unsafe { v.set_len(len) };
     v
@@ -151,7 +168,7 @@ fn read_witness_words() -> (Vec<u64>, usize) {
         asm!("ecall", in("t0") SYS_HINT_LEN, lateout("t0") len);
     }
     let cap = (len + 7) & !7;
-    let mut words = alloc_fresh_zeroed_u64(cap / 8);
+    let mut words: Vec<u64> = alloc_unwritten(cap / 8);
     if len > 0 {
         unsafe {
             asm!(
@@ -337,9 +354,14 @@ extern "C" fn abi_memory_grow(ctx_ptr: *mut QuantumCtx, delta: u64) -> u64 {
     if cur.checked_add(d).is_none_or(|next| next > max_pages) {
         (-1i64) as u64
     } else {
+        if d == 0 {
+            return cur;
+        }
         let new_len = (cur + d) as usize * PAGE_SIZE;
-        let mut next = alloc_fresh_zeroed(new_len);
-        next[..rt.linear_mem.len()].copy_from_slice(&rt.linear_mem);
+        let old_len = rt.linear_mem.len();
+        let mut next: Vec<u8> = alloc_unwritten(new_len);
+        next[..old_len].copy_from_slice(&rt.linear_mem);
+        unsafe { zero(next.as_mut_ptr().add(old_len), new_len - old_len) };
         rt.linear_mem = next;
         ctx.mem_base = rt.linear_mem.as_mut_ptr() as u64;
         ctx.mem_size = rt.linear_mem.len() as u64;
@@ -682,7 +704,7 @@ pub extern "C" fn rust_main() -> ! {
             }
         }
         let mut linear_mem = match &meta.memory {
-            Some(m) => alloc_fresh_zeroed(m.initial_pages as usize * PAGE_SIZE),
+            Some(m) => vec![0; m.initial_pages as usize * PAGE_SIZE],
             None => Vec::new(),
         };
         let mut dropped_data = vec![false; meta.data_segments.len()];
@@ -758,7 +780,7 @@ pub extern "C" fn rust_main() -> ! {
         }
         let prev_ram_root = merkle_ram_root(witness.prev_ram);
         let prev_checkpoint_root = aot_checkpoint_root(ckpt_bytes);
-        let mut linear_mem = alloc_fresh_zeroed(witness.prev_ram.len());
+        let mut linear_mem: Vec<u8> = alloc_unwritten(witness.prev_ram.len());
         linear_mem.copy_from_slice(witness.prev_ram);
         (
             linear_mem,
@@ -780,8 +802,11 @@ pub extern "C" fn rust_main() -> ! {
     stdin_buf.extend_from_slice(witness.stdin_chunk);
     let host = AotQuantumHost::new(stdin_buf, normalized_drive, open_fds);
 
-    let mut wasm_stack_words = alloc_fresh_zeroed_u64(WASM_STACK_BYTES / 8);
-    let mut fp_stack_words = alloc_fresh_zeroed_u64(FP_STACK_BYTES / 8);
+    // A program reads nothing of either that it has not written. A slot of a frame that it hasn't written goes into the
+    // checkpoint as it is, whatever it holds
+    let wasm_stack_bytes = (meta.stack_bytes as usize).next_multiple_of(8);
+    let mut wasm_stack_words: Vec<u64> = alloc_unwritten(wasm_stack_bytes / 8);
+    let mut fp_stack_words: Vec<u64> = alloc_unwritten(FP_STACK_BYTES / 8);
     let wasm_base = wasm_stack_words.as_mut_ptr() as u64;
     let fp_base = fp_stack_words.as_mut_ptr() as u64;
 
@@ -839,7 +864,7 @@ pub extern "C" fn rust_main() -> ! {
             let wasm_bytes = unsafe {
                 core::slice::from_raw_parts_mut(
                     wasm_stack_words.as_mut_ptr() as *mut u8,
-                    WASM_STACK_BYTES,
+                    wasm_stack_bytes,
                 )
             };
             resume_plan =
@@ -879,6 +904,9 @@ pub extern "C" fn rust_main() -> ! {
                 (outcome, Vec::new(), 0)
             } else {
                 let entry_pc_off = u64::from(meta.func_offsets[(start_fn - num_imports) as usize]);
+                // A host passes nothing, which is 0 for the one kind of parameter that gets this far
+                let params = meta.types[meta.func_type_indices[start_fn as usize] as usize].params.len();
+                wasm_stack_words[..params * (SLOT_BYTES as usize / 8)].fill(0);
                 let status = enter(&HOST_ABI, &mut ctx, entry_pc_off);
                 let fuel_used = fuel_init.saturating_sub(ctx.fuel).max(0) as u64;
                 classify_native_status(

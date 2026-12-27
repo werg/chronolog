@@ -145,13 +145,14 @@ impl Rv64Instance {
             }
         }
         let mut inst = Self {
-            wasm_stack: vec![0u8; stack_bytes(&module.funcs) as usize],
+            // Junk, not zeros: in a guest nobody writes what a program hasn't, and there a prover chooses what stands in it
+            wasm_stack: vec![0xa5u8; stack_bytes(&module.funcs) as usize],
             module,
             image,
             cfg,
             ctx_mem: [0u8; 128],
             host_stack: vec![0u8; HOST_STACK_SIZE],
-            fp_stack: vec![0u8; FP_STACK_SIZE],
+            fp_stack: vec![0xa5u8; FP_STACK_SIZE],
             linear_mem,
             globals,
             tables,
@@ -1370,6 +1371,7 @@ fn rv64im_direct_fork_clone_without_replay() {
 
 #[path = "fuzz_diff.rs"]
 mod fuzz_gen;
+mod typed_programs;
 
 #[test]
 fn rv64im_matches_ir_across_200_fuzzed_modules() {
@@ -1465,4 +1467,60 @@ fn rv64im_mode_b_aot_posix_ipc_and_fixtures_parity() {
         hex(&rv_fin.journal)
     );
     eprintln!("RV64IM Mode B AOT posix_ipc_c.wasm: PASS (cycles={cycles}, helpers={helpers})");
+}
+
+/// A program as the reference engine, the IR and the machine code run it: one journal, with its output and fuel.
+fn agree(what: &str, wasm: &[u8]) -> Result<&'static str, String> {
+    let inv = || Invocation {
+        args: vec!["typed".into()], cwd: "/mnt".into(), intent_id: "0".repeat(64), max_fuel: 3_000_000, max_memory_bytes: 4 * 65_536, ..Default::default()
+    };
+    let expected = chronolog_wasi_proof_core::reference::run(inv(), wasm).map_err(|e| format!("{what}: reference: {e}"))?;
+    let shown = |f: &chronolog_wasi_proof_core::Finished| format!("{} {:?} fuel {}", f.result.outcome.name(), f.result.stdout, f.result.fuel_used);
+    let ir = chronolog_wasm_compiler::exec::run(inv(), wasm).map_err(|e| format!("{what}: IR: {e}"))?;
+    if expected.result.outcome.name() == "module_rejected" {
+        let why = chronolog_wasi_proof_core::meter::instrument_with(wasm, 4 * 65_536, chronolog_wasi_proof_core::meter::LinkingMode::None, chronolog_wasi_proof_core::meter::validate).err();
+        return Err(format!("{what}: rejected {why:?}"));
+    }
+    if ir.journal != expected.journal {
+        return Err(format!("{what}: reference {}, IR {}", shown(&expected), shown(&ir)));
+    }
+    for unaligned_memory in [false, true] {
+        let (rv, ..) = run_rv64(inv(), wasm, Rv64Config { unaligned_memory }).map_err(|e| format!("{what}: rv64: {e}"))?;
+        if rv.journal != expected.journal {
+            return Err(format!("{what}: reference {}, rv64 (unaligned={unaligned_memory}) {}", shown(&expected), shown(&rv)));
+        }
+    }
+    if std::env::var_os("TYPED_SHOWN").is_some() {
+        eprintln!("{what}: {}", shown(&expected));
+    }
+    Ok(expected.result.outcome.name())
+}
+
+#[test]
+fn machine_code_is_the_reference_engine_where_registers_slots_and_types_run_out() {
+    let failures: Vec<String> = typed_programs::written().into_iter().filter_map(|(name, text)| {
+        let wasm = wat::parse_str(&text).unwrap_or_else(|e| panic!("{name}: {e}\n{text}"));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agree(name, &wasm))).unwrap_or_else(|_| Err(format!("{name}: panicked"))).err()
+    }).collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn machine_code_is_the_reference_engine_on_typed_programs() {
+    let count: u64 = std::env::var("TYPED_PROGRAMS").ok().and_then(|n| n.parse().ok()).unwrap_or(400);
+    let from: u64 = std::env::var("TYPED_FROM").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6)) as u64;
+    let results: Vec<(u64, Result<&'static str, String>)> = std::thread::scope(|s| {
+        let parts: Vec<_> = (0..threads).map(|t| s.spawn(move || (from + t..from + count).step_by(threads as usize).map(|seed| {
+            let text = typed_programs::program(seed);
+            let wasm = wat::parse_str(&text).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
+            (seed, std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agree(&format!("seed {seed}"), &wasm))).unwrap_or_else(|_| Err(format!("seed {seed}: panicked"))))
+        }).collect::<Vec<_>>())).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    let failures: Vec<&String> = results.iter().filter_map(|(_, r)| r.as_ref().err()).collect();
+    assert!(failures.is_empty(), "{} of {count} differ:\n{}", failures.len(), failures.iter().take(12).map(|f| f.as_str()).collect::<Vec<_>>().join("\n"));
+    let exits = results.iter().filter(|(_, r)| matches!(r, Ok("exit"))).count();
+    eprintln!("{count} typed programs, {exits} of them to their end");
+    assert!(exits * 2 > results.len(), "only {exits} of {count} programs ran to their end");
 }

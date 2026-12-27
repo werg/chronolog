@@ -27,7 +27,8 @@ void wasm_rt_trap(wasm_rt_trap_t code) { chronolog_jet_trap((uint32_t)code); }
 void abort(void) { chronolog_jet_trap(0xffffffffu); }
 
 void wasm_rt_allocate_memory(wasm_rt_memory_t* mem, uint64_t initial_pages, uint64_t max_pages, bool is64) {
-  if (is64 || max_pages > 65536 || initial_pages > max_pages) chronolog_jet_trap(0xfffffffeu);
+  /* All of 4 GiB doesn't fit beside the guest, and its size doesn't fit the 32 bits that it is asked for with. */
+  if (is64 || max_pages >= 65536 || initial_pages > max_pages) chronolog_jet_trap(0xfffffffeu);
   mem->data = (uint8_t*)chronolog_jet_alloc_zeroed((uint32_t)(max_pages * 65536u), 16);
   mem->pages = initial_pages;
   mem->max_pages = max_pages;

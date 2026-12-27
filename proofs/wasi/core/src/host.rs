@@ -1609,12 +1609,13 @@ impl Process {
     }
 
     fn write_out(&mut self, inst: &mut dyn Instance, bytes: Vec<u8>, out_ptr: u32, out_cap: u32) -> HostResult {
-        let n = bytes.len();
+        // Kept first: a program whose buffer lies outside its memory can still ask for it (`last_out_len`)
+        self.last_out = bytes;
+        let n = self.last_out.len();
         let copy = n.min(out_cap as usize);
         if copy > 0 {
-            set_bytes(inst.memory(), &bytes[..copy], u64::from(out_ptr))?;
+            set_bytes(inst.memory(), &self.last_out[..copy], u64::from(out_ptr))?;
         }
-        self.last_out = bytes;
         Ok(n as u32)
     }
 

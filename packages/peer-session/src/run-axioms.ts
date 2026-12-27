@@ -31,7 +31,7 @@ export type RunAxiom =
 /** All that a run is given besides its input. */
 const CODE = ['program', 'rules', 'args', 'environment', 'grants', 'limits', 'reads'] as const satisfies readonly RunField[]
 /** What `run-axioms` has to see of a run in a topic. Its proof shows none of it. */
-export const RUN_AXIOMS_READS = [...CODE, 'input', 'outcome', 'stdout'] as const
+export const RUN_AXIOMS_READS = [...CODE, 'input', 'outcome', 'stdout', 'given'] as const
 
 /** 4 bytes, little-endian, and a value with its length before it: as the sealed programs read them. */
 export const number = (n: number): Uint8Array => { const out = new Uint8Array(4); new DataView(out.buffer).setUint32(0, n, true); return out }

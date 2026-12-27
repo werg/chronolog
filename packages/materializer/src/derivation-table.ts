@@ -416,6 +416,8 @@ function jetStaysHere(job: DerivationJob, registry: JetRegistry | undefined, run
 const SAME_RUN_KEPT = 4
 /** Runs of one request while its store keeps losing content (`#stored`). */
 const MAX_STORE_ATTEMPTS = 4
+/** How many runs of unchecked proofs are read for the packages to fetch, and how many packages at most: whoever notes a proof names both, and one run starts no more. */
+const MAX_PROOFS_AHEAD = 256
 
 function doesQueryLog(d: DerivationDescriptor): boolean {
   return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
@@ -957,7 +959,9 @@ export class DerivationTable implements DeriveHost {
     }
     // The programs that a run started stand in the run itself, which is here only now
     const started = new Set<string>()
-    for (const proof of proofs) for (const ref of isWasiProcessBatchProof(proof) ? proof.entries.map(e => e.runRef) : [proof.runRef]) {
+    const runs = new Set(proofs.flatMap(proof => isWasiProcessBatchProof(proof) ? proof.entries.map(e => e.runRef) : [proof.runRef]))
+    for (const ref of [...runs].slice(0, MAX_PROOFS_AHEAD)) {
+      if (started.size >= MAX_PROOFS_AHEAD) break
       for (const program of await wasiProcessProofPrograms(cas, ref).catch(() => [])) addRef(program, started)
     }
     const absent: string[] = []

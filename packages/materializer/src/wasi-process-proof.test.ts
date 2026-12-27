@@ -5,13 +5,14 @@ import { ownedTempDir } from '../../../tools/lib/owned-temp.js'
 import { FuelMeter } from './fuel.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import { ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
-import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { executeWasiProcV3, putWasiProcV3Descriptor, resolveExecutableIdentity, resolveExecutableWasm, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { CAS_BLOB_CHUNK_BYTES, casRef, computeBlobDagHash, putBlobDag, putPackageDag } from '@chronolog/records'
 import binaryen from 'binaryen'
 import { describe, expect, it, vi } from 'vitest'
 import { bytesToBase64, bytesToHex, PUBLIC_RUN, RUN_ENDS, RUN_FIELDS, type RunField, runJournal, runOutcome, sha256Sync, stateRun, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
+import type { JsonValue } from '@chronolog/protocol'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
 import { type Case, caseHiddenName, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
 import { WASI_PROCESS_ZK_COMMAND_SHA256 } from './receipt-verifier-artifact.js'
@@ -394,6 +395,8 @@ describe('a proof of a program that throws or catches', () => {
     // Bound to the run: the receipt, which is none, is refused before any program is loaded
     const get = vi.spyOn(st.cas, 'get')
     await expect(adopt(command)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    // Nor does a run stand in for the program that took other proofs: nothing shows that these are what the program had in its hands
+    await expect(adopt(restated(command, { given: new Uint8Array(64).fill(7) }))).rejects.toThrow('WASI_PROCESS_TAKES_PROOFS')
     expect(get.mock.calls.map(([hash]) => casRef(hash))).not.toContain(cxx)
     const check = (executables: typeof named) => checkProvedPrograms(st.cas, 'public', executables)
     await expect(check(named)).resolves.toBeUndefined()
@@ -409,6 +412,18 @@ describe('a proof of a program that throws or catches', () => {
     // The program said to be proved as it is: only the bytes show that it throws and catches
     await expect(check(named.map(({ lowering: _, ...e }) => ({ ...e, module: cxx })))).rejects.toThrow('WASI_PROCESS_EXECUTABLE_MISMATCH')
   }, 60_000)
+})
+
+it('a run whose directory could not move, for there was no drive, says nothing of one where there is a drive, nor the other way round', async () => {
+  const [moved, kept] = await Promise.all(['own-dir-moved', 'own-dir-kept'].map(async name => {
+    const st = await scenarioStore(scenario(name))
+    const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
+    return { st, reads: wasiProcessReads(run.fields) as unknown as JsonValue, output: run.output }
+  })) as [{ st: ScenarioStore; reads: JsonValue; output: JsonValue }, { st: ScenarioStore; reads: JsonValue; output: JsonValue }]
+  expect(moved.output).not.toEqual(kept.output)
+  const holds = ({ st }: typeof moved, reads: JsonValue) => validateWasiProcV3Reads(st.cas, 'public', st.context, reads)
+  expect(await Promise.all([holds(moved, moved.reads), holds(kept, kept.reads)])).toEqual([true, true])
+  expect(await Promise.all([holds(moved, kept.reads), holds(kept, moved.reads)])).toEqual([false, false])
 })
 
 /** `of`: the folder that holds the case's receipt. */

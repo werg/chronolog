@@ -51,8 +51,12 @@ impl<'a> SealedRun<'a> {
     pub fn exited(&self) -> bool {
         self.field(Field::Outcome) == Some(&outcome(End::Exit, 0, 0))
     }
-    /// What the log knows of the code. Two runs of one code on one input have the same output.
+    /// What the log knows of the code. Two runs of one code on one input have the same output. So there is none of a run that took other proofs (`given`): its own proof
+    /// shows that there are such proofs, and not that the program had one in its hands.
     pub fn code(&self, key: &Hash) -> Option<Hash> {
+        if self.field(Field::Given) != Some(&[]) {
+            return None;
+        }
         let mut all = Vec::new();
         for field in CODE {
             let value = self.field(field)?;

@@ -10,6 +10,8 @@
  *       the witness of a program's run (`{ inputs, maxFuel, maxMemoryBytes }`), of the module this runtime makes of it, and in `<out.json>.run` what the run is said to be
  *   node --import tsx tools/wasi-process-proof.ts certify <input.json> <prove-dir> <bundle.json>
  *       certificate and `zk verify` bundle from `witness` and the output of `chronolog-wasi-prover prove` or `wasi-sp1-prover prove`
+ *   node --import tsx tools/wasi-process-proof.ts sp1-inputs <out-dir> [<proved notes>]
+ *       the witnesses of the SP1 receipts that are of no shared case, and those of the runs that check another receipt once `notes` is proved (`proofs/wasi/scripts/sp1-receipts.sh`)
  *   node --import tsx tools/wasi-process-proof.ts jet-differential <prover> <work-dir> [case...]
  *       execute every proven case in the zkVM (at nice 15), on the reference image and on a jet built for
  *       its module: each commits the runtime's journal, or the jet refuses what only the reference image proves
@@ -24,7 +26,7 @@ import { Buffer } from 'node:buffer'
 import process from 'node:process'
 import console from 'node:console'
 import binaryen from 'binaryen'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, concatBytes } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { DESCRIPTOR_PASSING } from '../packages/materializer/src/wasi-descriptor-passing-fixture.js'
 import { FIXTURES, generateCases, runScenario, type Case, type Scenario } from '../packages/materializer/src/wasi-process-proof-fixture.js'
@@ -75,6 +77,29 @@ if (process.argv[2] === 'fixtures') {
   if (/[^0]/u.test(input.byHex)) input.byHex = WASI_PROCESS_REFERENCE_IMAGE_ID
   for (const e of input.executables) e.module = abs(e.module)
   await writeFile(process.argv[4], JSON.stringify(input))
+} else if (process.argv[2] === 'sp1-inputs' && process.argv[3] !== undefined) {
+  const [out, notes] = process.argv.slice(3) as [string, string?], bytes = async (path: string) => new Uint8Array(await readFile(path))
+  const lengths = (...parts: readonly Uint8Array[]) => { const n = new DataView(new ArrayBuffer(4 * parts.length)); parts.forEach((part, i) => { n.setUint32(4 * i, part.length, true) }); return new Uint8Array(n.buffer) }
+  const wanted: { readonly name: string; readonly limits: { readonly maxFuel: number; readonly maxMemoryBytes: number }; readonly stdin?: Uint8Array }[] = notes === undefined ? [
+    { name: 'cxx-exceptions', limits: { maxFuel: 100_000_000, maxMemoryBytes: 16 * 1024 * 1024 } },
+  ] : await (async () => {
+    const receipt = await bytes(resolve(notes, 'receipt.bin')), journal = await bytes(resolve(notes, 'journal.bin')), key = await bytes(resolve(notes, 'vk.bin'))
+    return [
+      { name: 'zk-verify-smoke', limits: { maxFuel: 100_000_000, maxMemoryBytes: 2 * 1024 * 1024 }, stdin: concatBytes(lengths(receipt, journal), key, receipt, journal) },
+    ]
+  })()
+  await mkdir(out, { recursive: true })
+  for (const { name, limits, stdin } of wanted) {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const module = name === 'cxx-exceptions' ? resolve(FIXTURES, '../../../packages/materializer/src/fixtures/cxx-exceptions/main.wasm') : resolve(FIXTURES, `sp1-ext/${name}.wasm`)
+    const run = await runWasiProcessForProof({
+      cas, partition: 'public', allowSp1HostImports: true, context: {},
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(cas, await bytes(module), 'public')).hash), ...limits },
+      inputs: { args: [name === 'cxx-exceptions' ? 'cxx' : name], stdinBase64: bytesToBase64(stdin ?? new Uint8Array()), cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) },
+    })
+    await writeFile(resolve(out, `${name}.json`), JSON.stringify(run.input))
+    console.log(name, bytesToHex(run.journal), JSON.stringify(run.output).slice(0, 200))
+  }
 } else if (process.argv[2] === 'folded' && process.argv[4] !== undefined) {
   const [proofs, out] = process.argv.slice(3) as [string, string]
   await writeFile(out, JSON.stringify((await foldedCase(resolve(proofs, 'private-balance-jet'))).run.input))

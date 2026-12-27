@@ -58,7 +58,8 @@ its scenarios.
 `tools/install-proof-toolchain.sh <absolute-cache> all` installs the pinned tools, and `jets` also the
 translator's; source the `env.sh` it writes. The workflow `process-receipts.yml` builds the guests, pins
 them and proves every directory of `fixtures/proofs` again: push to the branch `build/receipts`, and
-commit what its artifact `process-receipts` holds. RISC Zero and r0vm are 3.1.0, and the host compiler is Rust 1.93.1. Keep
+commit what its artifact `process-receipts` holds. The SP1 receipts in `fixtures/proofs-sp1` are made by
+[`scripts/sp1-receipts.sh`](scripts/sp1-receipts.sh) on a computer with 48 GB or more; a round that was stopped goes on where it was. RISC Zero and r0vm are 3.1.0, and the host compiler is Rust 1.93.1. Keep
 `RISC0_HOME` and `RISC0_SERVER_PATH` when using an isolated installation. Host and guests have
 separate committed lockfiles. `scripts/rustc-reproducible.sh` keeps paths out of what is built.
 
@@ -76,7 +77,7 @@ external audit or complete proof of the implementation is claimed.
 ## Checks
 
 - `cargo test -p chronolog-wasi-verifier`: a receipt holds for its image and its exact bytes only.
-- `node tools/test-receipt-verifier.mjs`: the committed receipts in Node, Chromium and workerd.
+- `node tools/test-receipt-verifier.ts`: the committed receipts in Node, Chromium and workerd.
 
 - `cargo test -p chronolog-wasi-prover`: the reference engine commits every pinned fixture journal.
 - `vitest run packages/materializer/src/wasi-process-proof.test.ts`: the runtime produces them.

@@ -8,7 +8,7 @@ import { wasiProcessReceiptVerifier, WASI_PROCESS_MAX_RECEIPT_BYTES, WASI_PROCES
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
 import { SP1_RECEIPT_VERIFIER_CAS_REF } from './sp1-receipt-verifier-artifact.js'
-import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_COMPILER_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
+import { WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_ELF_SHA256, WASI_SP1_COMPILER_VK, WASI_SP1_QUANTUM_VK, WASI_SP1_REFERENCE_VK } from './sp1-guest-artifacts.js'
 import { isInlineWasiProcV3Output, resolveExecutableIdentity, wasiProcV3Packages, wasiProcV3Stdin, type WasiProcV3Descriptor, type WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { FuelExhaustedError, FuelMeter } from './wasm-sandbox.js'
@@ -192,8 +192,8 @@ export async function putShownWasiProcessProof(cas: ContentAddressedStore, input
 }): Promise<WasiProcessProof> {
   const { receipt, shown, journal, ...engine } = input, run = takeRun(shown), by = journal.length === 64 ? journal.subarray(32) : undefined
   if (run === null || !equal(journal, runJournal(run.run, by))) throw new Error('WASI_PROCESS_RUN_INVALID')
-  // A key that isn't zero belongs to a run that has something to hide
-  if (engine.profile === 'sp1-rv64-wasi/v1' && Object.values(run.open).some(({ key }) => key.some(byte => byte !== 0))) throw new Error('WASI_PROCESS_PROOF_DOES_NOT_HIDE')
+  // Everybody has the keys of a public run. Another key belongs to one that has something to hide
+  if (engine.profile === 'sp1-rv64-wasi/v1' && Object.entries(run.open).some(([field, { key }]) => !equal(key, runKey(PUBLIC_RUN, field as RunField)))) throw new Error('WASI_PROCESS_PROOF_DOES_NOT_HIDE')
   if (engine.engine !== 'reference') fitsBuild(engine.engine === 'jet' ? engine.jet : engine.sp1, run)
   const blob = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
   return {
@@ -449,6 +449,7 @@ export async function putWasiProcessBatchProof(
   const receiptRef = await blob(input.receipt)
   const batchJournalRef = await blob(utf8(input.batchJournal))
   const entries: WasiProcessBatchEntry[] = []
+  if (input.entries.some(({ run }) => run.invocation.salt.some(byte => byte !== 0))) throw new Error('WASI_PROCESS_PROOF_DOES_NOT_HIDE')
   for (const { run, ...engine } of input.entries) entries.push({ ...engine, runRef: await blob(showWasiProcessRun(run)) })
   return {
     format: WASI_PROCESS_BATCH_PROOF_FORMAT,
@@ -891,6 +892,8 @@ function domainHashBytes(domain: string, ...parts: Uint8Array[]): Uint8Array {
 const QUANTUM_RAM_PAGE_BYTES = 4096
 const QUANTUM_PAGE_DOMAIN = 'chronolog-wasi-quantum-page/v1'
 const QUANTUM_NODE_DOMAIN = 'chronolog-wasi-quantum-node/v1'
+/** What a step's journal and a chain's name a checkpoint by (`checkpoint_root`). */
+export const quantumCheckpointRoot = (checkpoint: Uint8Array): string => bytesToHex(domainHashBytes('chronolog-wasi-quantum-ckpt/v1', checkpoint))
 /** Precomputed `domainHash('chronolog-wasi-quantum-page/v1', new Uint8Array(4096))`. */
 const QUANTUM_EMPTY_PAGE_HASH = new Uint8Array([
   0x17, 0xf9, 0xef, 0xf1, 0xb8, 0xc4, 0x9b, 0xb0, 0x54, 0xe9, 0x77, 0xa5, 0x3c, 0xdc, 0xe8, 0x47,
@@ -1052,6 +1055,7 @@ export async function verifyWasiProcessChainProof(
   proof: WasiProcessChainProof,
   options: {
     readonly fuel?: FuelMeter
+    /** The guests whose word on a step counts (default: the pinned interpreting one). */
     readonly trustedStepVks?: ReadonlySet<string>
     readonly trustedAggregatorVks?: ReadonlySet<string>
     readonly expect?: {
@@ -1076,12 +1080,8 @@ export async function verifyWasiProcessChainProof(
   const journalBytes = await readProofBlob(cas, proof.chainJournalRef, 32768, fuel)
   const receipt = await readProofBlob(cas, proof.receiptRef, WASI_PROCESS_MAX_RECEIPT_BYTES['sp1-rv64-wasi/v1'], fuel)
   const stmt = parseWasiProcessChainJournal(journalBytes)
-  if (options.trustedStepVks !== undefined) {
-    for (const vk of stmt.stepVks) {
-      if (vk !== WASI_SP1_REFERENCE_VK && !options.trustedStepVks.has(vk)) {
-        throw new Error('WASI_PROCESS_JET_UNTRUSTED')
-      }
-    }
+  if (!stmt.stepVks.every(vk => options.trustedStepVks === undefined ? vk === WASI_SP1_QUANTUM_VK : options.trustedStepVks.has(vk))) {
+    throw new Error('WASI_PROCESS_JET_UNTRUSTED')
   }
   const exp = options.expect
   if (exp !== undefined) {
@@ -1141,6 +1141,9 @@ const startable = ({ grants }: OpenFields): WasiProcessExecutable[] => {
 
 /** What a proof says of the run, as this runtime would record it. */
 function adoptedRun(open: OpenFields): AdoptedWasiProcess {
+  // A guest shows of a proof inside of the run that there is one of that name, not that the program was given it: it could have been given anything in its place, and a device that runs the program
+  // would tell it so. So such a run says what it says of the proofs it took, and is no answer for whoever didn't check them
+  if (open.given?.length !== 0) throw new Error('WASI_PROCESS_TAKES_PROOFS')
   const output = wasiProcessOutput(open), observed = wasiProcessReads(open)
   // A proven output must be the one this runtime records for the run: posix/v1 writes inline
   if (isRecord(output) && output.rejected === undefined && !isInlineWasiProcV3Output(output)) throw new Error('WASI_PROCESS_PROOF_OUTPUT_NOT_INLINE')

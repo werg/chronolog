@@ -3421,7 +3421,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "b09e58d9feaf7aad319141c8a4275844ad947fbdb3dd7a8b89b7d60d94d46f4d",
+  "journal": "c50e11c712e664858d4b42f29c7e98832b55c37c35962af37a00ebdc37838b5d",
   "leaves": [
    "4365ff1cdac2c0a232453a2e601ee783dbd37d3d6ced6f8d7fb340db44c81339",
    "22b11dcd44181fc4fa2b4443f6f8c29fc81017de4c79259b0cb3830b346ff261",
@@ -3435,12 +3435,194 @@
    "5f775fcc93eed5f27f8d5a1e6731a6dd94802df3c18e6a58269d23988d623cbe",
    "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
    "c546583a08da9ec3af08a839eb5b0a2c48c2659f45c361686c5f2e0d2e06c22b",
-   "519b05ec5d31d2fd550fa6b8e59dab3f6a34d8ffe824c594c3d7cca67e642e79",
+   "b234a39e3f03f10b940c129cc9e19df7ab0f66eb913d253341d5ba71ea29a0d2",
    "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
    "7038d050c405e48af72b3f629d597de72cef7108d2beaaf8226bc94686f7ed8d",
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
-  "hidden": "c1fa71491b889286c93cb24f0d9a344f36221047d5b11b4dcf2f0adb3f5eda7c"
+  "hidden": "ba91f954fbfbecba1794de6160d291f0f9a510cd25fb3236837c70177e5a780c"
+ },
+ {
+  "name": "own-dir-moved",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "mkdir",
+    "/mnt/a",
+    ";;",
+    "mv",
+    "/mnt/a",
+    "/mnt/b"
+   ],
+   "drive": {
+    "files": {
+     "/other.txt": "other\n"
+    },
+    "updatedAtMs": 0
+   }
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "mkdir",
+    "/mnt/a",
+    ";;",
+    "mv",
+    "/mnt/a",
+    "/mnt/b"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": true,
+    "entries": {
+     "/": {
+      "kind": "dir",
+      "ino": 1,
+      "version": 1,
+      "mode": 493,
+      "updatedAtMs": 0
+     },
+     "/a": null,
+     "/b": null
+    },
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "5f35ce1d3b67cba94c33915c55518b0894119ae00320ca98584514d15c1e916d",
+  "leaves": [
+   "4365ff1cdac2c0a232453a2e601ee783dbd37d3d6ced6f8d7fb340db44c81339",
+   "22b11dcd44181fc4fa2b4443f6f8c29fc81017de4c79259b0cb3830b346ff261",
+   "f26d030a9b457428f5563cc5c66d7da3f8b03b41d7ffb8fe03e8b432e063e660",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "c31a84b9fff660e71271b3b27864f8c3c21c20a50f022af0f1d643ebca51a101",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "f3cad6683709df5890ab7362daa9780906efa11f67d21b8027debed8c493fbbf",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "51d34fe5dcfd6e02844a053e565976cd2da4fe94e2c1be87b422674dbc495006",
+   "9859ab4ae292265ee383e3e0f7f4e958a9da03ab426c5d9ef28f6bbe526435a8",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "e47d2de423491506582e63328d994f496cb5c772e88c6a3e484e630c99a184ee",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "5f6a6a829aea83704113afb72df278510e9caed9a3aa1d71bc3fc95ac0039ec1"
+ },
+ {
+  "name": "own-dir-kept",
+  "scenario": {
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "mkdir",
+    "/mnt/a",
+    ";;",
+    "mv",
+    "/mnt/a",
+    "/mnt/b"
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "tool.wasm",
+   "args": [
+    "tool",
+    "mkdir",
+    "/mnt/a",
+    ";;",
+    "mv",
+    "/mnt/a",
+    "/mnt/b"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 40000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-9f167e86fb4deaf0d93ee27e1c04bf52845cf112fa7f570a046ab1b0fd36fad4",
+     "bin": "tool",
+     "module": "tool.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "79f5c8ed7bec89e8a7aa8a7de615c00eb948c9aeb026f6484cdc1f0cd4cdaf20",
+  "leaves": [
+   "4365ff1cdac2c0a232453a2e601ee783dbd37d3d6ced6f8d7fb340db44c81339",
+   "22b11dcd44181fc4fa2b4443f6f8c29fc81017de4c79259b0cb3830b346ff261",
+   "f26d030a9b457428f5563cc5c66d7da3f8b03b41d7ffb8fe03e8b432e063e660",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "3c37a47064f3101b4cd0a4adcd467a579a5d83e72b283984d92daeb392b00ef0",
+   "c31a84b9fff660e71271b3b27864f8c3c21c20a50f022af0f1d643ebca51a101",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "abf4f98669a2c7795b7ec7c944bb90b7ea94366140150afb6ca05636ae310264",
+   "f3cad6683709df5890ab7362daa9780906efa11f67d21b8027debed8c493fbbf",
+   "b228d9f3a9a48410bb5762824f33f65c14956e6225518424725a453f87cb4ecd",
+   "f5108bd196af63c8bcbd9dff025b8e4a9b145e68ece596e16104ef5f9b803b65",
+   "8804faec8bd1e677b95b6ab8c2fafd7c5b742ec49d3f41b577a3bd98db970c5f",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "c5e0680c30c9c2eb9f4cdfa6e77fb41f2608cddb0be3e49c692d84e514bf10dc",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "8e26656d07f2473c33f20b61754d0f39a80d773ec0c116b86cf97e688320b4a6"
  },
  {
   "name": "pipeline",
@@ -6188,6 +6370,94 @@
   ],
   "hidden": "a750c1a82ac138165a9df301a0737b6083efdff60a8c6048fe3b9aad45054cc5",
   "refused": "WASI_PROCESS_NOT_PROVABLE:a call of a program without memory"
+ },
+ {
+  "name": "answer-outside",
+  "scenario": {
+   "module": "wat/answer-outside.wasm",
+   "args": [
+    "answer-outside"
+   ],
+   "cwd": "/mnt",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "queriesLog": true,
+   "answers": [
+    {
+     "topic": "tasks",
+     "query": null,
+     "value": [
+      1,
+      2,
+      3
+     ]
+    }
+   ]
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "wat/answer-outside.wasm",
+   "args": [
+    "answer-outside"
+   ],
+   "env": {},
+   "cwd": "/mnt",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f",
+   "maxFuel": 20000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": true,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-f1634186d8210ad85d7d200798d5de36afc872e6d169ec3f583ec2f14ec82aaf",
+     "bin": "answer-outside",
+     "module": "wat/answer-outside.wasm",
+     "env": {}
+    }
+   ],
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [
+    {
+     "key": "[\"tasks\",null]",
+     "answerJson": "{\"value\":[1,2,3]}"
+    }
+   ],
+   "users": []
+  },
+  "journal": "298719f476c53013cfc59e7d895803459a6e3ed5302f1ccb3aebbe50128ea9aa",
+  "leaves": [
+   "044ddebf0ab3852af9741d17a625e3d3fc621e7b2443499c44b5f676f96e1126",
+   "22b11dcd44181fc4fa2b4443f6f8c29fc81017de4c79259b0cb3830b346ff261",
+   "2f36bc3f0769cba11a32bf530544f0e63096f60a7e42aa11fc730b89032ddbe2",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "2310df7d59e8305bec243eb07873477d2002c1e6dcb661476607ba0063f73bc8",
+   "1d01bbf4ac6091efa821d9e8a6499350e2afa3182b0be9c5f702b74bf44ca7c4",
+   "fd73f0f7c23d3437cea452dafbb9d2e91746e535413477372772a84a1af7f628",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "6448e678fd5194ddfd94f6f88caf825cdf2a0664626e13c2cec5b8f42644aeda",
+   "f3cad6683709df5890ab7362daa9780906efa11f67d21b8027debed8c493fbbf",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "5cf6f303c1082c9e41d1d89afa0486f2436713343b9e3f3da66e69725e3b5a3b",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "3c81c885b15748f8db5218043eb0a6f11301dcc308bd9281baeb86774df48dba",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "868397cfdca886d42d81eefe73a667b6cb22ec5c1887b138ae85ac192dcb823b"
  },
  {
   "name": "numbers",
@@ -10084,7 +10354,7 @@
    "answers": [],
    "users": []
   },
-  "journal": "c3a2e24e1a08100b1017b50a73963c1bb2a5930fb8376f3dd169b9ded2a8469a",
+  "journal": "e372234b3526a5e3462daf9887260ad31059e8e0cb880206da0b750bbf36f496",
   "leaves": [
    "b1ac2bf66919e3649b9c56b02b213ba124e34307cba9218f1150039d43bac707",
    "22b11dcd44181fc4fa2b4443f6f8c29fc81017de4c79259b0cb3830b346ff261",
@@ -10098,12 +10368,12 @@
    "3220a533c3e8f19b129a918cfbdb261b779b7bf8a90f334bbb7680b2132e9c0c",
    "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
    "a61f20fbac3e132ab6541fba1ec44a6cfa91c879114550cc03e062e9ad452d4e",
-   "413438245421d94a08da63c9f60b4eb70d20c3ab35bedd6184052c7894ef27ea",
+   "508f90ad31abe2ab46388c2f38b4eae2371662bcb5c2502819c0c762cb8c9340",
    "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
    "ae3888dbd0f188eff49dd6495123d8a690811e37c5bef4dd3ee9701719b7ba20",
    "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
   ],
-  "hidden": "1ffed8c61ead7320cf75824fa832d24b20c228f1de8e9866b87b0292cbf291ce"
+  "hidden": "271ab8c25e4e8b5bb3e20a64ce1df716d81286827085d61c78afe8c5ea34447c"
  },
  {
   "name": "sealed-file",

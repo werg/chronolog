@@ -3,7 +3,7 @@
 //! ```text
 //! zk verify <bundle.json|-> [--place <hex>] [--jet-image <hex>] [--vk <hex>] [--aggregator-vk <hex>] [--compiler-vk <hex>] [--step-vk <hex>] [--print | --json] [--portable]
 //! zk image                                                 print the pinned RISC Zero reference image id
-//! zk sp1-image                                             print the pinned SP1 reference, aggregator & compiler VKs
+//! zk sp1-image                                             print the pinned SP1 reference, aggregator, compiler & quantum VKs
 //! zk prove ...                                             refused: proving is owner-run, native
 //! ```
 //!
@@ -22,11 +22,12 @@ use std::io::Read;
 use std::process::ExitCode;
 
 /// Pinned universal SP1 Hypercube v6.10.0 reference guest VK (`wasi-sp1-ref`).
-const SP1_REFERENCE_VK_HEX: &str = "0501bd3608a01517a129a83806da9c6217967949c27dca6801e55a38d3d1861f";
+const SP1_REFERENCE_VK_HEX: &str = "2724e8575519a02a17010266d2963f42f4029b6b4167555319055d3a0919ae2f";
 /// Pinned SP1 Hypercube v6.10.0 recursive batch & multi-quantum chain aggregator VK (`wasi-sp1-aggregator`).
 const SP1_AGGREGATOR_VK_HEX: &str = "2f9d1d17072d8e168fcd3e5a21b14d363653af149beca74cf28c16063f570e0a";
 /// Pinned SP1 Hypercube v6.10.0 proof-carrying Mode B compiler VK (`wasi-sp1-compiler`).
-const SP1_COMPILER_VK_HEX: &str = "bd62ce64127a6c526d6c1c1e29cd4569c8e5673dc68b1348f5346447f424d81f";
+const SP1_COMPILER_VK_HEX: &str = "32c25c38e07a0a3d166a8f1444792f3d1655943c0ea23c74e6574134937c4f42";
+const SP1_QUANTUM_VK_HEX: &str = "e34a061ea6e41d7dbcb4c31a26f5a44bdde0a35b2b202e3865ed4c386702170e";
 
 fn b64(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
@@ -168,7 +169,13 @@ fn verify_batch(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
     if runs.is_empty() || runs.len() != entries.len() {
         return fail("batch certificate entries count does not match batch journal runs");
     }
+    // The aggregator takes any key's proofs, so it is for the caller to say whose count besides the reference's
+    let trusted = flag("--vk").unwrap_or_default();
     for (i, (run, entry)) in runs.iter().zip(entries.iter()).enumerate() {
+        let image = entry["image"].as_str().unwrap_or("?");
+        if image != SP1_REFERENCE_VK_HEX && !trusted.split(',').any(|vk| vk == image) {
+            return fail(&format!("batch entry {i}: pass --vk {image} (several with commas between) once you trust its build record"));
+        }
         let shown = match check_blob(bundle, &entry["runRef"]) {
             Ok(Some(b)) => b,
             Ok(None) => return fail(&format!("batch entry {i} lacks runRef")),
@@ -254,13 +261,12 @@ fn verify_chain(bundle: &serde_json::Value, args: &[String]) -> ExitCode {
     let Some(step_vks) = stmt["stepVks"].as_array().filter(|v| v.len() == steps_count as usize) else {
         return fail("chain journal lacks valid stepVks");
     };
-    if let Some(expected_step_vk) = flag("--step-vk") {
-        if hex_bytes32(&expected_step_vk).is_none() {
-            return fail("invalid --step-vk hex");
-        }
-        if !step_vks.iter().all(|v| v.as_str() == Some(expected_step_vk.as_str())) {
-            return fail("chain proof stepVks does not match --step-vk");
-        }
+    let expected_step_vk = flag("--step-vk").unwrap_or_else(|| SP1_QUANTUM_VK_HEX.to_string());
+    if hex_bytes32(&expected_step_vk).is_none() {
+        return fail("invalid --step-vk hex");
+    }
+    if !step_vks.iter().all(|v| v.as_str() == Some(expected_step_vk.as_str())) {
+        return fail("the chain's steps are not by the trusted key: pass --step-vk once you trust the build record of theirs");
     }
     match check_sp1_receipt(&receipt, &chain_journal, &agg_vk) {
         Ok(true) => {
@@ -381,6 +387,7 @@ fn main() -> ExitCode {
             println!("reference {SP1_REFERENCE_VK_HEX}");
             println!("aggregator {SP1_AGGREGATOR_VK_HEX}");
             println!("compiler {SP1_COMPILER_VK_HEX}");
+            println!("quantum {SP1_QUANTUM_VK_HEX}");
             ExitCode::SUCCESS
         }
         Some("prove") => {

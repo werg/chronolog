@@ -132,50 +132,6 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     chronolog_wasi_proof_core::host::base64_decode(s).ok_or_else(|| "invalid base64".into())
 }
 
-fn append_sp1x_admitted_cas(witness: &mut Vec<u8>, doc: &serde_json::Value) -> Result<(), String> {
-    let Some(val) = doc.get("admittedCas") else {
-        return Ok(());
-    };
-    if val.is_null() {
-        return Ok(());
-    }
-    let arr = val.as_array().ok_or("admittedCas must be an array")?;
-    if arr.is_empty() {
-        return Ok(());
-    }
-    let count = u32::try_from(arr.len()).map_err(|_| "admittedCas count overflow")?;
-    let mut trailer = Vec::new();
-    trailer.extend_from_slice(b"SP1X");
-    trailer.extend_from_slice(&count.to_le_bytes());
-    for entry in arr {
-        let hash_hex = entry["hash"].as_str().ok_or("admittedCas.hash")?;
-        let hash_vec = hex::decode(hash_hex).map_err(|e| format!("admittedCas.hash: {e}"))?;
-        let hash: [u8; 32] = hash_vec.try_into().map_err(|_| "admittedCas.hash length")?;
-        let bytes = base64_decode(entry["bytesBase64"].as_str().ok_or("admittedCas.bytesBase64")?)?;
-        let bytes_len = u32::try_from(bytes.len()).map_err(|_| "admittedCas.bytes length overflow")?;
-        let links_slice: &[serde_json::Value] = match entry.get("links") {
-            None | Some(serde_json::Value::Null) => &[],
-            Some(v) => v.as_array().ok_or("admittedCas.links")?.as_slice(),
-        };
-        let links_len = u32::try_from(links_slice.len()).map_err(|_| "admittedCas.links count overflow")?;
-        let mut links = Vec::with_capacity(links_slice.len());
-        for l in links_slice {
-            let raw = hex::decode(l.as_str().ok_or("admittedCas.link")?).map_err(|e| format!("admittedCas.link: {e}"))?;
-            let link: [u8; 32] = raw.try_into().map_err(|_| "admittedCas.link length")?;
-            links.push(link);
-        }
-        trailer.extend_from_slice(&hash);
-        trailer.extend_from_slice(&bytes_len.to_le_bytes());
-        trailer.extend_from_slice(&bytes);
-        trailer.extend_from_slice(&links_len.to_le_bytes());
-        for link in &links {
-            trailer.extend_from_slice(link);
-        }
-    }
-    witness.extend_from_slice(&trailer);
-    Ok(())
-}
-
 /// The witness and the module of a run.
 fn decode_request(v: &serde_json::Value, base: &Path) -> Result<(Invocation, Vec<u8>), String> {
     chronolog_wasi_proof_core::request::read(&v.to_string(), base)
@@ -242,8 +198,7 @@ fn stamp_request(base_elf: &[u8], input_doc: &serde_json::Value, base_dir: &Path
     let refs: Vec<(&_, &_)> = compiled_list.iter().map(|(c, i)| (c, i)).collect();
     let elf = stamp_sp1_elf(base_elf, &refs).map_err(|e| format!("{e:?}"))?;
     let max_memory_bytes = inv.max_memory_bytes;
-    let mut witness = inv.encode(&[]);
-    append_sp1x_admitted_cas(&mut witness, input_doc)?;
+    let witness = inv.encode(&[]);
     let mut modules: Vec<String> = stamped_hashes.iter().map(cas_ref).collect();
     modules.sort();
     Ok(StampedBundle {
@@ -305,8 +260,7 @@ fn build_compile_witness(
     let refs: Vec<(&_, &_)> = compiled_list.iter().map(|(c, i)| (c, i)).collect();
     let elf = stamp_sp1_elf(base_elf, &refs).map_err(|e| format!("{e:?}"))?;
     let max_memory_bytes = inv.max_memory_bytes;
-    let mut witness = inv.encode(&[]);
-    append_sp1x_admitted_cas(&mut witness, input_doc)?;
+    let witness = inv.encode(&[]);
     let mut modules: Vec<String> = stamped_hashes.iter().map(cas_ref).collect();
     modules.sort();
 
@@ -342,8 +296,7 @@ fn build_compile_witness(
 /// The universal reference guest with the run's modules in its witness.
 fn reference_request(ref_elf: &[u8], input_doc: &serde_json::Value, base_dir: &Path) -> Result<StampedBundle, String> {
     let (inv, module) = decode_request(input_doc, base_dir)?;
-    let mut witness = inv.encode(&module);
-    append_sp1x_admitted_cas(&mut witness, input_doc)?;
+    let witness = inv.encode(&module);
     Ok(StampedBundle {
         elf: ref_elf.to_vec(),
         reference: true,
@@ -1282,15 +1235,8 @@ where
             return;
         };
         let parsed = serde_json::from_slice::<serde_json::Value>(&body).map_err(|e| e.to_string()).and_then(|doc| {
-            let (input_doc, def_arr, wrapper_admitted) = if doc.get("input").is_some() {
-                (&doc["input"], doc["deferred"].as_array(), doc.get("admittedCas").is_some() && doc["input"].get("admittedCas").is_none())
-            } else {
-                (&doc, None, false)
-            };
-            let mut stamped = stamp_request(&state.base_elf, input_doc, Path::new("."))?;
-            if wrapper_admitted {
-                append_sp1x_admitted_cas(&mut stamped.witness, &doc)?;
-            }
+            let (input_doc, def_arr) = if doc.get("input").is_some() { (&doc["input"], doc["deferred"].as_array()) } else { (&doc, None) };
+            let stamped = stamp_request(&state.base_elf, input_doc, Path::new("."))?;
             let mut deferred = Vec::new();
             if let Some(arr) = def_arr {
                 for d in arr {

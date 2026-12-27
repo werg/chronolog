@@ -514,13 +514,12 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
     expect(verified).toEqual(chainStmt)
   }, 120_000)
 
-  it('runWasiProcessForProof refuses cas_get/cas_put under posix/v1 and captures admittedCas when allowSp1HostImports is true', async () => {
+  it('runWasiProcessForProof refuses cas_get, by whichever guest the proof would be', async () => {
     // Minimal Wasm module importing `chronolog_proc.cas_get(i32,i32,i32,i32)->i32` and calling it
     // on the 64-byte hex hash placed at memory offset 0 via stdin/data, reading into offset 128.
     // Built with raw Wasm binary encoding (zero external dependencies):
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const leafHash = await cas.put(utf8('hello-admitted-leaf'), [], 'public')
-    const rootHash = await cas.put(utf8('hello-admitted-root'), [leafHash], 'public')
+    const rootHash = await cas.put(utf8('a node'), [], 'public')
     const hashAscii = utf8(rootHash) // 64 bytes
     const encU32 = (n: number): number[] => {
       const out: number[] = []
@@ -547,19 +546,11 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
     const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxFuel: 1_000_000, maxMemoryBytes: 1024 * 1024 }
     const inputs = { args: ['cas-test', casRef(rootHash)], cwd: '/mnt', timeMs: 0, intentId: '0'.repeat(64) }
 
-    // Default posix/v1 MUST refuse chronolog_proc.cas_get
-    await expect(runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public' }))
-      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.cas_get')
-
-    // With allowSp1HostImports: true, succeeds and captures rootHash + transitive leafHash in run.input.admittedCas
-    const run = await runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public', allowSp1HostImports: true })
-    expect(run.output).toMatchObject({ exitCode: 0 })
-    expect(run.input.admittedCas).toBeDefined()
-    const hashes = new Set(run.input.admittedCas!.map(n => n.hash))
-    expect(hashes.has(rootHash)).toBe(true)
-    expect(hashes.has(leafHash)).toBe(true)
-    const rootNode = run.input.admittedCas!.find(n => n.hash === rootHash)!
-    expect(rootNode.links).toEqual([leafHash])
+    // What the store has isn't in the statement, so no proof can say what the program was told
+    for (const guest of [{}, { allowSp1HostImports: true }]) {
+      await expect(runWasiProcessForProof({ cas, descriptor, inputs, context: {}, partition: 'public', ...guest }))
+        .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.cas_get')
+    }
   })
 
   it('opt-in modules.derive.sp1Prover forwards prover errors cleanly and cancels in-flight requests on close()', async () => {

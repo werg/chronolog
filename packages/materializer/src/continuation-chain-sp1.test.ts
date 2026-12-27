@@ -31,9 +31,10 @@ function readChain3Fixture() {
   const receipt = new Uint8Array(readFileSync(fileURLToPath(new URL('receipt.bin', CHAIN_3_DIR))))
   const journalBytes = new Uint8Array(readFileSync(fileURLToPath(new URL('journal.json', CHAIN_3_DIR))))
   const vk = new Uint8Array(readFileSync(fileURLToPath(new URL('vk.bin', CHAIN_3_DIR))))
+  const checkpoint = new Uint8Array(readFileSync(fileURLToPath(new URL('checkpoint.bin', CHAIN_3_DIR))))
   const journalText = new TextDecoder().decode(journalBytes)
   const stmt = parseWasiProcessChainJournal(journalText)
-  return { receipt, journalText, vkHex: bytesToHex(vk), stmt }
+  return { receipt, checkpoint, journalText, vkHex: bytesToHex(vk), stmt }
 }
 
 async function setupSp1ChainEnv() {
@@ -141,7 +142,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
     // Advance live ContinuationChain frontier 0 -> 3 without executing a single Wasm instruction!
     const advanced = await chain.advanceFromSp1Chain({
       chainProof,
-      toStatus: 'terminated',
+      endCheckpoint: fx.checkpoint,
       trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       expectedSteps: 3,
       expectedFuelUsed: 4821,
@@ -196,6 +197,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
       fromStateRef: initialStateRef,
       toStateRef: advanced.stateRef,
       chainProof,
+      endCheckpoint: fx.checkpoint,
       trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       expectedSteps: 3,
       expectedFuelUsed: 4821,
@@ -206,6 +208,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
       fromStateRef: initialStateRef,
       toStateRef: advanced.stateRef,
       chainProof,
+      endCheckpoint: fx.checkpoint,
       trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       fuel: fuel2,
     })
@@ -215,7 +218,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
 
     // Terminated frontier cannot be advanced further
     await expect(
-      chain.advanceFromSp1Chain({ chainProof, trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]) }),
+      chain.advanceFromSp1Chain({ chainProof, endCheckpoint: fx.checkpoint, trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]) }),
     ).rejects.toThrow('CONTINUATION_NOT_RUNNABLE')
   }, 120_000)
 
@@ -245,6 +248,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         fromStateRef: badStartRamRef,
         toStateRef: goodToStateRef,
         chainProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       }),
     ).rejects.toThrow('WASI_PROCESS_CHAIN_MISMATCH')
@@ -253,6 +257,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         definition,
         frontier: { ref: seedRef, sequence: 0, stateRef: badStartRamRef, status: 'runnable' },
         chainProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       }),
     ).rejects.toThrow('WASI_PROCESS_CHAIN_MISMATCH')
@@ -268,6 +273,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         fromStateRef: initialStateRef,
         toStateRef: badEndRamRef,
         chainProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       }),
     ).rejects.toThrow('WASI_PROCESS_CHAIN_MISMATCH')
@@ -283,6 +289,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         fromStateRef: wrongFromStepRef,
         toStateRef: goodToStateRef,
         chainProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       }),
     ).rejects.toThrow('WASI_PROCESS_CHAIN_MISMATCH')
@@ -298,6 +305,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         fromStateRef: initialStateRef,
         toStateRef: wrongToStepRef,
         chainProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       }),
     ).rejects.toThrow('WASI_PROCESS_CHAIN_MISMATCH')
@@ -308,6 +316,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         definition,
         frontier: { ref: seedRef, sequence: 0, stateRef: initialStateRef, status: 'runnable' },
         chainProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
         expectedSteps: 2,
       }),
@@ -317,6 +326,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         definition,
         frontier: { ref: seedRef, sequence: 0, stateRef: initialStateRef, status: 'runnable' },
         chainProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
         expectedFuelUsed: 5025,
       }),
@@ -329,6 +339,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         fromStateRef: initialStateRef,
         toStateRef: goodToStateRef,
         chainProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set(['00'.repeat(32)]),
       }),
     ).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
@@ -337,9 +348,18 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         definition,
         frontier: { ref: seedRef, sequence: 0, stateRef: initialStateRef, status: 'runnable' },
         chainProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set(['00'.repeat(32)]),
       }),
     ).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+
+    // The checkpoint that the proof names says whether the program has ended, and not whoever hands it over
+    const goesOn = fx.checkpoint.slice()
+    goesOn[16]! ^= 2
+    const runnableRef = await putContinuationSp1State(cas, { ...goodToState, status: 'runnable' })
+    const trustedStepVks = new Set([WASI_SP1_QUANTUM_VK]), from = { definition, fromStateRef: initialStateRef, chainProof, trustedStepVks }
+    await expect(verifyContinuationSp1ChainProof(cas, { ...from, toStateRef: runnableRef, endCheckpoint: goesOn })).rejects.toThrow('CONTINUATION_SP1_CHECKPOINT_MISMATCH')
+    await expect(verifyContinuationSp1ChainProof(cas, { ...from, toStateRef: runnableRef, endCheckpoint: fx.checkpoint })).rejects.toThrow('CONTINUATION_SP1_STATE_MISMATCH')
 
     // 7. Tampered chain receipt bytes
     const tamperedReceipt = fx.receipt.slice()
@@ -355,6 +375,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         fromStateRef: initialStateRef,
         toStateRef: goodToStateRef,
         chainProof: tamperedProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       }),
     ).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
@@ -363,6 +384,7 @@ describe('ContinuationChain <-> SP1 recursive multi-quantum chain proof integrat
         definition,
         frontier: { ref: seedRef, sequence: 0, stateRef: initialStateRef, status: 'runnable' },
         chainProof: tamperedProof,
+        endCheckpoint: fx.checkpoint,
         trustedStepVks: new Set([WASI_SP1_QUANTUM_VK]),
       }),
     ).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')

@@ -54,7 +54,7 @@ pub fn view(field: Field, bytes: &[u8]) -> Option<Json> {
             object(alloc::vec![("end", Json::Str((*end).into())), ("code", Json::Int(i32::from_le_bytes(code).into())), ("signal", Json::Int(signal.into()))])
         }
         Field::Given => {
-            (bytes.len() % 64 == 0).then_some(())?;
+            bytes.len().is_multiple_of(64).then_some(())?;
             Json::Array(bytes.chunks(64).map(|g| object(alloc::vec![("image", Json::Str(hex(&g[..32]))), ("journal", Json::Str(hex(&g[32..])))])).collect())
         }
     })

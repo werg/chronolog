@@ -571,8 +571,8 @@ fn reads(r: &RunResult) -> Vec<u8> {
 }
 
 /// The observed read set as `executeWasiProcV3` shapes it.
-pub fn reads_json(entries: &BTreeMap<String, Option<String>>, dirs: &BTreeMap<String, String>, log: &[Json], users: &BTreeMap<String, String>) -> Json {
-    let pure = entries.is_empty() && dirs.is_empty() && log.is_empty() && users.is_empty();
+pub fn reads_json(entries: &BTreeMap<String, Option<String>>, dirs: &BTreeMap<String, String>, log: &[Json], users: &BTreeMap<String, String>, mounted: Option<bool>) -> Json {
+    let pure = entries.is_empty() && dirs.is_empty() && log.is_empty() && users.is_empty() && mounted.is_none();
     let mut fields = alloc::vec![
         ("entries", Json::Object(entries.iter().map(|(k, v)| (k.clone(), v.clone().map(Json::Str).unwrap_or(Json::Null))).collect())),
         ("dirs", Json::Object(dirs.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())),
@@ -581,6 +581,9 @@ pub fn reads_json(entries: &BTreeMap<String, Option<String>>, dirs: &BTreeMap<St
     ];
     if !users.is_empty() {
         fields.push(("users", Json::Object(users.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())));
+    }
+    if let Some(mounted) = mounted {
+        fields.push(("mountedDrive", Json::Bool(mounted)));
     }
     obj(fields)
 }

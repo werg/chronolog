@@ -188,6 +188,7 @@ export function wasiProcessFields(run: {
     reads: run.reads.pure ? new Uint8Array() : utf8(stableJson({
       entries: run.reads.entries, dirs: run.reads.dirs, log: run.reads.log as unknown as JsonValue,
       ...(run.reads.users === undefined || Object.keys(run.reads.users).length === 0 ? {} : { users: run.reads.users }),
+      ...(run.reads.mountedDrive === undefined ? {} : { mountedDrive: run.reads.mountedDrive }),
     })),
     state: new Uint8Array(),
     fuel: runFuel(run.fuelUsed, typeof usage === 'number' ? usage : 0),

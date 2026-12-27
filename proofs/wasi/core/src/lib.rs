@@ -201,7 +201,7 @@ pub fn conclude(header: &Header, id: &ModuleIdentity, sh: &mut Shared, root_sink
         })?;
         r.writes = core::mem::take(&mut sh.staged);
     }
-    r.reads = statement::reads_json(&sh.vfs.read_entries, &sh.vfs.read_dirs, &sh.log_reads, &sh.user_reads);
+    r.reads = statement::reads_json(&sh.vfs.read_entries, &sh.vfs.read_dirs, &sh.log_reads, &sh.user_reads, sh.vfs.read_mounted);
     if !statement::fits(&r) {
         return Err(outside("large_output (more than 64 KiB, 8,192 values or 32 levels)"));
     }

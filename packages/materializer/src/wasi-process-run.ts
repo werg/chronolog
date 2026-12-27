@@ -5,7 +5,7 @@ import { bytesToBase64, bytesToHex, compileAsyncFirst, decodeUtf8, hexToBytes, i
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { getProllyEntrySync } from '@chronolog/prolly/sync'
-import { CasContentInvalidError, casRef, computeBlobDagHash, contentResourceHashes, parseCasRef, readMerklePageGraph, type CasPartition, type ChronologProgramLimits } from '@chronolog/records'
+import { CasContentInvalidError, casRef, computeBlobDagHash, parseCasRef, readMerklePageGraph, type CasPartition, type ChronologProgramLimits } from '@chronolog/records'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
@@ -46,22 +46,17 @@ export function wasiProcessProofModule(bytes: Uint8Array): { readonly bytes: Uin
   return lowerings.length === 0 ? { bytes } : { bytes, lowering: lowerings.join('+') }
 }
 
-/** Imports the `posix/v1` host refuses; any call makes a run unprovable. */
+/** Imports the `posix/v1` host refuses; any call makes a run unprovable. `zk_verify` has rules of its own (`proofChecked`). */
 const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
-  chronolog_proc: new Set(['deflate_raw', 'inflate_raw', 'cas_get', 'cas_put', 'zk_verify']),
+  chronolog_proc: new Set(['deflate_raw', 'inflate_raw', 'cas_get', 'cas_put']),
 }
-
-/** Additional deterministic host imports supported natively inside `wasi-sp1-base` (`sp1-rv64-wasi/v1`). */
-const SP1_HOST_EXTENSION_IMPORTS: ReadonlySet<string> = new Set(['zk_verify', 'deflate_raw', 'inflate_raw', 'cas_get', 'cas_put'])
 
 interface ImportWatch {
   /** Host calls in progress: a child instance is created inside its parent's call. */
   active: number
   violations: string[]
-  allowSp1HostImports?: boolean
   /** The run has POSIX processes: how deep the jobs it starts inside its own calls nest depends on frames that no guest has. */
   posix?: boolean
-  usedCasImports?: boolean
   /** The other proofs that the run found to hold, once each, in the order of first use. */
   readonly proofs: Map<string, WasiProcessInnerProof>
 }
@@ -74,14 +69,9 @@ function guardImports(imports: WebAssembly.Imports, watch: ImportWatch): WebAsse
     for (const [field, value] of Object.entries(fields)) {
       if (typeof value !== 'function') { out[module][field] = value; continue }
       const fn = value as (...args: unknown[]) => unknown
-      const refused = UNPROVABLE_IMPORTS[module]?.has(field) === true &&
-        !(watch.allowSp1HostImports === true && module === 'chronolog_proc' && SP1_HOST_EXTENSION_IMPORTS.has(field)) &&
-        !(watch.proofs !== undefined && field === 'zk_verify') ||
-        watch.posix === true && module === 'chronolog_proc' && field === 'spawn'
-      const isCasImport = module === 'chronolog_proc' && (field === 'cas_get' || field === 'cas_put')
+      const refused = UNPROVABLE_IMPORTS[module]?.has(field) === true || watch.posix === true && module === 'chronolog_proc' && field === 'spawn'
       out[module][field] = (...args: unknown[]) => {
         if (refused) watch.violations.push(`${module}.${field}`)
-        if (isCasImport) watch.usedCasImports = true
         watch.active++
         try { return fn(...args) } finally { watch.active-- }
       }
@@ -136,8 +126,6 @@ export interface WasiProcessProofInput {
   /** Recorded answers by `canonicalJson([topic, query])`, as their exact JSON text. */
   readonly answers: readonly { readonly key: string; readonly answerJson: string }[]
   readonly users: readonly { readonly key: string; readonly value: JsonValue }[]
-  /** Initial admitted CAS nodes (captured when `allowSp1HostImports: true` and `cas_get`/`cas_put` was used). */
-  readonly admittedCas?: readonly { readonly hash: string; readonly bytesBase64: string; readonly links: readonly string[] }[]
   /** The other proofs that the run took, in the order it did, once each. The guest isn't given them: the prover resolves its assumptions with them. */
   readonly proofs?: readonly WasiProcessInnerProof[]
 }
@@ -217,7 +205,7 @@ export async function runWasiProcessForProof(
     readonly by?: Uint8Array
     /** How the witness names a module (default `base64:`). */
     readonly moduleName?: (ref: string, bytes: Uint8Array) => string
-    /** Allow SP1-native host extensions (`chronolog_proc.zk_verify`, `chronolog_proc.deflate_raw`, `chronolog_proc.inflate_raw`, `chronolog_proc.cas_get`, `chronolog_proc.cas_put`). */
+    /** The run is for an SP1 guest: the other proofs that it takes are SP1's, and not RISC Zero's. */
     readonly allowSp1HostImports?: boolean
   },
 ): Promise<WasiProcessRun> {
@@ -227,12 +215,12 @@ export async function runWasiProcessForProof(
   const hidden = options.salt !== undefined && options.salt.some(b => b !== 0), place = options.place ?? new Uint8Array()
   const reference = options.by ?? hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID)
   if (reference.length !== 32) throw new Error('WASI_PROCESS_REFERENCE_INVALID')
-  // Host functions that only an SP1 guest has: SP1 proofs do not hide.
+  // SP1 proofs do not hide.
   if (hidden && options.allowSp1HostImports === true) throw new Error('WASI_PROCESS_NOT_PROVABLE:hidden_sp1')
   const name = options.moduleName ?? ((_ref: string, bytes: Uint8Array) => `base64:${bytesToBase64(bytes)}`)
   const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined; fuelRemaining: number | undefined } & ImportWatch = {
-    bytes: undefined, fuel: undefined, fuelRemaining: undefined, active: 0, violations: [], usedCasImports: false,
-    ...(options.allowSp1HostImports === true ? { allowSp1HostImports: true } : {}), proofs: new Map<string, WasiProcessInnerProof>(),
+    bytes: undefined, fuel: undefined, fuelRemaining: undefined, active: 0, violations: [],
+    proofs: new Map<string, WasiProcessInnerProof>(),
     posix: descriptor.processes !== undefined,
   }
   const programs = new Map<string, {
@@ -256,10 +244,7 @@ export async function runWasiProcessForProof(
         // A root instance is created outside any host call. The runtime restarts the whole run
         // after fetching a missing node or topic answer; the last root's fuel global is the meter.
         const root = captured.active === 0
-        if (root) {
-          captured.violations.length = 0
-          captured.usedCasImports = false
-        }
+        if (root) captured.violations.length = 0
         const instance = instantiateWasm(proofModule(bytes, wasmHash), guardImports(imports, captured))
         if (root) {
           captured.bytes = bytes
@@ -277,7 +262,6 @@ export async function runWasiProcessForProof(
     captured.fuelRemaining = undefined
     captured.active = 0
     captured.violations.length = 0
-    captured.usedCasImports = false
     captured.proofs.clear()
     return executeWasiProcV3({
       ...options, ...(queryTopic === undefined ? {} : { queryTopic }), jetRegistry: registry,
@@ -285,18 +269,14 @@ export async function runWasiProcessForProof(
         reads: reads => { observed = reads },
         program: p => { programs.set(`${p.ref}\0${p.bin}`, p) },
         wrapImports: (imports, isRoot) => {
-          if (isRoot) {
-            captured.violations.length = 0
-            captured.usedCasImports = false
-          }
+          if (isRoot) captured.violations.length = 0
           return guardImports(imports, captured)
         },
         fuelRemaining: rem => { captured.fuelRemaining = rem },
         proofChecked: ({ receipt, journal, image }, told) => {
-          // A RISC Zero guest can show that a proof holds and not that one doesn't, and only of RISC Zero's; an SP1 guest takes only SP1's, and those that are damaged it can tell
-          const sp1 = receipt[0] === 0x43 && receipt[1] === 0x47 && receipt[2] === 0x5a && receipt[3] === 0x31, bySp1 = options.allowSp1HostImports === true
-          if (sp1 !== bySp1 || (told !== 1 && !bySp1)) { captured.violations.push('chronolog_proc.zk_verify'); return }
-          if (told !== 1) return
+          // A guest can show that a proof holds and not that one doesn't, and only of its own proof system
+          const sp1 = receipt[0] === 0x43 && receipt[1] === 0x47 && receipt[2] === 0x5a && receipt[3] === 0x31
+          if (told !== 1 || sp1 !== (options.allowSp1HostImports === true)) { captured.violations.push('chronolog_proc.zk_verify'); return }
           const imageHex = bytesToHex(image ?? reference), journalHex = bytesToHex(journal), key = `${imageHex} ${journalHex}`
           if (!captured.proofs.has(key)) captured.proofs.set(key, { receiptBase64: bytesToBase64(receipt), journalHex, imageHex })
         },
@@ -386,30 +366,6 @@ export async function runWasiProcessForProof(
   const lookup = wasiProcUsers(context)
   const users = Object.keys(observed.users ?? {}).sort(jsCompare).map(key => ({ key, value: lookup(key) ?? null }))
   const observedAnswers = [...answers].filter(([key]) => observed.log.some(l => canonicalJson([l.topic, l.query]) === key))
-  let admittedCas: { readonly hash: string; readonly bytesBase64: string; readonly links: readonly string[] }[] | undefined
-  if (options.allowSp1HostImports === true && captured.usedCasImports === true) {
-    const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
-    const admittedMap = new Map<string, { readonly hash: string; readonly bytesBase64: string; readonly links: readonly string[] }>()
-    const queue: string[] = [...contentResourceHashes([inputs, context, descriptor, ...observedAnswers.map(([, ans]) => ans)])]
-    const visited = new Set<string>()
-    let totalBytes = 0
-    const MAX_ADMITTED_NODES = 4096
-    const MAX_ADMITTED_BYTES = 32 * 1024 * 1024
-    while (queue.length > 0 && admittedMap.size < MAX_ADMITTED_NODES) {
-      const hash = queue.shift()!
-      if (visited.has(hash)) continue
-      visited.add(hash)
-      const node = await cas.get(hash, readPart)
-      if (node === null) continue
-      if (totalBytes + node.bytes.byteLength > MAX_ADMITTED_BYTES) continue
-      totalBytes += node.bytes.byteLength
-      admittedMap.set(hash, { hash, bytesBase64: bytesToBase64(node.bytes), links: [...node.links] })
-      for (const link of node.links) if (!visited.has(link)) queue.push(link)
-    }
-    if (admittedMap.size > 0) {
-      admittedCas = [...admittedMap.keys()].sort(jsCompare).map(h => admittedMap.get(h)!)
-    }
-  }
   const input: WasiProcessProofInput = {
     format: WASI_PROCESS_INPUT_FORMAT,
     module: name(moduleRef, rootModule?.bytes ?? new Uint8Array(0)),
@@ -426,7 +382,6 @@ export async function runWasiProcessForProof(
     drive: { mounted: treeRoot !== null, entries, dirs, nodes: [...nodes.keys()].sort().map(h => nodes.get(h)!) },
     answers: observedAnswers.map(([key, answer]) => ({ key, answerJson: JSON.stringify(answer) })),
     users,
-    ...(admittedCas === undefined ? {} : { admittedCas }),
     // An SP1 prover gets them with their verifying keys, not from here
     ...(proofs.length === 0 || options.allowSp1HostImports === true ? {} : { proofs }),
   }

@@ -13,5 +13,5 @@ export const KEPT_CODE_REF = 'cas:sha256-70b1d9b4954dc77252bf362d56824ac1180f6a4
 export const PRIVATE_HISTORY_REF = 'cas:sha256-5c8564268b9a9a6efb67412891db6237bfc67a54b6e12d407c1657c6035ae6db'
 /** That what one root has of a private topic follows from what another had (98123 bytes). */
 export const ROOT_FOLLOWS_REF = 'cas:sha256-9607af64894aa8fdfe586e9854cab110ce9efb226da6c5e3c105f15b97db7907'
-/** Axioms that hold of a run by a hidden program (56111 bytes). */
-export const RUN_AXIOMS_REF = 'cas:sha256-9a9b170aed0bb28c9033e597edb006dc6935135295c980fe3c96eb945aafc16d'
+/** Axioms that hold of a run by a hidden program (56193 bytes). */
+export const RUN_AXIOMS_REF = 'cas:sha256-f6e80e10274c065d1ff89c36857a4f59f63bd58d2278c363583a4beef21792ed'

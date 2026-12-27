@@ -11,18 +11,16 @@ extern crate alloc;
 
 #[path = "../../aggregator/src/poseidon2.rs"]
 mod poseidon2;
-mod fflate_deflate;
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use chronolog_wasi_proof_core::cas::{blob_dag_hash, cas_node_hash, hex};
+use chronolog_wasi_proof_core::cas::blob_dag_hash;
 use chronolog_wasi_proof_core::host::{
     Instance, Process, Shared, Spawner, Stop, Turn, HOST_BYTES_PER_FUEL,
     HOST_CALL_FUEL, SIGXCPU,
 };
-use chronolog_wasi_proof_core::json::{parse as parse_json, Json};
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
@@ -62,14 +60,6 @@ const FD_PUBLIC_VALUES: u64 = 13;
 
 /// Matches `ZK_VERIFY_FUEL` in `packages/materializer/src/wasi-process-verifier.ts`.
 const ZK_VERIFY_FUEL: u64 = 20_000_000;
-/// Matches `MAX_COMPRESS_BYTES` in `packages/materializer/src/wasi-proc-v3.ts`.
-const MAX_COMPRESS_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum single CAS chunk payload for `chronolog_proc.cas_put` inside `wasi-sp1-base`.
-const DEFAULT_CAS_MAX_CHUNK_BYTES: usize = 1024 * 1024;
-/// Optional `SP1X` witness trailer magic carrying admitted CAS nodes for `cas_get` / `cas_put`.
-const SP1X_MAGIC: &[u8; 4] = b"SP1X";
-/// Matches `MAX_RECEIPT_BYTES` in `proofs/wasi/sp1/verifier/src/lib.rs`.
-const MAX_SP1_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
 const BATCH_JOURNAL_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-process-batch/v1\",";
 const QUANTUM_STEP_PREFIX: &[u8] = b"{\"format\":\"chronolog-wasi-quantum-step/v1\",";
 const COMPILE_FORMAT_MARKER: &[u8] = b",\"format\":\"chronolog-wasi-sp1-compile/v1\",";
@@ -134,7 +124,33 @@ unsafe impl GlobalAlloc for BumpAlloc {
         *self.0.get() = next;
         aligned as *mut u8
     }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let at = self.alloc(layout);
+        if !at.is_null() {
+            zero(at, layout.size());
+        }
+        at
+    }
     unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+}
+
+/// Write `len` zeros at `at`, which is 8-byte aligned, sixteen words with a round: programs' whole memories are made so.
+unsafe fn zero(at: *mut u8, len: usize) {
+    let end = at.add(len & !127);
+    let mut p = at;
+    if p != end {
+        asm!(
+            "1:",
+            "sd zero, 0({p})", "sd zero, 8({p})", "sd zero, 16({p})", "sd zero, 24({p})",
+            "sd zero, 32({p})", "sd zero, 40({p})", "sd zero, 48({p})", "sd zero, 56({p})",
+            "sd zero, 64({p})", "sd zero, 72({p})", "sd zero, 80({p})", "sd zero, 88({p})",
+            "sd zero, 96({p})", "sd zero, 104({p})", "sd zero, 112({p})", "sd zero, 120({p})",
+            "addi {p}, {p}, 128",
+            "bne {p}, {end}, 1b",
+            p = inout(reg) p, end = in(reg) end, options(nostack),
+        );
+    }
+    core::ptr::write_bytes(p, 0, len & 127);
 }
 
 #[panic_handler]
@@ -226,127 +242,11 @@ fn allowed_sp1_journal(journal: &[u8]) -> bool {
         || (journal.starts_with(b"{\"endCheckpointRoot\":\"") && contains_subslice(journal, CHAIN_FORMAT_MARKER))
 }
 
-fn adler32(bytes: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    let mut s1: u32 = 1;
-    let mut s2: u32 = 0;
-    for chunk in bytes.chunks(5552) {
-        for &b in chunk {
-            s1 += b as u32;
-            s2 += s1;
-        }
-        s1 %= MOD;
-        s2 %= MOD;
-    }
-    (s2 << 16) | s1
-}
-
-/// Strictly validate a `CGZ1 || u32_le(declared_len) || rfc1951_deflate || u32_le(adler32)`
-/// container in guest memory so corrupted, truncated, or bad-Adler receipts genuinely prove
-/// `zk_verify(...) == 0` without invoking `SYS_VERIFY_SP1_PROOF`, matching JS `wasi-proc-v3.ts`.
-fn validate_cgz1_container(receipt: &[u8]) -> bool {
-    if receipt.len() <= 12 || &receipt[..4] != b"CGZ1" {
-        return false;
-    }
-    let declared_len = u32::from_le_bytes(receipt[4..8].try_into().unwrap()) as usize;
-    if !(4..=MAX_SP1_RECEIPT_BYTES).contains(&declared_len) {
-        return false;
-    }
-    let expected_adler = u32::from_le_bytes(receipt[receipt.len() - 4..].try_into().unwrap());
-    let payload = &receipt[8..receipt.len() - 4];
-    let mut out = alloc_fresh_zeroed(declared_len);
-    let mut decomp = miniz_oxide::inflate::core::DecompressorOxide::new();
-    let (status, consumed, written) = miniz_oxide::inflate::core::decompress(
-        &mut decomp,
-        payload,
-        &mut out,
-        0,
-        miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
-    );
-    status == miniz_oxide::inflate::TINFLStatus::Done
-        && consumed == payload.len()
-        && written == declared_len
-        && out[..4] == [1, 0, 0, 0]
-        && adler32(&out) == expected_adler
-}
-
-/// Run-wide admitted CAS state populated from the optional `SP1X` witness trailer and extended
-/// deterministically by `chronolog_proc.cas_get` (transitive link admission) and `cas_put`.
-#[derive(Default)]
-struct Sp1CasState {
-    admitted_cas: BTreeMap<[u8; 32], (Vec<u8>, Vec<[u8; 32]>)>,
-    admitted_set: BTreeSet<[u8; 32]>,
-}
-
-/// Parse an exact 64-char lowercase ASCII hex digest (`HEX64_RE = /^[0-9a-f]{64}$/u`).
-fn parse_hex64(s: &str) -> Option<[u8; 32]> {
-    let b = s.as_bytes();
-    if b.len() != 64 {
-        return None;
-    }
-    let hex_nibble = |c: u8| -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            _ => None,
-        }
-    };
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        let hi = hex_nibble(b[i * 2])?;
-        let lo = hex_nibble(b[i * 2 + 1])?;
-        out[i] = (hi << 4) | lo;
-    }
-    Some(out)
-}
-
-/// Parse either a 64-hex string or a `cas:sha256-<64-hex>` reference (`tryParseCasRef(raw) ?? raw`).
-fn parse_cas_ref_or_hex64(s: &str) -> Option<[u8; 32]> {
-    let body = s.strip_prefix("cas:sha256-").unwrap_or(s);
-    parse_hex64(body)
-}
-
-/// Decode and cryptographically verify an `SP1X` witness trailer carrying admitted CAS nodes:
-/// `b"SP1X" || count: u32 LE || (hash: [u8; 32] || bytes_len: u32 LE || bytes || links_count: u32 LE || links: [[u8; 32]; links_count])*`.
-/// Halts immediately if the trailer is malformed or any node fails `cas_node_hash(&bytes, &links) == hash`.
-fn parse_sp1x_trailer(trailer: &[u8]) -> Sp1CasState {
-    assert!(trailer.len() >= 8 && &trailer[..4] == SP1X_MAGIC, "SP1X_BAD_MAGIC");
-    let mut pos = 4usize;
-    let take = |pos: &mut usize, n: usize| -> &[u8] {
-        let end = pos.checked_add(n).expect("SP1X_OVERFLOW");
-        assert!(end <= trailer.len(), "SP1X_TRUNCATED");
-        let slice = &trailer[*pos..end];
-        *pos = end;
-        slice
-    };
-    let count = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
-    let mut state = Sp1CasState::default();
-    for _ in 0..count {
-        let hash: [u8; 32] = take(&mut pos, 32).try_into().unwrap();
-        let bytes_len = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
-        let bytes = take(&mut pos, bytes_len).to_vec();
-        let links_count = u32::from_le_bytes(take(&mut pos, 4).try_into().unwrap()) as usize;
-        let mut links = Vec::with_capacity(links_count);
-        for _ in 0..links_count {
-            let link: [u8; 32] = take(&mut pos, 32).try_into().unwrap();
-            links.push(link);
-        }
-        assert_eq!(cas_node_hash(&bytes, &links), hash, "SP1X_CAS_NODE_HASH_MISMATCH");
-        state.admitted_set.insert(hash);
-        state.admitted_cas.insert(hash, (bytes, links));
-    }
-    assert_eq!(pos, trailer.len(), "SP1X_TRAILING_BYTES");
-    state
-}
-
-/// SP1-native host extensions layered cleanly over `chronolog_wasi_proof_core`:
-/// - `chronolog_proc.zk_verify`: recursive SP1 `CGZ1` receipt verification via `VERIFY_SP1_PROOF`
-///   (`0x1B`) + KoalaBear Poseidon2 `COMMIT_DEFERRED` (`0x1A`), with bit-exact `wasi-proc-v3.ts`
-///   fuel accounting (`chargeHost(rl + jl)` + `ZK_VERIFY_FUEL`).
-/// - `chronolog_proc.deflate_raw`: bit-exact `fflate` level-6 raw DEFLATE (`fflate_deflate.rs`).
-/// - `chronolog_proc.inflate_raw`: deterministic RFC 1951 raw inflate via `miniz_oxide`.
-/// - `chronolog_proc.cas_get` & `chronolog_proc.cas_put`: verified content-addressed CAS reads/writes
-///   backed by the optional `SP1X` witness trailer with bit-exact `wasi-proc-v3.ts` admission and fuel.
+/// `chronolog_proc.zk_verify` for proofs by SP1, and every other call as the core has it.
+///
+/// The guest shows that there is a proof of `journal` by `image` (`VERIFY_SP1_PROOF`, and the digest that `COMMIT_DEFERRED` ends with).
+/// It never sees the proof, so nothing tells whether the receipt that the program holds is one: where a device would answer 0, no run
+/// is proved, and a run that was answered 1 says so (`given`).
 fn call_import_with_sp1_ext(
     sh: &mut Shared,
     proc: &mut Process,
@@ -381,26 +281,25 @@ fn call_import_with_sp1_ext(
                 charge_host_units(sh, inst, host_bytes_units((rl + jl) as u64))?;
                 charge_host_units(sh, inst, ZK_VERIFY_FUEL)?;
                 // Up to here it is what every runtime does, also where the fuel is out
+                let unprovable = || Err(Stop::Unsupported(String::from("chronolog_proc.zk_verify")));
                 if !is_sp1 {
-                    return Err(Stop::Unsupported(String::from(
-                        "chronolog_proc.zk_verify (non-SP1 receipt inside SP1 guest)",
-                    )));
+                    return unprovable();
                 }
                 let vk_bytes: [u8; 32] = inst.memory()[ip..ip + 32].try_into().unwrap();
                 if vk_bytes == [0u8; 32] {
-                    return Ok(0);
+                    return unprovable();
                 }
                 let mut vk_limbs = [0u32; 8];
                 for j in 0..8 {
                     let limb = u32::from_le_bytes(vk_bytes[j * 4..(j + 1) * 4].try_into().unwrap());
                     if limb >= poseidon2::KOALABEAR_P {
-                        return Ok(0);
+                        return unprovable();
                     }
                     vk_limbs[j] = limb;
                 }
                 let journal = inst.memory()[jp..jp + jl].to_vec();
-                if !allowed_sp1_journal(&journal) || !validate_cgz1_container(&inst.memory()[rp..rp + rl]) {
-                    return Ok(0);
+                if !allowed_sp1_journal(&journal) {
+                    return unprovable();
                 }
                 let pv_bytes: [u8; 32] = Sha256::digest(&journal).into();
                 let mut vk_u64 = [0u64; 4];
@@ -422,196 +321,16 @@ fn call_import_with_sp1_ext(
                 sh.take_proof(vk_bytes, &journal);
                 return Ok(1);
             }
-            "inflate_raw" => {
-                let ptr = args.first().copied().unwrap_or(0) as u32 as usize;
-                let len = args.get(1).copied().unwrap_or(0) as u32 as usize;
-                let out_ptr = args.get(2).copied().unwrap_or(0) as u32 as usize;
-                let out_cap = args.get(3).copied().unwrap_or(0) as u32 as usize;
-                let mem_len = inst.memory().len();
-                if ptr.checked_add(len).is_none_or(|e| e > mem_len) {
-                    return Ok((-2i32) as u32);
-                }
-                if len > MAX_COMPRESS_BYTES {
-                    return Ok((-1i32) as u32);
-                }
-                let data = inst.memory()[ptr..ptr + len].to_vec();
-                charge_host_units(sh, inst, host_bytes_units(len as u64))?;
-                let Ok(plain) = miniz_oxide::inflate::decompress_to_vec_with_limit(&data, MAX_COMPRESS_BYTES) else {
-                    return Ok((-1i32) as u32);
-                };
-                let copy_len = plain.len().min(out_cap);
-                if out_ptr.checked_add(copy_len).is_none_or(|e| e > inst.memory().len()) {
-                    return Ok((-2i32) as u32);
-                }
-                if copy_len > 0 {
-                    inst.memory()[out_ptr..out_ptr + copy_len].copy_from_slice(&plain[..copy_len]);
-                }
-                let plain_len = plain.len() as u32;
-                inst.rt.inflate_last_out = Some(plain);
-                return Ok(plain_len);
-            }
-            "cas_get" => {
-                let hash_ptr = args.first().copied().unwrap_or(0) as u32 as usize;
-                let hash_len = args.get(1).copied().unwrap_or(0) as u32 as usize;
-                let out_ptr = args.get(2).copied().unwrap_or(0) as u32 as usize;
-                let out_cap = args.get(3).copied().unwrap_or(0) as u32 as usize;
-                let mem_len = inst.memory().len();
-                if hash_ptr.checked_add(hash_len).is_none_or(|e| e > mem_len) {
-                    return Ok((-2i32) as u32);
-                }
-                let Ok(raw_hash) = core::str::from_utf8(&inst.memory()[hash_ptr..hash_ptr + hash_len]) else {
-                    return Ok((-2i32) as u32);
-                };
-                let Some(hash) = parse_cas_ref_or_hex64(raw_hash) else {
-                    return Ok((-2i32) as u32);
-                };
-                let sp1_cas = unsafe { &mut *inst.rt.sp1_cas };
-                if !sp1_cas.admitted_set.contains(&hash) {
-                    return Ok((-3i32) as u32);
-                }
-                let Some((node_bytes, node_links)) = sp1_cas.admitted_cas.get(&hash).cloned() else {
-                    return Err(Stop::Unsupported(String::from("cas_get missing node")));
-                };
-                for link in node_links {
-                    sp1_cas.admitted_set.insert(link);
-                }
-                charge_host_units(sh, inst, host_bytes_units(node_bytes.len() as u64))?;
-                let copy_len = node_bytes.len().min(out_cap);
-                if out_ptr.checked_add(copy_len).is_none_or(|e| e > inst.memory().len()) {
-                    return Ok((-2i32) as u32);
-                }
-                if copy_len > 0 {
-                    inst.memory()[out_ptr..out_ptr + copy_len].copy_from_slice(&node_bytes[..copy_len]);
-                }
-                let total_len = node_bytes.len() as u32;
-                inst.rt.inflate_last_out = Some(node_bytes);
-                return Ok(total_len);
-            }
-            "cas_put" => {
-                let bytes_ptr = args.first().copied().unwrap_or(0) as u32 as usize;
-                let bytes_len = args.get(1).copied().unwrap_or(0) as u32 as usize;
-                let links_ptr = args.get(2).copied().unwrap_or(0) as u32 as usize;
-                let links_len = args.get(3).copied().unwrap_or(0) as u32 as usize;
-                let out_hash_ptr = args.get(4).copied().unwrap_or(0) as u32 as usize;
-                let mem_len = inst.memory().len();
-                if bytes_ptr.checked_add(bytes_len).is_none_or(|e| e > mem_len)
-                    || links_ptr.checked_add(links_len).is_none_or(|e| e > mem_len)
-                {
-                    return Ok((-2i32) as u32);
-                }
-                let mut links: Vec<[u8; 32]> = Vec::new();
-                if links_len > 0 {
-                    let Ok(links_str) = core::str::from_utf8(&inst.memory()[links_ptr..links_ptr + links_len]) else {
-                        return Ok((-2i32) as u32);
-                    };
-                    let Ok(Json::Array(items)) = parse_json(links_str) else {
-                        return Ok((-2i32) as u32);
-                    };
-                    links.reserve(items.len());
-                    for item in items {
-                        let Json::Str(s) = item else {
-                            return Ok((-2i32) as u32);
-                        };
-                        let Some(h) = parse_hex64(&s) else {
-                            return Ok((-2i32) as u32);
-                        };
-                        links.push(h);
-                    }
-                }
-                let sp1_cas = unsafe { &mut *inst.rt.sp1_cas };
-                for link in &links {
-                    if !sp1_cas.admitted_set.contains(link) {
-                        return Ok((-3i32) as u32);
-                    }
-                }
-                if bytes_len > DEFAULT_CAS_MAX_CHUNK_BYTES {
-                    return Ok((-2i32) as u32);
-                }
-                if out_hash_ptr.checked_add(64).is_none_or(|e| e > mem_len) {
-                    return Ok((-2i32) as u32);
-                }
-                let bytes = inst.memory()[bytes_ptr..bytes_ptr + bytes_len].to_vec();
-                charge_host_units(sh, inst, host_bytes_units(bytes_len as u64))?;
-                links.sort();
-                links.dedup();
-                let h = cas_node_hash(&bytes, &links);
-                let sp1_cas = unsafe { &mut *inst.rt.sp1_cas };
-                sp1_cas.admitted_cas.insert(h, (bytes, links));
-                sp1_cas.admitted_set.insert(h);
-                let hex_str = hex(&h);
-                inst.memory()[out_hash_ptr..out_hash_ptr + 64].copy_from_slice(hex_str.as_bytes());
-                return Ok(64);
-            }
-            "deflate_raw" => {
-                let ptr = args.first().copied().unwrap_or(0) as u32 as usize;
-                let len = args.get(1).copied().unwrap_or(0) as u32 as usize;
-                let out_ptr = args.get(2).copied().unwrap_or(0) as u32 as usize;
-                let out_cap = args.get(3).copied().unwrap_or(0) as u32 as usize;
-                let mem_len = inst.memory().len();
-                if ptr.checked_add(len).is_none_or(|e| e > mem_len) {
-                    return Ok((-2i32) as u32);
-                }
-                if len > MAX_COMPRESS_BYTES {
-                    return Ok((-1i32) as u32);
-                }
-                let data = inst.memory()[ptr..ptr + len].to_vec();
-                charge_host_units(sh, inst, host_bytes_units(len as u64))?;
-                let compressed = fflate_deflate::deflate_raw_level6(&data);
-                let copy_len = compressed.len().min(out_cap);
-                if out_ptr.checked_add(copy_len).is_none_or(|e| e > inst.memory().len()) {
-                    return Ok((-2i32) as u32);
-                }
-                if copy_len > 0 {
-                    inst.memory()[out_ptr..out_ptr + copy_len].copy_from_slice(&compressed[..copy_len]);
-                }
-                let compressed_len = compressed.len() as u32;
-                inst.rt.inflate_last_out = Some(compressed);
-                return Ok(compressed_len);
-            }
-            "last_out_len" => {
-                if let Some(buf) = &inst.rt.inflate_last_out {
-                    return Ok(buf.len() as u32);
-                }
-            }
-            "read_last_out" => {
-                if let Some(buf) = inst.rt.inflate_last_out.clone() {
-                    let out_ptr = args.first().copied().unwrap_or(0) as u32 as usize;
-                    let out_cap = args.get(1).copied().unwrap_or(0) as u32 as usize;
-                    let n = buf.len().min(out_cap);
-                    charge_host_units(sh, inst, host_bytes_units(n as u64))?;
-                    if out_ptr.checked_add(n).is_none_or(|e| e > inst.memory().len()) {
-                        return Ok((-2i32) as u32);
-                    }
-                    if n > 0 {
-                        inst.memory()[out_ptr..out_ptr + n].copy_from_slice(&buf[..n]);
-                    }
-                    return Ok(n as u32);
-                }
-            }
-            _ => {
-                inst.rt.inflate_last_out = None;
-            }
+            _ => {}
         }
     }
     proc.call(sh, sp, inst, imp_mod, imp_name, args)
 }
 
-/// Allocate `len` bytes from the monotonically-increasing bump heap without touching them.
-/// SP1's `MemoryGlobalInit` AIR guarantees every never-written address reads as 0.
-fn alloc_fresh_zeroed(len: usize) -> Vec<u8> {
-    if len == 0 {
-        return Vec::new();
-    }
-    let mut v = Vec::with_capacity(len);
-    unsafe { v.set_len(len) };
-    v
-}
-
-/// Allocate `len` zeroed `u64` words from the monotonic bump heap without touching them.
-fn alloc_fresh_zeroed_u64(len: usize) -> Vec<u64> {
-    if len == 0 {
-        return Vec::new();
-    }
+/// Memory that nothing was written to. SP1 doesn't say what stands there: the prover chooses it, for every address but 0
+/// (`MemoryGlobalChip`). So this is only for what is written before it is read. Memory that a program expects to be zero is
+/// `vec![0; n]`, which writes the zeros (`BumpAlloc::alloc_zeroed`).
+fn alloc_unwritten<T: Copy>(len: usize) -> Vec<T> {
     let mut v = Vec::with_capacity(len);
     unsafe { v.set_len(len) };
     v
@@ -622,7 +341,7 @@ fn alloc_fresh_zeroed_u64(len: usize) -> Vec<u64> {
 fn read_witness_words() -> (Vec<u64>, usize) {
     let len = syscall_hint_len();
     let cap = (len + 7) & !7;
-    let mut words = alloc_fresh_zeroed_u64(cap / 8);
+    let mut words: Vec<u64> = alloc_unwritten(cap / 8);
     if len > 0 {
         syscall_hint_read(words.as_mut_ptr() as *mut u8, len);
     }
@@ -721,7 +440,6 @@ struct RuntimeState {
     meta: *const StampedModuleView<'static>,
     sh: *mut Shared,
     proc: *mut Process,
-    sp1_cas: *mut Sp1CasState,
     wasm_stack_base: u64,
     linear_mem: Vec<u8>,
     globals: Vec<[u8; 16]>,
@@ -729,7 +447,6 @@ struct RuntimeState {
     dropped_data: Vec<bool>,
     last_stop: Option<Stop>,
     pending_import: Option<PendingImport>,
-    inflate_last_out: Option<Vec<u8>>,
 }
 
 struct NativeInstance<'a> {
@@ -757,7 +474,6 @@ impl Instance for NativeInstance<'_> {
 struct BundleSpawner {
     bundle_code_base: u64,
     bundle: *const BundleMetaView<'static>,
-    sp1_cas: *mut Sp1CasState,
 }
 
 fn find_module<'a>(bundle: &'a BundleMetaView<'static>, sh: &Shared, exe: usize) -> Result<&'a StampedModuleView<'static>, Stop> {
@@ -776,7 +492,7 @@ impl Spawner for BundleSpawner {
         let bundle = unsafe { &*self.bundle };
         let meta = find_module(bundle, sh, exe)?;
         let schedule = core::mem::take(&mut sh.schedule);
-        let (result, mut owned) = run_native_job(self.bundle_code_base, bundle, self.sp1_cas, core::mem::take(sh), meta, child, caller);
+        let (result, mut owned) = run_native_job(self.bundle_code_base, bundle, core::mem::take(sh), meta, child, caller);
         owned.schedule = schedule;
         *sh = owned;
         result
@@ -810,7 +526,7 @@ extern "C" fn abi_call_import(
     }
     let sh = unsafe { &mut *rt.sh };
     let proc = unsafe { &mut *rt.proc };
-    let mut sp = BundleSpawner { bundle_code_base: rt.bundle_code_base, bundle: rt.bundle, sp1_cas: rt.sp1_cas };
+    let mut sp = BundleSpawner { bundle_code_base: rt.bundle_code_base, bundle: rt.bundle };
     let mut inst = NativeInstance { ctx, rt };
     match call_import_with_sp1_ext(sh, proc, &mut sp, &mut inst, imp_mod, imp_name, &args) {
         Ok(v) => {
@@ -856,9 +572,14 @@ extern "C" fn abi_memory_grow(ctx_ptr: *mut NativeCtx, delta: u64) -> u64 {
     if cur.checked_add(d).is_none_or(|next| next > max_pages) {
         (-1i64) as u64
     } else {
+        if d == 0 {
+            return cur;
+        }
         let new_len = (cur + d) as usize * PAGE_SIZE;
-        let mut next = alloc_fresh_zeroed(new_len);
-        next[..rt.linear_mem.len()].copy_from_slice(&rt.linear_mem);
+        let old_len = rt.linear_mem.len();
+        let mut next: Vec<u8> = alloc_unwritten(new_len);
+        next[..old_len].copy_from_slice(&rt.linear_mem);
+        unsafe { zero(next.as_mut_ptr().add(old_len), new_len - old_len) };
         rt.linear_mem = next;
         ctx.mem_base = rt.linear_mem.as_mut_ptr() as u64;
         ctx.mem_size = rt.linear_mem.len() as u64;
@@ -1081,7 +802,7 @@ fn take_stack(bytes: usize) -> Vec<u64> {
     let words = bytes.div_ceil(8);
     match stacks.iter().position(|s| s.len() == words) {
         Some(i) => stacks.swap_remove(i),
-        None => alloc_fresh_zeroed_u64(words),
+        None => alloc_unwritten(words),
     }
 }
 impl Drop for NativeLive {
@@ -1108,7 +829,6 @@ impl NativeLive {
     fn instantiate(
         bundle_code_base: u64,
         bundle: *const BundleMetaView<'static>,
-        sp1_cas: *mut Sp1CasState,
         meta: *const StampedModuleView<'static>,
     ) -> Result<Self, Stop> {
         let meta_ref = unsafe { &*meta };
@@ -1132,7 +852,7 @@ impl NativeLive {
             }
         }
         let mut linear_mem = match &meta_ref.memory {
-            Some(m) => alloc_fresh_zeroed(m.initial_pages as usize * PAGE_SIZE),
+            Some(m) => vec![0; m.initial_pages as usize * PAGE_SIZE],
             None => Vec::new(),
         };
         let mut dropped_data = vec![false; meta_ref.data_segments.len()];
@@ -1161,7 +881,6 @@ impl NativeLive {
             meta,
             sh: core::ptr::null_mut(),
             proc: core::ptr::null_mut(),
-            sp1_cas,
             wasm_stack_base: wasm_base,
             linear_mem,
             globals,
@@ -1169,7 +888,6 @@ impl NativeLive {
             dropped_data,
             last_stop: None,
             pending_import: None,
-            inflate_last_out: None,
         };
         let ctx = NativeCtx {
             mem_base,
@@ -1216,23 +934,11 @@ impl NativeLive {
         }
     }
 
-    /// True O(state) `fork()`: sparse-copies only non-zero 4 KiB linear-memory pages (fresh SP1
-    /// bump memory is already zeroed by `MemoryGlobalInit`) and only the exact live `wasm_stack`
-    /// prefix (`sp_wasm + max_frame_slots * 16`) with `fp_stack` pointer relocation and ZERO replay.
+    /// `fork()` of the state itself, with nothing run again: the memory, the stack as far as it is in use
+    /// (`sp_wasm + max_frame_slots * 16`), and the records of the calls, whose addresses are moved to the child's.
     fn fork_clone(&self) -> Self {
-        let mut linear_mem = alloc_fresh_zeroed(self.rt.linear_mem.len());
-        for (page_idx, src_page) in self.rt.linear_mem.chunks(COPY_PAGE).enumerate() {
-            let non_zero = if src_page.len() == COPY_PAGE && (src_page.as_ptr() as usize & 7) == 0 {
-                let words = unsafe { core::slice::from_raw_parts(src_page.as_ptr() as *const u64, COPY_PAGE / 8) };
-                words.iter().any(|&w| w != 0)
-            } else {
-                src_page.iter().any(|&b| b != 0)
-            };
-            if non_zero {
-                let start = page_idx * COPY_PAGE;
-                linear_mem[start..start + src_page.len()].copy_from_slice(src_page);
-            }
-        }
+        let mut linear_mem: Vec<u8> = alloc_unwritten(self.rt.linear_mem.len());
+        linear_mem.copy_from_slice(&self.rt.linear_mem);
 
         let parent_wasm_base = self.wasm_stack.as_ptr() as u64;
         let parent_fp_base = self.fp_stack.as_ptr() as u64;
@@ -1273,7 +979,6 @@ impl NativeLive {
             meta: self.meta,
             sh: core::ptr::null_mut(),
             proc: core::ptr::null_mut(),
-            sp1_cas: self.rt.sp1_cas,
             wasm_stack_base: child_wasm_base,
             linear_mem,
             globals: self.rt.globals.clone(),
@@ -1281,7 +986,6 @@ impl NativeLive {
             dropped_data: self.rt.dropped_data.clone(),
             last_stop: None,
             pending_import: self.rt.pending_import.clone(),
-            inflate_last_out: self.rt.inflate_last_out.clone(),
         };
         let ctx = NativeCtx {
             mem_base,
@@ -1331,7 +1035,7 @@ impl NativeLive {
                 let sig = &meta.types[meta.func_type_indices[start_fn as usize] as usize];
                 let args = vec![0u64; sig.params.len()];
                 let (imp_mod, imp_name, _) = &meta.imports[start_fn as usize];
-                let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle, sp1_cas: self.rt.sp1_cas };
+                let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle };
                 let mut inst = NativeInstance { ctx: &mut self.ctx, rt: &mut self.rt };
                 return match call_import_with_sp1_ext(sh, proc, &mut sp, &mut inst, imp_mod, imp_name, &args) {
                     Ok(_) => Err(End::Returned),
@@ -1350,6 +1054,9 @@ impl NativeLive {
                     Err(stop) => Err(End::Stopped(stop)),
                 };
             }
+            // A host passes nothing, which is 0 for the one kind of parameter that gets this far
+            let params = meta.types[meta.func_type_indices[start_fn as usize] as usize].params.len();
+            self.wasm_stack[..params * (SLOT_BYTES as usize / 8)].fill(0);
             // Push root frame onto `fp_stack`.
             self.fp_stack[0] = u64::from(meta.root_return_off);
             self.fp_stack[1] = self.wasm_stack.as_mut_ptr() as u64;
@@ -1362,7 +1069,7 @@ impl NativeLive {
                 Some(v) => v,
                 None => {
                     let (imp_mod, imp_name, _) = &meta.imports[pending.import_idx];
-                    let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle, sp1_cas: self.rt.sp1_cas };
+                    let mut sp = BundleSpawner { bundle_code_base: self.bundle_code_base, bundle: self.bundle };
                     let mut inst = NativeInstance { ctx: &mut self.ctx, rt: &mut self.rt };
                     match call_import_with_sp1_ext(sh, proc, &mut sp, &mut inst, imp_mod, imp_name, &pending.args) {
                         Ok(v) => v,
@@ -1422,7 +1129,6 @@ struct NativeJobProcess {
 struct NativeJob {
     bundle_code_base: u64,
     bundle: *const BundleMetaView<'static>,
-    sp1_cas: *mut Sp1CasState,
     sh: Shared,
     procs: BTreeMap<u32, NativeJobProcess>,
     caller: Option<usize>,
@@ -1431,7 +1137,6 @@ struct NativeJob {
 fn run_native_job(
     bundle_code_base: u64,
     bundle: *const BundleMetaView<'static>,
-    sp1_cas: *mut Sp1CasState,
     mut sh: Shared,
     root_meta: *const StampedModuleView<'static>,
     first: Process,
@@ -1442,7 +1147,6 @@ fn run_native_job(
     let mut job = NativeJob {
         bundle_code_base,
         bundle,
-        sp1_cas,
         sh,
         procs: BTreeMap::from([(1, first)]),
         caller,
@@ -1546,7 +1250,7 @@ impl NativeJob {
     fn run(&mut self, pid: u32, proc: &mut NativeJobProcess) -> Result<Option<ProcessEnd>, Stop> {
         const SIGBUS: i32 = 7;
         if proc.live.is_none() {
-            proc.live = Some(NativeLive::instantiate(self.bundle_code_base, self.bundle, self.sp1_cas, proc.meta)?);
+            proc.live = Some(NativeLive::instantiate(self.bundle_code_base, self.bundle, proc.meta)?);
         }
         let bytes = proc.live.as_ref().map_or(0, NativeLive::memory_bytes);
         if !self.measure(pid, bytes) {
@@ -1717,7 +1421,7 @@ pub extern "C" fn rust_main() -> ! {
     let (inv, module, rest) = Invocation::decode_first(input).expect("WASI_PROCESS_INPUT_INVALID");
     // An SP1 proof does not hide, and whatever proofs its run takes the run names itself: the journal is the name alone
     assert!(inv.salt == [0; 32] && inv.by == [0; 32], "SP1_PROOFS_DO_NOT_HIDE");
-    let mut sp1_cas = if rest.is_empty() { Sp1CasState::default() } else { parse_sp1x_trailer(rest) };
+    assert!(rest.is_empty(), "WASI_PROCESS_INPUT_INVALID");
     assert!(module.is_empty(), "SP1 Mode B bundle carries its compiled module(s)");
     let root_meta = &bundle.modules[0];
     assert_eq!(inv.program_memory(), root_meta.max_memory_bytes, "SP1_BUNDLE_PROGRAM_MEMORY_MISMATCH");
@@ -1726,7 +1430,7 @@ pub extern "C" fn rust_main() -> ! {
     let (header, mut sh, launch, stdin) = setup_by(inv, &|module| resolve_exe_hash(&bundle, module)).expect("WASI_PROCESS_INPUT_INVALID");
     let root = root_process(&mut sh, launch, stdin);
     let sink = root.sink;
-    let (result, mut sh) = run_native_job(code_vaddr, &bundle, &mut sp1_cas, sh, root_meta, root, None);
+    let (result, mut sh) = run_native_job(code_vaddr, &bundle, sh, root_meta, root, None);
     let res = result.and_then(|end| match end.signal {
         None => Ok(end.exit_code),
         Some(sig) if sig == SIGXCPU => Err(Stop::FuelLimit),

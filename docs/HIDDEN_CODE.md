@@ -78,7 +78,7 @@ const axioms = [
 `{"state":…, "asks":…}` and prints `{"state":…, "says":…}`. Each step is `advance { proof, says? }`, the proof of `run-axioms`. The log takes it if it holds and is for this topic, the
 axioms are the topic's, the state before is the log's, and **the code is the topic's code**. Axioms may speak of `words`, the public words of the command, and of `author` too.
 
-`code` is a commitment to everything that a run is given besides its input: program, arguments, environment, grants, limits, and what it read of the drive. The program alone would say little: an interpreter
+`code` is a commitment to everything that a run is given besides its input: program, arguments, environment, grants, limits, and what it read of the drive. The program alone would say little: an interpreter A run that took other proofs (`given`) has no code: its proof shows that there are such proofs, not that the program had one in its hands, so on one input it could say two things (`run-axioms:code`).
 with another script is another program. So the state is what one hidden program makes of the owner's commands, one after the other, and each time the axioms held.
 
 The hidden run is proved on the reference image, since a jet's image names its program. That costs about 250 to 300 cycles for each byte of the hidden module and 25 for each unit of its fuel, so it is for small programs as yet.
