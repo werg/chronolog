@@ -6,7 +6,7 @@
  * - `TopicNow` is one topic during a call: what one fact writes stays apart until it counts (`commit`, or `drop`), and what the facts of a batch wrote goes into
  *   the tree at once, so that the nodes that they share are made once.
  */
-import { bytesToHex, compareBytes, equalBytes } from '@chronolog/canonical'
+import { AMOUNT, AMOUNTS, bytesToHex, compareBytes, equalBytes, stepBytes } from '@chronolog/canonical'
 import { contentResourceHashes } from '@chronolog/records'
 import { stateParts, TreeKeyError, valuesIn, WitnessError, type NewPart, type NotShown, type PartsTree, type PlaceKind, type StateParts, type TreeWords, type WordEdits } from '@chronolog/state-tree'
 import { Stopped } from './batch-stopped.js'
@@ -19,13 +19,15 @@ import { decodeStateNode, encodeStateNode, type StatePart } from './state-node.j
 /** The most steps of a path. */
 export const MAX_PATH_STEPS = 60
 
-/** A path as a program writes it and as the tree reads it: the number of steps (4, the lower byte first), then each with its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole number (8). */
+/** A path as a program writes it and as the tree reads it: the number of steps (4, the lower byte first), then each with its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole number (8). Before the key of an amount stands 4, and before that of a map of amounts 5. */
 export interface WordPath {
   readonly bytes: Uint8Array
   /** The steps as one string of bytes, for maps. Where a string begins with another one of these, the path does. */
   readonly key: string
   /** How long `key` is up to each step. */
   readonly ends: readonly number[]
+  /** `amount`: an amount in a table. `amounts`: such a table, or one within it. `row`: anything else. */
+  readonly is: 'row' | 'amount' | 'amounts'
 }
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const isText = (bytes: Uint8Array): boolean => {
@@ -44,19 +46,35 @@ export function readPath(bytes: Uint8Array): WordPath | null {
   if (bytes.length < 4) return null
   const steps = view.getUint32(0, true), ends: number[] = []
   if (steps > MAX_PATH_STEPS) return null
-  let at = 4
+  let at = 4, is: WordPath['is'] = 'row'
   for (let i = 0; i < steps; i++) {
     if (at + 4 > bytes.length) return null
     const from = at + 4, end = from + view.getUint32(at, true), kind = bytes[from]
-    if (end > bytes.length || end === from || !(kind === 1 ? isText(bytes.subarray(from + 1, end)) : kind === 2 || kind === 3 && end === from + 9)) return null
+    if (end > bytes.length || !isKey(bytes.subarray(from, end))) return null
+    // In a topic amounts stand in tables of their own from the top, so nothing that is written or dropped beside them has any below it
+    if (is === 'amount' || i > 0 && (is === 'amounts') !== (kind === AMOUNT || kind === AMOUNTS) || i === 0 && kind === AMOUNT) return null
+    is = kind === AMOUNT ? 'amount' : kind === AMOUNTS ? 'amounts' : 'row'
     ends.push((at = end) - 4)
   }
-  return at === bytes.length ? { bytes, key: keyOf(bytes), ends } : null
+  return at === bytes.length ? { bytes, key: keyOf(bytes), ends, is } : null
 }
+/** Whether these bytes are one step, a key of a map. */
+export function isKey(step: Uint8Array): boolean {
+  const kind = step[0]
+  if (kind === AMOUNT || kind === AMOUNTS) return step[1]! <= 3 && isKey(step.subarray(1))
+  return kind === 1 ? isText(step.subarray(1)) : kind === 2 || kind === 3 && step.length === 9
+}
+/** The table `name` of amounts. */
+export function tableOf(name: string): WordPath {
+  const step = stepBytes([AMOUNTS, name])
+  return readPath(Uint8Array.of(...u32(1), ...u32(step.length), ...step))!
+}
+/** The name of the table that an amount or a table of them stands in, as `tableOf(name).key`. */
+export const tableKey = (path: WordPath): string => path.key.slice(0, path.ends[0])
 const upTo = (path: WordPath, steps: number): WordPath => {
   const end = path.ends[steps - 1] ?? 0, bytes = path.bytes.slice(0, 4 + end)
   bytes.set(u32(steps))
-  return { bytes, key: path.key.slice(0, end), ends: path.ends.slice(0, steps) }
+  return { bytes, key: path.key.slice(0, end), ends: path.ends.slice(0, steps), is: path.is === 'row' || steps === 0 ? 'row' : steps === path.ends.length ? path.is : 'amounts' }
 }
 
 // ---- values ----
@@ -90,7 +108,7 @@ export function wholeOf(value: Uint8Array): bigint | null {
   const [, size] = head(value.subarray(1)), n = value.subarray(1 + size).reduce((n, byte) => n << 8n | BigInt(byte), 0n)
   return value[0] === 0xc2 ? n : -1n - n
 }
-/** The largest amount that can be added, and that may come of it where the program could look: 256 bits. */
+/** The largest amount that can be written or added, and that may come of it where the fact writes the topic: 256 bits. */
 const MAX_AMOUNT = (1n << 256n) - 1n
 /** Whether a value is a whole number from 0 to the largest amount. */
 export function isAmount(value: Uint8Array): boolean {
@@ -117,16 +135,6 @@ function wholeBytes(n: bigint): Uint8Array {
   hex = hex.padStart(2 * wide, '0')
   for (let i = 0; i < wide; i++) out[1 + i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16)
   return out
-}
-/**
- * What stands where `a` and `b` were both added. Whole numbers are summed. Anything else wins over a number, and of two such values the one with the greater bytes. So
- * any number of these come to the same in any order and grouping, and nothing that was added can fail later.
- */
-export function together(a: Uint8Array | null, b: Uint8Array): Uint8Array {
-  if (a === null) return b
-  const m = wholeOf(a), n = wholeOf(b)
-  if (m !== null && n !== null) return wholeBytes(m + n)
-  return m !== null ? b : n !== null ? a : compareBytes(a, b) < 0 ? b : a
 }
 
 // ---- where a tree comes from ----
@@ -332,7 +340,7 @@ function named(steps: Uint8Array): Uint8Array {
   const view = new DataView(steps.buffer, steps.byteOffset, steps.length), keys: Uint8Array[] = []
   for (let at = 0; at < steps.length;) {
     const size = view.getUint32(at, true), step = steps.subarray(at + 4, at += 4 + size)
-    keys.push(step[0] === 3 ? wholeBytes(new DataView(step.buffer, step.byteOffset).getBigInt64(1, true)) : headed(step[0] === 1 ? 3 : 2, step.subarray(1)))
+    keys.push(keyIn(step))
   }
   keys.sort((a, b) => a.length - b.length || compareBytes(a, b))
   const out = headed(5, new Uint8Array(0), keys.length), all = new Uint8Array(out.length + keys.reduce((n, key) => n + key.length + 1, 0)).fill(0xf6)
@@ -340,6 +348,11 @@ function named(steps: Uint8Array): Uint8Array {
   let at = out.length
   for (const key of keys) { all.set(key, at); at += key.length + 1 }
   return all
+}
+/** A key in CBOR as the tree gives it out: that of an amount with a mark before it (rust/core/tree/src/cbor.rs). */
+function keyIn(step: Uint8Array): Uint8Array {
+  if (step[0] === AMOUNT || step[0] === AMOUNTS) return Uint8Array.of(step[0] === AMOUNT ? 0xc8 : 0xc9, ...keyIn(step.subarray(1)))
+  return step[0] === 3 ? wholeBytes(new DataView(step.buffer, step.byteOffset).getBigInt64(1, true)) : headed(step[0] === 1 ? 3 : 2, step.subarray(1))
 }
 function headed(major: number, bytes: Uint8Array, count = bytes.length): Uint8Array {
   const n = wholeBytes(BigInt(count)), out = new Uint8Array(n.length + bytes.length)
@@ -360,6 +373,10 @@ export class TopicNow {
   readonly #own = new Writes()
   /** Trees made in this call, to be given back. */
   readonly #made = new Set<PartsTree>()
+  /** What the fact said that it will ask for, as far as it isn't in memory. */
+  readonly #soon = new Map<string, WordPath>()
+  /** Amounts that the fact knows to the last unit: it read them, or wrote them, and nothing was added since. Only these may be written over or dropped. */
+  readonly #known = new Set<string>()
   /** Ways that are known to be maps in all that counts. */
   readonly #maps = new Set<string>()
   /** Names and long values that were told, for a judge. */
@@ -402,6 +419,11 @@ export class TopicNow {
 
   /** Null: nothing. */
   get(path: WordPath): Uint8Array | null {
+    const value = this.#value(path)
+    if (path.is === 'amount') this.#known.add(path.key)
+    return value
+  }
+  #value(path: WordPath): Uint8Array | null {
     const at = this.#at(path)
     if (at === null) return null
     if ('path' in at) return at.value
@@ -430,6 +452,16 @@ export class TopicNow {
     return this.#full('differ', path, () => words.differ(from, to, path.bytes, most, after), () => null)!
   }
 
+  /**
+   * The fact will ask for this. If it isn't in memory it is fetched together with the first thing that the call can't go on without, so ways into several topics take
+   * no longer than one. No answer depends on it. Evidence holds only what was asked for, so while that is taken down this does nothing.
+   */
+  soon(path: WordPath): void {
+    if (this.wants !== undefined && this.#tree !== null && this.told === null && 'lacking' in this.source.words.place(this.#tree, path.bytes)) this.#soon.set(path.key, path)
+  }
+  /** The call ended for want of a part. */
+  lacked(): void { for (const { key, bytes } of this.#soon.values()) this.wants!.set(`place ${key}`, (tree, words) => words.place(tree, bytes)) }
+
   // ---- writing ----
 
   /** `value`: one that the tree takes at this place (`TreeWords.isValue`), or null for nothing. */
@@ -437,32 +469,50 @@ export class TopicNow {
     if (this.#own.at(path) === 'across') this.#settle()
     this.#own.put({ path, value })
   }
+  /** Writes over an amount or drops it. Whoever adds to it asks nobody, so what stands there now may be more than the fact expects: it has to have looked. */
+  setAmount(path: WordPath, value: Uint8Array | null): void {
+    if (!this.#known.has(path.key)) throw new Stopped('message', 'it writes over an amount that it has not read, or that it has added to since')
+    this.set(path, value)
+  }
+  /** Drops a table of amounts that has none any more. */
+  dropTable(path: WordPath): void {
+    const { kind, size } = this.place(path)
+    if (kind === 'nothing') return
+    if (size > 0) throw new Stopped('message', 'it drops a table with amounts in it')
+    this.set(path, null)
+  }
+  /** Adds to an amount. `bounded`: the fact writes the topic, so what comes of it is known before its outcome is, and more than the largest amount ends the call. */
+  addIn(path: WordPath, value: Uint8Array, bounded = false): void {
+    const before = this.#value(path), held = before === null ? 0n : wholeOf(before)
+    // Only somebody else's evidence could show that
+    if (held === null) throw new Stopped('message', 'something else than an amount stands in place of one')
+    const sum = held === 0n ? value : wholeBytes(held + wholeOf(value)!)
+    if (bounded && !isAmount(sum)) throw new Stopped('message', 'what it adds comes to more than the largest amount')
+    this.#known.delete(path.key)
+    this.set(path, sum)
+  }
+  /** All of the amount `from` is added to that at `to`. What there is of both together stays the same, so this needs no bound and no look. */
+  move(from: WordPath, to: WordPath): void {
+    const all = this.#value(from)
+    if (all === null || from.key === to.key) return
+    this.set(from, null)
+    this.#known.delete(from.key)
+    this.addIn(to, all)
+  }
   /**
-   * Puts in a plain value that was added, together with what stands there. `bounded`: the fact writes the topic, so what stands there is known before its outcome is. Then
-   * what can't be counted ends the call: a number and something else, a sum that is no amount, a place that holds others or lies in a plain value. Without it nothing
-   * fails: a map stays, and a plain value on the way gives way to one.
+   * Leaves a row where the fact needn't look. A row with greater bytes and a map stay as they are, and a row on the way gives way to a map. So any number of these come to the
+   * same in any order, and none can fail. It isn't for anything that counts by how much it is: that is an amount.
    */
-  putIn(path: WordPath, value: Uint8Array, bounded = false): void {
+  offer(path: WordPath, value: Uint8Array): void {
     for (let steps = 1; steps < path.ends.length; steps++) {
       const way = upTo(path, steps), { kind } = this.place(way)
       if (kind === 'nothing') break
-      if (kind !== 'map') {
-        if (bounded) throw new Stopped('message', 'it adds below something that is no map')
-        this.set(way, MAP)
-        break
-      }
+      if (kind !== 'map') { this.set(way, MAP); break }
     }
     const { kind } = this.place(path)
-    if (kind === 'map' || kind === 'list') {
-      if (bounded) throw new Stopped('message', `it adds a plain value to a ${kind}`)
-      return
-    }
-    const before = this.get(path), sum = together(before, value)
-    if (bounded) {
-      if (before !== null && (wholeOf(before) === null) !== (wholeOf(value) === null)) throw new Stopped('message', 'it adds a number to something else, or the other way round')
-      if (wholeOf(sum) !== null && !isAmount(sum)) throw new Stopped('message', 'what it adds comes to a number below zero or above the largest')
-    }
-    this.set(path, sum)
+    if (kind === 'map' || kind === 'list') return
+    const before = this.#value(path)
+    if (before === null || compareBytes(before, value) < 0) this.set(path, value)
   }
 
   /**
@@ -478,6 +528,8 @@ export class TopicNow {
   }
   /** What the fact wrote counts, after `prepare`. */
   commit(): void {
+    this.#known.clear()
+    this.#soon.clear()
     if (this.#tried === undefined) {
       for (const written of this.#own.all.values()) { this.#forgetMaps(written); this.#done.put(written) }
       this.#own.clear()
@@ -500,6 +552,8 @@ export class TopicNow {
   #forgetMaps({ path: { key } }: Written): void { if (this.#maps.has(key)) for (const way of this.#maps) if (way.startsWith(key)) this.#maps.delete(way) }
   /** Nothing that the fact wrote counts. */
   drop(): void {
+    this.#known.clear()
+    this.#soon.clear()
     this.#own.clear()
     this.#tried = undefined
     this.#maps.clear()
@@ -572,4 +626,4 @@ export class TopicNow {
   end(): void { for (const tree of this.#made) this.source.release(tree); this.#made.clear() }
 }
 const NO_STEPS = new Uint8Array(4)
-export const ROOT_PATH: WordPath = { bytes: NO_STEPS, key: '', ends: [] }
+export const ROOT_PATH: WordPath = { bytes: NO_STEPS, key: '', ends: [], is: 'row' }

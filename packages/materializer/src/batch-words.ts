@@ -7,7 +7,7 @@
 import { isTreeValue } from '@chronolog/state-tree'
 import { batchCounters } from './batch-counters.js'
 import { Stopped } from './batch-stopped.js'
-import { isAmount, readPath, wholeOf, type TopicNow, type WordPath } from './batch-state.js'
+import { isAmount, isKey, readPath, tableKey, wholeOf, type TopicNow, type WordPath } from './batch-state.js'
 import { MAX_BATCH_NAME_BYTES } from './batch-types.js'
 import type { PinnedWasmOptions } from './pinned-wasm.js'
 
@@ -36,7 +36,11 @@ export interface WordHost {
   read(topic: number): TopicNow
   /** One that it may write. */
   write(topic: number): TopicNow
-  /** Adds a plain value. */
+  /** The tables of amounts that the program says it has (`tableKey`), and in a conversion those that it takes from the program before. */
+  readonly tables: ReadonlySet<string>
+  /** Null: this is no conversion. In one amounts are only moved. */
+  readonly leaving: ReadonlySet<string> | null
+  /** Adds to an amount, or offers a row. */
   add(topic: number, path: WordPath, value: Uint8Array): void
   /** The keys under which topic 0 differs from topic 1. */
   differ(path: WordPath, most: number, after: Uint8Array): Uint8Array
@@ -76,6 +80,23 @@ function valueAt(speaker: Speaker, path: WordPath, at: number, size: number): Ui
   if (!isTreeValue(value, path.ends.length)) throw wrong('it writes something that is no value')
   return value
 }
+/** A path that something is written at. */
+function writtenAt(speaker: Speaker, host: WordHost, at: number, size: number, leaving = false): WordPath {
+  const path = pathAt(speaker, at, size)
+  payWrite(speaker, path)
+  if (path.ends.length === 0) throw wrong('it writes the whole of a topic')
+  if (path.is !== 'row' && !host.tables.has(tableKey(path)) && !(leaving && host.leaving?.has(tableKey(path)) === true)) throw wrong('it writes in a table of amounts that it does not say it has')
+  return path
+}
+const amountOnly = (path: WordPath, what: string): void => { if (path.is !== 'amount') throw wrong(`${what} something that is no amount`) }
+const notConverting = (host: WordHost): void => { if (host.leaving !== null) throw wrong('a conversion only moves amounts') }
+/** An amount as it is written. */
+function amountAt(speaker: Speaker, at: number, size: number): Uint8Array {
+  speaker.pay(PRICE.byte * (size >>> 0))
+  const value = speaker.bytes(at, size)
+  if (!isTreeValue(value, 0) || !isAmount(value)) throw wrong('it gives something for an amount that is no whole number from 0 to the largest')
+  return value
+}
 const payWrite = (speaker: Speaker, { ends }: WordPath): void => { speaker.pay(PRICE.write * (ends.length + 2)) }
 /** Hands over an answer of some bytes. Its size, or -1 for null. */
 function say(speaker: Speaker, answer: Uint8Array | null): number {
@@ -99,9 +120,14 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
   }],
   get: [PATH, [I32], (speaker, host, topic, at, size) => {
     const path = pathAt(speaker, at, size)
+    if (path.ends.length === 0 || path.is === 'amounts') throw wrong('it reads a whole table of amounts, or a whole topic')
     return say(speaker, host.read(topic).get(path))
   }],
   answer: [[I32], [], (speaker, _, at) => { speaker.put(at, speaker.said) }],
+  soon: [PATH, [], (speaker, host, topic, at, size) => {
+    const path = pathAt(speaker, at, size)
+    host.read(topic).soon(path)
+  }],
   has: [PATH, [I32], (speaker, host, topic, at, size) => {
     const path = pathAt(speaker, at, size)
     return host.read(topic).place(path).kind === 'nothing' ? 0 : 1
@@ -119,29 +145,41 @@ const WORDS: Readonly<Record<string, readonly [parameters: readonly number[], re
     return names(speaker, most, after, afterSize, (n, from) => host.differ(path, n, from))
   }],
   set: [[...PATH, I32, I32], [], (speaker, host, topic, at, size, value, valueSize) => {
-    const path = pathAt(speaker, at, size), to = host.write(topic)
-    payWrite(speaker, path)
-    to.set(path, valueAt(speaker, path, value, valueSize))
+    const path = writtenAt(speaker, host, at, size), to = host.write(topic)
+    if (path.is === 'row') { to.set(path, valueAt(speaker, path, value, valueSize)); return }
+    amountOnly(path, 'it sets')
+    notConverting(host)
+    to.setAmount(path, amountAt(speaker, value, valueSize))
   }],
   drop: [PATH, [], (speaker, host, topic, at, size) => {
-    const path = pathAt(speaker, at, size), to = host.write(topic)
-    payWrite(speaker, path)
-    if (path.ends.length === 0) throw wrong('it writes the whole of a topic')
-    to.set(path, null)
+    const path = writtenAt(speaker, host, at, size, true), to = host.write(topic)
+    if (path.is === 'row') to.set(path, null)
+    else if (path.is === 'amounts') to.dropTable(path)
+    else { notConverting(host); to.setAmount(path, null) }
+  }],
+  move: [[...PATH, I32, I32], [], (speaker, host, topic, at, size, to, toSize) => {
+    const from = writtenAt(speaker, host, at, size, true), into = writtenAt(speaker, host, to, toSize), now = host.write(topic)
+    amountOnly(from, 'it moves')
+    amountOnly(into, 'it moves to')
+    now.move(from, into)
   }],
   add: [[...PATH, I32, I32], [], (speaker, host, topic, at, size, value, valueSize) => {
-    const path = pathAt(speaker, at, size)
-    payWrite(speaker, path)
+    const path = writtenAt(speaker, host, at, size)
+    amountOnly(path, 'it adds to')
+    notConverting(host)
+    host.add(topic, path, amountAt(speaker, value, valueSize))
+  }],
+  offer: [[...PATH, I32, I32], [], (speaker, host, topic, at, size, value, valueSize) => {
+    const path = writtenAt(speaker, host, at, size)
+    if (path.is !== 'row') throw wrong('it offers an amount')
     const bytes = valueAt(speaker, path, value, valueSize), major = bytes[0]! >> 5
-    if (major === 4 || major === 5) throw wrong('it adds a map or a list')
-    if (wholeOf(bytes) !== null && !isAmount(bytes)) throw wrong('it adds a number below zero or above the largest')
+    if (major === 4 || major === 5) throw wrong('it offers a map or a list')
     host.add(topic, path, bytes)
   }],
   at_most: [[...PATH, I32, I32], [I32], (speaker, host, topic, at, size, value, valueSize) => {
     const path = pathAt(speaker, at, size)
-    speaker.pay(PRICE.byte * (valueSize >>> 0))
-    const bytes = speaker.bytes(value, valueSize), most = isTreeValue(bytes, 0) ? wholeOf(bytes) : null
-    if (most === null) throw wrong('it compares with something that is no whole number')
+    amountOnly(path, 'it compares')
+    const most = wholeOf(amountAt(speaker, value, valueSize))!
     const { kind, value: held } = host.read(topic).place(path), n = kind === 'nothing' ? 0n : held === undefined ? null : wholeOf(held)
     // It says nothing else of the number, and costs the same for each
     return n !== null && n <= most ? 1 : 0
@@ -166,7 +204,7 @@ function names(speaker: Speaker, most: number, after: number, afterSize: number,
   speaker.pay(PRICE.byte * (afterSize >>> 0))
   if (most < 1 || most > MAX_LIST) throw wrong(`a list of ${most} names`)
   const from = speaker.bytes(after, afterSize)
-  if (afterSize !== 0 && readPath(Uint8Array.of(1, 0, 0, 0, from.length & 255, from.length >>> 8 & 255, from.length >>> 16 & 255, from.length >>> 24, ...from)) === null) throw wrong('a list after a name that is none')
+  if (afterSize !== 0 && !isKey(from)) throw wrong('a list after a name that is none')
   const answer = list(most, from)
   if (answer === null) return -1
   const view = new DataView(answer.buffer, answer.byteOffset, answer.length)

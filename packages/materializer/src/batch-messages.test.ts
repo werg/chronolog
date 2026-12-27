@@ -44,7 +44,7 @@ function* maps(tree: Tree, put: (t: Tree) => Tree = t => t): Generator<[{ readon
 
 describe('an answer of a module', () => {
   it('is read as it is written', () => {
-    expect(read(about)).toEqual({ kind: 'about', about: { interfaces: ['ledger'], adopts: [{ module: HEX, how: 'same' }], approves: false } })
+    expect(read(about)).toEqual({ kind: 'about', about: { interfaces: ['ledger'], adopts: [{ module: HEX, how: 'same', moves: [] }], amounts: [], approves: false } })
     expect(read({ ...about, approves: true })).toMatchObject({ about: { approves: true } })
     expect(() => read({ ...about, approves: false })).toThrow()
     expect(read(judged)).toEqual({ kind: 'judged', outcome: { code: 'ok', stage: 'program', answer: B } })
@@ -105,6 +105,7 @@ describe('an answer of a module', () => {
       ['fuel of its own', { ...judged, fuel: 7n }],
       ['a fault nobody knows', { kind: 'fault', code: 'tired' }],
       ['a fault with a digest', { kind: 'fault', code: 'state', digest: H }],
+      ['a move of what stays as it is', { ...about, adopts: [{ module: H, how: 'same', moves: ['money'] }] }],
       ['a way of following nobody knows', { ...about, adopts: [{ module: H, how: 'nearly' }] }],
       ['an empty list of tables', { ...rows, emptied: [] }],
       ['another kind', { kind: 'hello' }],

@@ -34,6 +34,8 @@ export const unnamed = (by: Uint8Array, message: Uint8Array, signature: Uint8Arr
 export const asking = (program: Uint8Array, message: Uint8Array, instructions: number): Uint8Array => of('ask', hexToBytes(computeCasHash(program)), message, BigInt(instructions), program)
 /** `signers`: whose signatures the step holds, as `bound` says it then. */
 export const judged = (module: Uint8Array, message: Uint8Array, row?: string, ...signers: readonly Uint8Array[]): Uint8Array => of('judge', module, message, ...(row === undefined ? [] : [key(row), ...signers]))
+/** Leave a row in a topic that the fact only adds to. */
+export const offer = (name: string, value: string): Uint8Array => of('offer', key(name), key(value))
 /** Accepted up to this time. */
 export const until = (ms: number): Uint8Array => of('until', BigInt(ms))
 /** Like `pay`, without looking at what the other has. */
@@ -45,8 +47,8 @@ export const seal = (signer: Uint8Array, signature: Uint8Array): Uint8Array<Arra
 export const spin = (says: number, units: number, row?: string): Uint8Array => of('spin', BigInt(says), BigInt(units), ...(row === undefined ? [] : [0n, key(row)]))
 /** Tries to tell how often its program was called before, in memory that it had, and in so many pages more. It reads `row` after that. */
 export const keep = (pages: number, row?: string): Uint8Array => of('keep', BigInt(pages), 0n, 0n, ...(row === undefined ? [] : [key(row)]))
-/** Adds to a row that stays at `most` or below. `anyway`: without looking whether there is room. */
-export const cap = (name: string, most: number | bigint, amount: number | bigint, anyway = false): Uint8Array => of('cap', key(name), anyway ? 1n << 300n : BigInt(most) - BigInt(amount), BigInt(amount))
+/** Adds to an amount that stays at `most` or below. `anyway`: without looking whether there is room. */
+export const cap = (name: string, most: number | bigint, amount: number | bigint, anyway = false): Uint8Array => of('cap', key(name), anyway ? (1n << 256n) - 1n : BigInt(most) - BigInt(amount), BigInt(amount))
 /** So many steps through 64 MiB in an order that no cache foresees. */
 export const walk = (says: number, steps: number): Uint8Array => of('walk', BigInt(says), BigInt(steps))
 /** `late`: after it has read and written `row`. */
@@ -86,6 +88,17 @@ export const amount = (n: number): Uint8Array => {
 }
 export const genesis = (rows: readonly (readonly [Uint8Array, Uint8Array])[]): Uint8Array => encodeCanonicalCbor(rows.map(r => [...r]))
 export const people = (count: number, each = 1_000): Uint8Array => genesis(Array.from({ length: count }, (_, i) => [key(`p${i}`), amount(each)]))
+
+/** Rows that are no amounts. */
+export const rows = (count: number): Uint8Array => genesis(Array.from({ length: count }, (_, i) => [key(`n${i}`), key('row')]))
+/** The program `wasm` with other tables of amounts: its own, and one of the program before it from which it moves all. */
+export function withTables(wasm: Uint8Array, own: string, moves = ''): Uint8Array {
+  const name = (of: string): Uint8Array => key(of.padEnd(8)), was = concatBytes(name('money'), name('')), out = wasm.slice()
+  const all = [...out.keys()].filter(i => was.every((byte, n) => out[i + n] === byte)), at = all[0]
+  if (at === undefined || all.length > 1) throw new Error(`the tables stand in ${all.length} places`)
+  out.set(concatBytes(name(own), name(moves)), at)
+  return out
+}
 
 /** What a node is called where it was made. */
 export const partName = (topic: string, { hash, level, near }: StatePart): string => `${topic} ${hash} ${level} ${near}`
@@ -149,8 +162,8 @@ export function taken<T extends object>(result: T | BatchRefused): T {
   return result
 }
 
-/** What a run adds to a row, as `merge` takes it. */
-export const added = (name: string, n: number): Uint8Array => concatBytes(Uint8Array.of(1, 0, 0, 0, name.length + 1, 0, 0, 0, 2), key(name), encodeCanonicalCbor(BigInt(n)))
+/** What a run adds to an amount, as `merge` takes it. */
+export const added = (name: string, n: number | bigint): Uint8Array => concatBytes(Uint8Array.of(2, 0, 0, 0, 7, 0, 0, 0, 5, 1), key('money'), Uint8Array.of(name.length + 2, 0, 0, 0, 4, 2), key(name), encodeCanonicalCbor(BigInt(n)))
 
 /** The states of all topics that have anything in them. */
 export type World = ReadonlyMap<string, BatchState>

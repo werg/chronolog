@@ -43,17 +43,20 @@ const result = program.run(context, { topics, sinceMs, facts, bounds }, host)   
 ## The words
 
 A program imports these from the module `state`. A path is a topic's number and the steps from its root: the number of steps (4 bytes, the lowest first), then each with
-its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole number (8). A value is canonical CBOR. What a word answers beside its number is fetched with `answer`.
+its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole number (8), and that of an [amount](#amounts) has a mark before it. A value is canonical CBOR. What a word answers beside its number is fetched with `answer`.
 
 | Word | It says |
 |---|---|
 | `topic(name)` | The number of a topic for this call. It has to be one that `bound` named |
 | `get(path)` | The whole value, or -1. Of a map with much in it, ask for the parts that you need |
+| `soon(path)` | Nothing: the fact will ask for this. A device that lacks it fetches it together with whatever else it lacks |
 | `has(path)`, `size(path)` | Whether something is there; how many things a map or list has, how many bytes a value |
 | `list(path, most, after)` | The keys of a map in their order, 1,024 at most, those after `after` first |
-| `set(path, value)`, `drop(path)` | Something stands there, or nothing. `drop` takes away a whole table at once |
-| `add(path, value)` | It is put in with what stands there: whole numbers are summed. In a topic that the fact only adds to, nobody looks at what is there, and it collides with no other |
-| `at_most(path, n)` | Whether the whole number there is `n` or less (nothing is 0), and nothing else about it: "there is room" |
+| `set(path, value)`, `drop(path)` | Something stands there, or nothing. `drop` takes away a whole table of rows at once |
+| `add(amount, n)` | `n` more is there |
+| `at_most(amount, n)` | Whether that amount is `n` or less (nothing is 0), and nothing else about it: "there is room" |
+| `move(from, to)` | All of one amount is added to another, in the same topic |
+| `offer(path, value)` | A plain row where nobody looks what is there, for one that only one entry can make. If two make it, the greater bytes stay |
 | `signed(by, message, signature)` | [Signatures](#signatures) |
 | `ask(program, message, instructions)`, `verdict(module, message)` | [Asking another module](#asking-another-module) |
 | `differ(path, most, after)` | Only for `changes`: the keys under which the two states differ |
@@ -61,21 +64,32 @@ its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole 
 - **What isn't at hand is never absent.** If a part of the tree is missing, the call ends at that word. Nothing that it had come to counts, not even a refusal. The runner
   fetches the whole path and makes the call again. So "nothing" is only ever said where the tree's nodes show it, for one name as for the whole range of a list. The
   same holds for `judge`: what the evidence doesn't show gives `short`, and no outcome.
+- **Say first what you will ask for.** Each level of a tree that a device lacks is a trip over the network, and what is asked for one after the other is fetched one after the other. A fact that says `soon` for all its paths at the
+  start needs only as many trips as its longest path has levels: 2 for a payment among 3,000 accounts, whose trees have a top and one level of parts below it.
 - **The price says nothing of what a device has.** A word costs its steps, and its bytes and those of the answer (`PRICE` in `batch-words.ts`), in the same fuel as the program's
   instructions. A warm and a cold device come to the same answers, reasons and fuel.
 - **Every call begins with the memory that the module was compiled with.** Whatever a program keeps is gone at the next one. A module that could keep something elsewhere (it writes
   a table, drops a segment) is refused when it is loaded.
 - **The words are a thin shell.** Nothing forces them into the middle of a computation. A contract can be a pure function that gets what was asked for and answers with changes; only what calls
   it says `get` before and `set` after. If it needs to know more after a first look, it answers with the next question.
-- **Amounts** in `add` are whole numbers from 0 to 2^256 - 1; any other number ends the call. In a topic that the fact writes, so does a sum past that, or a number added to something else. `at_most(path,
-  most - amount)` asks first.
-- **In a topic that a fact only adds to, an amount can still be lost.** The sum is exact there, however large, and never wraps. But if bytes or a text stand in the row, they stay, and the amount is gone although
-  the fact counts and its sender has paid. So no conversion and no `set` may put anything but a number where others add. It can't simply be refused: where members agree topic by topic the fact has no
-  place in that topic's history, and a `set` with an earlier date may arrive after the payment was called lasting.
 - **How much a fact may read follows from its bytes.** `bound` gives its `fuel` from them alone, and a name of a list costs 5,000 instructions besides its bytes, so it can be no more than 2 for each unit of
   fuel. A program that wants a smaller limit puts it into `most`.
 - **Changes count together or not at all.** A program that refuses can still have written, such as a fee. One that fails, or needs more than its fuel, has written nothing.
 - **A small stack and a simple allocator pay.** The memory that a module begins with is written anew for each call, and an instance whose memory has grown is thrown away. `rust/batch-fixture` has 48 KiB for ordinary calls, and grows only for large ones.
+
+### Amounts
+
+What others add to without looking is an amount, and **its name says so**: a table of amounts and an amount in it are other keys than a row with the same text. So `balances` / `gold` can be both, side by side,
+and neither ever stands in the other's place. Whether something may be added there is known from the fact's own bytes, before anything is read.
+
+- **How to write one.** `amount("balances", "gold")` gives the path, in TypeScript from `@chronolog/canonical` and for a contract in Rust as in `rust/batch-fixture/src/words.rs`. `about` names the tables: `amounts: ["balances"]`.
+  Writing to one that isn't named ends the call. In bytes, a table's step has a 5 before it and an amount's a 4 (docs/STATE_TREE.md §1). From the table on every step is marked, so a table can hold tables, and below a plain
+  row there is never an amount.
+- **What may stand there** is a whole number from 0 to 2^256 - 1. Whatever else `add` or `set` gives ends the call, and so does an `add` that comes to more in a topic that the fact writes; `at_most(amount, most - n)`
+  asks first. In a topic that a fact only adds to, nobody can refuse it any more: the sum is exact there, however large, and the contract limits what it issues.
+- **`set` and `drop` of an amount need a `get` of it in the same call,** and none of its own `add`s since. The `get` sees all that was added before the fact's place, and if more turns up the fact is run again. What is added after
+  makes the amount anew, from nothing. So nobody drops more than they saw. `drop` of a table of amounts needs an empty one. `move` needs no look, since nothing gets lost by it.
+- **Reading.** `list` gives the keys with their marks, and `has` and `size` take any path. `get` gives one amount, never a whole table of them or a whole topic.
 
 ## In a log
 
@@ -177,8 +191,8 @@ most 512, with what is done to each.
   (docs/FINALITY.md, "Histories by topic"): a fact comes next in a topic only once it stands in those it writes in earlier turns. Put what belongs to its signers
   first and what others use too after that. Then a fact that can't go through keeps nobody else waiting.
 - **Facts that share no topic can run together or apart**, on one device or several. The states come out the same.
-- **What is only added** need not have its state at hand: the caller gives the topic as `unseen`, gets the amounts in `adds`, and `merge` puts them in later,
-  in any order. The state is the one that `run` gives. That can't fail: of two values that can't be summed one stays, always the same one, and the other is lost (see "Amounts" above).
+- **What is only added** need not have its state at hand: the caller gives the topic as `unseen`, gets what was added in `adds`, and `merge` puts them in later,
+  in any order. The state is the one that `run` gives. That can't fail: where an [amount](#amounts) belongs nothing else ever stands.
 - **A topic with nothing in it is as one that never was.** Its state is `null`, before its first row and after its last one went.
 - **A program sees only the topics that `bound` named,** and may do there only what it said. A word about any other fails, and the outcome is `program:work_limit`. If the caller
   gave too few, that is a fault of the caller (`topics`), and no outcome.
@@ -271,6 +285,9 @@ caller calls again with that.
   account until no new version can take it over. The number of steps left falls with each one and is at most 2^20.
 - **It can be done in advance.** The result depends on the topic, its name and the two configs, and on nothing else. As long as the topic's root is the
   same, so is the result. Whoever finds the result missing makes it then.
+- **No amount is lost.** A conversion can only `move` amounts: leave them, rename them, add up several into one. `set`, `add` and `drop` of an amount fail there. Every table of amounts that the old program names has to be among the
+  `amounts` of the new one or in the `moves` beside the module that it follows; otherwise it is refused with `amounts` before any topic is touched. After the last step of a topic the tables in `moves` have to be empty there, or it
+  is `program:failed`. A program that no longer wants a table still names it in `amounts`, and empties it by ordinary entries.
 - **All or none.** If the program refuses one topic, the program before it goes on for all.
 - **A log tries each change once**, at its place in the order, one after the other. A program that comes third follows the second, also on a device that hears
   of both at once: so the binding lists what was bound before (`earlier`). A refused program isn't tried again. If the topics would let it later, bind it again.
@@ -341,14 +358,14 @@ rows of one run only.
 
 | Before | Now |
 |---|---|
-| `tree.rs`: a store of nodes, loading and making them, their digests | Goes. `get`, `has`, `size`, `list`, `set`, `drop`, `add` |
+| `tree.rs`: a store of nodes, loading and making them, their digests | Goes. `get`, `has`, `size`, `list`, `set`, `drop`, `add`, `offer`, `move`, and `soon` for the rows whose keys the entry's bytes name |
 | The loop over a batch: `needs`, nodes that come, `done` with the new ones | Goes. One call is one fact: `run` with it, `judged` as the answer. It ends early by itself where something is missing |
 | `Tables::get`, `size_of` | `get` and `size` with the path `[table, key]`. `size` gives a row's bytes without reading them into memory |
-| `Writes { emptied, rows, adds }` | The core still answers with them. After it `drop([table])` for each that is emptied, then `set` or `drop` for the rows, then `add` for the adds |
-| `Add::Money(asset, u128)` | `add` with a whole number. The runner sums them, exactly, also past 128 bits. The row is a number then and no longer 16 bytes. Rows that others add to may never hold anything else, or a payment is lost ([The words](#the-words)) |
-| `Add::Row` | `add` with bytes, for a row that only one entry can make. If two make it, the greater bytes stay, so its key has to come from the entry's id |
+| `Writes { emptied, rows, adds }` | The core still answers with them. After it `drop([table])` for each table of rows that is emptied (of one with amounts, `list`, and `get` and `drop` for each), then `set` or `drop` for the rows, then `add` or `offer` for the adds |
+| `Add::Money(asset, u128)` | `add` at `amount(table, asset)`, with a whole number instead of 16 bytes. The runner sums them, exactly, also past 128 bits. The tables of balances go into `amounts` of `about`; what the core reads and writes there is a `get` and then a `set` of the amount ([Amounts](#amounts)) |
+| `Add::Row` | `offer`, for a row that only one entry can make. If two make it, the greater bytes stay, so its key has to come from the entry's id |
 | `size.rs`, `room` and `guard` in `bound` | Go. `fuel` alone counts, one unit for 10,000 instructions, words and message included, where the ledger's `GUARD` is 2,000 |
-| `waiting`: an add that failed | Gone. What is added to a topic that the fact doesn't write never fails, also where it is lost |
+| `waiting`: an add that failed | Gone. What is added to a topic that the fact doesn't write never fails and is never lost |
 | Memory that lasts for a batch | Gone. Nothing lasts from one fact to the next, so what is worked out once for a batch (a decoded config) is worked out for each fact |
 | `asks` with a number of its fact, `modules`; `verdict` as a message | `ask` with the program's bytes, and `verdict`, which answers at once |
 

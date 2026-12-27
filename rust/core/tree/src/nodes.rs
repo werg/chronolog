@@ -462,7 +462,7 @@ impl Nodes {
     /// Takes in what a witness doesn't have, for whoever opens one: the keys of maps and the pieces of long values, all from one value that has them. What is
     /// told wrong stays without effect, since each is found by its digest.
     pub fn told(&mut self, value: &[u8]) -> Result<()> {
-        cbor::whole(value, 64)?;
+        cbor::given(value, 64)?;
         self.note(value, 0).map(|_| ())
     }
 
@@ -475,8 +475,7 @@ impl Nodes {
                 to = self.note(value, to)?;
             },
             5 => for _ in 0..n {
-                let end = cbor::end(value, to)?;
-                let step = cbor::key_step(&value[to..end])?;
+                let (end, step) = cbor::any_key(value, to)?;
                 self.steps.entry(layout::place(&step)).or_insert_with(|| step.into());
                 to = self.note(value, end)?;
             },
@@ -933,7 +932,8 @@ impl Writer<'_> {
     fn is_there(&self, digest: &Digest, was: Was) -> bool {
         match was {
             Was::Any => true,
-            Was::Here { node, .. } => self.names(&node, digest) || self.new.contains_key(digest),
+            // What stood here had a node of its own, and it is the same one
+            Was::Here { node, .. } => node == *digest || self.names(&node, digest) || self.new.contains_key(digest),
         }
     }
     fn names(&self, node: &Digest, link: &Digest) -> bool {

@@ -68,7 +68,7 @@ const cborOfShownValue = (v: unknown): CborValue => {
   }
   return null
 }
-const stepOfPath = (step: Step): CborValue => typeof step === 'number' ? BigInt(step) : step
+const stepOfPath = (step: Step): CborValue => Array.isArray(step) ? [BigInt(step[0] as number), stepOfPath(step[1] as Step)] : typeof step === 'number' ? BigInt(step) : step as CborValue
 const shownOf = (shown: readonly Given[] | undefined): CborValue | undefined => shown === undefined || shown.length === 0 ? undefined : shown.map(s => record({
   of: typeof s.of === 'string' ? s.of : s.of === null ? null : [s.of[0], s.of[1]],
   root: s.root,
@@ -259,6 +259,8 @@ function boundOf(r: Reader): BatchBound {
   if (signers.some((id, i) => i > 0 && compareBytes(signers[i - 1]!, id) >= 0)) throw new BatchMessageError(`${r.what}.signers are not in order`)
   return { fuel: most('fuel'), uses, signers, ...(r.has('entry') ? { entry: r.map('entry', entryOf) } : {}) }
 }
+/** Tables of amounts that a program can have. */
+const MAX_TABLES = 1_000
 const nextOf = (r: Reader): BatchPlaceToGoOn => ({ at: r.bytes('at', MAX_ADOPT_PLACE_BYTES), left: r.whole('left', MAX_ADOPT_STEPS) })
 
 function word(value: CborValue, what: string): string {
@@ -275,8 +277,12 @@ function body(r: Reader): BatchAnswer {
         const module = a.hex('module')
         const how = a.text('how')
         if (how !== 'same' && how !== 'converts') throw new BatchMessageError(`${a.what}.how`)
-        return { module, how } as const
+        const moves = a.list('moves', word, { max: MAX_TABLES, optional: true })
+        // With the states as they are nothing is moved
+        if (how === 'same' && moves.length > 0) throw new BatchMessageError(`${a.what}.moves`)
+        return { module, how, moves } as const
       }, { max: 1_000 }),
+      amounts: r.list('amounts', word, { max: MAX_TABLES, optional: true }),
       approves: r.has('approves') && r.only('approves', true),
     } }
     case 'bound': return { kind, bound: boundOf(r) }

@@ -1,6 +1,6 @@
 /** What `bench/batch-program.mjs` measures, in Node and in browsers. The program is the one of the tests (rust/batch-fixture): a payment reads and writes two rows. */
 import { batchCounters, resetBatchCounters, type BatchAdopted, type BatchFact, type BatchProgram } from '../packages/materializer/src/batch-program.js'
-import { begin, calls, facts, get, give, key, load, onto, over, pay, people, PUBLIC, random, run, settle, spin, topicOf, walk, type Options, type Store, type World } from '../packages/materializer/src/batch-program.test-support.js'
+import { begin, calls, facts, get, give, key, load, onto, over, pay, people, PUBLIC, random, rows as plainRows, run, settle, spin, topicOf, walk, type Options, type Store, type World } from '../packages/materializer/src/batch-program.test-support.js'
 
 const MiB = 1024 * 1024
 const round = (n: number, digits = 3): number => Number(n.toPrecision(digits))
@@ -94,9 +94,10 @@ export async function entries(wasm: Uint8Array, rounds: number, sizes: readonly 
       measure('payments by 16, each time a fresh instance', 320, 16, true, payment)
       measure('10,000 payments to one person, whose state is not there', 10_000, 10_000, false, () => give(one(), 'p0', 1), { unseen: world.size > 1 })
       measure('reading one row, 10,000 at once', 10_000, 10_000, false, () => get(key('p1')))
+      const plain = begin(program, plainRows(size), setting)
       resetBatchCounters()
       inside.ms = 0
-      const [ms, nodes] = convert(program, world, store, setting)
+      const [ms, nodes] = convert(program, plain.world, plain.store, setting)
       report('taking over from another program, for each row', size, ms, ms - inside.ms, nodes)
     }
   }

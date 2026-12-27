@@ -49,7 +49,7 @@ async function takeOver(engine: DomainFoldEngine, step: BindRegister, next: Batc
     return null
   }
   if (held.hash === next.hash) return null
-  const how = await next.follows(held.binding)
+  const how = await next.follows(held)
   if (typeof how !== 'string') return how.refused
   const changed: (readonly [string, TopicTree])[] = []
   for (const [topic, tree] of trees) {

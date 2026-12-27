@@ -6,7 +6,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { HostFaultError, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync, verifyMLDSA65Sync, clearMLDSA65Memo } from '@chronolog/protocol'
 import { atTheEndOfTheStack } from '../../canonical/src/stack-end.test-support.js'
 import {
-  bad, begin, chase, del, facts, get, inCuts, key, load, pay, people, PUBLIC, random, recorded, run, set, signed, type Store, type World, topicOf, over, read, give,
+  bad, begin, chase, del, facts, get, inCuts, key, load, pay, people, PUBLIC, random, recorded, rows, run, set, signed, type Store, type World, topicOf, over, read, give,
 } from './batch-program.test-support.js'
 import { BatchProgramError, type BatchProgram, type BatchAdopted } from './batch-program.js'
 
@@ -64,12 +64,13 @@ export async function probeOutcomes(wasm: Uint8Array): Promise<Record<string, st
   const gifts = facts(mixture(200, 300, 7).map((p, i) => i % 3 === 0 ? give(`p${i}`, 'p7', i) : p))
   out['topics'] = digest(recorded(inCuts(program, many.store.copy(), many.world, gifts, [], over(16))))
   out['topics cut'] = digest(recorded(inCuts(program, many.store.copy(), many.world, gifts, [3, 60], { ...over(16), fresh: true })))
+  const old = begin(program, rows(300))
   for (const [name, byte] of [['adopt', '22'], ['adopt trap', '44'], ['adopt spin', '45'], ['adopt memory', '47']] as const) {
     let so: BatchAdopted | undefined
     do {
-      const next = program.adopt(PUBLIC, { module: byte.repeat(32), config: key('old') }, topicOf(PUBLIC, world, 't0'), store, so)
+      const next = program.adopt(PUBLIC, { module: byte.repeat(32), config: key('old') }, topicOf(PUBLIC, old.world, 't0'), old.store, so)
       if ('refused' in next) { out[name] = next.refused; break }
-      store.keep(next.nodes, [next.state!.top.hash])
+      old.store.keep(next.nodes, [next.state!.top.hash])
       out[name] = bytesToHex(next.state!.root).slice(0, 16)
       so = next
     } while (so.next !== undefined)

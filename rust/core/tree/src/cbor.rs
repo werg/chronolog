@@ -52,6 +52,11 @@ pub fn plain(item: &[u8]) -> bool {
     end(item, 0) == Ok(item.len()) && !text()
 }
 
+/// Whether `item` is a whole number that isn't below zero.
+pub fn amount(item: &[u8]) -> bool {
+    matches!(head(item, 0), Ok((0, ..) | (6, 2, _))) && plain(item)
+}
+
 /// Whether `f` is written as a double: finite, and nothing JavaScript calls a safe integer, which is a whole number here.
 fn number(f: f64) -> bool {
     f.is_finite() && !(f.abs() <= 9_007_199_254_740_991.0 && f == (f as i64) as f64)
@@ -69,11 +74,35 @@ pub fn key_step(item: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
+/// Before the key of an amount and of a map of amounts, in what the tree gives out. Nobody can write a value with such keys: amounts are written one by one.
+pub const AMOUNT_TAG: u8 = 0xc8;
+pub const AMOUNTS_TAG: u8 = 0xc9;
+/// The end of the map's key at `at`, of an amount too, and the step that it is.
+pub fn any_key(b: &[u8], at: usize) -> Result<(usize, Vec<u8>)> {
+    let kind = match b.get(at) {
+        Some(&AMOUNT_TAG) => crate::layout::AMOUNT,
+        Some(&AMOUNTS_TAG) => crate::layout::AMOUNTS,
+        _ => {
+            let to = end(b, at)?;
+            return Ok((to, key_step(&b[at..to])?));
+        }
+    };
+    let to = end(b, at + 1)?;
+    Ok((to, [&[kind], &key_step(&b[at + 1..to])?[..]].concat()))
+}
+
 /// Whether `b` is one value, plain or with others inside, and nothing more, in the one form there is; `below` is how many steps may go into it.
 pub fn whole(b: &[u8], below: usize) -> Result<()> {
-    if item(b, 0, below)? == b.len() { Ok(()) } else { Err(Error::Value("something follows its end")) }
+    alone(b, below, false)
 }
-fn item(b: &[u8], at: usize, below: usize) -> Result<usize> {
+/// The same for what the tree gave out, which may have keys of amounts.
+pub fn given(b: &[u8], below: usize) -> Result<()> {
+    alone(b, below, true)
+}
+fn alone(b: &[u8], below: usize, amounts: bool) -> Result<()> {
+    if item(b, 0, below, amounts)? == b.len() { Ok(()) } else { Err(Error::Value("something follows its end")) }
+}
+fn item(b: &[u8], at: usize, below: usize, amounts: bool) -> Result<usize> {
     let (major, n, size) = head(b, at)?;
     let mut to = at + size;
     if !matches!(major, 4 | 5) {
@@ -87,15 +116,17 @@ fn item(b: &[u8], at: usize, below: usize) -> Result<usize> {
     for _ in 0..n {
         if major == 5 {
             let from = to;
-            to = end(b, from)?;
+            to = if amounts { any_key(b, from)?.0 } else { end(b, from)? };
             let key = &b[from..to];
             if (last.len(), last) >= (key.len(), key) {
                 return Err(Error::Value("the keys of a map are not in order"));
             }
-            key_step(key)?;
+            if !amounts {
+                key_step(key)?;
+            }
             last = key;
         }
-        to = item(b, to, below - 1)?;
+        to = item(b, to, below - 1, amounts)?;
     }
     Ok(to)
 }

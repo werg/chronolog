@@ -1,7 +1,7 @@
 // docs/BATCH_PROGRAMS.md: a session with a batch program. Whatever reached a device, in whatever order and in however many folds, its live and its final state are
 // those of a device that folds what it holds from the start; and a part of the state that can't be read is never an outcome.
 import { readFileSync } from 'node:fs'
-import { bytesToHex, encodeCanonicalCbor, hexToBytes, KEY_SCHEME, utf8 } from '@chronolog/canonical'
+import { amount as whereAmount, bytesToHex, encodeCanonicalCbor, hexToBytes, KEY_SCHEME, type Path, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { judgeMessage } from '../../materializer/src/batch-messages.js'
 import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set, signed } from '../../materializer/src/batch-program.test-support.js'
@@ -50,12 +50,16 @@ class Shelf extends MemoryBytesStore {
   asked = 0
   /** Which ones, each once. */
   readonly seen = new Set<string>()
+  /** How often one had to wait for some, asked for side by side. */
+  rounds = 0
+  #round = false
   lose = -1
   found = true
   #lost = ''
   override async get(key: string): Promise<Uint8Array | null> {
     if (key.startsWith('state-parts/')) {
       this.seen.add(key)
+      if (!this.#round) { this.#round = true; this.rounds++; queueMicrotask(() => { this.#round = false }) }
       if (this.asked++ === this.lose) { this.#lost = key; return null }
     }
     if (key === this.#lost && !this.found) return null
@@ -279,6 +283,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
       const opening = store.asked
       store.asked = 0
       store.seen.clear()
+      store.rounds = 0
       store.lose = lose
       return { s, store, opening }
     }
@@ -286,13 +291,17 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     clock.t = at + 1
     const whole = await states(-1)
     const first = await send(whole.s, input, at)
-    const { asked, seen: { size: parts } } = whole.store, one = stateRootOf(whole.s.getEngine(DOMAIN))
+    const { asked, rounds, seen: { size: parts } } = whole.store, one = stateRootOf(whole.s.getEngine(DOMAIN))
     const second = await send(whole.s, put('n', 'x'), at + 1), two = stateRootOf(whole.s.getEngine(DOMAIN))
-    // 3,000 rows lie in some hundred parts
-    for (const n of [whole.opening, asked]) {
-      expect(n, `${whole.opening} to open, ${asked} for the payment, ${parts} of them different`).toBeGreaterThan(0)
-      expect(n, `${whole.opening} to open, ${asked} for the payment, ${parts} of them different`).toBeLessThan(12)
-    }
+    const told = `${whole.opening} to open, ${asked} for the payment in ${rounds} rounds, ${parts} of them different`
+    expect(whole.opening, told).toBeGreaterThan(0)
+    expect(whole.opening, told).toBeLessThanOrEqual(4)
+    // The tops of the two topics, and below them the part with each of the four rows: two balances, the receipt and the mark
+    expect(asked, told).toBeGreaterThan(0)
+    expect(asked, told).toBeLessThanOrEqual(6)
+    expect(parts, told).toBe(asked)
+    // One trip over the network for each level, however many rows
+    expect(rounds, told).toBeLessThanOrEqual(2)
     expect(await balance(whole.s, 'p200')).toBe(1_009)
     for (let lose = 0; lose < asked; lose++) for (const once of [true, false]) {
       const { s, store } = await states(lose)
@@ -426,7 +435,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     expect(check(one.topicsRoot, ['t9', 'x'], none.witness)).toEqual({ found: false })
     expect([none.root, none.cut]).toEqual([one.topicsRoot, one.cut])
     // So has every topic of the program, down to its rows
-    const paid = [(await a.boundOf('t0', get(utf8('p1'))))!.topics[0]!.name, utf8('p1')], row = await a.prove(DOMAIN, paid, one.state, { neighbours: sealed })
+    const paid: Path = [(await a.boundOf('t0', get(utf8('p1'))))!.topics[0]!.name, ...whereAmount('money', utf8('p1'))], row = await a.prove(DOMAIN, paid, one.state, { neighbours: sealed })
     expect(check(one.topicsRoot, paid, row.witness)).toMatchObject({ found: 'value', value: 970 })
     if (sealed) await expect(a.prove(DOMAIN, ['t0', 'x'], one.state)).rejects.toThrow('STATE_TREE_NEIGHBOUR')
     expect(check(one.topicsRoot, ['t0', 'x'], (await a.prove(DOMAIN, ['t0', 'x'], one.state, { neighbours: sealed })).witness)).toEqual({ found: false })
@@ -635,8 +644,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     expect(new Set(roots).size).toBe(3)
     await expect(a.changes('t0', 'fixture/rows/1', before, a.captureSnapshot(), () => undefined)).rejects.toThrow('BATCH_CHANGES_OTHER_PROGRAM')
     clock.t += 10
-    // Its rows are bytes after a conversion, so nothing can be added to them unseen
-    await send(a, pay('p1', 'p3', 5))
+    await send(a, give('p1', 'p3', 5))
     expect([await balance(a, 'p1'), await balance(a, 'p3')]).toEqual([965, 1_005])
     const cold = await coldCopy(a, open)
     expect(stateRootOf(cold.getEngine(DOMAIN))).toBe(stateRootOf(a.getEngine(DOMAIN)))
@@ -684,7 +692,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     await same()
     // Topics that had nothing in them when it took over
     for (let i = 0; i < 20; i++) await write(set(utf8(`new${i}`), amount(i)))
-    await write(pay('p1', 'p3', 5))
+    await write(give('p1', 'p3', 5))
     expect([await has(a, 'p1'), await has(a, 'p3'), await has(a, 'new7')]).toEqual([965, 1_005, 7])
     expect((await a.batchTopics('row/*')).length).toBeGreaterThanOrEqual(topics.length)
     await same()
@@ -752,7 +760,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
     // The next program converts the topics, and writes them with the new key
     expect(await a.rebindTopic(program(await nextVersion(module)))).toMatchObject({ ok: true })
     clock.t += 10
-    const root = stateRootOf(a.getEngine(DOMAIN)), { factId } = await send(a, pay('p1', 'p3', 5)), cold = open(createLogIdentity())
+    const root = stateRootOf(a.getEngine(DOMAIN)), { factId } = await send(a, give('p1', 'p3', 5)), cold = open(createLogIdentity())
     await giveTo(cold, AUTHORITY, a.heldEntries(AUTHORITY)!)
     const [first] = a.heldEntries(DOMAIN)!
     await hand([first!], cold, 1)

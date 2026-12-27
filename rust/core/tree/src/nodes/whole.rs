@@ -1,5 +1,5 @@
 //! All that stands at a place, as one value, for whoever works with it as a value: a page's reducer gets a topic's state this way.
-use super::{Body, Digest, Error, Id, Kind, Nodes, Result, Store, Vec, NONE};
+use super::{cbor, layout, Body, Digest, Error, Id, Kind, Nodes, Result, Store, Vec, NONE};
 
 /// Deeper than a path leads nobody looks.
 const MAX_DEPTH: usize = 256;
@@ -23,7 +23,7 @@ fn head(out: &mut Vec<u8>, major: u8, n: u64) {
         _ => { out.push(major | 27); out.extend(n.to_be_bytes()) }
     }
 }
-/// A step of a path as the key of a map in CBOR: the way back from `cbor::key_step`.
+/// A step of a path as the key of a map in CBOR: the way back from `cbor::any_key`.
 fn key(step: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(step.len() + 8);
     match step.split_first() {
@@ -34,6 +34,10 @@ fn key(step: &[u8]) -> Result<Vec<u8>> {
         Some((3, rest)) => {
             let n = i64::from_le_bytes(rest.try_into().map_err(|_| Error::Edit("a step that is none"))?);
             if n < 0 { head(&mut out, 1, !n as u64) } else { head(&mut out, 0, n as u64) }
+        }
+        Some((&kind @ (layout::AMOUNT | layout::AMOUNTS), inner)) if matches!(inner.first(), Some(1..=3)) => {
+            out.push(if kind == layout::AMOUNT { cbor::AMOUNT_TAG } else { cbor::AMOUNTS_TAG });
+            out.extend(key(inner)?);
         }
         _ => return Err(Error::Edit("a step that is none")),
     }

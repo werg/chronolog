@@ -343,7 +343,14 @@ export interface BatchAbout {
   /** What `query` and `changes` can be asked by, with version (`ledger/read/1`). */
   readonly interfaces: readonly string[]
   /** The modules (content hashes) it can follow: with their state as it is, or after `adopt`. One that is not here it cannot follow. */
-  readonly adopts: readonly { readonly module: string; readonly how: 'same' | 'converts' }[]
+  readonly adopts: readonly {
+    readonly module: string
+    readonly how: 'same' | 'converts'
+    /** Tables of amounts of that program which this one doesn't have. In each topic the conversion moves all that is in them elsewhere. */
+    readonly moves: readonly string[]
+  }[]
+  /** The names of its tables of amounts. It can write in no other, so a program that follows it knows what it has to carry over. */
+  readonly amounts: readonly string[]
   /**
    * Its commands count only in an entry whose part `approved` says that its author was asked about exactly them. The host sees to
    * that, at the entry's place, before the program runs. The module writes the field only as `true`.
@@ -412,8 +419,11 @@ export interface BatchProgram {
    * what `take` was given so far is incomplete and has to be dropped.
    */
   changes(context: BatchContext, from: BatchState | null, topic: BatchTopic, name: string, host: BatchHost, take: (part: BatchChanges) => void): void
-  /** Whether it can go on from `before` with the config of `context`: with the states as they are, or once `adopt` has converted each. */
-  follows(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore): 'same' | 'converts' | BatchRefused
+  /**
+   * Whether it can go on from `before` with the config of `context`: with the states as they are, or once `adopt` has converted each.
+   * `amounts`: the tables of amounts that `before` has (`BatchAbout`). One that this program neither has nor moves is refused, so that no update loses a balance.
+   */
+  follows(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore, amounts: readonly string[]): 'same' | 'converts' | BatchRefused
   /**
    * One step of converting a topic of `before`; `so` is what the step before this one gave. The program cuts a large topic into steps, so that
    * no topic is too large: a step may take 2^32 instructions, however many there are. What it makes of a topic

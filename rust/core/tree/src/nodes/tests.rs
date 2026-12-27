@@ -413,6 +413,33 @@ fn a_key_that_is_not_there_is_no_verdict() {
     assert!(matches!(one.nodes.load(&mut one.store, &root, &shelf.nodes[&top].0), Err(Error::Witness(_))));
 }
 
+/// Whoever has only the way to a row can change it, and what they write is that way: nothing beside it is loaded or written again.
+#[test]
+fn a_change_loads_and_writes_only_the_way() {
+    let mut shelf = Shelf::default();
+    let (root, top, model) = some(&mut shelf, &[], 3000);
+    let all = shelf.below(top).len();
+    let k = model.maps[0].iter().find(|(_, row)| row.len() < 200).unwrap().0;
+    let change = [(vec![layout::text("accounts"), k.clone()], Some(Item::Value(bytes(&[7; 20]))))];
+    let mut warm = None;
+    for whole in [false, true] {
+        let mut one = Instance { nodes: Nodes::public(), ..Instance::new(&[], CUT) };
+        let tree = one.open(&shelf, &root, top);
+        if whole {
+            load_all(&shelf, &mut one);
+        }
+        let before = one.loaded;
+        let next = one.with(&shelf, |store, nodes| nodes.edit(store, tree, &edits(&change))).unwrap();
+        let way = one.loaded - before;
+        let made = one.with(&shelf, |store, nodes| nodes.write_after(store, next, Some(tree))).unwrap();
+        assert_eq!(one.loaded - before, way, "to write it loads more than to change it");
+        assert!(way <= 4 && made.len() <= 4 && all > 20, "{way} loaded and {} written of {all}", made.len());
+        // Warm and cold alike
+        let made: Vec<_> = made.into_iter().map(|node| (node.digest, node.bytes)).collect();
+        assert_eq!(*warm.get_or_insert_with(|| made.clone()), made);
+    }
+}
+
 #[test]
 fn a_look_loads_only_the_way() {
     let mut shelf = Shelf::default();

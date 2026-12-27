@@ -14,8 +14,8 @@ import {
   type BatchAdopted, type BatchFact, type BatchProgram, type BatchRefused, type BatchRow, type BatchRun, type BatchState, type BatchStep,
 } from './batch-program.js'
 import {
-  added, amount, asking, bad, begin, cap, chase, del, empty, fact, declaring, facts, genesis, get, give, id, inCuts, judged, keep, key, LIMITS, load, many, MODULE, NOW, onto, over, own, partName, pay, people, privately, PUBLIC, put,
-  random, read, recorded, rootsOf, run, seal, set, settle, signed, spin, Store, taken, topicOf, topsOf, unnamed, until, type Setting, type World,
+  added, amount, asking, bad, begin, cap, chase, del, empty, fact, declaring, facts, genesis, get, give, id, inCuts, judged, keep, key, LIMITS, load, many, MODULE, NOW, offer, onto, over, own, partName, pay, people, privately, PUBLIC, put,
+  random, read, recorded, rootsOf, rows, run, seal, set, settle, signed, spin, Store, taken, topicOf, topsOf, unnamed, until, withTables, type Setting, type World,
 } from './batch-program.test-support.js'
 import { TopicMemory } from './batch-state.js'
 import { atTheEndOfTheStack } from '../../canonical/src/stack-end.test-support.js'
@@ -68,7 +68,7 @@ describe('a program', () => {
   it('says what it is', () => {
     expect(program.about).toEqual({
       interfaces: ['fixture/read/1', 'fixture/rows/1'], approves: false,
-      adopts: [{ module: '11'.repeat(32), how: 'same' }, { module: '22'.repeat(32), how: 'converts' }],
+      adopts: [{ module: '11'.repeat(32), how: 'same', moves: [] }, { module: '22'.repeat(32), how: 'converts', moves: [] }], amounts: ['money'],
     })
   })
 
@@ -329,26 +329,78 @@ describe('an amount that has to fit', () => {
     expect(whole.outcomes[4]!.answer).toEqual(amount(10))
     expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
   })
-  it('is refused where something else than a number stands, in a topic that the fact writes', () => {
-    const { store, world } = begin(program, people(3))
-    const all = facts([set(key('till'), key('text')), give('p1', 'till', 3), get(key('till')), get(key('p1')), del(key('till')), give('p1', 'till', 3), get(key('till')), get(key('p1'))])
-    const whole = run(program, world, all, store)
-    expect(whole.outcomes.map(o => o.code)).toEqual(all.map((_, i) => i === 1 ? WORK_LIMIT : 'accepted'))
-    // The sender keeps what nobody could get
-    expect([2, 3, 6, 7].map(i => whole.outcomes[i]!.answer)).toEqual([key('text'), amount(1_000), amount(3), amount(997)])
-    expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
-    // Nothing of the refused one stays: the state is as without it
-    const before = settle(program, world, all.slice(0, 1), store).world
-    expect(rootsOf(settle(program, before, all.slice(1, 2), store).world)).toEqual(rootsOf(before))
+})
+
+describe('an amount and a row', () => {
+  const setting = over(8)
+  const cold = (world: World, all: readonly BatchFact[], store: Store, options: Setting = PUBLIC) => recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...options, fresh: true }))
+
+  it('of the same name are two, and neither can stand in the place of the other: in both orders, across topics', () => {
+    const { store, world } = begin(program, people(200), setting)
+    const text = fact(1, set(key('note'), key('text'))), topic = program.bound(setting, [text])[0]!.uses[0]!.name
+    // Somebody who has nothing in the topic of the note
+    const payer = peopleOf(topic === 't1' ? 't2' : 't1', setting, 1)[0]!, paid = [fact(2, give(payer, 'note', 3)), fact(3, give(payer, 'note', 4))]
+    const only = settle(program, world, paid, store, setting)
+    const orders = [[text, ...paid], [...paid, text], [paid[0]!, text, paid[1]!]].map(all => {
+      const whole = settle(program, world, all, store, setting)
+      expect(whole.outcomes.map(o => o.code)).toEqual(all.map(() => 'accepted'))
+      expect(cold(world, all, store, setting)).toEqual(recorded(whole))
+      return whole
+    })
+    expect(new Set(orders.map(o => rootsOf(o.world))).size).toBe(1)
+    expect(read(program, orders[0]!.world, 'note', store, setting)).toEqual(amount(7))
+    // The text is there besides
+    expect(rootsOf(orders[0]!.world)).not.toBe(rootsOf(only.world))
+    // Nor does it matter when it is put in, by a device that didn't look at that topic
+    const apart = run(program, world, paid, store, { ...setting, unseen: true })
+    const later = settle(program, world, [text], store, setting).world, adds = apart.adds.flat().map(a => a.add)
+    for (const some of [adds, adds.toReversed()]) {
+      program.forget()
+      expect(program.merge(setting, topicOf(setting, later, topic), some, store).state!.root).toEqual(orders[0]!.world.get(topic)!.root)
+    }
   })
-  // A known gap: the sender has paid and nobody got it. A refusal here would hang on what is written in a topic where the fact has no place (docs/BATCH_PROGRAMS.md, "The words")
-  it('is lost where something else stands in a topic that the fact only adds to, on every device alike', () => {
-    const setting = over(8), { store, world } = begin(program, people(200), setting)
-    const start = settle(program, world, facts([set(key('note'), key('text'))]), store, setting).world
-    const all = facts([give('p1', 'note', 3), give('p1', 'note', 4), pay('p3', 'p4', 1)], 5), whole = run(program, start, all, store, setting)
+
+  it('are told apart by their names: whatever takes one for the other is refused, whatever stands there', () => {
+    const { store, world } = begin(program, people(20))
+    const kinds = ['plain', 'text', 'negative', 'offered', 'undeclared', 'unread', 'dropped', 'since', 'table', 'tableset', 'tableget', 'topicget', 'alone', 'beyond', 'within']
+    const after = settle(program, world, facts([set(key('x'), key('text')), set(key('row'), key('text'))]), store).world
+    for (const start of [world, after]) for (const what of kinds) {
+      const all = facts([bad('late', what, 0, 'row'), get(key('p1'))]), whole = run(program, start, all, store, { ...PUBLIC, trace: 'evidence' })
+      expect([what, whole.outcomes.map(o => o.code), rootsOf(whole.world)]).toEqual([what, [WORK_LIMIT, 'accepted'], rootsOf(start)])
+      expect(whole.outcomes[1]!.answer).toEqual(amount(1_000))
+      expect(cold(start, all, store)).toEqual(recorded(whole))
+      const root = start.get('t0')!.root, evidence = whole.traces![0]!.witness ?? encodeCanonicalCbor([])
+      expect(program.judge(PUBLIC, { fact: all[0]!, topics: [{ name: 't0', root }], evidence }, store)).toEqual({ says: 'outcome', ...whole.outcomes[0]!, roots: [root] })
+    }
+  })
+
+  it('an amount goes only with a look at all that was added before, and what is added after makes it anew', () => {
+    const { store, world } = begin(program, people(5))
+    const all = facts([give('p1', 'till', 3), del(key('till')), give('p1', 'till', 4), get(key('till')), set(key('till'), amount(9)), give('p1', 'till', 1), get(key('till')), get(key('p1'))])
+    const whole = run(program, world, all, store)
     expect(whole.outcomes.map(o => o.code)).toEqual(all.map(() => 'accepted'))
-    expect(read(program, settle(program, start, all, store, setting).world, 'note', store, setting)).toEqual(key('text'))
-    expect(recorded(inCuts(program, store.copy(), start, all, [1, 1], { ...setting, fresh: true }))).toEqual(recorded(whole))
+    expect([3, 6, 7].map(i => whole.outcomes[i]!.answer)).toEqual([amount(4), amount(10), amount(992)])
+    expect(cold(world, all, store)).toEqual(recorded(whole))
+  })
+
+  it('has no largest amount in a topic that is only added to, and is exact there', () => {
+    const { store, world } = begin(program, people(3)), largest = (1n << 256n) - 1n
+    const made = program.merge(PUBLIC, T0(world), [added('till', largest), added('till', largest)], store)
+    store.keep(made.nodes, [made.state!.top.hash])
+    const after: World = new Map([['t0', made.state!]])
+    expect(read(program, after, 'till', store)).toEqual(encodeCanonicalCbor(2n * largest))
+    expect(run(program, after, facts([cap('till', largest, 1), cap('till', largest, 0, true), give('p1', 'till', 1), del(key('till'))]), store).outcomes.map(o => o.code)).toEqual(['full', 'full', WORK_LIMIT, 'accepted'])
+  })
+
+  it('rows that are offered come to the same in any order, beside an amount of that name', () => {
+    const { store, world } = begin(program, people(200), setting)
+    const all = [offer('till', 'a'), offer('till', 'c'), offer('till', 'b')].map((payload, i) => fact(i, payload)), paid = settle(program, world, [fact(9, give('p1', 'till', 5))], store, setting).world
+    const ends = [all, all.toReversed()].map(facts => settle(program, paid, facts, store, setting).world)
+    expect(rootsOf(ends[0]!)).toBe(rootsOf(ends[1]!))
+    expect(rootsOf(ends[0]!)).toBe(rootsOf(settle(program, paid, [fact(1, offer('till', 'c'))], store, setting).world))
+    expect(read(program, ends[0]!, 'till', store, setting)).toEqual(amount(5))
+    const adds = run(program, paid, all, store, { ...setting, unseen: true }), topic = adds.names[0]!
+    expect(program.merge(setting, topicOf(setting, paid, topic), adds.adds.flat().map(a => a.add).toReversed(), store).state!.root).toEqual(ends[0]!.get(topic)!.root)
   })
 })
 
@@ -395,12 +447,12 @@ const OLD = { module: '22'.repeat(32), config: key('old') }
 describe('following another program', () => {
   const from = (byte: string): typeof OLD => ({ ...OLD, module: byte.repeat(32) })
   /** Every step of one topic. */
-  function convert(world: World, store: Store, options: { readonly fresh?: boolean; readonly before?: typeof OLD; readonly setting?: Setting; readonly name?: string } = {}): (BatchAdopted | BatchRefused)[] {
-    const { fresh, before = OLD, setting = PUBLIC, name = 't0' } = options
+  function convert(world: World, store: Store, options: { readonly fresh?: boolean; readonly before?: typeof OLD; readonly setting?: Setting; readonly name?: string; readonly by?: BatchProgram } = {}): (BatchAdopted | BatchRefused)[] {
+    const { fresh, before = OLD, setting = PUBLIC, name = 't0', by = program } = options
     const steps: (BatchAdopted | BatchRefused)[] = []
     for (let so: BatchAdopted | undefined; ;) {
-      if (fresh === true) program.forget()
-      const next = program.adopt(setting, before, topicOf(setting, world, name), store, so)
+      if (fresh === true) by.forget()
+      const next = by.adopt(setting, before, topicOf(setting, world, name), store, so)
       steps.push(next)
       if ('refused' in next) return steps
       store.keep(next.nodes, next.state === null ? [] : [next.state.top.hash])
@@ -411,11 +463,59 @@ describe('following another program', () => {
   const last = (steps: readonly (BatchAdopted | BatchRefused)[]): BatchState => taken(steps.at(-1)!).state!
 
   it('says how, and whether it takes the config', () => {
-    expect(program.follows(PUBLIC, from('11'))).toBe('same')
-    expect(program.follows(PUBLIC, OLD)).toBe('converts')
-    expect(program.follows(PUBLIC, from('33'))).toEqual({ refused: 'module' })
-    expect(program.follows(PUBLIC, { module: MODULE, config: key('before') })).toBe('same')
-    for (const module of ['11', '22']) expect(program.follows({ ...PUBLIC, config: key('?') }, from(module))).toEqual({ refused: PROGRAM_FAILED })
+    const tables = ['money']
+    expect(program.follows(PUBLIC, from('11'), tables)).toBe('same')
+    expect(program.follows(PUBLIC, OLD, tables)).toBe('converts')
+    expect(program.follows(PUBLIC, from('33'), tables)).toEqual({ refused: 'module' })
+    expect(program.follows(PUBLIC, { module: MODULE, config: key('before') }, tables)).toBe('same')
+    for (const module of ['11', '22']) expect(program.follows({ ...PUBLIC, config: key('?') }, from(module), tables)).toEqual({ refused: PROGRAM_FAILED })
+  })
+
+  describe('with amounts', () => {
+    const paid = (...more: (readonly [string, number])[]): Uint8Array => genesis([...Array.from({ length: 150 }, (_, i) => [key(`p${i}`), amount(1_000)] as const), ...Array.from({ length: 70 }, (_, i) => [key(`n${i}`), key('row')] as const), ...more.map(([name, n]) => [key(name), amount(n)] as const)])
+
+    it('is refused if it has a table less and does not say that it moves it', async () => {
+      const [forgets, moves] = await Promise.all([load(withTables(WASM, 'funds'), {}, 'c2'.repeat(32)), load(withTables(WASM, 'funds', 'money'), {}, 'c3'.repeat(32))])
+      for (const module of ['11', '22']) expect(forgets.follows(PUBLIC, from(module), ['money'])).toEqual({ refused: 'amounts' })
+      expect(moves.follows(PUBLIC, OLD, ['money'])).toBe('converts')
+      // As its states are it moves nothing
+      expect(moves.follows(PUBLIC, from('11'), ['money'])).toEqual({ refused: 'amounts' })
+      expect(moves.follows(PUBLIC, OLD, ['money', 'fees'])).toEqual({ refused: 'amounts' })
+      expect(program.follows(PUBLIC, OLD, [])).toBe('converts')
+    })
+
+    it('keeps them, renames their table and adds up several, and nothing is lost', async () => {
+      const { store, world } = begin(program, paid(['+p1', 7], ['+new', 5])), moves = await load(withTables(WASM, 'funds', 'money'), {}, 'c3'.repeat(32))
+      const kept: World = new Map([['t0', last(convert(world, store))]])
+      expect(['p1', '+p1', '+new', 'new'].map(name => read(program, kept, name, store))).toEqual([amount(1_000), amount(7), amount(5), new Uint8Array(0)])
+      const steps = convert(world, store, { by: moves }), moved: World = new Map([['t0', last(steps)]])
+      expect(steps.length).toBeGreaterThan(3)
+      expect(['p1', 'p2', '+p1', '+new', 'new'].map(name => read(moves, moved, name, store))).toEqual([amount(1_007), amount(1_000), new Uint8Array(0), new Uint8Array(0), amount(5)])
+      // Nobody finds anything in the old table, which is gone
+      expect(read(program, moved, 'p1', store)).toEqual(new Uint8Array(0))
+      expect(rootsOf(new Map([['t0', last(convert(world, store.copy(), { by: moves, fresh: true }))]]))).toBe(rootsOf(moved))
+      // A judge sees that each step ended so
+      const root = one(world).root, T = T0(world)
+      for (let so: BatchAdopted | undefined; ;) {
+        const next = taken(moves.adopt(PUBLIC, OLD, T, store, so, 'evidence'))
+        store.keep(next.nodes, [next.state!.top.hash])
+        const step = { topics: [{ name: 't0', root }], before: OLD, evidence: next.trace!.witness!, ...(so === undefined ? {} : { so: { root: so.state!.root, ...so.next! } }) }
+        expect(moves.judge(PUBLIC, step, store)).toMatchObject({ says: 'outcome', code: 'accepted', roots: [next.state!.root] })
+        if (next.next === undefined) break
+        so = next
+      }
+    })
+
+    it('is refused if it forgets one, or makes something else of one', async () => {
+      const moves = await load(withTables(WASM, 'funds', 'money'), {}, 'c3'.repeat(32)), forgotten = begin(program, paid(['left', 3]))
+      const steps = convert(forgotten.world, forgotten.store, { by: moves })
+      expect(steps.length).toBeGreaterThan(3)
+      expect(steps.at(-1)).toEqual({ refused: PROGRAM_FAILED })
+      for (const what of ['mint', 'melt']) {
+        const { store, world } = begin(program, genesis([[key(what), key('row')], [key('p1'), amount(5)]]))
+        expect([what, convert(world, store).at(-1)]).toEqual([what, { refused: PROGRAM_FAILED }])
+      }
+    })
   })
 
   it('begins with a topic for each of many accounts, as far as they fit into its memory at once', async () => {
@@ -426,24 +526,24 @@ describe('following another program', () => {
   }, 60_000)
 
   it('goes through a topic as large as anybody can make it, a step at a time', () => {
-    const { store, world } = begin(program, people(5_000))
+    const { store, world } = begin(program, rows(5_000))
     resetBatchCounters()
     const steps = convert(world, store)
     expect(steps.length).toBeGreaterThan(50)
     expect(batchCounters.memoryBytes).toBeLessThan(LIMITS.memoryBytes)
     const after: World = new Map([['t0', last(steps)]])
-    const old = new Uint8Array([...amount(1_000), ...key('old')])
-    for (const name of ['p0', 'p77', 'p4999']) expect(read(program, after, name, store)).toEqual(old)
-    let rows = 0
+    const old = key('rowold')
+    for (const name of ['n0', 'n77', 'n4999']) expect(read(program, after, name, store)).toEqual(old)
+    let count = 0
     program.changes(PUBLIC, null, T0(after), 'fixture/rows/1', store, part => {
       for (const row of part.rows) expect(row.value).toEqual(old)
-      rows += part.rows.length
+      count += part.rows.length
     })
-    expect(rows).toBe(5_000)
+    expect(count).toBe(5_000)
     // Again, on fresh instances, as on a device that was closed between any two steps
     expect(bytesToHex(last(convert(world, store.copy(), { fresh: true })).root)).toBe(bytesToHex(last(steps).root))
     // The state before is as it was
-    expect(read(program, world, 'p1', store)).toEqual(amount(1_000))
+    expect(read(program, world, 'n1', store)).toEqual(key('row'))
   }, 60_000)
 
   it('is the same made in advance or at the last moment, and private', () => {
@@ -461,7 +561,7 @@ describe('following another program', () => {
   })
 
   it('is refused by the program, or when that fails by itself, after any number of steps', () => {
-    const { store, world } = begin(program, people(400))
+    const { store, world } = begin(program, rows(400))
     expect(convert(world, store, { before: from('33') })).toEqual([{ refused: 'unknown' }])
     // It traps, does not end, answers nonsense or fills its memory
     for (const how of ['44', '45', '46', '47']) {
@@ -477,7 +577,7 @@ describe('following another program', () => {
 
   it('can be shown to a judge, a step at a time', () => {
     for (const setting of [over(2), privately(over(2), [1])]) {
-      const { store, world } = begin(program, people(300), setting)
+      const { store, world } = begin(program, rows(300), setting)
       const root = world.get('t1')!.root
       const topic = topicOf(setting, world, 't1')
       let steps = 0
@@ -512,7 +612,7 @@ describe('following another program', () => {
   })
 
   it('is no refusal where this device fails or lacks something', () => {
-    const { store, world } = begin(program, people(400))
+    const { store, world } = begin(program, rows(400))
     const failing = new HostFaultError('storage')
     program.forget()
     expect(thrown(() => program.adopt(PUBLIC, OLD, T0(world), { node: () => { throw failing } }))).toBe(failing)
@@ -762,6 +862,27 @@ describe('a device that has seen the state and one that has not', () => {
     const refused = run(await load(WASM, { maxGuard: yes - 1 }), world, limited, store)
     expect([refused.outcomes[0]!.fuel, rootsOf(refused.world)]).toEqual([1_000_000, rootsOf(world)])
   })
+})
+
+it('fetches the ways to all that it said it will ask for side by side, and nothing beside them', () => {
+  const setting = over(4), { store, world } = begin(program, people(8_000), setting), [from, to] = [peopleOf('t1', setting, 1)[0]!, peopleOf('t2', setting, 1)[0]!]
+  /** How often a device that has nothing has to ask, and for how many nodes in all. */
+  const cold = (payload: Uint8Array): { readonly rounds: number; readonly nodes: number } => {
+    const some = store.copy()
+    for (const hash of store.nodes.keys()) some.away.add(hash)
+    program.forget()
+    for (let rounds = 0, nodes = 0; ; rounds++) {
+      try { run(program, world, [fact(1, payload)], some, { ...setting, each: true }); return { rounds, nodes } } catch (error) {
+        if (!(error instanceof MissingContentNodesError)) throw error
+        for (const hash of new Set(error.nodes)) { expect(some.away.delete(hash)).toBe(true); nodes++ }
+      }
+    }
+  }
+  const [one, other, both] = [get(key(from)), get(key(to)), pay(from, to, 3)].map(cold)
+  expect(one!.rounds).toBeGreaterThan(1)
+  expect(both!.rounds).toBe(Math.max(one!.rounds, other!.rounds))
+  // Each of the two rows it adds may lie elsewhere than the one it reads
+  expect(both!.nodes).toBeLessThanOrEqual(one!.nodes + other!.nodes + 2 * one!.rounds)
 })
 
 describe('a branch', () => {

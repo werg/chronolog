@@ -1,5 +1,8 @@
 import { blake3 } from '@noble/hashes/blake3.js'
 import { afterEach, describe, expect, it } from 'vitest'
+import { amount, amounts, areSteps, placeOf, type Step } from '@chronolog/canonical'
+import { digestBytes } from './oracle/blake3.js'
+import { placeOf as oraclePlaceOf } from './oracle/layout.js'
 import { changes, check, keyOf, type NewPart, type PartsTree, type StateParts, stateParts, Tree, treeNodes, WitnessError, type Path } from './index.js'
 
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString('hex')
@@ -139,6 +142,23 @@ describe.each([['public', undefined], ['private', { all: new Map([[1, secret(1)]
     expect(read(reader, again, [], store, new Map([[hex(tree.root), top]])).value).toEqual(value)
     one.release(tree); reader.release(again)
   })
+})
+
+it('keeps an amount and a row of the same name apart, says which is which, and takes nothing else for an amount', () => {
+  const parts = shelf(), empty = parts.of({}), gold = amount('money', 'gold'), plain = ['money', 'gold']
+  const maps = [{ path: ['money'], value: {} }, { path: amounts('money'), value: {} }], rows = [{ path: gold, value: 5 }, { path: plain, value: 'x' }]
+  const ways = [rows, rows.toReversed()].map(some => some.reduce((tree, edit) => made(parts.with(tree, [edit])), made(parts.with(empty, maps))))
+  expect(hex(ways[0]!.root)).toBe(hex(ways[1]!.root))
+  expect(parts.whole(ways[0]!, gold)).toEqual({ found: 'value', value: 5 })
+  expect(parts.whole(ways[0]!, plain)).toEqual({ found: 'value', value: 'x' })
+  const all = parts.whole(ways[0]!, []) as { value: Map<Step, unknown> }
+  expect([...all.value].sort(([a], [b]) => (String(a) < String(b) ? 1 : -1))).toEqual([['money', { gold: 'x' }], [[5, 'money'], new Map([[[4, 'gold'], 5]])]])
+  for (const value of [-1, 'x', null, {}]) expect(() => parts.with(ways[0]!, [{ path: gold, value }])).toThrow()
+  for (const path of [[[4, 'gold']], [[5, 'money'], 'gold'], ['money', [4, 'gold']], [...gold, 'more']] as Path[]) {
+    expect(areSteps(path)).toBe(false)
+    expect(() => parts.with(ways[0]!, [{ path, value: 1 }])).toThrow()
+  }
+  for (const step of gold) expect(digestBytes(oraclePlaceOf(step))).toEqual(placeOf(step))
 })
 
 it('gives all of its memory back', () => {

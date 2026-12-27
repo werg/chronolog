@@ -30,6 +30,9 @@ of its own (written `K_…`), so no node can pass for one of another use. Any BL
 
 **A map** places an entry by the hash of its key, one bit a level.
 - A key is hashed with its kind (text, bytes, whole number), so `1` and `"1"` are two keys.
+- **The key of an amount** has a kind of its own (4) before that, and the key of a map of amounts another (5). Under the one stands only a whole number that isn't below zero, under the other only a map with such
+  keys. An amount is a path's last step, and from the first map of amounts on there are no other keys on the way. So a path says by itself whether it leads to an amount, or can have some below it. In an entry
+  such a step is the list `[4, key]` or `[5, key]`. A value that is written as a whole has none in it: each amount is written by itself.
 - A part of the tree with exactly one entry *is* that leaf; an empty part is a constant. So the shape depends only
   on the content, never on the order of changes.
 - A path has about log2(n) + 1.3 steps of 32 bytes: under 1 KB among a million entries (computed). A key is

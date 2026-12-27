@@ -14,7 +14,8 @@
  * - **Whatever else the program does wrong** with a fact comes to the same refusal (`WORK_LIMIT`), and the log goes on. No mistake of a program stops a log.
  *
  * ## What was added
- * `add` says what is to be put in and where, and the runner puts it in (`together` in batch-state.ts). That never fails, so it can be done at any time after the fact counted.
+ * `add` and `offer` say what is to be put in and where, and the runner puts it in (`putIn`). In a topic that a fact only adds to this never fails: that a path leads to an amount
+ * stands in its bytes, and nothing else ever stands there. So it can be done at any time after the fact counted, in any order.
  */
 import { bytesToHex, concatBytes, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes, principalIdSync, sha256Sync, type CborValue } from '@chronolog/canonical'
 import { WASM_INSTRUCTIONS_PER_FUEL, wasmFuel } from '@chronolog/kernel'
@@ -24,7 +25,7 @@ import { stateParts, WitnessError, type NotShown, type PartsTree, type StatePart
 import { batchCounters } from './batch-counters.js'
 import { BatchMachine, BatchMachines } from './batch-machine.js'
 import { ABOUT, adoptMessage, boundMessage, changesMessage, MESSAGE_LIMITS, queryMessage, readJudge, runMessage, startMessage, verdictMessage, type BatchAnswer, type SaidOutcome } from './batch-messages.js'
-import { Lacks, readPath, ROOT_PATH, TopicMemory, TopicNow, type TreeSource, type WordPath } from './batch-state.js'
+import { Lacks, readPath, ROOT_PATH, tableOf, TopicMemory, TopicNow, type TreeSource, type WordPath } from './batch-state.js'
 import { Stopped } from './batch-stopped.js'
 import {
   ASKED_MEMORY_BYTES, BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ASKED_ANSWER_BYTES, MAX_ADOPT_STEPS, MissingPartsError, PROGRAM_FAILED, WORK_LIMIT, WORK_LIMIT_STAGE,
@@ -86,10 +87,16 @@ function answerOf(program: PinnedWasm, message: Uint8Array, instructions: number
 
 // ---- what a program's words are about ----
 
+/** Puts in what was added or offered. */
+const putIn = (now: TopicNow, path: WordPath, value: Uint8Array, bounded = false): void => { if (path.is === 'amount') now.addIn(path, value, bounded); else now.offer(path, value) }
+type Tables = Pick<WordHost, 'tables' | 'leaving'>
+
 /** The words of a call without a fact, about topics by number. */
 class Asking implements WordHost {
   readonly verdictPrice: number = 0
-  constructor(readonly topics: TopicNow[], readonly find: (name: string) => number, readonly writes = false) {}
+  readonly tables: ReadonlySet<string>
+  readonly leaving: ReadonlySet<string> | null
+  constructor({ tables, leaving }: Tables, readonly topics: TopicNow[], readonly find: (name: string) => number, readonly writes = false) { this.tables = tables; this.leaving = leaving }
   topic(name: string): number { return this.find(name) }
   read(topic: number): TopicNow {
     const now = this.topics[topic]
@@ -101,7 +108,7 @@ class Asking implements WordHost {
     if (!this.writes || topic === 1 && this.find === NO_NAMES) throw new Stopped('message', 'nothing can be written here')
     return this.read(topic)
   }
-  add(topic: number, path: WordPath, value: Uint8Array): void { this.write(topic).putIn(path, value, true) }
+  add(topic: number, path: WordPath, value: Uint8Array): void { putIn(this.write(topic), path, value, true) }
   differ(path: WordPath, most: number, after: Uint8Array): Uint8Array {
     if (this.writes || this.find !== NO_NAMES) throw new Stopped('message', 'there is nothing here to compare')
     return this.read(0).differ(this.read(1), path, most, after)
@@ -122,7 +129,10 @@ class Deciding implements WordHost {
   readonly #list: readonly Used[]
   readonly #names: readonly string[]
   readonly added: Added[] = []
-  constructor(uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly asked?: Set<string>) {
+  readonly tables: ReadonlySet<string>
+  readonly leaving = null
+  constructor({ tables }: Tables, uses: ReadonlyMap<string, Used>, readonly behind: Behind, readonly host: BatchHost, readonly judge: { readonly price: number; readonly verdict: ((module: string, message: Uint8Array) => Uint8Array | null) | null }, readonly asked?: Set<string>) {
+    this.tables = tables
     this.#uses = uses
     this.#list = [...uses.values()]
     this.#names = [...uses.keys()]
@@ -141,7 +151,7 @@ class Deciding implements WordHost {
   write(topic: number): TopicNow { return this.#used(topic, how => how === 'write').now! }
   add(topic: number, path: WordPath, value: Uint8Array): void {
     const used = this.#used(topic, how => how !== 'read')
-    if (used.how === 'write') used.now!.putIn(path, value, true)
+    if (used.how === 'write') putIn(used.now!, path, value, true)
     else this.added.push({ used, path, value })
   }
   differ(): Uint8Array { throw new Stopped('message', 'there is nothing here to compare') }
@@ -317,9 +327,14 @@ class Open {
   }
   /** Brings what an earlier call broke off at, as far as it is here, and throws if some of it isn't. */
   follow(): void {
-    const missing = [...this.#nows.values()].flatMap(({ memory, last }) => memory.follow(last.tree).map(part => ({ topic: memory.name, part })))
+    const missing = this.#wanted()
     if (missing.length > 0) throw new MissingPartsError(once(missing))
   }
+  #wanted(): MissingPartsError['parts'] {
+    return [...this.#nows.values()].flatMap(({ memory, last }) => memory.follow(last.tree).map(part => ({ topic: memory.name, part })))
+  }
+  /** What calls broke off at, and with it what they said that they will ask for. */
+  missing(lacks: readonly Lacks[]): MissingPartsError { return missingOf(lacks, this.#wanted()) }
 
   /** What stands in a topic by now, whose nodes go to `made`. */
   state(now: TopicNow): BatchState | null {
@@ -348,7 +363,7 @@ class Open {
 }
 const once = (parts: readonly { readonly topic: string; readonly part: BatchState['top'] }[]): MissingPartsError['parts'] =>
   [...new Map(parts.map(p => [`${p.part.hash} ${p.part.level} ${p.part.near} ${p.topic}`, p])).values()]
-const missingOf = (lacks: readonly Lacks[]): MissingPartsError => new MissingPartsError(once(lacks.flatMap(({ topic, parts }) => parts.map(part => ({ topic, part })))))
+const missingOf = (lacks: readonly Lacks[], more: MissingPartsError['parts'] = []): MissingPartsError => new MissingPartsError(once([...lacks.flatMap(({ topic, parts }) => parts.map(part => ({ topic, part }))), ...more]))
 
 /** What is in memory of the topics of one program, the one used last at the end. */
 class Memories {
@@ -392,6 +407,7 @@ const gone = new FinalizationRegistry<Memories>(memories => { memories.forget() 
 
 class Program implements BatchProgram {
   readonly about: BatchAbout
+  readonly #tables: Tables
   readonly #machines: BatchMachines
   readonly #memories = new Memories()
   readonly #verdicts = new Map<string, Verdict>()
@@ -402,6 +418,7 @@ class Program implements BatchProgram {
     const { answer } = this.#sure(() => this.#ask(ABOUT, READING, null))
     if (answer.kind !== 'about') throw new BatchProgramError(module, 'message', 'it does not say what it is')
     this.about = answer.about
+    this.#tables = { tables: new Set(answer.about.amounts.map(name => tableOf(name).key)), leaving: null }
   }
 
   forget(): void {
@@ -424,8 +441,10 @@ class Program implements BatchProgram {
     const open = new Open(this.#memories, context, host)
     let result: T
     try { result = call(open) } catch (error) {
-      open.end(error)
-      throw error instanceof Lacks ? missingOf([error]) : error
+      let out = error
+      if (error instanceof Lacks) { try { out = open.missing([error]) } catch (fault) { out = fault } }
+      open.end(out)
+      throw out
     }
     open.end()
     return result
@@ -458,11 +477,16 @@ class Program implements BatchProgram {
    * Throws `Stopped` for what is refused as `WORK_LIMIT`.
    */
   #decide(message: Uint8Array, most: number, words: Deciding, nows: Iterable<TopicNow | null>, now: boolean): Decided {
-    const { answer, instructions } = this.#ask(message, most, words)
-    if (answer.kind !== 'judged') throw unexpected(answer)
-    for (const { used, path, value } of words.added) used.now?.putIn(path, value)
-    for (const topic of nows) topic?.prepare(now)
-    return { said: answer.outcome, instructions, added: words.added }
+    try {
+      const { answer, instructions } = this.#ask(message, most, words)
+      if (answer.kind !== 'judged') throw unexpected(answer)
+      for (const { used, path, value } of words.added) if (used.now !== null) putIn(used.now, path, value)
+      for (const topic of nows) topic?.prepare(now)
+      return { said: answer.outcome, instructions, added: words.added }
+    } catch (error) {
+      if (error instanceof Lacks) for (const topic of nows) topic?.lacked()
+      throw error
+    }
   }
   #limited(bound: BatchBound | null): BatchOutcome { return { code: WORK_LIMIT, stage: WORK_LIMIT_STAGE, fuel: bound?.fuel ?? 0, answer: NOTHING } }
 
@@ -495,7 +519,7 @@ class Program implements BatchProgram {
       const usedBy = (at: number): Map<string, Used> => new Map([...uses[at]!].map(([name, use]) => [name, { ...use, now: nows[use.number]! }]))
       const decide = (at: number, used: ReadonlyMap<string, Used>, now: boolean): Decided => {
         const fact = facts[at]!, bound = bounds[at]!
-        return this.#decide(runMessage(this.module, context, fact), this.#budget(bound), new Deciding(used, behind(bound, fact), host, this.#judges(behind(bound, fact), host)), [...used.values()].map(u => u.now), now)
+        return this.#decide(runMessage(this.module, context, fact), this.#budget(bound), new Deciding(this.#tables, used, behind(bound, fact), host, this.#judges(behind(bound, fact), host)), [...used.values()].map(u => u.now), now)
       }
       const inTree = run.each === true || run.trace !== undefined
       const one = (at: number): void => {
@@ -541,7 +565,7 @@ class Program implements BatchProgram {
           continue
         }
         try { one(at) } catch (error) {
-          const missing = error instanceof Lacks ? missingOf([error, ...ahead(at + 1)]) : error
+          const missing = error instanceof Lacks ? open.missing([error, ...ahead(at + 1)]) : error
           if (!(missing instanceof MissingContentNodesError) || outcomes.length === 0) throw missing
           throw new BatchInterruptedError(missing, finish())
         }
@@ -556,7 +580,7 @@ class Program implements BatchProgram {
       const now = open.add(topic), lacks: Lacks[] = []
       for (const add of adds) {
         const { path, value } = readAdd(add)
-        try { now.putIn(path, value) } catch (error) { if (!(error instanceof Lacks)) throw error; lacks.push(error) }
+        try { putIn(now, path, value) } catch (error) { if (!(error instanceof Lacks)) throw error; lacks.push(error) }
       }
       if (lacks.length > 0) throw missingOf(lacks)
       now.prepare(true)
@@ -570,7 +594,7 @@ class Program implements BatchProgram {
   start(context: BatchContext, genesis: Uint8Array, host: BatchHost, keysOf?: (name: string) => readonly BatchKey[]): BatchStarted | BatchRefused {
     return this.#sure(() => this.#on(context, host, open => {
       const nows: TopicNow[] = [], numbers = new Map<string, number>()
-      const { answer } = this.#ask(startMessage(this.module, context, genesis), ASKING + STARTING_FOR_BYTE * genesis.length, new Asking(nows, name => {
+      const { answer } = this.#ask(startMessage(this.module, context, genesis), ASKING + STARTING_FOR_BYTE * genesis.length, new Asking(this.#tables, nows, name => {
         let at = numbers.get(name)
         if (at === undefined) {
           numbers.set(name, at = nows.length)
@@ -595,7 +619,7 @@ class Program implements BatchProgram {
     return this.#sure(() => this.#on(context, host, open => {
       const nows = topics.map(topic => open.add(topic))
       open.follow()
-      const { answer } = this.#ask(queryMessage(this.module, context, name, ask), ASKING, new Asking(nows, name => {
+      const { answer } = this.#ask(queryMessage(this.module, context, name, ask), ASKING, new Asking(this.#tables, nows, name => {
         const at = topics.findIndex(topic => topic.name === name)
         if (at < 0) throw new BatchFaultError('topics', name)
         return at
@@ -608,7 +632,7 @@ class Program implements BatchProgram {
 
   changes(context: BatchContext, from: BatchState | null, topic: BatchTopic, name: string, host: BatchHost, take: (part: BatchChanges) => void): void {
     this.#sure(() => this.#on(context, host, open => {
-      const words = new Asking([open.add(topic), open.besides(from)], NO_NAMES)
+      const words = new Asking(this.#tables, [open.add(topic), open.besides(from)], NO_NAMES)
       open.follow()
       for (let at: Uint8Array | undefined; ;) {
         const { answer } = this.#ask(changesMessage(this.module, context, topic.name, name, at), ASKING, words)
@@ -624,13 +648,16 @@ class Program implements BatchProgram {
 
   // ---- following another program ----
 
-  follows(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore): 'same' | 'converts' | BatchRefused {
+  follows(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore, amounts: readonly string[]): 'same' | 'converts' | BatchRefused {
     // Under another config of its own its states stay as they are: a config has rules, and never says how anything is written
-    const how = before.module === this.module ? 'same' : this.about.adopts.find(a => a.module === before.module)?.how
-    if (how === undefined) return { refused: 'module' }
+    const from: Pick<BatchAbout['adopts'][number], 'how' | 'moves'> | undefined = before.module === this.module ? { how: 'same', moves: [] } : this.#from(before)
+    if (from === undefined) return { refused: 'module' }
+    const { how, moves } = from
+    if (amounts.some(name => !this.about.amounts.includes(name) && !moves.includes(name))) return { refused: 'amounts' }
     // A config that it does not take would stop the log at the first fact
     return this.#orFailed(() => { this.bound(context, [{ payload: NOTHING, seal: NOTHING }]); return how })
   }
+  #from(before: BatchBefore): BatchAbout['adopts'][number] | undefined { return this.about.adopts.find(a => a.module === before.module) }
   adopt(context: BatchContext, before: BatchBefore, topic: BatchTopic, host: BatchHost, so?: BatchAdopted, trace?: BatchTraceKind): BatchAdopted | BatchRefused {
     if (so !== undefined && so.next === undefined) return so
     return this.#orFailed(() => this.#on(context, host, open => {
@@ -643,10 +670,13 @@ class Program implements BatchProgram {
   }
   /** One step of a conversion, which counts at once. */
   #adopt(context: Pick<BatchContext, 'config' | 'place'>, before: BatchBefore, topic: string, so: BatchPlaceToGoOn | undefined, nows: TopicNow[], most: number): { readonly next: BatchPlaceToGoOn | null } | BatchRefused {
-    const { answer } = this.#ask(adoptMessage(this.module, context, before, topic, so), most, new Asking(nows, NO_NAMES, true))
+    const moves = (this.#from(before)?.moves ?? []).filter(name => !this.about.amounts.includes(name)).map(tableOf)
+    const { answer } = this.#ask(adoptMessage(this.module, context, before, topic, so), most, new Asking({ tables: this.#tables.tables, leaving: new Set(moves.map(table => table.key)) }, nows, NO_NAMES, true))
     if (answer.kind === 'refused') return { refused: answer.code }
     if (answer.kind !== 'adopted') throw unexpected(answer)
     if (answer.next !== null && answer.next.left >= (so?.left ?? MAX_ADOPT_STEPS + 1)) throw new Stopped('message', 'a conversion that comes no nearer to its end')
+    // An amount that it forgot would lie where nobody looks any more: then it can't follow
+    if (answer.next === null) for (const table of moves) nows[0]!.dropTable(table)
     nows[0]!.prepare(true)
     nows[0]!.commit()
     return { next: answer.next }
@@ -731,7 +761,7 @@ class Program implements BatchProgram {
       const nows = sources.map((source, i) => new TopicNow(topics[i]!.name, source, source.tree))
       const used = new Map(bound.uses.map(({ name, how }, number): [string, Used] => [name, { number, how, now: nows[number]! }]))
       try {
-        const words = new Deciding(used, who, host, other === null ? this.#judges(who, host) : { price: 0, verdict: null }, other?.asked)
+        const words = new Deciding(this.#tables, used, who, host, other === null ? this.#judges(who, host) : { price: 0, verdict: null }, other?.asked)
         const { said, instructions } = this.#decide(runMessage(this.module, context, fact, other?.as), most, words, nows, true)
         for (const now of nows) now.commit()
         return { says: 'outcome', ...said, fuel: wasmFuel(instructions), roots: nows.map(now => now.tree()?.root ?? null) }

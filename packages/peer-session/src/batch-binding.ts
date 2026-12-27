@@ -239,14 +239,20 @@ export class BatchBinding implements BatchDomainProgram {
     return of === undefined || was === null ? null : { module: of, config: was.program }
   }
 
-  /** Whether it can go on from what `binding` bound: with its topics as they are, or once `adopt` has converted each. */
-  async follows(binding: BindRegister): Promise<'same' | 'converts' | BatchRefused> {
+  /** The names of the program's tables of amounts, or null if it can't run. */
+  async amounts(): Promise<readonly string[] | null> {
+    await this.ready()
+    return this.#now()?.program.about.amounts ?? null
+  }
+  /** Whether it can go on from what `held` bound: with its topics as they are, or once `adopt` has converted each. */
+  async follows(held: BatchBinding): Promise<'same' | 'converts' | BatchRefused> {
+    const { binding } = held, amounts = await held.amounts()
     await this.ready()
     const ready = this.#now(), before = this.#before(binding)
-    if (ready === null || before === null) return { refused: 'module' }
+    if (ready === null || before === null || amounts === null) return { refused: 'module' }
     // Its topics would have other names from now on
     if (prefixOf(binding.config) !== this.#below) return { refused: 'below' }
-    try { return ready.program.follows(ready.context, before) } catch (error) { throw this.#fault(error) }
+    try { return ready.program.follows(ready.context, before, amounts) } catch (error) { throw this.#fault(error) }
   }
 
   /** The state of `topic` as this program keeps it, from this place of the log on. */

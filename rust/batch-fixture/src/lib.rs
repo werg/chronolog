@@ -6,7 +6,9 @@
 //! A payload is CBOR: `["pay", from, to, amount]` works like a payment (it reads and writes two balances, and adds a receipt and a mark where the
 //! payer is; one that is refused for want of money still costs a unit), `["give", from, to, amount]` is the same without reading what the other has,
 //! so that it only adds to that topic. The other words are in `run`.
-//! `["set", key, value]` writes a row; a value of `0xc0` and 32 bytes names a content by its hash, and one of 8 bytes is a number.
+//! What anybody has is an amount in the table `money`, and all else is a row beside it, also one of the same name.
+//! `["set", key, value]` writes a row; a value of `0xc0` and 32 bytes names a content by its hash, and one of 8 bytes is an amount.
+//! `["offer", key, value]` leaves a row in a topic that it only adds to.
 //! `["cap", key, most, amount]` adds the amount to a row that has `most` or less. `["put", name, value]` adds to the table `notes`, and `["empty"]` empties it.
 //! `["ask", hash, message, instructions, program]` answers what that program says to the message.
 //! `["spin", fuel, units, row]` reads the row and works; it may take so much fuel. `["keep", …, row]` tries to know how often it was called.
@@ -18,7 +20,7 @@ mod words;
 
 use cbor::{map, message, V};
 use std::collections::{BTreeMap, BTreeSet};
-use words::{Step, Topic};
+use words::{amount, Step, Topic};
 
 /// Rows that one step of a conversion takes.
 const STEP: u32 = 64;
@@ -26,6 +28,15 @@ const STEP: u32 = 64;
 const PART: u32 = 64;
 /// The table beside the rows.
 const NOTES: &str = "notes";
+/// Its table of amounts, and one of the version before it from which it takes all. A test writes other names over these, too.
+static TABLES: [[u8; 8]; 2] = [*b"money   ", *b"        "];
+fn table(at: usize) -> &'static str {
+    let name = &core::hint::black_box(&TABLES)[at];
+    std::str::from_utf8(name).unwrap().trim_end()
+}
+fn money(key: &[u8]) -> [Step<'_>; 2] {
+    amount(table(0), key)
+}
 
 static mut INPUT: Vec<u8> = Vec::new();
 static mut OUTPUT: Vec<u8> = Vec::new();
@@ -129,6 +140,7 @@ fn names(fact: &Fact, split: u64) -> Vec<(String, Vec<u8>, How)> {
             vec![beside(from.clone()), beside(prefixed(b'r', &fact.id)), beside(prefixed(b'q', &fact.id)), row(bytes(&args, 1), to)]
         }
         "set" | "del" | "cap" => one(How::Write),
+        "offer" => one(How::Add),
         "get" => one(How::Read),
         "chase" => one(How::Fixed),
         "put" | "empty" => vec![row(NOTES.as_bytes().to_vec(), How::Write)],
@@ -174,7 +186,7 @@ fn count(payload: &[u8]) -> u64 {
     let extra = match op(payload) {
         Some((word, args)) => match &*word {
             "pay" | "give" => 200,
-            "set" | "del" | "cap" | "get" | "put" | "empty" | "chase" | "keep" | "signed" | "unnamed" => 200,
+            "set" | "offer" | "del" | "cap" | "get" | "put" | "empty" | "chase" | "keep" | "signed" | "unnamed" => 200,
             "many" => 50 * number(&args, 1).min(MANY),
             "spin" | "walk" => return number(&args, 0),
             "judge" => 250_000,
@@ -206,10 +218,9 @@ fn entry(fact: &Fact) -> Option<V> {
     Some(map([("id", id.clone()), ("request", id), ("by", V::B(by)), ("datedMs", V::U(number(&args, 1))), ("chain", chain), ("signatures", signed)]))
 }
 
-/// What stands in the tree for the bytes of a row: 8 of them are a number, so that others can add to it.
+/// What stands in the tree for the bytes of a row.
 fn value(row: &[u8]) -> V {
     match (row.first(), row.len()) {
-        (_, 8) => V::U(u64::from_le_bytes(row.try_into().unwrap())),
         (Some(0xc0), 33) => V::T(row[1..].iter().fold("cas:sha256-".into(), |text, byte| format!("{text}{byte:02x}"))),
         _ => V::B(row.into()),
     }
@@ -223,11 +234,30 @@ fn row(value: &[u8]) -> Vec<u8> {
         _ => Vec::new(),
     }
 }
+/// The amount of this name, or else the row.
 fn get(topic: Topic, key: &[u8]) -> Option<Vec<u8>> {
-    topic.get(&[Step::Bytes(key)]).map(|value| row(&value))
+    topic.get(&money(key)).or_else(|| topic.get(&[Step::Bytes(key)])).map(|value| row(&value))
 }
+/// Only the row.
+fn plain(topic: Topic, key: &[u8]) -> Vec<u8> {
+    topic.get(&[Step::Bytes(key)]).map_or(Vec::new(), |value| row(&value))
+}
+/// 8 bytes are an amount, all else is a row.
 fn set(topic: Topic, key: &[u8], row: &[u8]) {
-    topic.set(&[Step::Bytes(key)], &value(row).bytes());
+    match row.try_into() {
+        Ok(amount) => {
+            topic.get(&money(key));
+            pays(topic, key, u64::from_le_bytes(amount));
+        }
+        Err(_) => topic.set(&[Step::Bytes(key)], &value(row).bytes()),
+    }
+}
+/// Writes an amount that it has read.
+fn pays(topic: Topic, key: &[u8], amount: u64) {
+    topic.set(&money(key), &V::U(amount).bytes());
+}
+fn has(topic: Topic, key: &[u8]) -> u64 {
+    balance(topic.get(&money(key)).map(|value| row(&value)))
 }
 fn balance(row: Option<Vec<u8>>) -> u64 {
     row.as_ref().and_then(|v| v.get(..8)).map_or(0, |v| u64::from_le_bytes(v.try_into().unwrap()))
@@ -277,7 +307,31 @@ fn break_off(what: &str, n: u64) -> Res<()> {
         "value" => here().set(&[Step::Text("x")], &[0x18, 0x01]),
         "whole" => here().set(&[], &[0xa0]),
         "below" => here().set(&[Step::Bytes(b"row"), Step::Text("x")], &[1]),
-        "map" => here().add(&[Step::Text("x")], &[0xa0]),
+        "map" => here().add(&money(b"x"), &[0xa0]),
+        // Each writes an amount as none may be written
+        "plain" => here().add(&[Step::Bytes(b"x")], &[1]),
+        "text" => {
+            here().get(&money(b"x"));
+            here().set(&money(b"x"), &[0x61, b'x'])
+        }
+        "negative" => here().add(&money(b"x"), &[0x20]),
+        "offered" => here().offer(&money(b"x"), &[1]),
+        "undeclared" => here().add(&amount("other", b"x"), &[1]),
+        "unread" => here().set(&money(b"p1"), &[1]),
+        "dropped" => here().cut(&money(b"p1")),
+        "since" => {
+            here().get(&money(b"p1"));
+            here().add(&money(b"p1"), &[1]);
+            here().set(&money(b"p1"), &[1])
+        }
+        "table" => here().cut(&[Step::Table(table(0))]),
+        "tableset" => here().set(&[Step::Table(table(0))], &[0xa0]),
+        "tableget" => drop(here().get(&[Step::Table(table(0))])),
+        "topicget" => drop(here().get(&[])),
+        // An amount is the last step, and stands in a table
+        "alone" => words::raw_get(0, &[1, 0, 0, 0, 3, 0, 0, 0, 4, 2, 9]),
+        "beyond" => drop(here().get(&[Step::Table(table(0)), Step::Amount(b"x"), Step::Amount(b"y")])),
+        "within" => drop(here().get(&[Step::Table(table(0)), Step::Bytes(b"x")])),
         _ => {}
     }
     Ok(())
@@ -289,7 +343,11 @@ fn answer(input: &[u8]) -> Res<V> {
     if kind == "about" {
         return Ok(message("about", [
             ("interfaces", V::L(vec![V::T("fixture/read/1".into()), V::T("fixture/rows/1".into())])),
-            ("adopts", V::L([(SAME, "same"), (CONVERTS, "converts")].map(|(of, how)| map([("module", V::B(of().to_vec())), ("how", V::T(how.into()))])).into())),
+            ("amounts", V::L(vec![V::T(table(0).into())])),
+            ("adopts", V::L([(SAME, "same", ""), (CONVERTS, "converts", table(1))].map(|(of, how, moves)| {
+                let moves = (!moves.is_empty()).then(|| ("moves", V::L(vec![V::T(moves.into())])));
+                map([("module", V::B(of().to_vec())), ("how", V::T(how.into()))].into_iter().chain(moves))
+            }).into())),
         ]));
     }
     let split = split(&config(&m)?);
@@ -337,21 +395,27 @@ fn run(f: &Fact, split: u64) -> Res<V> {
         Some((word, args)) => match &*word {
             "pay" | "give" => {
                 let (amount, [from, receipt, mark, to]) = (number(&args, 2), [0, 1, 2, 3].map(|n| (named[n].0, &named[n].1[..])));
-                let has = balance(get(from.0, from.1));
+                // All that it will look at, so that a device without it fetches it at once
+                from.0.soon(&money(from.1));
+                [receipt, mark].iter().for_each(|(topic, key)| topic.soon(&[Step::Bytes(key)]));
+                if word == "pay" {
+                    to.0.soon(&money(to.1));
+                }
+                let has = has(from.0, from.1);
                 if mark.0.has(&[Step::Bytes(mark.1)]) {
                     code = "again";
                 } else if has < amount {
                     code = "short";
                     if has > 0 {
-                        set(from.0, from.1, &(has - 1).to_le_bytes());
+                        pays(from.0, from.1, has - 1);
                     }
                 } else {
-                    set(from.0, from.1, &(has - amount).to_le_bytes());
+                    pays(from.0, from.1, has - amount);
                     if word == "give" {
-                        to.0.add(&[Step::Bytes(to.1)], &V::U(amount).bytes());
+                        to.0.add(&money(to.1), &V::U(amount).bytes());
                     } else {
-                        let had = balance(get(to.0, to.1));
-                        set(to.0, to.1, &(had + amount).to_le_bytes());
+                        let had = self::has(to.0, to.1);
+                        pays(to.0, to.1, had + amount);
                     }
                     set(receipt.0, receipt.1, &[&f.id[..], &amount.to_le_bytes()].concat());
                     set(mark.0, mark.1, &f.id);
@@ -359,7 +423,7 @@ fn run(f: &Fact, split: u64) -> Res<V> {
             }
             "set" => set(named[0].0, &named[0].1, &bytes(&args, 1)),
             "cap" => {
-                let (topic, at) = (named[0].0, [Step::Bytes(&named[0].1)]);
+                let (topic, at) = (named[0].0, money(&named[0].1));
                 let [most, amount] = [1, 2].map(|n| args.get(n).unwrap_or(&V::Null).bytes());
                 if topic.at_most(&at, &most) {
                     topic.add(&at, &amount);
@@ -369,20 +433,22 @@ fn run(f: &Fact, split: u64) -> Res<V> {
             }
             "many" => {
                 for (topic, key) in &named {
-                    let had = balance(get(*topic, key));
-                    set(*topic, key, &(had + 1).to_le_bytes());
+                    let had = has(*topic, key);
+                    pays(*topic, key, had + 1);
                 }
             }
+            "offer" => named[0].0.offer(&[Step::Bytes(&named[0].1)], &value(&bytes(&args, 1)).bytes()),
             "until" if f.at_ms > number(&args, 0) => code = "late",
             "put" => named[0].0.set(&[Step::Text(NOTES), Step::Bytes(&bytes(&args, 0))], &V::B(bytes(&args, 1)).bytes()),
             "empty" => named[0].0.cut(&[Step::Text(NOTES)]),
             "del" => {
-                code = if named[0].0.has(&[Step::Bytes(&named[0].1)]) { "accepted" } else { "absent" };
-                named[0].0.cut(&[Step::Bytes(&named[0].1)]);
+                let (topic, key) = (named[0].0, &named[0].1);
+                let found = [&money(key)[..], &[Step::Bytes(key)]].into_iter().filter(|at| topic.get(at).is_some()).map(|at| topic.cut(at)).count();
+                code = if found > 0 { "accepted" } else { "absent" };
             }
             "get" => answer = get(named[0].0, &named[0].1).unwrap_or_default(),
             "chase" => {
-                let next = get(named[0].0, &named[0].1).unwrap_or_default();
+                let next = plain(named[0].0, &named[0].1);
                 // Where a row leads is not known from the bytes
                 if topic(&next, split) == topic(&named[0].1, split) {
                     answer = get(named[0].0, &next).unwrap_or_default();
@@ -450,34 +516,36 @@ fn start(genesis: &[u8], split: u64) -> Res<V> {
     Ok(message("done", []))
 }
 
-/// First the rows, then the notes. The place to go on is which of them, and the last step.
+/// First the rows, then the notes, then the amounts, which are rows to whoever asks. The place to go on is which of them, and the last step.
 fn changes(m: &V) -> Res<V> {
     if m.get("interface").and_then(|i| i.t()) != Some("fixture/rows/1") {
         return Err(Stop::Fault("interface"));
     }
     let (now, was, notes) = (Topic(0), Topic(1), [Step::Text(NOTES)]);
     let at = m.get("at").and_then(|at| at.b()).unwrap_or(&[0]);
-    let (table, path) = if at[0] == 0 { ("rows", &notes[..0]) } else { (NOTES, &notes[..]) };
+    let amounts = [Step::Table(table(0))];
+    let (table, path) = match at[0] { 0 => ("rows", &notes[..0]), 1 => (NOTES, &notes[..]), _ => ("rows", &amounts[..]) };
     let emptied = m.get("at").is_none() && was.has(&notes) && !now.has(&notes);
     let steps = if at[0] == 1 && !now.has(&notes) { Vec::new() } else { words::differ(path, PART, &at[1..]) };
     let mut rows = Vec::new();
     for step in &steps {
         // The table itself is no row
-        let (2, name) = (step[0], &step[1..]) else { continue };
+        let ([2, name @ ..] | [4, 2, name @ ..]) = &step[..] else { continue };
         let labels = V::M([(cbor::Name("first".into()), V::L(vec![V::B(name.iter().take(1).copied().collect())]))].into());
-        let value = now.get(&[path, &[Step::Bytes(name)]].concat()).map(|value| ("value", V::B(row(&value))));
+        let found = if table == NOTES { now.get(&[path, &[Step::Bytes(name)]].concat()).map(|value| row(&value)) } else { get(now, name) };
+        let value = found.map(|row| ("value", V::B(row)));
         rows.push(map([("table", V::T(table.into())), ("key", V::B(name.into())), ("labels", labels)].into_iter().chain(value)));
     }
     let next = match steps.last() {
         Some(last) if steps.len() == PART as usize => Some([&at[..1], last].concat()),
-        _ if at[0] == 0 => Some(vec![1]),
+        _ if at[0] < 2 => Some(vec![at[0] + 1]),
         _ => None,
     };
     let emptied = emptied.then(|| ("emptied", V::L(vec![V::T(NOTES.into())])));
     Ok(message("rows", [("rows", V::L(rows))].into_iter().chain(emptied).chain(next.map(|next| ("next", V::B(next))))))
 }
 
-/// Writes behind each row under which config it was.
+/// Writes behind each row under which config it was. Then it moves the amounts of the table that it doesn't have: those whose key begins with `+` are added to the one without it.
 fn adopt(m: &V) -> Res<V> {
     let was = m.get("was").and_then(|w| w.b()).ok_or(MESSAGE)?;
     let from = m.get("from").and_then(|f| f.b()).ok_or(MESSAGE)?;
@@ -497,18 +565,38 @@ fn adopt(m: &V) -> Res<V> {
     }
     let (now, before) = (Topic(0), Topic(1));
     let at = so.map_or(Some(&[][..]), |so| so.get("at").and_then(|at| at.b())).ok_or(MESSAGE)?;
+    let parts = |size: i64| (size.max(0) as u64).div_ceil(STEP as u64);
+    let (old, all) = (Step::Table(table(1)), parts(before.size(&[]).max(1)));
+    let moving = if table(1).is_empty() { 0 } else { parts(before.size(&[old])) };
+    let left = match so.and_then(|so| so.get("left")).and_then(|l| l.u()) {
+        Some(left) => left - (what != "stay") as u64,
+        None => all + moving - 1,
+    };
+    let next = |at: &[u8]| (left > 0).then(|| ("next", map([("at", V::B(at.into())), ("left", V::U(left))])));
+    if left < moving {
+        for step in now.list(&[old], STEP, &[]).unwrap_or_default() {
+            // It forgets this one
+            if &step[2..] == b"left" {
+                continue;
+            }
+            now.shift(&[old, Step::Amount(&step[2..])], &money(step[2..].strip_prefix(b"+").unwrap_or(&step[2..])));
+        }
+        return Ok(message("adopted", next(at)));
+    }
     let steps = now.list(&[], STEP, at).unwrap_or_default();
     for step in &steps {
         let (2, key) = (step[0], &step[1..]) else { continue };
         if key == b"no" {
             return Ok(message("refused", [("code", V::T("row".into()))]));
         }
-        set(now, key, &[&get(now, key).unwrap_or_default(), was].concat());
+        // It makes something else of an amount
+        if key == b"mint" {
+            now.add(&money(b"p1"), &[1]);
+        }
+        if key == b"melt" && now.get(&money(b"p1")).is_some() {
+            now.cut(&money(b"p1"));
+        }
+        set(now, key, &[&plain(now, key), was].concat());
     }
-    let left = match so.and_then(|so| so.get("left")).and_then(|l| l.u()) {
-        Some(left) => left - (what != "stay") as u64,
-        None => (before.size(&[]).max(1) as u64).div_ceil(STEP as u64) - 1,
-    };
-    let next = steps.last().filter(|_| left > 0).map(|last| ("next", map([("at", V::B(last.clone())), ("left", V::U(left))])));
-    Ok(message("adopted", next))
+    Ok(message("adopted", next(steps.last().map_or(at, |last| &last[..]))))
 }
