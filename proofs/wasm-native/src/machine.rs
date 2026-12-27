@@ -1161,6 +1161,9 @@ fn all_chips() -> Vec<Chip> {
     out
 }
 
+/// Why a run has no proof whose program calls the system from the deepest frame that there is.
+pub const FROM_THE_LAST: &str = "a call of the system from the last frame";
+
 #[derive(Debug)]
 pub enum Stop {
     Trap(String),
@@ -1561,6 +1564,10 @@ impl Machine {
             return Err(Stop::Trap("a region that begins twice".into()));
         }
         for n in self.regions.get(&old).cloned().unwrap_or_default() {
+            // A module's first state is its first instance as well, whose memory may have grown since: no other begins with that
+            if self.born.get(&(n * BLOCK as u64 >> 13)).is_some_and(|since| *since > at) {
+                continue;
+            }
             let block = self.blocks[self.places[&n]].clone();
             let copy = block.map(|c| {
                 let value = if at < START { c.first } else { c.value };
@@ -2082,7 +2089,9 @@ impl Pieces for Program {
                     }
                     let (from, to) = units[unit].stack;
                     if !(from..to).contains(&place(next_frame)) {
-                        return Err(Stop::Trap("too many calls in each other".into()));
+                        // A function of a program ends as one that lies too deep before it comes here. What the system answers takes a frame too
+                        let last = (from, to) == GUEST_STACK && place(next_frame) == to;
+                        return Err(Stop::Trap(if last { FROM_THE_LAST } else { "too many calls in each other" }.into()));
                     }
                     let back = SLOTS | next_frame & SLOT_MASK | RETURN as u64;
                     rows[class].extend(m.write(back, t, pc & !LINE_MASK | k0));

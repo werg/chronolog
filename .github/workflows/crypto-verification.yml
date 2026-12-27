@@ -11,6 +11,11 @@ on:
       - tools/install-lean.sh
       - tools/install-crypto-provers.sh
       - tools/lib/**
+      - tools/build-ui-lean.ts
+      - packages/ui/lean/**
+      - packages/ui/fixtures/**
+      - packages/ui/src/**
+      - packages/verify/wasm/**
       - .github/workflows/crypto-verification.yml
   push:
     branches: [main]
@@ -63,3 +68,19 @@ jobs:
             formal-verification.log
           if-no-files-found: error
           retention-days: 30
+  # The library of @chronolog/ui and its apps: proved anew, and the same files as in the tree
+  apps:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: bash tools/install-lean.sh "$RUNNER_TEMP/lean"
+      - run: PATH="$RUNNER_TEMP/lean/bin:$PATH" pnpm tsx tools/build-ui-lean.ts --check
