@@ -528,7 +528,8 @@ and files with modes and times.
   0.2 to 2 s for each G. A log that runs programs supplied by others should set a lower `maxFuel` for
   them than for its own.
 - **Commands as files.** `/bin` and `/usr/bin` hold the run's commands as read-only executable files,
-  so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`.
+  so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`. A resident process
+  sees them as a one-shot run does, and `/usr` as below.
 - **Headers and libraries in one place.** `/usr/include`, `/usr/lib` and `/usr/share` show what the run's packages have in the
   directory of that name, all in one, read-only. Of two files at one path, that of the package whose name comes first is shown. A package's
   library tree (`tool.libRoot`), which can be large and is a program's own, is not shown.

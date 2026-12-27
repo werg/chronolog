@@ -85,7 +85,7 @@ async function both(cas: ContentAddressedStore, bytes: Uint8Array, packages?: Re
 
 describe('paths outside the drive', () => {
   it('answers ENOENT for a missing path a program probes, EROFS only for a create, in both hosts', async () => {
-    const paths = strings(['/usr/lib/python3.13/os.py', '/usr', '/'])
+    const paths = strings(['/opt/lib/python3.13/os.py', '/opt', '/'])
     const open = (i: number, oflags: number) =>
       `(call $num (call $open (i32.const 3) (i32.const 0) ${paths.at(i)} (i32.const ${oflags}) (i64.const 0) (i64.const 0) (i32.const 0) (i32.const 16)))`
     const stat = (i: number) => `(call $num (call $stat (i32.const 3) (i32.const 0) ${paths.at(i)} (i32.const 256)))`

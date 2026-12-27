@@ -45,7 +45,7 @@ import {
 } from '@chronolog/records'
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, DRIVE_INLINE_WRITE_FILES, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, countCommittedVfsBelow, getCommittedVfsChildren, getCommittedVfsEntry,
-  isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
+  inPackages, isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, SYSTEM_DIRS, type DriveCommand, type DriveMove,
   isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot, type DriveTreeFile, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { BLOB_FILE_MAX_BYTES, PagedFile, putStagedContent, type PagedFileStore, type StagedContent, type StoredContent } from './paged-file.js'
@@ -305,7 +305,7 @@ function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): 
     [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
     (state.openFds ?? []).every((fd, at, all) => fd.content !== undefined ? isStoredContent(fd.content, links)
       : fd.contentOf !== undefined ? all.slice(0, at).some(earlier => earlier.fd === fd.contentOf && earlier.path === fd.path)
-      : fd.builtin !== undefined || fd.directory === true || (!fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
+      : fd.builtin !== undefined || fd.directory === true || (!fd.dirty && (inPackages(fd.path) || ChronologFs.split(fd.path) !== null)))
 }
 
 // What the host keeps of a process, its files' content by reference. It is in the checkpoint's own
@@ -2384,6 +2384,8 @@ function buildQuantumWasiHost(init: {
   const pkgMounted = init.packages.names().length > 0
   const pkgSub = (path: string): string | null => !pkgMounted ? null
     : path === '/pkg' ? '/' : path.startsWith('/pkg/') ? path.slice(4) : null
+  /** `path` where the packages are what a program sees (`PackageMounts.at`): `/pkg`, `/bin` and `/usr`. The last two are there without packages too, as in a one-shot run. */
+  const packaged = (path: string): string | null => inPackages(path) && (pkgMounted || !/^\/pkg(?:\/|$)/u.test(path)) ? path : null
 
   // `/tmp`, the process's own: outside the drive (`vfsAllow` never narrows it), written through on
   // every write, and what a store takes for it held to `tmpCap`.
@@ -2527,10 +2529,10 @@ function buildQuantumWasiHost(init: {
   const fromBefore = new WeakSet<PagedFile>()
   if (init.state.openFds !== undefined) {
     for (const saved of init.state.openFds) {
-      const pkg = saved.builtin ? null : pkgSub(saved.path)
+      const pkg = saved.builtin ? null : packaged(saved.path)
       const inChronolog = !saved.builtin && chronologFs !== null && ChronologFs.split(saved.path) !== null
       // A package or Chronolog virtual file is reopened from content, which the checkpoint does not copy.
-      const pkgNode = pkg === null || saved.directory ? null : init.packages.stat(pkg)
+      const pkgNode = pkg === null || saved.directory ? null : init.packages.at(pkg)
       const cfsNode = inChronolog && !saved.directory && saved.content === undefined ? chronologFs.stat(saved.path) : null
       if (saved.builtin || pkg !== null || inChronolog || tmpSub(saved.path) !== null || allowed(saved.path)) {
         const place = saved.content !== undefined || saved.contentOf !== undefined || saved.builtin || saved.directory ? undefined
@@ -2738,8 +2740,8 @@ function buildQuantumWasiHost(init: {
   const kindAt = (full: string): string | null | undefined => {
     if (ROOT_DIRS.has(full)) return 'dir'
     if (deviceInode(full) !== undefined) return 'device'
-    const pkg = pkgSub(full), inTmp = tmpSub(full)
-    if (pkg !== null) return init.packages.stat(pkg)?.kind ?? null
+    const pkg = packaged(full), inTmp = tmpSub(full)
+    if (pkg !== null) return init.packages.at(pkg)?.kind ?? null
     if (inTmp !== null) return tmpStat(inTmp)?.kind ?? null
     if (chronologFs !== null && ChronologFs.split(full) !== null) return chronologFs.stat(full)?.kind ?? null
     const sub = stripMnt(full)
@@ -3048,9 +3050,9 @@ function buildQuantumWasiHost(init: {
   }
   /** The file at `full` as the process sees it now, or the errno of running what is there. */
   function fileAt(full: string): PagedFile | number {
-    const pkg = pkgSub(full), inTmp = tmpSub(full)
+    const pkg = packaged(full), inTmp = tmpSub(full)
     if (pkg !== null) {
-      const node = init.packages.stat(pkg)
+      const node = init.packages.at(pkg)
       return node === null ? 44 : node.kind !== 'file' ? 2 : PagedFile.over(node.reader, pageStore) // ENOENT, EACCES
     }
     if (chronologFs !== null && ChronologFs.split(full) !== null) {
@@ -3175,14 +3177,15 @@ function buildQuantumWasiHost(init: {
     const entry = me.ext.table.files.get(fd)
     if (isStdio(entry) || entry?.kind === 'chronolog' || entry?.kind === 'device') return deviceStat(outPtr, entry!.kind === 'device' ? deviceInode(entry!.path)! : 0, extended)
     if (entry === undefined) return 8
-    const pkg = pkgSub(entry.path)
-    const node = pkg === null ? null : init.packages.stat(pkg)
+    const pkg = packaged(entry.path)
+    const node = pkg === null ? null : init.packages.at(pkg)
     const inTmp = tmpSub(entry.path)
     const sub = stripMnt(entry.path)
     const stored = entry.detached ? null : inTmp !== null ? tmpStat(inTmp) : sub !== null && allowed(entry.path) ? stat(sub) : null
     if (extended) {
       writePosixMode(dv(), outPtr, stored !== null ? withMode(entry.path, stored) : {
         kind: entry.kind === 'file' ? 'file' : 'dir', readOnly: pkg !== null || entry.path === '/',
+        ...(node?.kind === 'file' && node.executable && { mode: 0o555 }),
       })
     }
     const ino = node?.ino ?? stored?.ino
@@ -3202,11 +3205,11 @@ function buildQuantumWasiHost(init: {
     if (own !== undefined) return me.ext.table.files.has(own) || me.ext.table.handles.has(own) ? fdStat(own, outPtr, extended) : 44
     const device = deviceInode(full)
     if (device !== undefined) return deviceStat(outPtr, device, extended)
-    const pkg = pkgSub(full)
+    const pkg = packaged(full)
     if (pkg !== null) {
-      const node = init.packages.stat(pkg)
+      const node = init.packages.at(pkg)
       if (node === null) return 44
-      if (extended) writePosixMode(dv(), outPtr, { kind: node.kind, readOnly: true })
+      if (extended) writePosixMode(dv(), outPtr, { kind: node.kind, readOnly: true, ...(node.kind === 'file' && node.executable && { mode: 0o555 }) })
       writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.kind === 'file' ? node.size : 0 })
       return 0
     }
@@ -3568,10 +3571,10 @@ function buildQuantumWasiHost(init: {
       const exclusive = (oflags & 4) !== 0
       const trunc = (oflags & 8) !== 0
       const append = (fdflags & 1) !== 0
-      const pkg = pkgSub(full)
+      const pkg = packaged(full)
       if (pkg !== null) {
         // Packages are read-only: a file opens for reading, nothing is created or truncated.
-        const node = init.packages.stat(pkg)
+        const node = init.packages.at(pkg)
         if (node === null) return creat ? 69 : 44
         if (creat && exclusive) return 20
         if (directory && node.kind !== 'dir') return 54
@@ -3675,8 +3678,8 @@ function buildQuantumWasiHost(init: {
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (typeof full === 'number') return full
-      const pkg = pkgSub(full)
-      if (pkg !== null) return init.packages.stat(pkg) === null ? 44 : 28 // packages hold no links
+      const pkg = packaged(full)
+      if (pkg !== null) return init.packages.at(pkg) === null ? 44 : 28 // packages hold no links
       if (tmpSub(full) !== null) return tmpStat(tmpSub(full)!) === null ? 44 : 28 // nor does /tmp
       if (chronologFs !== null && ChronologFs.split(full) !== null) return chronologFs.stat(full) === null ? 44 : 28
       const sub = stripMnt(full)
@@ -3885,7 +3888,7 @@ function buildQuantumWasiHost(init: {
     fd_readdir: (fd: number, bufPtr: number, bufLen: number, cookie: bigint, outUsedPtr: number) => {
       const entry = me.ext.table.files.get(fd)
       if (entry === undefined) return 8
-      const pkg = pkgSub(entry.path)
+      const pkg = packaged(entry.path)
       const inTmp = tmpSub(entry.path)
       const inChronolog = chronologFs !== null && ChronologFs.split(entry.path) !== null
       if (pkg === null && inTmp === null && !inChronolog && !allowed(entry.path)) return ERRNO_NOTCAPABLE
@@ -3900,7 +3903,7 @@ function buildQuantumWasiHost(init: {
           .filter(path => path.startsWith(prefix) && !path.slice(prefix.length).includes('/')).sort()
         for (const path of names) items.set(path.slice(prefix.length), tmpStat(path)!)
       } else if (pkg !== null) {
-        const listed = init.packages.readdir(pkg)
+        const listed = init.packages.list(pkg)
         if (listed === null) return 44
         for (const item of listed) items.set(item.name, { kind: item.kind, path: item.name, ino: item.ino })
       } else if (inChronolog) {
@@ -3913,13 +3916,11 @@ function buildQuantumWasiHost(init: {
       } else if (entry.path === '/dev/pts') {
         for (const { name, ...item } of net.devicesIn(entry.path, 0)) items.set(name, item)
       } else if (sub === null) {
-        items.set('dev', { kind: 'dir', ino: DEV_DIR_INO })
-        items.set('mnt', { kind: 'dir', path: '/', ino: 1 })
-        if (pkgMounted) items.set('pkg', { kind: 'dir', path: '/', ino: 3 })
-        items.set('tmp', { kind: 'dir', path: '/', ino: TMP_ROOT_INO })
-        if (chronologFs !== null) {
-          for (const item of chronologFs.rootEntries()) items.set(item.name, { kind: item.kind, path: '/', ino: item.ino })
-        }
+        const dirs = [
+          ...SYSTEM_DIRS, { name: 'dev', ino: DEV_DIR_INO }, { name: 'mnt', ino: 1 }, ...(pkgMounted ? [{ name: 'pkg', ino: 3 }] : []), { name: 'tmp', ino: TMP_ROOT_INO },
+        ].map(dir => ({ ...dir, kind: 'dir' as const }))
+        // By name, as a one-shot run lists them
+        for (const { name, kind, ino } of [...dirs, ...chronologFs?.rootEntries() ?? []].sort((a, b) => a.name < b.name ? -1 : 1)) items.set(name, { kind, path: '/', ino })
       } else {
         if (stat(sub)?.kind !== 'dir') return 44
         const prefix = sub === '/' ? '/' : sub + '/'

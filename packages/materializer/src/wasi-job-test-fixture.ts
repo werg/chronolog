@@ -40,6 +40,7 @@ const CALLS = `
   (import "wasi_snapshot_preview1" "fd_readdir" (func $readdir (param i32 i32 i32 i64 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fdstat (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_filestat_get" (func $filestat (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_filestat_get" (func $path_stat (param i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "poll_oneoff" (func $poll (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))
@@ -101,6 +102,19 @@ const FUNCTIONS = `
       (call $num (i32.load (local.get $at))) (call $num (i32.load offset=4 (local.get $at))) (call $num (i32.load offset=8 (local.get $at)))
       (call $say (i32.add (local.get $at) (i32.const 16)) (i32.load offset=12 (local.get $at))) (call $say ';')
       (br_if $l (i32.lt_u (local.tee $at (i32.add (i32.add (local.get $at) (i32.const 16)) (i32.load offset=12 (local.get $at)))) (local.get $n)))))
+  ;; The errno of looking at a path; then its type and its size
+  (func $stat (param $at i32) (param $n i32) (local $rc i32)
+    (call $num (local.tee $rc (call $path_stat (i32.const 3) (i32.const 1) (local.get $at) (local.get $n) (i32.const 48))))
+    (if (i32.eqz (local.get $rc)) (then (call $num (i32.load8_u (i32.const 64))) (call $num (i32.load (i32.const 80))))))
+  ;; The names in a directory
+  (func $list (param $at i32) (param $n i32) (local $fd i32) (local $end i32)
+    (if (i32.lt_s (local.tee $fd (call $open (local.get $at) (local.get $n) (i32.const 0))) (i32.const 0)) (then (call $tell (local.get $fd)) (return)))
+    (if (call $readdir (local.get $fd) (i32.const 1024) (i32.const 1024) (i64.const 0) (i32.const 8)) (then (unreachable)))
+    (local.set $at (i32.const 1024)) (local.set $end (i32.add (i32.const 1024) (i32.load (i32.const 8))))
+    (loop $l (if (i32.lt_u (local.get $at) (local.get $end)) (then
+      (local.set $n (i32.load offset=16 (local.get $at)))
+      (call $say (i32.add (local.get $at) (i32.const 24)) (local.get $n)) (call $say ' ')
+      (local.set $at (i32.add (i32.add (local.get $at) (i32.const 24)) (local.get $n))) (br $l)))))
   ;; The PID of the child; 0 in the child
   (func $dofork (result i32) (if (call $fork (i32.const 0) (i32.const 32)) (then (unreachable))) (i32.load (i32.const 32)))
   ;; The errno of a wait, and the status where there is one
@@ -140,25 +154,27 @@ export const fork = (does: string) => `(if (i32.eqz (local.tee $pid (call $dofor
 export const $ = (name: string, ...args: (number | string)[]): string => `(call $${name} ${args.map(arg => typeof arg === 'number' ? `(i32.const ${arg})` : arg).join(' ')})`
 export const drop = (call: string) => `(drop ${call})`, num = (call: string) => $('num', call)
 export const LIMITS = { maxMemoryBytes: 1 << 20, maxFuel: 1_000_000_000 }
-export async function oneShot(bytes: Uint8Array, child?: Uint8Array) {
+/** Stores the packages of a run. */
+export type Packages = (cas: ContentAddressedStore) => Promise<Record<string, string>>
+export async function oneShot(bytes: Uint8Array, child?: Uint8Array, packages?: Packages) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
   const { output } = await executeWasiProcV3({
     cas, partition: 'public', context: {}, inputs: { args: ['t'] },
-    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, program: await put(bytes), packages: child === undefined ? {} : { child: await put(child) }, ...LIMITS },
+    descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, processes: WASI_PROC_V3_PROCESSES_V1, program: await put(bytes), packages: { ...(child === undefined ? {} : { child: await put(child) }), ...await packages?.(cas) }, ...LIMITS },
   })
   return output as { stdout?: string; exitCode?: number; signal?: number; rejected?: string }
 }
 
 /** Makes a step of a job. `cold`: on a device that has only the checkpoint. `run`: by which operation, with what drive, and who hears what it read. */
 export type Step = ((quantum: Record<string, JsonValue>, cold?: boolean, run?: { readonly context?: JsonValue; readonly intentId?: string; readonly reads?: (reads: JsonValue) => void }) => Promise<WasiProcV3QuantumOutput>) & { readonly cas: ContentAddressedStore }
-export async function job(bytes: Uint8Array): Promise<Step> {
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+export async function job(bytes: Uint8Array, mounts?: Packages): Promise<Step> {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), packages = await mounts?.(cas)
   const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, { allowWasi: true, residency: true, maxMemoryBytes: LIMITS.maxMemoryBytes, stackMemoryBytes: 64 * 1024 }), 'public')
   return Object.assign(async (quantum: Record<string, JsonValue>, cold = false, { context = {}, intentId, reads: hears }: Parameters<Step>[2] & object = {}) => {
     if (cold) clearWarmContinuationInstances()
     const { output, reads } = await executeWasiProcV3({
-      cas, partition: 'public', context, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, ...LIMITS },
+      cas, partition: 'public', context, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, ...(packages && { packages }), ...LIMITS },
       inputs: { timeMs: 1_000, ...(intentId === undefined ? {} : { intentId }), quantum: { entry: '_start', argv: ['t'], ...quantum } },
     })
     hears?.(reads as unknown as JsonValue)
@@ -172,8 +188,8 @@ export async function steps(step: Step, quantumFuel: number, cold = false): Prom
 }
 
 /** What the program prints, which exits with 0: in a one-shot run, in a job in one step and in many, and on devices that have only the checkpoints. */
-export async function prints(body: string, quantumFuel = 100): Promise<string> {
-  const bytes = program(body), once = await oneShot(bytes), step = await job(bytes)
+export async function prints(body: string, quantumFuel = 100, packages?: Packages): Promise<string> {
+  const bytes = program(body), once = await oneShot(bytes, undefined, packages), step = await job(bytes, packages)
   expect(once).toMatchObject({ exitCode: 0 })
   const whole = await steps(step, 100_000_000), kept = await steps(step, quantumFuel), loaded = await steps(step, quantumFuel, true)
   for (const outputs of [whole, kept]) expect(outputs.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: once.stdout })

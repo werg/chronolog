@@ -833,7 +833,7 @@ const PACKAGE_LIST_FAULT_NODES = 4096
 
 export type PackageMountNode =
   | { readonly kind: 'dir'; readonly ino: number }
-  | { readonly kind: 'file'; readonly ino: number; readonly size: number; readonly reader: BlobDagReader }
+  | { readonly kind: 'file'; readonly ino: number; readonly size: number; readonly reader: BlobDagReader; /** A command, as `/bin` has it. */ readonly executable?: true }
 
 /**
  * The immutable `/pkg/<name>` view a process sees: each named `chronolog-pkg/v1`, `chronolog-tree/v1`
@@ -845,6 +845,13 @@ export type PackageMountNode =
  */
 /** The directories of a package that `/usr` shows, those of all packages in one: headers, libraries to link and what describes them. */
 export const SHARED_DIRS: readonly string[] = ['include', 'lib', 'share']
+/** `/usr`'s own directories beside `bin`, with their inodes. */
+const USR_INODES: ReadonlyMap<string, number> = new Map(SHARED_DIRS.map((dir, i) => ['/' + dir, 24 + i]))
+const USR_INO = 21, BIN_INO = 22
+/** The directories a program finds the packages under (`PackageMounts.at`), as a listing of `/` has them beside `/pkg`. */
+export const SYSTEM_DIRS: readonly { readonly name: string; readonly ino: number }[] = [{ name: 'bin', ino: BIN_INO }, { name: 'usr', ino: USR_INO }]
+/** Whether `path` is where `PackageMounts.at` looks: read-only, and no part of the drive. */
+export const inPackages = (path: string): boolean => /^\/(?:pkg|bin|usr)(?:\/|$)/u.test(path)
 
 export class PackageMounts {
   readonly #cas: ContentAddressedStore
@@ -1068,6 +1075,33 @@ export class PackageMounts {
       }
     }
     return [...found.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  }
+
+  /**
+   * The node at `path` as a program sees the packages: `/pkg` has them, `/bin` and `/usr/bin` their
+   * commands as files, and `/usr` what they have in `SHARED_DIRS`. Null where nothing is.
+   */
+  at(path: string): PackageMountNode | null {
+    if (path === '/pkg' || path.startsWith('/pkg/')) return this.stat(path.slice(4) || '/')
+    if (path === '/usr') return { kind: 'dir', ino: USR_INO }
+    const usr = path.startsWith('/usr/'), sub = usr ? path.slice(4) : path
+    if (sub === '/bin') return { kind: 'dir', ino: BIN_INO }
+    if (sub.startsWith('/bin/')) {
+      const command = this.command(sub.slice(5))
+      return command && { ...command, executable: true }
+    }
+    if (!usr) return null
+    const own = USR_INODES.get(sub)
+    return own !== undefined ? { kind: 'dir', ino: own } : this.shared(sub)
+  }
+
+  /** The entries of the directory `path`, as `at` sees it; null when it is not one. */
+  list(path: string): { readonly name: string; readonly kind: 'file' | 'dir'; readonly ino: number }[] | null {
+    if (path === '/pkg' || path.startsWith('/pkg/')) return this.readdir(path.slice(4) || '/')
+    if (path === '/usr') return [{ name: 'bin', kind: 'dir', ino: BIN_INO }, ...[...USR_INODES].map(([dir, ino]) => ({ name: dir.slice(1), kind: 'dir' as const, ino }))]
+    const usr = path.startsWith('/usr/'), sub = usr ? path.slice(4) : path
+    if (sub === '/bin') return this.readdir('/')!.map(entry => ({ ...entry, kind: 'file' as const }))
+    return usr ? this.sharedEntries(sub) ?? (USR_INODES.has(sub) ? [] : null) : null
   }
 
   /** The sorted entries of the directory `sub`, or null when it is not one. */

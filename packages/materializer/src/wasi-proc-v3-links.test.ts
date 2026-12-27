@@ -6,6 +6,7 @@ import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackage
 import {
   executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROCESSES_V1, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
+import { $, prints, type Packages } from './wasi-job-test-fixture.js'
 import { device } from './wasi-proc-v3-test-fixture.js'
 import { PackageMounts } from './wasi-proc-v3-vfs.js'
 
@@ -164,6 +165,24 @@ it('reads a command\'s program in /bin and /usr/bin, and finds none where there 
   const tool = await putPackageDag(cas, { name: 'tool', runtime: 'wasi-proc-v3', tool: { bin: { tool: 'lib/tool.wasm' } }, files: { 'lib/tool.wasm': utf8('its bytes') } }, 'public')
   expect((await run([['cat', 'bin/tool'], ['cat', 'usr/bin/tool'], ['cat', 'bin/none']], { cas, over: { packages: { tool: tool.ref } } })).stdout)
     .toBe('00 its bytes 00 its bytes 44  ')
+})
+
+it('shows a job the commands in /bin and /usr/bin and the packages in /usr, as it does a one-shot run', async () => {
+  const packages: Packages = async cas => ({
+    tool: (await putPackageDag(cas, { name: 'tool', runtime: 'wasi-proc-v3', tool: { bin: { tool: 'lib/tool.wasm' } }, files: { 'lib/tool.wasm': utf8('1'.repeat(1024) + 'the rest'), 'include/tool.h': utf8('a header') } }, 'public')).ref,
+  })
+  const body = [
+    ...['/bin/tool', '/usr/bin/tool', '/bin', '/usr', '/usr/lib', '/usr/include/tool.h', '/bin/none', '/usr/none', '/usr/bin/tool/x'].map(path => $('stat', `'${path}'`)),
+    ...['/bin', '/usr/bin', '/usr', '/usr/include', '/usr/share'].map(path => $('list', `'${path}'`)),
+    // Read in two calls, between which the job is stopped and the file is opened again from its package
+    `(local.set $n ${$('open', "'/usr/bin/tool'", 0)})`, $('show', '(local.get $n)'), $('show', '(local.get $n)'), $('show', '(local.get $n)'),
+    // None of it can be written
+    `(call $num (call $path_mkdir (i32.const 3) '/usr/new')) (call $num (call $path_unlink (i32.const 3) '/bin/tool'))`,
+    `(call $num (call $path_open (i32.const 3) (i32.const 0) '/usr/bin/new' (i32.const 1) (i64.const 0x40) (i64.const 0x40) (i32.const 0) (i32.const 16)))`,
+  ].join('\n')
+  expect(await prints(body, 100, packages)).toBe(`0 4 1032 0 4 1032 0 3 0 0 3 0 0 3 0 0 4 8 44 44 44 tool tool bin include lib share tool.h ${'1'.repeat(1024)}the restEOF 69 69 69 `)
+  // Without packages the directories are there and empty
+  expect(await prints(`${$('list', "'/bin'")} ${$('list', "'/usr'")} ${$('stat', "'/usr/bin/tool'")}`)).toBe('bin include lib share 44 ')
 })
 
 it('shows in /usr/include, /usr/lib and /usr/share what the packages have there themselves, the first package by name first', async () => {

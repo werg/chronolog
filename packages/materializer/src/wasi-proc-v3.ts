@@ -34,7 +34,7 @@ import type { FetchMissing } from './derivation-job.js'
 import { loadedReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL } from './wasi-process-verifier.js'
 import {
   committedPathOf, listingDigest, vfsRegionDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
-  missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, SHARED_DIRS, stageDriveFiles, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot,
+  inPackages, missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, SYSTEM_DIRS, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { PagedFile, putStagedContent, walkStaged, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
@@ -1315,9 +1315,6 @@ const MAX_LINKS = 40, MAX_LINK_TARGET = 4095
 
 const normPath = (raw: string): string | null => normalizePosixPath(raw)
 
-/** The directories of `/usr` beside `bin`, which show those of all packages (`SHARED_DIRS`), with their inodes. */
-const USR_INODES: ReadonlyMap<string, number> = new Map(SHARED_DIRS.map((dir, i) => ['/' + dir, 24 + i]))
-
 function parentOf(p: string): string {
   if (p === '/') return '/'
   const idx = p.lastIndexOf('/')
@@ -1456,13 +1453,9 @@ export class DemandVfs {
     let content: Uint8Array | StoredFile | undefined
     if (path?.ns === 'mnt' && !this.#mntDeletedAnc(path.sub)) content = openCommittedVfsFile(this.#cas, this.#recordMntRead(path.sub), this.#partition)
     else if (path?.ns === 'pkg') {
-      const node = this.#pkg.stat(path.sub)
+      const node = this.#pkg.at(path.sub)
       if (node?.kind === 'file') content = node.reader
-    } else if (path?.ns === 'usr') {
-      const node = this.#pkg.shared(path.sub)
-      if (node?.kind === 'file') content = node.reader
-    } else if (path?.ns === 'bin') content = this.#pkg.command(path.sub.slice(1))?.reader
-    else if (path?.ns === 'chronolog') {
+    } else if (path?.ns === 'chronolog') {
       const node = this.#chronologFs?.stat(path.sub)
       if (node) content = chronologFileContent(node)
     }
@@ -1550,21 +1543,13 @@ export class DemandVfs {
     return ns === 'tmp' ? parentOf(sub) === '/' : sub === '/'
   }
 
-  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'bin' | 'usr' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
+  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
     const p = normPath(rawPath)
     if (p === null) return null
     if (p === '/') return { ns: 'root', sub: '/' }
     if (p === '/mnt') return { ns: 'mnt', sub: '/' }
     if (p.startsWith('/mnt/')) return { ns: 'mnt', sub: p.slice(4) }
-    if (p === '/pkg') return { ns: 'pkg', sub: '/' }
-    if (p.startsWith('/pkg/')) return { ns: 'pkg', sub: p.slice(4) }
-    if (this.#posix) {
-      if (p === '/usr') return { ns: 'usr', sub: '/' }
-      const bin = p.startsWith('/usr/') ? p.slice(4) : p
-      if (bin === '/bin') return { ns: 'bin', sub: '/' }
-      if (bin.startsWith('/bin/')) return { ns: 'bin', sub: bin.slice(4) }
-      if (p.startsWith('/usr/')) return { ns: 'usr', sub: bin }
-    }
+    if (this.#posix ? inPackages(p) : p === '/pkg' || p.startsWith('/pkg/')) return { ns: 'pkg', sub: p }
     if (p === '/dev') return { ns: 'dev', sub: '/' }
     if (p.startsWith('/dev/')) return { ns: 'dev', sub: p.slice(4) }
     if (p === '/tmp' || p.startsWith('/tmp/')) return { ns: 'tmp', sub: p }
@@ -1596,21 +1581,12 @@ export class DemandVfs {
       if (n === undefined) return null
       return { kind: n.kind, ino: n.ino, size: n.file?.byteLength ?? 0, mode: modeOf(n), updatedAtMs: n.updatedAtMs, ...(n.mtimeNs !== undefined ? { mtimeNs: n.mtimeNs } : {}), ...(n.target !== undefined ? { target: n.target } : {}), readOnly: false }
     }
-    if (s.ns === 'usr') {
-      const own = s.sub === '/' ? 21 : USR_INODES.get(s.sub)
-      if (own !== undefined) return { kind: 'dir', ino: own, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-    }
-    if (s.ns === 'bin') {
-      if (s.sub === '/') return { kind: 'dir', ino: 22, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-      const command = this.#pkg.command(s.sub.slice(1))
-      return command === null ? null : { kind: 'file', ino: command.ino, size: command.size, mode: 0o555, updatedAtMs: 0, readOnly: true }
-    }
-    if (s.ns === 'pkg' || s.ns === 'usr') {
-      const node = s.ns === 'pkg' ? this.#pkg.stat(s.sub) : this.#pkg.shared(s.sub)
+    if (s.ns === 'pkg') {
+      const node = this.#pkg.at(s.sub)
       if (node === null) return null
       return node.kind === 'dir'
         ? { kind: 'dir', ino: node.ino, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
-        : { kind: 'file', ino: node.ino, size: node.size, mode: 0o444, updatedAtMs: 0, readOnly: true }
+        : { kind: 'file', ino: node.ino, size: node.size, mode: node.executable ? 0o555 : 0o444, updatedAtMs: 0, readOnly: true }
     }
     // /mnt
     const o = this.mntOverlay.get(s.sub)
@@ -1628,16 +1604,14 @@ export class DemandVfs {
     if (s.ns === 'chronolog') return this.#chronologFs?.readdir(s.sub) ?? null
     if (s.ns === 'root') {
       const base: { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly mode?: number }[] = [
-        ...(this.#posix ? [{ name: 'bin', kind: 'dir' as const, ino: 22 }] : []),
         { name: 'dev', kind: 'dir', ino: 20 },
         { name: 'mnt', kind: 'dir', ino: 1 },
         ...(this.#posix ? [{ name: 'nix', kind: 'dir' as const, ino: 23 }] : []),
         { name: 'pkg', kind: 'dir', ino: 3 },
         { name: 'tmp', kind: 'dir', ino: 2 },
-        ...(this.#posix ? [{ name: 'usr', kind: 'dir' as const, ino: 21 }] : []),
       ]
-      if (this.#chronologFs !== null) {
-        return [...base, ...this.#chronologFs.rootEntries()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      if (this.#posix || this.#chronologFs !== null) {
+        return [...base, ...(this.#posix ? SYSTEM_DIRS.map(dir => ({ ...dir, kind: 'dir' as const })) : []), ...this.#chronologFs?.rootEntries() ?? []].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       }
       return base
     }
@@ -1656,12 +1630,7 @@ export class DemandVfs {
       }
       return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     }
-    if (s.ns === 'pkg') return this.#pkg.readdir(s.sub)
-    if (s.ns === 'usr') {
-      if (s.sub === '/') return [{ name: 'bin', kind: 'dir', ino: 22 }, ...[...USR_INODES].map(([dir, ino]) => ({ name: dir.slice(1), kind: 'dir' as const, ino }))]
-      return this.#pkg.sharedEntries(s.sub) ?? (USR_INODES.has(s.sub) ? [] : null)
-    }
-    if (s.ns === 'bin') return s.sub === '/' ? (this.#pkg.readdir('/') ?? []).map(entry => ({ ...entry, kind: 'file' as const })) : null
+    if (s.ns === 'pkg') return this.#pkg.list(s.sub)
     // /mnt
     const st = this.stat(rawPath)
     if (st === null || st.kind !== 'dir') return null
