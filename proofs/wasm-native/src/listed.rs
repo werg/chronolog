@@ -27,6 +27,8 @@ pub enum Beside {
     System = 2,
     /// The same in slices.
     Slices = 3,
+    /// With the system, in a run whose proofs are folded: they have another rate, and a module has tables of one of a few sizes ([`crate::folded::rooted`]).
+    Folded = 4,
 }
 
 /// What a root is of, besides the module: a circuit has room for modules of one form, so it takes no other root.
@@ -46,30 +48,27 @@ impl Form {
     }
 }
 
-/// A module, by the hash that a run knows it by, and one of its roots. One of several forms has several entries. So has a library: its lines are others where a program of the run has exceptions.
+/// A module, by one of its roots. The hash that a run knows it by is among its cells. One of several forms has several entries. So has a library: its lines are others where a program of the run has exceptions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Entry {
-    pub module: [u8; 32],
     pub form: Form,
     pub root: Root,
 }
 impl Entry {
-    /// `hash`: the module's. It isn't looked at whether the cells say the same.
-    pub fn new(hash: [u8; 32], beside: Beside, module: &Module, log_inverse_rate: usize) -> Self {
+    pub fn new(beside: Beside, module: &Module, log_inverse_rate: usize) -> Self {
         let form = Form {
             beside,
             log_rows: module.log_rows,
             log_inverse_rate,
         };
         Self {
-            module: hash,
             form,
-            root: module.pin(log_inverse_rate).root,
+            root: module.root(log_inverse_rate),
         }
     }
     fn digest(&self) -> [B128; 2] {
         let label = u128::from(self.form.label()).to_le_bytes();
-        cells(blake3::hash(&[&label[..], &self.module, &self.root].concat()).into())
+        cells(blake3::hash(&[&label[..], &self.root].concat()).into())
     }
 }
 fn cells(of: [u8; 32]) -> [B128; 2] {
@@ -105,6 +104,11 @@ impl List {
     pub fn digest(&self) -> [B128; 2] {
         record::path(&self.digests(), 0).1
     }
+    /// The same as bytes.
+    pub fn known_by(&self) -> [u8; 32] {
+        let [a, b] = self.digest().map(|half| u128::from(half).to_le_bytes());
+        [a, b].concat().try_into().expect("32 bytes")
+    }
 
     /// For modules of a run, by their places on the list, what a fold needs to show that they are there.
     pub fn show(&self, places: &[usize]) -> Result<Vec<Shown>, Error> {
@@ -129,22 +133,17 @@ pub struct Shown {
     pub others: Vec<[B128; 2]>,
 }
 
-/// A module of the list, in cells, which only the prover knows.
-pub struct Listed {
-    pub module: [Num; 2],
-    pub root: [Num; 2],
-}
-/// That the list with this digest has an entry of this form: the module and the root that it has. Without one, the same steps over zeros.
-pub fn record(digest: &[Num; 2], form: Form, shown: Option<&Shown>) -> Result<Listed, Error> {
+/// That the list with this digest has an entry of this form: the root that it has, in cells which only the prover knows. Without one, the same steps over zeros.
+pub fn record(digest: &[Num; 2], form: Form, shown: Option<&Shown>) -> Result<[Num; 2], Error> {
     let zeros = [B128::new(0); 2];
     let none = vec![zeros; LEVELS];
-    let (module, root, place, others) = match shown {
-        None => (zeros, zeros, 0, &none),
-        Some(s) if s.others.len() == LEVELS => (cells(s.entry.module), cells(s.entry.root), s.place, &s.others),
+    let (root, place, others) = match shown {
+        None => (zeros, 0, &none),
+        Some(s) if s.others.len() == LEVELS => (cells(s.entry.root), s.place, &s.others),
         Some(_) => return Err("a list of another size".into()),
     };
-    let (module, root) = (module.map(Num::said), root.map(Num::said));
-    let own = record::hash_of(&[&[Num::from(form.label())][..], &module, &root].concat());
+    let root = root.map(Num::said);
+    let own = record::hash_of(&[&[Num::from(form.label())][..], &root].concat());
     record::one_of(digest, own, place, others);
-    Ok(Listed { module, root })
+    Ok(root)
 }

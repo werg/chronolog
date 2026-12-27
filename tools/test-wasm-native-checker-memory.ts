@@ -37,7 +37,7 @@ async function ask(what: string, name: string, args: readonly (Uint8Array | numb
 
 for (const dir of readdirSync(fixtures).sort()) {
   const at = (file: string) => `${fixtures}/${dir}/${file}`, has = (file: string) => existsSync(at(file))
-  const module = read(`${root}packages/peer-session/wasm/${dir.startsWith('private-notes') ? 'private-notes' : 'private-balance'}.wasm`)
+  const module = read(dir.startsWith('drive-') ? `${root}proofs/system/fixtures/tool.wasm` : `${root}packages/peer-session/wasm/${dir.startsWith('private-notes') ? 'private-notes' : 'private-balance'}.wasm`)
   // Its run is of no program: only what a check takes counts, and the checker's own tests have its refusal
   if (dir.endsWith('last-slice')) continue
   if (has('slices.json')) {
@@ -51,6 +51,10 @@ for (const dir of readdirSync(fixtures).sort()) {
   const proof = read(at('proof.bin')), what = `${dir}, ${proof.length} bytes`
   if (has('list.bin')) await ask(what, 'chronolog_zk_verify_batch', [proof, read(at('list.bin'))])
   else if (has('program.bin')) await ask(what, 'chronolog_zk_verify_image', [proof, read(at('run.bin')), read(at('program.bin'))])
+  else if (dir === 'drive-mv-dir-folded') {
+    const known = await ask(`${dir}, the root`, 'chronolog_zk_root', [module, 4, 0], 35)
+    await ask(`${what}, by the root that was made here`, 'chronolog_zk_verify_roots', [proof, read(at('run.bin')), known])
+  }
   // Of many modules, whose roots are from a list
   else if (has('roots.bin')) await ask(what, 'chronolog_zk_verify_roots', [proof, read(at('run.bin')), read(at('roots.bin'))])
   else {

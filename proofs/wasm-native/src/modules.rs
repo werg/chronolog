@@ -185,7 +185,8 @@ impl Outline {
     pub fn kind(&self) -> Kind {
         match self.whose {
             Whose::Hidden => Kind::Hidden,
-            Whose::Program | Whose::System(_) => Kind::Known,
+            Whose::Program => Kind::Known,
+            Whose::System(_) => Kind::Beside,
             Whose::Own | Whose::Closing => Kind::Translation,
         }
     }
@@ -331,6 +332,18 @@ impl Modules {
         let all = parts.iter().map(|(_, p)| Module::new(&p.lines, &p.cells, &p.spans));
         Ok((outline, Self(all.collect::<Result<_, _>>()?)))
     }
+    /// The same with those from place 1 on in tables of these sizes, so that programs with other modules have the same outline.
+    pub fn within(program: &Program, sizes: &[[usize; 2]]) -> Result<(Outline, Self), Error> {
+        let parts = parts(program);
+        if parts.len() != sizes.len() + 1 {
+            return Err(format!("a run that knows {} modules, and places for {}", parts.len() - 1, sizes.len()).into());
+        }
+        let mut outline = Outline::with(program, &parts);
+        outline.modules.splice(1.., sizes.iter().copied());
+        let all = parts.iter().zip(&outline.modules).map(|((_, p), rows)| Module::within(&p.lines, &p.cells, &p.spans, *rows));
+        let all = all.collect::<Result<_, _>>()?;
+        Ok((outline, Self(all)))
+    }
 }
 
 /// A module as a check has it.
@@ -341,7 +354,12 @@ pub struct Rooted {
 }
 impl Rooted {
     pub fn of(parts: Parts, log_inverse_rate: usize) -> Result<Self, Error> {
-        let module = Module::new(&parts.lines, &parts.cells, &parts.spans)?;
+        let rows = known::log_rows([parts.lines.len(), parts.cells.len(), parts.spans.len()]);
+        Self::within(parts, rows, log_inverse_rate)
+    }
+    /// The same in tables of this size.
+    pub fn within(parts: Parts, log_rows: [usize; 2], log_inverse_rate: usize) -> Result<Self, Error> {
+        let module = Module::within(&parts.lines, &parts.cells, &parts.spans, log_rows)?;
         drop(parts);
         Ok(Self {
             log_rows: module.log_rows,

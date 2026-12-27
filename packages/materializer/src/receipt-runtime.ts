@@ -11,8 +11,8 @@ export interface ReceiptProof {
   /** Instead of the program: the roots of all modules that the run knows, the program first, as `root` gives them or as they are on a list that the caller trusts like the checker. */
   readonly roots?: Uint8Array
 }
-/** What a run has beside its modules (`Beside` in proofs/wasm-native/src/listed.rs): nothing, the system, or the system of one slice. */
-export type RunBeside = 1 | 2 | 3
+/** What a run has beside its modules (`Beside` in proofs/wasm-native/src/listed.rs): nothing, the system, the system of one slice, or the system in a run whose proof is folded. */
+export type RunBeside = 1 | 2 | 3 | 4
 export interface RootOf { readonly module: Uint8Array; readonly beside: RunBeside; /** Of a library: whether it's for programs with exceptions. */ readonly exceptions?: boolean }
 /** Bytes of a module's root, with the sizes of its tables and what it runs beside. */
 export const MODULE_ROOT_BYTES = 35

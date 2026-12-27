@@ -9,8 +9,8 @@ import { FuelMeter } from '../../packages/materializer/src/wasm-sandbox.js'
 export interface ProbeInput {
   /** `module`: the program of a Wasm-native proof. `image`: a jet's, an SP1 VK's or what a hidden program is known by, 32 bytes. Without them the receipt is one of the RISC Zero reference image. Byte fields accept base64 strings or byte arrays. */
   proofs: { name: string; profile?: WasiProcessProofProfile; receipt: string | number[]; journal: string | number[]; image?: string | number[]; module?: string | number[]
-    /** With `module`: the check goes by its root, which is made here, for a run beside the system (2) or a slice of a job (3). */
-    beside?: 2 | 3
+    /** With `module`: the check goes by its root, which is made here, for a run beside the system (2), a slice of a job (3) or a folded run beside the system (4). */
+    beside?: 2 | 3 | 4
     /** A proof that is right and of no run, as that of a job's last slice is: every checker refuses it as one. */
     noRun?: true }[]
 }

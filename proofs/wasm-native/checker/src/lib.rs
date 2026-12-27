@@ -48,6 +48,10 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
         // Only by roots: how many modules a run knows stands nowhere else
         Some(Read::Shards(With::System, shards)) if matches!(by, By::Roots(_)) => shards_hold(Beside::System, shards, run, by),
         Some(Read::Folded(What::Run, proof)) => folded_holds(&proof, run, by),
+        Some(Read::Folded(What::Process, proof)) => match by {
+            By::Roots(all) => process_holds(&proof, run, all),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -96,6 +100,15 @@ fn folded_holds(proof: &Folded, run: [u8; 32], by: By) -> bool {
     program.is_some_and(|program| {
         folded::verify(What::Run, &[run, program].concat(), proof).is_ok()
     })
+}
+
+/// A run with the system says which list its modules are on. The list is made here, of those that the caller names and trusts.
+fn process_holds(proof: &Folded, run: [u8; 32], all: &[Listed]) -> bool {
+    let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == Beside::Folded).map(|m| m.root).collect();
+    if roots.is_empty() || roots.len() != all.len() {
+        return false;
+    }
+    folded::list(&roots).is_ok_and(|list| folded::verify(What::Process, &[run, list.known_by()].concat(), proof).is_ok())
 }
 
 /// Whether what a hidden program is known by was made of a real module, lowered by the rules, and of its hash. Without that a run could be of other code than of the module that its name has.
@@ -239,7 +252,7 @@ pub unsafe extern "C" fn chronolog_zk_verify_roots(
     u32::from(wire::read_roots(roots).is_some_and(|roots| holds(proof, run, By::Roots(&roots))))
 }
 
-/// Writes to `to` what [`chronolog_zk_verify_roots`] takes for this module, 35 bytes. `beside`: 1 for a run that only has a name, 2 for one with the system, 3 for a slice; `exceptions`: 1 for a library of programs
+/// Writes to `to` what [`chronolog_zk_verify_roots`] takes for this module, 35 bytes. `beside`: 1 for a run that only has a name, 2 for one with the system, 3 for a slice, 4 for a folded one with the system; `exceptions`: 1 for a library of programs
 /// with exceptions, else 0. 0 if there are no such proofs of this module.
 /// # Safety
 /// The pointers are to as many bytes as is said.
@@ -249,6 +262,7 @@ pub unsafe extern "C" fn chronolog_zk_root(module: *const u8, module_len: usize,
         1 => Beside::Nothing,
         2 => Beside::System,
         3 => Beside::Slices,
+        4 => Beside::Folded,
         _ => return 0,
     };
     let module = unsafe { bytes(module, module_len) };

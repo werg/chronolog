@@ -16,7 +16,7 @@ fn with(sizes: &[Option<usize>]) -> Vec<(chronolog_wasm_native::chip::Chip, usiz
 #[test]
 fn every_class_is_sound_and_what_is_beyond_is_refused() {
     println!("kind class shards | queries code bus | worst sum");
-    for kind in [Kind::Known, Kind::Hidden, Kind::Translation] {
+    for kind in [Kind::Known, Kind::Beside, Kind::Hidden, Kind::Translation] {
         for class in CLASSES {
             let mut most = 0;
             for shards in [1usize, 2, 4, 20, 64, 1 << 10, 1 << 16] {

@@ -225,21 +225,39 @@ memory and its tables go.
 
 **A fold has the roots as secret numbers.** So one circuit serves for all modules of a size, and it has to show that the roots are right ones. It does that by a list (`src/listed.rs`):
 
-- An entry's digest is BLAKE3 over 16 bytes with its kind, the size of its tables and the rate, then the module's hash, then the root. The entries are the leaves of a tree with room for 4,096.
+- An entry's digest is BLAKE3 over 16 bytes with its kind, the size of its tables and the rate, then the root, which binds the whole module, its hash included. The entries are the leaves of a tree with room for 4,096.
 - The fold says **the digest of the list** and shows for each place that its root is a leaf, by the hashes on the way up. Which one it is stays in the prover's hands. The size and rate in the digest are constants of
   the circuit, so no root of another form is taken.
 - The same numbers go to the check of each shard: the whole gives them to its parts with everything else that all shards have in common.
 - **Whoever checks has the list from himself or from where he trusts it, never from the proof.** With a wrong list anything can be proved, since anybody can commit to lines that no module has. The digest that he
   compares says which modules a proof relied on. Someone who wants to rely on few makes a list of just those.
 
-A run that hides which modules it has still shows how many places its size has, so such a run takes at least two.
+**What the prover chooses, the system has to stand.** Which modules of the list are in which places is the prover's secret, so none of these may give a run that the reference doesn't have:
 
-Tests (`tests/known.rs`): modules in each other's places, another one of the list, a module hash, root, place or way that is changed, a right root listed for another form, and a run of a module that isn't on the list. In
+- A module that a run needs is left out: the system refuses the run. The program gets no error for it, since the reference would have gone on.
+- A module is there twice: the system refuses the run that looks it up. A library may be there in both of its forms, once each, and the system takes the one for the program that loads it.
+- The modules stand in another order: a program can't read the number of a module, so nothing that shows depends on it. This is by reading the code. *A test that shuffles the places (`stated::in_places`) is still to
+  be written.*
+
+A size shows how many places it has, and those that there are have one. That doesn't matter for an open run. One that hides its modules may only be told by a way that shows no number of them (below).
+
+Tests (`tests/known.rs`): modules in each other's places, another one of the list, a root, place or way that is changed, a right root listed for another form, and a run of a module that isn't on the list. In
 the last one every proof inside holds, and the digest is the one thing that is wrong.
 
 Proofs that aren't folded go by the same roots, which are open there: `src/modules.rs` has what a check knows besides, the *outline*. That is how the run begins, how many modules there are, and the size of each one's tables. The spaces that go by a module's place alone are the same for all programs, and those whose ends only a module knows are under its root.
 
-**What isn't there yet:** the sizes of runs with the system aren't chosen.
+**Runs with the system** are a third kind of folded proof (`What::Process` in `src/folded.rs`). One says the run's name and the digest of the list of its modules. The system's root is a constant of the circuit.
+Of 185 commands recorded in the sandbox 136 know one module, since the shell has all small commands inside, so there is **one place**, for the program.
+
+- **The device makes the list**, and nobody hands it a digest. The certificate names the modules. The device has the root of each from the module itself (`chronolog_zk_root` with 4, for the rate and the tables of
+  folded proofs) or from the list that it trusts for large ones (`moduleRoots`), and the checker hashes the list from just these roots, in their order (`folded::list`). So a proof that relied on any other module has
+  another digest. A root for a proof that isn't folded has another first byte and is refused.
+- **Tables of a module come in two sizes:** for 344,000 lines and 118,000 cells that aren't zero, and for 1,376,000 and 237,000, as the shell needs them (986,000 and 53,000). A module takes the smallest that it fits, so it
+  has one root. CPython has 3,070,000 lines and 468,000 cells, and fits neither.
+- **Sizes:** one or two shards of 2^23 words for small modules, and 1 to 128 shards of 2^25 words for both. In the first fold a shard's check costs as much as a shard of 2^24 words, whatever its class, so a few large
+  shards cost less than many small ones. Each table lies at a place of its own size, so tables that fit by the sum of their words can still take twice the room: a test asks the layout itself.
+- **A second place would cost every shard.** All arrays of pinned columns share one switch between fields, so a place costs a fold about 2,000 hashes a shard. Two places still fit into the circuit of 2^25 words,
+  and eight don't. Runs of more modules need one table for all of them, proved once for each set. *That isn't built.*
 
 ## A proof inside of a run
 
@@ -254,5 +272,5 @@ the journal (the other run's name, then its program's commitment). The rest is a
 
 ## What comes next
 
-1. Runs with the system ([WASM_NATIVE_PROCESSES.md](WASM_NATIVE_PROCESSES.md)) with a root for each module, their sizes, and the list beside the OS image. Python needs that and the sizes above.
+1. Folded runs of several modules, by one table for all of them, and a size for CPython.
 2. `given`, once the machine has the tuple.

@@ -2,7 +2,7 @@
 
 mod asked;
 
-use asked::case;
+use asked::{case, system_case};
 use binius_verifier::config::B128;
 use chronolog_wasm_native::{
     fold::Fold,
@@ -10,6 +10,7 @@ use chronolog_wasm_native::{
     machine::{Keep, Passes},
     record::{Num, record},
     stated,
+    listed::Beside,
 };
 use rand::rng;
 
@@ -20,7 +21,7 @@ fn a_folded_run_holds_for_its_name_alone() {
     let (run, name, known_by) = stated::run(&program, Some(&secret), &of, 1 << 24).unwrap();
     let known_by = known_by.unwrap();
     let says = |name: &[u8; 32], known_by: &[u8; 32]| [*name, *known_by].concat();
-    let size = What::Run.size_for(&run).unwrap();
+    let size = What::Run.size_for(&program, &run).unwrap();
     let with = SetUp::new(What::Run, size).unwrap();
     let sizes = What::Run.sizes().len();
     let proof = with.prove(&program, &run, &says(&name, &known_by), rng()).unwrap();
@@ -94,6 +95,52 @@ fn a_folded_run_holds_for_its_name_alone() {
     assert_eq!(again.proof.len(), len);
 }
 
+/// A command that works on files, by one proof that says its name and which modules it has.
+#[test]
+fn a_folded_run_with_the_system_holds_for_its_name_and_its_modules() {
+    let (of, module) = system_case("drive-mv-dir");
+    let program = folded::process(&module).unwrap();
+    let (run, name) = stated::run_process(&program, &module, of, 1 << 24).unwrap();
+    let root = folded::rooted(&module, false).unwrap();
+    let list = folded::list(&[root]).unwrap();
+    let size = What::Process.size_for(&program, &run).unwrap();
+    let with = SetUp::new(What::Process, size).unwrap();
+    let proof = with.prove_process(&program, &run, &name, &list, rng()).unwrap();
+    let holds = |name: &[u8; 32], roots: &[_], proof: &folded::Folded| {
+        let list = folded::list(roots).unwrap();
+        folded::verify(What::Process, &[*name, list.known_by()].concat(), proof).is_ok()
+    };
+    assert!(holds(&name, &[root], &proof));
+    eprintln!("size {size}, {} steps: {} bytes", run.steps, proof.proof.len());
+
+    // Another run, another list, and one with another module beside it: a proof says just which it was made for
+    let mut other = name;
+    other[31] ^= 1;
+    assert!(!holds(&other, &[root], &proof));
+    let (_, theirs) = system_case("filter-count");
+    let theirs = folded::rooted(&theirs, false).unwrap();
+    assert_ne!(theirs.root, root.root);
+    assert!(!holds(&name, &[theirs], &proof) && !holds(&name, &[], &proof) && !holds(&name, &[root, theirs], &proof));
+    // The same module as it is for proofs that aren't folded
+    let unfolded = stated::rooted(Beside::System, &module, false).unwrap();
+    assert!(!holds(&name, &[unfolded], &proof));
+    let mut sized = proof.clone();
+    for other in (0..=What::Process.sizes().len()).filter(|other| *other != size) {
+        sized.size = other as u8;
+        assert!(!holds(&name, &[root], &sized));
+    }
+    assert!(folded::verify(What::Run, &[name, list.known_by()].concat(), &proof).is_err());
+
+    // Nobody gets a proof by a list that doesn't have the module, nor of another name
+    let without = folded::list(&[theirs]).unwrap();
+    assert!(with.prove_process(&program, &run, &name, &without, rng()).is_err());
+    assert!(with.prove_process(&program, &run, &other, &list, rng()).is_err());
+    // A longer list does as well, and the proof is for that one
+    let both = folded::list(&[theirs, root]).unwrap();
+    let proof = with.prove_process(&program, &run, &name, &both, rng()).unwrap();
+    assert!(holds(&name, &[theirs, root], &proof) && !holds(&name, &[root], &proof));
+}
+
 /// A run that doesn't keep its rows makes them again while it is proved. It is one that would have few enough to keep them, so it only takes the smallest circuit.
 #[test]
 fn a_run_without_its_rows_folds_like_any_other() {
@@ -103,8 +150,8 @@ fn a_run_without_its_rows_folds_like_any_other() {
     let given = stated::given(Some(&secret), &of);
     let long = program.passes(&given, 1 << 24, of.max_fuel, None, Keep { rows: 0, snaps: 2 }).unwrap();
     assert_eq!((long.steps, long.n_rows()), (kept.steps, kept.n_rows()));
-    let size = What::Run.size_for(&long).unwrap();
-    assert_eq!(What::Run.size_for(&kept), Some(size));
+    let size = What::Run.size_for(&program, &long).unwrap();
+    assert_eq!(What::Run.size_for(&program, &kept), Some(size));
     let with = SetUp::new(What::Run, size).unwrap();
     let says = [name, known_by.unwrap()].concat();
     let proof = with.prove(&program, long, &says, rng()).unwrap();
@@ -117,8 +164,8 @@ fn a_translation_has_a_size() {
     for name in ["private-balance", "private-notes"] {
         let (module, _) = case(name);
         let (_, secret) = stated::hide(&module, [7; 32]).unwrap();
-        let (_, run, _) = stated::run_translation(&module, &secret, 1 << 28).unwrap();
-        let size = What::Translation.size_for(&run);
+        let (program, run, _) = stated::run_translation(&module, &secret, 1 << 28).unwrap();
+        let size = What::Translation.size_for(&program, &run);
         println!("{name}: {} steps, {size:?}", run.steps);
         assert!(size.is_some(), "{name}: {:?}", run.n_rows());
     }

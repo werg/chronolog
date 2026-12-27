@@ -129,6 +129,7 @@ export type WasiProcessEngine =
   /**
    * Our own proof of a program that all may know. `image`: its hash, which the run has to open. The checker goes by the program's root, which it makes itself or has from a list (`moduleRoots`).
    * `modules`: of a run with files or other programs, those that it knows beside the program, in the order of their places in the proof. One too many changes nothing, and with one missing there is no proof.
+   * A folded proof is for just this list.
    */
   | { readonly profile: 'wasm-native/v1'; readonly engine: 'program'; readonly image: string; readonly modules?: readonly RunModule[] }
   /**
@@ -233,10 +234,11 @@ function isOf(image: string, run: HandedRun): void {
 const MOST_RUN_MODULES = 510
 /** What a proof of a program that all may know is checked against: roots, or the program itself for one that is folded. Which it is stands behind the form's name (`With` in proofs/wasm-native/checker/src/wire.rs). */
 async function byModules(cas: ContentAddressedStore, receipt: Uint8Array, modules: readonly RunModule[], roots: ModuleRoots | undefined, fuel: FuelMeter): Promise<{ readonly module: Uint8Array } | { readonly roots: Uint8Array }> {
-  const [first, ...others] = modules, system = receipt[15] === 1
-  if (!system && others.length > 0) throw new Error('WASI_PROCESS_PROOF_FORMAT')
-  if (!system && receipt[15] !== 0) return { module: await readProofBlob(cas, first!.module, WASM_NATIVE_MAX_MODULE_BYTES, fuel) }
-  return { roots: await moduleRoots(cas, modules, system ? 2 : 1, { ...(roots === undefined ? {} : { roots }), fuel }) }
+  const [first, ...others] = modules, beside = ({ 0: 1, 1: 2, 7: 4 } as const)[receipt[15]!]
+  // Only beside the system there are others
+  if ((beside === undefined || beside === 1) && others.length > 0) throw new Error('WASI_PROCESS_PROOF_FORMAT')
+  if (beside === undefined) return { module: await readProofBlob(cas, first!.module, WASM_NATIVE_MAX_MODULE_BYTES, fuel) }
+  return { roots: await moduleRoots(cas, modules, beside, { ...(roots === undefined ? {} : { roots }), fuel }) }
 }
 /** What a receipt is checked against, once the caller trusts it for this run. Nothing: the verifier's own image. */
 async function trustedImage(cas: ContentAddressedStore, by: WasiProcessEngine, run: HandedRun, options: Omit<WasiProcessProofOptions, 'verifiedBatches'>, fuel: FuelMeter): Promise<{ readonly image?: Uint8Array; readonly modules?: readonly RunModule[] }> {

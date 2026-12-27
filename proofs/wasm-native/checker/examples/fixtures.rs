@@ -9,7 +9,7 @@ use chronolog_run_statement as statement;
 use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_native::{
     batch::{Batch, Entry},
-    folded::{SetUp, What},
+    folded::{self, SetUp, What},
     listed::Beside,
     machine::{Program, Run},
     modules,
@@ -43,7 +43,7 @@ const FOLDED: &str = "private-balance";
 fn folded(out: &str, name: &str, module: &[u8], [public, secret]: [Question; 2]) {
     let write = |kind: &str, file: &str, what: What, program: &Program, run: &Run, says: &[u8], keep: &[(&str, &[u8])]| {
         let start = std::time::Instant::now();
-        let size = what.size_for(run).expect("a size that is large enough");
+        let size = what.size_for(program, run).expect("a size that is large enough");
         let with = SetUp::new(what, size).expect("a circuit that is in the list");
         let proof = with.prove(program, run, says, rng()).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
         let bytes = wire::write_folded(what, &proof);
@@ -103,6 +103,9 @@ fn main() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
     let cases = std::fs::read(fixtures.join("../../system/cases.json")).expect("the cases");
     let cases: Value = serde_json::from_slice(&cases).expect("the cases");
+    if std::env::var_os("UNFOLDED").is_none() {
+        command(Path::new(&out));
+    }
     for (name, kinds) in CASES {
         let mut all = cases.as_array().expect("a list").iter();
         let input = &all.find(|c| c["name"] == name).expect("the case")["input"];
@@ -180,6 +183,34 @@ fn main() {
         }
     }
 }
+
+/// A command that works on files: a run with the system, by one folded proof. A device makes the root of its module (`roots.bin`) itself.
+fn command(out: &Path) {
+    let start = std::time::Instant::now();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let cases = std::fs::read(fixtures.join("../../system/cases.json")).expect("the cases");
+    let cases: Value = serde_json::from_slice(&cases).expect("the cases");
+    let mut all = cases.as_array().expect("a list").iter();
+    let input = &all.find(|c| c["name"] == COMMAND).expect("the case")["input"];
+    let (asked, module) = request::read(&input.to_string(), &fixtures).expect("a request");
+    let program = folded::process(&module).expect("a program");
+    let (run, name) = stated::run_process(&program, &module, asked, MOST_STEPS).expect("a run");
+    let root = folded::rooted(&module, false).expect("a root");
+    let size = What::Process.size_for(&program, &run).expect("a size that is large enough");
+    let with = SetUp::new(What::Process, size).expect("a circuit that is in the list");
+    let steps = run.steps;
+    let proof = with.prove_process(&program, run, &name, &folded::list(&[root]).expect("a list"), rng()).expect("a proof");
+    let bytes = wire::write_folded(What::Process, &proof);
+    let roots = [Listed { beside: Beside::Folded, root }];
+    assert!(holds(&bytes, &name, By::Roots(&roots)));
+    let dir = out.join(format!("{COMMAND}-folded"));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    for (file, bytes) in [("proof.bin", &bytes[..]), ("run.bin", &name), ("roots.bin", &wire::write_root(&roots[0]))] {
+        std::fs::write(dir.join(file), bytes).expect("written");
+    }
+    println!("{COMMAND} folded: {steps} steps, {} bytes, {:?}", bytes.len(), start.elapsed());
+}
+const COMMAND: &str = "drive-mv-dir";
 
 fn by(beside: Beside, module: &[u8]) -> [Listed; 1] {
     [Listed { beside, root: stated::rooted(beside, module, false).expect("a root") }]

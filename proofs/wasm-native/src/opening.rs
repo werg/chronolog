@@ -42,7 +42,6 @@ use binius_math::{
 use binius_prover::ring_switch::rs_eq_ind_from_factors;
 use binius_verifier::{
     config::{B1, B128},
-    ring_switch,
 };
 use rayon::prelude::*;
 
@@ -638,17 +637,47 @@ impl<E: FieldOps<Scalar = B128>> Known<E> {
             }
         }
         for (i, together) in together.into_iter().enumerate() {
-            let (place, none) = of(i, &self.place);
+            let none = of(i, &self.place).1;
             channel.assert_zero(together * none - self.together[i].clone())?;
-            let (at, none) = of(i, &at);
-            // One coordinate more than the array has: a claim's other coordinates are zero in the array, and count as their distance from 1
-            let len = 1 << place.len();
-            let place = [place, vec![E::one() - self.by[i].clone()]].concat();
-            let weight = ring_switch::eval_rs_eq(len, &place, &at, &switch);
-            channel.assert_zero(weight * none - self.weights[i].clone())?;
+        }
+        let mut arrays = vec![(PinSize { log_lanes: LOG_LANES, log_rows: at.len() - LOG_LANES }, &self.by[0])];
+        arrays.extend(sizes.iter().copied().zip(&self.by[1..]));
+        let weights = switched(&self.place, &at, &arrays, &switch);
+        for (i, weight) in weights.into_iter().enumerate() {
+            channel.assert_zero(weight * of(i, &at).1 - self.weights[i].clone())?;
         }
         Ok(())
     }
+}
+
+/// What weighs each of these arrays at `at` after the switch of a claim at `place`, with the array's factor from before the switch: upstream's `eval_rs_eq` for the coordinates that the array has.
+///
+/// That is a product of `1 + place + at` over the coordinates, in the tensor algebra, where each takes hundreds of steps. An array's coordinates are the first ones of the lanes and the last ones of the rows, so
+/// arrays share a product as far as they have the same, and one of a size that another has costs only its factor.
+fn switched<E: FieldOps<Scalar = B128>>(place: &[E], at: &[E], arrays: &[(PinSize, &E)], switch: &[E]) -> Vec<E> {
+    let and = |all: TensorAlgebra<B1, E>, i: usize| {
+        let other = all.clone().scale_horizontal(&at[i]);
+        all.scale_vertical(&(E::one() + &place[i])) + &other
+    };
+    let mut out = vec![E::zero(); arrays.len()];
+    let mut lanes = TensorAlgebra::<B1, E>::one();
+    for log_lanes in 0..=LOG_LANES {
+        if log_lanes > 0 {
+            lanes = and(lanes, log_lanes - 1);
+        }
+        let own = || arrays.iter().enumerate().filter(|(_, (size, _))| size.log_lanes == log_lanes);
+        let Some(most) = own().map(|(_, (size, _))| size.log_rows).max() else { continue };
+        let mut all = lanes.clone();
+        for log_rows in 0..=most {
+            if log_rows > 0 {
+                all = and(all, place.len() - log_rows);
+            }
+            for (i, (_, by)) in own().filter(|(_, (size, _))| size.log_rows == log_rows) {
+                out[i] = all.clone().scale_vertical(by).fold_vertical(switch);
+            }
+        }
+    }
+    out
 }
 
 /// The verifier's half of `product_sumcheck`: the point, and what is left of the sum.
@@ -791,6 +820,25 @@ mod tests {
 
     fn random(rng: &mut StdRng, n: usize) -> Vec<B128> {
         (0..n).map(|_| B128::random(&mut *rng)).collect()
+    }
+
+    /// Arrays of several sizes, two of them the same, each against upstream's own way.
+    #[test]
+    fn arrays_share_what_a_switch_costs() {
+        let rng = &mut StdRng::seed_from_u64(7);
+        let [place, at, switch] = [LOG_LANES + 9, LOG_LANES + 9, LOW].map(|n| random(rng, n));
+        let switch = eq_ind_partial_eval_scalars(&switch);
+        let sizes = [(4, 9), (4, 6), (2, 5), (4, 6), (3, 9)].map(|(log_lanes, log_rows)| PinSize { log_lanes, log_rows });
+        let by = after_one(random(rng, 4).into_iter());
+        let arrays: Vec<_> = sizes.into_iter().zip(&by).collect();
+        let all = switched(&place, &at, &arrays, &switch);
+        for ((size, by), weight) in arrays.into_iter().zip(all) {
+            let own = |point: &[B128]| [&point[..size.log_lanes], &point[point.len() - size.log_rows..]].concat();
+            // One coordinate more than the array has: those count as their distance from 1
+            let with = [own(&place), vec![B128::ONE - by]].concat();
+            let own = own(&at);
+            assert_eq!(weight, binius_verifier::ring_switch::eval_rs_eq(1 << own.len(), &with, &own, &switch));
+        }
     }
 
     fn folds<P>()
