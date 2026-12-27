@@ -518,7 +518,7 @@ impl LiveInstance {
             ASKED => Why::Asked,
             DONE => Why::Done(arguments(2).try_into().unwrap_or_else(|_| no())),
             LINKER..CALL => {
-                let which = (why - LINKER) as usize;
+                let which = fit(why - LINKER);
                 Why::Link(which, arguments(DL_FUNCTIONS[which].1))
             }
             CALL.. => {

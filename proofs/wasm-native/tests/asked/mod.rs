@@ -22,7 +22,7 @@ pub fn case(name: &str) -> (Vec<u8>, Question) {
         salt: asked.salt,
         args: asked.args.into_iter().map(String::into_bytes).collect(),
         input: asked.stdin,
-        environment: statement::environment(time, &asked.intent_id, &asked.cwd, &variables)
+        environment: statement::environment(time, &asked.intent_id, &variables)
             .unwrap(),
         place: b"a log, a topic".to_vec(),
         max_fuel: asked.max_fuel,

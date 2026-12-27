@@ -13,7 +13,7 @@ use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, CLAIMED, Class, GLOBALS, Keep, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, TABLES, chips},
+    machine::{CLAIMED, Class, GLOBALS, Keep, Lie, MEMORY_MASK, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, TABLES, chips},
     stated,
     system::System,
 };
@@ -164,7 +164,9 @@ fn a_call_is_answered_by_the_system() {
     let run = deaf.run(&asked, MOST).unwrap();
     assert!(!fits(&honest, &run));
     let mut facts = honest.clone();
-    let begins = facts.facts.iter().position(|(_, v)| *v & OWNER_MASK != 0 && *v >> 58 == ALONE >> 58);
+    // The frame that the program begins in. The system adds the numbers of the owner to it
+    let frame = honest.guest.as_ref().unwrap().first_frame() & !(OWNER_MASK | MEMORY_MASK);
+    let begins = facts.facts.iter().position(|(_, v)| *v == frame);
     facts.facts[begins.unwrap()].1 ^= 3 << OWNER;
     if let Ok(run) = facts.run(&asked, MOST) {
         assert!(!fits(&honest, &run));

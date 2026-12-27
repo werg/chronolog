@@ -967,11 +967,12 @@ fn own_root(name: &str) -> OwnRoot {
     let read = |line: &str| {
         let mut words = line.split(' ');
         let mut number = || words.next()?.parse::<u64>().ok();
-        let [line, frame, lines, cells] = [number()?, number()?, number()?, number()?];
+        let [line, frame] = [number()?, number()?];
+        let [lines, cells] = [number()?, number()?].map(|n| usize::try_from(n).ok());
         let root = words.next().filter(|root| root.len() == 64)?;
         let byte = |i: usize| u8::from_str_radix(root.get(2 * i..2 * i + 2)?, 16).ok();
         let root: Option<Vec<u8>> = (0..32).map(byte).collect();
-        let module = Rooted { log_rows: [lines as usize, cells as usize], root: root?.try_into().ok()? };
+        let module = Rooted { log_rows: [lines?, cells?], root: root?.try_into().ok()? };
         Some(OwnRoot { begins: [line, frame], module })
     };
     line.and_then(read).unwrap_or_else(|| panic!("no root of {name}: run the example own_roots"))
@@ -1072,11 +1073,13 @@ mod tests {
     /// Each of these tables has a size that a proof may have, and their rows more tuples than a number of 32 bits counts.
     #[test]
     fn a_shard_has_places_for_all_of_its_rows() {
+        // The tables of a module want room of their own
+        let outline = Outline { modules: vec![], ..Outline::of(&translation()) };
         let of = |large: &[usize]| {
             let mut each = vec![Some(3); chips().len()];
             each[HIDDEN].fill(None);
             large.iter().for_each(|k| each[*k] = Some(30));
-            system_at(&Outline::of(&translation()), &Sizes::Each(each, vec![]), 1, 1, false).err().map(|e| e.to_string())
+            system_at(&outline, &Sizes::Each(each, vec![]), 1, 1, false).err().map(|e| e.to_string())
         };
         assert_eq!(of(&[]), None);
         for k in (0..chips().len()).filter(|k| !HIDDEN.contains(k)) {

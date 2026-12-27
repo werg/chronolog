@@ -1512,7 +1512,7 @@ impl Machine {
     /// What the system says of a run that it has just refused. Nothing hangs on it.
     fn refusal(&mut self, memory: u64) -> Option<String> {
         let [at, len] = [0, 1].map(|i| self.cell(Border::Refused.cell() + i).value);
-        let bytes = (at..at + len.min(1000)).map(|at| self.cell(memory + at / 8).value.to_le_bytes()[at as usize % 8]).collect::<Vec<_>>();
+        let bytes = (at..at + len.min(1000)).map(|at| self.cell(memory + at / 8).value.to_le_bytes()[(at % 8) as usize]).collect::<Vec<_>>();
         (len > 0).then(|| String::from_utf8_lossy(&bytes).into_owned())
     }
     /// From now on what a block has is saved before it's used.

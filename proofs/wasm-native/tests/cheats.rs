@@ -1,6 +1,7 @@
 //! Runs that never happened, by whoever may choose every row freely: none has a proof.
 
 use chronolog_wasm_native::chip::Chip;
+use chronolog_wasm_native::lower;
 use chronolog_wasm_native::machine::{
     Class, FRAME, FUEL_BIT, Inst, Program, Run, Runs, Shards, Shown, Space, Unit, WINDOW, chips,
 };
@@ -39,6 +40,13 @@ fn program(lines: Vec<Inst>, memory_pages: u32) -> Program {
         ..Default::default()
     }
 }
+/// Tables that are large enough for the rows that were added.
+fn with_room(run: &mut Run) {
+    let rows = run.n_rows();
+    for (log, n) in run.logs.iter_mut().zip(rows.into_iter().map(|(_, n)| n)) {
+        *log = log.map(|log| log.max(n.next_power_of_two().ilog2() as usize));
+    }
+}
 fn used(run: &Run) -> Vec<(Chip, usize)> {
     chips()
         .into_iter()
@@ -60,6 +68,12 @@ fn holds(program: &Program, run: &Run, shown: &Shown) -> bool {
         system.verify(&[], &boundary, &proof).is_ok()
     };
     let open = holds(false);
+    if !open && std::env::var("LOOK").is_ok() {
+        let (chips, columns) = (used(run), run.columns());
+        let all: Vec<_> = chips.iter().map(|(c, _)| c).zip(&columns).collect();
+        all.iter().filter_map(|(c, t)| c.check(t).err()).for_each(|e| println!("row: {e}"));
+        chronolog_wasm_native::bus::leftovers(&all, &boundary).iter().take(8).for_each(|l| println!("left: {l:x?}"));
+    }
     // The same rows in three proofs
     let (system, shards) = sharded(program, run, 3, false);
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
@@ -190,6 +204,7 @@ fn a_cell_has_one_history() {
         other
             .rows_of("cells")
             .extend([on, 1, 0, cell, cell, 0, 0, time, 1]);
+        with_room(&mut other);
         others.push(other);
     }
     for run in others {
@@ -439,6 +454,8 @@ fn a_region_is_born_once() {
         let mut program = program(lines, 0);
         program.first.own = true;
         program.first.system = Some(0);
+        // There is one module besides, of which nothing is said
+        program.facts = vec![(Space::Facts.first_cell(), 1)];
         program
     };
     let end = LAST_NUMBERS[1];
@@ -569,15 +586,24 @@ fn cells_at_rest_are_not_opened() {
     check(&[(at + 1, added, 0)], at, false);
     check(&[(at + 1, end - 1, 0)], at, false);
     check(&[(end, end + 7, 0)], at, false);
-    check(&[(added, end, 1)], at, false);
-    check(&[(added, end + 1, 1)], at, false);
+    // Of pages that are added there is one chain, over all memories ([`Outline::grown`]). It holds that nobody opens these, since no memory gets there; and it ends where the last memory does
+    let all = first + (lower::program::NUMBERS << (WINDOW + 1 - 3));
+    check(&[(added, end, 1)], at, true);
+    check(&[(added, all - 1, 1)], at, true);
+    check(&[(added, all, 1)], at, false);
+    check(&[(added, all + 1, 1)], at, false);
+    check(&[(first - 1, at, 1)], at, false);
+    // Nor does it help to go beyond the memory with a cell that is opened
+    check(&[(added, all - 1, 1)], new, false);
     // Two that share a cell
     check(&[(at + 1, at + 9, 0), (at + 9, at + 12, 0)], at, false);
     // Neither of the chains, and that of the other pages
     check(&[(at + 1, at + 9, 2)], at, false);
     check(&[(added, added + 6, 0)], new, false);
-    // A page that was there at first isn't in the other chain. With a system that one begins where the memories do, and there this would hold and say nothing: whoever takes the line has to know
-    check(&[(at, at, 1)], at, false);
+    // A page that was there at first isn't in the other chain, so this holds and says nothing of the cell that is opened: whoever takes the line has to know which pages were there (seal/system/src/slices.rs)
+    let p = resting(&[(at, at, 1)], load(at), (2, 3));
+    let run = opened(&p);
+    assert!(holds(&p, &run, &run.shown) && p.run(&[], 1 << 10).is_err());
     // Nor are there cells between nowhere and nowhere
     check(&[(at + 1, at, 0)], at, false);
     check(&[(at + 9, at + 1, 0)], at, false);

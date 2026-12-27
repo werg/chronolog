@@ -31,7 +31,7 @@ fn several_proofs_become_one() {
             salt: [3; 32],
             args: vec![arg.into()],
             input: vec![],
-            environment: chronolog_run_statement::environment(0, "", "/", &[]).unwrap(),
+            environment: chronolog_run_statement::environment(0, "", &[]).unwrap(),
             place: b"somewhere".to_vec(),
             max_fuel: 1 << 30,
             max_memory: 1 << 20,
