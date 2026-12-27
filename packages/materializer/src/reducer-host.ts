@@ -12,7 +12,7 @@
  */
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError, casTransferBatches } from '@chronolog/records'
-import { assertKnownOptions, optionKeys, perfCount } from '@chronolog/canonical'
+import { assertKnownOptions, getOwn, optionKeys, perfCount } from '@chronolog/canonical'
 import { TopicPage, applyWorkerJetReport, topicSource, COMPUTE_PRIORITIES, computePoolCap, detectEnvironment, keptProgramBytes, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type TopicSource, type WireJetReport, type WireJets } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
@@ -173,10 +173,12 @@ export interface WireTopics {
  * instead, and the worker gives the sandbox a proxy that asks the session (`HOST_READS`).
  */
 export interface WireInvocation {
-  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive'>
+  readonly rest: Omit<ReducerInvocationInput, 'cas' | 'domains' | 'onDomainRead' | 'onCasRead' | 'onMachineWorkingSets' | 'topics' | 'state' | 'imports' | 'builtins' | 'topicBindings' | 'stateTopic' | 'derive' | 'authorityGrants'>
   readonly hostReads: readonly HostReadKind[]
   readonly state: { readonly topic: string } | { readonly value: JsonValue }
   readonly topics: WireTopics
+  /** What the command's author holds (`authorityGrants`): about anybody else the call asks (`grants`). */
+  readonly authorHolds: readonly string[]
   readonly imports?: ReducerInvocationInput['imports']
   readonly builtins?: ReducerInvocationInput['builtins']
   /** Topics have programs that answer queries (`WireTopic.binding`). */
@@ -256,6 +258,7 @@ export type FromWorker =
  *   `{ topics, topicBindings, imports }`. The sandbox's pending-derivation retry runs it again.
  * - `topicState`: a topic the call's mirror doesn't hold. `topicList`: all of them, for a call that
  *   lists the topics (`chronolog_topics` in SQL).
+ * - `grants`: what `who` holds by the call's `authorityGrants`, or without `who` all of them.
  * - `topicQuery`: a WASI derivation job's `chronolog_proc.log_query`, answered by the job's
  *   `queryTopic(topic, query)` (the asking reducer's view, through the topic's program).
  * - `programBuild`: a WASI derivation job's builds (`WasiProgramBuilds`): with `key` (and
@@ -276,6 +279,7 @@ export interface HostReadPayloads {
   readonly derive: { readonly request: DeriveRequest }
   readonly topicState: { readonly name: string }
   readonly topicList: Record<string, never>
+  readonly grants: { readonly who?: string }
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string } | { readonly key: string; readonly programRef: string; readonly format: string }
   readonly missing: MissingContent
@@ -364,6 +368,12 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
       const source = sourceOf(input.topics), out: (readonly [string, WireTopic])[] = []
       for (const name of source.names()) out.push([name, await topicFor(source, input.topicBindings, name)])
       return out
+    },
+  },
+  grants: {
+    offered: (context: HostReadContext): boolean => context.input !== undefined,
+    async serve({ input }: HostReadContext, { who }: HostReadPayloads['grants']): Promise<Readonly<Record<string, readonly string[]>> | readonly string[]> {
+      return who === undefined ? { ...input?.authorityGrants } : getOwn(input?.authorityGrants, who) ?? []
     },
   },
   topicQuery: {
@@ -1093,7 +1103,7 @@ function answer(reply: Done, hostFailure: Pending['hostFailure']): unknown {
 
 function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, runtime: QuickJsSandboxOptions['builtins']): WireInvocation {
   // Session callbacks never cross: the worker gets proxies for the host reads they answer
-  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, ...rest } = input
+  const { cas: _cas, onCasRead: _onCasRead, onMachineWorkingSets: _onMachineWorkingSets, derive: _derive, priority: _priority, nested: _nested, domains: _domains, onDomainRead: _onDomainRead, topics, state, stateTopic, imports, builtins, topicBindings, authorityGrants, ...rest } = input
   if (stateTopic !== undefined) want(mirror, [stateTopic])
   const sent = topicDelta(mirror, topics, topicBindings)
   const stateRef: WireInvocation['state'] = stateTopic !== undefined && state !== null && typeof state === 'object' && mirror.topics.get(stateTopic)?.value === state
@@ -1103,6 +1113,7 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, 
     hostReads: hostReadKinds({ input, builtins: runtime }),
     state: stateRef,
     topics: sent,
+    authorHolds: getOwn(authorityGrants, input.tx?.author ?? '') ?? [],
     bound: topicBindings !== undefined,
     observeReads: input.onCasRead !== undefined,
     ...(input.onMachineWorkingSets !== undefined ? { observeWorkingSets: true as const } : {}),

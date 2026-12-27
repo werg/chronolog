@@ -44,14 +44,18 @@ A log runs one under the interpreter `batch`. All topics of the program are boun
 
 ```ts
 await session.bindTopic({
-  domain: 'bank', topic: ['account/*', 'asset/*'], interpreter: 'batch', module: 'cas:sha256-…',
-  config: batchConfig(programsOwnBytes),            // and the limits, BATCH_LIMITS if you name none
+  topic: ['bank/account/*', 'bank/asset/*'], interpreter: 'batch', module: 'cas:sha256-…',
+  config: batchConfig(programsOwnBytes, undefined, 'bank'),   // the limits, BATCH_LIMITS if you name none, and below which name it stands
   initialState: await putGenesis(cas, genesisBytes),
 })
-const { topics } = await session.boundOf('bank', 'account/*', payload)
-await session.authorCommand({ domain: 'bank', topic: topics[0].name, command: 'entry', input: payload })
-await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        // also queryFinal and queryAtSnapshot
+const { topics } = await session.boundOf('bank/account/*', payload)
+await session.authorCommand({ topic: topics[0].name, command: 'entry', input: payload })
+await session.query('bank/account/*', { name: 'ledger/read/1', ask })        // also queryFinal and queryAtSnapshot
 ```
+
+- **It stands anywhere in the tree.** The program names topics from its command's bytes alone, here `account/7f…`. Its binding says below which name it stands (`below: 'bank'`, or nothing for the
+  root). The log puts that name and a `/` before every name that the program gives, and takes them away from every name that it tells the program. So calls, rights and states have the topic's one name,
+  `bank/account/7f…`, and the program knows nothing of `bank`. All names it is bound to have to be below it (`BATCH_GENESIS_REFUSED`), and it stays there: a new version with another `below` is refused.
 
 | Call of `LogSession` | What it gives |
 |---|---|
@@ -73,7 +77,7 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
   ([PARALLEL_FOLDS.md](PARALLEL_FOLDS.md#batch-programs)). Then the author needs `write` for the others.
 - **What runs it is loaded when a log has such a binding**, and never before. A log without one loads nothing of it.
 - **A module that is no program, a config or a beginning that it doesn't take** don't stop the log: every device refuses its facts alike.
-- **`factFuel` of the domain has to be at least what a fact can count** (`fuel` of `boundOf`). Otherwise it is refused with `FACT_FUEL_EXCEEDED`.
+- **`limits.fuel` of the domain has to be at least what a fact can count** (`fuel` of `boundOf`). Otherwise it is refused with `FACT_FUEL_EXCEEDED`.
 - **A part of the state that can't be read is no outcome.** The fold stops before that fact and shows what came before it (`interruptedFolds`). It goes on
   when the part is there.
 - **A session merges what was only added** when a fold ends. What a `merge` can't put in yet waits in the topic and is stored with it.
@@ -90,7 +94,7 @@ device that runs the program, never the service.** The service holds and passes 
   program accepts it, or takes something for it, the device keeps it and passes it on. Of any other nothing stays, and nobody hears of it from there. Of
   two payments with the same money the first one comes in.
 - **What comes to nothing counts against who sent it:** the link, or the caller of a service. Counted is the fuel that `bound` announces, not the number
-  of entries. One sender may have 16 of the costliest entries of the domain (`factFuel`) tried in vain in a minute, all together 64 (`TRIED`). What is
+  of entries. One sender may have 16 of the costliest entries of the domain (`limits.fuel`) tried in vain in a minute, all together 64 (`TRIED`). What is
   covered costs nothing.
 - **An entry that a certificate or a counting vote names is taken always,** whatever comes of it here. One that a member only proposes in a batch is taken on that
   member's account: it may cost as much as one sender's, and no other member's proposals suffer from it.

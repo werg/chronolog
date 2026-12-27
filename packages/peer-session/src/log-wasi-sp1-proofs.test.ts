@@ -3,21 +3,26 @@ import { createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import {
-  computeMerkleRamRoot4KiB, createSp1ProverClient,
-  parseWasiProcessChainJournal, proveQuantumChainViaClient,
-
+  adoptWasiProcessProof, computeMerkleRamRoot4KiB, createSp1ProverClient, DerivationClaimIndex, DerivationTable,
+  parseWasiProcessChainJournal, parseWasiSp1CompileJournal, proveQuantumChainViaClient,
+  putWasiProcessBatchProof, putWasiProcessChainProof, putWasiProcessProof, putWasiSp1CompileProof,
   QuickJsSandbox, runWasiProcessForProof, verifyWasiProcessChainProof,
-
-  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
-  WASI_SP1_AGGREGATOR_VK, WASI_SP1_QUANTUM_VK,
+  wasiProcessBatchProofClaimNote, wasiProcessChainProofClaimNote, wasiProcessProofClaimNote,
+  wasiSp1CompileProofClaimNote, wasiSp1VkNote, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_HOST_REF, WASI_SP1_COMPILER_VK, WASI_SP1_QUANTUM_VK,
+  type WasiProcessSp1Build,
 } from '@chronolog/materializer'
+import { DeriveKeyMemo } from '../../materializer/src/derive-bridge.js'
 import { scenarioStore, type Case } from '../../materializer/src/wasi-process-proof-fixture.js'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag } from '@chronolog/records'
+import { entryBy } from '../../kernel/src/entry.fixture.js'
+import { written } from './entries.fixture.js'
 import { createLogIdentity } from './log-session-identity.js'
 import { createLog, LogService, LogSession } from './log-session.js'
 
 const FIXTURES = new URL('../../../proofs/wasi/fixtures/', import.meta.url)
 const CASES = JSON.parse(readFileSync(new URL('cases.json', FIXTURES), 'utf8')) as Case[]
+const COMPILER_ID = 'chronolog-wasm-compiler/0.1.0+rv64im-sp1-v6.10.0'
 
 const NOTES_REDUCER = `
 import { derive } from 'chronolog:derive';
@@ -47,6 +52,396 @@ function readSp1Fixture(name: string) {
 }
 
 describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingestion for LogSession', () => {
+  it('ingests on-log VK attestation + single/batch proof notes and resolves claims-only DerivationTable with zero manual trustedJetImages', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const authority = createLogIdentity()
+
+    const items = await Promise.all((['notes', 'pipeline', 'call-fork'] as const).map(async name => {
+      const c = CASES.find(x => x.name === name)!
+      const st = await scenarioStore(c.scenario, cas)
+      const run = await runWasiProcessForProof({
+        cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic,
+      })
+      const fx = readSp1Fixture(name)
+      const sp1: WasiProcessSp1Build = {
+        format: 'chronolog-wasi-sp1-build/v1',
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
+        compiler: COMPILER_ID,
+        baseHost: WASI_SP1_BASE_HOST_REF,
+        vkHash: fx.vkHex,
+      }
+      const req = { fn: st.fn, inputs: st.inputs, context: st.context }
+      const drvHash = new DeriveKeyMemo().keys(req, {
+        profile: st.descriptor.profile, maxFuel: st.descriptor.maxFuel, maxMemoryBytes: st.descriptor.maxMemoryBytes,
+      }).drvHash
+      return { name, st, run, fx, sp1, req, drvHash }
+    }))
+
+    // 1. Build a single proof (for notes) and a 3-in-1 recursive batch proof (for notes + pipeline + call-fork).
+    const singleProof = await putWasiProcessProof(cas, {
+      profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: items[0]!.fx.vkHex, sp1: items[0]!.sp1,
+      receipt: items[0]!.fx.receipt, run: items[0]!.run,
+    })
+    const batchFx = readSp1Fixture('batch-3')
+    const batchProof = await putWasiProcessBatchProof(cas, {
+      receipt: batchFx.receipt, batchJournal: batchFx.journal, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
+      entries: items.map(i => ({
+        profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: i.fx.vkHex, sp1: i.sp1, run: i.run,
+      })),
+    })
+
+    // 2. Author signed log entries that give a word on each build, and the batch proof note — exactly as LogSession.ingestClaims sees them.
+    const vkEntry = entryBy(authority.signingSeed, 1000, {
+      notes: items.map(i => wasiSp1VkNote(i.sp1)),
+    })
+
+    const batchEntry = entryBy(authority.signingSeed, 1001, {
+      notes: [
+        wasiProcessBatchProofClaimNote(items.map(i => i.drvHash), batchProof),
+        wasiProcessProofClaimNote(items[0]!.drvHash, singleProof),
+      ],
+    })
+
+    const index = new DerivationClaimIndex()
+    index.ingest(vkEntry, 'public')
+    index.ingest(batchEntry, 'public')
+
+    expect(index.vkWords('public')).toHaveLength(3)
+    expect(index.vkWords('public', ({ signerHex, factId }) => signerHex === authority.id && factId === vkEntry.id)).toHaveLength(3)
+    expect(index.vkWords('public', ({ signerHex }) => signerHex !== authority.id)).toHaveLength(0)
+    expect(index.vkWords('public', ({ factId }) => factId !== vkEntry.id)).toHaveLength(0)
+    expect(index.proofs(items[0]!.drvHash, 'public')).toHaveLength(2) // batch + single
+    expect(index.proofs(items[1]!.drvHash, 'public')).toHaveLength(1) // batch
+    expect(index.proofs(items[2]!.drvHash, 'public')).toHaveLength(1) // batch
+    // Proof notes must not pollute ordinary execution claim lists!
+    expect(index.claims(items[0]!.drvHash, 'public')).toHaveLength(0)
+
+    // 3. DerivationTable wired exactly like LogSession.deriveHost settles all 3 derivations in claims-only mode!
+    const table = new DerivationTable({
+      cas,
+      partition: 'public',
+      sandbox: { invoke: () => Promise.reject(new Error('should not execute')) },
+      allowed: new Set(items.map(i => i.st.fn)),
+      policy: { mode: 'claims-only', trustedSigners: new Set([authority.id]), threshold: 1 },
+      proofs: drvHash => index.proofs(drvHash, 'public'),
+      vkWords: () => index.vkWords('public'),
+    })
+    for (const item of items) {
+      await table.resolve(item.req)
+      const ans = table.known(item.req)
+      expect(ans?.basis).toBe('proven')
+      expect(ans?.output).toEqual(item.run.output)
+    }
+  }, 120_000)
+
+  it('cold LogSession adopts SP1 Mode B proof over LogService with empty CAS and rejects untrusted VK signers', async () => {
+    const sandbox = new QuickJsSandbox()
+    try {
+      const notesCase = CASES.find(x => x.name === 'notes')!
+      const writerStore = new MemoryBytesStore()
+      const writerCas = new ContentAddressedStore({ store: writerStore })
+      const st = await scenarioStore(notesCase.scenario, writerCas)
+      const run = await runWasiProcessForProof({
+        cas: writerCas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic,
+      })
+      const fx = readSp1Fixture('notes')
+      const sp1: WasiProcessSp1Build = {
+        format: 'chronolog-wasi-sp1-build/v1',
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
+        compiler: COMPILER_ID,
+        baseHost: WASI_SP1_BASE_HOST_REF,
+        vkHash: fx.vkHex,
+      }
+      const req = { fn: st.fn, inputs: st.inputs, context: st.context }
+      const drvHash = new DeriveKeyMemo().keys(req, {
+        profile: st.descriptor.profile, maxFuel: st.descriptor.maxFuel, maxMemoryBytes: st.descriptor.maxMemoryBytes,
+      }).drvHash
+      const proof = await putWasiProcessProof(writerCas, {
+        profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, sp1,
+        receipt: fx.receipt, run: run,
+      })
+      const reducerPkg = await putPackageDag(writerCas, {
+        name: 'test/notes-sp1-reducer', version: '1.0.0', runtime: 'esm-quickjs',
+        files: { 'index.mjs': NOTES_REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'],
+      }, 'public')
+
+      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+      const owner = createLogIdentity()
+
+      const genesis = await createLog(host, {
+        creator: owner, creatorAccountId: 'owner',
+      })
+      const writer = new LogSession({
+        logId: genesis.logId, identity: owner, host, genesis,
+        modules: { cas: writerCas, sandbox },
+      })
+      await writer.bootFromHost()
+      expect((await writer.bindTopic({
+        topic: 'process', module: reducerPkg.ref, imports: {},
+        config: { derive: { descriptors: [st.fn] } },
+      })).ok).toBe(true)
+
+      // Publish descriptor (+ wasm), reducer, drive tree, and all SP1 proof blob DAGs to LogService.
+      const driveRoot = (st.context.drive as { readonly treeRoot: string }).treeRoot
+      await writer.publishContent([
+        parseCasRef(st.fn),
+        parseCasRef(reducerPkg.ref),
+        parseCasRef(driveRoot),
+        parseCasRef(proof.proof.receiptRef),
+        parseCasRef(proof.runRef),
+      ])
+
+      // Author the command WITHOUT ordinary execution claims (`attest: false`) so cold readers MUST prove it.
+      const authored = await writer.authorCommand({
+        topic: 'process', command: 'run',
+        input: { inputs: st.inputs, context: st.context },
+        attest: false,
+      })
+      expect(authored.provisionalOutcome?.status).toBe('accepted')
+      await writer.syncWithHost()
+      const expected = await writer.query('process', null)
+      expect(expected).toEqual({ count: 1, out: run.output })
+
+      // Publish on-log SP1 VK attestation + SP1 Mode B proof claim notes signed by owner.
+      const proofEntry = written(owner, {
+        logId: genesis.logId, domain: '/', at: writer.nextAuthorTime(),
+        commands: [],
+        notes: [
+          wasiSp1VkNote(sp1),
+          wasiProcessProofClaimNote(drvHash, proof),
+        ],
+      })
+      expect(await host.submitEntries(genesis.logId, { domain: '/', items: [proofEntry] })).toMatchObject([{ ok: true }])
+
+      // Cold reader with a completely separate, EMPTY MemoryBytesStore + ContentAddressedStore
+      // and ZERO manual `trustedJetImages`.
+      const coldStore = new MemoryBytesStore()
+      const coldCas = new ContentAddressedStore({ store: coldStore })
+      const reader = new LogSession({
+        logId: genesis.logId, identity: createLogIdentity(), host, genesis,
+        modules: {
+          cas: coldCas,
+          sandbox,
+          derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } },
+        },
+      })
+      await reader.bootFromHost()
+      expect(reader.interruptedFolds.size).toBe(0)
+      expect(await reader.query('process', null)).toEqual(expected)
+      expect(reader.attestation({ domain: '/' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
+      expect(reader.costs().instantiations).toBe(0)
+
+      // A stranger's word on a key counts for nothing on a cold reader, neither with a list of signers nor
+      // with `trustedSigners: '*'`, which means everybody whose word counts in the log.
+      const untrusted = createLogIdentity()
+
+      const untrustedGenesis = await createLog(host, {
+        creator: owner, creatorAccountId: 'owner',
+      })
+      const untrustedWriter = new LogSession({
+        logId: untrustedGenesis.logId, identity: owner, host, genesis: untrustedGenesis,
+        modules: { cas: writerCas, sandbox },
+      })
+      await untrustedWriter.bootFromHost()
+      expect((await untrustedWriter.bindTopic({
+        topic: 'process', module: reducerPkg.ref, imports: {},
+        config: { derive: { descriptors: [st.fn] } },
+      })).ok).toBe(true)
+      await untrustedWriter.publishContent([
+        parseCasRef(st.fn),
+        parseCasRef(reducerPkg.ref),
+        parseCasRef(driveRoot),
+        parseCasRef(proof.proof.receiptRef),
+        parseCasRef(proof.runRef),
+      ])
+      await untrustedWriter.authorCommand({
+        topic: 'process', command: 'run',
+        input: { inputs: st.inputs, context: st.context },
+        attest: false,
+      })
+      await untrustedWriter.syncWithHost()
+      // The owner sends the proof; the word on its key comes from somebody else, in an entry of their own
+      const send = async (who: typeof owner, notes: Parameters<typeof written>[1]['notes'] & object) => (await host.submitEntries(untrustedGenesis.logId, {
+        domain: '/', items: [written(who, { logId: untrustedGenesis.logId, domain: '/', at: untrustedWriter.nextAuthorTime(), commands: [], notes })],
+      }))[0]
+      expect(await send(owner, [wasiProcessProofClaimNote(drvHash, proof)])).toMatchObject({ ok: true })
+      await send(untrusted, [wasiSp1VkNote(sp1)])
+
+      for (const trustedSigners of [new Set([owner.id]), '*' as const]) {
+        const coldRejectReader = new LogSession({
+          logId: untrustedGenesis.logId, identity: createLogIdentity(), host, genesis: untrustedGenesis,
+          modules: {
+            cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
+            sandbox,
+            derive: { policy: { mode: 'claims-only', trustedSigners, threshold: 1 } },
+          },
+        })
+        await coldRejectReader.bootFromHost()
+        expect(coldRejectReader.interruptedFolds.size).toBe(1)
+        expect(coldRejectReader.interruptedFolds.get('/')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+        expect(await coldRejectReader.query('process', null)).toBeNull()
+        expect(coldRejectReader.attestation({ domain: '/' }).proven).toBe(0)
+        await coldRejectReader.close()
+      }
+
+      await untrustedWriter.close()
+      await reader.close()
+      await writer.close()
+    } finally {
+      sandbox.dispose()
+    }
+  }, 120_000)
+
+  it.todo('auto-ingests on-log compile-proof/v1 and chain-proof/v1 notes and adopts notes via cold-CAS compile-proof without trustedJetImages [receipt proofs-sp1/compile-notes]', async () => {
+    const sandbox = new QuickJsSandbox()
+    try {
+      const notesCase = CASES.find(x => x.name === 'notes')!
+      const writerCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const st = await scenarioStore(notesCase.scenario, writerCas)
+      const run = await runWasiProcessForProof({
+        cas: writerCas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic,
+      })
+      const fx = readSp1Fixture('notes')
+      const compileFx = readSp1Fixture('compile-notes')
+      const compileStmt = parseWasiSp1CompileJournal(compileFx.journal)
+      const compileCert = await putWasiSp1CompileProof(writerCas, {
+        receipt: compileFx.receipt, journal: compileFx.journal, compilerVk: WASI_SP1_COMPILER_VK,
+      })
+      const chainFx = readSp1Fixture('chain-3')
+      const chainCert = await putWasiProcessChainProof(writerCas, {
+        receipt: chainFx.receipt, chainJournal: chainFx.journal, aggregatorVk: WASI_SP1_AGGREGATOR_VK,
+      })
+      const sp1: WasiProcessSp1Build = {
+        format: 'chronolog-wasi-sp1-build/v1',
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
+        compiler: COMPILER_ID,
+        baseHost: WASI_SP1_BASE_HOST_REF,
+        vkHash: fx.vkHex,
+        stampedElfSha256: compileStmt.stampedElfSha256,
+      }
+      const req = { fn: st.fn, inputs: st.inputs, context: st.context }
+      const drvHash = new DeriveKeyMemo().keys(req, {
+        profile: st.descriptor.profile, maxFuel: st.descriptor.maxFuel, maxMemoryBytes: st.descriptor.maxMemoryBytes,
+      }).drvHash
+      const proof = await putWasiProcessProof(writerCas, {
+        profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, sp1,
+        receipt: fx.receipt, run: run,
+      })
+
+      // 1. Verify DerivationClaimIndex ingests compile-proof/v1 and chain-proof/v1 without polluting claims/proofs.
+      const authority = createLogIdentity()
+      const chainDrvHash = 'c'.repeat(64)
+      const noteEntry = entryBy(authority.signingSeed, 2000, {
+        notes: [
+          wasiSp1CompileProofClaimNote(compileCert, compileStmt.stampedElfSha256),
+          wasiProcessChainProofClaimNote(chainCert, chainDrvHash),
+        ],
+      })
+      const idx = new DerivationClaimIndex()
+      idx.ingest(noteEntry, 'public')
+      expect(idx.compileProofs('public')).toEqual([compileCert])
+      expect(idx.chainProofs(chainDrvHash, 'public')).toEqual([chainCert])
+      expect(idx.claims(compileStmt.stampedElfSha256, 'public')).toHaveLength(0)
+      expect(idx.claims(chainDrvHash, 'public')).toHaveLength(0)
+      expect(idx.proofs(chainDrvHash, 'public')).toHaveLength(0)
+
+      // 2. Verify automatic stampedElfSha256 -> vkHash binding derived from an authority-signed VK attestation + compile proof
+      //    (distinct compiler metadata so isTrustedSp1Build cannot short-circuit; must verify WasiSp1CompileProof!).
+      const vkBindingBuild: WasiProcessSp1Build = {
+        ...sp1,
+        compiler: 'vk-binding-only',
+      }
+      const adoptedViaVkBinding = await adoptWasiProcessProof(writerCas, 'public', st.descriptor, st.inputs, proof, {
+        compileProofs: [compileCert],
+        vkWords: [{ signerHex: authority.id, sp1: vkBindingBuild }],
+        trustedVkSigners: new Set([authority.id]),
+      })
+      expect(adoptedViaVkBinding.output).toEqual(run.output)
+      // Untrusted VK binding signer must still be rejected.
+      await expect(adoptWasiProcessProof(writerCas, 'public', st.descriptor, st.inputs, proof, {
+        compileProofs: [compileCert],
+        vkWords: [{ signerHex: authority.id, sp1: vkBindingBuild }],
+        trustedVkSigners: new Set(['0'.repeat(64)]),
+      })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+
+      // 3. End-to-end 2-LogSession + LogService test: cold claims-only reader adopts `notes` purely via
+      //    on-log `compile-notes` + `trustedVkBindings` (zero `trustedJetImages`, zero manual `compileProofs`).
+      const reducerPkg = await putPackageDag(writerCas, {
+        name: 'test/notes-sp1-compile-reducer', version: '1.0.0', runtime: 'esm-quickjs',
+        files: { 'index.mjs': NOTES_REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'],
+      }, 'public')
+      const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+      const owner = createLogIdentity()
+      const genesis = await createLog(host, {
+        creator: owner, creatorAccountId: 'owner',
+      })
+      const writer = new LogSession({
+        logId: genesis.logId, identity: owner, host, genesis,
+        modules: { cas: writerCas, sandbox },
+      })
+      await writer.bootFromHost()
+      expect((await writer.bindTopic({
+        topic: 'process', module: reducerPkg.ref, imports: {},
+        config: { derive: { descriptors: [st.fn] } },
+      })).ok).toBe(true)
+
+      const driveRoot = (st.context.drive as { readonly treeRoot: string }).treeRoot
+      await writer.publishContent([
+        parseCasRef(st.fn),
+        parseCasRef(reducerPkg.ref),
+        parseCasRef(driveRoot),
+        parseCasRef(proof.proof.receiptRef),
+        parseCasRef(proof.runRef),
+        parseCasRef(compileCert.receiptRef),
+        parseCasRef(compileCert.journalRef),
+      ])
+      await writer.authorCommand({
+        topic: 'process', command: 'run',
+        input: { inputs: st.inputs, context: st.context },
+        attest: false,
+      })
+      await writer.syncWithHost()
+      const expected = await writer.query('process', null)
+      expect(expected).toEqual({ count: 1, out: run.output })
+
+      const proofEntry = written(owner, {
+        logId: genesis.logId, domain: '/', at: writer.nextAuthorTime(),
+        commands: [],
+        notes: [
+          wasiSp1CompileProofClaimNote(compileCert, compileStmt.stampedElfSha256),
+          wasiProcessProofClaimNote(drvHash, proof),
+        ],
+      })
+      expect(await host.submitEntries(genesis.logId, { domain: '/', items: [proofEntry] })).toMatchObject([{ ok: true }])
+
+      const reader = new LogSession({
+        logId: genesis.logId, identity: createLogIdentity(), host, genesis,
+        modules: {
+          cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
+          sandbox,
+          derive: {
+            policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 },
+            processProofs: {
+              trustedVkBindings: new Map([[compileStmt.stampedElfSha256, fx.vkHex]]),
+            },
+          },
+        },
+      })
+      await reader.bootFromHost()
+      expect(reader.interruptedFolds.size).toBe(0)
+      expect(await reader.query('process', null)).toEqual(expected)
+      expect(reader.attestation({ domain: '/' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
+      expect(reader.costs().instantiations).toBe(0)
+
+      await reader.close()
+      await writer.close()
+    } finally {
+      sandbox.dispose()
+    }
+  }, 120_000)
 
   it('computeMerkleRamRoot4KiB matches chain-3 startRamRoot and proveQuantumChainViaClient drives step -> chain -> CAS', async () => {
     const chainFx = readSp1Fixture('chain-3')
@@ -196,12 +591,11 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         const owner = createLogIdentity()
         const genesis = await createLog(host, {
           creator: owner, creatorAccountId: 'owner',
-          domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }],
         })
         let resolveErr!: (e: unknown) => void
         const errPromise = new Promise<unknown>(resolve => { resolveErr = resolve })
         const writer = new LogSession({
-          logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+          logId: genesis.logId, identity: owner, host, genesis,
           modules: {
             cas: writerCas,
             sandbox,
@@ -216,14 +610,14 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
         await writer.bootFromHost()
         expect((await writer.bindTopic({
-          domain: 'os', topic: 'process', module: reducerPkg.ref, imports: {},
+          topic: 'process', module: reducerPkg.ref, imports: {},
           config: { derive: { descriptors: [st.fn] } },
         })).ok).toBe(true)
         const driveRoot = (st.context.drive as { readonly treeRoot: string }).treeRoot
         await writer.publishContent([parseCasRef(st.fn), parseCasRef(reducerPkg.ref), parseCasRef(driveRoot)])
 
         await writer.authorCommand({
-          domain: 'os', topic: 'process', command: 'run',
+          topic: 'process', command: 'run',
           input: { inputs: st.inputs, context: st.context },
           attest: false,
         })
@@ -237,7 +631,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         mode = 'hang'
         const closeErrors: unknown[] = []
         const writer2 = new LogSession({
-          logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+          logId: genesis.logId, identity: owner, host, genesis,
           modules: {
             cas: writerCas,
             sandbox,
@@ -252,7 +646,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         })
         await writer2.bootFromHost()
         await writer2.authorCommand({
-          domain: 'os', topic: 'process', command: 'run',
+          topic: 'process', command: 'run',
           input: { inputs: st.inputs, context: st.context },
           attest: false,
         })
@@ -268,4 +662,146 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       sandbox.dispose()
     }
   }, 30_000)
+
+  it('opt-in modules.derive.sp1Prover proves executed derivations in the background and lets a cold claims-only reader adopt them', async () => {
+    const sandbox = new QuickJsSandbox()
+    try {
+      const notesCase = CASES.find(x => x.name === 'notes')!
+      const writerCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const st = await scenarioStore(notesCase.scenario, writerCas)
+      const run = await runWasiProcessForProof({
+        cas: writerCas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic,
+      })
+      const fx = readSp1Fixture('notes')
+      const sp1: WasiProcessSp1Build = {
+        format: 'chronolog-wasi-sp1-build/v1',
+        modules: [...new Set([run.module, ...run.invocation.executables.map(e => e.module)])].sort(),
+        maxMemoryBytes: run.invocation.maxMemoryBytes,
+        compiler: COMPILER_ID,
+        baseHost: WASI_SP1_BASE_HOST_REF,
+        vkHash: fx.vkHex,
+      }
+      const req = { fn: st.fn, inputs: st.inputs, context: st.context }
+      const drvHash = new DeriveKeyMemo().keys(req, {
+        profile: st.descriptor.profile, maxFuel: st.descriptor.maxFuel, maxMemoryBytes: st.descriptor.maxMemoryBytes,
+      }).drvHash
+
+      let proveCalls = 0
+      const seenAuth: string[] = []
+      const server = createServer((httpReq, httpRes) => {
+        const chunks: Buffer[] = []
+        httpReq.on('data', chunk => chunks.push(chunk as Buffer))
+        httpReq.on('end', () => {
+          httpRes.setHeader('content-type', 'application/json')
+          if (httpReq.method === 'POST' && httpReq.url === '/prove') {
+            seenAuth.push(httpReq.headers.authorization ?? '')
+            if (httpReq.headers.authorization !== 'Bearer prover-secret') {
+              httpRes.statusCode = 401
+              httpRes.end(JSON.stringify({ error: 'unauthorized' }))
+              return
+            }
+            proveCalls++
+            httpRes.end(JSON.stringify({
+              proof: { profile: 'sp1-rv64-wasi/v1', engine: 'aot', image: fx.vkHex, compressed: true, sp1 },
+              vkHex: fx.vkHex,
+              journalHex: fx.shows,
+              receiptHex: bytesToHex(fx.receipt),
+            }))
+            return
+          }
+          httpRes.statusCode = 404
+          httpRes.end(JSON.stringify({ error: 'not found' }))
+        })
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      try {
+        const addr = server.address() as { port: number }
+        const reducerPkg = await putPackageDag(writerCas, {
+          name: 'test/notes-sp1-bg-reducer', version: '1.0.0', runtime: 'esm-quickjs',
+          files: { 'index.mjs': NOTES_REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'],
+        }, 'public')
+        const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+        const owner = createLogIdentity()
+        const genesis = await createLog(host, {
+          creator: owner, creatorAccountId: 'owner',
+        })
+
+        const errors: unknown[] = []
+        let resolveProved!: (info: { readonly domain: string; readonly drvHash: string; readonly vkHash: string }) => void
+        let rejectProved!: (err: unknown) => void
+        const provedPromise = new Promise<{ readonly domain: string; readonly drvHash: string; readonly vkHash: string }>((resolve, reject) => {
+          resolveProved = resolve
+          rejectProved = reject
+        })
+
+        const writer = new LogSession({
+          logId: genesis.logId, identity: owner, host, genesis,
+          modules: {
+            cas: writerCas,
+            sandbox,
+            derive: {
+              policy: { mode: 'execute' },
+              sp1Prover: {
+                url: `http://127.0.0.1:${addr.port}`,
+                bearerToken: 'prover-secret',
+                onProved: info => resolveProved(info),
+                onError: err => { errors.push(err); rejectProved(err) },
+              },
+            },
+          },
+        })
+        await writer.bootFromHost()
+        expect((await writer.bindTopic({
+          topic: 'process', module: reducerPkg.ref, imports: {},
+          config: { derive: { descriptors: [st.fn] } },
+        })).ok).toBe(true)
+
+        const driveRoot = (st.context.drive as { readonly treeRoot: string }).treeRoot
+        await writer.publishContent([
+          parseCasRef(st.fn),
+          parseCasRef(reducerPkg.ref),
+          parseCasRef(driveRoot),
+        ])
+
+        const authored = await writer.authorCommand({
+          topic: 'process', command: 'run',
+          input: { inputs: st.inputs, context: st.context },
+          attest: false,
+        })
+        expect(authored.provisionalOutcome?.status).toBe('accepted')
+        await writer.syncWithHost()
+        const expected = await writer.query('process', null)
+        expect(expected).toEqual({ count: 1, out: run.output })
+
+        // Background prover automatically proves and publishes wasiProcessProofClaimNote + wasiSp1VkNote.
+        const provedInfo = await provedPromise
+        expect(errors).toEqual([])
+        expect(provedInfo).toEqual({ domain: '/', drvHash, vkHash: fx.vkHex })
+        expect(proveCalls).toBe(1)
+        expect(seenAuth).toEqual(['Bearer prover-secret'])
+
+        // Cold claims-only reader boots from LogService and adopts the background-published SP1 proof!
+        const reader = new LogSession({
+          logId: genesis.logId, identity: createLogIdentity(), host, genesis,
+          modules: {
+            cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
+            sandbox,
+            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } },
+          },
+        })
+        await reader.bootFromHost()
+        expect(reader.interruptedFolds.size).toBe(0)
+        expect(await reader.query('process', null)).toEqual(expected)
+        expect(reader.attestation({ domain: '/' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
+        expect(reader.costs().instantiations).toBe(0)
+
+        await reader.close()
+        await writer.close()
+      } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()))
+      }
+    } finally {
+      sandbox.dispose()
+    }
+  }, 120_000)
 })

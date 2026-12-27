@@ -27,15 +27,15 @@ async function page() {
   const names = ['ann', 'ben', 'cat', 'writer', 'gone'] as const, who = Object.fromEntries(names.map(n => [n, createLogIdentity()])) as Record<typeof names[number], ReturnType<typeof createLogIdentity>>
   const key = generateEpochKey(), genesis = await createLog(host, {
     creator: who.ann, createdAtMs: clock.t, finality: { signers: { roles: ['owner', 'admin'] }, quorum: 2, quietMs: SLACK, intervalMs: 0 },
-    domains: [{ domain: 'open', isDefaultDomain: true, topics: ['open'] }, { domain: 'team', topics: ['team'], privacy: { content: { group: GROUP } } }],
+    settings: { team: { readers: { group: GROUP } } },
     initialGroups: [groupEpoch(GROUP, key)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: who.ann, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: who.ann, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   setup.setGroupKey(GROUP, key)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(LIST), [], 'public')}`
-  for (const domain of ['open', 'team']) expect((await setup.bindTopic({ domain, topic: domain, module, initialState: [] })).ok).toBe(true)
+  for (const topic of ['open', 'team']) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
   await setup.close()
   for (const n of names.slice(1)) await admitPrincipal(host, genesis.logId, { admitter: who.ann, principalHex: who[n].id, role: n === 'ben' || n === 'cat' ? 'owner' : 'writer' })
   const off = new Set<string>(), stores = new Map(names.map(n => [n, new MemoryBytesStore()])), apps = {} as Record<typeof names[number], LogApplicationSession>
@@ -276,7 +276,7 @@ describe.each(OUT)('a removal by a device that is out of reach: the service %s',
 })
 
 it('a change that names what neither the device nor the service has is refused at once, and one made out of reach as soon as the service is asked', async () => {
-  const p = await page(), { session } = p.apps.ann, module = `cas:sha256-${'ab'.repeat(32)}`, bind = (topic: string) => session.bindTopic({ domain: 'open', topic, module, initialState: null })
+  const p = await page(), { session } = p.apps.ann, module = `cas:sha256-${'ab'.repeat(32)}`, bind = (topic: string) => session.bindTopic({ topic, module, initialState: null })
   await expect(bind('slip')).rejects.toThrow(/^CONTENT_/u)
   expect(p.apps.ann.ownChanges()).toEqual([])
   expect(p.registers('ann').bindings.has('slip')).toBe(false)
@@ -296,7 +296,7 @@ it('a change that names what neither the device nor the service has is refused a
   const there = await p.apps.ben.cas.put(utf8(`${LIST}\n`), [], 'public')
   await p.apps.ben.session.publishContent([there])
   p.off.add('ann')
-  await session.bindTopic({ domain: 'open', topic: 'theirs', module: `cas:sha256-${there}`, initialState: [] })
+  await session.bindTopic({ topic: 'theirs', module: `cas:sha256-${there}`, initialState: [] })
   p.off.delete('ann')
   await p.go(MINUTE)
   await p.apps.ann.write('theirs', 'add', 'x')

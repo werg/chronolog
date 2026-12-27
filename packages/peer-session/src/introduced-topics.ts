@@ -1,5 +1,6 @@
 /** Decides about `setReducer` (docs/TOPIC_TREE.md). Loaded with the first one: most pages never see any. */
 import { encodeKernelCbor, type OwnTopic, type ReducerAsked, type ReducerDecision } from '@chronolog/kernel'
+import { isTemplate, isTopicName } from '@chronolog/canonical'
 import { isBindConfig } from './datalog-authority.js'
 import { bindingProgramHash } from './named-bytes.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER } from './program-registry.js'
@@ -30,10 +31,13 @@ export interface SetReducerInput {
   readonly below?: 'owner' | 'writers'
 }
 
-/** What is kept of an introduced reducer: its program and the interpreter that its name stood for. */
-export interface KeptProgram extends ReducerProgram { readonly interpreterRef: string }
+/**
+ * What is kept of an introduced reducer: its program and the hash of the interpreter that its name stood for. The hash alone: a state holds all content that it
+ * names, and nobody has an interpreter as content.
+ */
+export interface KeptProgram extends ReducerProgram { readonly interpreterHash: string }
 
-const NAME = /^[^\s\0*]{1,256}$/u, CAS = /^cas:sha256-[0-9a-f]{64}$/u, OWNER = /^(?:pid:[0-9a-f]{64}|acct:[^\s\0]{1,256})$/u, HASH = /^[0-9a-f]{64}$/u
+const CAS = /^cas:sha256-[0-9a-f]{64}$/u, OWNER = /^(?:pid:[0-9a-f]{64}|acct:[^\s\0]{1,256})$/u, HASH = /^[0-9a-f]{64}$/u
 /** The most bytes that stand beside a topic: every device keeps them for each. A program's code lies in content. */
 const MAX_PROGRAM_BYTES = 64 * 1024
 const isRecord = (v: unknown): v is Readonly<Record<string, unknown>> => v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -68,7 +72,7 @@ const takesUnknown = ({ topic, has }: ReducerAsked, config: unknown): boolean =>
 
 export function decide(asked: ReducerAsked): ReducerDecision {
   const { topic, domain, author, account, position, authority, was, above } = asked, input = readInput(asked.input)
-  if (input === null || !NAME.test(topic)) return { refused: 'REDUCER_MALFORMED' }
+  if (input === null || !isTopicName(topic) || isTemplate(topic)) return { refused: 'REDUCER_MALFORMED' }
   // What the log bound by its authority changes there alone
   if (authority.reservedTopic?.(topic, position) === true) return { refused: 'REDUCER_IS_THE_LOGS' }
   const who = authority.introduces?.(author, account, topic, domain, position)
@@ -80,9 +84,9 @@ export function decide(asked: ReducerAsked): ReducerDecision {
     // A batch program needs all topics it may ever use bound to it, which is for the log to say
     if (interpreterRef === null || interpreterRef === BATCH_INTERPRETER_REF) return { refused: 'REDUCER_INTERPRETER' }
     if (takesUnknown(asked, input.program.config)) return { refused: 'REDUCER_TAKES_UNKNOWN' }
-    kept = { ...input.program, interpreterRef }
+    kept = { ...input.program, interpreterHash: interpreterRef.slice('cas:sha256-'.length) }
     if (encodeKernelCbor(kept).length > MAX_PROGRAM_BYTES) return { refused: 'REDUCER_TOO_LARGE' }
-    programHash = bindingProgramHash(kept)
+    programHash = bindingProgramHash({ ...input.program, interpreterRef })
   }
   if (was === undefined) {
     if (kept === undefined || input.from !== undefined) return { refused: 'REDUCER_NOT_THERE' }

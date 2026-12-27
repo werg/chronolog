@@ -131,7 +131,7 @@ function mulberry(seed: number) {
 const begin = new Map(ACCOUNTS.map(a => [a, 20] as const))
 const NAMES = ['account/*', 'object/*']
 function device(random: () => number, start: ReadonlyMap<string, number> = begin) {
-  const program = new Program(random), e = new DomainFoldEngine({ domain: 'd', label: 'public', topics: [], logId: LOG_ID })
+  const program = new Program(random), e = new DomainFoldEngine({ domain: 'd', label: 'public', logId: LOG_ID })
   e.registerProgram(program)
   e.bindBatch(NAMES, LEDGER, [...start].map(([t, n]) => [t, new TopicTree(program.tree(n))] as const))
   return { e, program }

@@ -59,10 +59,7 @@ describe('no normal flow waits for finality', () => {
     const genesis = await createLog(service, {
       creator: identities[0]!,
       finality: committeePolicy([absentSigner.publicKeyHex], 1),
-      domains: [
-        { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-        { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
-      ],
+      settings: { notes: { readers: { group: SECRET } } },
       // The secret group is the writers' (1 and 2): a cut keeps page readers out of its keys
       initialAuthority: [
         { relation: 'target_policy', target: `keys:${SECRET}`, inherit: false },
@@ -71,11 +68,11 @@ describe('no normal flow waits for finality', () => {
       initialGroups: [groupEpoch(SECRET, secretKey)],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
     setup.setGroupKey(SECRET, secretKey)
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
-    for (const [domain, topic] of [['feed', 'feed'], ['secret', 'notes']] as const) expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+    for (const [domain, topic] of [['/', 'feed'], ['notes', 'notes']] as const) expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
     for (const i of [1, 2]) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.publicKeyHex, role: 'writer' })
     const watchers = pushHub(service)
     const meters: Meter[] = [newMeter(), newMeter(), newMeter(), newMeter()]
@@ -104,7 +101,7 @@ describe('no normal flow waits for finality', () => {
       const op = await a.write('feed', 'add', 'one')
       const local = await a.query<unknown[]>('feed', null)
       results['author sees the own write'] = local.includes('one') ? Math.round(performance.now() - t0) : null
-      expect(a.session.finality('feed').finalThroughMs ?? null).toBeNull()
+      expect(a.session.finality().finalThroughMs ?? null).toBeNull()
       // Upload
       results['upload completes'] = await waitFor(async () => { await a.sync(); return a.session.pendingCount === 0 })
       // Receipt over the link: member 1 cannot pull meanwhile

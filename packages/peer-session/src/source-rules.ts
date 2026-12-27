@@ -3,10 +3,10 @@
  * them, who is out, and how far one key's early word goes. Most pages never have such an entry, so this loads with the first one (`AuthorityCheck`).
  */
 import { endMs, fromOf, fromSubject, NEVER, onSignIn, PAGE, readLeft, subjectKind, type LeftSeats } from '@chronolog/authority'
-import { bytesToHex, equalBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, bytesToHex, equalBytes, hexToBytes, type PrincipalId } from '@chronolog/canonical'
 import type { Given, ShownCheck, ShownRows, SignInClaim } from '@chronolog/kernel'
 import { ageOf, heardOf, logOf, type SeatedAssertion, type SeatShown, type SeenSeat, type ShownValues, type SourceRegister } from './authority-sources.js'
-import { AUTHORITY_DOMAIN, deviceSubjectOf } from './authority-values.js'
+import { deviceSubjectOf } from './authority-values.js'
 import { groupMemberKey, type AuthorityRegisters, type AuthorityRejection, type GroupMemberRegister, type JoinRequest } from './datalog-authority.js'
 
 interface EarlyRight {

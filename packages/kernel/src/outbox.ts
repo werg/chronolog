@@ -7,7 +7,7 @@
  * receiving domains deliver them at-most-once via verified `shown` + `taker` (`applyOutbox`), with
  * verified GC cleanup via `ackOutbox`.
  */
-import { blake3Sync } from '@chronolog/canonical'
+import { blake3Sync, nameInKey } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 
 /** Reserved fold-validated command that delivers verified outbox messages to a topic. */
@@ -69,7 +69,7 @@ export interface OutboxRow {
 /** Canonical receiver map key under `out/<receiver>/<id>`. */
 export function outboxReceiverKey(to: OutboxTarget): string {
   const scope = to.logId === undefined ? 'self' : to.logId
-  return `${scope}:${to.domain}/${to.topic}`
+  return `${scope}:${nameInKey(to.domain)}/${to.topic}`
 }
 
 /** Parse a receiver map key back into `{ logId?, domain, topic }`, or null if malformed. */
@@ -79,7 +79,9 @@ export function parseOutboxReceiverKey(key: string): OutboxTarget | null {
   const scope = key.slice(0, colon), rest = key.slice(colon + 1)
   const slash = rest.indexOf('/')
   if (slash <= 0 || slash === rest.length - 1) return null
-  const domain = rest.slice(0, slash), topic = rest.slice(slash + 1)
+  const topic = rest.slice(slash + 1)
+  let domain: string
+  try { domain = decodeURIComponent(rest.slice(0, slash)) } catch { return null }
   if (scope === 'self') return { domain, topic }
   if (!/^[0-9a-f]{64}$/u.test(scope)) return null
   return { logId: scope, domain, topic }

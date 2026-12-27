@@ -33,7 +33,7 @@ const rule = (rule: number | null = 1): Rule => ({ rule })
 const oracle = (may: (action: string, resource: string, who: string) => boolean = () => true): AuthorityOracle =>
   ({ can: (who, action, resource) => may(action, resource, who), isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 1_000_000 }) })
 function engine(parallel = true) {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG, shown: check })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG, shown: check })
   const program: DomainProgram = { hash: PROG, parallel, reduce: async (state, command, _input, ctx) => {
     await new Promise(resolve => setTimeout(resolve, command === 'slow' ? 3 : 0))
     if (command === 'bad') throw new ProgramRejectedError('no')

@@ -34,19 +34,19 @@ describe('the peer mesh of a page log', () => {
     const writes = []
     for (const text of ['one', 'two', 'three']) writes.push(await owner.write('feed', 'add', text))
     await owner.sync()
-    const settled = held(owner, 'feed')
+    const settled = held(owner, '/')
     expect(settled.size).toBe(3)
     for (let i = 1; i < 5; i++) {
-      await expect.poll(() => [...settled].every(id => held(page.apps[i]!, 'feed').has(id)), { timeout: 20_000 }).toBe(true)
+      await expect.poll(() => [...settled].every(id => held(page.apps[i]!, '/').has(id)), { timeout: 20_000 }).toBe(true)
     }
     // A member's own write reaches the others the same way (live push, then the copy the service holds)
     page.gates[2]!.paused = false
     await page.apps[2]!.write('feed', 'add', 'from two')
     await page.apps[2]!.sync()
     page.gates[2]!.paused = true
-    const all = held(page.apps[2]!, 'feed')
+    const all = held(page.apps[2]!, '/')
     expect(all.size).toBe(4)
-    for (const i of [0, 1, 3, 4]) await expect.poll(() => [...all].every(id => held(page.apps[i]!, 'feed').has(id)), { timeout: 20_000 }).toBe(true)
+    for (const i of [0, 1, 3, 4]) await expect.poll(() => [...all].every(id => held(page.apps[i]!, '/').has(id)), { timeout: 20_000 }).toBe(true)
     const viaPeers = page.apps.slice(1).reduce((sum, app) => sum + app.peers.list().reduce((s, p) => s + p.facts.factsReceived, 0), 0)
     expect(viaPeers).toBeGreaterThanOrEqual(4 * 3)
 
@@ -56,12 +56,12 @@ describe('the peer mesh of a page log', () => {
     for (const w of writes) expect((await w.finalized()).outcome).toBe('accepted')
     const expected = await query(owner, 'feed')
     expect([...expected].sort()).toEqual(['from two', 'one', 'three', 'two'])
-    const roots = page.apps.map(app => stateRootOf(app.session.getEngine('feed')))
+    const roots = page.apps.map(app => stateRootOf(app.session.getEngine()))
     expect(new Set(roots).size).toBe(1)
     for (let i = 0; i < 5; i++) await page.apps[i]!.close()
     for (let i = 0; i < 5; i++) await page.open(i, false)
     for (const app of page.apps) {
-      expect(stateRootOf(app.session.getEngine('feed'))).toBe(roots[0])
+      expect(stateRootOf(app.session.getEngine())).toBe(roots[0])
       expect(await query(app, 'feed')).toEqual(expected)
     }
   }, 180_000)
@@ -79,11 +79,11 @@ describe('the peer mesh of a page log', () => {
     page.gates[2]!.paused = true
     await page.apps[0]!.write('feed', 'add', 'to the worker')
     await page.apps[0]!.sync()
-    const ids = held(page.apps[0]!, 'feed')
-    for (const i of [1, 2]) await expect.poll(() => [...ids].every(id => held(page.apps[i]!, 'feed').has(id)), { timeout: 20_000 }).toBe(true)
+    const ids = held(page.apps[0]!, '/')
+    for (const i of [1, 2]) await expect.poll(() => [...ids].every(id => held(page.apps[i]!, '/').has(id)), { timeout: 20_000 }).toBe(true)
     // The Worker's own write reaches the others over its links (pushed live, then from the service it submitted to)
     await page.apps[1]!.write('feed', 'add', 'from the worker')
-    await expect.poll(() => held(page.apps[2]!, 'feed').size, { timeout: 20_000 }).toBe(2)
+    await expect.poll(() => held(page.apps[2]!, '/').size, { timeout: 20_000 }).toBe(2)
     expect(page.apps[1]!.peers.list().map(p => p.peer).sort()).toEqual([page.identities[0]!.id, page.identities[2]!.id].sort())
   }, 120_000)
 
@@ -117,7 +117,7 @@ describe('the peer mesh of a page log', () => {
     page.gates[1]!.paused = true
     const sent = (app: LogApplicationSession) => app.peers.list()[0]!.facts.votesSent
     const before = { owner: sent(owner), reader: sent(reader) }
-    const votes = (app: LogApplicationSession) => app.session.votesOn('feed').length
+    const votes = (app: LogApplicationSession) => app.session.votesOn('/').length
     const held = votes(owner)
     await owner.write('feed', 'add', 'anchored')
     await owner.sync()
@@ -143,15 +143,15 @@ describe('the peer mesh of a page log', () => {
     await owner.write('notes', 'add', { text: 'private' })
     await owner.write('feed', 'add', 'public')
     await owner.sync()
-    const secret = held(owner, 'secret')
+    const secret = held(owner, 'notes')
     expect(secret.size).toBe(1)
-    await expect.poll(() => [...secret].every(id => held(writer, 'secret').has(id)), { timeout: 20_000 }).toBe(true)
-    await expect.poll(() => held(reader, 'feed').size, { timeout: 20_000 }).toBe(1)
+    await expect.poll(() => [...secret].every(id => held(writer, 'notes').has(id)), { timeout: 20_000 }).toBe(true)
+    await expect.poll(() => held(reader, '/').size, { timeout: 20_000 }).toBe(1)
     await owner.peers.settled()
     await writer.peers.settled()
     expect(touched.length).toBeGreaterThan(0)
-    expect(touched.every(d => d === 'feed')).toBe(true)
-    expect(held(reader, 'secret').size).toBe(0)
+    expect(touched.every(d => d === '/')).toBe(true)
+    expect(held(reader, 'notes').size).toBe(0)
   }, 120_000)
 
   it.each([['at once', 0], ['late', 1_500]])('a member a link makes a writer hears it and takes its key group\'s key over the link, which comes %s, while the service answers neither side; it has the key too afterwards', async (_, linkMs) => {
@@ -219,9 +219,9 @@ describe('the peer mesh of a page log', () => {
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
     expect(page.network.configurations.get('0')!.at(-1)!.iceServers).toEqual([{ urls: 'stun:renewed.example.test' }])
     await a.sync()
-    await expect.poll(() => held(b, 'feed').size, { timeout: 20_000 }).toBe(1)
+    await expect.poll(() => held(b, '/').size, { timeout: 20_000 }).toBe(1)
     await b.peers.settled()
-    expect(held(b, 'feed')).toEqual(new Set([first.id]))
+    expect(held(b, '/')).toEqual(new Set([first.id]))
     page.gates[1]!.paused = false
     await b.sync()
     expect(await query(b, 'feed')).toEqual(['once'])
@@ -415,7 +415,7 @@ describe('the peer mesh of a page log', () => {
       await expect.poll(() => query(appB, 'feed'), { timeout: 10_000 }).toEqual(['direct-guest-webrtc'])
       expect(appB.peers.list().some(p => p.peer === guestA.id && p.facts.factsReceived >= 1)).toBe(true)
       // Private domain facts are never sent to anonymous guests.
-      expect(appB.session.peerItems('secret')).toEqual([])
+      expect(appB.session.peerItems('notes')).toEqual([])
     } finally {
       await Promise.all([appA.close(), appB.close()])
     }

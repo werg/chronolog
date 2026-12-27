@@ -20,7 +20,7 @@
  * asks for it (`TopicPage`). After that a new root costs what changed. The parts of a batch program's topic are never looked into here: only its module knows
  * what they say, and what content they name (topic-nodes.ts).
  */
-import { bytesToHex, concatBytes, equalBytes, hexToBytes, isTemplate, sha256Sync, templateOf, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, equalBytes, hexToBytes, fitsTemplate, isTemplate, sha256Sync, templateOf, utf8 } from '@chronolog/canonical'
 import { aes256GcmOpenSync, aes256GcmSealSync, epochKeyCommitment, hkdfSha256, throwHostFault } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer/state-node'
 import { contentMaps, contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
@@ -326,6 +326,15 @@ export class ContentPlaceMissing extends Error {
 interface Batch { readonly root: string; readonly parts: readonly NewPart[]; readonly made: StatePart[]; /** Keeps the states of batch programs that the parts name. */ readonly rows: DomainRows }
 
 const sameNames = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((name, i) => name === b[i])
+
+/** The template among `programs` that binds `topic`: how many parts of the name it keeps the domain says. */
+function boundBy(topic: string, programs: Pick<ReadonlyMap<string, string>, 'has'>): string {
+  for (let at = topic.lastIndexOf('/'); at > 0; at = topic.lastIndexOf('/', at - 1)) {
+    const template = templateOf(topic, topic.slice(0, at))
+    if (template !== undefined && programs.has(template)) return template
+  }
+  return topic
+}
 
 /** What a domain's trees share: where content lies, and the nodes of batch programs' topics, which are loaded with the first of those (`ready`). */
 export interface TopicStore { readonly places: ContentPlaces; readonly nodes: TopicNodes | null; ready(): Promise<unknown> }
@@ -731,11 +740,11 @@ export class DomainTree {
   topicRoots(rows: DomainRows): SharedMap<string> {
     const { of, roots: last } = this.#topicRoots, roots = last.copy(), { tree } = this.#point(rows)
     const programs = [...rows.programs.changedSince(of.programs)], names = programs.filter(isTemplate)
-    const under = names.length === 0 ? [] : [...rows.states.keys()].filter(topic => !rows.programs.has(topic) && names.includes(templateOf(topic) ?? ''))
+    const under = names.length === 0 ? [] : [...rows.states.keys()].filter(topic => !rows.programs.has(topic) && names.some(name => fitsTemplate(topic, name)))
     for (const topic of new Set([...rows.states.changedSince(of.states), ...rows.results.changedSince(of.results), ...programs, ...under, ...rows.own.changedSince(of.own), ...rows.writes.changedSince(of.writes)])) {
       if (!rows.states.has(topic)) { roots.delete(topic); continue }
       // A batch program is bound to the name with the `*`, and its topics have no row of their own
-      const own = rows.states.raw(topic) instanceof TopicTree, bound = own && !rows.programs.has(topic) ? templateOf(topic) ?? topic : topic
+      const own = rows.states.raw(topic) instanceof TopicTree, bound = own && !rows.programs.has(topic) ? boundBy(topic, rows.programs) : topic
       const digests = (own ? [['tree', topic], ['waiting', topic], ['program', bound], ['write', topic]] : [['topic', topic], ['results', topic], ['program', topic], ['own', topic], ['write', topic]]).map(path => {
         const digest = this.#parts.digest(tree, path)
         if (digest !== null && 'found' in digest) throw damaged('a part on the way was not loaded')

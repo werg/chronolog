@@ -100,23 +100,22 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
     const writer = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sqliteDriver = await createSqliteCasDriver()
     const session = await LogSession.open({
-      logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+      logId: genesis.logId, identity: owner, host, genesis,
       modules: { cas, sandbox: new QuickJsSandbox({ sqliteDriver }) },
     })
     await session.bootFromHost()
     for (const [topic, source] of [['counter', COUNTER], ['probe', PROBE]] as const) {
       const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
-      expect((await session.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
+      expect((await session.bindTopic({ topic, module, initialState: null })).ok).toBe(true)
     }
     // A second author: its writes reach the owner's fold through the service
     const other = await LogSession.open({
-      logId: genesis.logId, identity: writer, host, domains: genesis.domains,
+      logId: genesis.logId, identity: writer, host, genesis,
       modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox({ sqliteDriver }) },
     })
     await other.bootFromHost()
@@ -126,26 +125,26 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
     let at = Date.now() + 1
 
     await fc.assert(fc.asyncProperty(jsonArb, fc.nat(2), fc.constantFrom('none', 'owner', 'writer'), fc.boolean(), async (q, who, tick, twoParts) => {
-      if (tick === 'owner') await session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null, authorTimeMs: at++ })
+      if (tick === 'owner') await session.authorCommand({ topic: 'counter', command: 'tick', input: null, authorTimeMs: at++ })
       if (tick === 'writer') {
         await other.syncWithHost()
-        expect((await other.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null, authorTimeMs: at++ })).provisionalOutcome?.status).toBe('accepted')
+        expect((await other.authorCommand({ topic: 'counter', command: 'tick', input: null, authorTimeMs: at++ })).provisionalOutcome?.status).toBe('accepted')
         await other.syncWithHost()
         await session.syncWithHost()
       }
       const input = { who: actors[who]!, q }
-      const before = (await session.query('app', 'probe', input) as Answers).now
+      const before = (await session.query('probe', input) as Answers).now
       const timeMs = at++
       const res = await session.authorCommand({
-        domain: 'app', topic: 'probe', command: 'ask', input, authorTimeMs: timeMs,
+        topic: 'probe', command: 'ask', input, authorTimeMs: timeMs,
         ...(twoParts ? { more: [{ topic: 'probe', command: 'ask', input }] } : {}),
       })
       expect(res.provisionalOutcomes.every(o => o.status === 'accepted')).toBe(true)
-      const stored = session.getEngine('app').getTopicState('probe') as Stored
+      const stored = session.getEngine().getTopicState('probe') as Stored
       // Inside the write (each part): exactly what a read just before it answered
       expect(stored.asked).toEqual(before)
       // The nested query ran the counter's program on this input, never answered its whole state
-      expect(stored.asked.topicQuery).toEqual({ echo: input, n: (session.getEngine('app').getTopicState('counter') as { n: number } | null)?.n ?? 0 })
+      expect(stored.asked.topicQuery).toEqual({ echo: input, n: (session.getEngine().getTopicState('counter') as { n: number } | null)?.n ?? 0 })
       expect(stored.asked.lastOp).toBe(session.topicLastOp('counter'))
       // The write's tx.factId is what the fold names it after: every part shares it
       expect(stored.tx.factId).toBe(res.factId)
@@ -154,8 +153,8 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
       // chronolog_tx answers as tx does: its fact_id is tx.factId, every part's
       expect(stored.tx.sql).toEqual([stored.tx.opId, stored.tx.operationId, stored.tx.factId])
       const now = afterWrite(stored.asked, stored.tx.factId!, who === 0, timeMs)
-      expect(await session.query('app', 'probe', input)).toEqual({ stored, now })
-      expect(await session.queryAtSnapshot(session.captureSnapshot(), 'app', 'probe', input)).toEqual({ stored, now })
+      expect(await session.query('probe', input)).toEqual({ stored, now })
+      expect(await session.queryAtSnapshot(session.captureSnapshot(), 'probe', input)).toEqual({ stored, now })
     }), { numRuns: 20 })
   }, 240_000)
 })

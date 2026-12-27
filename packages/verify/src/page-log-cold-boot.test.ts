@@ -38,11 +38,10 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
     const genesis = await createLog(host, {
       creator: owner,
       finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sum'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
     await setup.bootFromHost()
     const step = await cas.put(utf8('export const step = 3'), [], 'public')
     const leaf = await cas.put(new Uint8Array([7]), [], 'public')
@@ -53,7 +52,7 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
         query(state) { return state ?? { n: 0, sum: 0 } },
       }`), [], 'public')
     const workingSet = [module, step, config, leaf]
-    expect((await setup.bindTopic({ domain: 'app', topic: 'sum', module: 'cas:sha256-' + module, imports: { step: 'cas:sha256-' + step }, config: { root: 'cas:sha256-' + config } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'sum', module: 'cas:sha256-' + module, imports: { step: 'cas:sha256-' + step }, config: { root: 'cas:sha256-' + config } })).ok).toBe(true)
     await setup.close()
 
     const apps: LogApplicationSession[] = []
@@ -72,14 +71,14 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
       await settle()
       // The publisher holds the program and its imports (it ran them) and, read here, the configuration
       expect(await publisher.session.fetchContent([config])).toBeGreaterThan(0)
-      const bundle = (await publisher.session.exportCheckpoint('app'))!
+      const bundle = (await publisher.session.exportCheckpoint('/'))!
       expect(bundle.programs.map(hashCasNode)).toEqual(expect.arrayContaining(workingSet))
-      await publisher.publishCheckpoint('app')
+      await publisher.publishCheckpoint('/')
       for (let i = 13; i <= 16; i++) await publisher.write('sum', 'add', { i })
       await settle()
       const expected = { n: 16, sum: 3 * (16 * 17) / 2 }
       expect(await publisher.query('sum', null)).toEqual(expected)
-      const root = stateRootOf(publisher.session.getEngine('app'))
+      const root = stateRootOf(publisher.session.getEngine())
 
       // From the checkpoint: the working set came in the bundle, checked; nothing of it was asked for
       const asked: string[] = []
@@ -90,17 +89,17 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
       try {
         cold = await open(reader, store)
       } finally { spy.mockRestore() }
-      expect(cold.session.checkpointBaseOf('app')).toBeDefined()
+      expect(cold.session.checkpointBaseOf('/')).toBeDefined()
       expect(asked.filter(hash => workingSet.includes(hash))).toEqual([])
       expect(await cold.query('sum', null)).toEqual(expected)
-      expect(stateRootOf(cold.session.getEngine('app'))).toBe(root)
+      expect(stateRootOf(cold.session.getEngine())).toBe(root)
       await cold.close()
 
       // Replayed from the genesis: no checkpoint, the same state
       const replayed = await open(createLogIdentity(), new MemoryBytesStore(), 'none')
-      expect(replayed.session.checkpointBaseOf('app')).toBeUndefined()
+      expect(replayed.session.checkpointBaseOf('/')).toBeUndefined()
       expect(await replayed.query('sum', null)).toEqual(expected)
-      expect(stateRootOf(replayed.session.getEngine('app'))).toBe(root)
+      expect(stateRootOf(replayed.session.getEngine())).toBe(root)
 
       // Immediate app.sync() right after open() awaits the in-flight boot cycle without firing redundant pullAfters
       const pullSpy = vi.spyOn(host, 'pullAfter')
@@ -115,7 +114,7 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
       const before = reduces()
       const warm = await open(reader, store)
       expect(await warm.query('sum', null)).toEqual(expected)
-      expect(stateRootOf(warm.session.getEngine('app'))).toBe(root)
+      expect(stateRootOf(warm.session.getEngine())).toBe(root)
       expect(reduces() - before).toBe(0)
 
       // One of the programs comes altered: the reader starts from the checkpoint all the same, and asks for what didn't come
@@ -126,9 +125,9 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
       })
       try {
         const other = await open(createLogIdentity())
-        expect(other.session.checkpointBaseOf('app')).toBeDefined()
+        expect(other.session.checkpointBaseOf('/')).toBeDefined()
         expect(await other.query('sum', null)).toEqual(expected)
-        expect(stateRootOf(other.session.getEngine('app'))).toBe(root)
+        expect(stateRootOf(other.session.getEngine())).toBe(root)
       } finally { bootSpy.mockRestore() }
     } finally {
       for (const app of apps) await app.close().catch(() => undefined)
@@ -139,9 +138,9 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
 it('a sweep during a tree walk cannot leave a deleted root marked complete', async () => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sum'] }] })
+  const genesis = await createLog(host, { creator: owner })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const session = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   try {
     await session.bootFromHost()
     const leaf = await cas.put(utf8('leaf'), [], 'public')

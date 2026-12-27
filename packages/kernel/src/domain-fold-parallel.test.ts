@@ -24,7 +24,7 @@ const batch = (facts: readonly LogEntry[], authority = oracle()): FoldRow[] => f
 
 /** An engine over `topics` whose one program appends each command (`starts` records the order calls begin). */
 function appending(topics: readonly string[], flags: { parallel: boolean }, costSchedule = DEFAULT_COST_SCHEDULE) {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics, logId: LOG_ID, costSchedule })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID, costSchedule })
   const starts: string[] = []
   const program: DomainProgram = {
     hash: PROG, ...flags,
@@ -57,7 +57,7 @@ describe('DomainFoldEngine: the parallel window', () => {
   it('a program that took the last writes before another fact changed them, and reads them after, runs again', async () => {
     const facts = [fact(1, [{ topic: 'a', command: 'write' }]), fact(2, [{ topic: 'b', command: 'look' }])]
     const run = async (parallel: boolean) => {
-      const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG_ID })
+      const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
       e.registerProgram({ hash: PROG, parallel, async reduce(_state, command, _input, ctx) {
         const { topics } = ctx.foldHeads(), programs = ctx.readableTopics()
         await new Promise(resolve => setTimeout(resolve, command === 'look' ? 20 : 0))
@@ -72,7 +72,7 @@ describe('DomainFoldEngine: the parallel window', () => {
   })
 
   it('says when nothing is left to fold but given facts and what rests on them, as its command or its reads show', async () => {
-    const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b', 'c'], logId: LOG_ID })
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
     let finish!: () => void
     const held = new Promise<void>(resolve => { finish = resolve })
     e.registerProgram({ hash: PROG, parallel: true, async reduce(state, command, _input, ctx) {
@@ -80,7 +80,7 @@ describe('DomainFoldEngine: the parallel window', () => {
       const seen = command === 'look' ? [ctx.readTopic('a')] : []
       return { state: [...state as unknown[], command, ...seen] }
     } })
-    for (const t of e.topics) e.bindInitial(t, PROG, [])
+    for (const t of ['a', 'b', 'c']) e.bindInitial(t, PROG, [])
     const facts = [['a', 'long'], ['a', 'after'], ['b', 'look'], ['c', 'free']].map(([topic, command], i) => fact(i + 1, [{ topic: topic!, command: command! }]))
     const long = new Set([facts[0]!.id]), said: boolean[] = []
     expect(e.restsOn(long)).toBe(false)
@@ -100,7 +100,7 @@ describe('DomainFoldEngine: the parallel window', () => {
   })
 
   it('halted, it keeps what is finished behind a long run, and goes on without what still runs', async () => {
-    const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG_ID })
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
     const held: (() => void)[] = [], ran: string[] = []
     e.registerProgram({ hash: PROG, parallel: true, async reduce(state, command) {
       ran.push(command)
@@ -108,7 +108,7 @@ describe('DomainFoldEngine: the parallel window', () => {
       if (command === 'fails') throw new FoldInterruptedError({ reason: 'host-fault', detail: 'gone' })
       return { state: [...state as unknown[], command] }
     } })
-    for (const t of e.topics) e.bindInitial(t, PROG, [])
+    for (const t of ['a', 'b', 'c']) e.bindInitial(t, PROG, [])
     const long = fact(1, [{ topic: 'a', command: 'long' }]), free = fact(2, [{ topic: 'b', command: 'free' }])
     const rows = (all: readonly LogEntry[]) => batch(all).map(r => ({ ...r, basis: 1 }))
     const first = e.fold(rows([long, free]))
@@ -146,7 +146,7 @@ describe('DomainFoldEngine: the parallel window', () => {
 
 /** `src` sends `value` to each topic of `applies`; `dst` takes it from `src` alone, or refuses `deny`. */
 function applying(flags: { parallel: boolean }) {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['src', 'dst', 'other'], logId: LOG_ID })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
   const calls: string[] = [], senders = new Set<string>()
   e.registerProgram({
     hash: SRC, ...flags,
@@ -234,7 +234,7 @@ describe('DomainFoldEngine: derived applies', () => {
 
   it('goes one step far, to at most 64 topics, and refuses anything but commands', async () => {
     const send = async (applies: unknown, back = false) => {
-      const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['src', 'dst'], logId: LOG_ID })
+      const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
       e.registerProgram({ hash: SRC, reduce: () => ({ state: {}, applies: applies as never }) })
       // A topic that sends something on when it is sent something
       e.registerProgram({ hash: DST, takesFrom: ['src'], reduce: (_s, _c, _i, ctx) => ({ state: { opId: ctx.opId }, ...(back ? { applies: [{ topic: 'src', commands: [{ command: 'add', arguments: {} }] }] } : {}) }) })
@@ -273,7 +273,7 @@ describe('DomainFoldEngine: derived applies', () => {
  * changes the state (a counter the runs read into their results).
  */
 function answering(flags: { parallel: boolean }) {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['os'], logId: LOG_ID })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
   const calls: string[] = []
   e.registerProgram({
     hash: SRC, ...flags, results: 3,
@@ -331,7 +331,7 @@ describe('DomainFoldEngine: results', () => {
   })
 
   it('a run that doubts what it read waits for every fact before it, one that does not goes on beside them', async () => {
-    const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['os'], logId: LOG_ID })
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', logId: LOG_ID })
     const worked: string[] = []
     e.registerProgram({
       hash: SRC, parallel: true, results: 3,

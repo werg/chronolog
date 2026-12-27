@@ -408,18 +408,18 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
     const module = casRef(await cas.put(utf8(reducer), [], 'public'));
     // A binding names the interpreter it runs under (4c): without it the program is unrunnable here
     // and every command is refused (vm:module_rejected), so no outcome would be accepted
-    const binding = { domain: 'public', topic: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
+    const binding = { topic: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
       interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF };
     const program = createModuleProgram({ ...binding, programHash: bindingProgramHash(binding) }, { logId, cas, sandbox });
-    const replica = () => new LogSession({ genesis, logId, identity, domains: genesis.domains, now: () => 10,
-      programs: [program], initialBindings: [{ domain: 'public', topic: 'app', programHash: program.hash, initialState: null }] });
+    const replica = () => new LogSession({ genesis, logId, identity, now: () => 10,
+      programs: [program], initialBindings: [{ topic: 'app', programHash: program.hash, initialState: null }] });
     // An entry's id covers a random number that hides its parts: pin it while these three are written, so every host folds the same entries
     const random = globalThis.crypto.getRandomValues;
     globalThis.crypto.getRandomValues = bytes => bytes.fill(9);
     let written;
     try {
       written = signDrafts(identity, [1, 2, 3].map(at => ({
-        log: hexToBytes(logId), domain: 'public', at, request: { id: 'request-' + at },
+        log: hexToBytes(logId), domain: '/', at, request: { id: 'request-' + at },
         ...(at === 2 ? { expects: [{ topic: 'app', entry: null }] } : {}),
         commands: [{ topic: 'app', command: 'inc', input: at }],
       })));
@@ -428,12 +428,12 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
     }
     const facts = written.map(encodeEntry), keys = [[KEY_SCHEME, identity.publicKey]];
     const session = replica();
-    await session.ingestPeerEntries('public', [facts[1]], { keys });
-    await session.ingestPeerEntries('public', [facts[0], facts[2]], { keys });
+    await session.ingestPeerEntries('/', [facts[1]], { keys });
+    await session.ingestPeerEntries('/', [facts[0], facts[2]], { keys });
     const ordered = replica();
-    await ordered.ingestPeerEntries('public', facts, { keys });
+    await ordered.ingestPeerEntries('/', facts, { keys });
     if (ordered.computeStateRoot() !== session.computeStateRoot()) throw new Error('application_replay_diverged');
-    const engine = session.getEngine('public');
+    const engine = session.getEngine();
     const outcomes = written.map(entry => engine.getOutcome(readEntry(entry).id, 0)?.status);
     const state = engine.getTopicState('app');
     if (outcomes.join(',') !== 'accepted,rejected,accepted' || state.count !== 2 || !/^[0-9a-f]{64}$/.test(state.effect))

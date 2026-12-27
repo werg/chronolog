@@ -26,7 +26,7 @@ export interface LogSessionFamilyAccess {
   /** `LogSession.holdEarlier`. */
   holdEarlier(domain: string): Promise<void>
   readonly familyFacts: LogSession['familyFacts']
-  logGenesis(): Promise<DomainLogGenesis>
+  readonly genesis: DomainLogGenesis
   readonly entries: EntryLogs
   /** An author's whole key, by id. */
   readonly keyOf: KeyOf
@@ -36,7 +36,7 @@ export interface LogSessionFamilyAccess {
   /** Part `part` of fact `factId`'s outcome in the domain's current fold. */
   outcomeOf(domain: string, factId: string, part: number): CommandOutcomeRecord | undefined
   readonly refusalOf: LogSession['refusalOf']
-  readonly domainOfTopic: LogSession['domainOfTopic']
+  readonly domainOf: LogSession['domainOf']
 }
 
 /** An entry of the family as a log offers it to the others: whole, with the keys of those who signed it. */
@@ -56,7 +56,7 @@ export async function fetchFamilyFacts(session: LogSessionFamilyAccess,
   // What the device's own store has is held now: only a published base stands for entries it lacks
   const base = session.checkpointBases.get(domain)
   if (!base || !session.host || (after && after.authorTimeMs > base.throughMs)) return session.familyFacts(domain, { ...(after ? {after} : {}), limit })
-  const genesis = await session.logGenesis()
+  const genesis = session.genesis
   const spec = session.domainSpecs.get(domain)
   if (!spec || domainLabel(spec) !== 'public') throw new Error('FAMILY_IMPORT_PRIVATE_DOMAIN')
   // The service pages in its own order: gather everything behind the checkpoint, then sort
@@ -124,7 +124,7 @@ export async function importFamilyFacts(session: LogSessionFamilyAccess,
   const spec = session.domainSpecs.get(domain)
   if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (domainLabel(spec) !== 'public') throw new Error(`FAMILY_IMPORT_PRIVATE_DOMAIN:${domain}`)
-  const genesis = await session.logGenesis()
+  const genesis = session.genesis
   const root = familyRootOf(genesis)
   const known = session.entries.known.get(domain)
   const results: FamilyImportResult[] = []
@@ -216,7 +216,7 @@ async function admitImportedAuthors(
   for (const { index, entry } of entries) {
     const authorHex = entry.by
     const asWritten = { ...entry, head: { ...entry.head, log: hexToBytes(session.logId) }, family: null }
-    const member = view !== null && entry.commands.every(({ topic }) => view.guest(asWritten, topic, session.domainOfTopic(topic) ?? '', t, t) === undefined && view.can(authorHex, 'write', topic, t))
+    const member = view !== null && entry.commands.every(({ topic }) => view.guest(asWritten, topic, session.domainOf(topic), t, t) === undefined && view.can(authorHex, 'write', topic, t))
     if (member) continue
     pending.set(authorHex, [...(pending.get(authorHex) ?? []), index])
   }
@@ -233,9 +233,8 @@ export async function importByDomain(log: Pick<LogApplicationSession, 'session' 
   const results = Array.from<unknown, { factId: string; ok: boolean; known?: boolean; importId?: string; code?: string; reason?: string }>(given, () => ({ factId: '', ok: false }))
   given.forEach((entry, index) => {
     const topic = readEntry(decodeEntry(entry.entry)).commands[0]?.topic
-    const domain = topic === undefined ? undefined : log.session.domainOfTopic(topic)
-    if (domain === undefined) { results[index] = { factId: '', ok: false, code: 'FAMILY_IMPORT_TOPIC', reason: 'no domain of this log has its topic' }; return }
-    const list = byDomain.get(domain) ?? []
+    if (topic === undefined || !log.session.hasTopic(topic)) { results[index] = { factId: '', ok: false, code: 'FAMILY_IMPORT_TOPIC', reason: 'this log has no such topic' }; return }
+    const domain = log.session.domainOf(topic), list = byDomain.get(domain) ?? []
     list.push({ index, entry })
     byDomain.set(domain, list)
   })

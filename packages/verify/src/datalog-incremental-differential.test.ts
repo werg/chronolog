@@ -1,27 +1,12 @@
 /**
- * Layer 3 differential suite: `IncrementalDatalogViews` (the engine production authority
- * evaluation runs) maintained by random insert/retract deltas must equal a from-scratch
- * `reference.ts` evaluation after every step: every relation, every check, and (for the first,
- * from-scratch apply) the exact fuel and `FuelExhaustedError` boundary.
+ * The engine that keeps rules up (`IncrementalDatalogViews`), over random programs and random changes: after every step each relation has exactly the rows that
+ * `evaluateReference` makes from nothing, and a change that fails part-way leaves nothing behind.
  */
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import {
-  evaluateProgram,
-  delegationWorkloadFacts,
-  delegationWorkloadProgram,
-  FuelExhaustedError,
-  IncrementalDatalogViews,
-  analyzeProgram,
-  parseProgram,
-  tupleKeyHex,
-  vFloat,
-  vInt,
-  vString,
-  type AnalyzedProgram,
-  type DatalogTuple,
-  type DatalogValue,
-  type WorkloadGrant,
+  analyzeProgram, evaluateReference, IncrementalDatalogViews, parseProgram, TooManyRowsError, tupleKey, vFloat, vInt, vString,
+  type AnalyzedProgram, type DatalogTuple, type DatalogValue,
 } from '../../datalog/src/index.js'
 
 const BASE = ['e', 'g'] as const
@@ -43,11 +28,17 @@ function arbRule(i: number): fc.Arbitrary<string> {
   const L = fc.constantFrom(...lower)
   const A = fc.constantFrom(...any)
   return fc.oneof(
-    // join (possibly recursive)
+    // join (possibly recursive), also with the relation before it in a circle
+    fc.tuple(L, fc.boolean()).map(([r1, wide]) => wide ? `${head}(X, Y) :- ${head}(X, Z), ${head}(Z, Y).` : `${head}(X, Y) :- ${head}(Y, X), ${r1}(X, _).`),
     fc.tuple(A, L).map(([r1, r2]) => `${head}(X, Y) :- ${r1}(X, Z), ${r2}(Z, Y).`),
     // stratified negation
     fc.tuple(L, L).map(([r1, r2]) => `${head}(X, Y) :- ${r1}(X, Y), not ${r2}(X, Y).`),
     fc.tuple(L, L).map(([r1, r2]) => `${head}(X, Y) :- ${r1}(X, Y), not ${r2}(Y, _).`),
+    fc.tuple(A, L).map(([r1, r2]) => `${head}(X, Y) :- ${r1}(X, Y), not ${r2}(X, Y), not e(Y, X).`),
+    // values made in a head, a negation and an atom
+    L.map(r1 => `${head}(Y + 1, X) :- ${r1}(X, Y), Y < 2.`),
+    fc.tuple(L, L).map(([r1, r2]) => `${head}(X, Y) :- ${r1}(X, Y), not ${r2}(Y + 1, X).`),
+    fc.tuple(L, L).map(([r1, r2]) => `${head}(X, Y) :- ${r1}(Y + 1, X), ${r2}(Y, _).`),
     // typed comparisons (mixed kinds and NaN-free floats never satisfy < etc.)
     fc.tuple(L, arbCompareOp).map(([r1, op]) => `${head}(X, Y) :- ${r1}(X, Y), X ${op} Y.`),
     fc.tuple(L, arbCompareOp, fc.integer({ min: 0, max: 3 })).map(([r1, op, k]) => `${head}(X, Y) :- ${r1}(X, Y), Y ${op} ${k}.`),
@@ -64,24 +55,21 @@ function arbRule(i: number): fc.Arbitrary<string> {
     // ordered rank (ties broken by the canonical binding key)
     L.map(r1 => `${head}(X, R) :- ${r1}(X, Y), rank(X, Y, R).`),
     L.map(r1 => `${head}(Y, R) :- ${r1}(X, Y), rank(X, 0, R), R <= 2.`),
+    fc.tuple(L, L).map(([r1, r2]) => `${head}(Y, R) :- ${r1}(X, _), rank(X, Y, R : ${r2}(X, Y)).`),
   )
 }
 
-const arbProgram: fc.Arbitrary<string> = fc
+const arbProgram: fc.Arbitrary<AnalyzedProgram> = fc
   .record({
-    rules: fc.tuple(...[0, 1, 2, 3].map(i => fc.array(arbRule(i), { minLength: 1, maxLength: 2 }))),
-    chkRel: fc.constantFrom('d0', 'd1', 'd2', 'd3'),
-    chkMode: fc.constantFrom('check if', 'reject if'),
-    programFacts: fc.array(fc.tuple(fc.constantFrom(...BASE), arbTuple), { maxLength: 2 }),
+    rules: fc.tuple(...[0, 1, 2, 3].map(i => fc.array(arbRule(i), { minLength: 1, maxLength: 3 }))),
+    facts: fc.array(fc.tuple(fc.constantFrom(...BASE, 'd1'), arbTuple), { maxLength: 2 }),
   })
-  .map(({ rules, chkRel, chkMode, programFacts }) => {
-    const decls = [
-      ...BASE.map(b => `relation ${b}(A, B) base;`),
-      ...[0, 1, 2, 3].map(i => `relation d${i}(A, B) derived;`),
-    ]
-    const facts = programFacts.map(([rel, t]) => `${rel}(${t.map(literal).join(', ')}).`)
-    return [...decls, ...facts, ...rules.flat(), `${chkMode} ${chkRel}(X, Y), X < Y.`].join('\n')
-  })
+  .map(({ rules, facts }) => [
+    ...BASE.map(b => `relation ${b}(A, B) base;`), ...[0, 1, 2, 3].map(i => `relation d${i}(A, B) derived;`),
+    ...facts.map(([rel, t]) => `${rel}(${t.map(literal).join(', ')}).`), ...rules.flat(),
+  ].join('\n'))
+  .map(source => { try { return analyzeProgram(parseProgram(source)) } catch { return null } })
+  .filter(analyzed => analyzed !== null)
 
 function literal(v: DatalogValue): string {
   switch (v.kind) {
@@ -115,8 +103,8 @@ const arbStep: fc.Arbitrary<Step> = fc
 
 /** Apply a delta to a plain fact model exactly as the engine's contract states (retract, then insert). */
 function applyToModel(model: Map<string, Map<string, DatalogTuple>>, step: Step): void {
-  for (const [r, ts] of Object.entries(step.retractions)) for (const t of ts) model.get(r)!.delete(tupleKeyHex(t))
-  for (const [r, ts] of Object.entries(step.inserts)) for (const t of ts) model.get(r)!.set(tupleKeyHex(t), t)
+  for (const [r, ts] of Object.entries(step.retractions)) for (const t of ts) model.get(r)!.delete(tupleKey(t))
+  for (const [r, ts] of Object.entries(step.inserts)) for (const t of ts) model.get(r)!.set(tupleKey(t), t)
 }
 
 function modelFacts(model: Map<string, Map<string, DatalogTuple>>): Record<string, DatalogTuple[]> {
@@ -125,179 +113,65 @@ function modelFacts(model: Map<string, Map<string, DatalogTuple>>): Record<strin
   return out
 }
 
-function assertSameAsReference(engine: IncrementalDatalogViews, analyzed: AnalyzedProgram, facts: Record<string, DatalogTuple[]>): void {
-  const ref = evaluateProgram(analyzed, { facts })
-  const inc = engine.toReferenceResult()
-  const names = new Set([...ref.relationNames(), ...inc.relationNames()])
-  for (const rel of names) {
-    expect(inc.query(rel).map(tupleKeyHex), rel).toEqual(ref.query(rel).map(tupleKeyHex))
-  }
-  expect(inc.checks.map(c => c.passed)).toEqual(ref.checks.map(c => c.passed))
-  expect(engine.verifyAgainstOracle()).toEqual({ ok: true, mismatches: [] })
+const emptyModel = () => new Map(BASE.map(b => [b as string, new Map<string, DatalogTuple>()]))
+
+function expectSameAsReference(engine: IncrementalDatalogViews, facts: Record<string, DatalogTuple[]>): void {
+  const wanted = evaluateReference(engine.analyzed, facts), held = engine.toReferenceResult()
+  for (const rel of engine.analyzed.relations.keys()) expect(held.query(rel).map(tupleKey).sort(), rel).toEqual([...wanted.get(rel)?.keys() ?? []].sort())
 }
 
-function tryAnalyze(src: string): AnalyzedProgram | null {
-  try {
-    return analyzeProgram(parseProgram(src))
-  } catch {
-    return null // e.g. a rank rule that the analyzer rejects as unstratifiable through recursion
-  }
-}
-
-describe('IncrementalDatalogViews ≡ reference.ts (differential, random programs and deltas)', () => {
-  it('matches full reference evaluation after every random insert/retract step', async () => {
-    let dredStrata = 0
-    let recomputedStrata = 0
-    await fc.assert(
-      fc.asyncProperty(arbProgram, fc.array(arbStep, { minLength: 1, maxLength: 6 }), async (src, steps) => {
-        const analyzed = tryAnalyze(src)
-        if (analyzed === null) return fc.pre(false)
-        const engine = new IncrementalDatalogViews(analyzed, {})
-        const model = new Map(BASE.map(b => [b, new Map<string, DatalogTuple>()]))
-        for (const step of steps) {
-          applyToModel(model, step)
-          if (step.viaSync) engine.syncBaseFactsSync(modelFacts(model))
-          else engine.applyDeltaSync({ inserts: step.inserts, retractions: step.retractions })
-          assertSameAsReference(engine, analyzed, modelFacts(model))
-        }
-        dredStrata += engine.stats.incrementalStrata
-        recomputedStrata += engine.stats.fullFallbackStrata
-      }),
-      { numRuns: 150 },
-    )
-    // Both maintenance paths (DRed and dirty-stratum recomputation) were exercised.
-    expect(dredStrata).toBeGreaterThan(100)
-    expect(recomputedStrata).toBeGreaterThan(100)
-  })
-
-  it('charges exactly the reference UsageVector on a from-scratch apply and exhausts at the same boundary', async () => {
-    await fc.assert(
-      fc.asyncProperty(arbProgram, arbStep, async (src, step) => {
-        const analyzed = tryAnalyze(src)
-        if (analyzed === null) return fc.pre(false)
-        const facts = step.inserts
-        const ref = evaluateProgram(analyzed, { facts })
-        const engine = new IncrementalDatalogViews(analyzed, {})
-        const inc = engine.syncBaseFactsSync(facts)
-        expect(inc.usage).toEqual(ref.usage)
-        expect(inc.totalFuel).toBe(ref.totalFuel)
-
-        const atBoundary = new IncrementalDatalogViews(analyzed, {})
-        expect(() => atBoundary.syncBaseFactsSync(facts, { maxFuel: ref.totalFuel })).not.toThrow()
-        expect(() => evaluateProgram(analyzed, { facts, maxFuel: ref.totalFuel - 1 })).toThrow(FuelExhaustedError)
-        const below = new IncrementalDatalogViews(analyzed, {})
-        expect(() => below.syncBaseFactsSync(facts, { maxFuel: ref.totalFuel - 1 })).toThrow(FuelExhaustedError)
-      }),
-      { numRuns: 100 },
-    )
-  })
-
-  it('rolls back every change when an apply fails part-way (fuel exhaustion), leaving the engine usable', async () => {
-    await fc.assert(
-      fc.asyncProperty(arbProgram, arbStep, arbStep, fc.integer({ min: 0, max: 400 }), async (src, s1, s2, budget) => {
-        const analyzed = tryAnalyze(src)
-        if (analyzed === null) return fc.pre(false)
-        const engine = new IncrementalDatalogViews(analyzed, {})
-        const model = new Map(BASE.map(b => [b, new Map<string, DatalogTuple>()]))
-        applyToModel(model, s1)
-        engine.syncBaseFactsSync(modelFacts(model))
+describe('the engine and the reference', () => {
+  it('come to the same after every change', () => {
+    const paths = { kept: 0, whole: 0 }
+    fc.assert(fc.property(arbProgram, fc.array(arbStep, { minLength: 1, maxLength: 6 }), (analyzed, steps) => {
+      const engine = new IncrementalDatalogViews(analyzed), model = emptyModel()
+      for (const step of steps) {
         const before = engine.toReferenceResult()
-        let threw = false
-        try {
-          engine.applyDeltaSync({ inserts: s2.inserts, retractions: s2.retractions }, { maxFuel: budget })
-        } catch (err) {
-          expect(err).toBeInstanceOf(FuelExhaustedError)
-          threw = true
-        }
-        if (threw) {
+        applyToModel(model, step)
+        if (step.viaSync) engine.syncBaseFactsSync(modelFacts(model))
+        else {
+          const changes = engine.applyDeltaSync(step)
+          // What it says came and went is the difference
           const after = engine.toReferenceResult()
-          for (const rel of new Set([...before.relationNames(), ...after.relationNames()])) {
-            expect(after.query(rel).map(tupleKeyHex)).toEqual(before.query(rel).map(tupleKeyHex))
+          for (const rel of engine.analyzed.relations.keys()) {
+            const [was, is] = [before.query(rel).map(tupleKey), after.query(rel).map(tupleKey)], change = changes.get(rel)
+            expect([...change?.added.entries() ?? []].map(([k]) => k).sort()).toEqual(is.filter(k => !was.includes(k)).sort())
+            expect([...change?.removed.entries() ?? []].map(([k]) => k).sort()).toEqual(was.filter(k => !is.includes(k)).sort())
           }
-          expect(after.checks).toEqual(before.checks)
-        } else {
-          applyToModel(model, s2)
         }
-        // Still exact afterwards, with no budget.
-        engine.syncBaseFactsSync(modelFacts(model), {})
-        assertSameAsReference(engine, analyzed, modelFacts(model))
-      }),
-      { numRuns: 100 },
-    )
+        expectSameAsReference(engine, modelFacts(model))
+      }
+      paths.kept += engine.stats.kept
+      paths.whole += engine.stats.whole
+    }), { numRuns: 400 })
+    // Layers kept up by what changed, and those made anew
+    expect(paths.kept).toBeGreaterThan(300)
+    expect(paths.whole).toBeGreaterThan(300)
   })
 
-  it('maintains tumbling-window GC across clock moves like a full evaluation', async () => {
-    const analyzed = analyzeProgram(parseProgram(`
-      relation hit(P, T) base window(T, 10);
-      relation allow(P) base;
-      relation recent(P, N) derived;
-      relation busy(P) derived;
-      relation ok(P) derived;
-      recent(P, N) :- allow(P), N = count(T : hit(P, T)).
-      busy(P) :- recent(P, N), N >= 2.
-      ok(P) :- allow(P), not busy(P).
-    `))
-    const arbHit = fc.tuple(fc.constantFrom('p', 'q'), fc.integer({ min: 0, max: 60 })).map(([p, t]) => [vString(p), vInt(t)] as DatalogTuple)
-    await fc.assert(
-      fc.asyncProperty(
-        fc.array(fc.tuple(fc.array(arbHit, { maxLength: 4 }), fc.integer({ min: 0, max: 80 })), { minLength: 1, maxLength: 6 }),
-        async steps => {
-          const engine = new IncrementalDatalogViews(analyzed, {})
-          const hits = new Map<string, DatalogTuple>()
-          const allow = [[vString('p')], [vString('q')]] as DatalogTuple[]
-          for (const [newHits, now] of steps) {
-            for (const h of newHits) hits.set(tupleKeyHex(h), h)
-            const facts = { hit: [...hits.values()], allow }
-            const options = { currentTime: BigInt(now) }
-            const inc = engine.syncBaseFactsSync(facts, options)
-            const ref = evaluateProgram(analyzed, { facts, ...options })
-            for (const rel of ['hit', 'recent', 'busy', 'ok']) {
-              expect(inc.query(rel).map(tupleKeyHex), rel).toEqual(ref.query(rel).map(tupleKeyHex))
-            }
-          }
-        },
-      ),
-      { numRuns: 100 },
-    )
-  })
-
-  it('re-evaluates hook builtins when hooks change even if no fact changed', () => {
-    const analyzed = analyzeProgram(parseProgram(`
-      relation claim(I, P) base;
-      relation trusted(I, P) derived;
-      trusted(I, P) :- claim(I, P), attests(I, P).
-    `))
-    const facts = { claim: [[vString('i'), vString('sig1')], [vString('i'), vString('sig2')]] as DatalogTuple[] }
-    const engine = new IncrementalDatalogViews(analyzed, {})
-    const only = (sig: string) => ({ hooks: { attests: (_i: DatalogValue, p: DatalogValue) => p.kind === 'string' && p.value === sig } })
-    expect(engine.syncBaseFactsSync(facts, only('sig1')).query('trusted').map(t => t[1])).toEqual([vString('sig1')])
-    expect(engine.syncBaseFactsSync(facts, only('sig2')).query('trusted').map(t => t[1])).toEqual([vString('sig2')])
-  })
-
-  it('joins by hash-index probes: a random delegation tree costs O(|E| + |can|) steps in the reference', async () => {
-    const analyzed = delegationWorkloadProgram()
-    // Node i > 0 is delegated by a random earlier node; node 0 holds a root grant
-    const arbTree = fc.integer({ min: 2, max: 160 }).chain(n =>
-      fc.tuple(
-        fc.tuple(...Array.from({ length: n - 1 }, (_, i) => fc.integer({ min: 0, max: i }))),
-        fc.constantFrom('admin', 'write', 'read'),
-      ),
-    )
-    await fc.assert(
-      fc.asyncProperty(arbTree, async ([parents, rootCap]) => {
-        const grants: WorkloadGrant[] = [{ hash: 'g_root', issuer: 'root', subject: 'n0', cap: rootCap, resource: 'doc', from: 1n, until: 1000n }]
-        parents.forEach((p, i) => {
-          grants.push({ hash: `g_${i + 1}`, issuer: `n${p}`, subject: `n${i + 1}`, cap: 'delegate', resource: 'doc', from: 1n, until: 1000n })
-        })
-        const input = { evalPos: 50n, grants, revokes: [], implies: [{ parentCap: 'admin', childCap: 'write' }, { parentCap: 'write', childCap: 'read' }] }
-        const ref = evaluateProgram(analyzed, { facts: delegationWorkloadFacts(input) })
-        const can = ref.query('can')
-        // Every node holds the root's capability and those it implies, through its chain of delegations
-        const perNode = { admin: 3, write: 2, read: 1 }[rootCap]
-        expect(can.length).toBe((parents.length + 1) * perNode)
-        expect(ref.usage.sqlSteps).toBeLessThanOrEqual(8 * (grants.length + can.length))
-      }),
-      { numRuns: 60 },
-    )
+  it('leave nothing behind when a change makes too many rows, and make too many on every way or on none', () => {
+    let refused = 0
+    fc.assert(fc.property(arbProgram, arbStep, arbStep, fc.integer({ min: 1, max: 12 }), (analyzed, first, second, maxRows) => {
+      const engine = new IncrementalDatalogViews(analyzed, { maxRows }), model = emptyModel()
+      const tooMany = (facts: Record<string, DatalogTuple[]>): boolean => {
+        const made = evaluateReference(analyzed, facts), said = evaluateReference({ ...analyzed, layers: [] })
+        return [...made].some(([r, rows]) => rows.size > Math.max(maxRows, said.get(r)?.size ?? 0))
+      }
+      for (const step of [first, second]) {
+        const before = engine.toReferenceResult(), next = new Map([...model].map(([r, rows]) => [r, new Map(rows)]))
+        applyToModel(next, step)
+        let threw = false
+        try { engine.applyDeltaSync(step) } catch (err) { expect(err).toBeInstanceOf(TooManyRowsError); threw = true }
+        expect(threw).toBe(tooMany(modelFacts(next)))
+        if (threw) {
+          refused++
+          for (const rel of analyzed.relations.keys()) expect(engine.toReferenceResult().query(rel)).toEqual(before.query(rel))
+        } else {
+          applyToModel(model, step)
+          expectSameAsReference(engine, modelFacts(model))
+        }
+      }
+    }), { numRuns: 300 })
+    expect(refused).toBeGreaterThan(20)
   })
 })

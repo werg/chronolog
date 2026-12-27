@@ -764,11 +764,12 @@ function deriveView(input: ReducerInvocationInput): DeriveView {
 function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloadJson: string, enclosingStackBytes: number): string {
   // The state enters by its (memoized) Merkle hash, so building the key costs O(1) in its size.
   // The enclosing runtimes' stack decides the nested one's (`quickjsNestedStackBytes`).
+  // What `ctx.can()` answers from isn't in it: a query that asked is not remembered (`PurityProbe`).
   return JSON.stringify([
     depth, enclosingStackBytes, input.local === true, input.closedImports === true, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
     input.maxMemoryBytes, jsonDigest(input.state).hash,
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) +
-    '\u0000' + configJson(input.authorityGrants) + '\u0000' + configJson(input.declaredCapabilities) + '\u0000' + payloadJson
+    '\u0000' + payloadJson
 }
 
 /** Per-invocation entry module name (also what a reducer resolves `__chronolog_entry__` to). */
@@ -3367,7 +3368,10 @@ export class QuickJsSandbox {
                 ? (input.tx?.author ?? '')
                 : vmString(actorH)
               let held: boolean
-              try { held = programCan(input, capability, actor) } catch (error) { throw new VmThrow(ctx.newError((error as Error).message)) }
+              try { held = programCan(input, capability, actor) } catch (error) {
+                // Only the name is the program's error; an answer the host still has to fetch ends the attempt
+                throw error instanceof HostReadPendingError ? error : new VmThrow(ctx.newError((error as Error).message))
+              }
               fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
               return held ? ctx.true : ctx.false
             }

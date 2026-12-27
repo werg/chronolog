@@ -48,7 +48,6 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     const engine = new DomainFoldEngine({
       domain: 'default',
       label: 'public',
-      topics: ['topicA', 'topicB', 'topicC'],
       logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })
@@ -111,7 +110,6 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     const engine = new DomainFoldEngine({
       domain: 'default',
       label: 'public',
-      topics: ['vm'],
       logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
     })

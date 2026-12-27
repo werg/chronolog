@@ -204,7 +204,7 @@ const USAGE_KINDS: readonly UsageCounterKind[] = ['wasmOps', 'jsTicks', 'sqlStep
 /**
  * Charge a sandbox call's reported usage to the fold's meter. The sandbox reports WASM as metered
  * instructions and debits them per `WASM_INSTRUCTIONS_PER_FUEL`, so the fold counts them in the
- * same units: a domain's `factFuel` buys the same WASM work on both meters.
+ * same units: a domain's `limits.fuel` buys the same WASM work on both meters.
  */
 function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
   if (usage === null || typeof usage !== 'object') return

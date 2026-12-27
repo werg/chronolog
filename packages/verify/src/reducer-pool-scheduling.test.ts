@@ -30,7 +30,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { SettlementPolicy } from '../../peer-session/src/log-anchors.js'
 import { votesOf } from '../../peer-session/src/votes.fixture.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from '../../peer-session/src/log-session.js'
-import type { DomainLogGenesis, DomainOptions } from '../../peer-session/src/log-session-types.js'
+import type { DomainLogGenesis } from '../../peer-session/src/log-session-types.js'
 import { ModulePrograms, type ModuleProgram } from '../../peer-session/src/log-programs.js'
 import { bindingProgramHash } from '../../peer-session/src/named-bytes.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from '../../peer-session/src/program-registry.js'
@@ -528,15 +528,14 @@ const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
-const DOMAIN: DomainOptions = { domain: 'notes', isDefaultDomain: true, topics: ['list'] }
 const POLICY = { signers: { roles: ['owner'] }, quietMs: 1_000, intervalMs: 0 } as const satisfies SettlementPolicy
 const NOTES = 12
 const signed = (vote: Uint8Array): boolean => decodeAnyEntry(vote).seal !== null
 
 function sessionOptions(genesis: DomainLogGenesis, identity: ReturnType<typeof createLogIdentity>, clock: { t: number }, computePool?: WorkerReducerHost) {
   return {
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST],
-    initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),
+    logId: genesis.logId, genesis, identity, programs: [LIST],
+    initialBindings: [{ topic: 'list', programHash: LIST.hash, initialState: [] }],
     now: () => clock.t,
     ...(computePool === undefined ? {} : { computePool }),
   }
@@ -554,7 +553,7 @@ describe('one pool: compute tasks on worker threads', () => {
   beforeAll(async () => {
     const clock = { t: 10_000 }
     const owner = createLogIdentity()
-    const built = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
+    const built = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY })
     genesis = built.genesis
     authorityFacts = built.entries
     const writer = new LogSession(sessionOptions(genesis, owner, clock))
@@ -562,13 +561,13 @@ describe('one pool: compute tasks on worker threads', () => {
     const ids: string[] = []
     for (let i = 0; i < NOTES; i++) {
       clock.t += 10
-      ids.push((await writer.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: `note ${i}` })).factId)
+      ids.push((await writer.authorCommand({ topic: 'list', command: 'add', input: `note ${i}` })).factId)
     }
     clock.t += 5_000
     await writer.publishVotes()
     votes = votesOf(writer, 'authority')
-    votesOnNotes = votesOf(writer, 'notes')
-    notes = await given(writer, 'notes', ids)
+    votesOnNotes = votesOf(writer, '/')
+    notes = await given(writer, '/', ids)
     readAt = clock.t
     expect(notes).toHaveLength(NOTES)
     expect(votes.length).toBeGreaterThan(0)
@@ -629,14 +628,14 @@ describe('one pool: compute tasks on worker threads', () => {
       resetPerfCounters()
       const reader = new LogSession(sessionOptions(genesis, createLogIdentity(), { t: readAt }, pool))
       const authority = await give(reader, 'authority', authorityFacts)
-      const facts = await give(reader, 'notes', [...notes, badlySigned(notes[3]!)])
+      const facts = await give(reader, '/', [...notes, badlySigned(notes[3]!)])
       const voted = await reader.ingestPeerVotes('authority', [forgedVote, ...votes])
-      await reader.ingestPeerVotes('notes', votesOnNotes)
+      await reader.ingestPeerVotes('/', votesOnNotes)
       outcomes.push({
         authority, facts, voted,
-        state: reader.getEngine('notes').getTopicState('list'),
-        final: reader.finalCommands('notes', { limit: 1000 }).map(c => c.parts[0]),
-        status: facts.accepted.map(id => reader.factStatus('notes', id)),
+        state: reader.getEngine().getTopicState('list'),
+        final: reader.finalCommands('/', { limit: 1000 }).map(c => c.parts[0]),
+        status: facts.accepted.map(id => reader.factStatus('/', id)),
       })
       const counters = perfCounters()
       verifies[name] = counters['mldsa65.verify'] ?? 0

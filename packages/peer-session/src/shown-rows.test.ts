@@ -28,7 +28,7 @@ async function page(topic: string, sealed: boolean, both = false, { owner = crea
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() }), key = generateEpochKey()
   const genesis = await createLog(host, {
     finality: both ? committeePolicy([owner.publicKeyHex, service.publicKeyHex], 2, { quietMs: 300, intervalMs: 0 }) : notaryPolicy(host.info().voterId, { quietMs: 300, intervalMs: 0 }), creator: owner, ...(passkey === undefined ? {} : { signers: { proofs: { [passkey]: 'passkey' as const } } }), trustedIssuers: [service.publicKeyHex],
-    domains: [{ domain: 'app', ...(sealed ? { privacy: { content: { group: TEAM } } } : {}), isDefaultDomain: true, topics: [topic] }], ...(sealed ? { initialGroups: [groupEpoch(TEAM, key)] } : {}),
+    settings: { '/': { ...(sealed ? { readers: { group: TEAM } } : {}) } }, ...(sealed ? { initialGroups: [groupEpoch(TEAM, key)] } : {}),
   })
   const device = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0 })
@@ -38,17 +38,17 @@ async function page(topic: string, sealed: boolean, both = false, { owner = crea
     return app
   }
   const app = await device(owner), module = 'cas:sha256-' + await app.cas.put(utf8(PROGRAM), [], 'public')
-  const bound = await app.session.bindTopic({ domain: 'app', topic, module, initialState: {} })
+  const bound = await app.session.bindTopic({ topic, module, initialState: {} })
   if (!bound.ok) throw new Error(bound.code)
   await app.sync()
-  const final = async (count: number) => { await expect.poll(async () => { await app.sync(); return app.session.finality('app').finalCount }, { timeout: 30_000, interval: 100 }).toBe(count) }
+  const final = async (count: number) => { await expect.poll(async () => { await app.sync(); return app.session.finality().finalCount }, { timeout: 30_000, interval: 100 }).toBe(count) }
   return { log: genesis.logId, host, key, app, owner, final, device }
 }
 type Page = Awaited<ReturnType<typeof page>>
 
 /** Rows of `page` as somebody else gets them. */
 async function shows({ app }: Page, rows: readonly ShownRow[], as?: string, neighbours = false): Promise<ShownWithKeys> {
-  return (await app.show('app', rows, { ...(as === undefined ? {} : { as }), neighbours }))!
+  return (await app.show('/', rows, { ...(as === undefined ? {} : { as }), neighbours }))!
 }
 /** The log's authority says that `domain` goes by `log` under the name `shop`. */
 async function ruled(session: LogSession, domain: string, log: string): Promise<void> {
@@ -56,7 +56,7 @@ async function ruled(session: LogSession, domain: string, log: string): Promise<
   expect(await session.submitAuthority([{ relation: 'source', name: name as string, domain, rule: said }])).toMatchObject({ ok: true })
 }
 const rule = (log: string, more: Partial<SourceRule> = {}): SourceRule =>
-  ({ of: [log, 'app'], at: [['topic', 'prices']], need: null, who: null, sample: null, old: 60_000, age: null, stronger: 'follow', from: null, ...more })
+  ({ of: [log, '/'], at: [['topic', 'prices']], need: null, who: null, sample: null, old: 60_000, age: null, stronger: 'follow', from: null, ...more })
 const PRICE: ShownRow = { path: ['topic', 'prices', 'tea'], taker: null }
 
 describe.each([[false, false], [true, false], [false, true]])('a page goes by another one (that one sealed: %s, this one: %s)', (from, to) => {
@@ -70,12 +70,12 @@ describe.each([[false, false], [true, false], [false, true]])('a page goes by an
     const outcome = async (key: string, value: ShownWithKeys) => { const { outcome, rejectionCode } = await (await write(key, value)).materialized(); return rejectionCode ?? outcome }
     expect(await outcome('a', shown)).toBe('accepted')
     const said = (await here.app.query<Record<string, unknown[]>>('payments', null))['a']![0]
-    expect(said).toMatchObject({ of: [shop.log, 'app'], by: { weight: 1, step: { number: 0 } }, rows: [{ path: ['topic', 'prices', 'tea'], found: 'value', value: 5, taken: null }] })
+    expect(said).toMatchObject({ of: [shop.log, '/'], by: { weight: 1, step: { number: 0 } }, rows: [{ path: ['topic', 'prices', 'tea'], found: 'value', value: 5, taken: null }] })
 
     // As a source, by its name
     const home = await shows(shop, [PRICE], 'shop')
     expect(await outcome('early', home)).toBe('shown:source')
-    await here.app.setSource('shop', { logId: shop.log, domain: 'app', topics: ['prices'], old: 60_000 }, { for: 'app' })
+    await here.app.setSource('shop', { logId: shop.log, domain: '/', topics: ['prices'], old: 60_000 }, { for: '/' })
     expect(await outcome('b', home)).toBe('accepted')
     // The domain holds the root now
     expect(await outcome('c', { rows: home.rows.map(r => ({ ...r, word: null })), keys: [] })).toBe('accepted')
@@ -103,8 +103,8 @@ it.each([['the service, which can\'t read', false], ['the service and the owner,
   await here.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
   const shown = await shows(shop, [PRICE]), second = await here.device(reader)
   const write = async (key: string, change: (keys: readonly unknown[]) => unknown) => {
-    const entry = written(here.owner, { logId: here.log, domain: 'app', at: Date.now(), commands: [{ topic: 'payments', command: 'pay', input: { key } }], shown: shown.rows })
-    const [sent] = await here.host.submitEntries(here.log, { domain: 'app', items: [await sealed({ ...entry, keys: [...entry.keys, ...shown.keys] }, here.owner, { group: TEAM, key: here.key, inside: change(shown.keys) as readonly WholeKey[] })] })
+    const entry = written(here.owner, { logId: here.log, domain: '/', at: Date.now(), commands: [{ topic: 'payments', command: 'pay', input: { key } }], shown: shown.rows })
+    const [sent] = await here.host.submitEntries(here.log, { domain: '/', items: [await sealed({ ...entry, keys: [...entry.keys, ...shown.keys] }, here.owner, { group: TEAM, key: here.key, inside: change(shown.keys) as readonly WholeKey[] })] })
     // The service sees nothing wrong with any of them
     expect(sent).toMatchObject({ ok: true })
   }
@@ -123,31 +123,31 @@ it.each([['the service, which can\'t read', false], ['the service and the owner,
     expect(app.session.invalidEntries().map(e => e.reason.split(':')[0])).toEqual(Object.keys(bent).map(() => 'ENTRY_BROKEN'))
   }
   // The service lists them in good faith and the owner leaves them out. The domain closes over them, for whoever opened them and whoever begins with a state in which they are over, at the same root
-  const apps = [here.app, second, third], cut = (app: LogApplicationSession): number => app.session.finality('app').finalThroughMs ?? 0, last = Number((await after.inspect()).authorTimestampMs)
+  const apps = [here.app, second, third], cut = (app: LogApplicationSession): number => app.session.finality().finalThroughMs ?? 0, last = Number((await after.inspect()).authorTimestampMs)
   await expect.poll(async () => { for (const app of apps) await app.sync(); return Math.min(...apps.map(cut)) }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(last)
-  const roots = await Promise.all(apps.map(async app => (await app.session.exportCheckpoint('app', { throughMs: last }))!.base.stateRoot))
+  const roots = await Promise.all(apps.map(async app => (await app.session.exportCheckpoint('/', { throughMs: last }))!.base.stateRoot))
   expect(new Set(roots).size).toBe(1)
 }, 90_000)
 
 it('a page shows its poll to another one by one call, whoever is there: who signs its states, or who only reads what they published', async () => {
-  const poll = await page('votes', false), here = await page('board', false), reader = createLogIdentity(), TALLY: ShownRow[] = ['no', 'yes'].map(vote => ({ path: ['topic', 'votes', 'tally', vote], taker: null }))
+  const poll = await page('poll', false), here = await page('board', false), reader = createLogIdentity(), TALLY: ShownRow[] = ['no', 'yes'].map(vote => ({ path: ['topic', 'poll', 'tally', vote], taker: null }))
   await poll.app.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
-  await poll.app.write('votes', 'set', { key: 'tally', value: { yes: 3, no: 1 } })
+  await poll.app.write('poll', 'set', { key: 'tally', value: { yes: 3, no: 1 } })
   await poll.final(1)
   // Nothing is signed yet, and a reader's own word counts for nobody
   const guest = await poll.device(reader)
-  expect(await guest.show('app', TALLY)).toBeNull()
+  expect(await guest.show('/', TALLY)).toBeNull()
 
-  const votes = vi.spyOn(poll.app.session, 'signCheckpoint'), mine = (await poll.app.show('app', TALLY))!
-  expect((await poll.app.show('app', TALLY))!.rows).toEqual(mine.rows)
+  const votes = vi.spyOn(poll.app.session, 'signCheckpoint'), mine = (await poll.app.show('/', TALLY))!
+  expect((await poll.app.show('/', TALLY))!.rows).toEqual(mine.rows)
   expect(votes).toHaveBeenCalledTimes(1)
-  await poll.app.publishCheckpoint('app')
-  const theirs = (await guest.show('app', TALLY))!, roles = (await poll.app.show('authority', [{ path: ['audience'], taker: null }]))!
+  await poll.app.publishCheckpoint('/')
+  const theirs = (await guest.show('/', TALLY))!, roles = (await poll.app.show('authority', [{ path: ['audience'], taker: null }]))!
   for (const [key, shown] of Object.entries({ mine, theirs, roles })) {
     expect(await (await here.app.submit({ updates: [{ topic: 'board', command: 'pin', input: { key } }], shown })).materialized()).toMatchObject({ outcome: 'accepted' })
   }
   const board = await here.app.query<Record<string, unknown[]>>('board', null)
-  for (const key of ['mine', 'theirs']) expect(board[key]![0]).toMatchObject({ of: [poll.log, 'app'], rows: [{ found: 'value', value: 1 }, { found: 'value', value: 3 }] })
+  for (const key of ['mine', 'theirs']) expect(board[key]![0]).toMatchObject({ of: [poll.log, '/'], rows: [{ found: 'value', value: 1 }, { found: 'value', value: 3 }] })
   expect(board['roles']![0]).toMatchObject({ of: [poll.log, 'authority'], rows: [{ path: ['audience'], found: 'map' }] })
 }, 60_000)
 
@@ -161,19 +161,19 @@ it.each([false, true])('what came of an entry is shown like any row (its page se
     { entry: refused, path: ['parts', 0, 'refused'], taker: null }, { entry: refused, path: ['parts', 0, 'answer'], taker: null }]
   const answers = (amount: number) => [{ found: 'value' }, { found: 'value', value: hexToBytes(paid) }, { found: 'value', value: amount }, { found: 'value', value: 'no_payment' }, { found: false }]
   // Whoever has the bytes and nothing of the log comes to it
-  const said = ({ rows: [part], keys }: ShownWithKeys) => checkShown(encodeKernelCbor([shownPart(0, part!), keys]), null).given.rows, first = (await bank.app.show('app', rows))!
+  const said = ({ rows: [part], keys }: ShownWithKeys) => checkShown(encodeKernelCbor([shownPart(0, part!), keys]), null).given.rows, first = (await bank.app.show('/', rows))!
   expect(said(first)).toMatchObject(answers(5))
   const takes = async (shown: ShownWithKeys) => { const { outcome, rejectionCode } = await (await here.app.submit({ updates: [{ topic: 'board', command: 'pin', input: { key: 'paid' } }], shown })).materialized(); return rejectionCode ?? outcome }
   expect(await takes(first)).toBe('accepted')
   // A published state after entry 2: a device that starts from it sees `from !== null` for later entries, and null for earlier ones until checkBases
-  await bank.app.publishCheckpoint('app')
+  await bank.app.publishCheckpoint('/')
   const mid = await bank.device(reader)
-  expect(await mid.show('app', rows)).toBeNull()
+  expect(await mid.show('/', rows)).toBeNull()
   // No other state changes what came of it, and its place stays: the same payment isn't taken a second time
   const later = await pay('honey', 7)
-  expect(await bank.app.show('app', [{ entry: later, path: ['id'], taker: null }])).toBeNull()
+  expect(await bank.app.show('/', [{ entry: later, path: ['id'], taker: null }])).toBeNull()
   await bank.final(3)
-  const again = (await bank.app.show('app', [...rows, { entry: later, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!
+  const again = (await bank.app.show('/', [...rows, { entry: later, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!
   expect(said(again)).toMatchObject([...answers(5), { value: 7 }])
   expect(again.rows[0]!.root).not.toEqual(first.rows[0]!.root)
   expect(await takes(again)).toBe('shown:taken')
@@ -181,29 +181,29 @@ it.each([false, true])('what came of an entry is shown like any row (its page se
   const fourth = await pay('mint', 9)
   await bank.final(4)
   const beforeReused = perfCounters()['session.time-travel.reused'] ?? 0, beforeFolded = perfCounters()['session.time-travel.folded'] ?? 0
-  const next = (await bank.app.show('app', [{ entry: fourth, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!
+  const next = (await bank.app.show('/', [{ entry: fourth, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!
   expect(perfCounters()['session.time-travel.reused']! - beforeReused).toBe(3)
   expect(perfCounters()['session.time-travel.folded']! - beforeFolded).toBe(1)
   expect(said(next)).toMatchObject([{ value: 9 }])
   // Publish entry 4's checkpoint: `mid` (which started from entry 2's base) proves entry 3 from its non-null `from` base, and still returns null for entry 1
-  await bank.app.publishCheckpoint('app')
+  await bank.app.publishCheckpoint('/')
   await mid.sync()
-  expect(said((await mid.show('app', [{ entry: later, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!)).toMatchObject([{ value: 7 }])
-  expect(await mid.show('app', rows)).toBeNull()
+  expect(said((await mid.show('/', [{ entry: later, path: ['parts', 0, 'answer', 'amount'], taker: null }]))!)).toMatchObject([{ value: 7 }])
+  expect(await mid.show('/', rows)).toBeNull()
   // A device that starts from a published state in the middle, checks its own reading, and reopens from its own base
   let device = await bank.device(reader, store)
-  expect(await device.show('app', rows)).toBeNull()
+  expect(await device.show('/', rows)).toBeNull()
   await device.session.checkBases()
   await device.close()
   device = await bank.device(reader, store)
-  expect(said((await device.show('app', rows))!)).toMatchObject(answers(5))
+  expect(said((await device.show('/', rows))!)).toMatchObject(answers(5))
   // Another's outcome under this root is no proof of it
   const [part] = again.rows, proofs = decodeKernelCbor(part!.proof as Uint8Array) as Uint8Array[]
   const bent = { ...part!, proof: encodeKernelCbor([...proofs.slice(0, 2), proofs[3]!, proofs[2]!, ...proofs.slice(4)]) }
   expect(() => said({ ...again, rows: [bent] })).toThrow('shown:proof')
   // An entry withdrawn after a state was signed: what is folded here now no longer matches that state's history root
-  const snap = (await bank.app.session.exportCheckpoint('app'))!, signed = (await bank.app.session.signCheckpoint(snap.base))!
-  await bank.app.withdraw([later], { domain: 'app' })
+  const snap = (await bank.app.session.exportCheckpoint('/'))!, signed = (await bank.app.session.signCheckpoint(snap.base))!
+  await bank.app.withdraw([later])
   await bank.app.sync()
   await expect(bank.app.session.showRows(signed, snap.base, [{ entry: paid, path: ['id'], taker: null }])).rejects.toThrow('SHOW_ROW_MISSING')
 }, 60_000)
@@ -212,43 +212,43 @@ it('a source that a domain keeps for its programs counts until it is taken back,
   const shop = await page('prices', false), here = await page('payments', false)
   await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
   await shop.final(1)
-  const shown = await shows(shop, [PRICE], 'shop'), is = { logId: shop.log, domain: 'app' }
+  const shown = await shows(shop, [PRICE], 'shop'), is = { logId: shop.log, domain: '/' }
   const pays = async (key: string) => { const { outcome, rejectionCode } = await (await here.app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key } }], shown })).materialized(); return rejectionCode ?? outcome }
-  await here.app.setSource('shop', is, { for: 'app' })
+  await here.app.setSource('shop', is, { for: '/' })
   expect(await pays('a')).toBe('accepted')
-  await here.app.setSource('shop', { ...is, topics: ['stock'] }, { for: 'app' })
+  await here.app.setSource('shop', { ...is, topics: ['stock'] }, { for: '/' })
   expect(await pays('b')).toBe('shown:path')
-  await here.app.setSource('shop', null, { for: 'app' })
+  await here.app.setSource('shop', null, { for: '/' })
   expect(await pays('c')).toBe('shown:source')
-  await here.app.setSource('shop', is, { for: 'app' })
+  await here.app.setSource('shop', is, { for: '/' })
   expect(await pays('d')).toBe('accepted')
   // Every device comes to it, and the state with a source taken back is signed and shown like any other
-  await here.app.setSource('shop', null, { for: 'app' })
+  await here.app.setSource('shop', null, { for: '/' })
   await here.final(4)
-  const root = await here.app.show('app', [{ path: ['topic', 'source/shop'], taker: null }])
+  const root = await here.app.show('/', [{ path: ['topic', 'source/shop'], taker: null }])
   expect(root).not.toBeNull()
   const other = await here.device(createLogIdentity())
   await expect.poll(async () => { await other.sync(); return Object.keys((await other.query<Record<string, unknown>>('payments', null)) ?? {}).sort().join() }, { timeout: 20_000 }).toBe('a,d')
-  await expect(other.setSource('shop', is, { for: 'app' })).rejects.toThrow(/UNAUTHORIZED/u)
+  await expect(other.setSource('shop', is, { for: '/' })).rejects.toThrow(/UNAUTHORIZED/u)
 }, 60_000)
 
 it('where several decide about the programs, they decide whom these go by, and nobody alone, not even the owner', async () => {
-  const shop = await page('prices', false), other = await page('prices', false), here = await page('payments', false), second = createLogIdentity(), is = { logId: shop.log, domain: 'app' }
+  const shop = await page('prices', false), other = await page('prices', false), here = await page('payments', false), second = createLogIdentity(), is = { logId: shop.log, domain: '/' }
   await shop.app.write('prices', 'set', { key: 'tea', value: 5 })
   await shop.final(1)
   await here.app.admitMember({ principalHex: second.id, role: 'admin', accountId: 'ben' })
-  await here.app.setSource('shop', is, { for: 'app' })
+  await here.app.setSource('shop', is, { for: '/' })
   expect(await here.app.setQuorum({ gated: ['bind', 'govern'], need: 2, approvers: 'holders:bind' })).toBe(null)
   const ben = await here.device(second), shown = await shows(shop, [PRICE], 'shop')
   const pays = async (key: string) => { const { outcome, rejectionCode } = await (await here.app.submit({ updates: [{ topic: 'payments', command: 'pay', input: { key } }], shown })).materialized(); return rejectionCode ?? outcome }
   expect(await pays('a')).toBe('accepted')
   // Another log under that name, or none, takes both
   const asked: unknown[] = []
-  for (const app of [here.app, ben]) for (const to of [{ ...is, logId: other.log }, null]) await app.setSource('shop', to, { for: 'app' }).catch((e: unknown) => asked.push(e))
+  for (const app of [here.app, ben]) for (const to of [{ ...is, logId: other.log }, null]) await app.setSource('shop', to, { for: '/' }).catch((e: unknown) => asked.push(e))
   expect(asked.map(isQuorumRequired)).toEqual([true, true, true, true])
   // Nor is there a way around it, by an entry of the domain that says so
-  const said = sourceValue('shop', rule(other.log)), entry = written(here.owner, { logId: here.log, domain: 'app', at: Date.now(), commands: [], says: [{ relation: 'source', value: said }] })
-  expect(await handIn(here.host, here.log, { domain: 'app', ...entry })).toMatchObject({ ok: false, code: 'UNAUTHORIZED', reason: expect.stringContaining('ENTRY_SAYS') })
+  const said = sourceValue('shop', rule(other.log)), entry = written(here.owner, { logId: here.log, domain: '/', at: Date.now(), commands: [], says: [{ relation: 'source', value: said }] })
+  expect(await handIn(here.host, here.log, { domain: '/', ...entry })).toMatchObject({ ok: false, code: 'UNAUTHORIZED', reason: expect.stringContaining('ENTRY_SAYS') })
   await here.app.sync()
   expect(await pays('b')).toBe('accepted')
   const { proposalId } = await here.app.propose((asked[0] as QuorumRequiredError).assertions)
@@ -260,42 +260,42 @@ it('where several decide about the programs, they decide whom these go by, and n
   // So does a device that never heard of a source before: what a voice carries out it judges like all others
   const third = createLogIdentity()
   await here.app.admitMember({ principalHex: third.id, role: 'writer', accountId: 'cat' })
-  const fresh = await here.device(third), goesBy = (app: LogApplicationSession) => app.session.authority!.latest().registers.domainSources.get('shop/app')
+  const fresh = await here.device(third), goesBy = (app: LogApplicationSession) => app.session.authority!.latest().registers.domainSources.get('shop//')
   expect(goesBy(fresh)).toEqual(goesBy(ben))
   expect(goesBy(here.app)).toEqual(goesBy(ben))
 }, 60_000)
 
 it('whoever guards a program guards the names it goes by, too: another log behind one takes an approval, given in a window that shows it', async () => {
   const origin = 'https://home.example', window = testApprovalWindow({ origin }), owner = createLogIdentity(), shop = await page('prices', false)
-  const here = await page('payments', true, false, { owner, passkey: (await window.key(owner.id)).id }), is = { logId: shop.log, domain: 'app' }, sources = () => here.app.session.authority!.latest().registers.domainSources.has('shop/app')
+  const here = await page('payments', true, false, { owner, passkey: (await window.key(owner.id)).id }), is = { logId: shop.log, domain: '/' }, sources = () => here.app.session.authority!.latest().registers.domainSources.has('shop//')
   // Where nothing of the domain is guarded, whoever may bind there says it
   const helper = createLogIdentity()
   expect((await here.app.session.submitAuthority(admitAs(helper.id, 'admin', 'helper'))).ok).toBe(true)
   const other = await here.device(helper)
   await here.app.setApproval({ origin, on: ['branch:main'] })
   await other.sync()
-  await other.setSource('stock', is, { for: 'app' })
+  await other.setSource('stock', is, { for: '/' })
   await here.app.setApproval({ origin, on: ['branch:main', 'topic:payments'] }, { approved: window.approver })
   await other.sync()
   // Only the program is named, and nobody changes what it goes by alone, neither its owner nor one who may bind
-  for (const app of [here.app, other]) for (const name of ['shop', 'stock']) await expect(app.setSource(name, { ...is, old: 1 }, { for: 'app' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+  for (const app of [here.app, other]) for (const name of ['shop', 'stock']) await expect(app.setSource(name, { ...is, old: 1 }, { for: '/' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
   expect(sources()).toBe(false)
-  await here.app.setSource('shop', is, { for: 'app', approved: window.approver })
+  await here.app.setSource('shop', is, { for: '/', approved: window.approver })
   expect(sources()).toBe(true)
-  expect(window.shown.at(-1)!.writes[0]).toMatchObject({ title: 'Change which log shop is?', facts: expect.arrayContaining([['For the programs of', 'app'], ['Log', shop.log]]) })
-  await expect(here.app.setSource('shop', null, { for: 'app' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
+  expect(window.shown.at(-1)!.writes[0]).toMatchObject({ title: 'Change which log shop is?', facts: expect.arrayContaining([['For the programs of', '/'], ['Log', shop.log]]) })
+  await expect(here.app.setSource('shop', null, { for: '/' })).rejects.toMatchObject({ code: 'APPROVAL_REQUIRED' })
 }, 60_000)
 
 it('the rule of a source is said in the authority, and its record stands in the state of the domain', async () => {
   const shop = await page('prices', false), here = await page('payments', false)
   await shop.app.write('prices', 'set', { key: 'tea', value: 1 })
   await shop.final(1)
-  await ruled(here.app.session, 'app', shop.log)
-  await here.app.session.authorSource('app', { shown: await shows(shop, [], 'shop') })
-  const { base } = await (async () => { await here.final(1); return (await here.app.session.exportCheckpoint('app'))! })(), checkpoint = (await here.app.session.signCheckpoint(base))!
+  await ruled(here.app.session, '/', shop.log)
+  await here.app.session.authorSource('/', { shown: await shows(shop, [], 'shop') })
+  const { base } = await (async () => { await here.final(1); return (await here.app.session.exportCheckpoint('/'))! })(), checkpoint = (await here.app.session.signCheckpoint(base))!
   const row = await here.app.session.showRows(checkpoint, base, [{ path: ['topic', 'source/shop', 'roots', 0, 'throughMs'], taker: null }, { path: ['topic', 'source/shop', 'rule', 'of', 0], taker: null }])
   expect(row.rows[0]!.proof.length).toBeGreaterThan(0)
-  expect(row.rows[0]!.of).toEqual([hexToBytes(here.log), 'app'])
+  expect(row.rows[0]!.of).toEqual([hexToBytes(here.log), '/'])
 }, 60_000)
 
 it.each([false, true])('a row that is taken shows until when it can be, and nothing of its neighbours (sealed: %s)', async sealed => {
@@ -306,9 +306,9 @@ it.each([false, true])('a row that is taken shows until when it can be, and noth
   const take = (key: string): ShownRow => ({ path: ['topic', 'prices', key], taker: ['topic', 'payments'] })
   const { rows, keys } = await shows(shop, [take('one'), take('two')])
   // One that isn't there yet can't be taken, so there is nothing to show. That it isn't there can be shown to look at
-  const absent = shop.app.show('app', [take('three')], { neighbours: true })
+  const absent = shop.app.show('/', [take('three')], { neighbours: true })
   expect(await absent).toBeNull()
-  expect(await shop.app.show('app', [{ ...take('three'), taker: null }], { neighbours: true })).not.toBeNull()
+  expect(await shop.app.show('/', [{ ...take('three'), taker: null }], { neighbours: true })).not.toBeNull()
   const { given, takes } = checkShown(encodeKernelCbor([shownPart(0, rows[0]!), keys]), null)
   expect([given.rows.map(r => r.found === false), takes.map(t => t.ends)]).toEqual([[false, false], [5, null]])
   if (sealed) await expect(shows(shop, [take('one'), take('three')])).rejects.toThrow('STATE_TREE_NEIGHBOUR')
@@ -330,7 +330,7 @@ it.each([[false, false], [true, true]])('a row is taken once, whoever takes it a
   await shop.app.write('prices', 'set', { key: 'three', value: 3 })
   await shop.final(3)
   await here.final(3)
-  await here.app.publishCheckpoint('app')
+  await here.app.publishCheckpoint('/')
   const late = await here.device(here.owner)
   expect([await pays(late, 'later', [take('one')]), await pays(late, 'both', [take('one'), take('two')]), await pays(late, 'other', [take('two')])]).toEqual(['shown:taken', 'shown:taken', 'accepted'])
   await expect.poll(async () => { await here.app.sync(); return Object.keys(await here.app.query<object>('payments', null)).sort() }).toEqual(['first', 'looked', 'other'])
@@ -341,11 +341,11 @@ it('the approval window believes what the signers of that very log say of it, an
   await shop.app.write('prices', 'set', { key: 'one', value: 5 })
   await shop.final(1)
   const row: ShownRow = { path: ['topic', 'prices', 'one'], taker: null }, shown = (await shows(shop, [row])), [part] = shown.rows as [ShownRows]
-  expect(checkedRows(shown, shop.log, 'app').rows).toMatchObject([{ path: row.path, found: 'value', value: 5 }])
-  const wrong = { 'another log': [shown, other.log, 'app'], 'another domain': [shown, shop.log, 'more'], 
-    'nobody\'s word': [{ ...shown, rows: [{ ...part, word: null }] }, shop.log, 'app'], 'no signer\'s key': [{ ...shown, keys: [] }, shop.log, 'app'], 'something else': [null, shop.log, 'app'] } as const
+  expect(checkedRows(shown, shop.log, '/').rows).toMatchObject([{ path: row.path, found: 'value', value: 5 }])
+  const wrong = { 'another log': [shown, other.log, '/'], 'another domain': [shown, shop.log, 'more'],
+    'nobody\'s word': [{ ...shown, rows: [{ ...part, word: null }] }, shop.log, '/'], 'no signer\'s key': [{ ...shown, keys: [] }, shop.log, '/'], 'something else': [null, shop.log, '/'] } as const
   // Asked of another row, the same proof says what stands there, which is nothing
-  expect(checkedRows({ ...shown, rows: [{ ...part, rows: [{ ...row, path: ['topic', 'prices', 'two'] }] }] }, shop.log, 'app').rows).toMatchObject([{ found: false, value: null }])
+  expect(checkedRows({ ...shown, rows: [{ ...part, rows: [{ ...row, path: ['topic', 'prices', 'two'] }] }] }, shop.log, '/').rows).toMatchObject([{ found: false, value: null }])
   for (const [name, [given, log, domain]] of Object.entries(wrong)) expect(() => checkedRows(given, log, domain), name).toThrow('its signers don\'t vouch for')
 }, 60_000)
 
@@ -372,20 +372,19 @@ it('a batch program receives checked shown rows, takes a row once, and leaves th
   const owner = createLogIdentity(), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 300, intervalMs: 0 }), creator: owner,
-    domains: [{ domain: 'bank', isDefaultDomain: true, topics: [] }],
   })
   const session = await LogSession.open({
-    logId: genesis.logId, genesis, identity: owner, host, domains: genesis.domains, store: new MemoryBytesStore(),
+    logId: genesis.logId, genesis, identity: owner, host, store: new MemoryBytesStore(),
   })
-  const engine = session.getEngine('bank')
+  const engine = session.getEngine()
   engine.registerProgram(batchProgram)
   engine.bindBatch(['vault'], batchProgram.hash)
   try {
     await session.syncWithHost()
     const take: ShownRow = { path: ['topic', 'prices', 'tea'], taker: ['topic', 'vault'] }
     const submit = async (flag: number, shown: ShownWithKeys) => {
-      const { factId } = await session.authorCommand({ domain: 'bank', topic: 'vault', command: 'entry', input: Uint8Array.of(flag), shown })
-      const rec = session.getEngine('bank').getOutcome(factId, 0)!
+      const { factId } = await session.authorCommand({ topic: 'vault', command: 'entry', input: Uint8Array.of(flag), shown })
+      const rec = session.getEngine().getOutcome(factId, 0)!
       return rec.reason ?? rec.status
     }
 
@@ -395,7 +394,7 @@ it('a batch program receives checked shown rows, takes a row once, and leaves th
     expect(calls).toBe(0)
 
     // Register source `'shop'` for domain `'bank'`
-    await ruled(session, 'bank', shop.log)
+    await ruled(session, '/', shop.log)
     const good = await shows(shop, [take], 'shop')
 
     // When the batch program refuses, the `shown:taken` mark is not consumed
@@ -404,9 +403,9 @@ it('a batch program receives checked shown rows, takes a row once, and leaves th
     expect(seen[0]).toMatchObject([{ of: 'shop', by: { weight: 1, step: { number: 0 } }, rows: [{ path: take.path, found: 'value', value: 5, taken: take.taker }] }])
 
     // Nor does it run for an entry that says beside its command whom the domain goes by
-    const says = written(owner, { logId: genesis.logId, domain: 'bank', at: session.nextAuthorTime('bank'), commands: [{ topic: 'vault', command: 'entry', input: Uint8Array.of(1) }], says: [{ relation: 'source', value: sourceValue('shop', rule(shop.log)) }] })
-    await give(session, 'bank', [says])
-    expect(session.getEngine('bank').getOutcome(said(says.entry).id, 0)).toMatchObject({ status: 'rejected', reason: 'ENTRY_SAYS' })
+    const says = written(owner, { logId: genesis.logId, domain: '/', at: session.nextAuthorTime(), commands: [{ topic: 'vault', command: 'entry', input: Uint8Array.of(1) }], says: [{ relation: 'source', value: sourceValue('shop', rule(shop.log)) }] })
+    await give(session, '/', [says])
+    expect(session.getEngine().getOutcome(said(says.entry).id, 0)).toMatchObject({ status: 'rejected', reason: 'ENTRY_SAYS' })
     expect(calls).toBe(1)
 
     // Now accept: consumes the mark and records the root in `source/shop`

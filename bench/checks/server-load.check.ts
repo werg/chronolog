@@ -95,12 +95,12 @@ async function scenario(members: number) {
   const store = new CountingBytesStore()
   const service = new LogService({ identity: createLogIdentity(), store, now: () => Date.now() })
   const identities = Array.from({ length: members }, () => createLogIdentity())
-  const genesis = await createLog(service, { creator: identities[0]!, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+  const genesis = await createLog(service, { creator: identities[0]! })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: identities[0]!, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'feed', module, initialState: [] })).ok).toBe(true)
   for (let i = 1; i < members; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.publicKeyHex, role: 'writer' })
   // Load the modules a session uses in real time, before the simulated clock starts
   const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })

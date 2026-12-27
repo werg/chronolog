@@ -38,7 +38,7 @@ describe('votes by tag in sessions', () => {
     expect(cost('tagged').length).toBeGreaterThan(0)
     expect([...given(cost), ...given(cost, 'authority')]).toEqual([])
     // Nobody would offer them to somebody else yet
-    for (const { session } of devices) for (const domain of ['notes', 'authority']) {
+    for (const { session } of devices) for (const domain of ['/', 'authority']) {
       const tips = devices.map(d => session.votesOn(domain).filter(v => bytesToHex(v.head.by) === d.identity.id).at(-1)!.copy)
       expect(session.peerVotes(domain, tips)).toEqual([])
     }
@@ -47,7 +47,7 @@ describe('votes by tag in sessions', () => {
     clock.t = from + 1_000
     const next = await write(devices[2]!, 'two', 'z')
     await settled(until, devices, next)
-    for (const domain of ['notes', 'authority']) {
+    for (const domain of ['/', 'authority']) {
       const votes = given(cost, domain)
       expect(votes.length).toBeGreaterThan(0)
       expect(votes.filter(unsigned)).toEqual([])
@@ -63,13 +63,13 @@ describe('votes by tag in sessions', () => {
     sent.length = 0
     const id = await write(voters[0]!, 'one', 'x')
     await until(all(voters, 'accepted', id))
-    expect(reader.session.factStatus('notes', id)).toBe('provisional')
+    expect(reader.session.factStatus('/', id)).toBe('provisional')
     expect(given(cost)).toEqual([])
-    reader.session.askClosing('notes', id)
+    reader.session.askClosing('/', id)
     expect(await until(all(devices, 'accepted', id))).toBeLessThanOrEqual(200)
     await until(all(voters, 'final', id), 5_000)
-    expect(reader.session.factStatus('notes', id)).toBe('accepted')
-    reader.session.askClosing('notes', id)
+    expect(reader.session.factStatus('/', id)).toBe('accepted')
+    reader.session.askClosing('/', id)
     await until(all(devices, 'final', id), 200)
     expect(given(cost).filter(unsigned)).toEqual([])
     for (const d of devices) await d.session.close()
@@ -95,18 +95,18 @@ describe('votes by tag in sessions', () => {
     expect(cost('last').length).toBeGreaterThan(0)
     expect([...given(cost), ...given(cost, 'authority')].filter(vote => !unsigned(vote)).map(said)).toEqual([])
     // A device that brings a vote in somebody's name finds no belief: nothing names it
-    const stranger = createLogIdentity(), head = { log: hexToBytes(devices[0]!.session.logId), domain: 'votes/notes', by: hexToBytes(devices[0]!.identity.id), at: 1_766_400_000_500 }
+    const stranger = createLogIdentity(), head = { log: hexToBytes(devices[0]!.session.logId), domain: 'votes//', by: hexToBytes(devices[0]!.identity.id), at: 1_766_400_000_500 }
     const { entry, copy } = await signVote(stranger, head, [['after', null], ...voteParts({ under: NO_STEP, closed: 1_766_400_000_400 })], undefined, false)
-    await back.session.ingestPeerVotes('notes', [entry])
-    expect(back.session.votesOn('notes').some(v => v.copy === bytesToHex(copy))).toBe(false)
+    await back.session.ingestPeerVotes('/', [entry])
+    expect(back.session.votesOn('/').some(v => v.copy === bytesToHex(copy))).toBe(false)
     for (const d of devices) await d.session.close()
   }, 60_000)
 
   it('whoever starts from a state whose last votes nobody signed goes on once the others sign, and a voter that leaves signs what it said', async () => {
     const { devices, owner, entries, open, link, until, quiet } = await world(5), ids: string[] = []
     for (const text of ['a', 'b', 'c']) { ids.push(await write(devices[0]!, 'one', text)); await settled(until, devices, ids.at(-1)!) }
-    const bundle = (await devices[0]!.session.exportCheckpoint('notes'))!, checkpoint = await saidBy(owner, bundle.base), late = await open(createLogIdentity())
-    expect(bundle.base.throughMs).toBe(devices[0]!.session.finality('notes').finalThroughMs)
+    const bundle = (await devices[0]!.session.exportCheckpoint('/'))!, checkpoint = await saidBy(owner, bundle.base), late = await open(createLogIdentity())
+    expect(bundle.base.throughMs).toBe(devices[0]!.session.finality().finalThroughMs)
     await give(late.session, AUTHORITY_DOMAIN, entries)
     late.session.keys.add(owner.publicKey)
     const start = async () => (await late.session.installCheckpoints([handedOver(late.session, checkpoint, bundle)])).installed
@@ -116,7 +116,7 @@ describe('votes by tag in sessions', () => {
     for (const { session } of devices) session.heardAsk(AUTHORITY_DOMAIN, bundle.base.throughMs, null)
     await quiet()
     await giveVotes(devices[0]!.session, late.session)
-    expect(await start()).toEqual(['notes'])
+    expect(await start()).toEqual(['/'])
     for (const d of devices) link(d, late)
     await quiet()
     ids.push(await write(devices[1]!, 'one', 'd'))
@@ -139,14 +139,14 @@ describe('votes by tag in sessions', () => {
     ids.push(await write(devices[1]!, 'one', 'c'))
     await until(all(devices, 'accepted', ...ids), 200)
     const back = await open(gone.identity, gone.store)
-    expect(back.session.votesOn('notes').length).toBeGreaterThan(0)
+    expect(back.session.votesOn('/').length).toBeGreaterThan(0)
     for (const d of devices) link(d, back)
     devices.push(back)
     ids.push(await write(back, 'two', 'd'))
     await until(all(devices, 'final', ...ids), 1_000)
     await expect.poll(() => devices.map(states)).toEqual(devices.map(() => [['a', 'b', 'c'], ['d']]))
     // Everybody has the whole chain of each
-    const chains = devices.map(({ session }) => session.votesOn('notes').map(v => v.copy).sort())
+    const chains = devices.map(({ session }) => session.votesOn('/').map(v => v.copy).sort())
     expect(chains).toEqual(devices.map(() => chains[0]))
     for (const d of devices) await d.session.close()
   }, 60_000)
@@ -156,15 +156,15 @@ describe('votes by tag in sessions', () => {
     // Write an entry and let it become accepted by tags, before its minute closes
     const id = await write(devices[0]!, 'one', 'early')
     await until(all(devices, 'accepted', id))
-    expect(devices.map(({ session }) => session.factStatus('notes', id))).toEqual(devices.map(() => 'accepted'))
+    expect(devices.map(({ session }) => session.factStatus('/', id))).toEqual(devices.map(() => 'accepted'))
     // None of them can export/sign a root before the closing is final
-    for (const d of devices) expect(await d.session.exportCheckpoint('notes')).toBeNull()
+    for (const d of devices) expect(await d.session.exportCheckpoint('/')).toBeNull()
     // Even if one signer prematurely votes a root for the unclosed cut, none of the others co-sign it
     clock.t += 1
     const premature = clock.t + 59_999
-    expect(await devices[0]!.session.voteRoot('notes', { through: premature, authority: premature, root: new Uint8Array(32).fill(7) })).not.toBeNull()
+    expect(await devices[0]!.session.voteRoot('/', { through: premature, authority: premature, root: new Uint8Array(32).fill(7) })).not.toBeNull()
     await quiet()
-    const ownRoots = (d: Device) => d.session.votesOn('notes').filter(v => bytesToHex(v.head.by) === d.identity.id && v.parts.some(([name]) => name === 'root'))
+    const ownRoots = (d: Device) => d.session.votesOn('/').filter(v => bytesToHex(v.head.by) === d.identity.id && v.parts.some(([name]) => name === 'root'))
     for (const d of devices.slice(1)) expect(ownRoots(d)).toEqual([])
     // Restart one voter while the closing is still open and the premature root is already stored
     const [gone] = devices.splice(4, 1) as [Device]
@@ -174,12 +174,12 @@ describe('votes by tag in sessions', () => {
     for (const d of devices) link(d, back)
     devices.push(back)
     await quiet()
-    expect(back.session.factStatus('notes', id)).toBe('accepted')
-    expect(await back.session.exportCheckpoint('notes')).toBeNull()
+    expect(back.session.factStatus('/', id)).toBe('accepted')
+    expect(await back.session.exportCheckpoint('/')).toBeNull()
     expect(ownRoots(back)).toEqual([])
     // Once the closing settles as final, the reopened voter exports and signs the root cleanly
     await until(all(devices, 'final', id), 5_000)
-    const bundle = await back.session.exportCheckpoint('notes')
+    const bundle = await back.session.exportCheckpoint('/')
     expect(bundle).not.toBeNull()
     clock.t += 1
     expect(await back.session.signCheckpoint(bundle!.base)).not.toBeNull()
@@ -194,13 +194,13 @@ describe('votes by tag in sessions', () => {
     sent.length = 0
     const id = await write(voters[0]!, 'one', 'x')
     await until(all(voters, 'accepted', id))
-    expect(phone.session.factStatus('notes', id)).toBe('provisional')
+    expect(phone.session.factStatus('/', id)).toBe('provisional')
     expect(given(cost)).toEqual([])
-    expect(phone.session.askConfirm('notes', id)).toBe(true)
-    expect(await until(() => phone.session.factStatus('notes', id) === 'accepted')).toBeLessThanOrEqual(300)
+    expect(phone.session.askConfirm('/', id)).toBe(true)
+    expect(await until(() => phone.session.factStatus('/', id) === 'accepted')).toBeLessThanOrEqual(300)
     expect(given(cost)).toEqual([])
     await until(all(voters, 'final', id), 5_000)
-    expect(await until(() => phone.session.factStatus('notes', id) === 'final')).toBeLessThanOrEqual(300)
+    expect(await until(() => phone.session.factStatus('/', id) === 'final')).toBeLessThanOrEqual(300)
     // Voters never signed a single vote for the phone's confirmation
     expect(given(cost)).toEqual([])
     expect(cost('confirm').length).toBeGreaterThanOrEqual(4)

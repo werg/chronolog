@@ -12,11 +12,10 @@ import {
 export const service = new LogService()
 const open = new Set<LogApplicationSession>()
 
-/** A new log with these topics. The service says when something is final, soon after it was written. */
-export const newLog = (creator: LogPrincipalIdentity, topics: string[]): Promise<DomainLogGenesis> => createLog(service, {
+/** A new log. The service says when something is final, soon after it was written. */
+export const newLog = (creator: LogPrincipalIdentity): Promise<DomainLogGenesis> => createLog(service, {
   creator,
   finality: notaryPolicy(service.info().voterId),
-  domains: [{ domain: 'app', isDefaultDomain: true, topics }],
 })
 
 /** `identity`'s device opens a log. */

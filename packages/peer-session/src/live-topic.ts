@@ -32,7 +32,6 @@
  */
 import type { LogApplicationSession } from './log-application.js'
 import type { ModuleProgram } from './log-programs.js'
-import { factFuelOf } from './domain-records.js'
 import { boundReduce, reducerProgram, type LiveProgram } from './live-topic-program.js'
 import { LiveClock, LiveRun, type LiveCounts, type LiveMay, type LiveReport, type LiveRunner, type LiveRunOptions, type LiveView } from './live-topic-run.js'
 import { connectLiveRun, type LivePort } from './live-topic-worker.js'
@@ -91,9 +90,9 @@ const WATCH_MS = 10_000
 /** Open a live run of `topic` from its state in the log. Everybody who takes part opens one with the same options. */
 export async function openLiveTopic<P = unknown>(app: LogApplicationSession, options: LiveTopicOptions): Promise<LiveTopic<P>> {
   const { topic, command = 'live', named, hz = 30, worker, program: own, onFault, signal, ...rest } = options
-  const { session } = app, domain = session.domainOfTopic(topic)
-  if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-  const maxFuel = factFuelOf(session.domains.find(d => d.domain === domain)), segment = options.segment ?? 600
+  const { session } = app, domain = session.domainOf(topic)
+  if (!session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+  const maxFuel = session.factFuel(domain), segment = options.segment ?? 600
   const runOptions: LiveRunOptions = { ...rest, self: app.id }, now = (): number => performance.now()
   /** The topic's state as a query sees it, which a device that has just opened may still have to load. */
   const logged = async (): Promise<unknown> => {
@@ -115,7 +114,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
   }
   const most = (): number => fuelPerTick === 0 ? EVERY : Math.max(1, Math.floor(maxFuel * 0.9 / fuelPerTick))
   const bound = (): ModuleProgram => {
-    const program = session.programOf(domain, topic)
+    const program = session.programOf(topic)
     if (program === undefined || !('reduce' in program)) throw new Error(`LIVE_TOPIC_UNBOUND:${topic}`)
     return program
   }

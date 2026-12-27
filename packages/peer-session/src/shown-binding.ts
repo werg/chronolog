@@ -60,14 +60,14 @@ export class BindingRefused extends Error {
 
 const register = (kind: 'm' | 's', field: string, key: string): Path => ['registers', registerRowPath({ kind, field, key })]
 const FIELDS = ['programHash', 'domain', 'revision', 'sinceMs'] as const
-const sealsOf = (topic: string): readonly string[] => [topic, templateOf(topic)].flatMap(name => (name === undefined ? [] : [`bind:${name}`]))
+const sealsOf = (topic: string, domain: string): readonly string[] => [topic, templateOf(topic, domain)].flatMap(name => (name === undefined ? [] : [`bind:${name}`]))
 
 /** The rows of `topic`'s binding and the bytes of its program. Null: nothing is bound to that name. */
 export function bindingRows(registers: Pick<AuthorityRegisters, 'bindings' | 'seals'>, topic: string): { readonly rows: readonly ShowRow[]; readonly program: Uint8Array } | null {
   for (const [key, bound] of registers.bindings) {
     const at = bound.topics.indexOf(topic)
     if (at < 0) continue
-    const row = register('m', 'bindings', key), seal = sealsOf(topic).find(s => registers.seals.has(s))
+    const row = register('m', 'bindings', key), seal = sealsOf(topic, bound.domain).find(s => registers.seals.has(s))
     const paths = [[...row, 'topics', at], ...FIELDS.map(field => [...row, field]), ...(seal === undefined ? [] : [register('s', 'seals', seal)])]
     return { rows: paths.map(path => ({ path, taker: null })), program: programBytes(bound) }
   }
@@ -112,7 +112,7 @@ export function checkBinding(said: ShownBinding, expect: ExpectedBinding): Bound
     const shown = rest[i]
     return shown?.found === 'value' && same(shown.path, ['registers', row, field]) ? shown.value : refuse('BINDING_FORMAT', `${field} is not shown`)
   }) as [string, string, number, number]
-  const seal = rest[FIELDS.length], sealed = seal !== undefined && seal.found === 'value' && seal.value === true && sealsOf(expect.topic).some(s => same(seal.path, register('s', 'seals', s)))
+  const seal = rest[FIELDS.length], sealed = seal !== undefined && seal.found === 'value' && seal.value === true && sealsOf(expect.topic, domain).some(s => same(seal.path, register('s', 'seals', s)))
   const program = (() => { try { return readProgram(said.program) } catch { return null } })()
   if (program === null || !equalBytes(programBytes(program), said.program) || bindingProgramHash(program) !== programHash) return refuse('BINDING_PROGRAM', 'these are not the bytes of the program that is bound')
   if ((expect.module ?? program.module) !== program.module || (expect.programHash ?? programHash) !== programHash) refuse('BINDING_PROGRAM', `another program is bound: ${program.module}`)

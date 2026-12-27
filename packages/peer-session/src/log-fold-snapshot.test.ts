@@ -34,15 +34,14 @@ async function page(sibling = false, program = COUNTER) {
   const genesis = await createLog(host, {
     creator: owner,
     finality: notaryPolicy(identity.publicKeyHex, { quietMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: sibling ? ['counter', 'other'] : ['counter'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(program), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
-  if (sibling) expect((await setup.bindTopic({ domain: 'app', topic: 'other', module, initialState: { n: 9 } })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
+  if (sibling) expect((await setup.bindTopic({ topic: 'other', module, initialState: { n: 9 } })).ok).toBe(true)
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
     await host.vote()
@@ -70,7 +69,7 @@ function partReads(store: MemoryBytesStore): string[] {
 
 /** Everything a fold leaves in an engine that a reader can see: state, outcomes. */
 function foldOf(app: LogApplicationSession) {
-  const engine = app.session.getEngine('app')
+  const engine = app.session.getEngine()
   const outcomes = [...engine.listOutcomes()].sort((a, b) => `${a.factId}:${a.index}`.localeCompare(`${b.factId}:${b.index}`))
   return { root: stateRootOf(engine), state: engine.exportState(), outcomes }
 }
@@ -136,7 +135,7 @@ describe('a device keeps its own fold across reopen', () => {
     device = await open(store, owner)
     await device.sync(); await device.sync()
     expect(device.session.factStatus('authority', revoked.said.id)).toBe('refused')
-    expect(device.session.finalCommands('app')).toEqual([])
+    expect(device.session.finalCommands('/')).toEqual([])
     await device.close(); await other.close()
     // It stopped before it could save the fold again
     for (const [key, bytes] of before) await store.put(key, bytes)
@@ -155,7 +154,7 @@ describe('a device keeps its own fold across reopen', () => {
       for (let i = 0; i < FACTS; i++) await app.write('counter', 'inc', { i })
       if (settled) await settle(app)
       else await app.sync()
-      if (settled) expect(app.session.finality('app').finalThroughMs).not.toBeNull()
+      if (settled) expect(app.session.finality().finalThroughMs).not.toBeNull()
       // (This device's own writes go onto its live fold as it authors them, and are kept with it)
       await app.close()
 
@@ -193,14 +192,14 @@ describe('a device keeps its own fold across reopen', () => {
     await settle(app)
     await app.close()
     const keys = await store.keys()
-    const keptKey = keys.find(k => k.endsWith('/fs/app'))!
+    const keptKey = keys.find(k => k.endsWith('/fs/%2F'))!
     expect(keptKey).toBeDefined()
 
     expect(keys.some(k => k.startsWith('state-parts/'))).toBe(true)
     const pageReads = partReads(store)
 
     // One stored fact goes missing (a torn write, a cleared record): the kept fold covers a fact not held
-    const factKeys = keys.filter(k => /^le\/[^/]+\/app\/.*\/e\//u.test(k))
+    const factKeys = keys.filter(k => /^le\/[^/]+\/%2F\/.*\/e\//u.test(k))
     expect(factKeys.length).toBe(FACTS)
     // Held as stored and as received
     const id = factKeys[17]!.split('/').at(-2)!
@@ -250,7 +249,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     const scan = store.iteratePrefix.bind(store)
     let rows = 0
     store.iteratePrefix = async function* (prefix, options) {
-      for await (const row of scan(prefix, options)) { if (/^le\/[^/]+\/app\//u.test(row.key)) rows++; yield row }
+      for await (const row of scan(prefix, options)) { if (/^le\/[^/]+\/%2F\//u.test(row.key)) rows++; yield row }
     }
     return () => { const read = rows; rows = 0; return read }
   }
@@ -270,11 +269,11 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
       app = await open(store)
       opened.push(taken())
       expect(reduces() - reduced).toBe(0)
-      expect(app.session.lacksEarlier('app')).toBe(true)
+      expect(app.session.lacksEarlier('/')).toBe(true)
       expect((await app.query<{ n: number }>('counter', null)).n).toBe(upTo)
-      expect(app.session.finality('app').finalCount).toBe(upTo)
+      expect(app.session.finality().finalCount).toBe(upTo)
       // Its own fold is nobody else's word
-      expect(app.session.readEvidence('app').computation).toEqual({ kind: 'local-replay' })
+      expect(app.session.readEvidence().computation).toEqual({ kind: 'local-replay' })
     }
     // Statements of the signer and facts alike
     expect(opened[1]).toBeLessThan(400)
@@ -284,14 +283,14 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     const reduced = reduces()
     const tail = await app.history({ tail: true, limit: 10 })
     expect(tail.commands.map(c => (c.parts[0]!.input as { i: number }).i)).toEqual(Array.from({ length: 10 }, (_, i) => 590 + i))
-    expect(app.session.lacksEarlier('app')).toBe(true)
+    expect(app.session.lacksEarlier('/')).toBe(true)
     expect(await app.session.ownEntryFor('op-3')).not.toBeNull()
-    expect(app.session.lacksEarlier('app')).toBe(true)
-    expect(app.session.heldEntries('app')).toBeNull()
+    expect(app.session.lacksEarlier('/')).toBe(true)
+    expect(app.session.heldEntries('/')).toBeNull()
     const all = await app.history({ limit: 700 })
-    expect(app.session.lacksEarlier('app')).toBe(false)
+    expect(app.session.lacksEarlier('/')).toBe(false)
     expect(reduces() - reduced).toBe(0)
-    expect(app.session.heldEntries('app')).toHaveLength(600)
+    expect(app.session.heldEntries('/')).toHaveLength(600)
     const refolded = await open(await withoutKeptFolds(store))
     expect(all).toEqual(await refolded.history({ limit: 700 }))
     expect(foldOf(app)).toEqual(foldOf(refolded))
@@ -302,7 +301,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     await app.close()
     await refolded.close()
     const again = await open(store)
-    expect(again.session.lacksEarlier('app')).toBe(true)
+    expect(again.session.lacksEarlier('/')).toBe(true)
     expect((await again.query<{ n: number }>('counter', null)).n).toBe(601)
     await again.close()
   }, 300_000)
@@ -314,7 +313,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     for (let i = 0; i < 200; i++) { const { id } = await app.write('counter', 'inc', { i }); if (i === 5) old = id }
     await settle(app, admin)
     await app.close()
-    await admin.withdraw([old], { domain: 'app' })
+    await admin.withdraw([old])
     await settle(admin)
     app = await open(store)
     await settle(app, admin)
@@ -346,7 +345,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
       expect(await app.query('counter', null)).toEqual(shown)
       expect(reduces() - reduced).toBe(0)
       // With what lies before the state it began from, which only the store has until somebody asks
-      await app.session.holdEarlier('app')
+      await app.session.holdEarlier()
       expect(foldOf(app)).toEqual(last)
       await app.close()
     } finally { sweeps.mockRestore() }
@@ -374,7 +373,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
       app.onStatus(status => { says.push(status.unsavedFolds.length) })
       // Nobody waits for this one, which the session makes by itself
       await app.write('counter', 'put', row(1, 'one'))
-      await vi.waitFor(() => { expect(app.status.unsavedFolds).toEqual([{ domain: 'app', reason: 'a fault' }]) }, 10_000)
+      await vi.waitFor(() => { expect(app.status.unsavedFolds).toEqual([{ domain: '/', reason: 'a fault' }]) }, 10_000)
       expect(says).toContain(1)
       expect(reported.mock.calls).toEqual([[new Error('a fault')]])
       // Nothing is tried again until something changes
@@ -393,7 +392,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
       expect(await app.query('counter', null)).toEqual(shown)
       expect(reduces() - reduced).toBe(0)
       // With what lies before the state it began from, which only the store has until somebody asks
-      await app.session.holdEarlier('app')
+      await app.session.holdEarlier()
       expect(foldOf(app)).toEqual(last)
 
       // One that fails while the log closes keeps nothing from closing, and the next one opens with all that was written
@@ -420,7 +419,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     app = await open(store)
     expect((await app.query<{ n: number }>('counter', null)).n).toBe(200)
     expect(reduces() - reduced).toBe(200)
-    expect(app.session.lacksEarlier('app')).toBe(false)
+    expect(app.session.lacksEarlier('/')).toBe(false)
     await app.close()
   }, 300_000)
 
@@ -449,13 +448,13 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     const fresh = await LogApplicationSession.open({ genesis, identity: owner, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     const [given] = await linked(fresh)
     expect(given!.factsSent).toBeGreaterThanOrEqual(200)
-    expect(app.session.lacksEarlier('app')).toBe(true)
-    expect(fresh.session.finality('app').finalCount).toBe(200)
+    expect(app.session.lacksEarlier('/')).toBe(true)
+    expect(fresh.session.finality().finalCount).toBe(200)
     // The other device's own word on its seat goes over once
     await linked(fresh)
     const again = await linked(fresh)
     expect(again.map(stats => stats.factsSent + stats.votesSent)).toEqual([0, 0])
-    await app.session.holdEarlier('app')
+    await app.session.holdEarlier()
     expect(foldOf(fresh)).toEqual(foldOf(app))
     await fresh.close()
     await app.close()

@@ -24,7 +24,6 @@ interface Begins { readonly signers?: Partial<GenesisSigners>; readonly creatorA
 export async function log(host: LogService, owner: LogPrincipalIdentity, now?: () => number, begins: Begins = {}) {
   const genesis = await createLog(host, {
     creator: owner, finality: notaryPolicy(host.info().voterId, { quietMs: SLACK, intervalMs: 0 }), ...begins, ...(now === undefined ? {} : { createdAtMs: now() }), trustedIssuers: [host.identity.publicKeyHex],
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
   })
   /** `reach`: whether the service is within reach. */
   const device = async (identity: LogPrincipalIdentity, reach = () => true) => {

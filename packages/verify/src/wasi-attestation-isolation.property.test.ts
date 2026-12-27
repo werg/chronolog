@@ -39,24 +39,22 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
           };
         ` }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
       const owner = createLogIdentity(), host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-      const genesis = await createLog(host, { creator: owner, domains: [
-        { domain: 'process', isDefaultDomain: true, topics: ['process'] },
-      ] })
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
+      const genesis = await createLog(host, { creator: owner })
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
       await writer.bootFromHost()
-      expect((await writer.bindTopic({ domain: 'process', topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+      expect((await writer.bindTopic({ topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
       const writes = await Promise.all(Array.from({ length: 4 }, (_, n) => writer.authorCommand({
-        domain: 'process', topic: 'process', command: 'run', input: { n }, attest: true,
+        topic: 'process', command: 'run', input: { n }, attest: true,
       })))
       await writer.syncWithHost()
-      for (const written of writes) expect(claimsAbout(writer, 'process', written.factId)).toHaveLength(1)
-      const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+      for (const written of writes) expect(claimsAbout(writer, '/', written.factId)).toHaveLength(1)
+      const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, genesis,
         modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
           derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } } })
       await reader.bootFromHost()
       expect(reader.interruptedFolds.size).toBe(0)
-      expect(await reader.query('process', 'process', null)).toEqual(await writer.query('process', 'process', null))
-      expect(await reader.query('process', 'process', null)).toMatchObject({ n: 4 })
+      expect(await reader.query('process', null)).toEqual(await writer.query('process', null))
+      expect(await reader.query('process', null)).toMatchObject({ n: 4 })
     } finally { sandbox.dispose() }
   })
 
@@ -81,18 +79,15 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
         ` }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
       const owner = createLogIdentity(), key = generateEpochKey(), group = 'a1'.repeat(32)
       const store = new MemoryBytesStore(), host = new LogService({ identity: createLogIdentity(), store })
-      const genesis = await createLog(host, { creator: owner, domains: [
-        { domain: 'public', isDefaultDomain: true, topics: ['public'] },
-        { domain: 'private', privacy: { content: { group } }, isDefaultDomain: false, topics: ['private'] },
-      ], initialGroups: [groupEpoch(group, key)] })
-      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
+      const genesis = await createLog(host, { creator: owner, settings: { private: { readers: { group } } }, initialGroups: [groupEpoch(group, key)] })
+      const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox } })
       await writer.bootFromHost(); writer.setGroupKey(group, key)
       for (const domain of privateFirst ? ['private', 'public'] : ['public', 'private']) {
-        expect((await writer.bindTopic({ domain, topic: domain, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
-        const written = await writer.authorCommand({ domain, topic: domain, command: 'run', input: {}, attest: true })
+        expect((await writer.bindTopic({ topic: domain, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+        const written = await writer.authorCommand({ topic: domain, command: 'run', input: {}, attest: true })
         expect(written.provisionalOutcome?.status).toBe('accepted')
         await writer.syncWithHost()
-        const claims = claimsAbout(writer, domain, written.factId)
+        const claims = claimsAbout(writer, writer.domainOf(domain), written.factId)
         expect(claims).toHaveLength(1)
         expect('sealed' in (claims[0]!.context as object)).toBe(domain === 'private')
         // Whoever can't read the domain, the service for one, sees nothing of what was run there
@@ -100,8 +95,8 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
         const drv = claims[0]!.derivationHash
         expect(kept.some(value => value.includes(drv) || value.includes(Buffer.from(drv).toString('hex')))).toBe(domain === 'public')
       }
-      expect(await writer.query('public', 'public', null)).toEqual({ exitCode: 0 })
-      expect(await writer.query('private', 'private', null)).toEqual({ exitCode: 0 })
+      expect(await writer.query('public', null)).toEqual({ exitCode: 0 })
+      expect(await writer.query('private', null)).toEqual({ exitCode: 0 })
     } finally { sandbox.dispose() }
   })
 
@@ -117,10 +112,7 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
           files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'] }, 'public')
         const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
         const owner = createLogIdentity()
-        const genesis = await createLog(host, { creator: owner, domains: [
-          { domain: 'left', isDefaultDomain: true, topics: ['left'] },
-          { domain: 'right', isDefaultDomain: false, topics: ['right'] },
-        ] })
+        const genesis = await createLog(host, { creator: owner, settings: { right: { readers: 'public' } } })
         let release!: () => void
         const bothStarted = new Promise<void>(resolve => { release = resolve })
         const started = new Set<string>()
@@ -137,13 +129,13 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
             return sandbox.invoke(input)
           },
         }
-        const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: gated } })
+        const writer = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: gated } })
         await writer.bootFromHost()
-        for (const topic of ['left', 'right']) expect((await writer.bindTopic({ domain: topic, topic, module: module.ref, imports: {},
+        for (const topic of ['left', 'right']) expect((await writer.bindTopic({ topic, module: module.ref, imports: {},
           config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
         const domains = reverse ? ['right', 'left'] : ['left', 'right']
         const inputs = domains.map(domain => ({ z: domain, a: value }))
-        const pending = Promise.all(domains.map((domain, i) => writer.authorCommand({ domain, topic: domain, command: 'run',
+        const pending = Promise.all(domains.map((domain, i) => writer.authorCommand({ topic: domain, command: 'run',
           // Deliberately noncanonical caller key order; both folds must see decoded bytes.
           input: inputs[i], attest: true })))
         await bothStarted
@@ -153,14 +145,14 @@ describe('Layer 3 — what is claimed of writes, each for itself', () => {
         await writer.syncWithHost()
         for (const [i, written] of writes.entries()) {
           expect(written.provisionalOutcome?.status).toBe('accepted')
-          expect(claimsAbout(writer, domains[i]!, written.factId)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
+          expect(claimsAbout(writer, writer.domainOf(domains[i]!), written.factId)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
         }
-        const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+        const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, genesis,
           modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
             derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } } })
         await reader.bootFromHost()
         expect(reader.interruptedFolds.size).toBe(0)
-        for (const domain of domains) expect(await reader.query(domain, domain, null)).toEqual(await writer.query(domain, domain, null))
+        for (const domain of domains) expect(await reader.query(domain, null)).toEqual(await writer.query(domain, null))
       }), { numRuns: 6 })
     } finally { sandbox.dispose() }
   }, 30_000)

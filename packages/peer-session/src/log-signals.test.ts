@@ -223,10 +223,10 @@ describe('signals on the mesh and the relay', () => {
     expect(await signer.query<string[]>('feed', null)).toHaveLength(1)
     // No write, notice or sync follows: the signer's own timer brings the closing statement, and
     // the service holds it for anyone who pulls
-    await until(() => (signer.finality('feed').finalThroughMs ?? 0) >= before, 10_000)
-    expect(signer.finality('feed').finalThroughMs ?? 0).toBeGreaterThanOrEqual(before)
+    await until(() => (signer.finality().finalThroughMs ?? 0) >= before, 10_000)
+    expect(signer.finality().finalThroughMs ?? 0).toBeGreaterThanOrEqual(before)
     await writer.sync()
-    expect(writer.finality('feed').finalThroughMs ?? 0).toBeGreaterThanOrEqual(before)
+    expect(writer.finality().finalThroughMs ?? 0).toBeGreaterThanOrEqual(before)
   }, 60_000)
 
   it('a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry', async () => {
@@ -259,7 +259,7 @@ describe('signals on the mesh and the relay', () => {
     // its votes. A notice of votes names no entry, and no link brings one neither member pulled:
     // the notice must still bring them, not a sync ten minutes on
     await vi.waitFor(async () => expect((await op.inspect()).finalized).toBe(true), { timeout: 10_000, interval: 200 })
-    await vi.waitFor(() => expect(reader.session.finality('feed').finalCount).toBeGreaterThanOrEqual(1), { timeout: 10_000, interval: 200 })
+    await vi.waitFor(() => expect(reader.session.finality().finalCount).toBeGreaterThanOrEqual(1), { timeout: 10_000, interval: 200 })
   }, 120_000)
 
   it('observes a public command over the service stream during a blocked pull and repairs corrupt deliveries', async () => {
@@ -277,7 +277,7 @@ describe('signals on the mesh and the relay', () => {
       await until(async () => (await feed()).length === 1, 2000)
       expect(await feed()).toEqual(['first'])
       gate.relay = signals => signals.map(s => s.topic === LOG_CHANGED_SIGNAL
-        ? { ...s, publicBatch: { domain: 'feed', facts: [{}] } } as unknown as RelayedSignal : s)
+        ? { ...s, publicBatch: { domain: '/', facts: [{}] } } as unknown as RelayedSignal : s)
       await writer.write('feed', 'add', 'second')
       await writer.sync()
       await until(() => gate.refused > 0, 2000)
@@ -320,15 +320,15 @@ describe('signals on the mesh and the relay', () => {
       for (const tag of notice.entries ?? []) expect(tag).toMatch(/^[0-9a-f]{32}$/u)
       const text = JSON.stringify(notice)
       expect(text).not.toMatch(/[0-9a-f]{64}/u)
-      expect(text).not.toContain('secret')
+      expect(text).not.toContain('notes')
     }
     // Two private writes and one public: the guest hears of the public one alone
     const guestTags = heard.guest.flatMap(n => n.entries ?? [])
-    expect(guestTags).toEqual([noticeTag(logId, 'feed', published.id)])
+    expect(guestTags).toEqual([noticeTag(logId, '/', published.id)])
     expect(pushed.flatMap(s => (s!.payload as LogChangeNotice).entries ?? [])).toEqual(guestTags)
     // A member hears the private ones as tags of their domain, and the writer holds every tag
     const sealed = heard.member.flatMap(n => n.sealed ?? [])
-    expect(new Set(sealed.map(([domain]) => domain))).toEqual(new Set(['secret']))
+    expect(new Set(sealed.map(([domain]) => domain))).toEqual(new Set(['notes']))
     const memberTags = [...heard.member.flatMap(n => n.entries ?? []), ...sealed.flatMap(([, tags]) => tags)]
     expect(JSON.stringify(heard.member)).not.toMatch(/[0-9a-f]{64}/u)
     expect(memberTags).toHaveLength(3)
@@ -412,7 +412,7 @@ describe('signals on the mesh and the relay', () => {
     } as unknown as LogServiceApi
     const owner = createLogIdentity(), visitor = createLogIdentity()
     // A page anyone may read and only members write: no guest writes
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const genesis = await createLog(host, { creator: owner })
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, presence: { ttlMs: 1_500 }, peers: { createPeerConnection: () => { throw new Error('no WebRTC in this test') } } })
     const member = await open(owner)
     const guest = await open(visitor)

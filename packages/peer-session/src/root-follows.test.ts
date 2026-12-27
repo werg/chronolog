@@ -29,7 +29,7 @@ const REDUCER = utf8('export default { reduce(state, tx) { return { ok: true, st
 async function setUp(topic: string, bind = topic, config: Readonly<Record<string, JsonValue>> = { program: PRIVATE_BALANCE_REF, checker: 'x' }) {
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterId, { quietMs: 100, intervalMs: 0 }), creator: ANN, trustedIssuers: [service.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: [bind] }],
+    finality: notaryPolicy(host.info().voterId, { quietMs: 100, intervalMs: 0 }), creator: ANN, trustedIssuers: [service.publicKeyHex],
   })
   const app = await LogApplicationSession.open({ genesis, identity: ANN, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   open.push(app)
@@ -37,16 +37,16 @@ async function setUp(topic: string, bind = topic, config: Readonly<Record<string
   const put = async (bytes: Uint8Array) => casRef((await putBlobDag(app.cas, bytes, 'public')).hash), reducer = await put(REDUCER), wasm = async (name: string) => await put(new Uint8Array(readFileSync(new URL(`../wasm/${name}.wasm`, import.meta.url))))
   // The log takes a binding only when it can get the programs that it names
   for (const name of ['private-balance', 'private-notes', 'kept-code']) await wasm(name)
-  expect(await app.session.bindTopic({ domain: 'app', topic: bind, module: reducer, initialState: { head: head(0) }, config: bind === topic ? config : { ...config, instanceCommands: ['set'] } })).toMatchObject({ ok: true })
+  expect(await app.session.bindTopic({ topic: bind, module: reducer, initialState: { head: head(0) }, config: bind === topic ? config : { ...config, instanceCommands: ['set'] } })).toMatchObject({ ok: true })
   await app.sync()
   let count = 0
   /** The topic's commitment is `to` now: its rows under the root that was signed then. */
   const root = async (to: string): Promise<ShownRows> => {
     await app.write(topic, 'set', { head: to })
     count++
-    await expect.poll(async () => { await app.sync(); return app.session.finality('app').finalCount }, { timeout: 30_000, interval: 100 }).toBe(count)
+    await expect.poll(async () => { await app.sync(); return app.session.finality().finalCount }, { timeout: 30_000, interval: 100 }).toBe(count)
     let rows: ShownRows | undefined
-    await expect.poll(async () => { await app.sync(); rows = (await app.show('app', rootFollowsRows(topic)))?.rows[0]; return rows !== undefined }, { timeout: 30_000, interval: 100 }).toBe(true)
+    await expect.poll(async () => { await app.sync(); rows = (await app.show('/', rootFollowsRows(topic)))?.rows[0]; return rows !== undefined }, { timeout: 30_000, interval: 100 }).toBe(true)
     return rows!
   }
   const run = async (name: string, stdin: Uint8Array, args: readonly string[], place: Uint8Array) => {

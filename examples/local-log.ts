@@ -27,7 +27,6 @@ export async function openLocalLog(
   const genesis = await createLog(host, {
     creator,
     ...(finality !== undefined ? { finality } : {}),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(topics) }],
     initialAuthority: identities.slice(1).flatMap(peer => admitAs(peer.publicKeyHex, 'writer')),
   })
   const peers: LogApplicationSession[] = []
@@ -70,7 +69,7 @@ export async function deliver(
   ...operations: readonly { readonly id: string }[]
 ): Promise<void> {
   const ids = operations.map(op => op.id)
-  const { entries, keys } = await from.session.peerEntries('app', ids)
-  const { accepted } = await to.session.ingestPeerEntries('app', entries.map(({ entry }) => entry), { keys })
+  const { entries, keys } = await from.session.peerEntries('/', ids)
+  const { accepted } = await to.session.ingestPeerEntries('/', entries.map(({ entry }) => entry), { keys })
   if (ids.some(id => !accepted.includes(id))) throw new Error('Incomplete fact exchange')
 }

@@ -23,8 +23,8 @@ describe('the peer mesh of twelve members', () => {
     for (let i = 1; i < n; i++) page.gates[i]!.paused = true
     await page.apps[0]!.write('feed', 'add', 'ring')
     await page.apps[0]!.sync()
-    const ids = held(page.apps[0]!, 'feed')
-    for (let i = 1; i < n; i++) await expect.poll(() => [...ids].every(id => held(page.apps[i]!, 'feed').has(id)), { timeout: 30_000 }).toBe(true)
+    const ids = held(page.apps[0]!, '/')
+    for (let i = 1; i < n; i++) await expect.poll(() => [...ids].every(id => held(page.apps[i]!, '/').has(id)), { timeout: 30_000 }).toBe(true)
   }, 240_000)
 
 })

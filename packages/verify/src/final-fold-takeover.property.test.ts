@@ -14,7 +14,7 @@ import {
 // program, who may write, a withdrawal), its final and its live state are those of a device that
 // folds what it holds now from the start, and never showed anything.
 
-const DOMAIN = 'app', TOPIC = 'list', AUTHORITY = 'authority', SLACK = 200
+const DOMAIN = '/', TOPIC = 'list', AUTHORITY = 'authority', SLACK = 200
 // The order and the program of every fact are in the state
 const program = (factor: number) => utf8(`export default {
   reduce(state, tx) {
@@ -60,20 +60,20 @@ describe('the final fold takes over from the live one', () => {
       const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)]!
       const { genesis, entries: facts } = buildLogGenesis({
         creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, quietMs: SLACK, intervalMs: 0 },
-        domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: [TOPIC], ...(lane === 'settled-sequence' ? { finality: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: 2 * SLACK, intervalMs: 0 }) } : {}) }],
+        settings: { '/': { ...(lane === 'settled-sequence' ? { order: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: 2 * SLACK, intervalMs: 0 }) } : {}) } },
         initialAuthority: [...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
       })
       const open = (identity: LogPrincipalIdentity, log: DomainLogGenesis = genesis) =>
-        new LogSession({ logId: log.logId, genesis: log, identity, ...(identity === sequencer ? { orderingKey } : {}), domains: log.domains, modules: { cas, sandbox }, now: () => clock.t })
+        new LogSession({ logId: log.logId, genesis: log, identity, ...(identity === sequencer ? { orderingKey } : {}), modules: { cas, sandbox }, now: () => clock.t })
       const a = open(owner), w = open(writer), q = open(sequencer), r = open(reader), all = [a, w, q, r]
       const gossip = async (...sessions: LogSession[]) => {
         for (let i = 0; i < sessions.length; i++) for (let j = i + 1; j < sessions.length; j++) await reconcilePeerSessions(sessions[i]!, sessions[j]!)
       }
       await give(a, AUTHORITY, facts)
       // Refused, it would leave the test without a writer
-      expect(a.authority!.can(writer.publicKeyHex, 'write', `domain:${DOMAIN}`, clock.t)).toBe(true)
+      expect(a.authority!.can(writer.publicKeyHex, 'write', `topic:${DOMAIN}`, clock.t)).toBe(true)
       clock.t += 1
-      expect((await a.bindTopic({ domain: DOMAIN, topic: TOPIC, module: modules[0]!, initialState: { n: 0, h: 0 } })).ok).toBe(true)
+      expect((await a.bindTopic({ topic: TOPIC, module: modules[0]!, initialState: { n: 0, h: 0 } })).ok).toBe(true)
       await gossip(...all)
       let n = 0, module = 0, writes = true
       for (let step = 0; step < 36; step++) {
@@ -82,7 +82,7 @@ describe('the final fold takes over from the live one', () => {
         if (kind < 0.6) {
           const by = writes && random() < 0.5 ? w : a, late = random() < 0.35
           // Dated inside what others already show: it goes before facts they folded
-          const res = await by.authorCommand({ domain: DOMAIN, topic: TOPIC, command: 'add', input: { n: n++ }, ...(late ? { authorTimeMs: Math.max(clock.t - back, from) } : {}) }).then(() => true, () => false)
+          const res = await by.authorCommand({ topic: TOPIC, command: 'add', input: { n: n++ }, ...(late ? { authorTimeMs: Math.max(clock.t - back, from) } : {}) }).then(() => true, () => false)
           if (res && late) did.late++
         } else if (kind < 0.68) {
           // Dated back: facts others already show ran the other program

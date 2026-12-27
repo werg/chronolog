@@ -27,13 +27,13 @@ describe('kept live-fold copies on a refold from the start', () => {
     const now = () => t.now
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
+    const genesis = await createLog(host, { creator: owner })
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas: setupCas, sandbox: new QuickJsSandbox() }, now })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas: setupCas, sandbox: new QuickJsSandbox() }, now })
     await setup.bootFromHost()
     const ref = `cas:sha256-${await setupCas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
     await setup.publishContent([ref.slice('cas:sha256-'.length)])
-    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module: ref, initialState: { n: 0 } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'counter', module: ref, initialState: { n: 0 } })).ok).toBe(true)
     await setup.close()
 
     const writer = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false, checkpoints: { publishEvery: 0 }, now })
@@ -45,7 +45,7 @@ describe('kept live-fold copies on a refold from the start', () => {
       expect((await (await writer.write('counter', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
     }
     await writer.sync()
-    const expectedRoot = stateRootOf(writer.session.getEngine('app'))
+    const expectedRoot = stateRootOf(writer.session.getEngine())
 
     // A replica that starts from nothing (no checkpoint, no kept fold) folds all N facts from the start
     const clone = vi.spyOn(DomainFoldEngine.prototype, 'clone')
@@ -54,7 +54,7 @@ describe('kept live-fold copies on a refold from the start', () => {
     context.onTestFinished(() => reader.close())
     await reader.caughtUp()
     expect(await reader.query('counter', null)).toEqual({ n: N })
-    expect(stateRootOf(reader.session.getEngine('app'))).toBe(expectedRoot)
+    expect(stateRootOf(reader.session.getEngine())).toBe(expectedRoot)
     // The 8 dense copies, the sparse ones (here 2: at 128 and 256, which no dense copy covers) and a
     // copy per rebuild to start the live fold from: 24 before the sparse copies, so 28 bounds it by
     // construction (at most 4 sparse). Copying every 8 facts would be N / 8 = 40 copies and more

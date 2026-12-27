@@ -12,9 +12,9 @@ authority.
 Option bags refuse keys they do not know. `createLog`, `buildLogGenesis`, `LogSession`,
 `LogApplicationSession.open`, `LogService`, `openLogServiceHost`, `connectLogService`,
 `createLogServiceHandler`, the reducer hosts (`createNodeReducerHostAt`,
-`createBrowserReducerHost`, `createWorkerReducerHost`) and each domain's options throw
+`createBrowserReducerHost`, `createWorkerReducerHost`) and each topic's `settings` throw
 `TypeError('OPTION_UNKNOWN:<key> (<where>)')` before doing any work. Nested bags are checked
-at their own level: `finality` and its `signers`, `privacy` and its `content` and `disclosure`,
+at their own level: `finality` and its `signers`, `readers` and `limits` in `settings`,
 `ingressRateLimit`, `modules` and `derive`, `checkpoints`, `peers` and `peers.retry`, and
 `presence`. The same holds for the devices (`openApplicationDevice`, `openBrowserDevice`),
 `connectLogApplication`, `connectLogPeer`, `createSessionEffects`, `createBuiltinRuntime`, the
@@ -54,7 +54,7 @@ More in [the authority model](../../docs/AUTHORITY_MODEL.md), chapter 11.
 log on the device with the answer of `host.info()` that you kept from the last time:
 
 ```ts
-const { genesis, entries } = buildLogGenesis({ creator: identity, domains }, { voterId, issuerPublicKeyHex })
+const { genesis, entries } = buildLogGenesis({ creator: identity, settings }, { voterId, issuerPublicKeyHex })
 const app = await LogApplicationSession.open({ genesis, begins: entries, identity, host, store })
 ```
 
@@ -143,8 +143,8 @@ its domain's final prefix. `readSessionEffects(session)` is its reading half for
 
 ### Branches and previews
 
-Use `app.branch({ domain })` for a local working copy. A local branch runs
-the domain's reducers against a copy of the fold and writes content to its own
+Use `app.branch({ topic })` for a local working copy of the domain that `topic` is in, by default the
+root's. A local branch runs the domain's reducers against a copy of the fold and writes content to its own
 CAS overlay. Branches use the same command names, assumptions and receipt
 fields as the parent. An unnamed update defaults to `update`.
 
@@ -262,25 +262,25 @@ button.onclick = async () => {
 
 Multi-domain logs share one `authority` domain (instant revocation, one `LogId`, one session) while keeping independent state trees, privacy labels, and finality lanes. See [docs/CROSS_DOMAIN.md](../../docs/CROSS_DOMAIN.md) for the full contract.
 
-- **Read-only cross-domain `query()`:** inside a reducer's `query(state, input, ctx)`, call `ctx.domain('ledger').query('invoices', id)` (governed by `flowRulePermitsRead`; never exposed inside `reduce()`).
+- **Read-only cross-domain `query()`:** inside a reducer's `query(state, input, ctx)`, call `ctx.domain('ledger').query('ledger/invoices', id)` (governed by `flowRulePermitsRead`; never exposed inside `reduce()`).
 - **Cross-domain SQLite joins:** query committed SQLite topics across domains in `mode: 'readonly'` (backed by an automatic `SqlJoinCache` per session):
   ```ts
   const { rows } = await app.sqlJoin(
-    { ord: ['public', 'orders'], bill: ['team', 'billing'] },
+    { ord: 'orders', bill: 'team/billing' },
     'SELECT ord.orders.id, bill.invoices.total FROM ord.orders JOIN bill.invoices ON ord.orders.id = bill.invoices.order_id',
   )
   ```
 - **Verified sibling writes (`write(..., { refs })` & `fields: '*'`):** pass `refs` to `app.write()` or `app.submit()`; use `fields: '*'` to prove all scalar fields of an object row in one Merkle witness and read it back via `ctx.shownRow({ domain, prefix })`:
   ```ts
   await app.write('orders', 'fulfill', { orderId }, {
-    refs: [{ domain: 'ledger', path: ['topic', 'payments', orderId], fields: '*', once: ['topic', 'orders'] }],
+    refs: [{ domain: 'ledger', path: ['topic', 'ledger/payments', orderId], fields: '*', once: ['topic', 'orders'] }],
   })
   ```
-- **Asynchronous outbox (`outbox` + `takesOutboxFrom`):** a reducer returns `outbox: [{ to: { domain, topic }, slot, payload, amount?, kind?, receiver?, ends? }]`. The receiver binds `config: { takesOutboxFrom: ['self:team/billing'] }`, handles `tx.intent === 'applyOutbox'` (whose `tx.payload.items` are cryptographically bound to each row's 64-byte `head` digest), and the session's automatic `outboxCourier` delivers and GC-acks rows (use `app.drainOutbox()` in tests/scripts and inspect `app.status.outbox`).
+- **Asynchronous outbox (`outbox` + `takesOutboxFrom`):** a reducer returns `outbox: [{ to: { domain, topic }, slot, payload, amount?, kind?, receiver?, ends? }]`. The receiver binds `config: { takesOutboxFrom: ['self:team/team/billing'] }`, handles `tx.intent === 'applyOutbox'` (whose `tx.payload.items` are cryptographically bound to each row's 64-byte `head` digest), and the session's automatic `outboxCourier` delivers and GC-acks rows (use `app.drainOutbox()` in tests/scripts and inspect `app.status.outbox`).
 - **Zero-knowledge `shown` proofs (`proveBalanceRef` / `proveOutboxRef`):** prove a private `layout: 'balance16'` threshold or claim a private outbox message without revealing the account or row ID (sharing the exact same dual-blind `once` mark as open `applyOutbox`):
   ```ts
   const balRef = await app.proveBalanceRef({
-    domain: 'vault', path: ['export', 'balances', 'byAccount'], key: 'alice',
+    domain: 'vault', path: ['export', 'vault/balances', 'byAccount'], key: 'alice',
     least: 100_000n, purpose: 'tier-gold/v1',
   })
   await app.write('tier', 'qualify', { label: 'gold' }, { refs: [balRef!] })

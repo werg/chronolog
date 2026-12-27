@@ -28,7 +28,7 @@ describe('content that waited for the service', () => {
       },
     }) as unknown as LogServiceApi
     const owner = createLogIdentity()
-    const genesis = await createLog(service, { finality: 'none', creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { finality: 'none', creator: owner })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     try {
       await app.sync()
@@ -65,7 +65,7 @@ describe('content that waited for the service', () => {
       },
     }) as unknown as LogServiceApi
     const owner = createLogIdentity()
-    const genesis = await createLog(service, { finality: 'none', creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { finality: 'none', creator: owner })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     try {
       await app.sync()
@@ -91,14 +91,13 @@ describe('content that waited for the service', () => {
 it('publishes the roots a write declares in one request and still sends available siblings of an incomplete tree', async () => {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
-  const genesis = await createLog(service, { finality: 'none', creator: identity,
-    domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(service, { finality: 'none', creator: identity })
   const app = await LogApplicationSession.open({ genesis, identity, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   try {
     await app.sync()
     const put = (text: string, links: string[] = []) => app.cas.put(new TextEncoder().encode(text), links, 'public')
     const module = 'cas:sha256-' + await put('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }')
-    expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'notes', module })).ok).toBe(true)
     const batches: string[][] = []
     const inlineBatches: string[][] = []
     const send = service.putContent.bind(service)
@@ -133,8 +132,7 @@ it('publishes the roots a write declares in one request and still sends availabl
 it('the service refuses a root missing a node, and after a wrong hint gets only what it lacks', async () => {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
-  const genesis = await createLog(service, { finality: 'none', creator: identity,
-    domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(service, { finality: 'none', creator: identity })
   const app = await LogApplicationSession.open({ genesis, identity, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   try {
     await app.sync()
@@ -165,7 +163,6 @@ it('piggybacks deep CoW Merkle diffs inline on submitEntries and delivers them i
   const genesis = await createLog(service, {
     finality: 'none',
     creator: aliceId,
-    domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }],
   })
   await admitPrincipal(service, genesis.logId, { admitter: aliceId, principalHex: bobId.id, role: 'writer' })
   let bobGetContentCalls = 0
@@ -187,7 +184,7 @@ it('piggybacks deep CoW Merkle diffs inline on submitEntries and delivers them i
     await alice.sync()
     const put = (text: string, links: string[] = []) => alice.cas.put(new TextEncoder().encode(text), links, 'public')
     const module = 'cas:sha256-' + await put('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }')
-    expect((await alice.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
+    expect((await alice.session.bindTopic({ topic: 'notes', module })).ok).toBe(true)
     await alice.sync()
     await bob.sync()
     bob.presence.start()
@@ -217,7 +214,7 @@ it('piggybacks deep CoW Merkle diffs inline on submitEntries and delivers them i
 
 it('a write that was accepted here and that the service refuses after the sync says so, with the reason, to whoever asks or listens', async () => {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity(), store = new MemoryBytesStore()
-  const genesis = await createLog(service, { finality: 'none', creator: identity, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(service, { finality: 'none', creator: identity })
   const open = async () => {
     const app = await LogApplicationSession.open({ genesis, identity, host: service, store, syncIntervalMs: 0 })
     onTestFinished(() => app.close())
@@ -227,7 +224,7 @@ it('a write that was accepted here and that the service refuses after the sync s
   await app.sync()
   const put = (text: string, links: string[] = []) => app.cas.put(new TextEncoder().encode(text), links, 'public')
   const module = 'cas:sha256-' + await put('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }')
-  expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'notes', module })).ok).toBe(true)
   app.setOnline(false)
   const missing = 'e'.repeat(64), root = await put('incomplete', [missing])
   const op = await app.submit({ operationId: 'save', updates: [{ topic: 'notes', input: 'saved' }], content: [root] })
@@ -260,7 +257,7 @@ describe('the content store, which loads with its first use', () => {
     const owner = createLogIdentity(), group = 'a1'.repeat(32), key = generateEpochKey()
     const genesis = await createLog(service, {
       finality: 'none', creator: owner,
-      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'], ...(visibility === 'private' ? { privacy: { content: { group } } } : {}) }],
+      settings: { '/': { ...(visibility === 'private' ? { readers: { group } } : {}) } },
       ...(visibility === 'private' ? { initialGroups: [groupEpoch(group, key)] } : {}),
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -313,7 +310,7 @@ describe('a program whose image the service lacks', () => {
       },
     }) as unknown as LogServiceApi
     const owner = createLogIdentity(), store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
-    const genesis = await createLog(service, { finality: 'none', creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { finality: 'none', creator: owner })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, now: () => now })
     onTestFinished(() => app.close())
     await app.sync()

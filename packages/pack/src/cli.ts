@@ -406,8 +406,7 @@ ${isPrivate ? `  const group = bytesToHex(crypto.getRandomValues(new Uint8Array(
   const key = generateEpochKey()
 ` : ''}  const genesis = await createLog(host, {
     creator: identity,
-    domains: [{ domain: 'app',${isPrivate ? ' privacy: { content: { group } },' : ''} topics: ['app'], isDefaultDomain: true }],
-${isPrivate ? '    initialGroups: [groupEpoch(group, key)],\n' : ''}  })
+${isPrivate ? "    settings: { '/': { readers: { group } } },\n    initialGroups: [groupEpoch(group, key)],\n" : ''}  })
   const session = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore() })
   try {
 ${isPrivate ? '    session.session.setGroupKey(group, key)\n' : ''}    await session.sync()
@@ -906,7 +905,7 @@ async function inspectSqliteDevice(
   opId?: string,
 ): Promise<Record<string, unknown>> {
   const { NativeBytesStore } = await import('@chronolog/peer-session/native')
-  const { LogSessionStore, isGenesisOf } = await import('@chronolog/peer-session')
+  const { domainsOf, LogSessionStore, isGenesisOf } = await import('@chronolog/peer-session')
   const store = await NativeBytesStore.open(devicePath)
   try {
     if (logId === undefined) {
@@ -922,7 +921,7 @@ async function inspectSqliteDevice(
     if (state === null) throw new Error(`INSPECT_LOG_NOT_FOUND:${logId}`)
     const genesis = state.genesis
     if (!isGenesisOf(genesis, logId)) throw new Error('INSPECT_GENESIS_MISMATCH')
-    const domains = genesis.domains.map(({ domain }) => ({
+    const domains = domainsOf(genesis).records.map(({ domain }) => ({
       domain, facts: new Set(state.domains.get(domain)?.entries.map(row => row.id)).size, checkpoint: state.checkpointBases.has(domain),
     }))
     const info: Record<string, unknown> = { kind: 'device', path: devicePath, logId, domains, pending: state.outbox.length }
@@ -1003,7 +1002,7 @@ async function cmdInspect(args: readonly string[], cwd: string, out: (s: string)
     const { readGenesis } = await import('@chronolog/peer-session')
     try {
       const genesis = readGenesis(rawBytes)
-      report = { kind: 'genesis', logId: genesis.logId, domains: genesis.domains }
+      report = { kind: 'genesis', logId: genesis.logId, settings: genesis.settings }
     } catch {
       throw new Error(`INSPECT_UNRECOGNIZED_FORMAT:${fullPath}`)
     }
