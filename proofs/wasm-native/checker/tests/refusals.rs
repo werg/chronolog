@@ -153,7 +153,7 @@ fn roots_are_taken_for_what_they_are_of() {
         let bytes = wire::write_root(&root);
         assert_eq!(wire::read_roots(&[bytes, bytes].concat()), Some(vec![root, root]));
         assert!(wire::read_roots(&bytes[1..]).is_none());
-        for (at, wrong) in [(0, 0), (0, 4), (1, 2), (1, 25), (2, 2), (2, 25)] {
+        for (at, wrong) in [(0, 0), (0, 5), (1, 2), (1, 25), (2, 2), (2, 25)] {
             let mut bytes = bytes;
             bytes[at] = wrong;
             assert!(wire::read_roots(&bytes).is_none(), "{at} {wrong}");
