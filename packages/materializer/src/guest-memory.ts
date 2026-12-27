@@ -191,13 +191,31 @@ export function guestString(value: JsonValue): string {
 
 /** `calls`, each answering `refusal(error)` when what the program passed cannot be used. */
 export function refusingCalls(calls: WebAssembly.ModuleImports, refusal: (error: GuestCallError) => number): WebAssembly.ModuleImports {
-  return Object.fromEntries(Object.entries(calls).map(([name, call]) => [name, typeof call !== 'function' ? call
-    : (...args: unknown[]): unknown => {
-      try { return (call as (...args: unknown[]) => unknown)(...args) } catch (error) {
-        if (error instanceof GuestCallError) return refusal(error)
-        throw error
-      }
-    }]))
+  return eachCall(calls, call => (...args) => {
+    try { return call(...args) } catch (error) {
+      if (error instanceof GuestCallError) return refusal(error)
+      throw error
+    }
+  })
+}
+
+/** `calls`, each as `wrap` gives it once somebody asks for it: a step of a program makes few of the many there are. */
+export function eachCall(calls: WebAssembly.ModuleImports, wrap: (call: (...args: unknown[]) => unknown, name: string) => (...args: unknown[]) => unknown): WebAssembly.ModuleImports {
+  const wrapped = new Map<string | symbol, unknown>()
+  return new Proxy({ ...calls }, {
+    get(target, name) {
+      const call: unknown = Reflect.get(target, name)
+      if (typeof call !== 'function' || !Object.hasOwn(target, name)) return call
+      let made = wrapped.get(name)
+      if (made === undefined) wrapped.set(name, made = wrap(call as (...args: unknown[]) => unknown, name as string))
+      return made
+    },
+    // What a caller puts there it finds there
+    set(target, name, value) {
+      wrapped.set(name, value)
+      return Reflect.set(target, name, value)
+    },
+  })
 }
 
 /** A host call's answer, or EIO where it read committed content that is held and contradicts itself. */
@@ -209,6 +227,5 @@ export function readable<T>(call: () => T): T | number {
 }
 /** Host calls that answer EIO as `readable` does. */
 export function answering(calls: WebAssembly.ModuleImports): WebAssembly.ModuleImports {
-  return Object.fromEntries(Object.entries(calls).map(([name, call]) => [name, typeof call !== 'function' ? call
-    : (...args: unknown[]): unknown => readable(() => (call as (...args: unknown[]) => unknown)(...args))]))
+  return eachCall(calls, call => (...args) => readable(() => call(...args)))
 }

@@ -953,10 +953,13 @@ export class PackageMounts {
     return [...new Map([...own ?? [], ...library ?? []])].sort(byFirst)
   }
 
-  /** The file at `rel` (blob `hash`), seen at `sub`: its size is read now, and may fault; its content when `reader` is asked for. */
+  /** The file at `rel` (blob `hash`), seen at `sub`: its size is read now, and may fault; its content when `reader` reads it. */
   #fileNode(mount: PackageMount, rel: string, hash: string, sub: string): Extract<PackageMountNode, { kind: 'file' }> {
-    const open = (): BlobDagReader => this.#open(mount, rel, hash, rel)
-    return { kind: 'file', ino: this.#inode(sub, 5), size: this.#size(mount, rel, hash), get reader() { return open() } }
+    // Its size has said that its root is held and sound: the rest is for whoever reads it
+    const size = this.#size(mount, rel, hash)
+    let open: BlobDagReader | undefined
+    const reader: BlobDagReader = { byteLength: size, root: hash, readInto: (offset, target) => (open ??= this.#open(mount, rel, hash, rel)).readInto(offset, target) }
+    return { kind: 'file', ino: this.#inode(sub, 5), size, reader }
   }
 
   #size(mount: PackageMount, rel: string, hash: string): number {

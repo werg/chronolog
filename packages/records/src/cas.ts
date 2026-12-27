@@ -40,7 +40,9 @@ export interface CasPublication {
   finishGuarded(prepare: (revision: CasRetentionRevision | undefined) => Promise<CasRetentionUpdate>): Promise<void>
   abort(): Promise<void>
 }
-/** `body`: a compressed frame that inflates to `encoded` (a transferred one), stored as it came instead of compressing `encoded` again. */
+/** `brief`: it is not kept for long, so it is stored as it is instead of compressed. */
+interface CasPutOptions { readonly cache?: boolean; readonly staged?: boolean; readonly brief?: boolean }
+/** `body`: a compressed frame that inflates to `encoded` (a transferred one), or `encoded` itself, stored as it is instead of compressing `encoded`. */
 interface WriteNode { readonly hash: string; readonly encoded: Uint8Array; readonly node: CasNode; readonly partition: CasPartition; readonly force?: boolean; readonly body?: Uint8Array }
 
 const PREPARED_NODE = Symbol('chronolog.preparedCasNode')
@@ -1319,11 +1321,12 @@ export class ContentAddressedStore {
   /**
    * Async durable put. An explicit `staged` write joins an active replay batch instead;
    * without an active batch it remains durable. Ordinary concurrent callers are unaffected.
+   * `brief`: another node will soon take the place of this one, so it is stored without compressing it.
    */
-  put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private', options: { readonly cache?: boolean; readonly staged?: boolean } = {}): Promise<string> {
+  put(bytes: Uint8Array, links: readonly string[] = [], partition: CasPartition = 'private', options: CasPutOptions = {}): Promise<string> {
     return this.#put(bytes, links, partition, options)
   }
-  async #put(bytes: Uint8Array, links: readonly string[], partition: CasPartition, options: { readonly cache?: boolean; readonly staged?: boolean }, publication?: PublicationData): Promise<string> {
+  async #put(bytes: Uint8Array, links: readonly string[], partition: CasPartition, options: CasPutOptions, publication?: PublicationData): Promise<string> {
     if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
     if (options.staged === true && this.#inBatch) {
       if (publication !== undefined) this.#assertStagedPublication(publication)
@@ -1334,7 +1337,7 @@ export class ContentAddressedStore {
     const node: CasNode = { bytes: copyBytes(bytes), links: unique }
     const encoded = encodeSortedCasNode(node.bytes, node.links)
     const hash = hashFreshCasNode(encoded)
-    await this.#persistOne({ hash, encoded, node, partition }, publication)
+    await this.#persistOne({ hash, encoded, node, partition, ...(options.brief === true ? { body: encoded } : {}) }, publication)
     if (options.cache !== false) this.#touchCache(hash, encoded, partition, true)
     return hash
   }

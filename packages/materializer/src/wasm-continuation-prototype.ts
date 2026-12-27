@@ -494,7 +494,8 @@ export function freezeContinuationProgram<T extends WasmContinuationProgram>(pro
   return program
 }
 
-function programCommitment(program: WasmContinuationProgram): string {
+/** What a checkpoint of `program` is bound to. */
+export function programCommitment(program: WasmContinuationProgram): string {
   const cached = cachedCommitments.get(program)
   if (cached !== undefined) return cached
   const commitment = digest(encodeCanonicalCbor([
