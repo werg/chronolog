@@ -1,14 +1,16 @@
-//! `slice <directory> [quantum]`: proves the second slice of `private-balance.wasm`, checks it as a device does, and writes the proof, its name and the module.
+//! `slice <directory> [quantum]`: proves the second slice of `private-balance.wasm`, and a whole run of it with the system, checks both as a device does, and writes each proof, its name, the module and its root.
 
 use std::path::Path;
 
 use chronolog_wasi_proof_core::request;
 use chronolog_wasm_native::{
+    listed::Beside,
+    machine::{Program, Run},
     slices::{self, Slice},
     stated,
 };
 use chronolog_wasm_native_checker::{
-    By, holds,
+    By, Listed, holds,
     wire::{self, With},
 };
 use rand::rng;
@@ -34,15 +36,30 @@ fn main() {
     let (.., first) = slices::run(&program, &module, asked(), &slice, 1 << 24).expect("a slice");
     slice.from = first.as_ref();
     let (run, name, ..) = slices::run(&program, &module, asked(), &slice, 1 << 24).expect("a slice");
-    let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
-    let bytes = wire::write(With::Slice, &shards);
-    println!("{} steps, {} shards, {} bytes", run.steps, shards.proofs.len(), bytes.len());
+    write(&format!("{}/slice", args[0]), With::Slice, Beside::Slices, &program, &run, name, &module);
+
+    let program = stated::process(&module, &[]).expect("a program");
+    let (run, name) = stated::run_process(&program, &module, asked(), 1 << 24).expect("a run");
+    write(&format!("{}/system", args[0]), With::System, Beside::System, &program, &run, name, &module);
+}
+
+fn write(dir: &str, with: With, beside: Beside, program: &Program, run: &Run, name: [u8; 32], module: &[u8]) {
+    let shards = stated::prove_run(program, run, true, 1 << 25, rng()).expect("a proof");
+    let bytes = wire::write(with, &shards);
+    println!("{dir}: {} steps, {} shards, {} bytes", run.steps, shards.proofs.len(), bytes.len());
+    let root = Listed { beside, root: stated::rooted(beside, module).expect("a root") };
     let start = std::time::Instant::now();
-    assert!(holds(&bytes, &name, By::Module(&module)));
+    assert!(holds(&bytes, &name, By::Roots(&[root])));
     println!("checked in {:?}", start.elapsed());
-    let out = Path::new(&args[0]);
-    std::fs::create_dir_all(out).expect("a directory");
-    for (file, bytes) in [("proof.bin", &bytes[..]), ("run.bin", &name), ("module.wasm", &module)] {
-        std::fs::write(out.join(file), bytes).expect("written");
+    // Nothing else is taken for it
+    let other = [Beside::Nothing, Beside::System, Beside::Slices].into_iter().find(|b| *b != beside).expect("another");
+    assert!(!holds(&bytes, &name, By::Roots(&[Listed { beside: other, ..root }])));
+    assert!(!holds(&bytes, &name, By::Roots(&[])) && !holds(&bytes, &[0; 32], By::Roots(&[root])));
+    // A slice is of one program. The system proof doesn't say how many modules there are, so without its roots it isn't taken at all
+    assert_eq!(holds(&bytes, &name, By::Module(module)), with == With::Slice);
+    std::fs::create_dir_all(dir).expect("a directory");
+    let root = wire::write_root(&root);
+    for (file, bytes) in [("proof.bin", &bytes[..]), ("run.bin", &name), ("module.wasm", module), ("roots.bin", &root)] {
+        std::fs::write(Path::new(dir).join(file), bytes).expect("written");
     }
 }

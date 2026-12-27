@@ -3,9 +3,15 @@
 use chronolog_wasm_native::{
     batch::Entry,
     folded::{Folded, What},
+    known::LINE_BITS,
+    listed::Beside,
+    machine::LEAST,
+    modules::Rooted,
     sizes::Sizes,
     stated::Shards,
 };
+
+use crate::Listed;
 
 /// What a proof begins with. The profile in `packages/materializer/src/wasi-process-verifier.ts` has the same name.
 pub const FORMAT: &[u8] = b"wasm-native/v1\0";
@@ -15,7 +21,7 @@ const NONE: u8 = u8::MAX;
 
 /// Which module of ours a proof is made with: the one that only names a run, or the system, which answers whatever a program calls (`stated::process`). A proof says so itself. That decides nothing about
 /// what it shows: either way the run is one of the program that the checker was given, and has the name that it was given.
-/// The checker doesn't take the second kind yet: its check needs too much memory as WebAssembly.
+/// The checker takes the second kind only by the roots of all modules that the run knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum With {
     Names = 0,
@@ -149,6 +155,31 @@ pub fn read_list(mut rest: &[u8]) -> Option<Vec<Entry>> {
 }
 const RUN: u8 = 1;
 const TRANSLATION: u8 = 2;
+
+/// The bytes of a module's root for [`read_roots`]: beside what it runs, the rows of its two tables as powers of two, and the root.
+pub fn write_root(of: &Listed) -> [u8; ROOT] {
+    let mut out = [0; ROOT];
+    out[..3].copy_from_slice(&[of.beside as u8, of.root.log_rows[0] as u8, of.root.log_rows[1] as u8]);
+    out[3..].copy_from_slice(&of.root.root);
+    out
+}
+/// None if there is anything else, or a table of more rows than any module can have.
+pub fn read_roots(bytes: &[u8]) -> Option<Vec<Listed>> {
+    let (all, rest) = bytes.as_chunks::<ROOT>();
+    let one = |[beside, lines, cells, root @ ..]: &[u8; ROOT]| {
+        let beside = match beside {
+            1 => Beside::Nothing,
+            2 => Beside::System,
+            3 => Beside::Slices,
+            _ => return None,
+        };
+        let log_rows = [*lines as usize, *cells as usize];
+        let right = log_rows.iter().all(|n| (LEAST..=LINE_BITS as usize).contains(n));
+        right.then_some(Listed { beside, root: Rooted { log_rows, root: *root } })
+    };
+    rest.is_empty().then(|| all.iter().map(one).collect())?
+}
+const ROOT: usize = 35;
 
 fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     let (head, tail) = rest.split_at_checked(n)?;

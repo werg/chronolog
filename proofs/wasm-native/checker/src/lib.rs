@@ -9,6 +9,8 @@ use chronolog_wasm_native::{
     batch,
     folded::{self, Folded, What},
     listed::Beside,
+    machine::MOST_MODULES,
+    modules::Rooted,
     stated::{self, Commitment, Proof, Shards},
 };
 use wire::{Read, With};
@@ -19,7 +21,16 @@ pub const MAX_MODULE_BYTES: usize = 2 * 1024 * 1024;
 /// By whom the run is.
 pub enum By<'a> {
     Module(&'a [u8]),
+    /// Those that the run knows, the program first, by their roots from a list that the caller trusts as it trusts this checker: a root of anything else than a module's own lines would let its runs say anything.
+    Roots(&'a [Listed]),
     Hidden(Commitment),
+}
+
+/// A module's root, and what runs beside it there: its lines are others for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub beside: Beside,
+    pub root: Rooted,
 }
 
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
@@ -32,7 +43,9 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
     match wire::read(proof) {
         Some(Read::Shards(With::Names, shards)) => shards_hold(Beside::Nothing, shards, run, by),
         // A slice's name has rules of its own, so none is taken for a whole run
-        Some(Read::Shards(With::Slice, shards)) if matches!(by, By::Module(_)) => shards_hold(Beside::Slices, shards, run, by),
+        Some(Read::Shards(With::Slice, shards)) if !matches!(by, By::Hidden(_)) => shards_hold(Beside::Slices, shards, run, by),
+        // Only by roots: how many modules a run knows stands nowhere else
+        Some(Read::Shards(With::System, shards)) if matches!(by, By::Roots(_)) => shards_hold(Beside::System, shards, run, by),
         Some(Read::Folded(What::Run, proof)) => folded_holds(&proof, run, by),
         _ => false,
     }
@@ -40,7 +53,7 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
 
 fn shards_hold(beside: Beside, shards: Shards, run: [u8; 32], by: By) -> bool {
     let hidden = match by {
-        By::Module(_) => None,
+        By::Module(_) | By::Roots(_) => None,
         By::Hidden(program) => Some(program),
     };
     let proof = Proof {
@@ -52,6 +65,12 @@ fn shards_hold(beside: Beside, shards: Shards, run: [u8; 32], by: By) -> bool {
         // Of our own modules there are only constants here, so all that is lowered is the caller's
         By::Module(module) => stated::rooted(beside, module)
             .is_ok_and(|root| stated::verify_by(&stated::checked_by(beside, &[root]), &proof).is_ok()),
+        By::Roots(all) => {
+            // Only beside the system there can be others
+            let n = if beside == Beside::System { 1..=MOST_MODULES } else { 1..=1 };
+            let roots: Vec<Rooted> = all.iter().filter(|m| m.beside == beside).map(|m| m.root).collect();
+            roots.len() == all.len() && n.contains(&roots.len()) && stated::verify_by(&stated::checked_by(beside, &roots), &proof).is_ok()
+        }
         By::Hidden(program) => stated::verify_hidden(&program, &proof).is_ok(),
     }
 }
@@ -70,6 +89,8 @@ fn folded_holds(proof: &Folded, run: [u8; 32], by: By) -> bool {
     let program = match by {
         By::Hidden(program) => Some(program),
         By::Module(module) => known_by(module),
+        // That takes the module
+        By::Roots(_) => None,
     };
     program.is_some_and(|program| {
         folded::verify(What::Run, &[run, program].concat(), proof).is_ok()
@@ -199,6 +220,22 @@ pub unsafe extern "C" fn chronolog_zk_verify_translation(
 ) -> u32 {
     let (proof, image) = unsafe { (bytes(proof, proof_len), bytes(image, 32)) };
     u32::from(translated(proof, image))
+}
+
+/// By the modules with these roots (`wire::read_roots`), which are from a list that the caller trusts.
+/// # Safety
+/// The pointers are to as many bytes as is said.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn chronolog_zk_verify_roots(
+    proof: *const u8,
+    proof_len: usize,
+    run: *const u8,
+    run_len: usize,
+    roots: *const u8,
+    roots_len: usize,
+) -> u32 {
+    let (proof, run, roots) = unsafe { (bytes(proof, proof_len), bytes(run, run_len), bytes(roots, roots_len)) };
+    u32::from(wire::read_roots(roots).is_some_and(|roots| holds(proof, run, By::Roots(&roots))))
 }
 
 /// By this module.
