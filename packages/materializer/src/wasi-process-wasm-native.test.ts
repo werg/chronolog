@@ -16,7 +16,7 @@ import {
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { ZK_VERIFY_BUDGET } from './wasi-process-verifier.js'
 
-const cases = JSON.parse(readFileSync(`${FIXTURES}/cases.json`, 'utf8')) as Case[]
+const cases = JSON.parse(readFileSync(`${FIXTURES}/../../system/cases.json`, 'utf8')) as Case[]
 const scenario = (name: string): Scenario => cases.find(c => c.name === name)!.scenario
 /** The same without salt and place: what a derivation asks. */
 const asked = (name: string): Scenario => { const { saltHex: _salt, placeHex: _place, ...rest } = scenario(name); return rest }
@@ -79,6 +79,8 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     const fields = { ...run.fields, stdout: utf8('a lie') }
     await expect(certified(`${name}-public`, { ...run, fields }, { cas: st.cas })).rejects.toThrow('WASI_PROCESS_RUN_INVALID')
     await refused((await certified(`${name}-public`, { ...run, fields, stated: stateRun(none, fields) }, { cas: st.cas })).proof, 'WASI_PROCESS_PROOF')
+    const older = { ...run.fields, rules: utf8('other rules') }
+    await refused((await certified(`${name}-public`, { ...run, fields: older, stated: stateRun(none, older) }, { cas: st.cas })).proof, 'WASI_PROCESS_INVOCATION_MISMATCH')
     // The proof of another run of the same program, and of another program
     await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: fixture(`${name}-hidden-run`).receipt })).proof, 'WASI_PROCESS_PROOF')
     await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: fixture('private-notes-public').receipt })).proof, 'WASI_PROCESS_PROOF')
@@ -116,7 +118,7 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     expect(bytesToHex(fixture('private-balance-hidden-run').run)).toBe(bytesToHex(run.stated.run))
     const { cas, proof } = await certified('private-balance-hidden-run', run, { open: ['program', 'outcome'] })
     const verdict = await verifyWasiProcessProof(cas, proof, { place, expect: { program: run.fields.program, outcome: run.fields.outcome } })
-    expect(Object.keys(verdict.open).sort()).toEqual(['outcome', 'place', 'program'])
+    expect(Object.keys(verdict.open).sort()).toEqual(['outcome', 'place', 'program', 'rules'])
     expect(verdict.hiding).toBe('own-claim')
     await expect(verifyWasiProcessProof(cas, proof)).rejects.toThrow('WASI_PROCESS_PLACE_MISMATCH')
     await expect(verifyWasiProcessProof(cas, proof, { place: changed(place, 0) })).rejects.toThrow('WASI_PROCESS_PLACE_MISMATCH')

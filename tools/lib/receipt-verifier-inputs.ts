@@ -82,8 +82,8 @@ export function sp1GuestSources(root: string): string {
 
 /** What tools/build-wasm-native-checker.ts compiles. */
 const WASM_NATIVE_CHECKER_SOURCES = [
-  'proofs/wasi/scripts/rustc-reproducible.sh', 'proofs/wasi/core/Cargo.toml', 'proofs/wasi/core/src/**', 'proofs/wasi/compiler/Cargo.toml', 'proofs/wasi/compiler/src/**',
-  'rust/core/run-statement/Cargo.toml', 'rust/core/run-statement/src/**', 'proofs/wasm-native/Cargo.toml', 'proofs/wasm-native/rust-toolchain.toml', 'proofs/wasm-native/src/**', 'proofs/wasm-native/*.wasm',
+  'proofs/wasi/scripts/rustc-reproducible.sh', 'proofs/system/core/Cargo.toml', 'proofs/system/core/src/**', 'proofs/system/compiler/Cargo.toml', 'proofs/system/compiler/src/**',
+  'proofs/system/run-statement/Cargo.toml', 'proofs/system/run-statement/src/**', 'proofs/wasm-native/Cargo.toml', 'proofs/wasm-native/rust-toolchain.toml', 'proofs/wasm-native/src/**', 'proofs/wasm-native/*.wasm',
   'proofs/wasm-native/lower/Cargo.toml', 'proofs/wasm-native/lower/src/**', 'proofs/wasm-native/checker/Cargo.toml', 'proofs/wasm-native/checker/Cargo.lock', 'proofs/wasm-native/checker/src/**',
 ]
 

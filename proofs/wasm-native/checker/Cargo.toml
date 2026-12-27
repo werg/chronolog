@@ -18,8 +18,8 @@ chronolog-wasm-native = { path = ".." }
 getrandom = "0.4.4"
 
 [dev-dependencies]
-chronolog-run-statement = { path = "../../../rust/core/run-statement" }
-chronolog-wasi-proof-core = { path = "../../wasi/core" }
+chronolog-run-statement = { path = "../../system/run-statement" }
+chronolog-wasi-proof-core = { path = "../../system/core" }
 rand = "0.10.1"
 serde_json = "1"
 

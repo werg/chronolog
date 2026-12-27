@@ -1,6 +1,6 @@
 /**
  * One statement about a run (docs/RUN_STATEMENT.md): 16 fields of bytes, a leaf for each, and a name over the leaves.
- * `rust/core/run-statement` has the same for the programs that are proved.
+ * `proofs/system/run-statement` has the same for the programs that are proved.
  */
 import { utf8 } from './bytes.js'
 import { CanonicalError } from './errors.js'

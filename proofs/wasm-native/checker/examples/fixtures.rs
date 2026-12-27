@@ -26,7 +26,7 @@ const PROGRAM_SALT: [u8; 32] = [0x77; 32];
 fn main() {
     let out = std::env::args().nth(1).expect("a directory");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
-    let cases = std::fs::read(fixtures.join("cases.json")).expect("the cases");
+    let cases = std::fs::read(fixtures.join("../../system/cases.json")).expect("the cases");
     let cases: Value = serde_json::from_slice(&cases).expect("the cases");
     for (name, kinds) in CASES {
         let mut all = cases.as_array().expect("a list").iter();

@@ -7,7 +7,7 @@ publish = false
 description = "How many lines and words of the machine an operation of floating point takes"
 
 [dependencies]
-chronolog-wasm-compiler = { path = "../../../wasi/compiler" }
+chronolog-wasm-compiler = { path = "../../../system/compiler" }
 chronolog-wasm-native = { path = "../.." }
 chronolog-wasm-native-float = { path = ".." }
 binius-core = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }

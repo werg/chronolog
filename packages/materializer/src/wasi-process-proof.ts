@@ -1,4 +1,4 @@
-import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, handOverRun, hexToBytes, optionKeys, PUBLIC_RUN, runJournal, runKey, RUN_FIELDS, sha256Sync, stateRun, takeRun, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, handOverRun, hexToBytes, optionKeys, PUBLIC_RUN, runJournal, runKey, PROCESS_RULES, RUN_FIELDS, sha256Sync, stateRun, takeRun, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
 import { claimNote, type SaidClaim } from '@chronolog/derivations'
 import type { EntryStatement } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -149,10 +149,10 @@ export interface WasiProcessProof {
 const VERIFIERS: Readonly<Record<WasiProcessProofProfile, string>> = { 'risc0-wasi/v1': RECEIPT_VERIFIER_CAS_REF, 'sp1-rv64-wasi/v1': SP1_RECEIPT_VERIFIER_CAS_REF, 'wasm-native/v1': WASM_NATIVE_CHECKER_CAS_REF }
 const MAX_RUN_BYTES = 16 * 1024 * 1024
 
-/** A run as one shows it: with `open`, or all fields but `input`, which whoever asked has themselves and which may be large. `place` is open always. */
+/** A run as one shows it: with `open`, or all fields but `input`, which whoever asked has themselves and which may be large. `place` and `rules` are open always: without them a proof is of no use. */
 export function showWasiProcessRun(run: Pick<WasiProcessRun, 'fields' | 'stated' | 'invocation'>, open: readonly RunField[] = RUN_FIELDS.filter(f => f !== 'input')): Uint8Array {
   const shown: Partial<Record<RunField, OpenField>> = {}
-  for (const field of new Set<RunField>(['place', ...open])) shown[field] = { key: runKey(run.invocation.salt, field), bytes: run.fields[field] }
+  for (const field of new Set<RunField>(['place', 'rules', ...open])) shown[field] = { key: runKey(run.invocation.salt, field), bytes: run.fields[field] }
   return handOverRun(run.stated.leaves, shown)
 }
 /** The run that a certificate shows. */
@@ -293,7 +293,7 @@ export interface WasiProcessVerdict {
 }
 
 /**
- * Check a process proof: that the certificate's fields are those of its run, that the run is for `place` and has what the caller expects, that the image is trusted for it
+ * Check a process proof: that the certificate's fields are those of its run, that the run is for `place`, went by this device's rules and has what the caller expects, that the image is trusted for it
  * (the pinned reference guest, or a translated program that the caller trusts), and at last the receipt, with the pinned verifier (Wasm, metered by `fuel`).
  */
 export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: WasiProcessProof, options: VerifyWasiProcessProofOptions = {}): Promise<WasiProcessVerdict> {
@@ -302,6 +302,10 @@ export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: 
   const { profile } = proof.proof, fuel = options.fuel ?? new FuelMeter(8_000_000)
   const { run, open } = await shownRun(cas, proof.runRef, fuel)
   if (open.place === undefined || !equal(open.place, options.place ?? new Uint8Array())) throw new Error('WASI_PROCESS_PLACE_MISMATCH')
+  // By other rules the same program does something else, and a prover of those has pinned guests, too
+  if (!has(run, { rules: utf8(PROCESS_RULES) })) throw new Error('WASI_PROCESS_RULES_MISMATCH')
+  // A name that no run has, or one without its bytes, would compare nothing
+  if (options.expect !== undefined && !Object.entries(options.expect).every(([field, bytes]) => (RUN_FIELDS as readonly string[]).includes(field) && bytes instanceof Uint8Array)) throw new Error('WASI_PROCESS_EXPECT_INVALID')
   if (options.expect !== undefined && !has(run, options.expect)) throw new Error('WASI_PROCESS_RUN_MISMATCH')
   if (proof.by !== undefined && (profile !== 'risc0-wasi/v1' || proof.by !== WASI_PROCESS_REFERENCE_IMAGE_ID)) throw new Error('WASI_PROCESS_REFERENCE_MISMATCH')
   const against = await trustedImage(cas, proof.proof, run, options, fuel)

@@ -17,7 +17,6 @@ on:
       - 'test/receipt-verifier/**'
       - 'tools/*receipt-verifier*'
       - 'tools/*wasm-native*'
-      - 'rust/core/run-statement/**'
       - 'tools/*sp1*'
       - 'tools/lib/receipt-verifier-inputs.ts'
       - 'tools/install-proof-toolchain.sh'

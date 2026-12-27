@@ -31,7 +31,7 @@ Nobody has data to keep yet, so there are no two formats side by side: each chan
 [WASM_RULES.md](WASM_RULES.md) says what a program means: which modules are refused, what each instruction costs, call depth,
 NaN bits, `memory.grow` and outcomes. A receipt names the module and those rules, never the bytes an engine made of the
 module. The tables are in [`wasm-rules.ts`](../packages/materializer/src/wasm-rules.ts) and, for the proof program, in
-[`meter.rs`](../proofs/wasi/core/src/meter.rs).
+[`meter.rs`](../proofs/system/core/src/meter.rs).
 
 `proofs/wasi/fixtures/rules-corpus.json` holds small modules with the outcome, output and fuel of each, among them every one of
 the 236 SIMD instructions on numbers at their limits and on NaNs with odd bits. The metered module, the pausing pass in its
@@ -192,7 +192,7 @@ or wrote outside it.
 
 ### Proofs
 
-The reference guest runs the same schedule (`proofs/wasi/core/src/schedule.rs`), one process at a time. wasmi suspends a call when a
+The reference guest runs the same schedule (`proofs/system/core/src/schedule.rs`), one process at a time. wasmi suspends a call when a
 host function traps and resumes it (`call_resumable`), so a process that waits is a suspended call, and nothing nests in the
 guest either. `fork` cannot copy a suspended call: the guest runs the program again up to the `fork` with the recorded answers of
 its host calls. That is slow for a program that forks often. A turn's end is a stop between two instructions, which the guest

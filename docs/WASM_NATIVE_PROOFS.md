@@ -7,7 +7,7 @@ Today a run is proved by an interpreter (or a translated program) that itself ru
 
 ## What a proof says
 
-For a program and a name ([RUN_STATEMENT.md](RUN_STATEMENT.md)): the program has a run with this name. Arguments, input, both outputs, exit code, fuel and limits are bound to the name and stay hidden, until somebody has single fields opened to them. The rules are those of the reference (`proofs/wasi/core`, `proofs/wasi/compiler`), fuel and depth of calls included. `stated.rs` proves and verifies.
+For a program and a name ([RUN_STATEMENT.md](RUN_STATEMENT.md)): the program has a run with this name. Arguments, input, both outputs, exit code, fuel and limits are bound to the name and stay hidden, until somebody has single fields opened to them. The rules are those of the reference (`proofs/system/core`, `proofs/system/compiler`), fuel and depth of calls included. `stated.rs` proves and verifies.
 
 The program is either given in the open, or it is hidden as well. A hidden program is known by a **commitment**: the SHA-256 of a salt, its module's hash, and the BLAKE3 of its *file*, which is what the module is lowered to. There are two proofs then:
 
@@ -104,8 +104,8 @@ The checker has its own tests:
 | *Soundness.* Who has a proof that the checker takes for a name and a known program knows a run of it that has this name, by the rules of the reference interpreter. | below, 1 to 5 | `src/stated.rs` (what is checked), `src/system.rs` (in which order numbers are drawn) | `tests/stated.rs`, `tests/ends.rs`, `tests/reference.rs`, `checker/tests/refusals.rs` |
 | The rows of a chip are what an instruction does. | that the constraints are right, which only reading shows | `src/machine.rs`, `src/arith.rs` | `tests/reference.rs`, `tests/cheats.rs` |
 | Chips fit to each other: one memory, one path through the program, each cell with one history. | 1, 3 | `src/bus.rs` | `tests/bus.rs`, `tests/cheats.rs` |
-| The lines that are proved are those of the module. | that compiler and lowering are right: they are trusted, and run in the checker | `lower/`, `proofs/wasi/compiler` | `tests/reference.rs` |
-| The name is that of the run. | 2, and the pinned `seal.wasm` | `seal/`, `rust/core/run-statement` | `tests/stated.rs` |
+| The lines that are proved are those of the module. | that compiler and lowering are right: they are trusted, and run in the checker | `lower/`, `proofs/system/compiler` | `tests/reference.rs` |
+| The name is that of the run. | 2, and the pinned `seal.wasm` | `seal/`, `proofs/system/run-statement` | `tests/stated.rs` |
 | All tables are in one commitment, and what is opened is what was committed. | 1, 2, 4 | `src/wide.rs`, `src/opening.rs` | `src/wide.rs` |
 | *Hiding.* A proof of a hidden run tells its class of sizes, the number of shards, the program (or its commitment) and the name, and nothing else. | 2, 5, good random numbers of the prover's machine | `src/system.rs` (`Outer`), `src/wide.rs` (mask and random rows), `src/bus.rs` (blinds), `src/sizes.rs` | `tests/stated.rs` (equal sizes and lengths); **that nothing else shows has an argument and no test** |
 | With its translation, a hidden program's commitment is that of a module by the rules. | as for soundness | `seal/translate`, `stated::verify_translation` | `tests/stated.rs` |

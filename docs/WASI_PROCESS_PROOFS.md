@@ -7,7 +7,8 @@ A process proof is a RISC Zero receipt that one `wasi-proc-v3` run happened. The
 that this module ran from this invocation over this input, observed exactly this read set of the
 drive, log and accounts, and produced this output and these durable effects with this much fuel.
 A verifier checks the receipt instead of re-running the command, and a replica adopts the result
-as a derivation answer. The code is in [`proofs/wasi`](../proofs/wasi/README.md). The statement,
+as a derivation answer. What a run does is in Rust in [`proofs/system`](../proofs/system/README.md). The guests of RISC Zero and SP1 are in
+[`proofs/wasi`](../proofs/wasi/README.md), with a copy of it that stays as version 0.9.0 pins it. The statement,
 witness and certificate code is in
 [`wasi-process-proof.ts`](../packages/materializer/src/wasi-process-proof.ts).
 
@@ -222,7 +223,7 @@ STARK under the pinned recursion root, Poseidon2 only, no fake, composite or Gro
 `verifyWasiProcessProof()` checks, in this order:
 1. the certificate format and pinned verifier reference;
 2. the leaves, and each open field against its leaf;
-3. `place`, which has to be open and what the caller expects (default: nothing), and each other field that the caller expects;
+3. `place`, which has to be open and what the caller expects (default: nothing), `rules`, which have to be this device's, and each other field that the caller expects;
 4. the engine: the pinned reference image, or a trusted jet whose build record names the pinned translator and the
    statement's `program` and memory limit, so that both have to be open;
 5. last, the receipt for the name, with the pinned verifier Wasm under the caller's fuel meter.
@@ -237,6 +238,7 @@ with the run's owner, field by field.
 - **Opening.** Whoever gets a field's key and bytes can check them against its leaf, and learns nothing of the others. Whoever has the salt can open all of them, so the salt
   stays with the owner. A salt used twice shows which fields of the two runs are equal.
 - **To show less than a field**, a program that everybody may know runs over the field and prints what may be known: its `program`, `stdout` and `outcome` are opened, its `input` is not.
+- **`rules`** names the rules that the run went by, and is always open. Whoever checks a proof has one name of them (`PROCESS_RULES`), and a run by any other is refused (`WASI_PROCESS_RULES_MISMATCH`). Our own checker has the name in it as well.
 - **`place`** says what the proof is for, and is always open. A proof made for one use is refused for another. To accept a proof once only, a checker puts
   something new into it, for example the digest of its own question.
 
@@ -317,6 +319,9 @@ folds the same verdict. A runtime that compiles no WebAssembly by itself (worker
 module: `installReceiptVerifierModule` from `@chronolog/peer-session/proofs`, with
 `@chronolog/peer-session/receipt-verifier-metered.wasm`. `modules.derive.processProofs` only says
 which jet images a replica trusts (`trustedJetImages`).
+
+A program outside of a log checks a run that somebody hands it with `verifyWasiProcessProof` from `@chronolog/peer-session/proofs`. It names the `place` it takes the proof
+for and the fields it expects, and reads the open ones with `wasiProcessOutput` and `wasiProcessFuel`.
 
 `zk verify` uses it by default; `--portable` runs the verifier compiled into the command. Both
 metering rewriters admit the import, so the reference cannot prove a false `module_rejected`

@@ -2,7 +2,7 @@
 
 "This program, given this, did that" is said in many places: a derivation and its claim, the journal of a public process proof and that of a sealed one, the answers of programs that check other runs, and a batch program's verdict. Each has its own fields, its own encoding, and its own words for what stands behind it. This is the one statement that takes their place.
 
-Status: processes go by it everywhere. The form is in Rust (`rust/core/run-statement`) and TypeScript (`@chronolog/canonical`), and RISC Zero, SP1 and the prototype of Wasm-native proofs
+Status: processes go by it everywhere. The form is in Rust (`proofs/system/run-statement`) and TypeScript (`@chronolog/canonical`), and RISC Zero, SP1 and the prototype of Wasm-native proofs
 ([WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md)) give a run the same name. So do the programs that check other runs. Batch programs, contracts and reducers have no such name yet; the last section says what is left. What a process
 puts into each field is in [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md#the-statement).
 
@@ -33,7 +33,7 @@ A run has 16 fields. Each becomes a leaf. The first eight are the question, the 
 - **A key** is the SHA-256 of the run's salt and the field's number. The salt of a public run is zero, so everybody has its keys. Any other salt hides all fields: whoever has one field's key and bytes can check that field and learns nothing of the others.
 - **There is no public and no sealed form.** A public run is one whose fields are all open.
 - **The question** is the SHA-256 of the first eight leaves, **the answer** that of the others, and **the run's name** the SHA-256 of these two. Two devices that answer the same public question compare answers.
-- **A proof shows the name and nothing else.** Whoever checks it has the 16 leaves too, and has those fields opened that matter to them: `place` always, or the proof could have been made for another use.
+- **A proof shows the name and nothing else.** Whoever checks it has the 16 leaves too, and has those fields opened that matter to them: `place` and `rules` always, or the proof could have been made for another use or by other rules.
 
 The fields hold bytes that a program can hash as they lie there. Only `grants`, `effects` and `reads` are JSON if they aren't empty, since they are lists of things with names. The form before this one was JSON with hex inside, and a proof of a small run spent 90% of its steps on writing it. `private-balance` with its journal took 173,804 steps, with its name 32,319.
 
@@ -52,7 +52,7 @@ Nothing takes the place of another by itself. Who asks for `proven` gets a proof
 ## The order
 
 1. Done: the form, and Wasm-native proofs that show it.
-2. Done: the processes' rules (`proofs/wasi/core`), the runtime's statement and both older proof systems, and the programs that check other runs (`run-axioms`, `private-history`, `root-follows`, `kept-code`,
+2. Done: the processes' rules (`proofs/system/core`), the runtime's statement and both older proof systems, and the programs that check other runs (`run-axioms`, `private-history`, `root-follows`, `kept-code`,
    `bound-code`, `private-state`).
 3. Done: the log. Members speak by commands alone, and the signed attestation beside the log is gone ([claims](DERIVATIONS.md#claims)). A claim has no field for the run's name. Its derivation is the question,
    its read set and output are the answer, and a proof offered for that derivation is held against these. They are roots, so whoever takes a claim can fetch what it names; a name alone would not give them that.
