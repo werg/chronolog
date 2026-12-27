@@ -642,10 +642,14 @@ fn a_program_started_again_grows_by_itself() {
     )
     .unwrap();
     let of = || {
-        let other = cas_ref(&blob_dag_hash(&child));
+        let hash = blob_dag_hash(&child);
+        let other = cas_ref(&hash);
         let (env, limits) = (vec![], Default::default());
         let start = Executable { package: other.clone(), bin: "other".into(), module: child.clone(), env, limits };
-        Invocation { packages: vec![("other".into(), other)], executables: vec![start], ..asked() }
+        let mut of = Invocation { packages: vec![("other".into(), other)], executables: vec![start], ..asked() };
+        // The package is one node, the program itself
+        of.drive.nodes.insert(hash, CasNode { bytes: child.clone(), links: vec![] });
+        of
     };
     let theirs = exec::run(of(), &module).unwrap();
     assert_eq!(theirs.result.outcome, Outcome::Exit(15));

@@ -144,7 +144,8 @@ fn a_proof_is_of_the_module_with_this_root() {
 }
 
 fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures").join(name)).unwrap()
+    let of = if ["tool.wasm", "pipeline.wasm"].contains(&name) { "../system/fixtures" } else { "../wasi/fixtures" };
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(of).join(name)).unwrap()
 }
 
 /// Whoever checks a run has nothing of our own modules but their constants, and of the program its root.
