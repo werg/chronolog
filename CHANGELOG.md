@@ -8,6 +8,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Runs whose libraries share C++ exceptions or `longjmp` with other modules have proofs** ([WASI_DYNAMIC_LINKING.md](docs/WASI_DYNAMIC_LINKING.md#exceptions-across-modules)), as most of numpy, SciPy and matplotlib need it.
+- A folded run has up to 256 parts, for some 200 million steps. `print(1+1)` in Python has 88 million and takes 128.
+- **What a library's constructor does is proved as the runtime does it**: its fuel counts when nobody catches what it throws, it starts no threads, and where it asks for children while others could run, or calls deeper than 504 units, there is no proof.
+
 ### On-log modules
 
 ## [0.11.0] - 2026-12-27
