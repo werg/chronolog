@@ -71,6 +71,34 @@ pub fn page(hash: Hash, bytes: &[u8; PAGE]) -> Digest {
     hash(&[PAGE_HEAD, bytes, &PAGE_END])
 }
 
+/// In the message that a page is hashed as, its bytes begin at the second one of this word.
+pub const PAGE_AT: usize = PAGE_HEAD.len() / 8;
+/// How many words they and all after them take.
+pub const PAGE_WORDS: usize = PAGE / 8 + 1;
+/// Writes a page there, with what stands before and after it in its first and last word: copying it to an odd place takes ten times as long. The last word has the byte after which nothing of a
+/// message comes any more.
+pub fn put_page(to: &mut [u64; PAGE_WORDS], bytes: &[u8; PAGE]) {
+    let mut before = PAGE_HEAD[8 * PAGE_AT] as u64;
+    let (words, _) = bytes.as_chunks::<8>();
+    let (last, to) = to.split_last_mut().expect("a word");
+    let mut one = |to: &mut u64, from: &[u8; 8]| {
+        let word = u64::from_le_bytes(*from);
+        *to = before | word << 8;
+        before = word >> 56;
+    };
+    for (to, from) in to
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(words.as_chunks::<8>().0)
+    {
+        for i in 0..8 {
+            one(&mut to[i], &from[i]);
+        }
+    }
+    *last = before | (PAGE_END[0] as u64) << 8 | 0x80 << 16;
+}
+
 fn links(out: &mut Vec<u8>, all: &[Digest]) {
     let n = all.len() as u8;
     if n < 24 {

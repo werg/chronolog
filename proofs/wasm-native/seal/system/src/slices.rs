@@ -11,7 +11,8 @@ use chronolog_wasi_proof_core::slices::{conclude, is_plain, Asked, How, NOTHING}
 use chronolog_wasi_proof_core::statement::sha256;
 use chronolog_wasm_lower::program::GUEST_LINES;
 use chronolog_wasm_lower::slices::{at_border, sites, FULL};
-use state::{follow, is_zero, page, Children, Digest, Nodes, Page, Pages, State, HOLE, PAGE};
+use runtime::Message;
+use state::{follow, is_zero, put_page, Children, Digest, Nodes, Page, Pages, State, HOLE, PAGE, PAGE_AT, PAGE_END, PAGE_HEAD, PAGE_WORDS};
 
 use super::*;
 
@@ -59,11 +60,14 @@ impl Nodes for Whole {
 /// The name of a memory that has these pages, and zeros everywhere else.
 fn named<'a>(bytes: u64, all: impl Iterator<Item = (u32, &'a [u8])>) -> Digest {
     let mut pages = vec![];
+    let mut message = Message::of(&[PAGE_HEAD, &[0; PAGE], &PAGE_END]);
     for (number, of) in all {
-        let is = page(sha256, of.try_into().unwrap_or_else(|_| no()));
-        if is != HOLE {
-            pages.push(Page { number, was: HOLE, is });
+        if is_zero(of) {
+            continue;
         }
+        let to = &mut message.words()[PAGE_AT..][..PAGE_WORDS];
+        put_page(to.try_into().unwrap_or_else(|_| no()), of.try_into().unwrap_or_else(|_| no()));
+        pages.push(Page { number, was: HOLE, is: message.hash() });
     }
     let nothing = Pages { bytes: 0, root: HOLE };
     let all = follow(sha256, &nothing, bytes, &pages, &mut Whole);
