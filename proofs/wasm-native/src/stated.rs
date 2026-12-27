@@ -576,12 +576,17 @@ pub fn verify_hidden(known_by: &Commitment, proof: &Proof) -> Result<(), Error> 
     holds(&hidden(), &[proof.run, *known_by].concat(), &proof.shards)
 }
 
-/// The boundary of a hidden program's run, as a fold has it: all is the same for every run, but the words of what it shows, which are the outer statement's (the name, then the commitment).
+/// The boundary of a hidden program's run, as a fold has it: the outer statement is the name, then the commitment.
 pub fn named(name: &Digest, known_by: &Commitment) -> [Tuples<Num>; 2] {
-    let of = |said: &[u8]| hidden().boundary(&lower::shown(said)).numbers(|n| n);
-    let own = of(&[*name, *known_by].concat());
+    showing(&hidden(), &[*name, *known_by].concat())
+}
+
+/// The boundary of a program's run, as a fold has it: all is the same for every run, but the words of what it shows, which are the outer statement's.
+pub fn showing(program: &Program, shows: &[u8]) -> [Tuples<Num>; 2] {
+    let of = |said: &[u8]| program.boundary(&lower::shown(said)).numbers(|n| n);
+    let own = of(shows);
     // The words that the statement decides are those that differ where all of it does
-    let [zeros, ones] = [of(&[0; 64]), of(&[0xff; 64])];
+    let [zeros, ones] = [0, 0xff].map(|byte| of(&vec![byte; shows.len()]));
     let sides = own.into_iter().zip(zeros.iter().zip(&ones));
     let mut public = 0;
     let all = sides.map(|(own, (zeros, ones))| {
@@ -601,7 +606,7 @@ pub fn named(name: &Digest, known_by: &Commitment) -> [Tuples<Num>; 2] {
             .collect()
     });
     let all: Vec<Tuples<Num>> = all.collect();
-    assert_eq!(public, 8, "the statement is four words of the name and four of the commitment");
+    assert_eq!(8 * public, shows.len(), "the statement is the words of what is shown");
     [all[0].clone(), all[1].clone()]
 }
 

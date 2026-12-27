@@ -7,7 +7,7 @@ use binius_verifier::config::B128;
 use chronolog_wasm_native::{
     chip::halves,
     drawn::{self, How},
-    fold::{Fold, Kind},
+    fold::{self, Checker, Fold, Kind, Part},
     record::{Num, Step, Tape, record, zip},
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -171,6 +171,32 @@ fn numbers(tape: &Tape) -> Vec<B128> {
     tape.public.iter().map(|c| tape.values[*c as usize]).collect()
 }
 
+/// The outer proof hides what the inner ones said, and is the same size for any of them.
+#[test]
+fn a_fold_can_hide() {
+    let (system, boundary, proof) = run(false, 2);
+    let tape = |proof: Option<&[Vec<u8>]>| {
+        let (out, tape) = record(|| system.record(&[seven()], &boundary.numbers(Num::public), proof));
+        out.unwrap();
+        tape
+    };
+    let (dry, real) = (tape(None), tape(Some(&proof)));
+    let fold = Fold::new(&dry, 2, true);
+    let outer = fold.prove(&real, StdRng::seed_from_u64(3)).unwrap();
+    fold.verify(&numbers(&real), &outer).unwrap();
+    let mut other = numbers(&real);
+    other[0] += B128::ONE;
+    assert!(fold.verify(&other, &outer).is_err());
+    // Another inner proof of the same: as long
+    let (_, _, again) = steps::run_with(false, 2, 9);
+    assert_ne!(again, proof);
+    let again = tape(Some(&again));
+    let second = fold.prove(&again, StdRng::seed_from_u64(4)).unwrap();
+    assert_eq!(second.len(), outer.len());
+    fold.verify(&numbers(&again), &second).unwrap();
+    eprintln!("hiding: {} bytes", outer.len());
+}
+
 #[test]
 fn a_fold_holds_for_a_proof_that_holds() {
     for shards in [1, 2] {
@@ -229,4 +255,95 @@ fn a_fold_holds_for_a_proof_that_holds() {
         }
         assert!(kinds.len() >= 8, "{} kinds of steps", kinds.len());
     }
+}
+
+/// Three shards checked in two folds, and a fold of these that says what a fold of all three would.
+#[test]
+fn folds_of_parts_come_to_the_whole() {
+    // `whole` has no words beside the boundary
+    let (system, boundary, proof) = steps::run_of(&[], false, 3, 1);
+    let common = system.in_common(&[], &boundary, &proof).unwrap();
+    let parts = [(0, 2), (2, 1)];
+    let tape = |common: &[B128], at: (usize, usize), proof: Option<&[Vec<u8>]>| {
+        let (out, tape) = record(|| fold::part(&system, common, at.0, at.1, proof));
+        out.unwrap();
+        tape
+    };
+    let zeros = vec![B128::ZERO; common.len()];
+    let folds = parts.map(|at| Fold::new(&tape(&zeros, at, None), 1, false));
+    // Wherever a part begins, its check is the same
+    assert_eq!(
+        Fold::new(&tape(&zeros, (2, 2), None), 1, false).root(),
+        folds[0].root()
+    );
+    let proofs: Vec<_> = (parts.iter().zip(&folds))
+        .map(|(at, fold)| {
+            let tape = tape(&common, *at, Some(&proof[at.0..][..at.1]));
+            let proof = fold.prove(&tape, StdRng::seed_from_u64(1)).unwrap();
+            fold.verify(&numbers(&tape), &proof).unwrap();
+            (numbers(&tape), proof)
+        })
+        .collect();
+    let checkers = folds.each_ref().map(Fold::checker);
+    let whole = |boundary: &chronolog_wasm_native::bus::Boundary, all: Option<&[(Vec<B128>, Vec<u8>)]>| {
+        let parts = checkers.iter().zip(parts).enumerate();
+        let parts: Vec<Part> = parts
+            .map(|(i, (fold, (_, shards)))| Part {
+                fold,
+                shards,
+                proof: all.map(|all| (&all[i].0[..], &all[i].1[..])),
+            })
+            .collect();
+        let (out, tape) = record(|| fold::whole(&system, &boundary.numbers(Num::public), &parts));
+        out.map(|()| tape)
+    };
+    let dry = whole(&boundary, None).unwrap();
+    let real = whole(&boundary, Some(&proofs)).unwrap();
+    assert_eq!(real.wrong(), None);
+    assert_eq!(dry.steps, real.steps);
+    // Something is wrong in a check of anything else
+    let bad = |boundary: &_, all: &[(Vec<B128>, Vec<u8>)]| match whole(boundary, Some(all)) {
+        Ok(tape) => assert!(tape.wrong().is_some()),
+        Err(_) => (),
+    };
+    let mut other = boundary.clone();
+    other.pull[0].1[1] ^= 1;
+    bad(&other, &proofs);
+    // Each number that a part says of its own: roots and ratio
+    for at in common.len() + 1..proofs[0].0.len() {
+        let mut all = proofs.clone();
+        all[0].0[at] += B128::ONE;
+        bad(&boundary, &all);
+    }
+    // The second shard twice: a part of it alone is right, but not in the third one's place
+    let part = tape(&common, (1, 1), Some(&proof[1..2]));
+    let mut all = proofs.clone();
+    all[1] = (numbers(&part), folds[1].prove(&part, StdRng::seed_from_u64(2)).unwrap());
+    folds[1].verify(&all[1].0, &all[1].1).unwrap();
+    bad(&boundary, &all);
+    // Shards don't hold for other numbers than those drawn from all roots
+    for at in 0..common.len() {
+        let mut other = common.clone();
+        other[at] += B128::ONE;
+        let (out, tape) = record(|| fold::part(&system, &other, 2, 1, Some(&proof[2..])));
+        assert!(out.is_err() || tape.wrong().is_some());
+    }
+    // The shards of another run of the same, which is right as well
+    let (_, _, second) = steps::run_of(&[], false, 3, 9);
+    let second_common = system.in_common(&[], &boundary, &second).unwrap();
+    let part = tape(&second_common, parts[1], Some(&second[2..]));
+    let mut all = proofs.clone();
+    all[1] = (numbers(&part), folds[1].prove(&part, StdRng::seed_from_u64(3)).unwrap());
+    bad(&boundary, &all);
+
+    let fold = Fold::new(&dry, 2, true);
+    let outer = fold.prove(&real, StdRng::seed_from_u64(4)).unwrap();
+    let saved = fold.program.form().bytes();
+    let form = fold::Form::read(&saved).unwrap();
+    let checker = Checker::new(form, fold.root(), 2, true);
+    checker.verify(&numbers(&real), &outer).unwrap();
+    let mut other = numbers(&real);
+    other[0] += B128::ONE;
+    assert!(checker.verify(&other, &outer).is_err());
+    eprintln!("parts: {} bytes, {} words", outer.len(), fold.system.committed_words());
 }
