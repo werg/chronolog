@@ -36,8 +36,8 @@ through the same functions and options as for the other profiles. A Worker gives
 
 The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof. A proof of another version is refused.
 
-**What a check takes.** The module has 1.9 MB, or 2.7 MB metered and 0.7 MB packed; a page loads it with the first such proof. Six proofs, metered, on one thread of a laptop with much other work: 0.9 to 1.4 s, 585,000 to 673,000 of the 4,000,000 units of fuel that one check may use
-(`ZK_VERIFY_BUDGET`), and 67 to 84 MB of memory, at most 96. SIMD makes no difference (1% less fuel), so the checker does without. A Worker has 128 MB for everything: one check at a time fits, two don't.
+**What a check takes.** The module has 1.9 MB, or 2.8 MB metered and 0.7 MB packed; a page loads it with the first such proof. The four fixtures, on one thread of a busy laptop: 0.7 to 0.9 s once the engine has compiled the module (up to 1.5 s for the first), 423,000 to 438,000 of the
+4,000,000 units of fuel that one check may use (`ZK_VERIFY_BUDGET`), and 67 to 69 MB of memory, at most 96. A Worker has 128 MB for everything: one check at a time fits, two don't.
 
 ## Left before it is the default for private state
 
