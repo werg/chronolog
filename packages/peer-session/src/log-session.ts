@@ -14,7 +14,7 @@ import { exactNames, needsBindingSync, takesOver, syncBinding } from './binding-
 import { type EntryOffer, LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, MAX_WANTED, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS, SUBMIT_BATCH_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { familyListing, authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
-import { domainLabel, domainsOf, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
+import { domainLabel, domainsOf, foldEngineOptionsOf, fuelOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
 import { AtHost, type HostWatch } from './at-host.js'
 import { EntryLogs, idBefore, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict, namedIn, type MadeHere, openSealing, readOpened, requestOf } from './entry-log.js'
 import { idOfKey, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
@@ -548,7 +548,6 @@ export {
   anchorBinding,
   domainLabel,
   domainsOf,
-  factFuelOf,
 } from './domain-records.js'
 export {
   MAX_LOCKBOX_PRESENCE,
@@ -992,7 +991,7 @@ export class LogSession {
   }
   readonly #now: () => number
   /**
-   * The privacy in force for `domain` at author time `position`: the log's `domain_privacy` register
+   * The privacy in force for `domain` at author time `position`: the rules' register
    * (the genesis seeds it), or the domain's record while the authority is not read yet.
    */
   privacyAt(domain: string, position: number): DomainPrivacy | undefined {
@@ -6678,8 +6677,7 @@ export class LogSession {
         approved: (entry: LogEntry, topic: string, position: number, domain: string) => this.#authorityView!.approved(entry, topic, position, domain, placeMs),
         ballot: (author: string, topic: string, position: number, domain: string) => this.#authorityView!.ballot(author, topic, position, domain, placeMs),
       } : {}),
-      // The per-entry budget the topic's domain declares (`DomainRecord.factFuel`)
-      fuelBudget: (_principalHex, topic) => ({ mode: 'metered', max: factFuelOf(this.#specOf(this.domainOf(topic))) }),
+      fuelBudget: (_principalHex, topic, position) => ({ mode: 'metered', max: this.#factFuel(this.domainOf(topic), this.#authorityView?.atTime(position, placeMs).registers) }),
     }
   }
 
@@ -7554,7 +7552,7 @@ export class LogSession {
     return view === null ? undefined : registryAt(view.latest().registers, name, Math.max(position, GENESIS_POSITION))
   }
 
-  /** The binding segments of `domain` (`domain_finality`; the genesis seeds the first). */
+  /** The binding segments of `domain` (`followSettings`; the genesis seeds the first). */
   #finalityBindings(domain: string): readonly FinalitySegment[] {
     const segments = this.#authorityView?.latest().registers.domainFinality?.get(domain)
     if (segments !== undefined && segments.length > 0) return segments
@@ -7570,7 +7568,7 @@ export class LogSession {
   }
 
   /**
-   * The finality policy in force for `domain`: the `domain_finality` register's latest binding (the
+   * The finality policy in force for `domain`: its latest binding in the rules (the
    * genesis seeds it). Step 3 judges evidence by each segment's own binding instead.
    */
   #settlement(domain: string): ResolvedSettlement | null {
@@ -7587,6 +7585,10 @@ export class LogSession {
     const policy = this.#finalityBindings(domain).at(-1)?.verifier.policy
     return isSequencePolicy(policy) ? policy : null
   }
+
+  /** Most fuel one fact may spend folding in the domain of `name` now (`TopicSettings.limits`). */
+  factFuel(name: string = ROOT_TOPIC): number { return this.#factFuel(this.domainOf(name), this.#authorityView?.latest().registers) }
+  #factFuel(domain: string, rules: Pick<AuthorityRegisters, 'domainLimits'> | undefined): number { return fuelOf(rules?.domainLimits.get(domain) ?? this.#specOf(domain)?.limits) }
 
   #specOf(domain: string): DomainRecord | undefined { return domainsOf(this.#genesis).get(domain) }
 
@@ -10702,9 +10704,9 @@ export class LogSession {
     if (domain === AUTHORITY_DOMAIN) for (const d of this.#domainSpecs.keys()) {
       const order = this.#sequencePolicy(d)
       if (order === null && this.#settlement(d) === null) continue
-      // Batches go by the authority as far as it is final, and by none from longer ago than their window. So it need not be closed for each of them:
-      // from half a window on it is, before one has to wait for it. After a longer pause whoever orders asks for it
-      const from = Math.max(order === null ? closed : closed + order.windowMs / 2, this.#checkpointBases.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
+      // Batches go by the authority as far as it is final, and by none from longer ago than `rulesMs`. So it need not be closed for each of them:
+      // from half of that on it is, before one has to wait for it. After a longer pause whoever orders asks for it
+      const from = Math.max(order === null ? closed : closed + (this.#finalityBindings(d).at(-1)?.rulesMs ?? order.windowMs) / 2, this.#checkpointBases.get(d)?.throughMs ?? Number.NEGATIVE_INFINITY)
       // Those of a calendar everybody has known for long
       const byTopic = this.#byTopic(d)
       for (const { copy, t } of this.#heldTimes(d)) if (t > from) open.push({ t, ...byTopic ? { byTag: true } : {}, knownMs: byTopic ? t : Math.max(since(d, copy), t), unlisted: false, asked: byTopic || asked(d, t), ...pause(d) })
@@ -14044,7 +14046,7 @@ export class LogSession {
         rest: async domain => { await this.#runs.get(domain)?.over },
         ordered: domain => this.#laneRecord(domain) !== undefined,
         place: domain => this.#lanePositions.get(domain) ?? placeAfter(this.#checkpointBases.get(domain)),
-        mostFuel: domain => factFuelOf(this.#specOf(domain)),
+        mostFuel: domain => this.factFuel(domain),
         fold: (domain, engine, rows, given, committed) => this.#foldRows(engine, domain, rows, { given, committed }),
         passed: (domain, row, folded) => { this.#keepFolded(domain, row, folded, this.#authorityView?.version ?? -1) },
         now: () => this.#now(),

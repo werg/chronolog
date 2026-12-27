@@ -34,8 +34,9 @@ import { bytesToHex, principalOf, hexToBytes, type PrincipalId, type StepName } 
 import { encodeKernelCbor, decodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
 import { workerOf } from './authority-members.js'
-import type { VerifierBinding } from './log-session-types.js'
-import { hasOrder, settlesTopics, verifierBindingProblem, whoOrders } from './domain-records.js'
+import type { LogSettings, TopicSettings, VerifierBinding } from './log-session-types.js'
+import { domainsOf, hasOrder, settlesTopics, verifierBindingProblem, whoOrders, withSegment } from './domain-records.js'
+import { finalityFrom, sameFinality } from './authority-settings.js'
 import { settlementOf } from './log-anchors.js'
 import { liarsAmong } from './member-draw.js'
 import { isSequencePolicy, sequenceMembers } from './settled-sequence.js'
@@ -121,7 +122,7 @@ function firstClosers(finality: VerifierBinding, creator: string): SignerList | 
 function firstOf(genesis: FirstOfLog): { readonly now: SignersNow; readonly lists: readonly (readonly [string, SignerList])[] } {
   const { devices, proofs, helpers, by, waitMs, need, roots, list } = genesis.signers, creator = genesis.creator
   const lists: [string, SignerList][] = [['roots', equals('roots', roots.keys, roots.quorum)]]
-  const [first, ...rest] = genesis.domains ?? []
+  const [first, ...rest] = genesis.settings === undefined ? [] : domainsOf({ settings: genesis.settings }).all
   for (const { domain, finality } of first === undefined ? [] : [first, ...rest]) {
     if (domain !== first!.domain && sameBytes(finality, first!.finality)) continue
     const closers = firstClosers(finality, creator)
@@ -130,7 +131,7 @@ function firstOf(genesis: FirstOfLog): { readonly now: SignersNow; readonly list
   if (list.keys.length > 0) lists.push(['list', equals('list', list.keys, list.quorum)])
   return { now: { devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs, need, handed: {} }, lists }
 }
-export interface FirstOfLog { readonly creator: PrincipalId; readonly signers: GenesisSigners; readonly domains?: readonly { readonly domain: string; readonly finality: VerifierBinding }[] }
+export interface FirstOfLog { readonly creator: PrincipalId; readonly signers: GenesisSigners; readonly settings?: LogSettings }
 
 export function seedSigners(regs: AuthorityRegisters, genesis: FirstOfLog): void {
   const { now, lists } = firstOf(genesis)
@@ -162,11 +163,6 @@ const orderersOf = (segments: readonly FinalitySegment[]): string[] =>
 /** The ids of all keys that order a domain or did. */
 const orderingIds = (regs: AuthorityRegisters): ReadonlySet<string> => new Set([...regs.domainFinality.values()].flatMap(orderersOf))
 
-/** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
-export function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {
-  return segments.at(-1)?.from === segment.from ? [...segments.slice(0, -1), segment] : [...segments, segment]
-}
-
 /** The finality that stands in a step as canonical bytes, or why it can't. */
 function finalityIn(hex: string): VerifierBinding | string {
   let value: unknown
@@ -175,32 +171,41 @@ function finalityIn(hex: string): VerifierBinding | string {
 }
 
 /**
- * The finality segments of each domain that `step` begins a new one in, or why it can't: those `orders` names, and every other that has
- * an order. Whoever orders names the log's last step in each batch, so a step that keeps them counts too.
+ * What each topic sets and the finality segments of each domain after `step`, or why it can't be. It begins a new one where `orders` reaches: in the
+ * domains it names and those that follow them (`changed`). So it does in every other that has an order: whoever orders names the log's last step in
+ * each batch, so a step that keeps them counts too.
  */
-export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<string, string>>, step: StepName, nowMs: number): ReadonlyMap<string, readonly FinalitySegment[]> | SignersRefusal {
+export function ordersAfter(regs: AuthorityRegisters, orders: Readonly<Record<string, string>>, step: StepName, nowMs: number): {
+  readonly settings: ReadonlyMap<string, TopicSettings>
+  readonly finality: ReadonlyMap<string, readonly FinalitySegment[]>
+  readonly changed: readonly string[]
+} | SignersRefusal {
   const refuse = (reason: string): SignersRefusal => ({ code: 'SIGNERS_INVALID', reason })
-  const out = new Map<string, readonly FinalitySegment[]>(), from = nowMs + 1
+  const finality = new Map<string, readonly FinalitySegment[]>(), settings = new Map(regs.settings), changed: string[] = []
   const all = [...regs.domainFinality.values()]
   const ordering = new Set(all.flatMap(segments => orderersOf(segments.slice(-1)))), ordered = new Set(all.flatMap(orderersOf))
-  for (const [domain, hex] of Object.entries(orders)) {
-    const segments = regs.domainFinality.get(domain)
-    if (segments === undefined) return refuse(`no domain ${domain}`)
-    if (regs.isSealed('finality', domain)) return refuse(`the finality of ${domain} is sealed`)
-    const verifier = finalityIn(hex)
-    if (typeof verifier === 'string') return refuse(`the finality of ${domain}: ${verifier}`)
-    if (whoOrders(verifier) === whoOrders(segments.at(-1)!.verifier)) return refuse(`${domain} keeps who orders it: its times and formats change by domain_finality`)
-    const here = new Set(orderersOf(segments)), now = new Set(orderersOf(segments.slice(-1)))
-    // Its old batches would stand beside its new ones, and it was let go for a reason
-    const back = orderersOf([{ from, verifier, step }]).find(key => !now.has(key) && (here.has(key) || (ordered.has(key) && !ordering.has(key))))
-    if (back !== undefined) return refuse(`${back.slice(0, 16)} ordered here before and was replaced`)
-    out.set(domain, withSegment(segments, { from, verifier, step }))
+  for (const [topic, hex] of Object.entries(orders)) {
+    const own = regs.settings.get(topic)
+    if (own === undefined) return refuse(`no domain ${topic}`)
+    const order = finalityIn(hex)
+    if (typeof order === 'string') return refuse(`the finality of ${topic}: ${order}`)
+    if (whoOrders(order) === whoOrders(regs.domainFinality.get(topic)!.at(-1)!.verifier)) return refuse(`${topic} keeps who orders it: its times and formats change by \`settings\``)
+    settings.set(topic, { ...own, order })
   }
-  for (const [domain, segments] of regs.domainFinality) {
-    const last = segments.at(-1)!
-    if (!out.has(domain) && hasOrder([last])) out.set(domain, withSegment(segments, { from, verifier: last.verifier, step }))
+  for (const record of domainsOf({ settings: Object.fromEntries(settings) }).all) {
+    const { domain } = record, segments = regs.domainFinality.get(domain)!, last = segments.at(-1)!, next = finalityFrom(record, settings.get(domain)!, nowMs + 1, step)
+    if (!sameFinality(last, next)) {
+      // What goes back with a step may leave other times to be set again, and no seal keeps a thief in for that
+      if (whoOrders(last.verifier) !== whoOrders(next.verifier) && regs.isSealed('settings.order', domain)) return refuse(`who orders ${domain} is sealed`)
+      const here = new Set(orderersOf(segments)), now = new Set(orderersOf([last]))
+      // Its old batches would stand beside its new ones, and it was let go for a reason
+      const back = orderersOf([next]).find(key => !now.has(key) && (here.has(key) || (ordered.has(key) && !ordering.has(key))))
+      if (back !== undefined) return refuse(`${back.slice(0, 16)} ordered here before and was replaced`)
+      changed.push(domain)
+    } else if (!hasOrder([last])) continue
+    finality.set(domain, withSegment(segments, next))
   }
-  return out
+  return { settings, finality, changed }
 }
 
 /**
@@ -217,7 +222,8 @@ export function endsAfter(regs: AuthorityRegisters, { orders, goesOn }: { readon
     if (policy === null || settlesTopics(segments[0]!.verifier) || policy.oneLiarIn !== null) return refuse(`the voters of ${domain} settle themselves where it goes on`)
     if (atMs >= nowMs) return refuse(`${domain} goes on from a time before the step`)
     if (atMs < last.from - 1) return refuse(`${domain} went on after that time already`)
-    out.set(domain, [...segments, { from: atMs + 1, verifier: last.verifier, step, goesOn: { votes, atMs: nowMs } }])
+    const { goesOn: _, ...rule } = last
+    out.set(domain, [...segments, { ...rule, from: atMs + 1, step, goesOn: { votes, atMs: nowMs } }])
   }
   return out
 }

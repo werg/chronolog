@@ -118,7 +118,7 @@ it('new signers count from their rotation on, and the old ones no more, though t
   const before = await write()
   await round(a, b)
   expect([a.factStatus('/', before), b.factStatus('/', before)]).toEqual(['final', 'final'])
-  expect(await a.submitAuthority([{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'anchor-quorum', policy: policy(second) } }])).toMatchObject({ ok: true })
+  expect(await a.submitAuthority([{ relation: 'settings', topic: '/', order: { verifier: 'anchor-quorum', policy: policy(second) } }])).toMatchObject({ ok: true })
   await round(a, b)
   const after = await write()
   await reconcilePeerSessions(a, b)

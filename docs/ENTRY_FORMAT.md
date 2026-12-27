@@ -664,7 +664,6 @@ enters it in the authority first.
 | `target_policy` | `target`, `inherit` |
 | `join` | `account`, `issuer`, `from`, `until`, `signature`, `groups?`, `invite?` |
 | `open_join` | |
-| `domain_guest_limits` | `domain`, `limits?` (*none*: unset) |
 | `history_retention`, `quorum`, `guardians` | one field each: `retention?`, `quorum?`, `guardians?` (*none*: unset) |
 | `issuers` | `issuers` (up to 8 whole keys), `outFrom?` (a time) |
 | `hosts` | `hosts?`: 1 to 8 of [address, `"all"`, key] or [address, `"content"`], one of them with `"all"` (*none*: only the host it was opened at) |
@@ -707,9 +706,7 @@ enters it in the authority first.
 | `recovery_number` | `device`, `guardian`, `value` |
 | `recovery_share` | `key`, `share` |
 | `display_name` | `name?` (*none*: unset) |
-| `domain_finality` | `domain`, `verifier` |
-| `domain_privacy` | `domain`, `privacy` |
-| `domain_uses` | `domain`, `uses` |
+| `settings` | `topic`, and at least one of `order`, `readers`, `authorTime`, `limits` { `fuel?`, `guests?` }, `allows`, `rulesMs`. `rulesMs`, `fuel` and `guests` can be null: what stands above counts again |
 | `registry_entry` | `registry`, `name`, `ref`, `profile`, `body?` |
 | `authority_rules` | `rules`, `source?`, `hooks?` |
 

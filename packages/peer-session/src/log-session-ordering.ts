@@ -23,7 +23,7 @@ import type { AppStateCut, DomainLogGenesis, DomainRecord, SequenceCut, SettledC
 import type { LogSession } from './log-session.js'
 import type { ResolveRegistry } from './log-session-finality.js'
 import type { BatchVerdict } from './sequence-committee.js'
-import { MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
+import { MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, rulesTooOld, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 
 /** How long a device holds a new group key before it proposes to write a domain's state under it, and how long it waits after the first time in vain. */
 const STATE_KEY_SETTLE_MS = 60_000
@@ -286,14 +286,14 @@ export class SessionOrdering {
       else ready.push(f)
     }
     ready.sort(compareAuthored)
-    // The latest it can be dated with nobody who is in time left behind, and the latest where it names entries: those go by an authority from within the window
+    // The latest it can be dated with nobody who is in time left behind, and the latest where it names entries: those go by rules from within `rulesMs`
     const latestMs = Math.max(last + 1, timely.reduce((ms, f) => Math.min(ms, f.t + policy.windowMs), this.#s.now()))
     this.#tooEarly.set(domain, tooEarlyMs + policy.windowMs + 1)
     if (tooEarlyMs < latestMs - policy.windowMs) expires = true
     this.#ahead.set(domain, ready.find(f => f.t > this.#s.now())?.t ?? 0)
-    const namingMs = Math.max(last + 1, Math.min(this.#s.now(), (ready[0]?.t ?? Number.POSITIVE_INFINITY) + policy.windowMs, authorityMs + policy.windowMs))
+    const namingMs = Math.max(last + 1, Math.min(this.#s.now(), (ready[0]?.t ?? Number.POSITIVE_INFINITY) + policy.windowMs, authorityMs + lane.rulesMs))
     // Those dated after a lane's end are for the next one, once this one ends
-    const due = namingMs - authorityMs > policy.windowMs ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
+    const due = rulesTooOld({ atMs: namingMs, authorityMs }, lane.rulesMs) ? [] : ready.filter(f => f.t <= namingMs && (authorityMs < segment.until || f.t <= segment.until))
     // The voters of the authority may not know that an entry waits here: they may never hear of one that only this device has
     const asks = waits !== undefined ? this.#changeBefore(waits, authorityMs) : due.length === 0 && ready.length > 0 && ready[0]!.t > authorityMs && ready[0]!.t <= this.#s.now() ? ready[0]! : null
     if (asks !== null) this.#s.askThrough(AUTHORITY_DOMAIN, asks.id, asks.t)
@@ -455,7 +455,7 @@ export class SessionOrdering {
     // The entries that made its step may still be to come here, and a lower number is no sign of an earlier step (`StepName`)
     if (!sameStep(batch.step, lane.step)) return 'wait'
     // It names entries under an authority from too long ago, or one from before its own step
-    if ((batch.ids.length > 0 && batch.authorityMs < batch.atMs - policy.windowMs) || batch.authorityMs < (lane.epoch ?? 0) - 1) return 'invalid'
+    if ((batch.ids.length > 0 && rulesTooOld(batch, lane.rulesMs)) || batch.authorityMs < (lane.epoch ?? 0) - 1) return 'invalid'
     // What was final before the first batch stays so (`#start`)
     if (chain.height === 0 && batch.authorityMs < (this.#s.boundSince(domain) ?? Number.NEGATIVE_INFINITY)) return 'invalid'
     const quiet = this.#s.quietRoot(domain, policy.stateBefore)

@@ -80,7 +80,7 @@ function stateOf(page: Page): AuthorityState {
     inDirect: c => pick(direct, r => r[1] === c, r => [r[0], r[2]]),
     isRevoked: d => page.revoked?.includes(d) ?? false,
     isBanned: s => page.banned?.includes(s) ?? false,
-    domainOf: t => page.topics?.[t] ?? '/',
+    domainOf: t => page.topics?.[t] ?? (Object.values(page.topics ?? {}).includes(t) ? t : '/'),
     isCut: t => page.cuts?.includes(t) ?? false,
     roleCaps: r => roles.find(x => x.name === r)?.caps,
     isPrivateDomain: d => page.privateDomains?.includes(d) ?? false,
@@ -117,10 +117,10 @@ describe('rule sets', () => {
     expect([...authorityRuleSet(STANDARD_AUTHORITY_RULES_REF, STANDARD_AUTHORITY_RULES).inputs].sort()).toEqual(['grant', 'group_member', 'role_cap'])
     // Writers of the social domain also courier its key group
     const custom = `${STANDARD_AUTHORITY_RULES}
-      subject_cap(S, "courier", "keys:default", U) :- subject_cap(S, "write", "domain:social", U).`
-    const state = stateOf({ ...basePage, grants: [[writer, 'writer', 'domain:social']], rules: custom })
+      subject_cap(S, "courier", "keys:default", U) :- subject_cap(S, "write", "topic:social", U).`
+    const state = stateOf({ ...basePage, grants: [[writer, 'writer', 'topic:social']], rules: custom })
     expect(can(state, writer, 'courier', 'keys:default', 0)).toBe(true)
-    expect(can(stateOf({ ...basePage, grants: [[writer, 'writer', 'domain:social']] }), writer, 'courier', 'keys:default', 0)).toBe(false)
+    expect(can(stateOf({ ...basePage, grants: [[writer, 'writer', 'topic:social']] }), writer, 'courier', 'keys:default', 0)).toBe(false)
   })
 
   it('refuses malformed rule sets: missing outputs, a derived input, a wrong arity, a check, a builtin, unbounded recursion', () => {
@@ -165,10 +165,10 @@ describe('can', () => {
       ...basePage,
       grants: [
         [dave, 'writer', PAGE, 400],
-        ['acct:alice', 'writer', 'domain:social'],
+        ['acct:alice', 'writer', 'topic:social'],
         [SIGNED_IN, 'reader', PAGE],
         ['org:github-org:acme', 'writer', 'topic:vm/box'],
-        ['grp:ops', 'admin', 'domain:machines', 500],
+        ['grp:ops', 'admin', 'topic:machines', 500],
       ],
       accounts: [[alice, 'alice'], [bob, 'bob']],
       orgs: [['bob', 'github-org:acme', 200]],
@@ -334,7 +334,7 @@ describe('can', () => {
   it('a cohort holds a right as long as somebody in nothing else would: over nesting, cuts, ends and several capabilities', () => {
     const s = stateOf({
       roles: STANDARD_ROLES,
-      grants: [['grp:ops', 'admin', 'domain:machines', 500], ['grp:oncall', 'writer', 'topic:vm/box', 200], [SIGNED_IN, 'reader', PAGE]],
+      grants: [['grp:ops', 'admin', 'topic:machines', 500], ['grp:oncall', 'writer', 'topic:vm/box', 200], [SIGNED_IN, 'reader', PAGE]],
       members: [['grp:ops', 'grp:oncall', 300], ['grp:oncall', pid(12), 50], ['grp:oncall', SIGNED_IN, 20]],
       topics: { 'vm/box': 'machines' },
     })
@@ -410,24 +410,24 @@ describe('holders, explain, principal and the non-bricking probe', () => {
     const alice2 = pid(13)
     const s = stateOf({
       ...basePage,
-      grants: [...basePage.grants!, ['acct:alice', 'admin', 'domain:social'], [ANYONE, 'reader', PAGE], ['grp:ops', 'admin', PAGE]],
+      grants: [...basePage.grants!, ['acct:alice', 'admin', 'topic:social'], [ANYONE, 'reader', PAGE], ['grp:ops', 'admin', PAGE]],
       accounts: [[alice, 'alice'], [alice2, 'alice']],
       members: [['grp:ops', pid(40)], ['grp:ops', pid(41), 10]],
       revoked: [alice2],
     })
-    expect(holders(s, 'anchor', 'domain:social', 0)).toEqual({ principals: [owner, admin, alice, pid(40), pid(41)].sort(), unbounded: [] })
-    expect(holders(s, 'anchor', 'domain:social', 11).principals).not.toContain(pid(41))
-    const first = holders(s, 'anchor', 'domain:social', 0, { limit: 2 })
+    expect(holders(s, 'anchor', 'topic:social', 0)).toEqual({ principals: [owner, admin, alice, pid(40), pid(41)].sort(), unbounded: [] })
+    expect(holders(s, 'anchor', 'topic:social', 11).principals).not.toContain(pid(41))
+    const first = holders(s, 'anchor', 'topic:social', 0, { limit: 2 })
     expect(first.principals).toHaveLength(2)
-    const rest = holders(s, 'anchor', 'domain:social', 0, { after: first.next! })
-    expect([...first.principals, ...rest.principals]).toEqual(holders(s, 'anchor', 'domain:social', 0).principals)
+    const rest = holders(s, 'anchor', 'topic:social', 0, { after: first.next! })
+    expect([...first.principals, ...rest.principals]).toEqual(holders(s, 'anchor', 'topic:social', 0).principals)
     expect(holders(s, 'read', PAGE, 0).unbounded).toEqual([ANYONE])
   })
 
   it('explains the grant path, and tells devices, agents and sets apart', () => {
     const bot = pid(50)
-    const s = stateOf({ ...basePage, grants: [['acct:helper', 'writer', 'domain:social']], accounts: [[bot, 'helper']], agents: ['helper'] })
-    expect(explain(s, bot, 'write', 'topic:chat', 0)).toEqual({ subject: 'acct:helper', target: 'domain:social', grants: [['writer', NEVER]] })
+    const s = stateOf({ ...basePage, grants: [['acct:helper', 'writer', 'topic:social']], accounts: [[bot, 'helper']], agents: ['helper'] })
+    expect(explain(s, bot, 'write', 'topic:chat', 0)).toEqual({ subject: 'acct:helper', target: 'topic:social', grants: [['writer', NEVER]] })
     expect(explain(s, bot, 'bind', 'topic:chat', 0)).toBeNull()
     expect(principal(s, bot)).toEqual({ kind: 'agent', account: 'helper' })
     expect(principal(s, 'grp:x')).toEqual({ kind: 'group' })
@@ -473,7 +473,7 @@ describe('what works for somebody', () => {
 
   it('has a key only with all that it opens, and only where its person has it', () => {
     const page = (domains: string[], more: Page = {}) => lentTo({
-      grants: [['acct:ann', 'writer', PAGE], ...domains.map((d): [string, string, string] => [key, 'reader', `domain:${d}`])], privateDomains: ['team', 'talk'], keyDomains: { [GROUP]: ['team', 'talk'] }, ...more,
+      grants: [['acct:ann', 'writer', PAGE], ...domains.map((d): [string, string, string] => [key, 'reader', `topic:${d}`])], privateDomains: ['team', 'talk'], keyDomains: { [GROUP]: ['team', 'talk'] }, ...more,
     })
     const opens = (state: AuthorityState, who = key) => can(state, who, 'read', `keys:${GROUP}`, 50)
     expect([opens(page(['team'])), opens(page(['team', 'talk']))]).toEqual([false, true])

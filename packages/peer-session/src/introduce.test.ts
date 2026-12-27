@@ -11,7 +11,7 @@ import { LogAuthorityView } from './log-authority-view.js'
 import { stateRootOf } from './domain-tree.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
-import { DEFAULT_INTERPRETER, STANDARD_USES } from './program-registry.js'
+import { DEFAULT_INTERPRETER } from './program-registry.js'
 import { admitPrincipal, buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, type DomainLogGenesis, type LogPrincipalIdentity, type SetReducerParams } from './log-session.js'
 
 /** Whoever may write may give a new topic a reducer of its own (docs/TOPIC_TREE.md). */
@@ -248,7 +248,7 @@ const bind = (topic: string | readonly string[], config?: unknown): AuthorityAss
   ({ relation: 'bind', topics: [topic].flat(), module: MODULE, exportName: 'default', imports: {}, builtins: {}, initialState: null, ...(config === undefined ? {} : { config }) })
 
 describe('whose an introduced topic is', () => {
-  const start = () => page({ domains: [{ domain: '/', privacy: { content: 'public', authorTime: 'shown' }, finality: { verifier: 'none', policy: 'none' }, uses: STANDARD_USES }] })
+  const start = () => page({ settings: { authority: { order: { verifier: 'none', policy: 'none' } }, '/': { order: { verifier: 'none', policy: 'none' } } } })
   const says = (p: ReturnType<typeof page>, who: LogPrincipalIdentity, account: string | null = null, topic = 'duel') => introducing(p.genesis, p.regs(), who.id, account, topic, '/', p.now())
 
   it('is the person, whatever device of theirs it was; one that only signed in may change what it introduced itself and nothing else of theirs', () => {

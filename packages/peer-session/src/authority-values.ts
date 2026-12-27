@@ -12,7 +12,19 @@ export const AUTHORITY_DOMAIN = 'authority' as const
 /** The most topics one binding names. */
 export const MAX_BIND_TOPICS = 64
 
-const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'finality', 'privacy', 'uses'])
+/**
+ * The parts of a topic's settings that can be sealed, take other voices and wait (`QuorumConfig.kinds`), by name. How old the rules can be belongs to who
+ * orders, and whether times are shown to who reads.
+ */
+export const SETTING_NAMES = ['settings.order', 'settings.readers', 'settings.limits', 'settings.allows'] as const
+export type SettingName = typeof SETTING_NAMES[number]
+export const isSetting = (name: string): name is SettingName => (SETTING_NAMES as readonly string[]).includes(name)
+const PART_OF: Readonly<Record<string, SettingName>> = { order: 'settings.order', rulesMs: 'settings.order', readers: 'settings.readers', authorTime: 'settings.readers', limits: 'settings.limits', allows: 'settings.allows' }
+/** What kinds of change a statement of the rules makes: its relation, or each part of the settings that it names. */
+export const kindsOf = (a: { readonly relation: string }): readonly string[] =>
+  a.relation !== 'settings' ? [a.relation] : [...new Set(Object.entries(a).flatMap(([name, value]) => (value !== undefined && Object.hasOwn(PART_OF, name) ? [PART_OF[name]!] : [])))].sort()
+
+const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', ...SETTING_NAMES])
 /** Whether `action` on `resource` is a seal a log may state. */
 export function validSeal(action: string, resource: string): boolean {
   if (action.startsWith('registry:')) return REGISTRY_NAME.test(action.slice('registry:'.length)) && resource === AUTHORITY_DOMAIN

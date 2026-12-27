@@ -1,7 +1,7 @@
 import { bindingProgramHash, proposalBytes, releaseDigest } from './named-bytes.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
 import { VOTES_TOPICS } from './votes-binding.js'
-import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName, isTemplate, domainLookup, ROOT_TOPIC, nameInKey } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, hexToBytes, KEY_SCHEME, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId, templateOf, NO_STEP, sameStep, type StepName, isTemplate, domainLookup, nameInKey } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   accountSubject,
@@ -17,7 +17,6 @@ import {
   cohortUntil,
   CONFIRMED_CAPABILITIES,
   derivedFromResult,
-  domainTarget,
   directGrant,
   fromOf,
   fromSubject,
@@ -75,6 +74,7 @@ import type { GivenEntry } from './log-session-types.js'
 import { type AuthorityOracle, SOURCE_TOPICS, encodeEntry, encodeKernelCbor, FoldInterruptedError, HISTORY_START, historyAfter, readEntry, signDrafts, type EntryRequest, type EntrySigner, type EntryStatement, type LogEntry, type GuestLimits, type WholeKey, copyBySealing, type EntrySealing } from '@chronolog/kernel'
 import type { LogHost } from './log-hosts.js'
 import {
+  domainsOf,
   GENESIS_POSITION,
   hasOrder,
   RULE_SOURCE_MAX_BYTES,
@@ -82,15 +82,16 @@ import {
   orderingKeyProblem,
   settlesTopics,
   topicTimes,
-  whoOrders,
+  withSegment,
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
 import { workerOf, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
-import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, deviceSubjectOf, principalOfSubject, validSeal } from './authority-values.js'
+import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, deviceSubjectOf, isSetting, kindsOf, principalOfSubject, validSeal, type SettingName } from './authority-values.js'
 import { credential, guestName, keyLimit, isWritten, readStatement, writeStatement, type Said } from './authority-relations.js'
-import { applySigners, endsAfter, ordersAfter, seedSigners, withSegment, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
+import { changeSettings, finalityFrom, holdSettings } from './authority-settings.js'
+import { applySigners, endsAfter, ordersAfter, seedSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 import { isCircle } from '@chronolog/protocol'
 import { changeCircle, settleCircles, type CircleAssertion, type Circles } from './circles.js'
 import { ageOf, logOf, type AuthorityCheck, type SeatedAssertion, type SeenSeat, type SourceAssertion, type SourceRegister } from './authority-sources.js'
@@ -101,7 +102,7 @@ import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './la
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { SourceRecord } from '@chronolog/state-tree/shown'
-import type { DomainPrivacy, DomainRecord, ShownWithKeys, VerifierBinding } from './log-session-types.js'
+import type { DomainPrivacy, DomainRecord, LogSettings, ShownWithKeys, TopicLimits, TopicSettings, VerifierBinding } from './log-session-types.js'
 import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { afterPresence, afterStanding, liarsAmong, NO_SEED, type MemberRules, type Presence, type PresentVoters, type Validators } from './member-draw.js'
 import { ANSWER_MS, nextCall, VOTING_PERIODS } from './periods.js'
@@ -110,19 +111,17 @@ export { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, MAX_ATTESTED_GROUPS, MAX_BIND_T
 
 /**
  * What a seal can freeze (docs/AUTHORITY_MODEL.md §2.7). `bind` and `release` seal a topic or branch;
- * `finality` and `privacy` a domain's declaration; `registry:<name>` a registry entry and
+ * `settings.<part>` that part of what holds in a domain, also where it came from a topic above; `registry:<name>` a registry entry and
  * `authority_rules` the rule set, both on the resource `authority` (the authority domain they live
  * in); `role` a role definition (the resource is its name); `grants` every grant on a target (the
- * resource is the target); `govern` the whole authority (the resource is `page`); `uses` the
- * registry names a domain lists. Seals only accumulate: nothing lifts one.
+ * resource is the target); `govern` the whole authority (the resource is `page`). Seals only accumulate: nothing lifts one.
  */
 export type SealableAction =
-  | 'bind' | 'release' | 'finality' | 'privacy' | 'uses' | 'authority_rules' | 'role' | 'grants' | 'govern' | `registry:${string}`
+  | 'bind' | 'release' | SettingName | 'authority_rules' | 'role' | 'grants' | 'govern' | `registry:${string}`
 /** The target a seal's capability is checked on. */
 function sealTarget(action: string, resource: string): string {
-  if (action === 'bind') return `topic:${resource}`
+  if (action === 'bind' || action === 'settings.order' || action === 'settings.readers') return topicTarget(resource)
   if (action === 'release') return `branch:${resource}`
-  if (action === 'finality' || action === 'privacy') return `domain:${resource}`
   if (action === 'grants') return resource
   return PAGE
 }
@@ -230,11 +229,8 @@ export interface AuthorityGenesis {
   readonly grants: readonly GenesisGrant[]
   /** Whose keys change who signs for the log. */
   readonly signers: GenesisSigners
-  /**
-   * The initial domain records (the authority domain's included): they seed the lane, finality and
-   * privacy registers. Absent: no domain is declared, and domain relations name unknown domains.
-   */
-  readonly domains?: readonly DomainRecord[]
+  /** What its topics set at the start. Absent: nothing begins a domain. */
+  readonly settings?: LogSettings
   readonly trustedIssuers: readonly string[]
   readonly maxAttestationSkewMs: number
 }
@@ -755,11 +751,6 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'open_join' }
   /**
-   * How much whoever has not joined may write in this domain (needs `govern`; null: the defaults, which also stand for what is left out). Who may
-   * write is a grant to `@anyone` or `@signed-in`. Each domain counts its own guests (`spendGuest`).
-   */
-  | { readonly relation: 'domain_guest_limits'; readonly domain: string; readonly limits: Partial<GuestLimits> | null }
-  /**
    * What changes only with an approval, given in a window that no page can reach (docs/APPROVALS.md). Setting it first takes a
    * device of the owner, or `govern` where a group has the log, and somebody who can approve (`approversOf`); changing or ending it is itself approved.
    */
@@ -1061,21 +1052,22 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'display_name'; readonly displayName: string | null }
   /**
-   * Rotate how a domain becomes final (needs `govern`; refused once `finality` on the domain is sealed). Who orders it changes only
-   * by a step of the log's signers (`orders` of a `SignerChange`), and so does whether anybody does (`SIGNERS_BY_STEP`).
+   * What a topic that begins a domain sets from now on (`TopicSettings`; needs `govern`, and that no seal holds what changes, there or in a domain
+   * below that follows it). What isn't named stays. Null: what stands above counts again. Limits and `allows` only get tighter on the way down
+   * (`SETTINGS_WIDER`), and every name that is allowed is in the registry, the verifier in force among them. The rules (`authority`) have an `order`
+   * and nothing else. Who orders changes only by a step of the log's signers (`orders` of a `SignerChange`), and so does whether anybody does
+   * (`SIGNERS_BY_STEP`).
    */
-  | { readonly relation: 'domain_finality'; readonly domain: string; readonly verifier: VerifierBinding }
-  /**
-   * Rotate what an application domain exposes, for facts authored after it (needs `govern`; refused
-   * once `privacy` on the domain is sealed). The authority domain stays public.
-   */
-  | { readonly relation: 'domain_privacy'; readonly domain: string; readonly privacy: DomainPrivacy }
-  /**
-   * Rotate the registry names a domain uses, for facts authored after it (needs `govern`; refused
-   * once `uses` on the domain is sealed). Every name must be in the registry there, and the
-   * domain's finality verifier among them.
-   */
-  | { readonly relation: 'domain_uses'; readonly domain: string; readonly uses: readonly string[] }
+  | {
+      readonly relation: 'settings'
+      readonly topic: string
+      readonly order?: VerifierBinding
+      readonly readers?: DomainPrivacy['content']
+      readonly authorTime?: DomainPrivacy['authorTime']
+      readonly limits?: { readonly fuel?: number | null; readonly guests?: Partial<GuestLimits> | null }
+      readonly allows?: readonly string[]
+      readonly rulesMs?: number | null
+    }
   /**
    * Name a program in one of the log's registries (needs `govern`; refused once `registry:<name>` is
    * sealed on `authority`). A rule set or hook carries its body inline (`PROGRAM_BODY_NOT_INLINE`).
@@ -1104,17 +1096,21 @@ export type { RegistryKind, RegistrySegment }
 /** A hook's program, inline in its `authority_rules` fact. */
 export interface AuthorityHookBody { readonly ref: string; readonly wasm: Uint8Array }
 
-/** A domain's finality binding from `from` on (`domain_finality`, or a step), and the log's last step at that position. */
+/** A domain's finality binding from `from` on (`settings`, or a step), and the log's last step at that position. */
 export interface FinalitySegment {
   readonly from: number
   readonly verifier: VerifierBinding
   readonly step: StepName
+  /** How old the rules can be that a batch goes by (`TopicSettings.rulesMs`), where that isn't the window of the order. */
+  readonly rulesMs?: number
+  /** Its topic says so itself, and doesn't follow one above. */
+  readonly own?: true
   /** Begun by a step because those who voted before were too few by then: what these votes say decides all before it, and nothing else does. `atMs`: the date of the step. */
   readonly goesOn?: { readonly votes: readonly string[]; readonly atMs: number }
 }
-/** A domain's privacy from `from` on (`domain_privacy`). */
+/** A domain's privacy from `from` on. */
 export interface PrivacySegment { readonly from: number; readonly privacy: DomainPrivacy }
-/** The registry names a domain uses from `from` on (`domain_uses`; a genesis record may seed the first). */
+/** The registry names a domain uses from `from` on. */
 export interface UsesSegment { readonly from: number; readonly uses: readonly string[] }
 /** The authority rule set (and its hooks) from `from` on (`authority_rules`). */
 export interface AuthorityRulesSegment {
@@ -1376,8 +1372,8 @@ export function canDecideDerivation(
 }
 
 /** How much guests may write in `domain`, with the defaults filled in. */
-export function guestLimitsOf(regs: Pick<AuthorityRegistersRecord, 'guestLimits'>, domain: string): GuestLimits {
-  return { ...DEFAULT_GUEST_LIMITS, ...regs.guestLimits.get(domain) }
+export function guestLimitsOf(regs: Pick<AuthorityRegistersRecord, 'domainLimits'>, domain: string): GuestLimits {
+  return { ...DEFAULT_GUEST_LIMITS, ...regs.domainLimits.get(domain)?.guests }
 }
 
 /** How many listed guardians have answered `request`: a recovery needs the threshold. */
@@ -1758,8 +1754,10 @@ export interface AuthorityRegistersRecord {
   readonly cuts: ReadonlySet<string>
   /** The role an approval grants when it names none (`default_role`). */
   readonly defaultRole: string | null
-  /** By domain, how much whoever has not joined may write there (`domain_guest_limits`). */
-  readonly guestLimits: ReadonlyMap<string, Partial<GuestLimits>>
+  /** What each topic that begins a domain sets itself, and the rules (`settings`). */
+  readonly settings: ReadonlyMap<string, TopicSettings>
+  /** What each domain's limits come to: of one command, and of whoever has not joined. */
+  readonly domainLimits: ReadonlyMap<string, TopicLimits>
   /** The hosts that keep the log (`hosts`); null where it has only the one it was opened at. */
   readonly hosts: readonly LogHost[] | null
   readonly approval: ApprovalRule | null
@@ -1838,11 +1836,11 @@ export interface AuthorityRegistersRecord {
   readonly hidden: ReadonlyMap<string, number>
   /** Members' display names, by `displayNameKey`. */
   readonly displayNames: ReadonlyMap<string, string>
-  /** Each domain's finality segments, seeded from the genesis: a new one with each `domain_finality`, and in every domain with an order with each step. */
+  /** Each domain's finality segments, seeded from the genesis: a new one with each change that reaches it, and in every domain with an order with each step. */
   readonly domainFinality: ReadonlyMap<string, readonly FinalitySegment[]>
-  /** Each domain's privacy segments (`domain_privacy`), seeded from the genesis. */
+  /** Each domain's privacy segments, seeded from the genesis. */
   readonly domainPrivacy: ReadonlyMap<string, readonly PrivacySegment[]>
-  /** Each domain's declared registry names (`domain_uses`), for domains that declare them. */
+  /** The registry names that each domain may use, in segments. */
   readonly domainUses: ReadonlyMap<string, readonly UsesSegment[]>
   /** Registry entries' segments by name (`registry_entry`). */
   readonly registry: ReadonlyMap<string, readonly RegistrySegment[]>
@@ -1872,13 +1870,13 @@ export interface BranchPolicy {
 // (`@chronolog/authority`) reads the registers and the rule set's evaluation.
 // ---------------------------------------------------------------------------
 
-const LOOKUPS = new WeakMap<object, (name: string) => string>()
 /** The domain that a name is in (`domainLookup`): the names of a log's domains say it for good. */
-export function domainOfIn(genesis: Pick<AuthorityGenesis, 'domains'>): (name: string) => string {
-  let of = LOOKUPS.get(genesis)
-  if (of === undefined) LOOKUPS.set(genesis, of = domainLookup(new Set((genesis.domains ?? []).flatMap(({ domain }) => domain === AUTHORITY_DOMAIN || domain === ROOT_TOPIC ? [] : [domain]))))
-  return of
+export function domainOfIn({ settings }: Pick<AuthorityGenesis, 'settings'>): (name: string) => string {
+  return settings === undefined ? ALL_ROOT : domainsOf({ settings }).of
 }
+const ALL_ROOT = domainLookup(new Set())
+/** The domains that a log begins with. */
+export const genesisDomains = ({ settings }: Pick<AuthorityGenesis, 'settings'>): readonly DomainRecord[] => (settings === undefined ? [] : domainsOf({ settings }).all)
 
 /** The names from which a binding takes commands, `name:` in its own domain and `from:` by outbox, `from-all:` a whole domain: nobody introduces a topic there to send some. */
 function claimsOf(b: BindRegister): string[] {
@@ -2468,8 +2466,10 @@ export class AuthorityRegisters {
   readonly cuts: Set<string>
   /** The role an approval grants when it names none (`default_role`); null: an approval must name one. */
   defaultRole: string | null = null
-  /** By domain, how much whoever has not joined may write there (`domain_guest_limits`): what differs from the defaults. */
-  readonly guestLimits: Map<string, Partial<GuestLimits>>
+  /** What each topic that begins a domain sets itself, and the rules. The registers `domain…` are what it comes to (`followSettings`). */
+  readonly settings: Map<string, TopicSettings>
+  /** What each domain's limits come to. */
+  readonly domainLimits: Map<string, TopicLimits>
   /** The hosts that keep the log (`hosts`); null where it has only the one it was opened at. */
   hosts: readonly LogHost[] | null = null
   /** What changes only with an approval (`approval`); null: nothing. */
@@ -2555,9 +2555,9 @@ export class AuthorityRegisters {
   readonly displayNames: Map<string, string>
   /** Each domain's finality segments, oldest first. */
   readonly domainFinality: Map<string, readonly FinalitySegment[]>
-  /** Each domain's privacy segments, oldest first (`domain_privacy`). */
+  /** Each domain's privacy segments, oldest first. */
   readonly domainPrivacy: Map<string, readonly PrivacySegment[]>
-  /** Each domain's declared registry names, oldest first (`domain_uses`). */
+  /** The registry names that each domain may use, oldest first. */
   readonly domainUses: Map<string, readonly UsesSegment[]>
   /** Registry entries' segments by name, oldest first (`registry_entry`). */
   readonly registry: Map<string, readonly RegistrySegment[]>
@@ -2618,7 +2618,8 @@ export class AuthorityRegisters {
       this.hidden = new LayeredMap()
       this.displayNames = new LayeredMap()
       this.domainFinality = new LayeredMap()
-      this.guestLimits = new LayeredMap()
+      this.settings = new LayeredMap()
+      this.domainLimits = new LayeredMap()
       this.domainPrivacy = new LayeredMap()
       this.domainUses = new LayeredMap()
       this.registry = new LayeredMap()
@@ -2646,7 +2647,8 @@ export class AuthorityRegisters {
     this.groupMembers = cloneMap(src.groupMembers)
     this.cuts = cloneSet(src.cuts)
     this.defaultRole = src.defaultRole
-    this.guestLimits = cloneMap(src.guestLimits)
+    this.settings = cloneMap(src.settings)
+    this.domainLimits = cloneMap(src.domainLimits)
     this.hosts = src.hosts
     this.approval = src.approval
     this.timeMs = src.timeMs
@@ -2775,14 +2777,17 @@ export class AuthorityRegisters {
     const owner = genesis.creatorAccountId !== undefined ? `acct:${genesis.creatorAccountId}` : creator
     r.grants.set(grantKey(owner, 'owner', PAGE), { subject: owner, role: 'owner', target: PAGE })
     for (const g of genesis.grants) r.grants.set(grantKey(g.subject, g.role, g.target), { subject: g.subject, role: g.role, target: g.target })
-    for (const d of genesis.domains ?? []) {
-      r.domainFinality.set(d.domain, [{ from: GENESIS_POSITION, verifier: d.finality, step: NO_STEP }])
+    for (const [topic, own] of Object.entries(genesis.settings ?? {})) r.settings.set(topic, own)
+    const domains = genesisDomains(genesis)
+    for (const d of domains) {
+      r.domainFinality.set(d.domain, [finalityFrom(d, r.settings.get(d.domain)!, GENESIS_POSITION, NO_STEP)])
+      r.domainLimits.set(d.domain, d.limits)
       r.domainPrivacy.set(d.domain, [{ from: GENESIS_POSITION, privacy: d.privacy }])
       r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
     }
     for (const [name, entry] of STANDARD_REGISTRY) r.registry.set(name, [{ from: GENESIS_POSITION, ...entry }])
     // A sequence verifier only where a domain starts under it
-    for (const d of genesis.domains ?? []) {
+    for (const d of domains) {
       const entry = isSequencePolicy(d.finality.policy) ? SEQUENCE_REGISTRY.get(d.finality.verifier) : undefined
       if (entry !== undefined) r.registry.set(d.finality.verifier, [{ from: GENESIS_POSITION, ...entry }])
     }
@@ -2828,7 +2833,8 @@ export class AuthorityRegisters {
       groupMembers: this.groupMembers,
       cuts: this.cuts,
       defaultRole: this.defaultRole,
-      guestLimits: this.guestLimits,
+      settings: this.settings,
+      domainLimits: this.domainLimits,
       hosts: this.hosts,
       approval: this.approval,
       timeMs: this.timeMs,
@@ -2901,7 +2907,8 @@ export class AuthorityRegisters {
     for (const [k, v] of record.groupMembers) r.groupMembers.set(k, v)
     for (const v of record.cuts) r.cuts.add(v)
     r.defaultRole = record.defaultRole
-    for (const [k, v] of record.guestLimits) r.guestLimits.set(k, v)
+    for (const [k, v] of record.settings) r.settings.set(k, v)
+    for (const [k, v] of record.domainLimits) r.domainLimits.set(k, v)
     r.hosts = record.hosts
     r.approval = record.approval
     r.timeMs = record.timeMs
@@ -3153,7 +3160,7 @@ function targetParentsOf(genesis: AuthorityGenesis, regs: AuthorityRegisters): (
       t = parent
     }
   }
-  for (const d of genesis.domains ?? []) add(domainTarget(d.domain))
+  for (const { domain } of genesisDomains(genesis)) add(topicTarget(domain))
   for (const b of regs.bindings.values()) for (const t of b.topics) add(topicTarget(t))
   // A right on one topic that a command made
   for (const g of regs.grants.values()) add(g.target)
@@ -3235,6 +3242,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_HIDE_UNORDERED'
   | 'REGISTRY_NAME_UNKNOWN'
   | 'REGISTRY_NAME_UNLISTED'
+  /** A topic would let more be used below it than a topic above it does. */
+  | 'SETTINGS_WIDER'
   /** A `rebind` of a topic no `bind` created. */
   | 'AUTHORITY_REBIND_UNBOUND'
   /** A `rebind` whose `from` is not the program the topic runs (another rebind came first). */
@@ -3316,7 +3325,7 @@ function usesRefusal(uses: readonly string[] | undefined, name: string, domain: 
 
 const settlesSingly = (regs: AuthorityRegisters, domain: string): boolean => { const first = regs.domainFinality.get(domain)?.[0]; return first !== undefined && settlesTopics(first.verifier) }
 
-/** Why `domain` cannot become final under `binding` from `position` on, or null. */
+/** Why `domain` cannot become final under `binding` from `position` on, or null. What it uses from then on stands in the registers already. */
 function finalityRefusal(regs: AuthorityRegisters, domain: string, { verifier, policy }: VerifierBinding, position: number): AuthorityRejected | null {
   if (domain === AUTHORITY_DOMAIN && isSequencePolicy(policy)) return reject('AUTHORITY_MALFORMED', 'the authority domain stays in authored order')
   const before = regs.domainFinality.get(domain)?.[0]?.verifier
@@ -3542,7 +3551,7 @@ export const domainSourceKey = (domain: string, name: string): string => `${name
 /** Assertions that can take `read` away from someone (then key groups may need a new epoch). */
 const NARROWING: ReadonlySet<string> = new Set([
   'admit', 'revoke_device', 'revoke_keyring', 'grant', 'revoke_grant', 'role', 'group_member', 'target_policy', 'ban',
-  'guardians', 'authority_rules', 'recover', 'domain_privacy', 'propose', 'voice', 'carry_out', 'outcome', 'remove_person', 'responsible', 'accept', 'source',
+  'guardians', 'authority_rules', 'recover', 'settings', 'propose', 'voice', 'carry_out', 'outcome', 'remove_person', 'responsible', 'accept', 'source',
 ])
 
 /** Whether some device of `account` is in already. */
@@ -4739,6 +4748,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
             : a.action === 'role' ? next.roleDefs.get(a.resource)?.caps ?? [] : a.action === 'govern' ? ['govern'] : []
           for (const cap of new Set(frozen)) refused ??= need(cap, target, `sealing ${a.action} on ${a.resource}`)
           if (refused !== null) return refused
+          if (isSetting(a.action)) holdSettings(next, a.action, a.resource, nowMs + 1)
           next.seals.add(`${a.action}:${a.resource}`)
           break
         }
@@ -4828,14 +4838,6 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           }
           enrol(author)
           giveInvited(a.inviteId, who, inv.role)
-          break
-        }
-        case 'domain_guest_limits': {
-          const refused = governs('setting guest limits')
-          if (refused !== null) return refused
-          if (!next.domainFinality.has(a.domain)) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
-          if (a.limits === null) next.guestLimits.delete(a.domain)
-          else next.guestLimits.set(a.domain, a.limits)
           break
         }
         case 'issuers': {
@@ -5172,7 +5174,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
         case 'source': {
           if (a.domain !== undefined) {
             // What such a log says is true for the domain's programs: so it takes whoever may put another program there
-            const refused = need('bind', domainTarget(a.domain), `the source ${a.name} of ${a.domain}`), key = domainSourceKey(a.domain, a.name)
+            const refused = need('bind', topicTarget(a.domain), `the source ${a.name} of ${a.domain}`), key = domainSourceKey(a.domain, a.name)
             if (refused !== null) return refused
             if (a.domain === AUTHORITY_DOMAIN || !next.domainFinality.has(a.domain)) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
             if (next.isBindSealed(SOURCE_TOPICS + a.name)) return reject('AUTHORITY_SEALED', `bind on ${SOURCE_TOPICS}${a.name} is sealed`)
@@ -5258,18 +5260,22 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           // Who orders goes back too, to what stood before the steps that are gone
           if (out.gone.length > 0) for (const [domain, segments] of [...next.domainFinality]) {
             const stands = segments.filter(({ step }) => !out.gone.some(gone => sameStep(gone, step)))
-            if (stands.length < segments.length) next.domainFinality.set(domain, stands)
+            if (stands.length === segments.length) continue
+            next.domainFinality.set(domain, stands)
+            const { order: _, ...own } = next.settings.get(domain)!, last = stands.at(-1)!
+            next.settings.set(domain, last.own === true || next.isSealed('settings.order', domain) ? { ...own, order: last.verifier } : own)
           }
           const orders = ordersAfter(next, out.orders, out.step, nowMs)
           if ('code' in orders) return reject(orders.code, orders.reason)
           const ends = endsAfter(next, out, out.step, nowMs)
           if ('code' in ends) return reject(ends.code, ends.reason)
-          for (const [domain, segments] of [...orders, ...ends]) {
-            const refused = Object.hasOwn(out.orders, domain) ? finalityRefusal(next, domain, segments.at(-1)!.verifier, nowMs + 1) : null
+          for (const domain of orders.changed) {
+            const refused = finalityRefusal(next, domain, orders.finality.get(domain)!.at(-1)!.verifier, nowMs + 1)
             if (refused !== null) return refused
-            next.domainFinality.set(domain, segments)
           }
-          if (Object.keys(out.orders).length > 0 || ends.size > 0 || out.gone.length > 0) refinalized = true
+          for (const topic of Object.keys(out.orders)) next.settings.set(topic, orders.settings.get(topic)!)
+          for (const [domain, segments] of [...orders.finality, ...ends]) next.domainFinality.set(domain, segments)
+          if (orders.changed.length > 0 || ends.size > 0 || out.gone.length > 0) refinalized = true
           // It stays off where another step takes the place of this one: only whoever decides about the rules puts one on
           if (out.distrust.length > 0) {
             const gone = new Set(out.distrust)
@@ -5332,45 +5338,18 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           else next.displayNames.set(key, a.displayName)
           break
         }
-        case 'domain_finality': {
-          const refused = governs("changing a domain's finality")
+        case 'settings': {
+          const refused = governs('changing what a topic sets')
           if (refused !== null) return refused
-          if (next.isSealed('finality', a.domain)) return reject('AUTHORITY_SEALED', `the finality of ${a.domain} is sealed`)
-          const segments = next.domainFinality.get(a.domain)
-          if (segments === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
-          const named = finalityRefusal(next, a.domain, a.verifier, nowMs + 1)
-          if (named !== null) return named
-          if (whoOrders(a.verifier) !== whoOrders(segments.at(-1)!.verifier)) return reject('SIGNERS_BY_STEP', `who orders ${a.domain} changes by a step of the log's signers`)
-          next.domainFinality.set(a.domain, withSegment(segments, { from: nowMs + 1, verifier: a.verifier, step: { number: next.signers.step.number, hash: next.signers.step.hash } }))
-          refinalized = true
-          break
-        }
-        case 'domain_uses': {
-          const refused = governs('changing the registry names a domain uses')
-          if (refused !== null) return refused
-          if (next.isSealed('uses', a.domain)) return reject('AUTHORITY_SEALED', `the registry names of ${a.domain} are sealed`)
-          const finality = next.domainFinality.get(a.domain)
-          if (finality === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
-          for (const name of a.uses) {
-            if (registryAt(next, name, nowMs + 1) === undefined) return reject('REGISTRY_NAME_UNKNOWN', `no registry entry ${name}`)
+          const unknown = a.allows?.find(name => registryAt(next, name, nowMs + 1) === undefined)
+          if (unknown !== undefined) return reject('REGISTRY_NAME_UNKNOWN', `no registry entry ${unknown}`)
+          const out = changeSettings(next, a, nowMs + 1)
+          if ('code' in out) return reject(out.code, out.reason)
+          for (const domain of out.changed) {
+            const named = finalityRefusal(next, domain, next.domainFinality.get(domain)!.at(-1)!.verifier, nowMs + 1)
+            if (named !== null) return named
           }
-          // The finality verifier in force from then on stays listed
-          const verifier = segmentAt(finality, nowMs + 1)?.verifier.verifier
-          if (verifier !== undefined) {
-            const unlisted = usesRefusal(a.uses, verifier, a.domain)
-            if (unlisted !== null) return unlisted
-          }
-          next.domainUses.set(a.domain, withSegment(next.domainUses.get(a.domain) ?? [], { from: nowMs + 1, uses: [...a.uses] }))
-          break
-        }
-        case 'domain_privacy': {
-          const refused = governs("changing a domain's privacy")
-          if (refused !== null) return refused
-          if (next.isSealed('privacy', a.domain)) return reject('AUTHORITY_SEALED', `the privacy of ${a.domain} is sealed`)
-          const segments = next.domainPrivacy.get(a.domain)
-          if (segments === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
-          if (a.domain === AUTHORITY_DOMAIN) return reject('AUTHORITY_MALFORMED', 'the authority domain stays public')
-          next.domainPrivacy.set(a.domain, withSegment(segments, { from: nowMs + 1, privacy: a.privacy }))
+          if (out.changed.length > 0) refinalized = true
           break
         }
         case 'registry_entry': {
@@ -5451,7 +5430,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
     if (next.quorum === null || p.vote !== undefined) return null
     const rules = p.fallback === true ? decides().FALLBACK_RULE : rulesFor(next, next.quorum)
     const says = decide(rules, {
-      kinds: p.assertions.map(a => a.relation), people: p.people ?? 0, openedMs: p.proposedAtMs, nowMs,
+      kinds: p.assertions.flatMap(kindsOf), people: p.people ?? 0, openedMs: p.proposedAtMs, nowMs,
       voices: new Map(countedVoices(genesis, regs, p).map(([account, , says]) => [voterName(genesis.logId, account), says])),
     })
     if (says === 'refused') next.proposals.delete(id)
@@ -5748,7 +5727,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   for (const who of next.worksFor.size > 0 ? new Set([...given, ...lent]) : []) {
     if (!next.worksFor.has(who)) continue
     for (const [group, domains] of domainsByGroup(next)) {
-      const split = domains.filter(d => !canOn(after, who, 'read', domainTarget(d), at))
+      const split = domains.filter(d => !canOn(after, who, 'read', topicTarget(d), at))
       if (split.length > 0 && split.length < domains.length) return refuseAfter('AUTHORITY_WORKS_FOR', `the key ${group} opens ${split.join(', ')} too, which ${who.slice(0, 20)} may not read`)
     }
   }

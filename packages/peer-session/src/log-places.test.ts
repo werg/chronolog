@@ -76,7 +76,7 @@ describe('domains that settle each topic by itself', () => {
   it('keeps its calendar for good, while others can come to vote', async () => {
     const { owner, k, open, entries } = await world(), s = await open(owner), ids = k.map(x => x.publicKeyHex)
     await give(s, AUTHORITY_DOMAIN, entries)
-    const change = (options: Parameters<typeof committeePolicy>[2], voters = ids) => s.submitAuthority([{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'anchor-quorum', policy: committeePolicy(voters, 'majority', options) } }])
+    const change = (options: Parameters<typeof committeePolicy>[2], voters = ids) => s.submitAuthority([{ relation: 'settings', topic: '/', order: { verifier: 'anchor-quorum', policy: committeePolicy(voters, 'majority', options) } }])
     for (const other of [{}, { settles: 'topics', closingEveryMs: 30_000 }, { settles: 'topics', quietMs: 5_000 }] as const) expect(await change(other)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     expect(await change({ settles: 'topics' }, ids.slice(1))).toMatchObject({ ok: true })
     for (const wrong of [{ closingEveryMs: 1_000 }, { settles: 'topics', intervalMs: 1_000 }, { settles: 'topics', closingEveryMs: 0 }] as const) expect(settlementPolicyProblem(committeePolicy(ids, 'majority', wrong))).toMatch('closingEveryMs')

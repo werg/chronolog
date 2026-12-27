@@ -1,19 +1,20 @@
 # One tree
 
-A plan, written 2026-12-27. Step 1 is built, the others aren't. [TOPIC_TREE.md](TOPIC_TREE.md) says what is there today.
+A plan, written 2026-12-27. Step 1 is built, and of step 2 the relation `settings` with `rulesMs`. [TOPIC_TREE.md](TOPIC_TREE.md) says what is there today.
 
 **There is one kind of thing, a topic.** It has a name, which is its place in the tree, a reducer, a state, settings for what is below it, and topics below it. A log is the topic at the root. Domains, the authority and the page's
 settings are no things of their own any more.
 
 ## What a topic can set for what is below it
 
-| Setting | Says | Today |
+| Setting | Says | |
 | --- | --- | --- |
-| `order` | What is below has a history of its own: who orders and signs it, and when it is final | in the genesis; changed by `domain_finality` |
-| `readers` | What is below is sealed for a group. It has a history of its own too, since who can't read it can't fold it | in the genesis; changed by `domain_privacy` |
-| `limits` | Fuel for a command, what guests may send | fuel in the genesis; guests by `domain_guest_limits` |
-| `allows` | Which interpreters and verifiers may be used | in the genesis; changed by `domain_uses` |
-| `guards` | Programs that each command below passes before its own reducer sees it | none |
+| `order` | What is below has a history of its own: who orders and signs it, and when it is final | built |
+| `readers` | What is below is sealed for a group. It has a history of its own too, since who can't read it can't fold it | built |
+| `limits` | Fuel for a command, what guests may send | built |
+| `allows` | Which interpreters and verifiers may be used | built |
+| `rulesMs` | How old the rules can be that a branch with an order goes by | built |
+| `guards` | Programs that each command below passes before its own reducer sees it | not yet |
 
 Rights go down the tree already. A setting that is missing is that of the nearest topic above. `limits`, `allows` and `guards` can only become tighter on the way down.
 
@@ -55,7 +56,7 @@ and a device that had called it final takes it back and says so, as today where 
 ### When a branch waits for the rules
 
 - **A branch with an order of its own hardly waits,** today already. Each of its batches names the position up to which it goes by the rules. It waits only if a change is on its way that would make one of the waiting entries come out otherwise, and not for long.
-  If the rules stop altogether, it goes on for as long as its window (ten minutes), and then stops, so that nobody orders by rights from long ago. That time becomes a setting, `rulesMs`, apart from the window for late entries. A branch that has to
+  If the rules stop altogether, it goes on for as long as `rulesMs` says (the window of its order where nothing is said, ten minutes), and then stops, so that nobody orders by rights from long ago. A branch that has to
   outlive its root sets it high, and then a removal may reach it that much later.
 - **A branch in its authors' order waits for each closing of the rules.** An entry there is judged by the rules at its date, so somebody has to say that no other change of that date will come. Its own voters can't say it for the rules. If each named
   the rules they know, two majorities could name different ones, and devices would differ in what is final. To agree on one is what an order does. So who wants a branch of this kind to stand alone gives it one who orders, which takes one signature
@@ -81,6 +82,8 @@ Two domains of one log and two logs are the same case: topics whose orders are n
 run side by side. It may read topics of its domain, and then a command waits for what the guard read, like for its own reads. It runs on the command's fuel. A guard that has to count (so many a day in all) keeps its count in a topic that the guarded
 command must write to, which puts these commands in one row, and that shows in the setting.
 
+It also sees what is shown with the command, and of each row the log and the domain that it is from. So a guard can say from which domains of its own log a proof is taken here, and refuse the others.
+
 All guards above a topic are put together once, when a rule changes. A topic without any costs one lookup.
 
 An operating system uses this for a branch of processes: approval of risky actions, a policy on requests that leave the device, moderation. A ledger uses it for who may take part.
@@ -95,8 +98,6 @@ step deep: it writes.
 
 ## What goes
 
-- In the authority: `domain_finality`, `domain_privacy`, `domain_uses`, `domain_guest_limits` and the target `domain:<name>`. One relation is left, `settings { topic, … }`, and
-  what needs more voices or has to wait names a setting where it named a relation (`settings.order`), so a change of `order` can still need more than a tighter `limits`.
 - `CROSS_DOMAIN_*` as a set of its own, and the outbox's own form of address.
 - `AUTHORITY_DOMAIN` as a special case wherever the rules are just another domain. What stays special: Chronolog folds them itself, and everything else goes by them.
 - In Chronolog OS `resolveTopicDomain` and each `domain` parameter; in Tendriller the domains it makes of topics and of key groups; in the ledger the domain it declares. Its `domainId` is the name of the topic it stands at.
@@ -112,9 +113,9 @@ step deep: it writes.
 Each lands on main by itself, with its tests, documents and models, and leaves nothing of the old beside it.
 
 1. **Names.** Built. Settings by topic in the genesis, one lookup, calls without a domain, and batch programs below a name.
-2. **Rules.** The relation `settings`, domains that begin later, any order for the rules, and `rulesMs`.
+2. **Rules.** The relation `settings` and `rulesMs` are built. Left are domains that begin later, and any order for the rules.
 3. **Seeing and sending** by one address.
-4. **Guards,** those before the rules included.
+4. **Guards,** those before the rules included. One has to be able to limit from which domains of the same log a proof is taken, since nothing else says that.
 5. **Asking another topic,** then the ledger's contracts as topics and process trees with an account.
 6. **Chronolog OS, Tendriller and the ledger** follow after steps 1 and 2 with one pin, and take up guards and asking after 4 and 5.
 

@@ -54,7 +54,7 @@ export async function orderedLog(authority: (keys: Keys) => SettlementPolicy) {
   const replace = async (closes: boolean) => {
     clock.t += 10
     await nameOrderers(a, { '/': finalityBinding(sequencerPolicy(orderingKeyOf(next).publicKeyHex, BATCHES)) }, clock.t,
-      closes ? [{ relation: 'domain_finality', domain: AUTHORITY_DOMAIN, verifier: anchorBinding(notaryPolicy(next.publicKeyHex, TIMES)) }] : [])
+      closes ? [{ relation: 'settings', topic: AUTHORITY_DOMAIN, order: anchorBinding(notaryPolicy(next.publicKeyHex, TIMES)) }] : [])
   }
   return { clock, facts, open, reopen, ids: { owner, writer, orderer, next, second }, a, w, q, n, s2, write, gossip, settle, replace }
 }

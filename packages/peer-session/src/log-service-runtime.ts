@@ -35,7 +35,7 @@ import { createAuthorityEntry, decidesMore, setsMore, type QuorumConfig, domainF
 import { workerOf, worksForPersonOf } from './authority-members.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
-import { accountSubject, can as canOn, fromOf, PAGE, holdsWithin } from '@chronolog/authority'
+import { accountSubject, can as canOn, fromOf, PAGE, holdsWithin, topicTarget } from '@chronolog/authority'
 import { contentOf } from './log-programs.js'
 import { commandTopics } from './log-session-derivations.js'
 import { GENESIS_POSITION } from './domain-records.js'
@@ -2875,7 +2875,7 @@ export class LogService {
       const asked = await this.#checkRequest(log, request, 'publish_checkpoint', null)
       if (!asked.ok) throw new Error(`CHECKPOINT_UNAUTHORIZED:${asked.reason}`)
       const signers = signersOf(logId, log.authority), purpose = rootsList(signers.lists, domain), list = signers.lists.get(purpose)!, by = idOf(request.signer)
-      if (!Object.hasOwn(list.signers, by) && !isLogHost(log.authority.hosts, by) && !capable(authorityGenesisOf(log.genesis), log.authority, asked.signerHex, 'anchor', domain === AUTHORITY_DOMAIN ? PAGE : `domain:${domain}`, this.#now())) throw new Error('CHECKPOINT_UNAUTHORIZED')
+      if (!Object.hasOwn(list.signers, by) && !isLogHost(log.authority.hosts, by) && !capable(authorityGenesisOf(log.genesis), log.authority, asked.signerHex, 'anchor', domain === AUTHORITY_DOMAIN ? PAGE : topicTarget(domain), this.#now())) throw new Error('CHECKPOINT_UNAUTHORIZED')
       if (bundle !== undefined) {
         const roots: unknown = bundle.roots, refs: unknown = bundle.refs, along: readonly unknown[] = [bundle.first ?? [], bundle.programs ?? []]
         if (!Array.isArray(roots) || !Array.isArray(refs) || roots.length === 0 || roots.length > 256 || refs.length !== roots.length

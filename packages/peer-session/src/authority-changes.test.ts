@@ -5,12 +5,12 @@ import { PAGE, signMLDSA65Sync, type SignerChange } from '@chronolog/authority'
 import type { AuthorityCheck } from './authority-sources.js'
 import { readSources, settleSources } from './source-rules.js'
 import { circleId } from './circles.js'
-import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
+import { CHANGES, changedRules, domainRules, type ChangeKind } from './authority-changes.js'
 import {
   acceptMessage, admitAs, admitKeyringAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
   AUTHORITY_DOMAIN, type AuthorityAssertion,
 } from './datalog-authority.js'
-import { anchorBinding, DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { anchorBinding } from './domain-records.js'
 import { ANSWER_MS, nextCall, VOTING_PERIODS } from './periods.js'
 import { notaryPolicy } from './log-anchors.js'
 import { RECOVERY_COMMITMENTS } from './log-recovery.js'
@@ -121,20 +121,20 @@ const share: Act = async log => {
   return guardian
 }
 
-/** For every relation what waits and what holds at once. One without a case does not compile. */
-const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; readonly atOnce?: Case } } = {
+/** For every relation, and each part of the settings, what waits and what holds at once. One without a case does not compile. */
+const CASES: { readonly [K in ChangeKind]: { readonly waits?: Case; readonly atOnce?: Case } } = {
   bind: { waits: by(owner, { relation: 'bind', topics: ['points'], ...program(PROGRAM) }) },
   rebind: { waits: log => by(owner, { relation: 'rebind', topics: ['ledger'], ...program(PROGRAM), config: { fee: 1 }, from: { programHash: log.regs.bindings.get('ledger')!.programHash, revision: 0 } })(log) },
   registry_entry: {
     waits: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'quickjs', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),
     atOnce: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),
   },
-  domain_uses: {
+  'settings.allows': {
     waits: after(log => log.act(owner, [{ relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }]),
-      by(owner, { relation: 'domain_uses', domain: LEDGER, uses: [...STANDARD_USES, 'other-js'].sort() })),
+      by(owner, { relation: 'settings', topic: LEDGER, allows: [...STANDARD_USES, 'other-js'].sort() })),
   },
-  domain_finality: { waits: by(owner, { relation: 'domain_finality', domain: LEDGER, verifier: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
-  domain_privacy: { waits: by(owner, { relation: 'domain_privacy', domain: LEDGER, privacy: { ...DEFAULT_DOMAIN_PRIVACY, authorTime: 'sealed' } }) },
+  'settings.order': { waits: by(owner, { relation: 'settings', topic: LEDGER, order: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
+  'settings.readers': { waits: by(owner, { relation: 'settings', topic: LEDGER, authorTime: 'sealed' }) },
   approval: {
     waits: after(log => log.act(owner, admitKeyringAs(passkey.id, 'admin', 'approval', false)), by(owner, { relation: 'approval', approval: { origin: 'https://home.example', on: ['topic:ledger'] } })),
     atOnce: after(log => log.act(owner, admitKeyringAs(passkey.id, 'admin', 'approval', false)), by(owner, { relation: 'approval', approval: { origin: 'https://home.example', on: ['branch:main'] } })),
@@ -239,7 +239,10 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   admission_mode: { atOnce: by(owner, { relation: 'admission_mode', mode: 'approval' }) },
   approval_scope: { atOnce: by(owner, { relation: 'approval_scope', scope: 'every' }) },
   default_role: { atOnce: by(owner, { relation: 'default_role', role: 'owner' }) },
-  domain_guest_limits: { atOnce: by(owner, { relation: 'domain_guest_limits', domain: LEDGER, limits: { perKey: 1 } }) },
+  'settings.limits': {
+    waits: by(owner, { relation: 'settings', topic: LEDGER, limits: { fuel: 1000 } }),
+    atOnce: by(owner, { relation: 'settings', topic: LEDGER, limits: { guests: { perKey: 1 } } }),
+  },
   hosts: { atOnce: by(owner, { relation: 'hosts', hosts: [{ address: 'https://one.test/log', keeps: 'all', key: second.id }] }) },
   recovery_request: { atOnce: after(withGuardian, async log => { await asksBack(log); return phone }) },
   recovery_number: { atOnce: after(asksBack, by(guardian, { relation: 'recovery_number', deviceHex: phone.id, guardianHex: guardian.id, valueHex: hex })) },
@@ -269,7 +272,7 @@ async function changedBy(c: Case): Promise<{ readonly changed: readonly string[]
 }
 
 describe('what waits in a domain with a waiting time', () => {
-  for (const relation of Object.keys(CHANGES) as AuthorityRelation[]) {
+  for (const relation of Object.keys(CHANGES) as ChangeKind[]) {
     it(relation, async () => {
       const row = CHANGES[relation]
       const { waits, atOnce } = CASES[relation]

@@ -62,12 +62,12 @@ export interface AuthorityAt {
 }
 
 /**
- * The target a resource names: the page for the log's own id, a target as written (`domain:`,
- * `keys:`, `branch:`, `topic:`, `page`), else the topic of that name.
+ * The target a resource names: the page for the log's own id, a target as written
+ * (`keys:`, `branch:`, `topic:`, `page`), else the topic of that name.
  */
 export function resourceTarget(logId: string, resource: string): string {
   if (resource === logId || resource === PAGE) return PAGE
-  return /^(?:domain|keys|branch|topic):/u.test(resource) && targetKind(resource) !== null ? resource : `topic:${resource}`
+  return /^(?:keys|branch|topic):/u.test(resource) && targetKind(resource) !== null ? resource : `topic:${resource}`
 }
 
 /**
@@ -337,12 +337,12 @@ export class LogAuthorityView {
     return this.#timeline?.registers ?? this.#base?.registers ?? this.#initial
   }
 
-  /** The privacy in force for `domain` at author time `position` (`domain_privacy`; the genesis seeds it). */
+  /** The privacy in force for `domain` at author time `position`. */
   privacyAt(domain: string, position: number): DomainPrivacy | undefined {
     return domainPrivacyAt(this.#latestRegisters(), domain, position)
   }
 
-  /** The finality binding in force for `domain` at author time `position` (`domain_finality`). */
+  /** The finality binding in force for `domain` at author time `position`. */
   finalityAt(domain: string, position: number): VerifierBinding | undefined {
     return domainFinalityAt(this.#latestRegisters(), domain, position)
   }

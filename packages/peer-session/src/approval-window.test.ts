@@ -69,7 +69,7 @@ it('shows every file that a merge changes, from the commits it names and nothing
     push(was, is, { force: true }), push(was, is, { cas: false }), push(was, is, { ref: 'main' }), push(was, is, { expectedRevision: null }), push(was, is, { commits: [] }), push(was, is, { surprise: 1 }),
     { commands: [...push(was, is).commands, ...push(was, is).commands] }, { ...push(was, is), notes: [{ relation: 'n', value: 1 }] }, { ...push(was, is), family: 'f'.repeat(64) },
     { commands: [{ topic: 'source', command: 'deleteRef', input: { action: 'deleteRef', ref: 'refs/heads/main' } }] }, { ...push(was, is), approved: { from: 'https://other.example' } },
-    { commands: [], says: [{ relation: 'domain_guest_limits', value: { domain: '/', limits: null } }] },
+    { commands: [], says: [{ relation: 'settings', value: { topic: '/', limits: { guests: null } } }] },
   ]) await expect(show(draft, git.object), JSON.stringify(draft)).rejects.toThrow(NotShown)
 })
 

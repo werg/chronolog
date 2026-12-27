@@ -9,7 +9,7 @@ import type { CommitteeKind } from './sequence-member.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
-import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
+import type { ComputeRunner, DomainFoldEngine, GuestLimits, JetRegistry } from '@chronolog/kernel'
 import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { NegentropyMessage } from '@chronolog/kernel/negentropy'
 import type { KeptEntry } from './entry-log.js'
@@ -85,25 +85,39 @@ export interface TopicSettings {
   /** `public`, or sealed under a key group's epochs (ML-KEM-768 lockboxes). */
   readonly readers?: DomainPrivacy['content']
   readonly authorTime?: DomainPrivacy['authorTime']
-  /** `fuel`: most fuel one fact may spend folding (`ctx.meter` units); absent: `DEFAULT_FACT_FUEL`. */
-  readonly limits?: { readonly fuel?: number }
+  readonly limits?: TopicLimits
   /**
-   * The registry names that may be used below (rotated by `domain_uses`): a replica loads only these
-   * programs, and a finality binding or a topic binding's interpreter names only these.
+   * The registry names that may be used below: a replica loads only these programs, and a finality binding or a topic binding's
+   * interpreter names only these. A topic below can allow fewer, and never others.
    */
   readonly allows?: readonly string[]
+  /**
+   * How far behind their own time the rules may be that a batch below goes by. If the rules stop, an order goes on for so long and then stops, so
+   * that nobody orders by rights from long ago. Absent: the window of the order itself (`SequencePolicy.windowMs`).
+   */
+  readonly rulesMs?: number
+}
+
+/** What one command, and whoever has not joined, may use. What it leaves out is that of the topic above, and a topic below can only have less. */
+export interface TopicLimits {
+  /** Most fuel one fact may spend folding (`ctx.meter` units); for the root by default `DEFAULT_FACT_FUEL`. */
+  readonly fuel?: number
+  /** How much guests may write in each domain (`spendGuest`); for the root by default `DEFAULT_GUEST_LIMITS`. */
+  readonly guests?: Partial<GuestLimits>
 }
 
 /** A log's settings by topic: `/` is the root, which says at least `order` and `allows`, and `authority` stands for the rules, which have an `order` and nothing else. */
 export type LogSettings = Readonly<Record<string, TopicSettings>>
 
-/** A domain as it follows from the settings (`domainsOf`): nobody writes it down. The rules rotate its finality and privacy later (`domain_finality`, `domain_privacy`). */
+/** A domain as it follows from the settings (`domainsOf`), those of the genesis or as the rules changed them (`settings`): nobody writes it down. */
 export interface DomainRecord {
   /** The name of the topic that begins it. */
   readonly domain: string
   readonly finality: VerifierBinding
   readonly privacy: DomainPrivacy
-  readonly factFuel?: number
+  readonly limits: TopicLimits
+  /** `TopicSettings.rulesMs`, where a topic at or above says it. */
+  readonly rulesMs?: number
   readonly uses: readonly string[]
 }
 

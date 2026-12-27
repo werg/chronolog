@@ -1,5 +1,5 @@
 /**
- * Layer 3: what guests may write in a domain (`domain_guest_limits`: in each window so many entries of a key, of a new key, of a signed-in account over all
+ * Layer 3: what guests may write in a domain (`limits.guests` of `settings`: in each window so many entries of a key, of a new key, of a signed-in account over all
  * its keys, and of all guests together), against two models that keep the whole history instead of rows.
  *
  * `spendGuest`, by which every replica counts the entries of a domain one after the other: random entries of keys and accounts, with times that mostly rise.
@@ -123,7 +123,7 @@ async function runScenario(transport: 'direct' | 'http', s: Scenario, steps: rea
   const opened = await handIn(api, logId, { domain: 'authority', ...createAuthorityEntry({ logId, author: owner, authorTimeMs: clock.ms,
     assertions: [
       { relation: 'grant', subject: s.who === 'anyone' ? '@anyone' : '@signed-in', role: 'writer', target: 'topic:book' },
-      { relation: 'domain_guest_limits', domain: '/', limits },
+      { relation: 'settings', topic: '/', limits: { guests: limits } },
     ] }) })
   expect(opened.ok, JSON.stringify(opened)).toBe(true)
 

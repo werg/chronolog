@@ -23,7 +23,7 @@ const cleanups: (() => unknown)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close() })
 
 /** What two builds have to agree on, as recorded for one number. */
-const RECORDED = { protocol: 5, digest: '81348b351696a803096615f1b70b13d817418f3012f10ee864491ea1bf3da635' }
+const RECORDED = { protocol: 6, digest: 'c255562821aad0d3d7e0e9b6918483354ab3f5cdaf13488bcda2a8ac10c54cd0' }
 
 it('has another number once anything two builds must agree on is another', () => {
   const seed = new Uint8Array(32).fill(7)
@@ -36,6 +36,7 @@ it('has another number once anything two builds must agree on is another', () =>
     file('packages/state-tree/vectors/tree-v1.json'),
     file('packages/peer-session/vectors/statements-v1.json'),
     file('test/fixtures/sequence/headers.json'),
+    file('test/fixtures/sequence/rules-age.json'),
     // A signature has random bytes in it, so what counts is all but them
     encodeEntry({ ...entry, seal: { ...entry.seal, signatures: entry.seal.signatures.map(s => new Uint8Array(s.length)) } }),
     encodeCanonicalCbor([SEQUENCE_PROGRAM.ref, ANCHOR_QUORUM_PROGRAM.ref]),
@@ -48,11 +49,11 @@ it('has another number once anything two builds must agree on is another', () =>
 it('a service refuses every request that names another number or none, before it reads anything of it', async () => {
   const call = vi.fn(async () => ({}))
   const handler = createLogServiceHandler({ call })
-  for (const query of ['', '?protocol=4', '?protocol=6', '?protocol=x', '?protocol=5.0']) {
+  for (const query of ['', '?protocol=5', '?protocol=7', '?protocol=x', '?protocol=6.0']) {
     for (const init of [{ method: 'GET' }, { method: 'POST', body: 'not even a request' }]) {
       const answer = (await handler(new Request(`http://service.test/log/boot${query}`, init)))!
       expect([query, answer.status]).toEqual([query, 409])
-      expect((decodeLogValue(new Uint8Array(await answer.arrayBuffer())) as { error: string }).error).toMatch(/^PROTOCOL_MISMATCH: this build speaks protocol 5/u)
+      expect((decodeLogValue(new Uint8Array(await answer.arrayBuffer())) as { error: string }).error).toMatch(/^PROTOCOL_MISMATCH: this build speaks protocol 6/u)
     }
   }
   expect(call).not.toHaveBeenCalled()
@@ -140,10 +141,10 @@ it('a tab and the owner it talks to say so when they come from different builds,
   cleanups.push(() => app.close(), serveLogApplication(app, answered.port1))
   // The owner also tells what changes in the log meanwhile
   const reply = new Promise(resolve => { answered.port2.onmessage = event => { if ((event.data as { id?: number }).id === 1) resolve(event.data) } })
-  answered.port2.postMessage({ protocol: 'chronolog/log-owner/4', id: 1, method: 'snapshot', args: [] })
+  answered.port2.postMessage({ protocol: 'chronolog/log-owner/5', id: 1, method: 'snapshot', args: [] })
   expect(await reply).toMatchObject({ protocol: LOG_OWNER_PROTOCOL, id: 1, ok: false, code: 'PROTOCOL_MISMATCH' })
   const asked = new MessageChannel()
   cleanups.push(() => { asked.port1.close(); asked.port2.close() })
-  asked.port1.onmessage = event => { asked.port1.postMessage({ ...(event.data as object), protocol: 'chronolog/log-owner/6', ok: true }) }
+  asked.port1.onmessage = event => { asked.port1.postMessage({ ...(event.data as object), protocol: 'chronolog/log-owner/7', ok: true }) }
   await expect(connectLogApplication(asked.port2)).rejects.toMatchObject({ code: 'PROTOCOL_MISMATCH' })
 })

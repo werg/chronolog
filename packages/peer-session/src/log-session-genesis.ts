@@ -135,7 +135,7 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     signers: genesis.signers,
     trustedIssuers: genesis.trustedIssuers,
     maxAttestationSkewMs: genesis.maxAttestationSkewMs,
-    domains: domainsOf(genesis).all,
+    settings: genesis.settings,
   })
   return own
 }
@@ -165,7 +165,7 @@ export function genesisRegistersOf(genesis: DomainLogGenesis): AuthorityRegister
 }
 
 /**
- * The finality policy in force for `domain` at `position`, from the `domain_finality` register (the
+ * The finality policy in force for `domain` at `position`, from the rules' register (the
  * genesis seeds it): null for `'none'` (nothing is ever final) or a domain the registers do not know.
  */
 export function finalityOf(registers: Pick<AuthorityRegisters, 'domainFinality'>, domain: string, position = Number.MAX_SAFE_INTEGER): ResolvedSettlement | null {

@@ -338,7 +338,7 @@ describe('the interpreter a binding runs under', () => {
     await post(a.session, 'one')
     expect((await a.session.submitAuthority([
       { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: other, profile: REDUCER_SANDBOX_PROFILE },
-      { relation: 'domain_uses', domain: '/', uses: [...STANDARD_USES, 'other-js'].sort() },
+      { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'other-js'].sort() },
     ])).ok).toBe(true)
     // The same module under another interpreter is another program: its writes are refused here
     expect(await a.session.rebindTopic({ topic: 'board', module: v1, interpreter: 'other-js' })).toMatchObject({ ok: true, submitted: true })

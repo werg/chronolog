@@ -212,7 +212,7 @@ describe('a crash-quorum domain in a log session', () => {
     // The log was founded with the Raft verifier alone: it names the other as the domain turns to it
     await nameOrderers(sessions[0]!, { '/': finalityBinding(next) }, clock.t, [
       { relation: 'registry_entry', name: 'bft-qc', ...SEQUENCE_REGISTRY.get('bft-qc')! },
-      { relation: 'domain_uses', domain: '/', uses: [...STANDARD_USES, 'bft-qc', 'crash-quorum'].sort() },
+      { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'bft-qc', 'crash-quorum'].sort() },
     ])
     for (let i = 0; i < 3; i++) { await mesh.exchange(); await mesh.settle() }
     await write(sessions[1]!, '/', 'four')
@@ -740,7 +740,7 @@ describe('a private domain one member orders, beside a public committee', () => 
     expect(blind.finality('secret').sequence!.waiting).toEqual({ kind: 'key' })
     // Not even the empty batch that would take the chain past a change of the rules
     clock.t += 10
-    expect(await owner!.submitAuthority([{ relation: 'domain_finality', domain: 'secret', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(ids[1]!).publicKeyHex, { ...TIMING, windowMs: TIMING.windowMs + 1 })) }])).toMatchObject({ ok: true })
+    expect(await owner!.submitAuthority([{ relation: 'settings', topic: 'secret', order: finalityBinding(sequencerPolicy(orderingKeyOf(ids[1]!).publicKeyHex, { ...TIMING, windowMs: TIMING.windowMs + 1 })) }])).toMatchObject({ ok: true })
     clock.t += SLACK + 10
     await owner!.publishVotes()
     await reconcilePeerSessions(owner!, blind)

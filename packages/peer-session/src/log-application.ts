@@ -3360,7 +3360,7 @@ export class LogApplicationSession {
   }
 
   /**
-   * Grant `role` on `target` (the page by default; `domain:`, `keys:`, `branch:`, `topic:`) to
+   * Grant `role` on `target` (the page by default; `keys:`, `branch:`, `topic:`) to
    * `subject`: a key (`pid:<id>`, or the key or its id in hex), `acct:<id>`, a group (`grp:`), the keyrings
    * of a scope (`keyring:<scope>`, `enrollKeyring`), `@anyone`, `@signed-in` or an attested
    * organization group (`org:<kind>:<id>`). Needs `admit` on the target
@@ -3772,7 +3772,7 @@ export class LogApplicationSession {
   }
 
   /**
-   * How much guests may write in the domain of `name` (`domain_guest_limits`), defaults filled in. Each domain counts its own guests, and every device counts alike
+   * How much guests may write in the domain of `name` (`TopicLimits.guests`), defaults filled in. Each domain counts its own guests, and every device counts alike
    * (`spendGuest`). Who writes as a guest is a grant: `write` to `@signed-in` or `@anyone`, on the page
    * or a `topic:` (`grant`); a device that holds no write of its own then writes as a guest.
    */
@@ -3781,9 +3781,9 @@ export class LogApplicationSession {
     return registers === undefined ? DEFAULT_GUEST_LIMITS : guestLimitsOf(registers, this.session.domainOf(name))
   }
 
-  /** Set the limits for guests in the domain of `name` (needs `govern`); `null` restores the defaults. */
+  /** Set the limits for guests in the domain of `name` (needs `govern`), at most what the topic above it gives; `null`: those of the topic above, for the root the defaults. */
   async setGuestLimits(limits: Partial<GuestLimits> | null, name = ROOT_TOPIC): Promise<void> {
-    await this.#authority([{ relation: 'domain_guest_limits', domain: this.session.domainOf(name), limits }])
+    await this.#authority([{ relation: 'settings', topic: this.session.domainOf(name), limits: { guests: limits } }])
   }
 
   /**

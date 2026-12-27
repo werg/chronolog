@@ -27,7 +27,7 @@ export const awaitsBatch = (waiting: SequenceWait | null): boolean => waiting?.k
 export const batchPlace = (domain: string, { step, height }: Pick<SequenceBatch, 'step' | 'height'>): string => `${stepPlace(domain, step)}${height}`
 export const stepPlace = (domain: string, step: StepName): string => `${domain}\0${step.hash}\0`
 
-export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName }
+export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName; readonly rulesMs?: number }
 
 /** One stretch of a domain's history on one lane, in the authority domain's positions. */
 export interface LaneSegment {
@@ -68,6 +68,8 @@ export interface LaneRecord extends DomainDecisions {
   readonly conflicts: readonly SequenceConflict[]
   /** The policy that certifies the next height; null while the domain is in authored order. */
   readonly policy: SequencePolicy | null
+  /** How far behind its own time that batch's rules can be (`TopicSettings.rulesMs`). */
+  readonly rulesMs: number
   /** The position of that policy's binding (what its committee's votes name). */
   readonly epoch: number | null
   /** The log's last step at that position (`SequenceBinding.step`). */
@@ -149,7 +151,7 @@ export class SessionLanes {
   #certifying(segment: LaneSegment, resolve: ResolveRegistry): readonly SequenceBinding[] {
     return segment.bindings.flatMap(b => {
       const { verifier, policy } = b.verifier
-      return isSequencePolicy(policy) ? [{ from: b.from, policy, program: this.#programFor(verifier, policy, resolve(verifier, b.from)), step: b.step }] : []
+      return isSequencePolicy(policy) ? [{ from: b.from, policy, ...(b.rulesMs === undefined ? {} : { rulesMs: b.rulesMs }), program: this.#programFor(verifier, policy, resolve(verifier, b.from)), step: b.step }] : []
     })
   }
 
@@ -224,7 +226,7 @@ export class SessionLanes {
     }
     const record: LaneRecord = {
       decisions, finalThroughMs: through, waitingOn, order, cuts, times, floors, chain: this.runtime.position(domain).chain,
-      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, epoch: last?.active?.from ?? null, step: last?.active?.step ?? NO_STEP, begun: last?.begun ?? true,
+      waiting: last?.waiting ?? null, conflicts: last?.conflicts ?? [], policy: last?.active?.policy ?? null, rulesMs: last?.active?.rulesMs ?? last?.active?.policy.windowMs ?? 0, epoch: last?.active?.from ?? null, step: last?.active?.step ?? NO_STEP, begun: last?.begun ?? true,
     }
     this.#records.set(domain, record)
     return record

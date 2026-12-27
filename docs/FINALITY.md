@@ -577,7 +577,7 @@ log that doesn't want that names its admins, or its admins and the notary.
 ### Guest limits
 
 Where a log takes guest writes (a grant of `write` on topics to `@anyone` or `@signed-in`), each **domain** counts its own guests and has its own
-limits (`domain_guest_limits`, `setGuestLimits(limits, domain)`): in a window of `windowMs`, so many entries of a key (`perKey`), of a signed-in
+limits (`limits.guests` of its topic, `setGuestLimits(limits, name)`; at most what the topic above it gives): in a window of `windowMs`, so many entries of a key (`perKey`), of a signed-in
 account over all its keys (`perAccount`) and of all guests together (`perDomain`), and how large an entry may be (`maxEntryBytes`, over its parts).
 Nothing is counted over several domains, so none waits for another. A log with two open domains takes as much as both allow.
 
@@ -689,8 +689,8 @@ or else at its next sync. Until there is one, a new device waits and says so (`H
 
 Each domain's record binds a verifier and its policy (`DomainRecord.finality`, a `VerifierBinding`;
 so far only the anchor quorum: `{ verifier: 'anchor-quorum', policy }`). The genesis has them in its
-`settings`, as the `order` of the topic a domain begins at and of `authority`, and an admin rotates one with a
-`domain_finality` authority fact, which `seal` with action `finality` can freeze
+`settings`, as the `order` of the topic a domain begins at and of `authority`, and whoever governs changes one with a
+`settings` fact, which `seal` with action `settings.order` can freeze
 ([sovereign domains](SOVEREIGN_DOMAINS.md)). `createLog`'s `finality` option is the policy of the
 root and of the authority. A topic in `settings` with an `order` has that one, and a domain without one has that of the nearest name above it:
 

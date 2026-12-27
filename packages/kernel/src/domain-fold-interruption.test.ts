@@ -276,11 +276,12 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     }
     // Fact 1 has a whole fact's fuel, which leaves fact 2 its own: 605 + 605, then its third part
     // (budget 1000) would pass 2200 and the fact is refused whole
-    const req = batch([
+    const authority: AuthorityOracle = { ...oracle, fuelBudget: () => ({ mode: 'metered', max: 1000 }) }
+    const req = [
       fact(1, [{ topic: 'a', command: 'inc:900' }]),
       fact(2, [{ topic: 'b', command: 'inc:600' }, { topic: 'c', command: 'inc:600' }, { topic: 'b', command: 'inc:1' }]),
       fact(3, [{ topic: 'a', command: 'inc:900' }, { topic: 'c', command: 'inc:1' }]),
-    ])
+    ].map(entry => ({ entry, authority, authorityPosition: 0 }))
     const par = make(true), ser = make(false)
     const parRes = await par.fold(req)
     const serRes = await ser.fold(req)

@@ -540,7 +540,7 @@ describe('finality with no service', () => {
     expect(a.factStatus('/', before)).toBe('final')
     // The owner rotates notes to a notary; the rotation starts a segment after its author time
     clock.t += 10
-    await a.submitAuthority([{ relation: 'domain_finality', domain: '/', verifier: anchorBinding(notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 })) }])
+    await a.submitAuthority([{ relation: 'settings', topic: '/', order: anchorBinding(notaryPolicy(notary.publicKeyHex, { quietMs: SLACK, intervalMs: 0 })) }])
     clock.t += 10
     const after = await write(a, 'after')
     await gossip(a, n)
@@ -587,14 +587,13 @@ describe('finality verifiers named through the registry', () => {
     expect(await a.submitAuthority([
       { relation: 'registry_entry', registry: 'finality', name: 'aq-2', ref, profile: ANCHOR_QUORUM_PROFILE, body: variant },
       { relation: 'registry_entry', registry: 'finality', name: 'aq-absent', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
-      // A domain binds only a verifier it lists
-      { relation: 'domain_uses', domain: '/', uses: [...STANDARD_USES, 'aq-2'].sort() },
-      { relation: 'domain_uses', domain: 'secret', uses: [...STANDARD_USES, 'aq-absent'].sort() },
+      // A domain binds only a verifier it lists, and lists none that the root doesn't
+      { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'aq-2', 'aq-absent'].sort() },
     ])).toMatchObject({ ok: true })
     clock.t += 10
     expect(await a.submitAuthority([
-      { relation: 'domain_finality', domain: '/', verifier: { verifier: 'aq-2', policy: POLICY } },
-      { relation: 'domain_finality', domain: 'secret', verifier: { verifier: 'aq-absent', policy: POLICY } },
+      { relation: 'settings', topic: '/', order: { verifier: 'aq-2', policy: POLICY } },
+      { relation: 'settings', topic: 'secret', order: { verifier: 'aq-absent', policy: POLICY } },
     ])).toMatchObject({ ok: true })
     clock.t += 10
     // Rotating aq-2 later leaves the binding on the build it resolved to where it started
@@ -635,8 +634,7 @@ describe('finality program bodies from peers', () => {
     expect(await o.submitAuthority([
       { relation: 'registry_entry', registry: 'finality', name: 'aq-peer', ref, profile: ANCHOR_QUORUM_PROFILE },
       { relation: 'registry_entry', registry: 'finality', name: 'aq-none', ref: absent, profile: ANCHOR_QUORUM_PROFILE },
-      { relation: 'domain_uses', domain: '/', uses: [...STANDARD_USES, 'aq-peer'].sort() },
-      { relation: 'domain_uses', domain: 'secret', uses: [...STANDARD_USES, 'aq-none'].sort() },
+      { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'aq-peer', 'aq-none'].sort() },
     ])).toMatchObject({ ok: true })
     // The peer holds the body in its own store and knows the registry, but not the bindings (it never runs the build itself)
     const peerModules = modules()
@@ -646,8 +644,8 @@ describe('finality program bodies from peers', () => {
     await give(peer, 'authority', (await given(o, 'authority', authority)))
     clock.t += 10
     expect(await o.submitAuthority([
-      { relation: 'domain_finality', domain: '/', verifier: { verifier: 'aq-peer', policy: POLICY } },
-      { relation: 'domain_finality', domain: 'secret', verifier: { verifier: 'aq-none', policy: POLICY } },
+      { relation: 'settings', topic: '/', order: { verifier: 'aq-peer', policy: POLICY } },
+      { relation: 'settings', topic: 'secret', order: { verifier: 'aq-none', policy: POLICY } },
     ])).toMatchObject({ ok: true })
     clock.t += 10
     const w = await write(o, 'x')

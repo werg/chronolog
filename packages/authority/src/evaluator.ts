@@ -21,7 +21,6 @@ import {
   UNNAMED,
   accountSubject,
   directGrant,
-  domainTarget,
   fromOf,
   isOwnCohort,
   isSomebody,
@@ -31,6 +30,7 @@ import {
   subjectKind,
   targetKind,
   targetName,
+  topicTarget,
   targetParent,
 } from './model.js'
 
@@ -244,7 +244,7 @@ export function can(state: AuthorityState, principal: string, cap: string, targe
  * which topic an entry is for: the fold, which can, asks for that topic.
  */
 export function holdsWithin(state: AuthorityState, principal: string, cap: string, at: number, domain?: string): boolean {
-  return can(state, principal, cap, domain === undefined ? PAGE : domainTarget(domain), at) ||
+  return can(state, principal, cap, domain === undefined ? PAGE : topicTarget(domain), at) ||
     subjectsOf(state, principal, at).some(s => state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s).some(([c, target, until]) =>
       c === cap && at <= until && (domain === undefined || domainOf(state, target) === domain) && can(state, principal, cap, target, at)))
 }
@@ -277,7 +277,7 @@ function lentUntil(state: AuthorityState, who: string, caps: readonly string[], 
   const theirs = caps.reduce((until, cap) => Math.min(until, best(accountSubject(person), cap)), NEVER)
   if (targetKind(target) === 'keys') {
     const domains = state.domainsOf(targetName(target))
-    if (domains.length > 0) return caps.join() !== 'read' ? NOT_HELD : domains.reduce((until, d) => Math.min(until, lentUntil(state, who, caps, domainTarget(d))), theirs)
+    if (domains.length > 0) return caps.join() !== 'read' ? NOT_HELD : domains.reduce((until, d) => Math.min(until, lentUntil(state, who, caps, topicTarget(d))), theirs)
   }
   return caps.reduce((until, cap) => Math.min(until, best(who, cap)), theirs)
 }
@@ -296,7 +296,7 @@ export function rightUntil(state: AuthorityState, principal: string, cap: string
 /** Until when `principal` holds `cap` on `domain` or on something in it, or `NOT_HELD`: `holdsWithin` says yes exactly until then. */
 export function withinUntil(state: AuthorityState, principal: string, cap: string, domain: string): number {
   const there = cohortsOf(state, principal).flatMap(([s]) => [...state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s)].flatMap(([c, target]) => (c === cap && domainOf(state, target) === domain ? [target] : [])))
-  return latest([...new Set([domainTarget(domain), ...there])].map(target => rightUntil(state, principal, cap, target)))
+  return latest([...new Set([topicTarget(domain), ...there])].map(target => rightUntil(state, principal, cap, target)))
 }
 
 function explainPath(state: AuthorityState, principal: string, cap: string, target: string, at: number): { readonly subject: string; readonly target: string } | null {
@@ -419,7 +419,7 @@ export interface Holders {
 /**
  * Who holds `cap` on `target` at `at`, expanded to device keys and paged by `after` / `limit`. Not
  * for per-write checks: it serves quorum approvers, the UI and finality committees
- * (`holders('anchor', domain:d, cut)`), whose subjects are bounded (`anchor` never goes to an
+ * (`holders('anchor', topic:d, cut)`), whose subjects are bounded (`anchor` never goes to an
  * unbounded subject).
  */
 export function holders(state: AuthorityState, cap: string, target: string, at: number, page: { readonly after?: string; readonly limit?: number } = {}): Holders {
@@ -437,7 +437,7 @@ export function holders(state: AuthorityState, cap: string, target: string, at: 
   const circle = circleAt(target)
   if (circle !== null) for (const d of state.circleOf(circle) ?? []) candidates.add(d)
   // Whoever works for somebody has a key by its domains (`lentUntil`)
-  else for (const [t] of [...ancestry(state, target), ...(targetKind(target) === 'keys' ? state.domainsOf(targetName(target)).map(d => [domainTarget(d)] as const) : [])]) {
+  else for (const [t] of [...ancestry(state, target), ...(targetKind(target) === 'keys' ? state.domainsOf(targetName(target)).map(d => [topicTarget(d)] as const) : [])]) {
     for (const [s, until] of state.holdersOf(cap, t)) if (at <= until) expand(s, 0)
   }
   const principals = [...candidates].filter(d => can(state, d, cap, target, at)).sort()
@@ -463,7 +463,6 @@ export type GrantVerdict =
 /** The domain whose privacy decides a target's content, when it has one. */
 export function domainOf(state: AuthorityFacts, target: string): string | undefined {
   const kind = targetKind(target)
-  if (kind === 'domain') return targetName(target)
   if (kind === 'topic') return state.domainOf(targetName(target))
   return undefined
 }

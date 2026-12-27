@@ -183,7 +183,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     const p = await shared('admin', withService), { A, B } = p
     p.signing.service = false
     const next = createLogIdentity(), binding = { verifier: 'anchor-quorum', policy: withService(next.publicKeyHex) } as const
-    for (const domain of [AUTHORITY_DOMAIN, '/']) expect(await A.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: binding }])).toMatchObject({ ok: true })
+    for (const domain of [AUTHORITY_DOMAIN, '/']) expect(await A.session.submitAuthority([{ relation: 'settings', topic: domain, order: binding }])).toMatchObject({ ok: true })
     p.clock.t += 5
     const both = await p.write(A)
     await p.settle(A, B)

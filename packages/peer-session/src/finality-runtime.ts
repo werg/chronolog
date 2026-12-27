@@ -2,7 +2,7 @@
  * The finality verifier runtime (docs/SOVEREIGN_DOMAINS.md §3, §7, §9).
  *
  * A domain's finality is decided by the verifier program its binding names, per binding segment
- * (a `domain_finality` rotation starts a new segment once the authority domain is final behind
+ * (a change of its order starts a new segment once the authority domain is final behind
  * it). The runtime keeps, per domain and segment, the verifier's state (CAS-rooted: its root is
  * the content address of its canonical bytes) and the decision record: the cut, the decided ids,
  * the binding's ref and the state root. Every finality answer (`factStatus`, `whenFinal`,

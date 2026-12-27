@@ -92,7 +92,7 @@ async function log(byRoles = false) {
     return await app.session.publishCheckpoint(bundle, { roots: [ref.hash], refs: [ref] }) !== null
   }
   const finality = async (domain: Domain, quietMs: number) =>
-    expect(await own.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: { verifier: 'anchor-quorum', policy: rule(quietMs) } }])).toMatchObject({ ok: true })
+    expect(await own.session.submitAuthority([{ relation: 'settings', topic: domain, order: { verifier: 'anchor-quorum', policy: rule(quietMs) } }])).toMatchObject({ ok: true })
   const step = (ms = 500) => { clock.ms += ms }
   const anchor = async () => {
     if (!byRoles) return void await host.vote()

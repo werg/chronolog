@@ -47,9 +47,8 @@ import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, groupAdmits, MAX_JOIN_R
 import { writeStatement } from './authority-relations.js'
 import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction, QuorumConfig } from './datalog-authority.js'
 import { programRef } from './program-bodies.js'
-import { STANDARD_USES } from './program-registry.js'
 import { AUTHORITY_DOMAIN } from './authority-values.js'
-import { anchorBinding, DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { anchorBinding } from './domain-records.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
@@ -414,16 +413,15 @@ describe('authority as signed facts', () => {
   })
 
   it('has each topic in the domain of the nearest name above it that begins one, else in the root', () => {
-    const record = (domain: string) => ({ domain, finality: anchorBinding(), privacy: DEFAULT_DOMAIN_PRIVACY, uses: STANDARD_USES })
-    const s = setup({ domains: [AUTHORITY_DOMAIN, '/', 'b', 'b/c'].map(record) })
+    const order = anchorBinding(), s = setup({ settings: { [AUTHORITY_DOMAIN]: { order }, '/': { order }, b: { order }, 'b/c': { order } } })
     const writer = createLogIdentity()
     expect(s.submit(s.owner, admitAs(writer.id, 'writer')).ok).toBe(true)
     const may = () => ['misc', 'bee', 'b', 'b/x', 'b/c', 'b/c/x'].filter(topic => s.can(writer, 'write', `topic:${topic}`))
     expect(may()).toEqual(['misc', 'bee', 'b', 'b/x', 'b/c', 'b/c/x'])
     // A cut holds the page's grant back from what is in that domain, and from nothing else
-    expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'domain:b', inherit: false }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'topic:b', inherit: false }]).ok).toBe(true)
     expect(may()).toEqual(['misc', 'bee', 'b/c', 'b/c/x'])
-    expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'domain:/', inherit: false }]).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'topic:/', inherit: false }]).ok).toBe(true)
     expect(may()).toEqual(['b/c', 'b/c/x'])
   })
 
@@ -1926,7 +1924,7 @@ describe('grants, cuts and seals', () => {
     const s = setup()
     expect(s.submit(s.owner, [grant(SIGNED_IN, 'admin')])).toMatchObject({ ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED' })
     expect(s.submit(s.owner, [grant(ANYONE, 'owner')])).toMatchObject({ ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED' })
-    expect(s.submit(s.owner, [grant('org:github-org:acme', 'admin', 'domain:social')])).toMatchObject({ ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED' })
+    expect(s.submit(s.owner, [grant('org:github-org:acme', 'admin', 'topic:social')])).toMatchObject({ ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED' })
     expect(s.submit(s.owner, [grant(account('acct:ally'), 'admin'), grant('grp:finality', 'admin')]).ok).toBe(true)
     // A role without anchor goes to anyone
     expect(s.submit(s.owner, [grant(ANYONE, 'courier')]).ok).toBe(true)
@@ -1937,14 +1935,14 @@ describe('grants, cuts and seals', () => {
     const reader = createLogIdentity()
     expect(s.submit(s.owner, [
       ...admitAs(reader.publicKeyHex, 'reader'),
-      { relation: 'target_policy', target: 'domain:social', inherit: false },
+      { relation: 'target_policy', target: 'topic:social', inherit: false },
       { relation: 'target_policy', target: KEYS, inherit: false },
     ]).ok).toBe(true)
-    expect(s.submit(s.owner, [grant(account('acct:ally'), 'reader', 'domain:social')])).toMatchObject({ ok: false, code: 'AUTHORITY_READ_NOT_PRIVATE' })
+    expect(s.submit(s.owner, [grant(account('acct:ally'), 'reader', 'topic:social')])).toMatchObject({ ok: false, code: 'AUTHORITY_READ_NOT_PRIVATE' })
     // In a public domain the cut limits everything but read: the page's readers still read there
-    expect([s.can(reader, 'read', 'domain:social'), s.can(reader, 'read', KEYS)]).toEqual([true, false])
+    expect([s.can(reader, 'read', 'topic:social'), s.can(reader, 'read', KEYS)]).toEqual([true, false])
     // A role with more than read is what a public cut is for; below a key group's cut, read is limited
-    expect(s.submit(s.owner, [grant(account('acct:ally'), 'writer', 'domain:social')]).ok).toBe(true)
+    expect(s.submit(s.owner, [grant(account('acct:ally'), 'writer', 'topic:social')]).ok).toBe(true)
     expect(s.submit(s.owner, [grant(account('acct:ally'), 'reader', KEYS)]).ok).toBe(true)
   })
 

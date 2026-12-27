@@ -451,11 +451,15 @@ export function encodeSequenceState(chain: SequenceChain): Uint8Array {
   return writeChain(new ByteWriter().u8(1), chain).done()
 }
 
-export function encodeSequenceContext(logId: string, domain: string, policy: SequencePolicy, step: StepName, epoch: number, start: SequenceChain): Uint8Array {
+/** Whether a batch that names entries goes by rules from too long ago: whoever orders can't go by old rights for as long as they like. */
+export const rulesTooOld = ({ atMs, authorityMs }: Pick<SequenceBatch, 'atMs' | 'authorityMs'>, rulesMs: number): boolean => authorityMs < atMs - rulesMs
+
+/** `rulesMs`: how far behind its own time a batch's rules can be (`TopicSettings.rulesMs`). */
+export function encodeSequenceContext(logId: string, domain: string, policy: SequencePolicy, step: StepName, epoch: number, start: SequenceChain, rulesMs = policy.windowMs): Uint8Array {
   const members = sequenceMembers(policy)
   const form = new ByteWriter().u8(KIND_BYTE[policy.kind]).u8(policy.stateBefore === undefined ? 0 : 1)
   if (policy.stateBefore !== undefined) form.raw(encodeStateFormat(policy.stateBefore))
-  const w = writeChain(form.id(sequenceId(logId, domain)).u32(step.number).id(step.hash).time(epoch).time(policy.windowMs), start).u32(members.length)
+  const w = writeChain(form.id(sequenceId(logId, domain)).u32(step.number).id(step.hash).time(epoch).time(policy.windowMs).time(rulesMs), start).u32(members.length)
   for (const m of members) w.raw(hexToBytes(m.key)).u64(m.weight)
   return w.done()
 }

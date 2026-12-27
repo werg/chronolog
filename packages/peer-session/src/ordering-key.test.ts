@@ -75,7 +75,7 @@ describe('a key that orders a domain', () => {
       [{ relation: 'admit', principalHex: orders.id }],
       [{ relation: 'grant', subject: pid(orders), role: 'reader', target: PAGE }],
       [{ relation: 'group_member', group: 'grp:team', member: pid(orders) }],
-      [{ relation: 'domain_finality', domain: AUTHORITY_DOMAIN, verifier: anchorBinding(notaryPolicy(orders.publicKeyHex, TIMES)) }],
+      [{ relation: 'settings', topic: AUTHORITY_DOMAIN, order: anchorBinding(notaryPolicy(orders.publicKeyHex, TIMES)) }],
     ]
     for (const use of uses) expect(fact(use)).toBe('ORDERING_KEY_IN_USE')
     expect(names(next.publicKeyHex)).toBeNull()

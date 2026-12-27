@@ -5,7 +5,6 @@
 import { bytesToHex, compareBytes, hexToBytes, isPrincipalId, utf8 } from '@chronolog/canonical'
 import { decodeGenesis, encodeGenesis, genesisId, GENESIS_PARTS, GenesisError, showGenesisPart, type GenesisParts, type ShownPart } from '@chronolog/kernel'
 import { startHash, type GenesisSigners } from './authority-signers.js'
-import { domainsOf } from './domain-records.js'
 import type { DomainLogGenesis, ForkOriginMetadata, TopicSettings } from './log-session-types.js'
 
 const HEX = /^(?:[0-9a-f]{2}){32,}$/u, REF = 'cas:sha256-'
@@ -41,7 +40,7 @@ const starts = new WeakMap<GenesisSigners, { readonly creator: string; readonly 
 function startOf({ creator, signers, settings }: Omit<DomainLogGenesis, 'logId'>): string {
   const known = starts.get(signers)
   if (known !== undefined && known.creator === creator && known.settings === settings) return known.hash
-  const hash = startHash({ creator, signers, domains: domainsOf({ settings }).all })
+  const hash = startHash({ creator, signers, settings })
   starts.set(signers, { creator, settings, hash })
   return hash
 }

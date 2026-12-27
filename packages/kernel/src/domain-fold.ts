@@ -198,6 +198,11 @@ const timeOf = (row: FoldRow): number => row.entry.head.at ?? 0
 const clockOf = (row: FoldRow): number => row.atMs ?? timeOf(row)
 /** The time up to which the authority counts for it. */
 const placeOf = (row: FoldRow): number => row.placeMs ?? timeOf(row)
+type FuelBudget = ReturnType<AuthorityOracle['fuelBudget']>
+/** Most fuel one command may spend: what the rules give a fact, or the schedule's own bound where they give none. */
+const partFuel = (budget: FuelBudget, schedule: CostSchedule): number => (budget.mode === 'metered' ? budget.max : schedule.perPartMaxFuel)
+/** Most fuel all commands of a fact may spend together. */
+const factFuel = (budget: FuelBudget, schedule: CostSchedule): number => Math.max(schedule.perFactMaxFuel, partFuel(budget, schedule))
 
 const NOTHING: ReadonlySet<string> = new Set()
 
@@ -1798,7 +1803,7 @@ export class DomainFoldEngine {
     if (since !== undefined && placeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${batch.topic}`
     // Who may do what is the program's to say, so nobody can freeze through the page what somebody has in it
     const budget = row.authority.fuelBudget(authorHex, batch.topic, row.authorityPosition)
-    return batch.bound.fuel > Math.min(budget.mode === 'unmetered' ? Infinity : budget.max, this.#costSchedule.perPartMaxFuel) ? 'FACT_FUEL_EXCEEDED' : null
+    return batch.bound.fuel > partFuel(budget, this.#costSchedule) ? 'FACT_FUEL_EXCEEDED' : null
   }
 
   /** Load what `job` is judged by, and look at it again. */
@@ -2417,13 +2422,10 @@ export class DomainFoldEngine {
 
           // Resolve fuel budget from Datalog authority (§6.5)
           const resolvedBudget = row.authority.fuelBudget(authorHex, topic, row.authorityPosition)
-          let rawBudget =
-            resolvedBudget.mode === 'unmetered'
-              ? this.#costSchedule.perPartMaxFuel
-              : Math.min(resolvedBudget.max, this.#costSchedule.perPartMaxFuel)
+          let rawBudget = partFuel(resolvedBudget, this.#costSchedule)
           if (fuel !== undefined) rawBudget = Math.min(rawBudget, fuel)
 
-          if (fuelUsed + rawBudget > this.#costSchedule.perFactMaxFuel) {
+          if (fuelUsed + rawBudget > factFuel(resolvedBudget, this.#costSchedule)) {
             stagedOutcomes.push({
               factId,
               index,
@@ -2774,7 +2776,7 @@ export class DomainFoldEngine {
           for (const { name } of uses) note(programKey(templateOf(name) ?? name))
           if (factFailed) skipped(index, topic)
           else {
-            const refused = taken !== null ? `UNAUTHORIZED_IMPORT:${topic}` : this.#refusedBatch(row, batch) ?? (fuelUsed + fuel > this.#costSchedule.perFactMaxFuel ? 'FACT_FUEL_EXCEEDED' : null)
+            const refused = taken !== null ? `UNAUTHORIZED_IMPORT:${topic}` : this.#refusedBatch(row, batch) ?? (fuelUsed + fuel > factFuel(row.authority.fuelBudget(authorHex, topic, row.authorityPosition), this.#costSchedule) ? 'FACT_FUEL_EXCEEDED' : null)
             let done: BatchCommandDone | undefined
             if (refused === null) {
               const trees = new Map<string, TopicTree>(), states = new Map<string, TreeState | null>()

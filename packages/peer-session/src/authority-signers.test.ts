@@ -11,7 +11,7 @@ import { authorityGenesisOf, genesisRegistersOf } from './log-session-genesis.js
 import type { CreateDomainLogOptions } from './log-session-types.js'
 import { createLog, createLogIdentity, LogService, type LogPrincipalIdentity } from './log-session.js'
 import { sequencerPolicy } from './settled-sequence.js'
-import { finalityBinding } from './domain-records.js'
+import { finalityBinding, whoOrders } from './domain-records.js'
 import { handIn } from './entries.fixture.js'
 
 const DAY = 24 * 60 * 60 * 1000
@@ -205,7 +205,7 @@ describe('who signs for a log', () => {
 
   it('goes over to the owner\'s step from a thief\'s, and who orders goes back with it', async () => {
     const [phone, laptop, passkey, code, order, order2, order3] = Array.from({ length: 7 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
-    const p = await log(phone, { signers: passkeys(passkey, code), settings: { '/': { order: sequencerPolicy(order.publicKeyHex) }, free: { order: DEFAULT_SETTLEMENT } } })
+    const p = await log(phone, { signers: passkeys(passkey, code), settings: { '/': { order: sequencerPolicy(order.publicKeyHex) }, free: { order: DEFAULT_SETTLEMENT }, teams: { readers: 'public' }, held: { readers: 'public' } } })
     expect(await p.submit(phone, [{ relation: 'admit', principalHex: laptop.id, accountId: 'owner' }])).toBe('ok')
     const orderers = async () => (await p.regs()).domainFinality.get('/')!.map(({ verifier, step }) => [step.number, JSON.stringify(verifier).match(/[0-9a-f]{3904}/u)?.[0]])
     const to = (k: LogPrincipalIdentity): SignerChange => ({ orders: { '/': bytesToHex(encodeKernelCbor(finalityBinding(sequencerPolicy(k.publicKeyHex)))) } })
@@ -213,6 +213,11 @@ describe('who signs for a log', () => {
     // The thief has the phone, the only device that stands, and the passkey
     expect([await p.ask(phone, to(order2)), await p.say(passkey, (await p.waiting())[0]!)]).toEqual(['ok', 'ok'])
     expect((await orderers()).at(-1)).toEqual([1, order2.publicKeyHex])
+    const by = async (domain: string) => { const regs = await p.regs(), last = regs.domainFinality.get(domain)!.at(-1)!; return [whoOrders(last.verifier) === whoOrders(finalityBinding(sequencerPolicy(order2.publicKeyHex))), last.rulesMs, regs.settings.get(domain)!.order !== undefined] }
+    // The topics below that say nothing themselves follow, and one stays as it is by a seal: it has the thief's until their step is gone
+    expect(await p.submit(phone, [{ relation: 'seal', action: 'settings.order', resource: 'held' }])).toBe('ok')
+    expect(await p.submit(phone, [{ relation: 'settings', topic: '/', rulesMs: 5000 }])).toBe('ok')
+    expect([await by('/'), await by('teams'), await by('held')]).toEqual([[true, 5000, true], [true, 5000, false], [true, 600_000, true]])
     // The owner names the step before it
     p.pass(6 * DAY)
     expect(await p.submit(passkey, [{ relation: 'signers_ask', changes: [{ remove: [phone.id] }, { admit: laptop.id, lists: { roots: 1, closings: 1, list: 1 } }], step: start }])).toBe('ok')
@@ -220,6 +225,7 @@ describe('who signs for a log', () => {
     const now = await p.regs()
     expect([now.signers.step.number, now.signers.step.keys, now.signers.former, now.signersBefore.size, Object.keys(now.signers.devices)]).toEqual([1, { passkey: true, code: true, half: false }, [], 0, [laptop.id]])
     expect(await orderers()).toEqual([...before, [1, before[0]![1]]])
+    expect([await by('/'), await by('teams'), await by('held')]).toEqual([[false, 5000, true], [false, 5000, false], [false, 600_000, true]])
     // Another orderer can follow, and the thief's step is none that one could go on from
     expect(await p.submit(phone, [{ relation: 'signers_ask', changes: [{ admit: phone.id, lists: {} }], step: start }])).toBe('SIGNERS_UNAUTHORIZED')
     expect([await p.ask(laptop, to(order3)), await p.say(code, (await p.waiting())[0]!)]).toEqual(['ok', 'ok'])

@@ -6,7 +6,6 @@ import { describe, expect, it } from 'vitest'
 import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
 import { acceptMessage, joinAttestationMessage, type AuthorityAssertion } from './datalog-authority.js'
-import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 
 /**
  * One statement and more of each relation, for readers in other languages: `fields` with bytes as { hex }, and `bytes`, the canonical CBOR
@@ -41,7 +40,6 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   target_policy: [{ target: 'topic:notes', inherit: false }],
   join: [{ accountId: 'ann', ...attested }, { accountId: 'ann', ...attested, groups: ['github:org/a', 'github:org/b'], inviteId: hash('invite') }, { accountId: 'ann', ...attested, limit: { grants: [{ role: 'reader', target: PAGE }, { role: 'writer', target: 'topic:notes', untilMs: T0 }], page: 'tendriller.dev/choir' } }],
   open_join: [{}],
-  domain_guest_limits: [{ domain: 'app', limits: { perKey: 3 } }, { domain: 'app', limits: null }],
   hosts: [{ hosts: [{ address: 'https://one.test/log', keeps: 'all', key: ann }, { address: 'https://files.test/', keeps: 'content' }] }, { hosts: null }],
   approval: [{ approval: { origin: 'https://home.example', on: ['branch:main', 'topic:source'] } }, { approval: { origin: 'http://localhost:8080', on: ['topic:source'], by: [ann] } }, { approval: null }],
   issuers: [{ issuers: [whole], outFromMs: T0 }, { issuers: [] }],
@@ -98,9 +96,11 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   recover: [{ principalHex: ann }],
   display_name: [{ displayName: 'Ann' }, { displayName: null }],
   circle: [{ circle: circleId(ann, '01'.repeat(16)), keepers: [ann], members: [], gone: [] }, { circle: circleId(ann, '01'.repeat(16)), keepers: [], members: [ben], gone: [ann] }],
-  domain_finality: [{ domain: 'app', verifier: { verifier: 'anchor-quorum', policy: { signers: { keys: [id] }, quorum: 'majority', quietMs: 1, intervalMs: 1, maxFutureSkewMs: 1 } } }],
-  domain_privacy: [{ domain: 'app', privacy: DEFAULT_DOMAIN_PRIVACY }],
-  domain_uses: [{ domain: 'app', uses: ['quickjs'] }],
+  settings: [
+    { topic: 'app', order: { verifier: 'anchor-quorum', policy: { signers: { keys: [id] }, quorum: 'majority', quietMs: 1, intervalMs: 1, maxFutureSkewMs: 1 } } },
+    { topic: '/', readers: { group: hash('team') }, authorTime: 'sealed', limits: { fuel: 1000, guests: { perKey: 3 } }, allows: ['quickjs'], rulesMs: 60_000 },
+    { topic: 'app', limits: { fuel: null, guests: null }, rulesMs: null },
+  ],
   registry_entry: [{ registry: 'interpreter', name: 'other-js', ref: MODULE, profile: 'p' }, { registry: 'hook', name: 'own', ref: MODULE, profile: 'p', body: new Uint8Array([1, 2]) }],
   authority_rules: [{ rules: MODULE }, { rules: MODULE, source: '', hooks: { post: { ref: MODULE, wasm: new Uint8Array([0]) } } }],
 }

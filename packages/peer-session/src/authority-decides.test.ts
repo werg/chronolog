@@ -230,6 +230,24 @@ describe('the standard rule with voices in the authority', () => {
     expect([log.regs.quorum === null, log.voice(dan, all), log.regs.quorum]).toEqual([false, 'ok', null])
   })
 
+  it('has other rules for each part of the settings, and what names two of them has to meet both', () => {
+    const log = new Log(), own = () => log.regs.domainFinality.get('/')!.at(-1)!, change = (more: object): AuthorityAssertion => ({ relation: 'settings', topic: '/', ...more })
+    // The relation as such is no kind, and who names it by mistake is told
+    for (const kind of ['settings', 'settings.', 'settings.rulesMs', '.order', 'other.order']) expect([kind, log.setsQuorum({ gated: ['govern'], approvers: ALL, need: 1, kinds: { [kind]: { need: 2 } } })]).toEqual([kind, 'AUTHORITY_MALFORMED'])
+    expect(log.setsQuorum({ gated: ['govern'], approvers: ALL, need: 1, kinds: { 'settings.order': { need: 3 }, 'settings.readers': { need: 2 } } })).toBe('ok')
+    log.propose(ann, [change({ limits: { fuel: 800 } })])
+    expect(log.regs.domainLimits.get('/')).toEqual({ fuel: 800 })
+    const times = log.passes([ann], change({ authorTime: 'sealed' }))
+    expect([log.regs.domainPrivacy.get('/')!.length, log.voice(ben, times), log.regs.domainPrivacy.get('/')!.length]).toEqual([1, 'ok', 2])
+    // How old the rules can be belongs to who orders
+    for (const [more, stands] of [[{ rulesMs: 5000 }, () => own().rulesMs === 5000], [{ rulesMs: 6000, authorTime: 'shown', limits: { fuel: 700 } }, () => own().rulesMs === 6000]] as const) {
+      const id = log.passes([ann, ben], change(more))
+      expect([stands(), log.voice(cem, id), stands()]).toEqual([false, 'ok', true])
+    }
+    expect(log.regs.domainLimits.get('/')).toEqual({ fuel: 700 })
+    log.replays()
+  })
+
   it('takes a part of those who were there when it was proposed', () => {
     const log = new Log(), [late] = some(1) as [LogPrincipalIdentity]
     log.setsQuorum({ gated: ['govern'], approvers: 'holders:govern', need: [1, 2] })
@@ -261,7 +279,8 @@ describe('nothing gets around whoever decides', () => {
       [{ relation: 'quorum', quorum: { gated: ['govern'], approvers: acct(ann), need: 1 } }], [{ relation: 'quorum', quorum: null }], [log.fee(9)],
       [{ relation: 'bind', topics: ['other'], ...program('export default {}') }],
       [{ relation: 'authority_rules', rules: `cas:sha256-${'a'.repeat(64)}` }],
-      [{ relation: 'domain_finality', domain: 'decision', verifier: { ...verifier, config: (notaryPolicy(other.publicKeyHex) as { config?: unknown }).config ?? null } } as unknown as AuthorityAssertion],
+      [{ relation: 'settings', topic: '/', order: { ...verifier, policy: notaryPolicy(other.publicKeyHex) } }], [{ relation: 'settings', topic: '/', rulesMs: 5000 }],
+      [{ relation: 'settings', topic: '/', limits: { fuel: 5 } }], [{ relation: 'settings', topic: '/', authorTime: 'sealed' }], [{ relation: 'settings', topic: '/', allows: [verifier.verifier] }],
       [{ relation: 'history_retention', retention: { keep: 'auto', minAgeMs: DAY } }],
       [{ relation: 'revoke_grant', subject: acct(ben), role: 'owner', target: PAGE }, { relation: 'remove_person', accountId: 'ben' }],
     ]

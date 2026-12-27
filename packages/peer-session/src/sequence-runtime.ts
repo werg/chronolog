@@ -55,6 +55,8 @@ export interface SequenceBinding {
   /** Its position in the authority domain. */
   readonly from: number
   readonly policy: SequencePolicy
+  /** How far behind its own time a batch's rules can be; absent: the policy's window (`TopicSettings.rulesMs`). */
+  readonly rulesMs?: number
   readonly program: SequenceProgram
   /** The log's last step at that position. Every header under it names it, so nobody can hide a step. */
   readonly step: StepName
@@ -221,7 +223,7 @@ const REFS = new WeakMap<SequenceBinding, string>()
 /** A binding's identity: its position, policy and program. */
 export function sequenceBindingRef(b: SequenceBinding): string {
   let ref = REFS.get(b)
-  if (ref === undefined) REFS.set(b, ref = bytesToHex(sha256Sync(encodeKernelCbor({ from: Number.isFinite(b.from) ? b.from : null, policy: b.policy, program: b.program.ref, step: b.step }))))
+  if (ref === undefined) REFS.set(b, ref = bytesToHex(sha256Sync(encodeKernelCbor({ from: Number.isFinite(b.from) ? b.from : null, policy: b.policy, rulesMs: b.rulesMs ?? b.policy.windowMs, program: b.program.ref, step: b.step }))))
   return ref
 }
 
@@ -879,7 +881,7 @@ export class SequenceRuntime {
     if (evidence !== null && evidence.length > MAX_CERTIFICATE_BYTES) return null
     const input = encodeVerifierCall({
       state: chain.height === start.height ? new Uint8Array() : encodeSequenceState(chain), evidence, decide: true,
-      context: encodeSequenceContext(this.#options.logId, domain, b.policy, b.step, b.from, start), ceiling, held, proposal: proposal.map(f => f.id).sort(), ...(check ? { check: true } : {}),
+      context: encodeSequenceContext(this.#options.logId, domain, b.policy, b.step, b.from, start, b.rulesMs), ceiling, held, proposal: proposal.map(f => f.id).sort(), ...(check ? { check: true } : {}),
     })
     perfCount('finality.verifierCalls')
     const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: verifierFuelBudget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
@@ -899,6 +901,8 @@ export interface HeaderCheck {
   readonly logId: string
   readonly domain: string
   readonly policy: SequencePolicy
+  /** `SequenceBinding.rulesMs`. */
+  readonly rulesMs?: number
   readonly epoch: number
   /** The step of that binding (`SequenceBinding.step`). A header under another one is an error of its own (`SEQUENCE_STEP_OTHER`): the caller may not know the log's last step yet. */
   readonly step: StepName
@@ -912,14 +916,14 @@ export interface HeaderCheck {
  * the next one). That the binding is the one in force at that height is the caller's to know.
  */
 export async function checkSequenceHeader(check: HeaderCheck, program: SequenceProgram = SEQUENCE_PROGRAM): Promise<{ readonly valid: boolean; readonly digest: string }> {
-  const { logId, domain, policy, epoch, step, header, proof } = check
+  const { logId, domain, policy, rulesMs, epoch, step, header, proof } = check
   const problem = sequencePolicyProblem(policy) ?? sequenceHeaderProblem(header) ?? (proof.length + 320 > MAX_CERTIFICATE_BYTES ? 'proof' : null)
   if (problem !== null) throw new Error(`SEQUENCE_HEADER_INVALID: ${problem}`)
   if (!sameStep(header.step, step)) throw new Error(`SEQUENCE_STEP_OTHER: the header names step ${header.step.number} (${header.step.hash}), and the binding step ${step.number} (${step.hash})`)
   const compiled = await prepareProgram(program, undefined)
   const input = encodeVerifierCall({
     state: new Uint8Array(), evidence: encodeHeaderEvidence(header, proof), decide: true, check: true,
-    context: encodeSequenceContext(logId, domain, policy, step, epoch, sequenceGenesis(logId, domain)), ceiling: Number.POSITIVE_INFINITY, held: [], proposal: [],
+    context: encodeSequenceContext(logId, domain, policy, step, epoch, sequenceGenesis(logId, domain), rulesMs), ceiling: Number.POSITIVE_INFINITY, held: [], proposal: [],
   })
   const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: verifierFuelBudget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
   if (!out.ok) throw new Error(`SEQUENCE_HEADER_UNCHECKED: ${out.reason}`)

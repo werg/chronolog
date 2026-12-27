@@ -85,7 +85,7 @@ it('a signer replaced by a rotation is due once more, to close its part, and the
   await reconcilePeerSessions(s, n)
   clock.t += 10
   await write(s, 'a', 1)
-  await s.submitAuthority([{ relation: 'domain_finality', domain: '/', verifier: { verifier: 'anchor-quorum', policy: policy(owner) } }])
+  await s.submitAuthority([{ relation: 'settings', topic: '/', order: { verifier: 'anchor-quorum', policy: policy(owner) } }])
   await reconcilePeerSessions(s, n)
   expect(n.nextVoteDueAt()).not.toBeNull()
   let signed = 0

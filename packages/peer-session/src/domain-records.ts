@@ -2,17 +2,17 @@
  * What topics set, and the domains that follow from it (docs/ONE_TREE.md, docs/SOVEREIGN_DOMAINS.md §1, §5, §6).
  *
  * The genesis states settings by topic (who orders, who reads, limits) and the rule set
- * the log starts under; the authority domain rotates them later (a step of its signers, `domain_finality`,
- * `domain_privacy`, `authority_rules`). This module holds the shapes' checks, shared by `createLog`,
- * the genesis check and the authority fold, so that all three refuse the same records.
+ * the log starts under; the rules change them later (`settings`, and who orders by a step of the log's signers; `authority_rules`).
+ * This module holds the shapes' checks and works the domains out, for `createLog`, the genesis check and the rules alike,
+ * so that all three refuse the same settings and come to the same domains.
  */
 import type { TopicIntroducer } from '@chronolog/kernel'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
-import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel, type OutboxRow, type ShownCheck } from '@chronolog/kernel'
+import type { FactLabel, GuestLimits, OutboxRow, ShownCheck } from '@chronolog/kernel'
 import { assertKnownOptions, compareBytes, domainLookup, isTemplate, isTopicName, optionKeys, principalOf, ROOT_TOPIC, utf8, type PrincipalId } from '@chronolog/canonical'
-import { AUTHORITY_DOMAIN } from './authority-values.js'
+import { AUTHORITY_DOMAIN, DEFAULT_GUEST_LIMITS, parseGuestLimits } from './authority-values.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, resolveSettlement, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
-import type { AnchorBinding, DomainPrivacy, DomainRecord, LogSettings, OrderingLane, TopicOptions, TopicSettings, VerifierBinding } from './log-session-types.js'
+import type { AnchorBinding, DomainPrivacy, DomainRecord, LogSettings, OrderingLane, TopicLimits, TopicOptions, TopicSettings, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { genesisSignersProblem, type GenesisSigners } from './authority-signers.js'
 import { isSequencePolicy, sequenceMembers, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
@@ -20,13 +20,16 @@ import { isSequencePolicy, sequenceMembers, sequencePolicyProblem, type Sequence
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
 export const GENESIS_POSITION = 0
 
-/** Most fuel one fact may spend folding when its domain names no `factFuel` (`ctx.meter` units). */
+/** Most fuel one fact may spend folding where nothing says otherwise (`ctx.meter` units). */
 export const DEFAULT_FACT_FUEL = 1_000_000
-/** The most a domain's `factFuel` may be. */
+/** The most that `limits.fuel` can be. */
 export const MAX_FACT_FUEL = 100_000_000
 
 /** The most UTF-8 bytes an authority rule set's source may carry inline. */
 export const RULE_SOURCE_MAX_BYTES = 64 * 1024
+
+/** The longest that a branch goes on without the rules (`TopicSettings.rulesMs`): ten years. */
+const MAX_RULES_MS = 3_650 * 86_400_000
 
 export const DEFAULT_DOMAIN_PRIVACY: DomainPrivacy = Object.freeze({
   content: 'public',
@@ -98,12 +101,6 @@ function readersProblem(content: unknown): string | null {
 }
 const authorTimeProblem = (time: unknown): string | null => time === 'shown' || time === 'sealed' ? null : "authorTime is 'shown' or 'sealed'"
 
-/** Why `privacy` is not a domain privacy record (every field, nothing else), or null. */
-export function domainPrivacyProblem(privacy: unknown): string | null {
-  if (!isPlainObject(privacy) || !onlyKeys(privacy, ['content', 'authorTime'])) return 'malformed privacy'
-  return readersProblem(privacy['content']) ?? authorTimeProblem(privacy['authorTime'])
-}
-
 /**
  * Why `uses` is not a list of registry names a domain uses, or null: at most 64, ascending and
  * distinct (one encoding per set, as the authority registers commit it).
@@ -133,23 +130,64 @@ function genesisBindingProblem(binding: VerifierBinding, uses: readonly string[]
 
 /** Why `limits` are none that a topic can set, or null. */
 function limitsProblem(limits: unknown): string | null {
-  if (!isPlainObject(limits) || !onlyKeys(limits, ['fuel'])) return 'limits are { fuel }'
-  const { fuel } = limits
-  return fuel === undefined || (typeof fuel === 'number' && Number.isSafeInteger(fuel) && fuel > 0 && fuel <= MAX_FACT_FUEL) ? null : `limits.fuel is an integer in 1..${MAX_FACT_FUEL}`
+  if (!isPlainObject(limits) || !onlyKeys(limits, ['fuel', 'guests'])) return 'limits are { fuel, guests }'
+  const { fuel, guests } = limits
+  if (fuel !== undefined && !(typeof fuel === 'number' && Number.isSafeInteger(fuel) && fuel > 0 && fuel <= MAX_FACT_FUEL)) return `limits.fuel is an integer in 1..${MAX_FACT_FUEL}`
+  return guests === undefined || parseGuestLimits(guests) !== null ? null : 'limits.guests are none'
+}
+const rulesMsProblem = (ms: unknown): string | null => Number.isSafeInteger(ms) && (ms as number) > 0 && (ms as number) <= MAX_RULES_MS ? null : `rulesMs is an integer in 1..${MAX_RULES_MS}`
+
+const SETTINGS = { order: verifierBindingProblem, readers: readersProblem, authorTime: authorTimeProblem, limits: limitsProblem, allows: usesProblem, rulesMs: rulesMsProblem } as const satisfies Record<keyof TopicSettings, (value: unknown) => string | null>
+
+/** Why these are no settings, whichever topic they are for, or null: each valid by itself. */
+export function settingsProblem(settings: unknown): string | null {
+  if (!isPlainObject(settings) || !onlyKeys(settings, Object.keys(SETTINGS))) return 'malformed settings'
+  for (const [name, problem] of Object.entries(SETTINGS)) {
+    const why = settings[name] === undefined ? null : problem(settings[name])
+    if (why !== null) return why
+  }
+  return null
 }
 
-/** Why these are not the settings of one topic, or null. */
+/** Why these are not the settings that `name` can begin with, or null. */
 function topicSettingsProblem(name: string, settings: unknown): string | null {
-  if (!isPlainObject(settings) || !onlyKeys(settings, name === AUTHORITY_DOMAIN ? ['order'] : ['order', 'readers', 'authorTime', 'limits', 'allows'])) return 'malformed settings'
-  const { order, readers, authorTime, limits, allows } = settings
+  const problem = settingsProblem(settings)
+  if (problem !== null) return problem
+  const { order, readers, allows } = settings as TopicSettings
   if (name === ROOT_TOPIC || name === AUTHORITY_DOMAIN) {
     if (order === undefined) return 'it has an order'
+    if (name === AUTHORITY_DOMAIN) return onlyKeys(settings as Record<string, unknown>, ['order']) ? null : 'the rules have an order and nothing else'
     // What a build allows by default changes with it, and a log's root goes by what it says itself
-    if (name === ROOT_TOPIC && allows === undefined) return 'the root says what it allows'
-  } else if (!isTopicName(name) || isTemplate(name)) return 'no topic can have this name'
-  else if (order === undefined && readers === undefined) return 'it sets an order or readers'
-  return (order === undefined ? null : verifierBindingProblem(order)) ?? (readers === undefined ? null : readersProblem(readers)) ?? (authorTime === undefined ? null : authorTimeProblem(authorTime))
-    ?? (limits === undefined ? null : limitsProblem(limits)) ?? (allows === undefined ? null : usesProblem(allows))
+    return allows === undefined ? 'the root says what it allows' : null
+  }
+  if (!isTopicName(name) || isTemplate(name)) return 'no topic can have this name'
+  return order === undefined && readers === undefined ? 'it sets an order or readers' : null
+}
+
+/** A guest limit is tighter where it is less, and these two where they are longer. */
+const LONGER: ReadonlySet<string> = new Set<keyof GuestLimits>(['windowMs', 'newKeyMs'])
+const tighter = (name: string, a: number, b: number): number => (LONGER.has(name) ? Math.max(a, b) : Math.min(a, b))
+/** What guests may write under these limits. */
+export const guestsOf = (limits: TopicLimits): GuestLimits => ({ ...DEFAULT_GUEST_LIMITS, ...limits.guests })
+/** Most fuel one fact may spend folding under these limits. */
+export const fuelOf = (limits: TopicLimits | undefined): number => limits?.fuel ?? DEFAULT_FACT_FUEL
+
+/** What is left of a topic's own limits below these. */
+function limitsWithin({ fuel, guests }: TopicLimits, above: TopicLimits): TopicLimits {
+  const most = fuel === undefined ? above.fuel : Math.min(fuel, fuelOf(above)), all = guestsOf(above) as unknown as Readonly<Record<string, number>>
+  const counts = guests === undefined ? above.guests : { ...above.guests, ...Object.fromEntries(Object.entries(guests).map(([name, n]) => [name, tighter(name, n, all[name]!)])) }
+  return { ...(most === undefined ? {} : { fuel: most }), ...(counts === undefined ? {} : { guests: counts }) }
+}
+
+/** Why a topic can't set this below a topic that comes to `above`: what one may use and how much of it only gets less on the way down. Null: it can. */
+export function widerProblem({ limits, allows }: TopicSettings, above: Pick<DomainRecord, 'domain' | 'limits' | 'uses'>): string | null {
+  const more = allows?.filter(name => !above.uses.includes(name)) ?? []
+  if (more.length > 0) return `${above.domain} does not allow ${more.join(', ')}`
+  if (limits === undefined) return null
+  const { fuel, guests } = limits, all = guestsOf(above.limits) as unknown as Readonly<Record<string, number>>
+  if (fuel !== undefined && fuel > fuelOf(above.limits)) return `${above.domain} gives a fact ${fuelOf(above.limits)} fuel`
+  const looser = Object.entries(guests ?? {}).find(([name, n]) => tighter(name, n, all[name]!) !== n)
+  return looser === undefined ? null : `${above.domain} gives guests ${looser[0]} ${all[looser[0]]}`
 }
 
 /** What a log's settings come to. */
@@ -161,6 +199,8 @@ export interface LogDomains {
   readonly get: (domain: string) => DomainRecord | undefined
   /** The domain that a name is in: the nearest name at or above it that begins one, else the root (`domainLookup`). */
   readonly of: (name: string) => string
+  /** What the settings of a topic other than the root leave out is that of this domain: the one that the name above it is in. */
+  readonly above: (name: string) => DomainRecord
 }
 const DOMAINS = new WeakMap<LogSettings, LogDomains>()
 
@@ -171,23 +211,32 @@ export function domainsOf({ settings }: { readonly settings: LogSettings }): Log
     // A name stands before all below it, so what a topic goes by is there already
     const names = Object.keys(settings).filter(name => name !== ROOT_TOPIC && name !== AUTHORITY_DOMAIN).sort((a, b) => compareBytes(utf8(a), utf8(b)))
     const of = domainLookup(new Set(names)), found = new Map<string, DomainRecord>()
-    const add = (domain: string, own: TopicSettings, above: Omit<DomainRecord, 'domain' | 'finality'> & { readonly finality?: VerifierBinding }): DomainRecord => {
-      const factFuel = own.limits?.fuel ?? above.factFuel
+    const above = (name: string): DomainRecord => found.get(name === AUTHORITY_DOMAIN ? ROOT_TOPIC : of(name.slice(0, Math.max(0, name.lastIndexOf('/')))))!
+    const add = (domain: string, own: TopicSettings, over: Omit<DomainRecord, 'domain' | 'finality'> & { readonly finality?: VerifierBinding }, isRoot = false): DomainRecord => {
+      const rulesMs = own.rulesMs ?? over.rulesMs
       const record = {
-        domain, finality: own.order ?? above.finality!,
-        privacy: { content: own.readers ?? above.privacy.content, authorTime: own.authorTime ?? above.privacy.authorTime },
-        ...(factFuel === undefined ? {} : { factFuel }), uses: own.allows ?? above.uses,
+        domain, finality: own.order ?? over.finality!,
+        privacy: { content: own.readers ?? over.privacy.content, authorTime: own.authorTime ?? over.privacy.authorTime },
+        limits: own.limits === undefined ? over.limits : isRoot ? own.limits : limitsWithin(own.limits, over.limits),
+        ...(rulesMs === undefined ? {} : { rulesMs }),
+        uses: own.allows === undefined ? over.uses : isRoot ? own.allows : own.allows.filter(name => over.uses.includes(name)),
       }
       found.set(domain, record)
       return record
     }
-    const none = { privacy: DEFAULT_DOMAIN_PRIVACY, uses: STANDARD_USES }
-    const rules = add(AUTHORITY_DOMAIN, settings[AUTHORITY_DOMAIN]!, none), records = [add(ROOT_TOPIC, settings[ROOT_TOPIC]!, none)]
-    for (const name of names) records.push(add(name, settings[name]!, found.get(of(name.slice(0, Math.max(0, name.lastIndexOf('/')))))!))
-    DOMAINS.set(settings, made = { all: [rules, ...records], records, get: domain => found.get(domain), of })
+    const none = { privacy: DEFAULT_DOMAIN_PRIVACY, limits: {}, uses: STANDARD_USES }
+    const records = [add(ROOT_TOPIC, settings[ROOT_TOPIC]!, none, true)]
+    // The rules may use what the root allows, and anybody can read who is on the log (`isOpen`)
+    const rules = add(AUTHORITY_DOMAIN, settings[AUTHORITY_DOMAIN]!, { ...none, limits: records[0]!.limits, uses: records[0]!.uses })
+    for (const name of names) records.push(add(name, settings[name]!, above(name)))
+    DOMAINS.set(settings, made = { all: [rules, ...records], records, get: domain => found.get(domain), of, above })
   }
   return made
 }
+
+/** Why the limits of a domain can't stand together as they come to, or null. */
+export const limitsTogetherProblem = ({ domain, limits }: Pick<DomainRecord, 'domain' | 'limits'>): string | null =>
+  limits.guests === undefined || parseGuestLimits(limits.guests) !== null ? null : `the limits of ${domain} for guests don't fit together`
 
 /**
  * Why a key that orders a domain is not free for it (`ORDERING_KEY_IN_USE`), or null. Batches and
@@ -230,7 +279,11 @@ export function genesisRecordsProblem(genesis: {
     const problem = topicSettingsProblem(name, own)
     if (problem !== null) return `SETTINGS_INVALID: ${name}: ${problem}`
   }
-  const { all } = domainsOf(genesis as { readonly settings: LogSettings }), [{ finality }] = all as readonly [DomainRecord]
+  const { all, above } = domainsOf(genesis as { readonly settings: LogSettings }), [{ finality }] = all as readonly [DomainRecord]
+  for (const r of all) {
+    const problem = (r.domain === ROOT_TOPIC ? null : widerProblem((settings as LogSettings)[r.domain]!, above(r.domain))) ?? limitsTogetherProblem(r)
+    if (problem !== null) return `SETTINGS_INVALID: ${r.domain}: ${problem}`
+  }
   if (isSequencePolicy(finality.policy)) return `SETTINGS_INVALID: ${AUTHORITY_DOMAIN}: it stays in authored order`
   if (settlesTopics(finality)) return `SETTINGS_INVALID: ${AUTHORITY_DOMAIN}: it has no topics to settle`
   for (const r of all) {
@@ -254,32 +307,29 @@ export function assertGenesisRecords(genesis: Parameters<typeof genesisRecordsPr
   if (problem !== null) throw new Error(problem)
 }
 
-const TOPIC_OPTIONS = optionKeys<TopicOptions>()(['order', 'readers', 'authorTime', 'limits', 'allows'])
+const TOPIC_OPTIONS = optionKeys<TopicOptions>()(['order', 'readers', 'authorTime', 'limits', 'allows', 'rulesMs'])
 const READERS_OPTIONS = optionKeys<Exclude<DomainPrivacy['content'], 'public'>>()(['group'])
-const LIMITS_OPTIONS = optionKeys<NonNullable<TopicSettings['limits']>>()(['fuel'])
+const LIMITS_OPTIONS = optionKeys<TopicLimits>()(['fuel', 'guests'])
 
 /**
  * A genesis's settings from `createLog`'s: the root and the rules under `finality` where they name no order, the root with all that it allows
- * said (`STANDARD_USES`), and a topic under a sequence verifier that nothing above it allows with that one added. Refuses an option it does not
+ * said: unless it names that itself, `STANDARD_USES` and each verifier that a domain of the log starts under. Refuses an option it does not
  * know (`OPTION_UNKNOWN:<key>`), at each level.
  */
 export function settingsOf(options: Readonly<Record<string, TopicOptions>>, finality: SettlementPolicy): LogSettings {
-  const out: [string, TopicSettings][] = []
-  const allowed = new Map<string, readonly string[]>(), begin = new Set(Object.keys(options)), of = domainLookup(begin)
-  for (const name of new Set([AUTHORITY_DOMAIN, ROOT_TOPIC, ...[...begin].sort()])) {
+  const out: [string, TopicSettings][] = [], verifiers = new Set(STANDARD_USES)
+  for (const name of new Set([AUTHORITY_DOMAIN, ROOT_TOPIC, ...Object.keys(options).sort()])) {
     const given = Object.hasOwn(options, name) ? options[name]! : {}, where = `settings of ${name}`
     assertKnownOptions(given, TOPIC_OPTIONS, where)
     if (!isSequencePolicy(given.order)) assertSettlementOptions(given.order, `${where} order`)
     assertKnownOptions(given.readers, READERS_OPTIONS, `${where} readers`)
     assertKnownOptions(given.limits, LIMITS_OPTIONS, `${where} limits`)
-    const isRoot = name === ROOT_TOPIC, { order = isRoot || name === AUTHORITY_DOMAIN ? finality : undefined, ...own } = given
-    const above = isRoot ? STANDARD_USES : allowed.get(of(name.slice(0, Math.max(0, name.lastIndexOf('/'))))) ?? STANDARD_USES
+    const { order = name === ROOT_TOPIC || name === AUTHORITY_DOMAIN ? finality : undefined, ...own } = given
     const binding = order === undefined ? undefined : finalityBinding(order)
-    const allows = own.allows ?? (binding !== undefined && !above.includes(binding.verifier) ? [...above, binding.verifier].sort() : above)
-    allowed.set(name, allows)
-    out.push([name, { ...own, ...(binding === undefined ? {} : { order: binding }), ...(isRoot || (name !== AUTHORITY_DOMAIN && allows !== above) ? { allows } : {}) }])
+    if (binding !== undefined) verifiers.add(binding.verifier)
+    out.push([name, { ...own, ...(binding === undefined ? {} : { order: binding }) }])
   }
-  return Object.fromEntries(out)
+  return Object.fromEntries(out.map(([name, own]) => [name, name === ROOT_TOPIC && own.allows === undefined ? { ...own, allows: [...verifiers].sort() } : own]))
 }
 
 /** `createLog`'s options for a log that starts with these settings (a copy of a log keeps them). */
@@ -295,15 +345,9 @@ export function domainLabel(record: Pick<DomainRecord, 'privacy'> | undefined): 
   return content === 'public' ? 'public' : content.group
 }
 
-/** A domain's per-fact fuel budget. */
-export function factFuelOf(record: Pick<DomainRecord, 'factFuel'> | undefined): number {
-  return record?.factFuel ?? DEFAULT_FACT_FUEL
-}
-
 /**
  * What a domain's fold engine is built from: its name and label, its log (and the log's
- * family root, once its genesis is known), and a cost schedule whose per-fact cap admits the
- * domain's `factFuel` (the default schedule while it fits).
+ * family root, once its genesis is known).
  */
 export function foldEngineOptionsOf(record: DomainRecord, log: {
   readonly logId: string
@@ -316,11 +360,9 @@ export function foldEngineOptionsOf(record: DomainRecord, log: {
   readonly label: FactLabel
   readonly logId: string
   readonly familyRootLogId?: string
-  readonly costSchedule?: CostSchedule
   readonly shown?: ShownCheck
   readonly privateOutboxMarks?: (receiver: string, id: string, row: OutboxRow, targetTopic: string, ownLog: Uint8Array) => readonly Uint8Array[]
 } {
-  const fuel = factFuelOf(record)
   const privMarks = log.privateOutboxMarks
   return {
     domain: record.domain,
@@ -332,14 +374,12 @@ export function foldEngineOptionsOf(record: DomainRecord, log: {
     ...(privMarks !== undefined ? {
       privateOutboxMarks: (receiver, id, row, targetTopic, ownLog) => privMarks(record.domain, receiver, id, row, targetTopic, ownLog),
     } : {}),
-    ...(fuel > DEFAULT_COST_SCHEDULE.perPartMaxFuel ? {
-      costSchedule: {
-        ...DEFAULT_COST_SCHEDULE,
-        perPartMaxFuel: fuel,
-        perFactMaxFuel: Math.max(DEFAULT_COST_SCHEDULE.perFactMaxFuel, fuel),
-      },
-    } : {}),
   }
+}
+
+/** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
+export function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {
+  return segments.at(-1)?.from === segment.from ? [...segments.slice(0, -1), segment] : [...segments, segment]
 }
 
 /** The segment in force at `position`: the last starting at or before it (the first one before any). */

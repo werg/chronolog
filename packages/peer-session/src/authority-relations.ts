@@ -13,12 +13,12 @@ import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import type { SeatShown } from './authority-sources.js'
 import {
-  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
+  canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, kindsOf, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
 import type { ApprovalRule, AuthorityAssertion, AuthorityHookBody, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
 import { readHosts, writeHosts } from './log-hosts.js'
-import { domainPrivacyProblem, usesProblem, verifierBindingProblem } from './domain-records.js'
-import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
+import { MAX_FACT_FUEL, settingsProblem } from './domain-records.js'
+import type { DomainPrivacy, TopicSettings, VerifierBinding } from './log-session-types.js'
 import type { MigrationProgramSpec } from './binding-sync.js'
 import type { FollowedLine, SaidRelease } from './release-lines.js'
 import { DEFAULT_INTERPRETER, REGISTRY_NAME } from './program-registry.js'
@@ -119,6 +119,10 @@ const own = <T>(canonical: (v: T) => unknown, read: (v: unknown) => T | null): K
 })
 const must = <T>(name: string, kind: Kind<T>): Field<T> => ({ name, ...kind })
 const may = <T>(name: string, kind: Kind<T>): Field<T> => ({ name, ...kind, none: 'left out' })
+/** A setting on its own, checked as the genesis's are. */
+const setting = <T>(name: keyof TopicSettings): Kind<T> => of((v): v is T => settingsProblem({ [name]: v }) === null)
+/** Null takes it back, and is written. */
+const orBack = <T>(kind: Kind<T>): Kind<T> => ({ write: v => (v === null ? null : kind.write(v)), read: v => (v === null ? null as T : kind.read(v)) })
 const orNull = <T>(name: string, kind: Kind<T>): Field<T> => ({ name, ...kind, none: 'null' })
 
 /** A map of named fields. `fits` is what they have to be together. */
@@ -373,10 +377,18 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
   cancel_recovery: record({ principalHex: must('key', key) }),
   recover: record({ principalHex: must('key', key) }),
   display_name: record({ displayName: orNull('name', matching(validDisplayName)) }),
-  domain_finality: record({ domain: must('domain', domainOf), verifier: must('verifier', of((v): v is VerifierBinding => verifierBindingProblem(v) === null)) }),
-  domain_privacy: record({ domain: must('domain', domainOf), privacy: must('privacy', of((v): v is DomainPrivacy => domainPrivacyProblem(v) === null)) }),
-  domain_guest_limits: record({ domain: must('domain', domainOf), limits: orNull('limits', own<Partial<GuestLimits>>(parseGuestLimits, parseGuestLimits)) }),
-  domain_uses: record({ domain: must('domain', domainOf), uses: must('uses', of((v): v is readonly string[] => usesProblem(v) === null)) }),
+  settings: record({
+    topic: must('topic', domainOf),
+    order: may('order', setting<VerifierBinding>('order')),
+    readers: may('readers', setting<DomainPrivacy['content']>('readers')),
+    authorTime: may('authorTime', setting<DomainPrivacy['authorTime']>('authorTime')),
+    limits: may('limits', record<NonNullable<Of<'settings'>['limits']>>({
+      fuel: may('fuel', orBack(count(1, MAX_FACT_FUEL))),
+      guests: may('guests', orBack(own<Partial<GuestLimits>>(parseGuestLimits, parseGuestLimits))),
+    }, v => Object.keys(v).length > 0)),
+    allows: may('allows', setting<readonly string[]>('allows')),
+    rulesMs: may('rulesMs', orBack(setting<number>('rulesMs'))),
+  }, v => kindsOf({ relation: 'settings', ...v }).length > 0),
   registry_entry: record({
     registry: must('registry', one('interpreter', 'proof', 'finality', 'rules', 'hook')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),
     body: may('body', of((v): v is Uint8Array => v instanceof Uint8Array)),

@@ -234,7 +234,7 @@ export {
   type SeatTabLockResult, type StrictIdbDatabaseLike, type StrictIdbFactoryLike, type StrictIdbObjectStoreLike, type StrictIdbOpenRequestLike,
   type StrictIdbRequestLike, type StrictIdbTransactionLike,
 } from './browser-seat.js'
-// How an authority fact names a policy (`domain_finality`'s `verifier`)
+// How an authority fact names a policy (the `order` of `settings`)
 export { finalityBinding } from './domain-records.js'
 // The votes of this device's key on a domain, one chain
 

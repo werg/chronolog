@@ -32,7 +32,6 @@
  */
 import type { LogApplicationSession } from './log-application.js'
 import type { ModuleProgram } from './log-programs.js'
-import { factFuelOf } from './domain-records.js'
 import { boundReduce, reducerProgram, type LiveProgram } from './live-topic-program.js'
 import { LiveClock, LiveRun, type LiveCounts, type LiveMay, type LiveReport, type LiveRunner, type LiveRunOptions, type LiveView } from './live-topic-run.js'
 import { connectLiveRun, type LivePort } from './live-topic-worker.js'
@@ -93,7 +92,7 @@ export async function openLiveTopic<P = unknown>(app: LogApplicationSession, opt
   const { topic, command = 'live', named, hz = 30, worker, program: own, onFault, signal, ...rest } = options
   const { session } = app, domain = session.domainOf(topic)
   if (!session.hasTopic(topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-  const maxFuel = factFuelOf(session.domains.find(d => d.domain === domain)), segment = options.segment ?? 600
+  const maxFuel = session.factFuel(domain), segment = options.segment ?? 600
   const runOptions: LiveRunOptions = { ...rest, self: app.id }, now = (): number => performance.now()
   /** The topic's state as a query sees it, which a device that has just opened may still have to load. */
   const logged = async (): Promise<unknown> => {

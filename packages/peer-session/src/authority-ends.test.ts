@@ -7,18 +7,15 @@ import type { AuthorityGenesis } from './datalog-authority.js'
 import { createLogIdentity } from './log-session.js'
 
 const DAY = 24 * HOUR, FRIDAY = START + DAY
-const DOMAINS = [
-  { domain: '/', privacy: { content: 'public' } },
-  { domain: 'team', privacy: { content: 'public' } },
-].map(d => ({ finality: { verifier: 'none', policy: 'none' }, uses: [], ...d })) as unknown as NonNullable<AuthorityGenesis['domains']>
-const open = (more: Partial<AuthorityGenesis> = {}): Page => page({ domains: DOMAINS, ...more })
+const order = { verifier: 'none', policy: 'none' } as const, SETTINGS = { authority: { order }, '/': { order }, team: { readers: 'public' } } as const
+const open = (more: Partial<AuthorityGenesis> = {}): Page => page({ settings: SETTINGS, ...more })
 const ends = (p: Page, domain = '/') => endsIn(p.genesis, p.regs(), domain)
 
 describe('ends of rights', () => {
   it('stand in the domains where somebody could do something until then, and in the authority', () => {
     const p = open()
     expect(ends(p)).toEqual([])
-    p.ok(p.owner, [grant('acct:ann', 'writer', 'domain:team', FRIDAY), grant('acct:ben', 'writer', 'topic:polls', FRIDAY + 1), grant('acct:cleo', 'reader', PAGE, FRIDAY + 2)])
+    p.ok(p.owner, [grant('acct:ann', 'writer', 'topic:team', FRIDAY), grant('acct:ben', 'writer', 'topic:polls', FRIDAY + 1), grant('acct:cleo', 'reader', PAGE, FRIDAY + 2)])
     // Whoever only reads writes nothing
     expect([ends(p), ends(p, 'team'), ends(p, 'authority')]).toEqual([[FRIDAY + 1], [FRIDAY], [FRIDAY, FRIDAY + 1]])
   })
@@ -44,7 +41,7 @@ describe('ends of rights', () => {
     p.ok(p.owner, [{ relation: 'role', name: 'chair', label: 'chair', caps: ['govern'] }])
     p.ok(p.owner, [grant('grp:b', 'chair')])
     expect([ends(p, 'team'), ends(p, 'authority')]).toEqual([[], []])
-    p.ok(p.owner, [{ relation: 'target_policy', target: 'domain:team', inherit: false }])
+    p.ok(p.owner, [{ relation: 'target_policy', target: 'topic:team', inherit: false }])
     expect([ends(p), ends(p, 'team'), ends(p, 'authority')]).toEqual([[], [FRIDAY], [FRIDAY]])
   })
 
@@ -90,8 +87,8 @@ describe('ends of rights', () => {
 it('until when somebody writes in a domain is one answer, however they come to it: `holdsWithin` says yes exactly until then', () => {
   const p = open(), who = ['ann', 'ben', 'cleo', 'dan'], key = createLogIdentity()
   p.ok(p.owner, [member('grp:team', 'acct:ann', FRIDAY + 3), grant('grp:team', 'writer', 'topic:polls', FRIDAY + 5), grant('grp:team', 'reader')])
-  p.ok(p.owner, [grant('acct:ben', 'writer', 'domain:team', FRIDAY), grant('acct:ben', 'writer', 'topic:team/plans', FRIDAY + 9), grant(SIGNED_IN, 'writer', 'topic:team/plans', FRIDAY + 1)])
-  p.ok(p.owner, [grant('acct:cleo', 'admin'), { relation: 'target_policy', target: 'domain:team', inherit: false }, responsible('job-1', 'cleo'), ...lend(key, 'ben', ['writer'])])
+  p.ok(p.owner, [grant('acct:ben', 'writer', 'topic:team', FRIDAY), grant('acct:ben', 'writer', 'topic:team/plans', FRIDAY + 9), grant(SIGNED_IN, 'writer', 'topic:team/plans', FRIDAY + 1)])
+  p.ok(p.owner, [grant('acct:cleo', 'admin'), { relation: 'target_policy', target: 'topic:team', inherit: false }, responsible('job-1', 'cleo'), ...lend(key, 'ben', ['writer'])])
   const seen = new Set<number>()
   for (const subject of [...who.map(name => `acct:${name}`), `pid:${pid(key)}`, `pid:${createLogIdentity().id}`]) for (const domain of ['/', 'team']) {
     const until = withinUntil(p.state(), subject, 'write', domain)

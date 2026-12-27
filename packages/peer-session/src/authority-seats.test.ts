@@ -19,6 +19,7 @@ import { AuthorityTree, seatHolds } from './authority-tree.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 
 const G = `keys:${'a'.repeat(64)}`
+const NO_ORDER = { verifier: 'none', policy: 'none' } as const
 const leave = (group: string, who: string): AuthorityAssertion => ({ relation: 'group_member', group, member: who, remove: true })
 const role = (name: string, caps: string[]): AuthorityAssertion => ({ relation: 'role', name, label: name, caps: caps.sort() })
 const cut = (target: string, inherit: boolean): AuthorityAssertion => ({ relation: 'target_policy', target, inherit })
@@ -43,7 +44,7 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
     const lender = regs.worksFor.get(job ? person : who)
     if (lender !== undefined) {
       // Never more than its person, whatever it was granted, and no say over who is in or what the rules are
-      for (const cap of RUNTIME_CAPABILITIES) for (const target of [PAGE, 'domain:team', 'topic:team/plans', 'topic:notes', G]) {
+      for (const cap of RUNTIME_CAPABILITIES) for (const target of [PAGE, 'topic:team', 'topic:team/plans', 'topic:notes', G]) {
         if (can(state, who, cap, target, at)) expect([cap, target, OWN_CAPABILITIES.has(cap), lender.person !== undefined && can(state, `acct:${lender.person}`, cap, target, at)]).toEqual([cap, target, false, true])
       }
       // Its person has the seat
@@ -97,7 +98,7 @@ function expectRows(p: Page, devices: readonly LogPrincipalIdentity[], before?: 
 /** The ends for whoever closes a domain are exactly those at which somebody can do something for the last time. */
 function expectEnds(p: Page, everybody: readonly string[]): void {
   const regs = p.regs(), state = p.state(), caps = [...new Set([...regs.roleDefs.values()].flatMap(r => r.caps))].filter(c => c !== 'read')
-  for (const [domain, targets] of Object.entries({ '/': ['domain:/', 'topic:notes'], team: ['domain:team', 'topic:team/plans'], authority: [PAGE, 'domain:/', 'domain:team', 'topic:notes', 'topic:team/plans', G] })) {
+  for (const [domain, targets] of Object.entries({ '/': ['topic:/', 'topic:notes'], team: ['topic:team', 'topic:team/plans'], authority: [PAGE, 'topic:/', 'topic:team', 'topic:notes', 'topic:team/plans', G] })) {
     const ends = [...memberIndex(regs).ends.keys()].filter(end => everybody.some(who => targets.some(t => caps.some(cap => can(state, who, cap, t, end) && !can(state, who, cap, t, end + 1)))))
     expect([domain, endsIn(p.genesis, regs, domain)]).toEqual([domain, ends.sort((a, b) => a - b)])
   }
@@ -115,12 +116,9 @@ describe('seats and audiences', () => {
       const pick = <T>(list: readonly T[]): T => list[next(list.length)]!
       const p = page({
         grants: seed % 3 === 0 ? [] : [{ subject: SIGNED_IN, role: 'writer', target: PAGE }, ...(seed % 4 === 0 ? [{ subject: ANYONE, role: 'reader', target: PAGE }] : [])],
-        domains: [
-          { domain: '/', privacy: { content: 'public' } },
-          { domain: 'team', privacy: { content: { group: 'a'.repeat(64) } } },
-        ].map(d => ({ finality: { verifier: 'none', policy: 'none' }, uses: [], ...d })) as unknown as NonNullable<AuthorityGenesis['domains']>,
+        settings: { authority: { order: NO_ORDER }, '/': { order: NO_ORDER }, team: { readers: { group: 'a'.repeat(64) } } },
       })
-      const accounts = ['ann', 'ben', 'cleo'], jobs = ['job-1', 'agent:2'], groups = ['grp:a', 'grp:b', 'grp:c'], targets = [PAGE, PAGE, 'domain:team', 'topic:team/plans', 'topic:notes', G]
+      const accounts = ['ann', 'ben', 'cleo'], jobs = ['job-1', 'agent:2'], groups = ['grp:a', 'grp:b', 'grp:c'], targets = [PAGE, PAGE, 'topic:team', 'topic:team/plans', 'topic:notes', G]
       const roles = ['reader', 'writer', 'admin', 'odd', 'chair']
       const someone = (): string => next(4) === 0 ? pick([...groups, SIGNED_IN, 'org:github-org:x']) : next(2) === 0 ? pid(pick(ids)) : next(5) === 0 ? pick([`acct:${pick(jobs)}`, pid(pick(workers))]) : `acct:${pick(accounts)}`
       const end = (): number | undefined => (next(3) === 0 ? p.now() + (1 + next(40)) * MIN + next(MIN) : undefined)
@@ -147,7 +145,7 @@ describe('seats and audiences', () => {
             case 7: case 8: return own('member', member(pick(groups), someone(), end()))
             case 9: { const m = pick([...before.groupMembers.values(), { group: 'grp:a', member: 'acct:none' }]); return own('leave', leave(m.group, m.member)) }
             case 10: return own('role', role(pick(['odd', 'chair']), ['read', 'write', 'govern', 'admit', 'moderate'].filter(() => next(2) === 0).concat(next(2) === 0 ? [] : ['bind'])))
-            case 11: return own('cut', cut(pick(['domain:team', 'topic:team/plans', 'topic:notes', G]), next(2) === 0))
+            case 11: return own('cut', cut(pick(['topic:team', 'topic:team/plans', 'topic:notes', G]), next(2) === 0))
             case 12: return own('ban', { relation: 'ban', subject: next(2) === 0 ? `acct:${pick([...accounts, ...jobs])}` : `pid:${device.id}`, banned: next(3) > 0 })
             case 13: return own('remove a device', { relation: 'revoke_device', principalHex: device.id })
             case 14: return own('remove a person', { relation: 'remove_person', accountId: pick([...accounts, ...jobs]) })

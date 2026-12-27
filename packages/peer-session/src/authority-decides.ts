@@ -6,8 +6,9 @@
 import { can, closesMs, fewest, MAX_VOICES, readRules, type DecidingRules } from '@chronolog/authority'
 import { bytesToHex, equalBytes, hexToBytes, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry, type ShownRows } from '@chronolog/kernel'
-import { CHANGES, changedRules, domainRules, same } from './authority-changes.js'
+import { changedRules, rowsOf, domainRules, same } from './authority-changes.js'
 import { registerRowChanges, registerRowPath, type RegisterRow } from './authority-index.js'
+import { kindsOf } from './authority-values.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import { AUTHORITY_DOMAIN } from './authority-values.js'
 import { VOTES_TOPICS } from './votes-binding.js'
@@ -30,7 +31,7 @@ export const isFallback = (quorum: QuorumConfig, assertions: readonly { readonly
 
 /** Whether no voice on it counts any more. */
 export function closed(rules: DecidingRules, p: ProposalRegister, nowMs: number): boolean {
-  const closes = p.fallback === true ? null : closesMs(rules, p.assertions.map(a => a.relation), p.proposedAtMs)
+  const closes = p.fallback === true ? null : closesMs(rules, p.assertions.flatMap(kindsOf), p.proposedAtMs)
   return closes !== null && nowMs >= closes
 }
 
@@ -38,7 +39,7 @@ export function closed(rules: DecidingRules, p: ProposalRegister, nowMs: number)
 
 /** The registers that say how the log is changed, and what its programs are. Where one of them is another than when a change passed, that is judged anew. */
 const RULES: ReadonlySet<string> = new Set([
-  'bindings', 'domainFinality', 'domainPrivacy', 'domainUses', 'registry', 'authorityRules', 'historyRetention', 'approval', 'seals', 'cuts', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
+  'bindings', 'settings', 'domainFinality', 'domainPrivacy', 'domainUses', 'domainLimits', 'registry', 'authorityRules', 'historyRetention', 'approval', 'seals', 'cuts', 'grants', 'groupMembers', 'roleDefs', 'guardians', 'issuers',
   'sources', 'domainSources', 'quorum', 'banned', 'invites', 'capabilities', 'defaultRole', 'admissionMode', 'approvalScope',
 ])
 
@@ -132,7 +133,7 @@ function votesProblem(genesis: AuthorityGenesis, regs: AuthorityRegisters, votes
 // Nothing gets around whoever decides
 
 /** Whether an act of this kind can touch a rule: those that can't, or that carry out one, are looked at no further. */
-const touches = ({ relation }: Pick<AuthorityAssertion, 'relation'>): boolean => 'waits' in CHANGES[relation] || 'waitsIf' in CHANGES[relation]
+const touches = (a: Pick<AuthorityAssertion, 'relation'>): boolean => rowsOf(a).some(row => 'waits' in row || 'waitsIf' in row)
 /** Whether a part of all is asked for, so that it matters how many there are. */
 const byShare = (regs: AuthorityRegisters): boolean => {
   const q = regs.quorum!, rules: Partial<DecidingRules> = q.votes === undefined ? q : votesRules(regs) ?? { need: [1, 2] }

@@ -48,7 +48,7 @@ const namesState = (s: LogSession, domain: string) => s.attachAppState(domain, (
 /** What a log founded without a sequencer states before it names one. */
 const SEQUENCER = [
   { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
-  { relation: 'domain_uses', domain: '/', uses: [...STANDARD_USES, 'sequencer'].sort() },
+  { relation: 'settings', topic: '/', allows: [...STANDARD_USES, 'sequencer'].sort() },
 ] as const
 
 type Identity = ReturnType<typeof createLogIdentity>
@@ -335,11 +335,11 @@ describe('batches and the authority', () => {
   const accepted = (s: LogSession) => s.finalCommands('/', { limit: 100 }).filter(c => c.parts.every(p => p.outcome === 'accepted')).map(c => (c.parts[0] as { input: unknown }).input)
   const refused = (s: LogSession) => s.finalCommands('/', { limit: 100 }).filter(c => c.parts.some(p => p.outcome === 'rejected')).map(c => c.factId)
   /** The log above with an admin who can remove and take in but signs for nothing, and all that is there so far final. */
-  async function governedLog() {
+  async function governedLog(rulesMs?: number) {
     const clock = { t: 1_000_000 }, [owner, admin, writer, sequencer] = [0, 1, 2, 3].map(() => createLogIdentity()) as [Identity, Identity, Identity, Identity]
     const { genesis, entries } = buildLogGenesis({
       creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, signers: withPasskey(owner),
-      settings: { '/': { order: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, TIMING) } },
+      settings: { '/': { order: sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, TIMING), ...(rulesMs === undefined ? {} : { rulesMs }) } },
       initialAuthority: [...admitAs(admin.publicKeyHex, 'admin'), ...admitAs(writer.publicKeyHex, 'writer'), ...admitAs(sequencer.publicKeyHex, 'reader')],
     })
     const [a, m, w, q] = [owner, admin, writer, sequencer].map(who => open(genesis, who, clock)) as [LogSession, LogSession, LogSession, LogSession]
@@ -629,6 +629,28 @@ describe('batches and the authority', () => {
     expect(accepted(q)).toEqual(['first', 'x'])
   }, 120_000)
 
+  it('goes by old rules for as long as `rulesMs` says, however late an entry can come, and stops then; the rules change it', async () => {
+    const long = 5 * WINDOW, { clock, a, m, q } = await governedLog(long), final = q.finality(AUTHORITY_DOMAIN).finalThroughMs!
+    const goes = async (text: string, at: number) => { clock.t = at; await write(a, text); await order(clock, 1, a, m, q) }
+    // Nobody closes the rules in the meantime
+    await goes('x', final + WINDOW + SLACK)
+    await goes('y', final + long - 10)
+    expect([accepted(q), q.sequenceCertificates().at(-1)!.batch.authorityMs]).toEqual([['first', 'x', 'y'], final])
+    await goes('z', final + long + SLACK)
+    expect(accepted(q)).toEqual(['first', 'x', 'y'])
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m, q)
+    expect(accepted(q)).toEqual(['first', 'x', 'y', 'z'])
+    // Shorter than the window: a new binding of the same order, under which every device takes the batches
+    expect(await a.submitAuthority([{ relation: 'settings', topic: '/', rulesMs: WINDOW / 2 }])).toMatchObject({ ok: true })
+    await write(a, 'u')
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, m, q)
+    expect(accepted(q)).toEqual(['first', 'x', 'y', 'z', 'u'])
+    await goes('v', q.finality(AUTHORITY_DOMAIN).finalThroughMs! + WINDOW / 2 + 1)
+    expect(accepted(q)).toEqual(['first', 'x', 'y', 'z', 'u'])
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, m, q)
+    for (const s of [a, m, q]) expect(accepted(s)).toEqual(['first', 'x', 'y', 'z', 'u', 'v'])
+  }, 120_000)
+
   it('asks the voters of the authority for the time it needs, also for an entry that nobody else has', async () => {
     const { clock, a, w, q } = await governedLog(), asked: (readonly [string, number])[] = []
     onTestFinished(q.onAsk((domain, throughMs) => { asked.push([domain, throughMs]); a.heardAsk(domain, throughMs, q.identity.id) }))
@@ -806,7 +828,7 @@ describe('a domain whose batches name the application’s state', () => {
     for (let i = 0; i < 3; i++) await settle(clock, WINDOW, a, q)
     expect(batches()).toHaveLength(height)
     // A new policy asks for another format, and nobody writes
-    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: '/', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, stateBefore: 'test/list/v2' })) }])).toMatchObject({ ok: true })
+    expect(await a.submitAuthority([{ relation: 'settings', topic: '/', order: finalityBinding(sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, stateBefore: 'test/list/v2' })) }])).toMatchObject({ ok: true })
     for (let i = 0; i < 5; i++) await settle(clock, SLACK + 10, a, q)
     expect(batches().at(-1)).toMatchObject({ ids: [], stateBefore: { format: 'test/list/v2', root: stateOf(['x', 'y', 'z', 'u'], 'test/list/v2') } })
     expect(batches().slice(height).every(b => b.ids.length === 0)).toBe(true)
@@ -934,7 +956,7 @@ describe('a domain that changes lanes', () => {
     await settle(clock, 20, a, w, q)
     const policy = sequencerPolicy(orderingKeyOf(sequencer).publicKeyHex, { ...TIMING, windowMs: 5_000 })
     // Whoever governs the page doesn't give a domain its order
-    expect(await a.submitAuthority([...SEQUENCER, { relation: 'domain_finality', domain: '/', verifier: finalityBinding(policy) }])).toMatchObject({ ok: false, code: 'SIGNERS_BY_STEP' })
+    expect(await a.submitAuthority([...SEQUENCER, { relation: 'settings', topic: '/', order: finalityBinding(policy) }])).toMatchObject({ ok: false, code: 'SIGNERS_BY_STEP' })
     clock.t += 10
     await nameOrderers(a, { '/': finalityBinding(policy) }, clock.t, SEQUENCER)
     clock.t += 10

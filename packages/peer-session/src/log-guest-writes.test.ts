@@ -1183,8 +1183,8 @@ it('each domain counts its own guests, and one that is behind holds back no othe
   const owned = await open(owner)
   clock.t += 10
   await openGuests(owned, 'anyone', ['book', 'note'])
-  await owned.setGuestLimits({ perKey: 1, windowMs: 10_000 }, 'note')
   await owned.setGuestLimits({ perKey: 2, windowMs: 10_000 }, '/')
+  await owned.setGuestLimits({ perKey: 1, windowMs: 10_000 }, 'note')
   clock.t = Math.ceil((clock.t + 1) / 10_000) * 10_000 + 100
   const guest = await open(createLogIdentity())
   expect([guest.guestAllowance()!.left, guest.guestAllowance('note')!.left]).toEqual([2, 1])

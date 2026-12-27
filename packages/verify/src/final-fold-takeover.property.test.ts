@@ -71,7 +71,7 @@ describe('the final fold takes over from the live one', () => {
       }
       await give(a, AUTHORITY, facts)
       // Refused, it would leave the test without a writer
-      expect(a.authority!.can(writer.publicKeyHex, 'write', `domain:${DOMAIN}`, clock.t)).toBe(true)
+      expect(a.authority!.can(writer.publicKeyHex, 'write', `topic:${DOMAIN}`, clock.t)).toBe(true)
       clock.t += 1
       expect((await a.bindTopic({ topic: TOPIC, module: modules[0]!, initialState: { n: 0, h: 0 } })).ok).toBe(true)
       await gossip(...all)

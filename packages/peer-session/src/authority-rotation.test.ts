@@ -11,7 +11,7 @@ import {
 import { giveVotes, signedVote, votesBy, votesOf } from './votes.fixture.js'
 
 /**
- * A `domain_finality` fact for the authority domain itself: the signers it replaces decide it and
+ * A new `order` for the authority domain itself: the signers it replaces decide it and
  * everything before it, the ones it names everything after (docs/SOVEREIGN_DOMAINS.md §7).
  */
 type Identity = ReturnType<typeof createLogIdentity>
@@ -22,7 +22,7 @@ const LIST: DomainProgram = {
 }
 const people = (n: number) => Array.from({ length: n }, () => createLogIdentity())
 const policyOf = (m: readonly Identity[]): SettlementPolicy => m.length === 1 ? notaryPolicy(m[0]!.publicKeyHex, TIMING) : committeePolicy(m.map(k => k.publicKeyHex), 'majority', TIMING)
-const rotation = (m: readonly Identity[]) => [{ relation: 'domain_finality' as const, domain: 'authority', verifier: { verifier: 'anchor-quorum', policy: policyOf(m) } }]
+const rotation = (m: readonly Identity[]) => [{ relation: 'settings' as const, topic: 'authority', order: { verifier: 'anchor-quorum', policy: policyOf(m) } }]
 const guest = () => admitAs(createLogIdentity().publicKeyHex, 'writer')
 
 async function log(old: readonly Identity[], young: readonly Identity[]) {
@@ -227,7 +227,7 @@ it('a device that starts from a checkpoint past the rotation follows the new sig
   await round([own, ...olds, ...youngs])
   clock.t += 5
   // The application domain changes signers at the same time: its first segment is as gone as the authority's
-  expect(await own.submitAuthority([...rotation(young), { relation: 'domain_finality', domain: '/', verifier: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
+  expect(await own.submitAuthority([...rotation(young), { relation: 'settings', topic: '/', order: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
   for (let i = 0; i < 3; i++) await round([own, ...olds, ...youngs])
   await own.authorCommand({ topic: 'list', command: 'add', input: 'x' })
   for (let i = 0; i < 2; i++) await round([own, ...youngs])
@@ -261,7 +261,7 @@ it('who has the genesis alone follows a rotation: the replaced signers close not
   await round(all)
   const before = own.heldEntries('authority')!
   const at = clock.t += 5
-  expect(await own.submitAuthority([...rotation(young), { relation: 'domain_finality', domain: '/', verifier: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
+  expect(await own.submitAuthority([...rotation(young), { relation: 'settings', topic: '/', order: { verifier: 'anchor-quorum', policy: policyOf(young) } }])).toMatchObject({ ok: true })
   for (let i = 0; i < 3; i++) await round(all)
   clock.t += 5
   await own.submitAuthority(guest())
