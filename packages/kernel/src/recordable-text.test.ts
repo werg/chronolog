@@ -5,6 +5,10 @@ it('a state is storable within the limits of the state tree', () => {
   const nested = (levels: number): unknown => Array.from({ length: levels }).reduce<unknown>(inner => [inner], 1)
   for (const fine of [null, 1.5, 'x', undefined, { a: [new Uint8Array(3), { b: false }] }, nested(STATE_MAX_DEPTH), { ['n'.repeat(STATE_NAME_MAX_BYTES)]: 1 }]) expect(storable(fine)).toBe(true)
   for (const not of [Number.NaN, Infinity, [1, -Infinity], () => 1, new Date(), nested(STATE_MAX_DEPTH + 1), { ['n'.repeat(STATE_NAME_MAX_BYTES + 1)]: 1 }, { ['é'.repeat(STATE_NAME_MAX_BYTES / 2 + 1)]: 1 }, 'x'.repeat(64 * 1024 * 1024 + 1)]) expect(storable(not)).toBe(false)
+  // One that is known already counts at every depth it stands at, and one that holds itself has no end
+  const known = nested(STATE_MAX_DEPTH - 1), round: unknown[] = []
+  round.push(round)
+  expect([storable(known), storable([known]), storable([[known]]), storable([known, [known]]), storable(round), storable({ round })]).toEqual([true, true, false, false, false, false])
 })
 
 describe('wellFormedText', () => {
