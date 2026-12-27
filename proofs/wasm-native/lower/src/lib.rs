@@ -2614,7 +2614,9 @@ fn placed(m: &CompiledModule, role: Role, room: u32, number: u64) -> Result<Unit
     }
     globals.extend(&own);
     globals.extend(vector::upper_globals(m));
-    let memory_at = place.memory + ((place.who & MEMORY_MASK) >> (MEMORY - WINDOW - 1));
+    // What a module begins with belongs to its number, the memory and the tables
+    let of_number = (place.who & MEMORY_MASK) >> (MEMORY - WINDOW - 1);
+    let (memory_at, table_at) = (place.memory + of_number, place.table + of_number);
     let mut image: BTreeMap<u64, u64> = Default::default();
     let mut put = |at: u64, byte: u8| {
         let cell = image.entry(at >> 3).or_default();
@@ -2624,7 +2626,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, number: u64) -> Result<Unit
     for (d, place_of) in m.data_segments.iter().zip(&l.data) {
         let Some(at) = &d.offset else {
             if let Some((first, _)) = place_of {
-                let at = place.table + 8 * first;
+                let at = table_at + 8 * first;
                 let bytes = d.bytes.iter().enumerate();
                 bytes.for_each(|(i, byte)| put(at + i as u64, *byte));
             }
@@ -2658,7 +2660,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, number: u64) -> Result<Unit
         Ok([kind, entry as u64 | ((place.who & OWNER_MASK) >> OWNER | far) << ENTRY_MODULE])
     };
     let mut put_cell = |cell: u64, v: u64| {
-        let at = place.table + 8 * cell;
+        let at = table_at + 8 * cell;
         let bytes = v.to_le_bytes().into_iter().enumerate();
         bytes.for_each(|(k, b)| put(at + k as u64, b));
     };
