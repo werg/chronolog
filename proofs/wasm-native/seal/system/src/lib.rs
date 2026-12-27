@@ -11,15 +11,15 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use chronolog_wasi_proof_core::host::{Instance, Process, Shared, Spawner, Stop, Turn, SIGXCPU};
 use chronolog_wasi_proof_core::meter::WASM_MAX_CALL_DEPTH;
 use chronolog_wasi_proof_core::schedule::{Pick, ProcessEnd, ProcessSchedule, Refused, PROCESS_TURN_FUEL};
 use chronolog_wasi_proof_core::statement::{Invocation, ModuleIdentity};
 use chronolog_wasi_proof_core::{classify, conclude, root_process, setup_by, End};
-use chronolog_wasm_lower::program::{Border, Ended, Space, CALL, FUEL_BIT, MOST_ARGUMENTS};
-use runtime::{bytes, enter, give, must, no, number, room, say};
+use chronolog_wasm_lower::program::{Border, Ended, Space, CALL, FUEL_BIT, MEMORY, MOST_ARGUMENTS, NUMBERS, OWNER, OWNER_MASK};
+use runtime::{bear, bytes, enter, give, must, no, number, room, say, see};
 
 const PAGE_SIZE: u64 = 65_536;
 const COPY_PAGE: usize = 4096;
@@ -54,6 +54,8 @@ struct Known {
     pages: [u64; 2],
     /// Where it begins, if its lines are there.
     begins: Option<[u64; 2]>,
+    /// Whether an instance has the numbers that the module's own first state has.
+    taken: Rc<Cell<bool>>,
     imports: Rc<Vec<Import>>,
 }
 #[derive(Clone)]
@@ -68,6 +70,7 @@ struct CompiledModule {
     header: Header,
     most_pages: u64,
     begins: Option<[u64; 2]>,
+    taken: Rc<Cell<bool>>,
     imports: Rc<Vec<Import>>,
 }
 
@@ -106,6 +109,7 @@ impl Facts {
             whole_as_child: flag(4),
             has_memory: flag(6),
             begins: flag(7).then_some(begins),
+            taken: Rc::default(),
             pages,
             imports: Rc::new(imports),
         }
@@ -133,6 +137,7 @@ impl CoreCtx {
             header: Header { whole, ..of.header.clone() },
             most_pages: most.min(limit),
             begins: of.begins,
+            taken: of.taken.clone(),
             imports: of.imports.clone(),
         }))
     }
@@ -158,6 +163,8 @@ struct Pending {
 /// A program that runs. Its slots, globals, tables and memory are cells of the machine.
 struct LiveInstance {
     module: Rc<CompiledModule>,
+    /// Whose slots and globals, and whose memory: it is alone with both.
+    number: u32,
     /// Bytes of memory that it has.
     len: usize,
     fuel: i64,
@@ -170,12 +177,37 @@ struct LiveInstance {
 
 /// Fuel in the machine's time when a program came back for the last time. Nothing here costs any.
 static mut USED: u64 = 0;
-/// One memory is all that there is so far.
-static mut TAKEN: bool = false;
+/// The last number that somebody has. Those of the modules' first states come first.
+static mut LAST: u32 = 0;
+/// Which memory the window shows. The first line of this module sees that of the first program.
+static mut SEEN: u32 = 1;
+
+/// A number for a new instance, which begins as another one is now, or as a module's first state was.
+fn born(from: u32, first: bool) -> u32 {
+    // SAFETY: there is one thread
+    let number = unsafe {
+        LAST += 1;
+        LAST
+    };
+    must((number as u64) < NUMBERS);
+    // Times before the run are as many as there are numbers, so each has one that nobody else reads at
+    bear(from, number, first.then_some(number));
+    number
+}
+/// The word of a frame like this one, with another number.
+fn with(number: u32, frame: u64) -> u64 {
+    let was = (frame & OWNER_MASK) >> OWNER;
+    let change = was ^ number as u64;
+    frame ^ change << OWNER ^ change << MEMORY
+}
 
 impl Clone for LiveInstance {
     fn clone(&self) -> Self {
-        no()
+        let pending = self.pending.as_ref();
+        let pending = pending.map(|p| Pending { import: p.import, args: p.args.clone(), answer: p.answer });
+        let number = if self.at.is_some() { born(self.number, false) } else { self.number };
+        let at = self.at.map(|[line, frame]| [line, with(number, frame)]);
+        Self { module: self.module.clone(), number, at, pending, ..*self }
     }
 }
 impl Instance for LiveInstance {
@@ -183,6 +215,7 @@ impl Instance for LiveInstance {
         if !self.module.header.has_memory_export || self.len == 0 {
             return &mut [];
         }
+        self.look();
         // SAFETY: nothing of this module lies there, and while it runs the program doesn't
         unsafe { core::slice::from_raw_parts_mut(WINDOW as *mut u8, self.len) }
     }
@@ -198,20 +231,35 @@ impl LiveInstance {
         if !module.header.segments_fit {
             return Err(Stop::Trapped);
         }
-        let at = module.header.start_func.map(|_| module.begins.unwrap_or_else(|| no()));
-        let mut this = Self { module, len: 0, fuel: 0, at, started: false, pending: None, answer: 0 };
-        if at.is_some() {
-            // SAFETY: there is one thread
-            unsafe {
-                must(!TAKEN);
-                TAKEN = true;
+        let mut at = module.header.start_func.map(|_| module.begins.unwrap_or_else(|| no()));
+        let mut number = 0;
+        if let Some([_, frame]) = &mut at {
+            number = ((*frame & OWNER_MASK) >> OWNER) as u32;
+            // The first instance is the first state itself, which costs nothing
+            if module.taken.replace(true) {
+                number = born(number, true);
+                *frame = with(number, *frame);
             }
+        }
+        let mut this = Self { module, number, len: 0, fuel: 0, at, started: false, pending: None, answer: 0 };
+        if at.is_some() {
             this.measure();
         }
         Ok(this)
     }
+    /// Lets the window show its memory.
+    fn look(&self) {
+        // SAFETY: there is one thread
+        unsafe {
+            if SEEN != self.number {
+                see(self.number);
+                SEEN = self.number;
+            }
+        }
+    }
     /// How much memory it has now. It may have as much as its module and its limit say.
     fn measure(&mut self) {
+        self.look();
         let len = room(self.module.most_pages as u32) as u64 * PAGE_SIZE;
         // What lies further is out of this module's sight
         must(len < 1 << 31);
@@ -329,7 +377,9 @@ include!(concat!(env!("OUT_DIR"), "/job.rs"));
 #[no_mangle]
 pub extern "C" fn _start() {
     let mut facts = Facts(0);
-    let known = (0..facts.word()).map(|_| facts.known()).collect();
+    let known: Vec<Known> = (0..facts.word()).map(|_| facts.known()).collect();
+    // SAFETY: there is one thread
+    unsafe { LAST = known.len() as u32 };
     let ctx = Rc::new(CoreCtx { known, programs: Default::default(), counters: Default::default() });
     let asked = bytes(Space::Request, 8, number(Space::Request, 0));
     let (inv, module) = Invocation::decode(&asked).unwrap_or_else(|| no());

@@ -20,6 +20,10 @@ unsafe extern "C" {
     fn put(space: u32, to: u32, from: *const u64, n: u32) -> i32;
     #[link_name = "source_push"]
     fn pages(most: u32, _: u32, _: u32, _: u32) -> i32;
+    #[link_name = "topic_write"]
+    fn look(memory: u32, _: u32, _: u32, _: u32) -> i32;
+    #[link_name = "spawn"]
+    fn begin(from: u32, to: u32, at: u32, _: u32) -> i32;
 }
 
 /// The program goes on where the border says, until it comes back. Only for the system that runs programs, like the next two.
@@ -35,6 +39,16 @@ pub fn give(to: Border, words: &[u64]) {
 /// How many pages the program's memory has, and from now on it may have so many.
 pub fn room(most: u32) -> u32 {
     unsafe { pages(most, 0, 0, 0) as u32 }
+}
+
+/// From now on the window shows the memory with this number.
+pub fn see(memory: u32) {
+    // What is seen there changes with it, as if the call had written it
+    unsafe { look(memory, 0, 0, 0) };
+}
+/// The slots, globals and memory with the number `to`, which nobody has had so far, are those of `from`: as they were at this time before the run, or as they are now.
+pub fn bear(from: u32, to: u32, at: Option<u32>) {
+    unsafe { begin(from, to, at.unwrap_or(0), 0) };
 }
 
 pub fn no() -> ! {
