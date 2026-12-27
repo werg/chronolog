@@ -188,8 +188,8 @@ export async function steps(step: Step, quantumFuel: number, cold = false): Prom
 }
 
 /** What the program prints, which exits with 0: in a one-shot run, in a job in one step and in many, and on devices that have only the checkpoints. */
-export async function prints(body: string, quantumFuel = 100, packages?: Packages): Promise<string> {
-  const bytes = program(body), once = await oneShot(bytes, undefined, packages), step = await job(bytes, packages)
+export async function prints(body: string, quantumFuel = 100, packages?: Packages, extra = ''): Promise<string> {
+  const bytes = program(body, extra), once = await oneShot(bytes, undefined, packages), step = await job(bytes, packages)
   expect(once).toMatchObject({ exitCode: 0 })
   const whole = await steps(step, 100_000_000), kept = await steps(step, quantumFuel), loaded = await steps(step, quantumFuel, true)
   for (const outputs of [whole, kept]) expect(outputs.at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: once.stdout })
