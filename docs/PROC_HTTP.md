@@ -1,8 +1,101 @@
-# HTTP waits in the process tree
+# HTTP in the process tree
+
+A program reaches the world outside through the device of the person who runs it. A run by itself reaches nobody: it is the same for everybody who repeats it. Its job says in its record what it asks, the owner's device asks the owner, fetches, and
+delivers what comes as ordinary commands, which every replica then has.
+
+- [`/dev/http`](#exchanges-through-devhttp) is a descriptor for one exchange, whose answer the program reads as it comes. Many can be out at once.
+- [`await_http`](#one-request-at-a-time) waits for one request and gets the whole answer in one receipt. `/dev/http` replaces it.
+
+## Exchanges through /dev/http
+
+`/dev/http`, opened for reading and writing, is one exchange, for any program that can open a file.
+
+```sh
+exec 3<>/dev/http
+printf '%s\n' '{"method":"GET","url":"https://example.org/weather","headers":[["accept","text/plain"]]}' >&3
+cat <&3
+```
+
+1. **Write the request**: a line of JSON with `method`, `url`, `headers` (pairs of a name and a value; may be left out) and `length` (0 if left out), then `length` bytes of body. The writes may be cut anywhere. With the last byte the request is out, and
+   the descriptor takes no more: `PIPE` (64), or a short count for a write that goes past it.
+2. **Read the answer**: a line of canonical JSON, then the body as it comes, then the end of the file.
+   - `{"headers":[["content-type","text/plain"]],"status":200,"url":"https://example.org/weather"}`
+   - `{"detail":…,"error":…}` where there is none, and the end of the file after it. `detail` is for people and may be missing.
+   - An answer that breaks off after its first line: what came can be read, then every read is `CONNRESET` (15).
+
+| `error` | |
+| --- | --- |
+| `denied` | the person said no |
+| `blocked` | the site doesn't answer pages, or the device doesn't go there |
+| `network`, `timeout` | nothing came |
+| `too_large` | more than is taken: here a body of over 64 MiB, or the bodies of all open exchanges over the memory of a process |
+| `offline` | nobody is there who could ask, as in a one-shot run |
+| `uncertain` | it may have been sent, and nobody knows how it ended |
+| `invalid` | the request is none |
+
+It is a stream socket for all else: `fstat` says so (`stat` of the path: a character device), it blocks or answers `AGAIN` (`NONBLOCK`), works with `poll` (a write never waits), `dup`, `fork`, spawn actions and `SCM_RIGHTS`, and
+`sock_recv` and `sock_send`. `sock_shutdown` for writing ends a request that is not whole, which is `invalid`. When the last descriptor is closed the exchange is over: it leaves the record, and the device stops.
+
+- **Where.** In long-running jobs, and in one-shot runs with `posix-processes-v1`, where every request is `offline` at once. In others the path is `NOENT`. A run that opens it or finds it in `/dev` can't be proved (`WASI_PROCESS_NOT_PROVABLE`). An open that isn't for both
+  reading and writing is `ACCES`.
+- **Limits.** The first line 64 KiB, a URL 8,192 characters, 256 headers; 256 exchanges open in a job, then `MFILE`.
+- **What is refused** (`invalid`, with a `detail` that says what): another scheme than `http` and `https` (whether `http` goes out is up to the device), a user in the URL, characters outside ASCII there, `CONNECT`, `TRACE` and `TRACK`, a body with `GET` or `HEAD`, fields that the line doesn't have, line breaks
+  in a header. What the program still writes is dropped, so that it comes to read why.
+- **What is left out quietly**, since clients send it always and a browser says it itself: `host`, `connection`, `content-length`, `transfer-encoding`, `accept-encoding`, `expect`, `keep-alive`, `te`, `trailer`, `upgrade`, `proxy-*`, `sec-*`, and `cookie` unless it holds
+  a placeholder of the vault (`chronolog-secret-` and 32 hex digits). A fragment is cut off.
+- **A fork of the process** (`fork` of the process tree) has the descriptors, but the answers go to the original: the fork reads `uncertain`, or `CONNRESET` after a first line.
+
+### What the device sees
+
+The record of the process lists what is out, first by number: up to 64 exchanges or 16 KiB (one at least). The others follow as these are over.
+
+```json
+"exchanges": [{ "id": 3, "digest": "9f…", "method": "POST", "url": "https://example.org/v1/messages",
+  "headers": [["content-type", "application/json"]], "body": { "ref": "cas:sha256-…", "sha256": "5e…", "size": 812 },
+  "n": 2, "got": 4096, "taken": 1024 }]
+```
+
+- `id` counts up from 1 in the life of a process. `body` is `null` without one, and else a blob in the process topic's partition. `sha256` is the SHA-256 of the body itself, `ref` names the blob.
+- `headers` with more than 2 KiB of JSON are a blob themselves, `{ "ref", "size" }`: the same array.
+- `digest` is the SHA-256 (hex) of `chronolog/http/request/v3:` and the canonical JSON of `{ method, url, headers, body }`, with the headers themselves and `body` as `{ sha256, size }` or `null`.
+- `n` parts of the answer have come, with `got` bytes of the body, of which the program has read `taken`.
+
+The field is missing when nothing is out. `waitReason` is `input` for a job that waits for nothing but answers.
+
+### Delivering
+
+```js
+{ command: 'deliver', arguments: { pid, kind: 'http', incarnation: proc.incarnation, step: true, answers: [
+  { id: 3, digest, n: 0, approval: 'origin', via: 'direct', signer: deviceId,
+    parts: [{ head: { status: 200, headers: [['content-type', 'text/plain']], url } }, { data: 'aGVsbG8=', size: 5 }] },
+  { id: 4, digest: other, n: 7, parts: [{ data: { bodyRef: 'cas:sha256-…', content }, size: 800000 }, { end: true }] },
+] } }
+```
+
+- The parts of an answer are numbered from 0, and `n` is the number of the first one here. They are one `head`, any number of `data`, and `end`; or an `error` (from the table, with a `detail` of up to 1,024 characters) in place of the head or anywhere after it.
+- `data` is base64, or a blob of up to 16 MiB with the `content` that `content.put` gave. The process keeps the reference and copies nothing, neither into its record nor into a checkpoint. `size` is that of the bytes.
+- The answer that begins (`n: 0`) says `approval` (`once`, `origin` or `denied`), `signer` (the delivering device) and `via` (`direct` or `tendriller-relay`), which may be missing with an `error`. A refusal is `denied` with one part, the error `denied` or `invalid`, and no `via`. A later one has none of the three.
+- One delivery has at most 32 KiB of answers.
+
+There is no fence. A delivery reaches a job that computes or waits for something else, and wakes who reads or polls the exchange. It may come late, twice, or before another: a part that has come is passed over, and a delivery for an exchange that is over, for a process
+that has ended or for another `incarnation` is accepted and changes nothing. Refused are:
+
+| code | |
+| --- | --- |
+| `proc:http_owner_required` | the device isn't one of the account that owns the process |
+| `proc:http_gap` | parts before `n` haven't come |
+| `proc:http_window` | 1 MiB of the answer is unread (`got - taken`): wait until the program has read |
+| `proc:invalid_receipt` | another `digest`, or not of this form |
+| `proc:inbox_full` | the process has too much waiting: step it |
+
+The bounded model [ProcExchange](../specs/tla/ProcExchange.tla) checks that the program reads each part once and in order whatever is delivered, that no more than the window waits, and that a job that waits can always be given the next part. Tests: `wasi-proc-v3-exchange.test.ts`
+and `proc-tree-http.test.ts`.
+
+## One request at a time
 
 A resident guest asks for an external observation without performing network I/O during replay. The account that owns the process releases the request: its own device asks the person, performs the request and submits an ordinary signed delivery that records both the decision and the response. Replay consumes that recorded observation. No other device, including an administrator's, can complete the wait.
 
-## Guest ABI
+### Guest ABI
 
 Compile the guest with `compileWasmContinuation(..., { allowWasi: true, maxMemoryBytes })`. Import `chronolog_proc.await_http(ptr: i32, len: i32) -> i32` with a UTF-8 JSON `chronolog-http/v2` request. A request is at most 8,192 bytes. Include an HTTPS URL, method, and a unique ID. Only a symbolic secret binding may be included. Any data in this request becomes part of process state.
 
@@ -26,7 +119,7 @@ if (bytes > 0 && bytes <= capacity) read_last_out(receipt, bytes);
 
 A program that cannot import `chronolog_proc` (CPython's `pip`, a shell) makes the same wait through [`/dev/chronolog`](WASI_PROCESSES.md#host-calls-through-devchronolog): write `{"call":"http","request":{"id":"weather","url":"https://example.org/weather","method":"GET"}}` and a newline, then read until end of file, retrying a read that answers `AGAIN`. It reads a JSON line with the status, headers, SHA-256 and length, then the response bytes, whether the receipt inlined them or stored them as a blob.
 
-## Gateway
+### Gateway
 
 Query the settled process topic with `{ query: 'list', arguments: {} }`. A process with `status: 'waiting'` and `waitReason: 'http:' + proc.httpRequest.id` has an outstanding request. The owner's device releases only its own account's processes (`proc.owner`). Keep network release separate from the fold, and remember a dispatched request on the device so a reload does not send a write twice. A fork can share a suspended checkpoint and request while its PID, incarnation and step are distinct.
 

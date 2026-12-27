@@ -1,12 +1,13 @@
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import { postOutput, readTtyRecord, Terminal, TOSTOP, TTY_RECORD_BYTES, writeTtyRecord, type StoredTerminal, type TerminalInput } from './wasi-tty.js'
 import { ENTRY_BYTES, type HeldVisitor } from './wasi-held.js'
+import { Exchanges, HTTP_DEVICE, MAX_EXCHANGES, type ExchangeHost } from './wasi-exchange.js'
 import { MAX_MAPS, SharedMaps, type SharedContent, type SharedMap } from './wasi-shared-maps.js'
 import { SIGNALS_NOT_CAUGHT, SIGHUP, SIGWINCH, type JobSignals } from './process-signals.js'
 import { NEWS_CONTINUED, NEWS_STOPPED, PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, SIGCONT, SIGTTIN, SIGTTOU, type OutsideWait, type PipeEnd, type ProcessSchedule, type RunTime } from './process-schedule.js'
 
 // WASI preview1 errno values. All operations are synchronous and non-blocking.
-const ACCES = 2, ADDRINUSE = 3, AFNOSUPPORT = 5, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, SRCH = 71
+const ACCES = 2, ADDRINUSE = 3, AFNOSUPPORT = 5, AGAIN = 6, BADF = 8, CHILD = 12, CONNREFUSED = 14, CONNRESET = 15, SRCH = 71
 const FAULT = 21, INTR = 27, INVAL = 28, IO = 29, ISCONN = 30, MFILE = 33, MSGSIZE = 35, NOENT = 44
 const NOSYS = 52, NOTCONN = 53, NOTSOCK = 57, OPNOTSUPP = 58, DESTADDRREQ = 17, NOTTY = 59, NXIO = 60, PERM = 63, PIPE = 64
 const MAX_FDS = 1024
@@ -137,6 +138,8 @@ interface Endpoint<F = unknown> {
    * writer. The number of a pipe that is written to by nobody once somebody has, for which `fifo_opened` waits.
    */
   alone?: number
+  /** The exchange with the outside it is, by its number (`Exchanges`). It reads the answer from a pipe. */
+  exchange?: number
 }
 
 /** The two pipes of a pseudo-terminal: from its master to who reads the terminal, and back. */
@@ -151,10 +154,10 @@ interface StoredPty extends PtyPipes, StoredTerminal { readonly n: number; reado
 
 /** The device files of terminals: `/dev/ptmx`, the directory of the slaves and each of those. */
 const PTMX = '/dev/ptmx', PTS = '/dev/pts'
-const TTY_INO = 30, PTMX_INO = 31, PTS_DIR_INO = 32, PTS_INO = 2 ** 31
+const TTY_INO = 30, PTMX_INO = 31, PTS_DIR_INO = 32, HTTP_INO = 33, PTS_INO = 2 ** 31
 const NO_PTY = 0xffff_ffff
-/** What `path` or a descriptor for a terminal is shown as. */
-export interface TerminalNode { readonly name: string; readonly kind: 'device' | 'dir'; readonly ino: number }
+/** What a terminal's path, or that of `/dev/http`, is shown as. */
+export interface DeviceNode { readonly name: string; readonly kind: 'device' | 'dir'; readonly ino: number }
 
 /** The pipe ends, sockets and pseudo-terminals of a job, as a checkpoint keeps them. */
 export interface StoredEndpoints {
@@ -191,6 +194,7 @@ export class LocalNetwork {
   readonly ptys = new Map<number, Pty>()
   /** The terminal that a long-running job is at. */
   outside: Terminal | undefined
+  readonly exchanges = new Exchanges()
   /** The terminals whose masters have been closed, about whom nobody has heard yet (`JobSignals`). */
   readonly hungUp: Terminal[] = []
   nextId = 1
@@ -286,18 +290,19 @@ export class LocalNetwork {
     for (const terminal of this.terminals()) if (terminal.session === session) return terminal
     return undefined
   }
-  /** What is at `path`, for a process of `session`, where that is of terminals. */
-  terminalAt(path: string, session: number): TerminalNode | undefined {
+  /** What is at `path`, for a process of `session`, where that is of terminals or the outside. */
+  deviceAt(path: string, session: number): DeviceNode | undefined {
+    if (path === HTTP_DEVICE) return { name: 'http', kind: 'device', ino: HTTP_INO }
     if (path === PTMX) return { name: 'ptmx', kind: 'device', ino: PTMX_INO }
     if (path === PTS) return { name: 'pts', kind: 'dir', ino: PTS_DIR_INO }
     if (path === '/dev/tty') return this.terminalOf(session) === undefined ? undefined : { name: 'tty', kind: 'device', ino: TTY_INO }
     const name = /^\/dev\/pts\/(0|[1-9][0-9]{0,3})$/u.exec(path)?.[1]
     return name !== undefined && this.ptys.get(Number(name))?.terminal.gone === false ? { name, kind: 'device', ino: PTS_INO + Number(name) } : undefined
   }
-  /** Those that `/dev`, or `/dev/pts`, has of terminals, by their names. */
-  terminalsIn(directory: string, session: number): TerminalNode[] {
-    const names = directory === '/dev' ? ['ptmx', 'pts', 'tty'] : [...this.ptys.keys()].map(String).sort()
-    return names.flatMap(name => this.terminalAt(`${directory}/${name}`, session) ?? [])
+  /** Those of them that `/dev`, or `/dev/pts`, has, by their names. */
+  devicesIn(directory: string, session: number): DeviceNode[] {
+    const names = directory === '/dev' ? ['http', 'ptmx', 'pts', 'tty'] : [...this.ptys.keys()].map(String).sort()
+    return names.flatMap(name => this.deviceAt(`${directory}/${name}`, session) ?? [])
   }
 
   /** Those of the FIFO at `path`. */
@@ -320,7 +325,7 @@ export class LocalNetwork {
   passingFiles<F>(): F[] { return [...this.passing()].flatMap(fd => 'handle' in fd ? [] : [fd.file as F]) }
 
   walk(visit: HeldVisitor): void {
-    visit.bytes(16 * this.underWay)
+    visit.bytes(16 * this.underWay + this.exchanges.held)
     for (const ep of this.endpoints.values()) visit.bytes(ENTRY_BYTES + 16 * ep.pending.length + 2 * ((ep.address?.length ?? 0) + (ep.peerAddress?.length ?? 0)))
   }
 
@@ -369,6 +374,8 @@ export class LocalNetwork {
       if (ep.bound === true) this.#bound.delete(placeOf(ep, ep.address!))
       ends.push(...aloneEnds(ep))
       if (ep.pty !== undefined) ends.push(...this.leaves(ep.pty, ep.master === true))
+      const cancelled = ep.exchange === undefined ? undefined : this.exchanges.close(ep.exchange)
+      if (cancelled !== undefined) ends.push({ pipe: cancelled, end: 'write' })
       for (const queued of ep.pending) less.push({ id: queued, kept: true })
       for (const { fds } of ep.passed ?? []) {
         this.underWay -= fds.length
@@ -391,7 +398,7 @@ export class LocalNetwork {
 /** The pipe `input` of a pseudo-terminal as its line discipline has it. */
 const typedInto = (schedule: ProcessSchedule, input: number): TerminalInput => ({
   get length() { return schedule.state(input).length },
-  chunks: () => schedule.chunks(input), put: bytes => { schedule.put(input, bytes) }, clear: () => { schedule.empty(input) }, changed: () => { schedule.stir(input) },
+  chunks: () => schedule.chunks(input) as readonly Uint8Array[], put: bytes => { schedule.put(input, bytes) }, clear: () => { schedule.empty(input) }, changed: () => { schedule.stir(input) },
 })
 
 /** Whether a poll asks of a pipe's end what the other end is for. All it can hear is that nobody has that any more. */
@@ -562,6 +569,8 @@ interface ExtHost<F extends FileDescription> {
   readonly terminal?: (file: F) => Terminal | undefined
   /** Remove and return the oldest pending catchable signal, or 0. */
   readonly nextSignal?: () => number
+  /** Of a job whose exchanges reach somebody. Any other run's are `offline`. */
+  readonly exchanges?: ExchangeHost
   /** The job this process is one of. */
   readonly scheduler: ExtScheduler<F>
   /** What a start may pass a child (`SPAWN_LIMITS` by default). */
@@ -670,6 +679,7 @@ export class WasiExt<F extends FileDescription> {
   private stream(ep: Endpoint, fd: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, flags: number, fds: readonly Passed<unknown>[] = [], came?: (fds: readonly Passed<unknown>[]) => void): number {
     const pipe = write ? ep.writes : ep.reads
     if (ep.pty !== undefined) return this.throughTerminal(ep, fd, vectors, total, out, write)
+    if (ep.exchange !== undefined) return fds.length > 0 ? INVAL : this.exchange(ep, ep.exchange, fd, vectors, total, out, write, flags)
     if (ep.alone !== undefined) {
       // One that was opened without waiting for the other side waits here to write, and has nothing to read
       if (write) { const rc = this.met(ep, !this.table.nonblock.has(fd)); if (rc !== 0) return rc }
@@ -691,6 +701,22 @@ export class WasiExt<F extends FileDescription> {
     // `sock_shutdown` has closed it
     if (write) return PIPE
     this.put(out, 0)
+    return 0
+  }
+
+  /** `transfer` for an exchange with the outside. A write never waits. */
+  private exchange(ep: Endpoint, id: number, fd: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, flags: number): number {
+    const { schedule } = this.host.scheduler, { exchanges } = this.net
+    if (!write) {
+      // An answer that broke off is no whole one, however often it is read on
+      if (exchanges.isBroken(id) && schedule.state(ep.reads!).length === 0) { schedule.interrupted(this.table.pid); return CONNRESET }
+      return this.pipeTransfer(ep.reads!, vectors, total, out, false, (flags & DONT_WAIT) === 0 && !this.table.nonblock.has(fd), (flags & RECV_PEEK) !== 0)
+    }
+    // They are hashed too once the request is whole
+    this.host.charge(2 * total + vectors.length * 8)
+    const size = exchanges.write(id, gather(vectors, 0, total), schedule, this.host.exchanges)
+    if (size === 0 && total > 0) return PIPE
+    this.put(out, size)
     return 0
   }
 
@@ -758,13 +784,18 @@ export class WasiExt<F extends FileDescription> {
   private isMaster(fd: number): boolean { return this.endpoint(fd)?.master === true }
 
   /**
-   * Opens `/dev/ptmx`, which makes a pseudo-terminal, or a terminal by its name as `fd`; undefined where none has that name. It does not
-   * become the terminal of the process's session by that (`tty_control`).
+   * Opens `/dev/http` as `fd`, which begins an exchange, or `/dev/ptmx`, which makes a pseudo-terminal, or a terminal by its name; undefined where
+   * none has that name. It does not become the terminal of the process's session by that (`tty_control`).
    */
-  openTerminal(path: string, fd: number, reads: boolean, writes: boolean, nonblock: boolean): number | undefined {
+  openDevice(path: string, fd: number, reads: boolean, writes: boolean, nonblock: boolean): number | undefined {
     const { schedule, signals, halts } = this.host.scheduler, { pid } = this.table, { ptys } = this.net
     if (signals === undefined) return undefined
-    const node = this.net.terminalAt(path, this.session()), own = path === '/dev/tty' ? this.net.terminalOf(this.session()) : undefined
+    if (path === HTTP_DEVICE) {
+      halts?.(path)
+      if (!reads || !writes) return ACCES
+      return this.openExchange(fd, nonblock)
+    }
+    const node = this.net.deviceAt(path, this.session()), own = path === '/dev/tty' ? this.net.terminalOf(this.session()) : undefined
     if (node?.kind !== 'device') return undefined
     const n = path === PTMX ? null : own === undefined ? node.ino - PTS_INO : [...ptys].find(([, { terminal }]) => terminal === own)?.[0]
     // The one that the job is at is its host's
@@ -785,6 +816,18 @@ export class WasiExt<F extends FileDescription> {
       delete ptys.get(n)!.unopened
       schedule.leave({ pipe: output, end: 'write' })
     }
+    return 0
+  }
+
+  private openExchange(fd: number, nonblock: boolean): number {
+    const { schedule } = this.host.scheduler, { pid } = this.table, { exchanges } = this.net
+    if (this.endpoints.size >= MAX_JOB_ENDPOINTS || exchanges.size >= MAX_EXCHANGES) return MFILE
+    const pipe = schedule.pipe(pid), end = { pipe, end: 'write' } as const
+    this.table.handles.set(fd, this.net.create('socket', { domain: UNIX, reads: pipe, address: '', peerAddress: '', exchange: exchanges.open(pipe) }).id)
+    if (nonblock) this.table.nonblock.add(fd)
+    // Its answer is written from outside
+    schedule.keep(end)
+    schedule.close(pid, end)
     return 0
   }
 
@@ -1639,6 +1682,10 @@ export class WasiExt<F extends FileDescription> {
       if (how < 1 || how > 3) return INVAL
       if (ep.peerAddress === undefined) return NOTCONN
       if (ep.type === DGRAM) return 0
+      if (ep.exchange !== undefined) {
+        if ((how & SHUT_WRITE) !== 0) this.net.exchanges.end(ep.exchange, this.host.scheduler.schedule)
+        return 0
+      }
       const { schedule } = this.host.scheduler, { reads, writes } = ep
       if ((how & SHUT_READ) !== 0 && reads !== undefined) { delete ep.reads; schedule.shut({ pipe: reads, end: 'read' }) }
       if ((how & SHUT_WRITE) !== 0 && writes !== undefined) { delete ep.writes; schedule.shut({ pipe: writes, end: 'write' }) }

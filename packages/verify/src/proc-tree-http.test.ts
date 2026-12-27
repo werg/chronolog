@@ -9,6 +9,8 @@ import {
 import { admitPrincipal, createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
+import { requestDigest as exchangeDigest, type ListedExchange } from '../../materializer/src/wasi-exchange.js'
+import { $, num, program } from '../../materializer/src/wasi-job-test-fixture.js'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine.
@@ -561,6 +563,113 @@ describe('proc-tree dynamic linking', () => {
       for (const [pid, row] of [['a', done], ['b', fork]] as const) {
         expect(await cold.query('procs', { query: 'get', arguments: { pid } })).toEqual(row)
       }
+    }
+  })
+})
+
+describe('proc-tree exchanges through /dev/http', () => {
+  type Row = ProcessRow & { readonly exchanges?: readonly ListedExchange[]; readonly incarnation: number; readonly waitReason: string; readonly step: number }
+  const url = 'https://example.org/', head = { status: 200, headers: [['content-type', 'text/plain']], url }, HEAD = `${canonicalJson(head)}\n`
+  const asks = { method: 'GET', url, headers: [] }, digest = exchangeDigest(asks, null)
+  const open = (local: string) => `(local.set ${local} (call $open '/dev/http' (i32.const 0))) ${num(`(call $put (local.get ${local}) '{"method":"GET","url":"${url}"}\n')`)}`
+  /** Asks twice, and prints the answers one after the other. */
+  const twice = program(`${open('$m')} ${open('$s')} ${$('all', '(local.get $m)')} ${$('all', '(local.get $s)')}`)
+  const text = (value: string) => ({ data: bytesToBase64(utf8(value)), size: value.length })
+  const deliver = (incarnation: number, id: number, n: number, parts: JsonValue[], fields: Record<string, JsonValue> = {}) =>
+    ({ kind: 'http', incarnation, step: true, answers: [{ id, digest, n, parts, ...fields }] })
+
+  it('takes parts of answers without a fence, late, twice and in any order between them, the same on every replica', async context => {
+    const { app, get, send, submitOnly, sync, reopen } = await fixture(context, twice)
+    const row = async (pid = 'a') => await get(pid) as Row, let_out = { approval: 'origin', via: 'direct', signer: app.identity.id }
+    expect(await send('spawn')).toMatchObject({ outcome: 'accepted' })
+    const waiting = await row(), { incarnation } = waiting
+    expect(waiting).toMatchObject({ status: 'waiting', waitReason: 'input', httpRequest: null, stdout: '0 0 ',
+      exchanges: [1, 2].map(id => ({ id, digest, ...asks, body: null, n: 0, got: 0, taken: 0 })) })
+    // A copy has none of them, and is stepped to hear so
+    expect(await send('fork', { childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
+    expect(await row('b')).toMatchObject({ status: 'yielded' })
+    expect(await row('b')).not.toHaveProperty('exchanges')
+    expect(await send('step', { pid: 'b', fence: fence(await row('b')) })).toMatchObject({ outcome: 'accepted' })
+    expect(await row('b')).toMatchObject({ status: 'exited', stdout: '0 0 {"error":"uncertain"}\nEOF {"error":"uncertain"}\nEOF ' })
+    // Refused: what no device of these rules says
+    const before = await row()
+    for (const [payload, rejectionCode] of [
+      [deliver(incarnation, 1, 0, [{ head }]), 'proc:invalid_receipt'],
+      [deliver(incarnation, 1, 0, [{ head }], { ...let_out, signer: createLogIdentity().id }), 'proc:invalid_receipt'],
+      [deliver(incarnation, 1, 0, [{ head }], { approval: 'denied', signer: app.identity.id }), 'proc:invalid_receipt'],
+      [deliver(incarnation, 1, 0, [text('no head')], let_out), 'proc:invalid_receipt'],
+      [deliver(incarnation, 1, 0, [{ head }, { end: true }, text('more')], let_out), 'proc:invalid_receipt'],
+      [deliver(incarnation, 1, 0, [{ head }, { data: 'YWI=', size: 3 }], let_out), 'proc:invalid_receipt'],
+      [deliver(incarnation, 1, 0, [{ error: 'teapot' }], let_out), 'proc:invalid_receipt'],
+      [{ ...deliver(incarnation, 1, 0, [{ head }], { ...let_out, digest: 'ab'.repeat(32) }) }, 'proc:invalid_receipt'],
+      [deliver(incarnation, 1, 1, [text('late')]), 'proc:http_gap'],
+    ] as [Record<string, JsonValue>, string][]) expect(await send('deliver', payload)).toMatchObject({ outcome: 'rejected', rejectionCode })
+    // Nothing to do: another life of the process, and an exchange that is over
+    for (const payload of [deliver(incarnation + 1, 1, 0, [{ head }], let_out), deliver(incarnation, 7, 0, [{ head }], let_out)]) expect(await send('deliver', payload)).toMatchObject({ outcome: 'accepted' })
+    expect(await row()).toEqual(before)
+
+    expect(await send('deliver', deliver(incarnation, 1, 0, [{ head }, text('one ')], let_out))).toMatchObject({ outcome: 'accepted' })
+    const begun = await row()
+    expect(begun).toMatchObject({ status: 'waiting', stdout: `0 0 ${HEAD}one `, exchanges: [{ id: 1, n: 2, got: 4, taken: 4 }, { id: 2, n: 0 }] })
+    // Again, and two at once of which one has parts that are there
+    expect(await send('deliver', deliver(incarnation, 1, 0, [{ head }, text('one ')], let_out))).toMatchObject({ outcome: 'accepted' })
+    expect(await row()).toEqual(begun)
+    const second = await submitOnly('deliver', deliver(incarnation, 2, 0, [{ head }, text('of the second'), { end: true }], let_out))
+    const first = await submitOnly('deliver', { ...deliver(incarnation, 1, 1, [text('one '), text('two')]), step: false })
+    await sync()
+    for (const op of [first, second]) expect(await provisionally(op.materialized())).toMatchObject({ outcome: 'accepted' })
+    // What waits in the inbox is counted, too
+    expect(await row()).toMatchObject({ exchanges: [{ id: 1, n: 3, got: 7, taken: 4 }] })
+    expect(await send('deliver', deliver(incarnation, 1, 3, [{ end: true }]))).toMatchObject({ outcome: 'accepted' })
+    const done = await row()
+    expect(done).toMatchObject({ status: 'exited', stdout: `0 0 ${HEAD}one twoEOF ${HEAD}of the secondEOF ` })
+    expect(done).not.toHaveProperty('exchanges')
+    expect(await send('deliver', deliver(incarnation, 1, 3, [{ end: true }]))).toMatchObject({ outcome: 'accepted' })
+    expect(await row()).toEqual(done)
+    for (const mode of ['execute', 'trust'] as const) {
+      const cold = await reopen(mode)
+      expect(await cold.query('procs', { query: 'tree', arguments: {} })).toEqual(await app.query('procs', { query: 'tree', arguments: {} }))
+      expect(await cold.query('procs', { query: 'get', arguments: { pid: 'a' } })).toEqual(done)
+    }
+  })
+
+  it('takes answers from the owner alone, a body in blobs, and no more than its window until the program reads', async context => {
+    const { app, get, member, reopen } = await fixture(context, twice)
+    const owner = await member('owner'), stranger = await member('stranger')
+    expect(await owner.submit('spawn')).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
+    const { incarnation } = await get() as Row, let_out = (who = owner.who) => ({ approval: 'once', via: 'tendriller-relay', signer: who.id })
+    expect(await stranger.submit('deliver', deliver(incarnation, 1, 0, [{ head }], let_out(stranger.who)))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_owner_required' })
+    const blob = async (size: number, byte: number) => {
+      const content = await owner.replica.content.put(new Uint8Array(size).fill(byte), { visibility: 'public' }) as unknown as { readonly hash: string }
+      return { data: { bodyRef: `cas:sha256-${content.hash}`, content: content as unknown as JsonValue }, size }
+    }
+    const large = await blob(1_100_000, 97), small = await blob(5000, 98)
+    // The program reads the first answer first
+    expect(await owner.submit('deliver', deliver(incarnation, 2, 0, [{ head }, large], let_out()))).toMatchObject({ outcome: 'accepted' })
+    expect(await owner.submit('deliver', deliver(incarnation, 2, 2, [small]))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:http_window' })
+    expect(await owner.submit('deliver', deliver(incarnation, 1, 0, [{ head }, { data: { ...small.data, bodyRef: large.data.bodyRef }, size: 5000 }], let_out()))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:invalid_receipt' })
+    expect(await owner.submit('deliver', deliver(incarnation, 1, 0, [{ head }, small], let_out()))).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
+    expect(await get()).toMatchObject({ stdout: `0 0 ${HEAD}${'b'.repeat(5000)}`, exchanges: [{ id: 1, n: 2, got: 5000, taken: 5000 }, { id: 2, n: 2, got: 1_100_000, taken: 0 }] })
+    expect(await owner.submit('deliver', deliver(incarnation, 1, 2, [{ end: true }]))).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
+    const row = await get() as Row
+    // Its fuel for a step is over within the blob
+    expect(row).toMatchObject({ status: 'yielded', exchanges: [{ id: 2, n: 2, got: 1_100_000 }] })
+    expect(row.exchanges![0]!.taken).toBeLessThan(1_100_000)
+    expect(row.stdout).toMatch(/^a+$/u)
+    expect(await owner.submit('deliver', deliver(incarnation, 2, 2, [small, { end: true }]))).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
+    let done = await get() as Row
+    for (; done.status === 'yielded'; done = await get() as Row) {
+      expect(await owner.submit('step', { fence: fence(done) })).toMatchObject({ outcome: 'accepted' })
+      await app.sync()
+    }
+    expect(done.status).toBe('exited')
+    expect(done.stdout).toMatch(/ab{5000}EOF $/u)
+    for (const mode of ['execute', 'trust'] as const) {
+      expect(await (await reopen(mode)).query('procs', { query: 'get', arguments: { pid: 'a' } })).toEqual(done)
     }
   })
 })

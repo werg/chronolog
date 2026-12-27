@@ -490,6 +490,8 @@ and files with modes and times.
   it is `PERM`, and `NOTTY` where the terminal is not the session's. `/dev/tty` is the terminal of the session, which a `setsid` leaves: without one it is
   `NXIO` (in a one-shot run `NOENT`). `/dev/tty` and `/dev/pts/<n>` of one terminal have inodes of their own.
   A run that opens or lists a terminal, stops a process or calls `waitpid` with 2, 8 or a group cannot be proved (`WASI_PROCESS_NOT_PROVABLE`).
+- **HTTP.** `/dev/http`, where there are pseudo-terminals, is an [exchange with the outside](PROC_HTTP.md#exchanges-through-devhttp): a program writes a request to it and
+  reads the answer as it comes, as from a socket. One-shot runs reach nobody, and proofs refuse it.
 - **Faults.** A trap ends the process that made it with `SIGILL`, and an exhausted call stack with
   `SIGSEGV`: its parent reads the signal from `waitpid`. In the run's first process they end the run.
 - **Deep calls.** A program's calls nest up to 65,536 units of depth ([the rules](WASM_RULES.md#3-weighted-call-depth)), about as many as in
@@ -1223,7 +1225,7 @@ processes take the same turns, and the job gives the same output and fuel, howev
 - **What can be a process.** `fork`, `posix_spawn` and `proc_exec` of a package command, of a file in `/tmp` or on the drive, and what those
   start, at any depth. The program is made to stop where it waits when it is first needed, unless its package has that build
   ready (`tool.continuation`, or a kept build). One of which no such form can be made (several tables or memories) is `ENOEXEC`.
-- **Waiting.** `waitpid`, a read of an empty pipe, a write to a full one, `poll`, a sleep, a read of the terminal and an HTTP request
+- **Waiting.** `waitpid`, a read of an empty pipe, a write to a full one, `poll`, a sleep, a read of the terminal and of an HTTP request's answer
   stop the process that makes them. The others go on. A step ends when its `quantumFuel` is used or when nobody can go on before
   something comes from outside. `waitReason` says what the job as a whole waits for: `quantum` (one can go on), `stdin`,
   `input` (input, a time or a signal, with `waitTimeoutMs` for the first time) or `http:<id>` when there is nothing but answers to wait for. A
@@ -1231,6 +1233,8 @@ processes take the same turns, and the job gives the same output and fuel, howev
 - **The first process.** When it ends while others can still go on, `leader` has its exit code. The job goes on as long as one of
   them is ready, sleeps or waits for an answer, and one that has a session of its own (`setsid`) also while it waits for input or a signal. Then the job ends
   with the code of the first.
+- **HTTP exchanges.** `exchanges` in the process's record has the requests made through [`/dev/http`](PROC_HTTP.md#exchanges-through-devhttp) that wait for their answers, whatever the job waits for. A checkpoint
+  names the blobs of an answer that are not read yet, and copies none.
 - **Terminal and signals.** The processes share the job's terminal. A signal to the job, and Ctrl-C typed at the terminal, go to the
   process group in its foreground: that of the first process, with all that is born into it, until `tty_set_group` puts another there. Each
   takes it at its next boundary. One that [stops or continues](#job-control) does so when it comes, between two steps. The first process leads the terminal's

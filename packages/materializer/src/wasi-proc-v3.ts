@@ -2718,9 +2718,9 @@ function buildProcessHost(
     chargeOps(WASI_PROC_V3_PROCESS_START_FUEL)
     syncFuelToWasm()
   }
-  /** What is at `full` where that is of terminals, of which only jobs with signals have any. The proof guest shows none. */
-  const terminalAt = (full: string) => {
-    const { schedule, signals, halts } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.terminalAt(full, schedule.placeOf(table.pid)!.session)
+  /** What is at `full` where that is of terminals or `/dev/http`, of which only jobs with signals have any. The proof guest shows none. */
+  const deviceAt = (full: string) => {
+    const { schedule, signals, halts } = turn.scheduler, node = signals === undefined || !full.startsWith('/dev/') ? undefined : table.net.deviceAt(full, schedule.placeOf(table.pid)!.session)
     if (node !== undefined) halts?.(full)
     return node === undefined ? null : { ...node, size: 0, mode: node.kind === 'dir' ? 0o755 : 0o666, updatedAtMs: 0, readOnly: false }
   }
@@ -2743,7 +2743,7 @@ function buildProcessHost(
     const { schedule, signals, halts } = turn.scheduler, items = path === '/dev/pts' ? [] : shared.vfs.readdir(path)
     if (signals === undefined || items === null || (path !== '/dev' && path !== '/dev/pts')) return items
     halts?.(path)
-    return [...items, ...table.net.terminalsIn(path, schedule.placeOf(table.pid)!.session)].sort((a, b) => (a.name < b.name ? -1 : 1))
+    return [...items, ...table.net.devicesIn(path, schedule.placeOf(table.pid)!.session)].sort((a, b) => (a.name < b.name ? -1 : 1))
   }
 
   const fdStat = (fd: number, outPtr: number, extended = false) => {
@@ -2764,7 +2764,7 @@ function buildProcessHost(
       dv().setBigUint64((outPtr >>> 0) + 32, BigInt(fdSize(entry)), true)
       return ERRNO_SUCCESS
     }
-    const st = terminalAt(entry.path) ?? shared.vfs.stat(entry.path)
+    const st = deviceAt(entry.path) ?? shared.vfs.stat(entry.path)
     if (st === null) return ERRNO_NOENT
     if (extended) writePosixMode(dv(), outPtr, st)
     writeFilestat(outPtr, st)
@@ -2776,7 +2776,7 @@ function buildProcessHost(
     if (typeof full === 'number') return full
     const own = posixProcesses ? namedDescriptor(full) : undefined
     if (own !== undefined) return fds.has(own) || table.handles.has(own) ? fdStat(own, outPtr, extended) : ERRNO_NOENT
-    const st = terminalAt(full) ?? shared.vfs.stat(full)
+    const st = deviceAt(full) ?? shared.vfs.stat(full)
     if (st === null) return ERRNO_NOENT
     if (extended) writePosixMode(dv(), outPtr, st)
     writeFilestat(outPtr, st)
@@ -3096,14 +3096,14 @@ function buildProcessHost(
       }
       const creat = (oflags & 1) !== 0
       const wantDir = (oflags & 2) !== 0
-      const terminal = terminalAt(full)
+      const terminal = deviceAt(full)
       if (terminal !== null) {
         if (creat && (oflags & 4) !== 0) return ERRNO_EXIST
         if (terminal.kind === 'dir') {
           if (creat || (oflags & 8) !== 0) return ERRNO_ISDIR
           fds.set(fd, { kind: 'dir', path: full, writable: false, append: false, offset: 0, data: new Uint8Array(0) })
         } else {
-          const rc = wantDir ? ERRNO_NOTDIR : ext.openTerminal(full, fd, opensToRead(rightsBase), opensToWrite(rightsBase), (fdflags & 4) !== 0) ?? ERRNO_NOENT
+          const rc = wantDir ? ERRNO_NOTDIR : ext.openDevice(full, fd, opensToRead(rightsBase), opensToWrite(rightsBase), (fdflags & 4) !== 0) ?? ERRNO_NOENT
           if (rc !== ERRNO_SUCCESS) return rc
         }
         procState.nextFd = fd + 1

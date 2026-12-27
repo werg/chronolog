@@ -37,6 +37,9 @@ import { getOwn } from '../../../../canonical/src/own-key.ts';
  *   checkpoint holds them all with their pipes, and one step runs whichever can go on. `processes`
  *   lists them where there is more than the first, and `leader` says how that one ended when others
  *   go on without it. Input and signals reach the process group at the job's terminal.
+ * - What a job asks of the world outside through `/dev/http` is in `exchanges`, each with how much of its answer has come (`n` parts, `got` bytes of
+ *   the body) and how much of that its program has read (`taken`). The owner's device answers them with `deliver { kind: 'http', answers }`, in parts as they come
+ *   and whatever else the job does (docs/PROC_HTTP.md).
  * - A process that waits for an HTTP response names its request (`httpRequest`). Where another
  *   process of its job waits for something else, that is the row's `waitReason`, and the job can be
  *   stepped meanwhile.
@@ -301,6 +304,7 @@ function computeProcRoot(p) {
     inboxLen: p.inbox.length,
     waitReason: p.waitReason,
     httpRequest: p.httpRequest,
+    ...(p.exchanges ? { exchanges: p.exchanges } : {}),
     capabilities: p.capabilities,
     ...(p.packages ? { packages: p.packages } : {}),
   }));
@@ -397,6 +401,96 @@ function receiptData(input, request, tx, ctx) {
   } catch { return null; }
 }
 
+// Parts of the answers to the exchanges that a process has with the world outside (`proc.exchanges`,
+// docs/PROC_HTTP.md). They come as the owner's device gets them, without a fence: what a delivery says
+// that came before, or of an exchange that is over, changes nothing, and one that leaves a part out is refused.
+const EXCHANGE_ERRORS = ['denied', 'blocked', 'network', 'timeout', 'too_large', 'offline', 'uncertain', 'invalid'];
+const MAX_ANSWERS_BYTES = 32768;
+/** What of an answer may be there that its program has not read: the device keeps the rest until it has. */
+export const EXCHANGE_WINDOW_BYTES = 1048576;
+const MAX_PART_BYTES = 16777216;
+const hasOnly = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(k => keys.includes(k));
+
+function isAnswerPart(part) {
+  if (!hasOnly(part, ['head', 'data', 'size', 'end', 'error', 'detail'])) return false;
+  const only = keys => hasOnly(part, keys);
+  if (part.head !== undefined) {
+    const { head } = part;
+    return only(['head']) && hasOnly(head, ['status', 'headers', 'url']) && isHttpStatus(head.status) && typeof head.url === 'string' &&
+      Array.isArray(head.headers) && head.headers.every(h => Array.isArray(h) && h.length === 2 && h.every(t => typeof t === 'string'));
+  }
+  if (part.data !== undefined) {
+    if (!only(['data', 'size']) || !Number.isSafeInteger(part.size) || part.size < 1 || part.size > MAX_PART_BYTES) return false;
+    if (typeof part.data === 'string') {
+      return part.data.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(part.data) && part.size === part.data.length / 4 * 3 - (part.data.match(/=*$/)[0].length);
+    }
+    return hasOnly(part.data, ['bodyRef', 'content']) && typeof part.data.bodyRef === 'string' && CAS_REF_RE.test(part.data.bodyRef) &&
+      part.data.bodyRef === 'cas:sha256-' + (part.data.content?.hash ?? part.data.content?.id);
+  }
+  if (part.end !== undefined) return only(['end']) && part.end === true;
+  return only(['error', 'detail']) && EXCHANGE_ERRORS.includes(part.error) && (part.detail === undefined || (typeof part.detail === 'string' && part.detail.length <= 1024));
+}
+
+// An answer whose first part this is says who let the request out and by which way, like a receipt: a refusal has no way.
+function isFirstAnswer({ approval, via, signer, parts }, tx) {
+  const [first] = parts;
+  if (signer !== tx.author || (first.head === undefined && first.error === undefined)) return false;
+  if (approval === 'denied') return via === undefined && parts.length === 1 && HTTP_REFUSALS.includes(first.error);
+  return (approval === 'once' || approval === 'origin') && (via === undefined ? first.error !== undefined : HTTP_ROUTES.includes(via));
+}
+
+/** What of `answers` is new to the process: `code` where it cannot be taken; else its `exchanges` with it, and `fresh`, which is empty where nothing is. */
+function takeAnswers(proc, answers, tx) {
+  const invalid = { code: 'proc:invalid_receipt' };
+  if (answers.length === 0 || jsonBytes(answers) > MAX_ANSWERS_BYTES) return invalid;
+  const exchanges = proc.exchanges.slice(), fresh = [], content = [];
+  for (const answer of answers) {
+    if (!hasOnly(answer, ['id', 'digest', 'n', 'parts', 'approval', 'via', 'signer']) || !Number.isSafeInteger(answer.id) || !Number.isSafeInteger(answer.n) || answer.n < 0 ||
+        !Array.isArray(answer.parts) || answer.parts.length === 0 || !answer.parts.every(isAnswerPart)) return invalid;
+    const { id, n, parts } = answer, at = exchanges.findIndex(x => x.id === id);
+    if (at < 0) continue;
+    if (answer.digest !== exchanges[at].digest) return invalid;
+    if (n === 0 ? !isFirstAnswer(answer, tx) : ['approval', 'via', 'signer'].some(k => answer[k] !== undefined)) return invalid;
+    // One head before all else, and nothing after the end
+    if (parts.some((part, i) => (part.head !== undefined && n + i > 0) || ((part.end !== undefined || part.error !== undefined) && i < parts.length - 1))) return invalid;
+    const x = { ...exchanges[at] };
+    if (x.over) continue;
+    if (n > x.n) return { code: 'proc:http_gap' };
+    const rest = parts.slice(x.n - n);
+    for (const part of rest) {
+      if (part.data !== undefined) {
+        if (x.got - x.taken >= EXCHANGE_WINDOW_BYTES) return { code: 'proc:http_window' };
+        x.got += part.size;
+        if (typeof part.data !== 'string') content.push(part.data.content);
+      }
+      x.n++;
+      if (part.end !== undefined || part.error !== undefined) x.over = true;
+    }
+    if (rest.length === 0) continue;
+    exchanges[at] = x;
+    fresh.push({ id, n: x.n - rest.length, parts: rest.map(part => part.data === undefined || typeof part.data === 'string' ? part : { data: { bodyRef: part.data.bodyRef }, size: part.size }) });
+  }
+  return { exchanges, fresh, content };
+}
+
+/** The exchanges that a step says its job has, with the parts that still wait in `inbox`. */
+function withWaitingAnswers(exchanges, inbox) {
+  const byId = new Map(exchanges.map(x => [x.id, { ...x }]));
+  for (const d of inbox) {
+    if (d.kind !== 'http' || d.requestId !== undefined) continue;
+    for (const { id, parts } of JSON.parse(d.data)) {
+      const x = byId.get(id);
+      if (x === undefined) continue;
+      for (const part of parts) {
+        x.n++;
+        x.got += part.size ?? 0;
+        if (part.end !== undefined || part.error !== undefined) x.over = true;
+      }
+    }
+  }
+  return [...byId.values()];
+}
+
 function ended(proc) {
   return proc.status === 'exited' || proc.status === 'killed';
 }
@@ -450,7 +544,8 @@ const fitsRequest = inputs => {
 // a derivation's inputs hold beside `inputs`. A receipt goes first. A step has room for any of it (`takesInput`).
 function takeInbox(inputs, inbox) {
   if (inbox.length === 0 || fitsRequest(withDeliveries(inputs, inbox))) return { deliveries: inbox, left: [] };
-  const all = [...inbox.filter(d => d.kind === 'http'), ...inbox.filter(d => d.kind !== 'http')];
+  const receipt = d => d.kind === 'http' && d.requestId !== undefined;
+  const all = [...inbox.filter(receipt), ...inbox.filter(d => !receipt(d))];
   let free = REQUEST_LIMITS.maxBytes - jsonBytes(withDeliveries(inputs, [{}])), taken = 0;
   while (taken < all.length && (free -= jsonBytes(all[taken]) + 1) >= 0) taken++;
   return { deliveries: all.slice(0, taken), left: all.slice(taken) };
@@ -461,7 +556,7 @@ const withDeliveries = (inputs, deliveries) =>
 
 // Whether the input that waits for a job and `d` fit one step of it together. A receipt goes first, in the step of the same fact.
 function takesInput(cur, proc, d, tx) {
-  const receipt = d.kind === 'http';
+  const receipt = d.kind === 'http' && d.requestId !== undefined;
   if (!receipt && proc.inbox.length >= MAX_INBOX) return false;
   const waiting = receipt ? [d] : [...proc.inbox, d];
   return jsonBytes(withDeliveries(stepInputs(cur, proc, proc.halt.quantumFuel, tx), waiting)) <= REQUEST_LIMITS.maxBytes - (receipt ? 0 : REQUEST_SPARE);
@@ -485,7 +580,7 @@ function queueSignal(proc, sig, tx, nowMs) {
 }
 
 function killProc(proc, sig, signo, nowMs) {
-  const { processes, leader, ...existing } = proc;
+  const { processes, leader, exchanges, ...existing } = proc;
   const killed = {
     ...existing,
     status: 'killed',
@@ -592,7 +687,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   // Checkpoint rewind restores memory, not the process capability's fuel ledger.
   const fuelUsed = actual > accounted ? actual : accounted;
   if (budget !== undefined && fuelUsed > BigInt(budget)) return { ok: false, code: 'proc:fuel_budget' };
-  const { stdoutBytes, stderrBytes, forked, forks, processes, leader, ...kept } = proc;
+  const { stdoutBytes, stderrBytes, forked, forks, processes, leader, exchanges, ...kept } = proc;
   const wholeStdout = typeof out.stdout === 'string' ? wholeBytes(out.stdoutBytes) : stdoutBytes;
   const wholeStderr = typeof out.stderr === 'string' ? wholeBytes(out.stderrBytes) : stderrBytes;
   const next = {
@@ -638,6 +733,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     next.waitReason = waitReason;
     if (Array.isArray(out.processes)) next.processes = out.processes;
     if (out.leader !== undefined) next.leader = out.leader;
+    if (Array.isArray(out.exchanges)) next.exchanges = withWaitingAnswers(out.exchanges, left);
     next.checkpointRoot = out.checkpointRoot;
     next.nextDeadlineMs = wakeAtMs;
     next.pendingContinuation = {
@@ -882,6 +978,22 @@ export const procTreeComponent = {
       return { ok: true, state: cur, events };
     }
 
+    if (action === 'deliver' && input.kind === 'http' && Array.isArray(input.answers)) {
+      if (principalOf(tx) !== existing.owner) return { ok: false, code: 'proc:http_owner_required' };
+      const ignored = { ok: true, state, events: [{ type: 'proc.ignored', payload: { pid, kind: 'http' } }] };
+      if (ended(existing) || input.incarnation !== existing.incarnation || !existing.exchanges) return ignored;
+      const taken = takeAnswers(existing, input.answers, tx);
+      if (taken.code !== undefined) return { ok: false, code: taken.code };
+      if (taken.fresh.length === 0) return ignored;
+      const data = canonicalJson(taken.fresh, REQUEST_LIMITS);
+      // The content that it names is of the state as long as it waits
+      const delivery = { kind: 'http', data, ...(taken.content.length > 0 ? { content: taken.content } : {}), author: principalOf(tx), opId: tx.opId, timestampMs: nowMs };
+      if (!takesInput(cur, existing, delivery, tx)) return { ok: false, code: 'proc:inbox_full' };
+      const proc = { ...existing, exchanges: taken.exchanges, inbox: [...existing.inbox, delivery], lastTimeMs: nowMs };
+      proc.stateRoot = computeProcRoot(proc);
+      return stepIf(cur, proc, onlyHttp(existing) ? {} : input, tx, ctx, [{ type: 'proc.delivered', payload: { pid, kind: 'http', bytes: data.length } }]);
+    }
+
     if (action === 'deliver') {
       const kind = input.kind === 'http' ? 'http' : input.kind === 'message' ? 'message' : 'stdin';
       // The deliver rule governs stdin and messages. An HTTP observation comes
@@ -986,7 +1098,9 @@ export const procTreeComponent = {
           (input.fromCheckpointRoot !== undefined && (typeof input.fromCheckpointRoot !== 'string' || !CHECKPOINT_REF.test(input.fromCheckpointRoot)))) {
         return { ok: false, code: 'proc:invalid_checkpoint_selector' };
       }
-      let source = existing;
+      // The answers to what the process asked for are its own: its copy hears that nobody knows how they ended, in a step of its own
+      const { exchanges, ...alone } = existing;
+      let source = exchanges ? { ...alone, status: 'yielded', waitReason: null, nextDeadlineMs: null } : existing, here = true;
       if (historical) {
         const records = existing.stepHistory;
         /** @type {typeof existing | null} */
@@ -1004,7 +1118,8 @@ export const procTreeComponent = {
             (input.fromCheckpointRoot === undefined || input.fromCheckpointRoot === existing.checkpointRoot)) selected = existing;
         if (!selected) return { ok: false, code: 'proc:unknown_checkpoint' };
         if (selected.step !== existing.step || selected.checkpointRoot !== existing.checkpointRoot) {
-          const { stdoutBytes: _stdout, stdoutDeltaBytes: _delta, stdoutDeltaRef: _ref, processes: _processes, leader: _leader, ...past } = existing;
+          const { stdoutBytes: _stdout, stdoutDeltaBytes: _delta, stdoutDeltaRef: _ref, processes: _processes, leader: _leader, exchanges: _exchanges, ...past } = existing;
+          here = false;
           source = { ...past, step: selected.step, checkpointRoot: selected.checkpointRoot, ramRoot: selected.ramRoot,
             frame: selected.frame, stdout: typeof selected.stdout === 'string' ? selected.stdout : '',
             ...(selected.stdoutBytes === undefined ? {} : { stdoutBytes: selected.stdoutBytes }),
@@ -1049,7 +1164,7 @@ export const procTreeComponent = {
       child.stateRoot = computeProcRoot(child);
       const running = source.checkpointRoot !== null && existing.status !== 'exited' && existing.status !== 'killed';
       cur.procs[pid] = { ...existing, children: [...existing.children, childPid],
-        ...(running ? { forks: { ...existing.forks, [source === existing ? 'here' : 'earlier']: true } } : {}) };
+        ...(running ? { forks: { ...existing.forks, [here ? 'here' : 'earlier']: true } } : {}) };
       cur.procs[childPid] = child;
       cur.order.push(childPid);
       return {
@@ -1099,7 +1214,7 @@ export const procTreeComponent = {
         profile: 'wasi-proc-v3',
         drive: cur.drive,
         processCount: Object.keys(cur.procs).length,
-        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'setPermissions', 'vfs', 'tty', 'canvas-frame', 'await_http', 'timers'],
+        capabilities: ['spawn', 'step', 'deliver', 'resize', 'signal', 'fork', 'setPermissions', 'vfs', 'tty', 'canvas-frame', 'await_http', 'exchanges', 'timers'],
         supportsBranchPreview: true,
         supportsContinuations: true,
         supportsCowFork: true,
@@ -1108,7 +1223,7 @@ export const procTreeComponent = {
         commands: {
           spawn: { description: 'Start an ephemeral or resident process with deterministic halt, tty & permission policies' },
           step: { description: 'Advance a suspended process by one bounded quantum (enforces permissions.compute)' },
-          deliver: { description: 'Send stdin or message payload into a suspended process inbox (optional immediate step; `inputAfter`: only right after that input)' },
+          deliver: { description: 'Send stdin or message payload into a suspended process inbox (optional immediate step; `inputAfter`: only right after that input), or parts of the answers of its `exchanges`' },
           resize: { description: 'Resize virtual TTY dimensions (cols, rows) and optionally deliver SIGWINCH + step' },
           signal: { description: 'Send SIGKILL or enqueue a catchable interrupt (SIGINT/SIGTERM/SIGUSR1/SIGHUP/SIGWINCH)' },
           fork: { description: 'O(1) CoW fork a live process into a child PID sharing checkpointRoot and ramRoot' },

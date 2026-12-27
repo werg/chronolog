@@ -40,7 +40,7 @@
 - [Chronolog Wasm execution rules (`chronolog-wasm-rules/v3`)](WASM_RULES.md): normative admission, fixed-width 128-bit SIMD, fuel accounting, call-depth cap, NaN canonicalization and proof-journal binding.
 - [Faster programs](FASTER_PROGRAMS.md): how Chronolog compiles and runs Wasm faster across workers, registers, loops and noted checkpoints.
 - [Pausing, metering and page checks in one pass](OWN_PAUSING.md): the single-pass compiler (`wasm-pausing.ts`) for pausable programs, side libraries and `fork`.
-- [HTTP waits in the process tree](PROC_HTTP.md): how resident guests request external HTTPS observations (`chronolog_proc.await_http`) released only by the owning account.
+- [HTTP in the process tree](PROC_HTTP.md): how programs reach the world outside through the device of the account that runs them (`/dev/http`, `chronolog_proc.await_http`).
 - [Programs whose calls nest deeply](WASM_DEEP_CALLS.md): build-time `compileDeepCalls` transformation for compilers and proof checkers needing deeper stacks than `WASM_MAX_CALL_DEPTH`.
 - [Load once, start from there (`WASM_IMAGES`)](WASM_IMAGES.md): self-imaging Wasm modules (`guests/self-image`) that pre-load libraries once as ordinary `wasi-cas-v1` derivations.
 - [Verified finite computation prefixes](CONTINUATION_CHAINS.md): `ContinuationChain` bounded replay and independent verification over `DerivationTable`.

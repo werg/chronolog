@@ -10,6 +10,7 @@
  * same numbers as the PIDs, and the first one's is the process's PID. What is said here of a process that runs or waits is
  * said of the thread that does.
  */
+import { joinBytes } from '@chronolog/canonical'
 
 /** The fuel of one turn, after which a process lets the others go on. */
 export const PROCESS_TURN_FUEL = 100_000_000
@@ -62,6 +63,8 @@ export interface OutsideWait {
   readonly http?: string
   /** Anything sent to it. */
   readonly event?: true
+  /** What comes by a pipe that is written to from outside (`feed`): a schedule says so by itself. */
+  readonly fed?: true
 }
 
 export type Wait =
@@ -117,9 +120,20 @@ interface Scheduled {
   readonly ends: Map<string, { readonly at: PipeEnd; count: number }>
 }
 
+/** Bytes in a pipe that lie in the store: they are read there when somebody takes them. */
+export interface StoredBytes {
+  readonly byteLength: number
+  subarray(from: number, to?: number): StoredBytes
+  /** Copies as many as `target` takes, from the first on. */
+  readInto(target: Uint8Array): void
+}
+export type PipeBytes = Uint8Array | StoredBytes
+
 interface Pipe {
-  chunks: Uint8Array[]
+  chunks: PipeBytes[]
   length: number
+  /** Who writes to it is outside the job. */
+  fed: boolean
   /** The processes that hold each end. */
   readonly read: Set<number>
   readonly write: Set<number>
@@ -168,7 +182,8 @@ export interface ProcessScheduleState {
     readonly threads?: readonly { readonly tid: number; readonly wait: Wait | null; readonly interrupted?: true }[]
     readonly ends: readonly { readonly at: PipeEnd; readonly count: number }[]
   }[]
-  readonly pipes: readonly { readonly pipe: number; readonly bytes: Uint8Array }[]
+  /** `parts`: in the place of `bytes`, where some of them lie in the store. */
+  readonly pipes: readonly { readonly pipe: number; readonly bytes?: Uint8Array; readonly parts?: readonly PipeBytes[] }[]
   /** The ends that no process holds yet or any more, and that stay (`keep`), each as often as it is kept. */
   readonly kept?: readonly PipeEnd[]
 }
@@ -177,7 +192,18 @@ const NOBODY: ReadonlySet<number> = new Set()
 /** Who holds what `keep` keeps: no process. */
 const KEPT = 0
 const byPid = (a: number, b: number): number => a - b
-const outsideOf = (wait: Wait | null): OutsideWait | undefined => wait === null || wait.kind === 'child' ? undefined : wait.outside
+/** `chunks` with those of the memory that are neighbours in one. */
+function joined(chunks: readonly PipeBytes[]): PipeBytes[] {
+  const parts: PipeBytes[] = []
+  let run: Uint8Array[] = []
+  const flush = (): void => { if (run.length > 0) parts.push(joinBytes(run)); run = [] }
+  for (const chunk of chunks) {
+    if (chunk instanceof Uint8Array) run.push(chunk)
+    else { flush(); parts.push(chunk) }
+  }
+  flush()
+  return parts
+}
 
 export class ProcessSchedule {
   #nextPid = 2
@@ -228,9 +254,10 @@ export class ProcessSchedule {
     s.#procs.clear()
     s.#threads.clear()
     s.#ready.length = 0
-    for (const { pipe, bytes } of state.pipes) {
+    for (const { pipe, bytes, parts = bytes === undefined ? [] : [bytes] } of state.pipes) {
       need(pipe > 0 && pipe < state.nextPipe && !s.#pipes.has(pipe))
-      s.#pipes.set(pipe, { chunks: bytes.byteLength === 0 ? [] : [bytes], length: bytes.byteLength, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
+      const chunks = parts.filter(part => part.byteLength > 0)
+      s.#pipes.set(pipe, { chunks, length: chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0), fed: false, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
     }
     for (const { pid, parent, wait, end, memory, endedAt, interrupted, group = 1, session = 1, stopped = 0, ending = 0, news = 0, left, threads = [], ends } of state.processes) {
       need(pid > 0 && pid < state.nextPid && !s.#procs.has(pid) && memory >= 0)
@@ -286,11 +313,9 @@ export class ProcessSchedule {
         ...(threads.size < 2 && (end !== null || threads.has(pid)) ? {} : { threads: [...threads.values()].filter(t => t.tid !== pid).sort((a, b) => a.tid - b.tid).map(({ tid, wait }) => ({ tid, wait, ...interrupted(tid) })) }),
         ends: [...ends.values()].sort((a, b) => a.at.pipe - b.at.pipe || (a.at.end < b.at.end ? -1 : 1)).map(({ at, count }) => ({ at, count })),
       })),
-      pipes: [...this.#pipes].sort(([a], [b]) => a - b).map(([pipe, { chunks, length }]) => {
-        const bytes = new Uint8Array(length)
-        let at = 0
-        for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength }
-        return { pipe, bytes }
+      pipes: [...this.#pipes].sort(([a], [b]) => a - b).map(([pipe, { chunks }]) => {
+        const parts = joined(chunks), [bytes = new Uint8Array(0)] = parts
+        return parts.length < 2 && bytes instanceof Uint8Array ? { pipe, bytes } : { pipe, parts }
       }),
       ...(kept.length === 0 ? {} : { kept }),
     }
@@ -355,13 +380,19 @@ export class ProcessSchedule {
     const { end } = this.#procs.get(1)!
     if (this.#ready.some(this.#may)) return { kind: 'deadlock' }
     // Those that the first process leaves behind go on in a session of their own, or as long as what they wait for comes by itself
-    for (const { pid, tid, outside } of this.outside()) if (this.#may(tid) && (end === null || outside.until !== undefined || outside.http !== undefined || this.#procs.get(pid)!.session !== 1)) return { kind: 'idle' }
+    for (const { pid, tid, outside } of this.outside()) if (this.#may(tid) && (end === null || outside.until !== undefined || outside.http !== undefined || outside.fed === true || this.#procs.get(pid)!.session !== 1)) return { kind: 'idle' }
     return end === null ? { kind: 'deadlock' } : { kind: 'done', ...end }
   }
 
+  /** What of a wait is for something outside the job. */
+  #outsideOf(wait: Wait | null): OutsideWait | undefined {
+    if (wait === null || wait.kind === 'child') return undefined
+    const fed = wait.kind === 'pipe' && wait.ends.some(at => at.end === 'read' && this.#pipes.get(at.pipe)?.fed === true)
+    return fed ? { ...wait.outside, fed } : wait.outside
+  }
   /** The threads that wait for something outside the job, by their IDs. */
   outside(): { readonly pid: number; readonly tid: number; readonly outside: OutsideWait }[] {
-    return [...this.#threads.values()].flatMap(({ tid, of, wait }) => { const outside = outsideOf(wait); return outside === undefined ? [] : [{ pid: of.pid, tid, outside }] })
+    return [...this.#threads.values()].flatMap(({ tid, of, wait }) => { const outside = this.#outsideOf(wait); return outside === undefined ? [] : [{ pid: of.pid, tid, outside }] })
       .sort((a, b) => a.tid - b.tid)
   }
 
@@ -672,7 +703,7 @@ export class ProcessSchedule {
   pipe(pid: number): number {
     this.#one(pid)
     const pipe = this.#nextPipe++
-    this.#pipes.set(pipe, { chunks: [], length: 0, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
+    this.#pipes.set(pipe, { chunks: [], length: 0, fed: false, read: new Set(), write: new Set(), kept: { read: 0, write: 0 } })
     this.#hold(pid, { pipe, end: 'read' }, 1)
     this.#hold(pid, { pipe, end: 'write' }, 1)
     return pipe
@@ -743,8 +774,13 @@ export class ProcessSchedule {
     if (wait) this.#block(pid, { kind: 'pipe', ends: [{ pipe, end: 'write' }], room: whole })
     return 0
   }
+  /**
+   * What is written to `pipe` comes from outside the job, by `put` between two steps: who waits to read it waits for that. A checkpoint does not say so:
+   * who restores it has to.
+   */
+  feed(pipe: number, fed: boolean): void { this.#pipes.get(pipe)!.fed = fed }
   /** Puts in what `mayWrite` allowed. The bytes are the pipe's from here on. */
-  put(pipe: number, bytes: Uint8Array): void {
+  put(pipe: number, bytes: PipeBytes): void {
     if (bytes.byteLength === 0) return
     const at = this.#pipes.get(pipe)!
     at.chunks.push(bytes)
@@ -753,7 +789,7 @@ export class ProcessSchedule {
   }
 
   /** What a pipe holds, as it lies there. */
-  chunks(pipe: number): readonly Uint8Array[] { return this.#pipes.get(pipe)?.chunks ?? [] }
+  chunks(pipe: number): readonly PipeBytes[] { return this.#pipes.get(pipe)?.chunks ?? [] }
   /** Nobody gets what the pipe holds any more. */
   empty(pipe: number): void {
     const at = this.#pipes.get(pipe)
@@ -781,7 +817,9 @@ export class ProcessSchedule {
     let filled = 0, whole = 0
     while (filled < out.length) {
       const head = at.chunks[whole]!, take = Math.min(head.byteLength, out.length - filled)
-      out.set(head.subarray(0, take), filled)
+      // Before anything here changes: who lacks bytes of the store makes the call again once it has them
+      if (head instanceof Uint8Array) out.set(head.subarray(0, take), filled)
+      else head.readInto(out.subarray(filled, filled + take))
       filled += take
       if (take < head.byteLength && !keep) at.chunks[whole] = head.subarray(take); else whole++
     }
@@ -858,8 +896,8 @@ export class ProcessSchedule {
   /** What the thread `tid` waits for now. */
   waitOf(tid: number): Wait | null { return this.#threads.get(tid)?.wait ?? null }
 
-  /** The bytes in the pipes. */
-  *held(): Generator<Uint8Array> { for (const { chunks } of this.#pipes.values()) yield* chunks }
+  /** The bytes in the pipes that take memory. */
+  *held(): Generator<Uint8Array> { for (const { chunks } of this.#pipes.values()) for (const chunk of chunks) if (chunk instanceof Uint8Array) yield chunk }
 
   #block(pid: number, wait: Wait): void {
     const thread = this.#runs(pid)

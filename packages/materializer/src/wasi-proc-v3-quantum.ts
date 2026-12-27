@@ -4,13 +4,14 @@ import type { ProcessWorkers } from './process-workers.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { moduleRejection } from './wasm-compile-budget.js'
 import {
-  posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SHARED_MEMORY_PATH, WasiExt, type StoredEndpoints, type StoredWasiExt, type TerminalNode,
+  posixStatImports, writePosixMode, ExtDescriptors, LocalNetwork, packageCommand, SHARED_MEMORY_PATH, WasiExt, type StoredEndpoints, type StoredWasiExt, type DeviceNode,
 } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGNALS_NOT_ENDING, SIGSEGV, SIGWINCH, SIGXCPU } from './process-signals.js'
 import {
   DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
-  type OutsideWait, type PipeEnd, type ProcessEnd, type ProcessScheduleState,
+  type OutsideWait, type PipeBytes, type PipeEnd, type ProcessEnd, type ProcessScheduleState, type StoredBytes,
 } from './process-schedule.js'
+import { exchangeContents, type ExchangeAnswer, type ListedExchange, type StoredExchanges } from './wasi-exchange.js'
 import { DEVICE_INODES, DEVICE_NAMES, isPlainDevice, namedDescriptor, randomBlocks, randomBytes, readDevice } from './wasi-devices.js'
 import { ICANON, ECHO, postOutput, rawTermios, Terminal, TOSTOP, type StoredTerminal } from './wasi-tty.js'
 import {
@@ -23,6 +24,7 @@ import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
   CAS_BLOB_ENCODING_HEADER,
+  CasContentInvalidError,
   CasMissingNodeError,
   casRef,
   computeBlobDagHash,
@@ -162,6 +164,7 @@ interface StoredContinuationManifest {
 }
 
 export interface ProcInboxDelivery {
+  /** `http`: the receipt of the request `requestId`, or without that parts of the answers of exchanges (`ExchangeAnswer[]` in `data`). */
   readonly kind: 'stdin' | 'message' | 'signal' | 'http' | 'timer'
   /** The process of the job that a `signal` is for: the first, unless this says another. */
   readonly to?: number
@@ -274,6 +277,8 @@ interface StoredWasiHostState {
   readonly clockMs?: number
   /** The sockets of its processes. */
   readonly endpoints?: StoredEndpoints
+  /** Its exchanges with the outside, once there was one. */
+  readonly exchanges?: StoredExchanges
   /** Of a job of one process: its `StoredJobProcess.caught` and `pending`. */
   readonly caught?: string
   readonly pending?: readonly number[]
@@ -289,6 +294,8 @@ interface StoredWasiHostState {
 
 /** Whether every file `state` keeps has its content among the checkpoint's `links`, or is opened again where it is. */
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
+  const { refs, bodies } = exchangeContents(state.exchanges)
+  if (!refs.every(ref => CAS_REF_RE.test(ref) && links.has(parseCasRef(ref))) || !bodies.every(body => isStoredContent(body, links))) return false
   return Object.values(state.modes ?? {}).every(isFileMode) && [...Object.values(state.times ?? {}), state.changedNs ?? '0'].every(isFileTime) &&
     [...Object.values(state.overlayFiles), ...[...state.src?.files ?? [], ...(state.src?.forks ?? []).flatMap(fork => fork.files)].flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
     (state.openFds ?? []).every((fd, at, all) => fd.content !== undefined ? isStoredContent(fd.content, links)
@@ -391,9 +398,12 @@ interface StoredJobProcess {
   readonly threads?: readonly ({ readonly tid: number } & Pick<StoredJobProcess, 'result' | 'pollSince' | 'started'>)[]
 }
 
+/** What is in a pipe: `data`, or `parts` where some of it came as blobs, of which `size` bytes from `from` on are left. */
+interface StoredPipe { readonly pipe: number; readonly data?: string; readonly parts?: readonly (string | { readonly blob: string; readonly of: number; readonly from: number; readonly size: number })[] }
+
 /** A job of several processes, or of one with pipes or threads, between two steps. */
 interface StoredJob {
-  readonly schedule: Omit<ProcessScheduleState, 'pipes'> & { readonly pipes: readonly { readonly pipe: number; readonly data?: string }[] }
+  readonly schedule: Omit<ProcessScheduleState, 'pipes'> & { readonly pipes: readonly StoredPipe[] }
   readonly processes: readonly StoredJobProcess[]
   /** Where each is saved (`StoredProcess`), and the fuel it used in its life. One that had no turn in a step stays where it is. */
   readonly nodes: readonly { readonly pid: number; readonly ref: string; readonly used: string }[]
@@ -467,6 +477,8 @@ export interface WasiProcV3QuantumOutput {
   readonly httpRequest?: Readonly<Record<string, JsonValue>>
   /** How the first process ended while others of its job go on. */
   readonly leader?: { readonly exitCode: number; readonly signal?: number }
+  /** What it asks of the outside, and waits for answers to (docs/PROC_HTTP.md). */
+  readonly exchanges?: readonly ListedExchange[]
   /** The processes of a job of several. */
   readonly processes?: readonly { readonly pid: number; readonly ppid: number; readonly name: string; readonly state: 'ready' | 'waiting' | 'stopped'; readonly fuelUsed: string }[]
   readonly openFds?: readonly number[]
@@ -1922,6 +1934,21 @@ class ResidentGuestMemory extends GuestMemory {
   }
 }
 
+/** `size` bytes from `from` on of the blob `ref`, which has `of`. */
+function storedBytes(ref: string, of: number, from: number, size: number, store: PagedFileStore): BlobBytes {
+  let blob: BlobDagReader | undefined
+  return new BlobBytes(ref, of, () => {
+    blob ??= openBlobDagSync(store.cas, parseCasRef(ref), store.partition, missingInTree(parseCasRef(ref)))
+    if (blob.byteLength !== of) throw new CasContentInvalidError('CAS_BLOB_CANONICAL_INVALID')
+    return blob
+  }, from, size)
+}
+class BlobBytes implements StoredBytes {
+  constructor(readonly ref: string, readonly of: number, private readonly blob: () => BlobDagReader, readonly from: number, readonly byteLength: number) {}
+  subarray(from: number, to = this.byteLength): BlobBytes { return new BlobBytes(this.ref, this.of, this.blob, this.from + from, to - from) }
+  readInto(target: Uint8Array): void { this.blob().readInto(this.from, target) }
+}
+
 function buildQuantumWasiHost(init: {
   readonly state: StoredWasiHostState
   readonly schedule: ProcessSchedule
@@ -1934,6 +1961,8 @@ function buildQuantumWasiHost(init: {
   /** Terminal input delivered since the checkpoint, processed by the line discipline on arrival, and the signals. */
   readonly input: Uint8Array
   readonly signals: readonly ProcInboxDelivery[]
+  /** Parts of the answers of its exchanges. */
+  readonly answers: readonly ExchangeAnswer[]
   readonly context: JsonValue
   readonly vfs: QuantumVfs
   readonly vfsAllow: readonly string[] | undefined
@@ -2750,7 +2779,7 @@ function buildQuantumWasiHost(init: {
   function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
     table.schedule = schedule
     return new WasiExt(table, {
-      memory: u8, dataView: dv, charge, flush, nextSignal,
+      memory: u8, dataView: dv, charge, flush, nextSignal, exchanges: { file: emptyFile, room: init.tmpCap },
       terminal: file => tty !== undefined && isStdio(file) ? outside : undefined,
       write(file, offset, bytes) {
         if (tmpSub(file.path) === null && !allowed(file.path)) return ERRNO_NOTCAPABLE
@@ -2875,6 +2904,9 @@ function buildQuantumWasiHost(init: {
     return proc
   }
   if (init.state.endpoints !== undefined) net.restore(init.state.endpoints, id => open.get(id), schedule)
+  if (init.state.exchanges !== undefined) net.exchanges.restore(init.state.exchanges, body => keptFile(body, pageStore), schedule)
+  if ([...net.endpoints.values()].some(({ exchange }) => exchange !== undefined && !net.exchanges.has(exchange))) throw new Error('WASI_EXT_CHECKPOINT_LIMIT')
+  if (init.forked) net.exchanges.forked(schedule)
   for (const [fd, exclusive] of init.state.locks ?? []) {
     const holder = open.get(fd)
     if (holder !== undefined) net.locks.held.set(holder, exclusive)
@@ -2905,11 +2937,12 @@ function buildQuantumWasiHost(init: {
   }
   me = processes.get(1) ?? [...processes.values()][0]!
 
-  const terminalAt = (path: string): TerminalNode | undefined => path.startsWith('/dev/') ? net.terminalAt(path, schedule.placeOf(me.pid)!.session) : undefined
-  /** The inode of a character device: those of a one-shot run, and the terminals. */
+  /** Terminals, and `/dev/http`. */
+  const deviceAt = (path: string): DeviceNode | undefined => path.startsWith('/dev/') ? net.deviceAt(path, schedule.placeOf(me.pid)!.session) : undefined
+  /** The inode of a character device: those of a one-shot run, and `deviceAt`. */
   const deviceInode = (path: string): number | undefined => {
     if (path.startsWith('/dev/') && Object.hasOwn(DEVICE_INODES, path.slice(5))) return DEVICE_INODES[path.slice(5)]
-    const terminal = terminalAt(path)
+    const terminal = deviceAt(path)
     return terminal?.kind === 'device' ? terminal.ino : undefined
   }
   const deviceStat = (outPtr: number, ino: number, extended: boolean): number => {
@@ -2997,7 +3030,7 @@ function buildQuantumWasiHost(init: {
     if (sub === null) {
       if (!ROOT_DIRS.has(full)) return 44
       if (extended) writePosixMode(dv(), outPtr, { kind: 'dir', readOnly: true })
-      writeFilestat(outPtr, full === '/' ? ROOT_DIR : { kind: 'dir', path: full, ino: terminalAt(full)?.ino ?? DEV_DIR_INO })
+      writeFilestat(outPtr, full === '/' ? ROOT_DIR : { kind: 'dir', path: full, ino: deviceAt(full)?.ino ?? DEV_DIR_INO })
       return 0
     }
     if (!allowed(full)) return ERRNO_NOTCAPABLE
@@ -3297,14 +3330,14 @@ function buildQuantumWasiHost(init: {
         return above === null ? 44 : above === undefined || above === 'dir' ? 31 : 54
       })
       if (typeof full === 'number') return full
-      const terminal = terminalAt(full)
+      const terminal = deviceAt(full)
       if (terminal === undefined && full === '/dev/tty') return 60 // ENXIO
       if (terminal?.kind === 'device') {
         if ((oflags & 2) !== 0) return 54 // ENOTDIR
         if ((oflags & 5) === 5) return 20 // EEXIST
         const fd = me.ext.table.openSlot(me.nextFd)
         if (fd < 0) return 33
-        const rc = me.ext.openTerminal(full, fd, opensToRead(rights), opensToWrite(rights), (fdflags & 4) !== 0)
+        const rc = me.ext.openDevice(full, fd, opensToRead(rights), opensToWrite(rights), (fdflags & 4) !== 0)
         if (rc !== undefined && rc !== 0) return rc
         // Another description of the terminal that the job is at
         if (rc === undefined) me.ext.table.files.set(fd, { kind: 'stdin', path: full, data: new Uint8Array(0), offset: 0, writable: true, append: false, dirty: false })
@@ -3676,9 +3709,9 @@ function buildQuantumWasiHost(init: {
         for (const item of listed) items.set(item.name, { kind: item.kind, path: item.name, ino: item.ino })
       } else if (entry.path === '/dev') {
         const plain = DEVICE_NAMES.map(name => ({ name, kind: 'device' as const, ino: DEVICE_INODES[name]! }))
-        for (const { name, ...item } of [...plain, ...net.terminalsIn('/dev', schedule.placeOf(me.pid)!.session)].sort((a, b) => a.name < b.name ? -1 : 1)) items.set(name, item)
+        for (const { name, ...item } of [...plain, ...net.devicesIn('/dev', schedule.placeOf(me.pid)!.session)].sort((a, b) => a.name < b.name ? -1 : 1)) items.set(name, item)
       } else if (entry.path === '/dev/pts') {
-        for (const { name, ...item } of net.terminalsIn(entry.path, 0)) items.set(name, item)
+        for (const { name, ...item } of net.devicesIn(entry.path, 0)) items.set(name, item)
       } else if (sub === null) {
         items.set('dev', { kind: 'dir', ino: DEV_DIR_INO })
         items.set('mnt', { kind: 'dir', path: '/', ino: 1 })
@@ -4023,6 +4056,7 @@ function buildQuantumWasiHost(init: {
     if (echo.length > 0) stdout.push(echo)
     for (const signo of [...typed].reverse()) raise({ kind: 'signal', signo })
   }
+  net.exchanges.arrive(init.answers, schedule, (ref, size) => storedBytes(ref, size, 0, size, pageStore))
   // It wakes those that wait for it
   for (const { pid, tid, outside: { until, event, http, stdin } } of schedule.outside()) {
     me = processes.get(pid)!
@@ -4266,6 +4300,7 @@ function buildQuantumWasiHost(init: {
         ...(several ? { openFds } : openFds.length > 0 || extUsed ? { openFds, nextFd: one!.nextFd } : {}),
         ...(extUsed && !several ? { ext: one!.ext ?? { handles: [], mappings: [] }, aliases } : {}),
         ...(net.endpoints.size > 0 ? { endpoints } : {}),
+        ...(net.exchanges.used ? { exchanges: net.exchanges.snapshot(saveContent, blob => { stateBlobs.push(blob) }, hash => { stateLinks.add(hash) }) } : {}),
         ...(locks.length > 0 ? { locks } : {}),
         ...(!several && nextPid > 2 ? { nextPid } : {}),
         ...(!several && since !== undefined ? { pollSince: since } : {}),
@@ -5204,14 +5239,26 @@ async function readCheckpointState(cas: ContentAddressedStore, readPart: CasPart
 
 /** The schedule of a checkpoint with several processes. */
 async function readSchedule(cas: ContentAddressedStore, readPart: CasPartition | 'any', { schedule }: StoredJob, links: readonly string[], limits: ProcessSchedule['limits']): Promise<ProcessSchedule> {
-  const pipes = await Promise.all(schedule.pipes.map(async ({ pipe, data }) => {
-    if (data === undefined) return { pipe, bytes: NOTHING }
-    const hash = CAS_REF_RE.test(data) ? parseCasRef(data) : ''
+  const kept = (ref: string): string => {
+    const hash = CAS_REF_RE.test(ref) ? parseCasRef(ref) : ''
     if (!links.includes(hash)) throw new InvalidCheckpointError()
-    const node = await cas.get(hash, readPart)
+    return hash
+  }
+  const bytesOf = async (ref: string): Promise<Uint8Array> => {
+    const hash = kept(ref), node = await cas.get(hash, readPart)
     if (node === null) throw new MissingDependencyError(hash, 'cas')
-    return { pipe, bytes: node.bytes }
-  }))
+    return node.bytes
+  }
+  const store: PagedFileStore = { cas, partition: readPart, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }
+  const partOf = async (part: NonNullable<StoredPipe['parts']>[number]): Promise<PipeBytes> => {
+    if (typeof part === 'string') return bytesOf(part)
+    const { blob, of, from, size } = part
+    if (![of, from, size].every(n => Number.isSafeInteger(n) && n >= 0) || from + size > of) throw new InvalidCheckpointError()
+    kept(blob)
+    return storedBytes(blob, of, from, size, store)
+  }
+  const pipes = await Promise.all(schedule.pipes.map(async ({ pipe, data, parts }) =>
+    parts !== undefined ? { pipe, parts: await Promise.all(parts.map(partOf)) } : { pipe, bytes: data === undefined ? NOTHING : await bytesOf(data) }))
   return ProcessSchedule.restore({ ...schedule, pipes }, limits)
 }
 
@@ -5380,10 +5427,11 @@ async function runStep(
     // Input typed before the first quantum arrives through the terminal like later deliveries.
     const extraStdin: Uint8Array[] = state !== undefined ? [] : [typeof quantum.stdinBase64 === 'string'
       ? base64ToBytes(quantum.stdinBase64) : typeof quantum.stdin === 'string' ? utf8(quantum.stdin) : NOTHING]
-    const inbox: ProcInboxDelivery[] = [...baseState.inbox], signals: ProcInboxDelivery[] = []
+    const inbox: ProcInboxDelivery[] = [...baseState.inbox], signals: ProcInboxDelivery[] = [], answers: ExchangeAnswer[] = []
     for (const d of deliveries) {
       if (d.kind === 'stdin' && typeof d.data === 'string') extraStdin.push(utf8(d.data))
       else if (d.kind === 'signal') signals.push(d)
+      else if (d.kind === 'http' && d.requestId === undefined) answers.push(...JSON.parse(d.data ?? '[]') as ExchangeAnswer[])
       else inbox.push(d)
     }
     const rawTty = quantum.tty
@@ -5418,7 +5466,7 @@ async function runStep(
           }
         : {}),
       state: { ...baseState, inbox, ...(tty !== undefined ? { tty } : {}) },
-      input: joinBytes(extraStdin), signals,
+      input: joinBytes(extraStdin), signals, answers,
       packages: new PackageMounts({ cas, partition: readPart, packages: options.packages ?? {}, pathInodes: true }),
       // `/tmp` holds at most what the process's memory may: the descriptor's cap
       tmp: tmp ?? emptyTmp(),
@@ -5745,6 +5793,7 @@ async function runStep(
   const snapshot = host?.snapshotState(live.get(1)?.result !== undefined), content = host?.stateContent()
   const staged = host?.stagedCommands([]), commands = staged?.commands ?? []
   const waiting = host === null ? { waitReason: 'quantum' as const, waitTimeoutMs: null } : waitOf(host.schedule, options.timeMs ?? 0, id => host.requestOf(id))
+  const exchanges = host?.net.exchanges.listed(host.schedule) ?? []
   const plain = snapshot?.processes === undefined
   let checkpointRoot: string, memoryRoot: string | undefined, park: () => void
 
@@ -5802,7 +5851,10 @@ async function runStep(
       return made.push(of) - 1
     }
     const limits = [...budgets].sort(([a], [b]) => a - b).map(([pid, of]) => [pid, budget(of)] as const)
-    const pipeData = await Promise.all(pipes.map(async ({ pipe, bytes }) => bytes.byteLength === 0 ? { pipe } : { pipe, data: casRef(await cas.put(bytes, [], partition)) }))
+    const put = async (bytes: Uint8Array): Promise<string> => casRef(await cas.put(bytes, [], partition))
+    const pipeData = await Promise.all(pipes.map(async ({ pipe, bytes = NOTHING, parts }): Promise<StoredPipe> => parts !== undefined
+      ? { pipe, parts: await Promise.all(parts.map(async part => part instanceof BlobBytes ? { blob: part.ref, of: part.of, from: part.from, size: part.byteLength } : await put(part as Uint8Array))) }
+      : bytes.byteLength === 0 ? { pipe } : { pipe, data: await put(bytes) }))
     const job: StoredJob = {
       schedule: { ...queue, pipes: pipeData }, processes: snapshot.processes,
       nodes: [...nodes].sort(([a], [b]) => a - b).map(([pid, node]) => ({ pid, ...node })),
@@ -5811,7 +5863,7 @@ async function runStep(
       ...(leader === undefined ? {} : { leader }),
     }
     const links = [
-      ...[...nodes.values()].map(({ ref }) => parseCasRef(ref)), ...pipeData.flatMap(({ data }) => data === undefined ? [] : [parseCasRef(data)]),
+      ...[...nodes.values()].map(({ ref }) => parseCasRef(ref)), ...pipeData.flatMap(({ data, parts = [] }) => [...data === undefined ? [] : [data], ...parts.map(part => typeof part === 'string' ? part : part.blob)]).map(parseCasRef),
       ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : []), ...content!.links,
     ]
     // What the job used is the whole of it here
@@ -5828,6 +5880,7 @@ async function runStep(
     ...(host !== null && Object.keys(host.writes).length > 0 ? { writes: host.writes } : {}),
     ...(quantum.inspect === true && host !== null && host.schedule.live(1) ? { openFds: host.openFds() } : {}),
     ...waiting,
+    ...(exchanges.length === 0 ? {} : { exchanges }),
     ...(leader === undefined ? {} : { leader: { exitCode: leader.exitCode, ...(leader.signal === undefined ? {} : { signal: leader.signal }) } }),
     ...(plain ? {} : { processes: host!.list().slice(0, MAX_LISTED_PROCESSES).map(p => ({ ...p, fuelUsed: nodes.get(p.pid)?.used ?? '0' })) }),
     checkpointRoot,
@@ -5855,10 +5908,10 @@ function waitOf(schedule: ProcessSchedule, timeMs: number, requestOf: (id: strin
   const request = id === undefined ? undefined : requestOf(id), httpRequest = request === undefined ? {} : { httpRequest: request }
   if (schedule.ready.length > 0) return { waitReason: 'quantum', waitTimeoutMs: null, ...httpRequest }
   if (id !== undefined && waits.every(({ http }) => http !== undefined)) return { waitReason: `http:${id}`, waitTimeoutMs: null, ...httpRequest }
-  const until = Math.min(...waits.map(wait => wait.until ?? Infinity))
+  const until = Math.min(...waits.map(wait => wait.until ?? Infinity)), others = waits.filter(({ fed, stdin }) => fed !== true || stdin === true)
   return {
-    // Those that wait for each other go on when a signal comes
-    waitReason: until !== Infinity || waits.length === 0 || waits.some(({ event }) => event === true) ? 'input' : 'stdin',
+    // Those that wait for each other go on when a signal comes. What a job asks of the outside is in `exchanges`
+    waitReason: until !== Infinity || others.length === 0 || others.some(({ event }) => event === true) ? 'input' : 'stdin',
     waitTimeoutMs: until === Infinity ? null : Math.max(1, until - timeMs), ...httpRequest,
   }
 }
