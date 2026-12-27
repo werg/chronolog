@@ -527,8 +527,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   memory limit (`large_file`; the runtime counts only what is written, so such a run may well have an outcome), and an output that the runtime
   refuses, too: more than 4 MiB on stdout or stderr, or more than 64 KiB with its files and streams by reference (`large_output`).
   The guests of RISC Zero and SP1 prove no output by reference: stdout or stderr that is no text, more than 16 KiB or more than 64 files written to the drive, or more than 64 KiB in all.
-- **Many questions.** More than 255 questions to the log, a question of more than 64 KiB, and JSON
-  nested more than 30 deep.
+- **Many questions.** JSON nested more than 30 deep, a question of more than 1,000,000 bytes (the guests of RISC Zero and SP1: 64 KiB), and so many questions, or so late in a
+  long run, that the runtime may end it with `wasi:too_many_queries`: about 2,900 in a short run (those guests: more than 255).
 - **Files by reference.** The guests of RISC Zero and SP1 read no drive file that is stored as a blob and not in pages. The Wasm-native system does.
 - **Broken files.** A drive file whose pages contradict themselves: a page, or a node's child, that
   is not among the links of the node naming it. The runtime answers the read with `EIO`.

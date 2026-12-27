@@ -12,7 +12,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// The questions a run may ask before the runtime counts what they repeat (`FREE_QUERIES` of `RepeatedQueries`).
-const PROVEN_QUERIES: usize = 255;
+const FREE_QUERIES: usize = 255;
+/// The longest question. The runtime takes 16 MiB and a million parts: one of this many bytes has no more parts.
+const PROVEN_QUESTION: usize = 1_000_000;
 
 #[derive(Default)]
 pub struct Log {
@@ -25,6 +27,9 @@ pub struct Log {
     pub answers: BTreeMap<String, Json>,
     pub reads: Vec<Json>,
     seen: BTreeSet<String>,
+    /// How many of them `repeated` has, and the fuel that was used, at the most, when each was asked.
+    counted: usize,
+    repeated: u128,
     /// The content that the run has heard of (`admittedCas`): what its question names, then what answers and the content it reads name, and what it makes.
     pub heard: BTreeSet<Hash>,
     pub(crate) files: crate::log_files::Known,
@@ -33,6 +38,24 @@ pub struct Log {
 impl Log {
     pub fn may_write(&self, topic: &str) -> bool {
         self.writes_allowed.iter().any(|allowed| allowed == topic)
+    }
+
+    /// `used`: the fuel used at the end of a call. Whoever asked in it had used no more.
+    pub(crate) fn count(&mut self, used: u64) {
+        self.repeated += u128::from(used) * (self.seen.len() - self.counted) as u128;
+        self.counted = self.seen.len();
+    }
+    pub(crate) fn uncounted(&self) -> bool {
+        self.seen.len() > self.counted
+    }
+
+    /// Whether the runtime may have ended the run with `wasi:too_many_queries`. It counts for each question the fuel used before it and more
+    /// for those that came first, and in a private domain so for some of the content that was read: here for all that the run heard of.
+    pub(crate) fn asks_much(&mut self, max_fuel: u64, used: u64) -> bool {
+        self.count(used);
+        let more = self.heard.len() as u128;
+        let all = self.seen.len() as u128 + more;
+        self.seen.len() > FREE_QUERIES && self.repeated + more * u128::from(used) + all * 5_000_000 + all * all * 10_000 > u128::from(max_fuel) * 4 + 100_000_000_000
     }
 
     /// `askTopic(topic, query)`.
@@ -45,15 +68,11 @@ impl Log {
             return Ok(error("vm:read_after_write"));
         }
         let key = Json::Array(alloc::vec![Json::Str(String::from(topic)), query.clone()]).canonical_string();
-        // The default bound of `canonicalJson`; those of depth and count are far above any question here
-        if key.len() > 65_536 {
-            return Err(Stop::Unsupported(String::from("a question of more than 64 KiB")));
+        if key.len() > PROVEN_QUESTION {
+            return Err(Stop::Unsupported(String::from("a question of more than 1,000,000 bytes")));
         }
         let ans = self.answers.get(&key).cloned().ok_or_else(|| Stop::Fault(alloc::format!("WITNESS_MISSING: answer {key}")))?;
         if self.seen.insert(key) {
-            if self.seen.len() > PROVEN_QUERIES {
-                return Err(Stop::Unsupported(String::from("more than 255 questions to the log")));
-            }
             // The program gets the answer as it is written and the statement names it in canonical order: they are to be one
             let said = ans.canonical_string();
             if ans.stringify_string() != said {
