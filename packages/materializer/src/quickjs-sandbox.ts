@@ -47,7 +47,7 @@ import {
   hostBytesFuel,
 } from './fuel.js'
 import type { WasmSandbox } from './wasm-sandbox.js'
-import type { ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, JetRegistry, UsageVector } from '@chronolog/kernel'
+import type { ComputePriority, CostSchedule, Deadlines, DomainFoldHeads, UsageVector } from '@chronolog/kernel'
 import { TopicPageMiss, authorHeadKey, readSoFar } from '@chronolog/kernel'
 import { CommandDeadlines } from './command-deadlines.js'
 import { JsonBridge } from './vm-json-bridge.js'
@@ -250,10 +250,6 @@ export interface QuickJsSandboxOptions {
    * true). Outcomes and fuel are identical either way; `false` is the reference for differential tests.
    */
   readonly nestedQueryMemo?: boolean
-  /** Local accelerator registry (`JetRegistry`) for `chronolog:wasm` and `chronolog:machine` jets. */
-  readonly jetRegistry?: JetRegistry
-  /** When true, bypass all registered jets and execute canonical WebAssembly modules directly. */
-  readonly auditMode?: boolean
 }
 
 /** A domain fold's topic and author heads; authors by the ids of their keys. */
@@ -413,7 +409,7 @@ export interface ReducerInvocationInput {
   readonly maxMemoryBytes: number
   /** Deterministic fuel budget (genesis `limits.maxFuel`), shared by nested calls and host bridges. */
   readonly maxFuel: number
-  /** Optional sovereign on-log CostSchedule parameterizing the native FuelMeter jet directly. */
+  /** Optional sovereign on-log CostSchedule parameterizing the native FuelMeter directly. */
   readonly costSchedule?: CostSchedule
   /** Include deterministic `UsageVector` on `ReducerInvocationResult` (always enabled when `costSchedule` is set). */
   readonly reportUsage?: boolean
@@ -781,8 +777,6 @@ export class QuickJsSandbox {
   readonly #moduleCache = new Map<string, DecodedCasModule>()
   /** Runs the WebAssembly of programs. Few have any, so its code comes with the first call that does. */
   #wasmSandbox: WasmSandbox | null = null
-  readonly #jetRegistry: JetRegistry | undefined
-  readonly #auditMode: boolean
   /** The invocation tree running now: where the guarded CAS reports a host fault (`#guardCas`). */
   #faultLatch: StackLatch | null = null
   readonly #faultSink = { fault: (err: HostFaultError): void => { if (this.#faultLatch !== null) this.#faultLatch.hostFault ??= err } }
@@ -802,8 +796,6 @@ export class QuickJsSandbox {
     this.#unmeteredWatchdogMs = options.unmeteredWatchdogMs ?? 30_000
     this.#vmImages = options.vmImages !== false
     this.#nestedMemo = options.nestedQueryMemo !== false
-    this.#jetRegistry = options.jetRegistry
-    this.#auditMode = options.auditMode === true
   }
 
   readonly #vmImages: boolean
@@ -840,16 +832,6 @@ export class QuickJsSandbox {
   /** The heavy builtins this sandbox loads on demand. */
   get builtins(): BuiltinRuntime | undefined {
     return this.#builtins
-  }
-
-  /** Local accelerator registry configured on this sandbox, if any. */
-  get jetRegistry(): JetRegistry | undefined {
-    return this.#jetRegistry
-  }
-
-  /** Whether jets are bypassed in favor of canonical WebAssembly execution. */
-  get auditMode(): boolean {
-    return this.#auditMode
   }
 
   /** Take drivers a prefetch already loaded (so an invocation needs no interrupted first attempt). */
@@ -922,7 +904,7 @@ export class QuickJsSandbox {
     if (this.#wasmSandbox !== null) return this.#wasmSandbox
     throw new PendingWasmCompileError(async () => {
       const { WasmSandbox } = await import('./wasm-sandbox.js').catch((cause: unknown) => { throw new HostFaultError('wasm: its runtime did not load', { cause }) })
-      this.#wasmSandbox ??= new WasmSandbox({ ...(this.#jetRegistry === undefined ? {} : { jetRegistry: this.#jetRegistry }), auditMode: this.#auditMode })
+      this.#wasmSandbox ??= new WasmSandbox()
     }, () => { throw new HostFaultError('wasm: its runtime is not loaded') })
   }
 

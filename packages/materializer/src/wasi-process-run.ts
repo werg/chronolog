@@ -2,15 +2,14 @@ import { isModuleRejection, WASM_TOO_COMPLEX_REJECTION } from './wasm-compile-bu
 import { startsWithFloat } from './wasm-call-types.js'
 import { isDynamicMain } from './wasm-dynamic-linking.js'
 import { bytesToBase64, bytesToHex, compileAsyncFirst, decodeUtf8, hexToBytes, instantiateWasm, runJournal, sha256Sync, stateRun, utf8, WasmModuleCache, type RunField, type StatedRun } from '@chronolog/canonical'
-import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { getProllyEntrySync } from '@chronolog/prolly/sync'
 import { casRef, computeBlobDagHash, contentResourceHashes, parseCasRef, readBlobDag, type CasNode, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
-  executeWasiProcV3, wasiProcV3Packages, wasiProcV3Stdin, WASI_PROC_V3_PROFILE,
-  type ExecuteWasiProcV3Options, type ProcTopicQueryFn, type WasiProcV3JetInput, type WasiProcV3Reads,
+  executeWasiProcV3, wasiProcV3Packages, wasiProcV3Stdin,
+  type ExecuteWasiProcV3Options, type ProcTopicQueryFn, type WasiProcV3Instantiate, type WasiProcV3Reads,
 } from './wasi-proc-v3.js'
 import { wasiProcUsers } from './wasi-proc-v3-users.js'
 import { getCommittedVfsChildren, INVALID_READ, TOPIC_ANSWER_LIMITS, topicQueryKey, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
@@ -220,7 +219,7 @@ function noting(cas: ContentAddressedStore, seen: Map<string, CasNode>, made?: S
 }
 
 export async function runWasiProcessForProof(
-  options: Omit<ExecuteWasiProcV3Options, 'jetRegistry' | 'auditMode' | 'drvHash' | 'observer'> & {
+  options: Omit<ExecuteWasiProcV3Options, 'instantiate' | 'drvHash' | 'observer'> & {
     /** 32 random bytes, new for each run, to hide it. */
     readonly salt?: Uint8Array
     /** What the run is for, in the bytes that whoever checks a proof of it expects. Default: nothing. */
@@ -262,28 +261,18 @@ export async function runWasiProcessForProof(
     answers.set(topicQueryKey(topic, query), ans)
     return ans
   }
-  const registry = new JetRegistry({ auditSampleRate: 0 })
-  registry.register<WasiProcV3JetInput, undefined, unknown>({
-    jetId: 'wasi-process-proof-capture',
-    version: '2.0.0',
-    programHash: parseCasRef(descriptor.program),
-    profileId: WASI_PROC_V3_PROFILE,
-    async invoke(input) {
-      const value = await input.runWithEngine((bytes, imports, wasmHash) => {
-        // A root instance is created outside any host call. The runtime restarts the whole run
-        // after fetching a missing node or topic answer; the last root's fuel global is the meter.
-        const root = captured.active === 0
-        if (root) captured.violations.length = 0
-        const instance = instantiateWasm(proofModule(bytes, wasmHash), guardImports(imports, captured))
-        if (root) {
-          captured.bytes = bytes
-          captured.fuel = instance.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
-        }
-        return instance
-      })
-      return { value, usage: ZERO_USAGE, maxCallDepth: 0 }
-    },
-  })
+  const instantiate: WasiProcV3Instantiate = (bytes, imports, wasmHash) => {
+    // A root instance is created outside any host call. The runtime restarts the whole run
+    // after fetching a missing node or topic answer; the last root's fuel global is the meter.
+    const root = captured.active === 0
+    if (root) captured.violations.length = 0
+    const instance = instantiateWasm(proofModule(bytes, wasmHash), guardImports(imports, captured))
+    if (root) {
+      captured.bytes = bytes
+      captured.fuel = instance.exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
+    }
+    return instance
+  }
   let result: { readonly output: JsonValue; readonly reads: WasiProcV3Reads }
   const attempt = async () => {
     captured.bytes = undefined
@@ -296,7 +285,7 @@ export async function runWasiProcessForProof(
     got.clear()
     made.clear()
     return executeWasiProcV3({
-      ...options, ...(queryTopic === undefined ? {} : { queryTopic }), jetRegistry: registry,
+      ...options, ...(queryTopic === undefined ? {} : { queryTopic }), instantiate,
       observer: {
         reads: reads => { observed = reads },
         filesFrom: files => noting(files, opened),

@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: removed, with no replacement.** The machine emulator (`chronolog:machine`, `riscv-linux-v1`, `machineProvider`); a host descriptor (`chronolog-host-descriptor/v1`, profile `esm-quickjs`) is what remains of its descriptor, and working sets are `chronolog-hot-pages/v1`. Native engines for whole processes (`jetRegistry`, `auditMode`, `jetDiagnostics`, `runWithEngine`, jets on reducer workers, `runWithJets`, jet manifests). `finality-sovereign`.
+- **Breaking: `JetRegistry` is `VerifierJetRegistry`**, for finality verifier jets alone. A jet's `invoke` returns its answer (no `JetOutcome`), and the application option is `finalityJets`.
+
 - **Runs whose libraries share C++ exceptions or `longjmp` with other modules have proofs** ([WASI_DYNAMIC_LINKING.md](docs/WASI_DYNAMIC_LINKING.md#exceptions-across-modules)), as most of numpy, SciPy and matplotlib need it.
 - A folded run has up to 256 parts, for some 200 million steps. `print(1+1)` in Python has 88 million and takes 128.
 - **What a library's constructor does is proved as the runtime does it**: its fuel counts when nobody catches what it throws, it starts no threads, and where it asks for children while others could run, or calls deeper than 504 units, there is no proof.

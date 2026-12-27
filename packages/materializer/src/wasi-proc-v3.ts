@@ -1,8 +1,8 @@
 import type { WorkingSet } from './hot-pages.js'
 import { pushAll } from './push-all.js'
-import { assertWasmCompilable, isModuleRejection, moduleRejection } from './wasm-compile-budget.js'
+import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, getOwn, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
-import { keptProgramBytes, type ExecutionProfileId, type JetRegistry, type UsageVector } from '@chronolog/kernel'
+import { keptProgramBytes, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -99,8 +99,7 @@ import {
  *   eliminating the 9P/vsock/execd/CLI marshaling stack.
  * - `cposix/v1` deterministic semantics: clocks that go from `timeMs` with the work done and the time slept (`RunTime`),
  *   `intentId`-seeded SHA-256 CSPRNG, `noatime`, and `ENOSYS` on ambient sockets.
- * - `JetRegistry` local acceleration with `auditMode` / `shouldAudit` differential quarantine, and
- *   context-free global pure-derivation memoization when `reads.pure === true`.
+ * - context-free global pure-derivation memoization when `reads.pure === true`.
  */
 
 export { WASI_PROC_V3_DESCRIPTOR_FORMAT }
@@ -186,21 +185,6 @@ export type WasiProcV3Instantiate = (
   imports: WebAssembly.Imports,
   wasmHash: string,
 ) => { readonly exports: Readonly<Record<string, unknown>> }
-
-export interface WasiProcV3JetInput {
-  readonly programHash: string
-  readonly descriptor: WasiProcV3Descriptor
-  readonly inputs: JsonValue
-  readonly context: JsonValue
-  /**
-   * Run the same host, deterministic metering and child spawns using a local engine. The engine
-   * instantiates static modules only: a dynamic main (the program or a child) runs canonically.
-   */
-  readonly runWithEngine: (instantiate: WasiProcV3Instantiate) => Promise<{
-    readonly output: JsonValue
-    readonly reads: WasiProcV3Reads
-  }>
-}
 
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 const HEX64_RE = /^[0-9a-f]{64}$/u
@@ -2363,8 +2347,12 @@ export interface ExecuteWasiProcV3Options {
   readonly context: JsonValue
   readonly partition: CasPartition
   readonly queryTopic?: ProcTopicQueryFn
-  readonly jetRegistry?: JetRegistry
-  readonly auditMode?: boolean
+  /**
+   * Instantiates the run's static modules in place of `WebAssembly`, for a caller that records the run
+   * (`runWasiProcessForProof`). The result and fuel are the same, and it is not stored in the pure memo.
+   * A dynamic main (the program or a child) is instantiated as always.
+   */
+  readonly instantiate?: WasiProcV3Instantiate
   readonly drvHash?: string
   /** Where processes that compute may do so while others run. It shows in no result. */
   readonly workers?: ProcessWorkers
@@ -2502,7 +2490,7 @@ interface SharedProcState {
 }
 
 /**
- * Whether a module runs on this host's own engine whichever is given: the loader needs a dynamic
+ * Whether a module is instantiated here whatever `instantiate` is given: the loader needs a dynamic
  * main's own table and memory, and a fork its instance.
  */
 const ownEngine = (mod: CompiledV3Module): boolean => mod.stoppable !== undefined
@@ -3928,7 +3916,7 @@ function* runJob(
     if (!mod.segmentsFit) throw new WasiGuestTrap()
     makeRoom()
     let exports: WebAssembly.Exports, imports = host.imports
-    // A program that stops always runs on this host's own engine (`ownEngine`), and the run is the same either way
+    // A program that stops is always instantiated here (`ownEngine`), and the run is the same either way
     if (shared.instantiate === undefined || ownEngine(mod)) {
       if (mod.module === undefined) yield mod
       const module = v3Module(mod, shared.compiling)
@@ -3938,7 +3926,7 @@ function* runJob(
       if (proc.pauses === 'can') imports = pausingImports(imports, readsOf(proc))
       exports = instantiateChecked(module, imports).exports
     } else {
-      // Only a copy goes to the engine, so it cannot change what is hashed
+      // Only a copy goes to the caller, so it cannot change what is hashed
       exports = shared.instantiate(mod.bytes.slice(), imports, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes))).exports as WebAssembly.Exports
     }
     host.bindInstance(exports)
@@ -4386,21 +4374,8 @@ type WasiProcV3RunResult = {
   readonly libraries?: readonly string[]
 }
 
-/**
- * The longest run a sampled audit repeats: some 10 ms of computing. The caller waits for the
- * comparison, so that a wrong answer never leaves, and a longer run would visibly take twice as
- * long. With a rate of 1 every run is compared, however long.
- */
-const AUDIT_SAMPLE_MAX_FUEL = 50_000_000
-
-/** What a run used. One that was ended says nothing of it and may have used all it had. */
-function runFuel(output: JsonValue, maxFuel: number): number {
-  const usage = isRecord(output) ? output.usage : undefined
-  return isRecord(usage) && typeof usage.wasmOps === 'number' ? usage.wasmOps : maxFuel
-}
-
 async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined, writes: RunWrites | undefined): Promise<WasiProcV3RunResult> {
-  const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode } = options
+  const { cas, descriptor, inputs, context, partition, queryTopic, instantiate } = options
   const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const quantumDrive = isRecord(inputs) && isRecord(inputs.quantum) ? wasiDriveRoot(context) : null
   // Quantum output can depend on whether a drive is mounted even without a committed lookup.
@@ -4413,7 +4388,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   const memoKey = drvHash !== undefined && memoScope !== undefined
     ? (memoScope === 'public' ? drvHash : `${memoScope}:${drvHash}`)
     : undefined
-  if (memoKey !== undefined && auditMode !== true) {
+  if (memoKey !== undefined) {
     const memo = pureMemo(memoKey)
     if (memo !== undefined && await holdMemoContent(cas, memo)) { perfCount('wasi-proc-v3.memo-hit'); return memo.result }
   }
@@ -4502,10 +4477,9 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   const maxFuel = typeof inputs.maxFuel === 'number' && Number.isSafeInteger(inputs.maxFuel) && inputs.maxFuel > 0
     ? Math.min(inputs.maxFuel, descriptor.maxFuel)
     : descriptor.maxFuel
-  const programHash = parseCasRef(descriptor.program)
-  const runCanonical = async (instantiate?: WasiProcV3Instantiate): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
-    // The program runs (a jet's engine or the canonical one): counted on the thread that runs it
-    perfCount(instantiate === undefined ? 'wasi-proc-v3.run.canonical' : 'wasi-proc-v3.run.engine')
+  const run = async (): Promise<{ readonly output: JsonValue; readonly reads: WasiProcV3Reads }> => {
+    // The program runs: counted on the thread that runs it
+    perfCount('wasi-proc-v3.run')
     const queries = new QueriesAhead()
     const contentAhead = new ContentAhead(cas)
     let attempt = queries.attempt(false)
@@ -4832,37 +4806,5 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     }
   }
 
-  // JetRegistry dispatch with optional deterministic audit spot-check & automatic quarantine
-  const jet = jetRegistry !== undefined && auditMode !== true
-    ? jetRegistry.resolve(programHash, { profileId: WASI_PROC_V3_PROFILE as ExecutionProfileId })
-    : null
-  if (jet !== null) {
-    let jetRes
-    try {
-      jetRes = await jet.invoke({ programHash, descriptor, inputs, context, runWithEngine: runCanonical } satisfies WasiProcV3JetInput, undefined)
-    } catch (error) {
-      // Engine capability is a local decision. Retry from a fresh invocation
-      // with the portable executor and preserve ordinary guest failures.
-      if (error && typeof error === 'object' && 'code' in error && error.code === 'WASI_JET_UNSUPPORTED') return runCanonical()
-      throw error
-    }
-    const candidate = jetRes.value as { readonly output: JsonValue; readonly reads: WasiProcV3Reads }
-    // What an engine refuses is a fact of the device. Only the canonical run says that a program is
-    // no program, so that answer is always checked, whatever the sample rate.
-    const refused = isRecord(candidate.output) && isModuleRejection(candidate.output.rejected)
-    const { auditSampleRate } = jetRegistry!
-    const compared = auditSampleRate >= 1 || runFuel(candidate.output, descriptor.maxFuel) <= AUDIT_SAMPLE_MAX_FUEL
-    if (refused || compared && jetRegistry!.shouldAudit(drvHash ?? intentId)) {
-      jetRegistry!.recordAudit()
-      const oracle = await runCanonical()
-      if (canonicalJson(candidate as unknown as JsonValue) !== canonicalJson(oracle as unknown as JsonValue)) {
-        jetRegistry!.recordDivergence(jet, 'wasi-proc-v3 differential mismatch')
-        return oracle
-      }
-    }
-    if (memoKey !== undefined && partition === 'public' && candidate.reads.pure) await storePureWasiProcV3Memo(memoKey, candidate, cas, partition, writes)
-    return candidate
-  }
-
-  return runCanonical()
+  return run()
 }

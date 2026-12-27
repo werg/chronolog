@@ -8,7 +8,7 @@
  *    work waits), the nested ceiling (a chain of calls each waiting on a nested run reaches the
  *    ceiling on workers, and one level past it runs in process with the same answer), a nested run
  *    served before queued work, calls left waiting when the last worker failed, a worker still
- *    running an aborted call, compute tasks whose jets workers cannot run, and this device's writes
+ *    running an aborted call, and this device's writes
  *    folded as own work ahead of a peer's.
  * 2. Compute tasks on real worker threads: signature receipts equal in process, on one worker and
  *    on two; a worker that ran only tasks never loads QuickJS or SQLite; and a session's peer ingest
@@ -22,8 +22,8 @@ import '@chronolog/materializer'
 import { createWorkerReducerHost, type ReducerSandbox, type ReducerWorkerEndpoint, type ToWorker, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import type { DeriveScheduling } from '@chronolog/materializer'
 import {
-  ComputeSkippedError, decodeAnyEntry, decodeEntry, encodeEntry, entryId, entryRoot, JetRegistry, kernelComputeTasks, PREWARM_MIN_CHECKS, prewarmSignatures, runComputeTask, sameComputeValue, sealChecks, SIGNATURE_RECEIPTS_TASK,
-  type ChronologJet, type ComputePriority, type DomainFoldContext, type DomainProgram, type SignatureCheck, type WireJetReport,
+  ComputeSkippedError, decodeAnyEntry, decodeEntry, encodeEntry, entryId, entryRoot, kernelComputeTasks, PREWARM_MIN_CHECKS, prewarmSignatures, runComputeTask, sameComputeValue, sealChecks, SIGNATURE_RECEIPTS_TASK,
+  type ComputePriority, type DomainFoldContext, type DomainProgram, type SignatureCheck,
 } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -77,12 +77,12 @@ class ScriptedWorker {
   /** The thread dies (its calls in flight fail). */
   crash(): void { this.#onError?.(new Error('scripted crash')) }
 
-  /** Answer the oldest held invocation, with what its jets did. */
-  answerHeld(jets?: WireJetReport): void {
+  /** Answer the oldest held invocation. */
+  answerHeld(): void {
     const message = this.heldInvokes.shift()
     expect(message, 'a held invocation to answer').toBeDefined()
     if (message === undefined) return
-    this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], topics: [], perf: {}, ...(jets === undefined ? {} : { jets }) })
+    this.#toHost!({ t: 'done', id: message.id, value: { ok: true, value: 'held' }, puts: [], reads: [], topics: [], perf: {} })
   }
 
   readonly endpoint: ReducerWorkerEndpoint = {
@@ -424,13 +424,9 @@ describe('one pool: scheduling', () => {
     expect(host.degraded).toBe(false)
   })
 
-  it('keeps a worker still running an aborted call busy until its reply; that late reply\'s divergence report applies', async () => {
+  it('keeps a worker still running an aborted call busy until its reply', async () => {
     const { host, workers } = scriptedHost({ maxWorkers: 1 })
-    const divergences: unknown[] = []
-    const registry = new JetRegistry({ onDivergence: d => { divergences.push(d) } })
-    const jet = { jetId: 'safe', version: '1', programHash: 'b'.repeat(64), profileId: 'wasm-pure', worker: { module: 'unused', workerSafe: true }, invoke: () => ({ value: null, usage: { fuel: 0 }, maxCallDepth: 0 }) } as unknown as ChronologJet
-    registry.register(jet)
-    const sandbox = host.sandbox({ jetRegistry: registry })
+    const sandbox = host.sandbox({})
     sandboxes.push(sandbox)
     for (let i = 0; i < 20 && !host.workersReady; i++) await tick()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -445,30 +441,11 @@ describe('one pool: scheduling', () => {
     await tick()
     expect(workers[0]!.started).toEqual(['hold'])
     expect(host.poolStats()).toMatchObject({ waited: 1 })
-    workers[0]!.answerHeld({ hits: 1, audits: 1, quarantined: [{ jetId: 'safe', reason: 'audit-mismatch', divergence: { programHash: jet.programHash, profileId: 'wasm-pure' } }], unavailable: [] })
+    workers[0]!.answerHeld()
     await tick()
-    expect(registry.isQuarantined('safe')).toBe(true)
-    expect(divergences).toHaveLength(1)
     expect(workers[0]!.started).toEqual(['hold', 'next'])
     workers[0]!.release()
     expect(await next).toBe('next')
-  })
-
-  it('runs a compute task in process when its jets hold a live one workers cannot run; with a worker-safe one, on a worker', async () => {
-    const { host, workers } = scriptedHost({ maxWorkers: 1, hold: false })
-    await opened(host)
-    const jetOf = (jetId: string, workerSafe: boolean) => ({ jetId, version: '1', programHash: 'c'.repeat(64), worker: { module: 'unused', workerSafe }, invoke: () => ({ value: null, usage: { fuel: 0 }, maxCallDepth: 0 }) }) as unknown as ChronologJet
-    const here = new JetRegistry()
-    here.register(jetOf('session-only', false))
-    expect(await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { jets: here })).toEqual([])
-    expect([host.poolStats().inProcessCalls, workers[0]!.started]).toEqual([1, []])
-    // Quarantined, or worker-safe: the task goes to the worker
-    here.quarantine('session-only', 'test')
-    const safe = new JetRegistry()
-    safe.register(jetOf('everywhere', true))
-    expect(await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { jets: here })).toEqual([])
-    expect(await host.runTask(SIGNATURE_RECEIPTS_TASK, [], { jets: safe })).toEqual([])
-    expect([host.poolStats().inProcessCalls, workers[0]!.started]).toEqual([1, [[], []]])
   })
 
   it('folds this device\'s write as own work: it overtakes a peer\'s fact queued before it', async () => {

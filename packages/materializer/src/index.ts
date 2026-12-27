@@ -3,8 +3,8 @@ export * from './quickjs-sandbox.js'
 export { programOf, programStart, type ProgramStart } from './program-start.js'
 export * from './builtin-runtime.js'
 export {
-  detectHostJetAbi, getDefaultJetRegistry, JET_MANIFEST_FORMAT, JetRegistry, parseJetManifest, setDefaultJetRegistry,
-  type ChronologJet, type JetAbi, type JetDivergenceRecord, type JetManifest, type JetOutcome, type JetRegistryDiagnostics, type JetRegistryOptions, type QuarantinedJetInfo,
+  getDefaultVerifierJetRegistry, VerifierJetRegistry, setDefaultVerifierJetRegistry,
+  type JetDivergenceRecord, type VerifierJetRegistryDiagnostics, type VerifierJetRegistryOptions,
 } from '@chronolog/kernel'
 export * from './host-descriptor.js'
 export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'

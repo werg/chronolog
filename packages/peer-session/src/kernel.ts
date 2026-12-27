@@ -16,7 +16,6 @@ export {
   describeWasiProcV3Reads,
   describeWasiProcV3Writes,
   type WasiProcV3Instantiate,
-  type WasiProcV3JetInput,
   type DeriveReadEntry,
   type DeriveReadSet,
   MissingDependencyError,
@@ -157,20 +156,12 @@ export {
 } from '@chronolog/materializer'
 
 export {
-  detectHostJetAbi,
-  getDefaultJetRegistry,
-  JET_MANIFEST_FORMAT,
-  JetRegistry,
-  parseJetManifest,
-  setDefaultJetRegistry,
-  type ChronologJet,
-  type JetAbi,
+  getDefaultVerifierJetRegistry,
+  VerifierJetRegistry,
+  setDefaultVerifierJetRegistry,
   type JetDivergenceRecord,
-  type JetManifest,
-  type JetOutcome,
-  type JetRegistryDiagnostics,
-  type JetRegistryOptions,
-  type QuarantinedJetInfo,
+  type VerifierJetRegistryDiagnostics,
+  type VerifierJetRegistryOptions,
 } from '@chronolog/materializer'
 export { contentResourceHashes } from '@chronolog/records'
 // Content for another thread of this device, all that a turn asks for in one message

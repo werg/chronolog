@@ -45,7 +45,7 @@ A `chronolog-drv/v2` node is canonical CBOR in the CAS:
 The `wasi-proc-v3` profile (`putWasiProcV3Descriptor`, format `chronolog-wasi-process-descriptor/v4`) is the primary Chronolog-native Wasm process and process-tree runtime:
 - Mounts `chronolog/vfs` demand-paged at `/mnt` with fine-grained path/directory read-set digests (`validateWasiProcV3Reads`), immutable CAS `/pkg/<name>` tool packages (`chronolog-pkg/v1`, `runtime: 'wasi-proc-v3'`, including lazy CAS `tool.libRoot` trees), and ephemeral `/tmp`.
 - Exposes direct `chronolog_proc` host imports (`log_query`, `sql_query`, `sql_exec`, `source_query`, `source_push`, `cas_get`, `cas_put`, `sha256`, `sha1`, `deflate_raw`, `inflate_raw`, `spawn`, `await_input`, `poll_event`) and supports resumable continuations with 4 KiB Merkle pages inside `chronolog/proc-tree` (`chronolog-proc-spec/v1`).
-- Supports `JetRegistry` local acceleration with deterministic differential audit & quarantine, global context-free cross-log memoization when `reads.pure === true`, and execution claims that follow their write in an entry of their own.
+- Supports global context-free cross-log memoization when `reads.pure === true`, and execution claims that follow their write in an entry of their own.
 
 A reducer that needs to know what a run read asks for it:
 `derive({ fn, inputs, context, reads: true })` answers `{ output, reads }` instead of the output

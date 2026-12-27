@@ -448,10 +448,9 @@ signs the batches it commits, so a Raft commit is verifiable evidence.
 
 ### Jets
 
-Every fast path goes through the kernel `JetRegistry` (`packages/kernel/src/contracts.ts`,
-`chronolog-jet-manifest/v1`). There is no second mechanism. A jet is registered under
-`(programHash, profileId)` of the standard verifier program it accelerates:
-- `decideVotes` is the `anchor-quorum` verifier's jet, with a `host-js` abi;
+The one fast path is a verifier jet, a native implementation of a verifier program, held in the
+kernel `VerifierJetRegistry` (`packages/kernel/src/contracts.ts`) under the program's hash:
+- `decideVotes` is the `anchor-quorum` verifier's jet;
 - weighted and `bft-qc` signature-batch jets register the same way, if they are needed.
 
 The runtime asks the registry by the binding's program hash. An unregistered or quarantined
@@ -459,7 +458,7 @@ program always runs in the sandbox. Equivalence is shown two ways:
 - a differential property test over random vote chains, held-fact sets, segments and late
   injections (pinned program against jet, decision for decision);
 - in production, the registry's deterministic audit sampling (`auditSampleRate`), which runs the
-  pinned program beside the jet and quarantines a jet on divergence (`jetDiagnostics`).
+  pinned program beside the jet and quarantines a jet on divergence (`finalityJetDiagnostics`).
 
 The authority fold runs the incremental Datalog engine with no jet: a Rust jet was slower on
 every incremental case ([measured](AUTHORITY_MODEL.md#10-performance)).

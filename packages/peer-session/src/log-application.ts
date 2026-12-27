@@ -28,7 +28,7 @@ import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogP
 import { assertDeriveOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, readBlobDag, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterruption, DomainRows, LogEntry, GuestLimits, EntryRequest, OutboxTarget } from '@chronolog/kernel'
-import { SOURCE_TOPICS, getDefaultJetRegistry, isComputeRunner, JetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
+import { SOURCE_TOPICS, isComputeRunner, type VerifierJetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, ROOT_TOPIC, type KeyHex, type Path, type PrincipalId, type Step, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
@@ -1093,7 +1093,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'finalityJets', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
@@ -1146,10 +1146,8 @@ export interface OpenLogApplicationOptions {
    * `createNodeReducerHostAt(...)` for worker threads in Node.
    */
   readonly reducerHost?: ReducerHost
-  /** Optional local accelerator registry (`JetRegistry`) passed to the sandbox when no custom `sandbox` is supplied. Pass `null` to opt out of any process-wide default registry. */
-  readonly jetRegistry?: JetRegistry | null
-  /** When true, bypass all registered jets and execute canonical WebAssembly modules directly. */
-  readonly auditMode?: boolean
+  /** The registry finality verifier jets are asked from first (`LogSessionOptions.finalityJets`). */
+  readonly finalityJets?: LogSessionOptions['finalityJets']
   /**
    * The device's heavy builtins (`chronolog:sqlite`), loaded when a program
    * first needs one or a hint asks (docs/PERFORMANCE.md, "Lazy builtins"). Default: the given
@@ -1903,15 +1901,12 @@ export class LogApplicationSession {
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
       createBuiltinRuntime()
-    const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
     // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
     const reducerHost = options.reducerHost ?? defaultReducerHost()
     // The one worker pool also runs compute tasks (signature checks of a catch-up) where it has workers
     const computePool = isComputeRunner(reducerHost) && reducerHost.cap > 0 ? reducerHost : null
     const sandbox = options.sandbox ?? reducerHost.sandbox({
       builtins,
-      ...(resolvedJetRegistry !== undefined ? { jetRegistry: resolvedJetRegistry } : {}),
-      ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
     })
     let hints: LogBuiltinHints | null = null
     const prefetchReporter: { report?: (error: unknown) => void } = {}
@@ -1948,7 +1943,7 @@ export class LogApplicationSession {
       ...(computePool !== null ? { computePool } : {}),
       // Finality asks the session's registry first; opted out of the process default, an empty one
       // of its own (the standard verifier jets still answer, from the finality runtime's registry)
-      ...(options.jetRegistry !== undefined ? { finalityJets: options.jetRegistry ?? new JetRegistry() } : {}),
+      ...(options.finalityJets !== undefined ? { finalityJets: options.finalityJets } : {}),
     })
     if (options.lockboxes !== undefined) await session.ingestPeerLockboxes(options.lockboxes)
     const app = new LogApplicationSession(session, options, cas, sandbox)
@@ -2108,18 +2103,8 @@ export class LogApplicationSession {
     }
   }
 
-  /** Diagnostics for any `JetRegistry` attached to this session (`null` when no jets are registered). */
-  jetDiagnostics(): { readonly auditMode: boolean; readonly registry: ReturnType<JetRegistry['diagnostics']> | null } {
-    const sb = this.#sandbox as { readonly jetRegistry?: JetRegistry }
-    const registry = sb.jetRegistry ?? (this.#openOptions.jetRegistry === null ? undefined : (this.#openOptions.jetRegistry ?? undefined))
-    return {
-      auditMode: this.#openOptions.auditMode === true,
-      registry: registry?.diagnostics() ?? null,
-    }
-  }
-
   /** The standard finality verifier jets this session's decisions use (`LogSession.finalityJetDiagnostics`). */
-  finalityJetDiagnostics(): ReturnType<JetRegistry['diagnostics']> | null {
+  finalityJetDiagnostics(): ReturnType<VerifierJetRegistry['diagnostics']> | null {
     return this.session.finalityJetDiagnostics()
   }
 

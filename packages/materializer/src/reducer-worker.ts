@@ -6,7 +6,7 @@
  * host-read replies are handled as they arrive. The same code serves the host's in-process endpoint (`inProcessReducerEndpoint`).
  */
 import { perfCount, perfCounters, resetPerfCounters } from '@chronolog/canonical'
-import { detectEnvironment, kernelComputeTasks, lazyRecord, runComputeTask, WorkerJetRegistry, type ComputeTask } from '@chronolog/kernel'
+import { detectEnvironment, kernelComputeTasks, lazyRecord, runComputeTask, type ComputeTask } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { ContentAddressedStore, DEFAULT_CAS_CACHE_BYTES, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
@@ -246,8 +246,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
   const gets = new Map<number, (values: readonly (Uint8Array | null)[]) => void>()
   const asks = new Map<number, (reply: HostReadReply) => void>()
   const loopback = options.loopback === true
-  /** This worker's jets: those the running call was sent (one call runs at a time here). */
-  const jets = new WorkerJetRegistry()
   let nextRid = 0
   let current = 0
   let quickjs: WebAssembly.Module | undefined
@@ -312,9 +310,6 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     ...(quickjs === undefined ? {} : { wasmModule: quickjs }),
     ...(wire.sqlite ? { sqliteDriver: await driver() } : {}),
     ...(wire.builtins === true ? { builtins: sandboxBuiltins(sid, wire) } : {}),
-    ...(wire.auditMode === undefined ? {} : { auditMode: wire.auditMode }),
-    // The jets each call is sent (`prepare`), as the session's registry would resolve them
-    jetRegistry: jets,
     ...(wire.watchdogMs === undefined ? {} : { watchdogMs: wire.watchdogMs }),
     ...(wire.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: wire.unmeteredWatchdogMs }),
   })
@@ -399,8 +394,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     resetPerfCounters()
     for (const { partition, hash } of durable) recorded.delete(`${partition}:${hash}`)
     const puts = [...recorded.values()]
-    const report = jets.take()
-    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], ...lastTopics(id), perf, ...(report === undefined ? {} : { jets: report }) },
+    post({ t: 'done', id, ...(error === undefined ? { value } : { error }), puts, ...(job ? { durable } : {}), reads: [...reads], ...lastTopics(id), perf },
       [...puts.map(put => put.bytes.buffer as ArrayBuffer), ...durable.map(put => put.bytes.buffer as ArrayBuffer)])
   }
 
@@ -475,23 +469,18 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         }
         if (message.loopback !== undefined) { await runLoopback(message.id, call(message.loopback.cas, message.loopback.domains)); return }
         const cas = casFor(message.cid)
-        await jets.prepare(message.jets)
         await run(message.id, cas, call(cas))
         return
       }
       case 'compute': {
         // No sandbox, CAS or host read: the task is a pure function of its input
-        // Its jets: the caller's own registry in process, those it sent on a worker
         let value: unknown, error: ReturnType<typeof toWireError> | undefined
-        if (!loopback) await jets.prepare(message.jets)
-        const env = loopback ? (message.loopback?.jets === undefined ? {} : { jets: message.loopback.jets }) : { jets }
-        try { value = await runComputeTask(COMPUTE_TASKS, message.kind, message.input, env) } catch (cause) { error = toWireError(cause) }
+        try { value = await runComputeTask(COMPUTE_TASKS, message.kind, message.input) } catch (cause) { error = toWireError(cause) }
         // In process its counters were counted where they belong; a worker reports its own
         let perf: Readonly<Record<string, number>> = {}
-        const report = loopback ? undefined : jets.take()
         if (!loopback) { perf = perfCounters(); resetPerfCounters() }
         const task = COMPUTE_TASKS.get(message.kind)
-        post({ t: 'done', id: message.id, ...(error === undefined ? { value } : { error }), puts: [], reads: [], perf, ...(report === undefined ? {} : { jets: report }) },
+        post({ t: 'done', id: message.id, ...(error === undefined ? { value } : { error }), puts: [], reads: [], perf },
           loopback || error !== undefined ? [] : task?.transferOut?.(value) ?? [])
         return
       }
@@ -505,20 +494,17 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
             if (proxy !== undefined) hosted = { ...hosted, ...proxy(hostReads) }
           }
         }
-        const call = (cas: ContentAddressedStore, registry?: DerivationJobEnv['jetRegistry']) => async () => {
+        const call = (cas: ContentAddressedStore) => async () => {
           const [{ runDerivationJob }] = await Promise.all([import('./derivation-job.js'), continuations()])
-          return runDerivationJob(message.job, { ...hosted, cas, ...(registry === undefined ? {} : { jetRegistry: registry }), ...(options.processWorkers === undefined ? {} : { processWorkers: options.processWorkers }) })
+          return runDerivationJob(message.job, { ...hosted, cas, ...(options.processWorkers === undefined ? {} : { processWorkers: options.processWorkers }) })
         }
         if (message.loopback !== undefined) {
-          // In process the session's jets apply, as in a bare sandbox; on a worker, those it sent
-          const entry = sandboxes.get(message.sid)?.sandbox
-          await runLoopback(message.id, call(message.loopback.cas, entry instanceof QuickJsSandbox ? entry.jetRegistry : undefined))
+          await runLoopback(message.id, call(message.loopback.cas))
           return
         }
         const cas = casFor(message.cid)
         cas.backing.packsValues = message.packs === true
-        await jets.prepare(message.jets)
-        await run(message.id, cas, call(cas, jets), true)
+        await run(message.id, cas, call(cas), true)
         return
       }
     }

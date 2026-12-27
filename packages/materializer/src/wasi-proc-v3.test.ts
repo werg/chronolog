@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, sha256Sync, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
-import { auditSampled, JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly/sync'
 import { CAS_BLOB_CHUNK_BYTES, CAS_BLOB_FANOUT, casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, putPackageDag, putTreeDag, sha1Hex } from '@chronolog/records'
@@ -21,12 +20,11 @@ import {
   WASI_PROC_V3_PROCESSES_V1,
   WASI_PROC_V3_PROFILE,
   type WasiProcV3Descriptor,
-  type WasiProcV3JetInput,
   type WasiProcV3Output,
 } from './wasi-proc-v3.js'
 import { DerivationTable } from './derivation-table.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
-import { instrumentWasmModule, WasmModuleRejectedError } from './wasm-instrumentation.js'
+import { instrumentWasmModule } from './wasm-instrumentation.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 
 // Tiny hand-assembled WASM binary helpers (no external compiler needed for unit tests)
@@ -432,32 +430,20 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
 
     // The alternate engine shares the host on every synchronous restart and
     // every child. A byte-for-byte audit also checks the full UsageVector.
-    const registry = new JetRegistry({ auditSampleRate: 1 })
     const hashes = new Set<string>()
-    let lastResult
-    registry.register<WasiProcV3JetInput, undefined, unknown>({
-      jetId: 'v3-engine', version: '1', profileId: WASI_PROC_V3_PROFILE,
-      programHash: mainRef.slice('cas:sha256-'.length),
-      async invoke({ runWithEngine }) {
-        const value = await runWithEngine((bytes, imports, hash) => {
-          hashes.add(hash)
-          expect(bytesToHex(sha256Sync(bytes))).toBe(hash)
-          const module = new WebAssembly.Module(bytes.slice())
-          bytes.fill(0)
-          return new WebAssembly.Instance(module, imports)
-        })
-        lastResult = value
-        return { value, usage: (value.output as unknown as WasiProcV3Output).usage, maxCallDepth: 0 }
-      },
-    })
     const viaEngine = await executeWasiProcV3({
       cas, descriptor: desc, inputs: { args: ['main'], timeMs: 1_700_000_000_000, intentId: '1'.repeat(64) },
-      context: { drive: drive1 }, partition: 'public', queryTopic, jetRegistry: registry,
+      context: { drive: drive1 }, partition: 'public', queryTopic,
+      instantiate: (bytes, imports, hash) => {
+        hashes.add(hash)
+        expect(bytesToHex(sha256Sync(bytes))).toBe(hash)
+        const module = new WebAssembly.Module(bytes.slice())
+        bytes.fill(0)
+        return new WebAssembly.Instance(module, imports)
+      },
     })
     expect(hashes.size).toBe(2)
     expect(viaEngine).toEqual(res)
-    expect(lastResult).toEqual(res)
-    expect(registry.diagnostics()).toMatchObject({ audits: 1, quarantined: [] })
 
     // Fine-grained readsHold: unrelated VFS file edit keeps claim VALID!
     const driveUnrelatedEdit = await seedVfsTree(cas, { '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v2-changed' })
@@ -613,95 +599,6 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect(first.reads.pure).toBe(true)
     expect((first.output as unknown as WasiProcV3Output).stdout).toBe('pure-result')
     expect(lookupPureWasiProcV3Memo(drvHash)).toBeDefined()
-
-    // JetRegistry with auditSampleRate: 1 catches a buggy jet, quarantines it, and returns canonical oracle
-    clearPureWasiProcV3Memo()
-    const divergences: unknown[] = []
-    const registry = new JetRegistry({ auditSampleRate: 1, onDivergence: d => divergences.push(d) })
-    registry.register<WasiProcV3JetInput, undefined, unknown>({
-      jetId: 'buggy-pure-jet',
-      version: '1.0.0',
-      programHash: progRef.replace(/^cas:sha256-/u, ''),
-      profileId: WASI_PROC_V3_PROFILE,
-      invoke() {
-        return {
-          value: { output: { exitCode: 0, stdout: 'WRONG-JET-OUTPUT', stderr: '', commands: [], writes: {}, usage: ZERO_USAGE }, reads: { entries: {}, dirs: {}, log: [], pure: true } },
-          usage: ZERO_USAGE,
-          maxCallDepth: 0,
-        }
-      },
-    })
-    const audited = await executeWasiProcV3({
-      cas, descriptor: desc, inputs: { args: ['pure'], timeMs: 1, intentId: '2'.repeat(64) }, context: {}, partition: 'public', jetRegistry: registry,
-    })
-    expect((audited.output as unknown as WasiProcV3Output).stdout).toBe('pure-result')
-    expect(divergences).toHaveLength(1)
-    expect(registry.isQuarantined('buggy-pure-jet')).toBe(true)
-  })
-
-  it('a sampled audit compares short runs before they are answered, and leaves out those the caller would wait for', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const programRef = casRef(await cas.put(buildHelloWasm('right'), [], 'public'))
-    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: programRef, packages: {}, maxMemoryBytes: 2 * 65536, maxFuel: 100_000_000 } as const
-    // Of the keys, the first is one this rate samples
-    const auditSampleRate = 0.5
-    const intentId = Array.from({ length: 64 }, (_, i) => i.toString(16).padStart(64, '0')).find(key => auditSampled(auditSampleRate, key))!
-    const run = async (output: Record<string, JsonValue>, rate = auditSampleRate) => {
-      const registry = new JetRegistry({ auditSampleRate: rate, onDivergence: () => {} })
-      registry.register<WasiProcV3JetInput, undefined, unknown>({
-        jetId: 'wrong', version: '1', profileId: WASI_PROC_V3_PROFILE, programHash: programRef.slice('cas:sha256-'.length),
-        invoke: () => ({ value: { output, reads: { entries: {}, dirs: {}, log: [], pure: true } }, usage: ZERO_USAGE, maxCallDepth: 0 }),
-      })
-      const { output: answer } = await executeWasiProcV3({ cas, descriptor, inputs: { args: ['p'], timeMs: 1, intentId }, context: {}, partition: 'public', jetRegistry: registry })
-      return { stdout: (answer as { stdout?: string }).stdout, audits: registry.diagnostics().audits, quarantined: registry.isQuarantined('wrong') }
-    }
-    const wrong = (wasmOps: number) => ({ exitCode: 0, stdout: 'wrong', stderr: '', commands: [], writes: {}, usage: { ...ZERO_USAGE, wasmOps } })
-    const caught = { stdout: 'right', audits: 1, quarantined: true }
-    expect(await run(wrong(50_000_000))).toEqual(caught)
-    expect(await run(wrong(50_000_001))).toEqual({ stdout: 'wrong', audits: 0, quarantined: false })
-    expect(await run({ rejected: 'wasi:fuel_exhausted' })).toEqual({ stdout: undefined, audits: 0, quarantined: false })
-    expect(await run(wrong(50_000_001), 1)).toEqual(caught)
-  })
-
-  it('never records what an engine refuses as the result: the canonical run answers, and the engine is named', async () => {
-    clearPureWasiProcV3Memo()
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const refusing = (divergences: unknown[], programRef: string) => {
-      const registry = new JetRegistry({ auditSampleRate: 0, onDivergence: d => divergences.push(d) })
-      registry.register<WasiProcV3JetInput, undefined, unknown>({
-        jetId: 'refusing', version: '1', profileId: WASI_PROC_V3_PROFILE, programHash: programRef.slice('cas:sha256-'.length),
-        async invoke({ runWithEngine }) {
-          const value = await runWithEngine(() => { throw new WasmModuleRejectedError('an engine of this device') })
-          expect(value.output).toEqual({ rejected: 'wasi:module_rejected' })
-          return { value, usage: ZERO_USAGE, maxCallDepth: 0 }
-        },
-      })
-      return registry
-    }
-    const run = async (program: string, jetRegistry?: JetRegistry) => {
-      clearPureWasiProcV3Memo()
-      const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: {}, maxMemoryBytes: 2 * 65536, maxFuel: 1_000_000 } as const
-      return executeWasiProcV3({ cas, descriptor, inputs: { args: ['p'], timeMs: 1, intentId: '3'.repeat(64) }, context: {}, partition: 'public', ...(jetRegistry ? { jetRegistry } : {}) })
-    }
-    const valid = casRef(await cas.put(buildHelloWasm('ran'), [], 'public'))
-    const divergences: unknown[] = []
-    const registry = refusing(divergences, valid)
-    const plain = await run(valid)
-    expect((plain.output as unknown as WasiProcV3Output).stdout).toBe('ran')
-    // The same output, reads and fuel as without the engine
-    expect(await run(valid, registry)).toEqual(plain)
-    expect(divergences).toHaveLength(1)
-    expect(registry.isQuarantined('refusing')).toBe(true)
-
-    // A program the canonical run refuses too is refused, and that is no fault of the engine
-    const noStart = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, ...section(5, [1, 1, 1, 1]), ...section(7, [1, ...str('memory'), 2, 0]))
-    const invalid = casRef(await cas.put(noStart, [], 'public')), agreed: unknown[] = []
-    const agreeing = refusing(agreed, invalid)
-    const refusedPlain = await run(invalid)
-    expect(refusedPlain.output).toEqual({ rejected: 'wasi:module_rejected' })
-    expect(await run(invalid, agreeing)).toEqual(refusedPlain)
-    expect(agreed).toEqual([])
-    expect(agreeing.isQuarantined('refusing')).toBe(false)
   })
 })
 

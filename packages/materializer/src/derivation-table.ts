@@ -1,6 +1,6 @@
 import { bytesToBase64, getOwn, utf8, perfCount } from '@chronolog/canonical'
 import { claimsIn, sealedClaim, type SealedClaim } from '@chronolog/derivations'
-import { FoldInterruptedError, loadedTopic, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type LogEntry, type PendingStep, type UsageVector } from '@chronolog/kernel'
+import { FoldInterruptedError, loadedTopic, type ComputePriority, type LogEntry, type PendingStep, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, contentResourceHashes, parseCasRef, prefetchMerklePages, putBlobDag, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { DeriveKeyMemo, deriveInputsRef, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
@@ -396,21 +396,6 @@ export interface DerivationAttestation {
 }
 
 export type DerivationDescriptor = HostDescriptor | WasiProcV3Descriptor
-
-/**
- * Whether `job` must run on this thread for its jet: `registry` would answer it with a live jet
- * (`JetRegistry.resolve`'s rule: the exact profile entry, else the profile-free one, and none if that
- * is quarantined; no hit counted) that the sandbox's workers cannot run (no worker-safe entry, or a
- * worker could not build it). Only `wasi-proc-v3` runs take jets; an audit-mode run never does.
- */
-function jetStaysHere(job: DerivationJob, registry: JetRegistry | undefined, runsOnWorkers: (jet: ChronologJet) => boolean): boolean {
-  if (registry === undefined || job.kind !== 'wasi-proc-v3' || job.auditMode === true) return false
-  const programHash = parseCasRef(job.descriptor.program)
-  const profileId = WASI_PROC_V3_PROFILE as ExecutionProfileId
-  const jets = registry.list().filter(j => j.programHash === programHash)
-  const jet = jets.find(j => j.profileId === profileId) ?? jets.find(j => j.profileId === undefined)
-  return jet !== undefined && !registry.isQuarantined(jet.jetId) && !runsOnWorkers(jet)
-}
 
 /** How many contexts' answers of one derivation a table keeps for `#sameRun`. */
 const SAME_RUN_KEPT = 4
@@ -813,8 +798,8 @@ export class DerivationTable implements DeriveHost {
     }
     this.#pending.delete(keys.execKey)
     const signal = this.#options.abortFor?.(factId)
-    const candidate = d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs) &&
-      (this.#options.sandbox as { auditMode?: boolean }).auditMode !== true ? quantumCandidate(request, keys) : null
+    const candidate = d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs)
+      ? quantumCandidate(request, keys) : null
     if (candidate !== null) {
       for (const key of candidate.keys) {
         const match = this.#quanta.get(key)
@@ -1835,19 +1820,16 @@ export class DerivationTable implements DeriveHost {
   /**
    * A WASI run, where the sandbox's host runs reducer calls (`ReducerSandbox.runJob`: a reducer
    * worker, so a long run never stalls this thread), else here. `runDerivationJob` runs it either way.
-   * A worker runs it with the session's live worker-safe jets (docs/KERNEL_WORKER.md "Jets on
-   * workers"). A run whose jet a worker cannot run stays here: a worker running the canonical engine
-   * would make it many times slower.
    */
   async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
-    const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry; readonly jetRunsOnWorkers?: (jet: ChronologJet) => boolean }
+    const sandbox = this.#options.sandbox
     // Builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
       ...(this.#options.builds === undefined ? {} : { programBuilds: this.#ahead.forRun(this.#runBuilds(this.#options.builds)) }),
       ...(this.#options.fetchMissing === undefined ? {} : { fetchMissing: this.#options.fetchMissing }) }
-    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)
+    if (sandbox.runJob !== undefined) return sandbox.runJob(job, env)
     return runDerivationJob(job, {
-      ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),
+      ...env,
       // A lazy resume brings the pages it misses without ending the run (public checkpoints only)
       ...(this.partition === 'public' && this.#options.fetchClaimNodes !== undefined ? { fetchNodes: this.#options.fetchClaimNodes } : {}),
     })
@@ -1863,7 +1845,6 @@ export class DerivationTable implements DeriveHost {
     this.#options.onRun?.(d.profile)
     const began = performance.now()
     if (d.profile === WASI_PROC_V3_PROFILE) {
-      const sb = this.#options.sandbox as { readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel, run) : undefined
       const resume = await this.#quantumMemories(request.inputs)
@@ -1874,14 +1855,12 @@ export class DerivationTable implements DeriveHost {
       const res = lane !== undefined ? await lane.run({
         cas: this.#options.cas, descriptor: d, inputs: request.inputs, context: request.context,
         partition: this.#options.partition ?? 'public', drvHash: keys.drvHash, ...(this.#memoScope !== undefined ? { memoScope: this.#memoScope } : {}), ...(queryTopic !== undefined ? { queryTopic } : {}),
-        ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
       }, signal!) : await this.#runJob({
         kind: 'wasi-proc-v3',
         descriptor: d,
         inputs: request.inputs,
         context: request.context,
         partition: this.#options.partition ?? 'public',
-        ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         drvHash: keys.drvHash,
         ...(this.#memoScope !== undefined ? { memoScope: this.#memoScope } : {}),
       }, queryTopic, run)

@@ -10,7 +10,7 @@ import type { CommitteeKind } from './sequence-member.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations/clean-fork'
-import type { ComputeRunner, DomainFoldEngine, GuestLimits, JetRegistry } from '@chronolog/kernel'
+import type { ComputeRunner, DomainFoldEngine, GuestLimits, VerifierJetRegistry } from '@chronolog/kernel'
 import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, EntryStatement, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { NegentropyMessage } from '@chronolog/kernel/negentropy'
 import type { KeptEntry } from './entry-log.js'
@@ -975,7 +975,7 @@ export interface LogSessionOptions {
    * same without them. The standard verifiers' jets answer from the finality runtime's own registry
    * and are never registered here (`LogSession.finalityJetDiagnostics`).
    */
-  readonly finalityJets?: JetRegistry | null
+  readonly finalityJets?: VerifierJetRegistry | null
   /**
    * Run topics bound on-log (`bind` assertions) to pinned modules: the content store holding (and
    * receiving) their code, and the reducer sandbox that runs it. Without them, only `programs`

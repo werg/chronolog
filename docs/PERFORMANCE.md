@@ -418,9 +418,7 @@ high; wall times are indicative, the test pins counters only):
   two steps. Sequential warm calls never
   start a second worker (pinned: `workerCalls` +N, `spawned` and `waited` unchanged).
 - WASI derivations (`wasi-proc-v3`, `wasi-process`) run as derivation jobs on the pool
-  (`ReducerSandbox.runJob`); a worker runs them with the session's live worker-safe jets
-  (docs/KERNEL_WORKER.md "Jets on workers"). Not measured here: no jet ships in this repository;
-  Chronolog OS's wasmtime WASI jet on a worker is the case to measure (queued).
+  (`ReducerSandbox.runJob`).
 - A derivation holds two workers (the suspended reduce and its run) and the pool adds a spare, so
   the long-call scenario ran on 3 workers; a call that finds them all busy waits for the next one to
   load (≈ 0.5 s from source in Node).
@@ -737,9 +735,6 @@ in-process endpoint, which serves the same protocol.
   scheduling only: it is never posted, keyed or hashed.
 - **Order.** Tasks with the same `chain` run one after another, so one domain's fold stays
   sequential at any pool size. `runBatch` returns results in input order.
-- **Jets.** One dispatch wherever a run happens (`worker-jets.ts`): the session registry sends a
-  worker its live worker-safe jets and audit rate; the worker resolves and audits as the session
-  would, and reports hits, audits and quarantines back.
 - **Messages.** Structured clones; a `transfer` list moves buffers. No SharedArrayBuffer.
 
 **Signature checks run on the pool first.** A worker checks signatures with the one acceptance
