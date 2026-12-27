@@ -1,7 +1,7 @@
 import { normalizeJsonValue } from '@chronolog/protocol'
 import type { LogCommandOptions } from './application-binding.js'
 import type { ApplicationDefinition, ApplicationDescription } from './definition.js'
-import type { LogApplicationSession, LogChange, LogOperation, LogReadEventsOptions, LogReadView, LogRevision } from './log-application.js'
+import type { LogApplicationSession, LogChange, LogOperation, LogReadEventsOptions, LogReadView, LogRevision, ReadViewOptions } from './log-application.js'
 
 export type BackendSession = Pick<LogApplicationSession,
   'applicationId' | 'publicKeyHex' | 'status' | 'signal' | 'operations' | 'onStatus' | 'onChange' |
@@ -32,7 +32,7 @@ export function createApplicationBackend(session: BackendSession) {
     queryFinal: session.queryFinal?.bind(session),
     topic: session.topic.bind(session),
     describe: session.describe?.bind(session),
-    readView: (): Promise<LogReadView> => session.readView(),
+    readView: (options?: ReadViewOptions): Promise<LogReadView> => session.readView(options),
     operations: session.operations,
     events: {
       publish: (topic: string, payload: unknown, options: LogCommandOptions = {}) =>

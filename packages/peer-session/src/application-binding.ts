@@ -1,4 +1,4 @@
-import type { LogApplicationSession, LogReadView, LogRevision, LogSubmission } from './log-application.js'
+import type { LogApplicationSession, LogReadView, LogRevision, LogSubmission, ReadViewOptions } from './log-application.js'
 import {
   applicationCommand,
   applicationQuery,
@@ -21,7 +21,7 @@ export interface BindableApplicationSession {
   submit(input: LogSubmission): Promise<unknown>
   command?(name: string, input?: unknown, options?: LogCommandOptions): Promise<unknown>
   query(name: string, input: unknown): Promise<unknown>
-  readView(): Promise<Pick<LogReadView, 'revision' | 'query'> & { release(): void | Promise<void> }>
+  readView(options?: ReadViewOptions): Promise<Pick<LogReadView, 'revision' | 'query'> & { release(): void | Promise<void> }>
 }
 
 export type BoundApplicationSession<
@@ -60,7 +60,7 @@ export function bindApplicationSession<S extends BindableApplicationSession, D e
     const binding = Object.hasOwn(checked.queries, name) ? checked.queries[name] : undefined
     if (binding === undefined) return session.query(name, input)
     const route = applicationQuery(binding, input)
-    const view = await session.readView()
+    const view = await session.readView({ topics: [route.topic] })
     try { return { applicationId: session.applicationId, revision: view.revision, value: await view.query(route.topic, route.input) } }
     finally { await view.release() }
   }

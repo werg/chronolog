@@ -2398,6 +2398,7 @@ export class LogSession {
     | { readonly kind: 'pending'; readonly reason: 'not-folded' | 'prefix-incomplete' | 'topic-not-bound' | 'unverified-claims' }
   > {
     const domain = this.readDomainOf(topic) ?? this.domainOf(topic)
+    await this.arrived([domain])
     return this.#atFinal(domain, async ({ engine, position, cut }) => {
       const answer = await this.#answer(engine, domain, topic, input, position)
       return answer === null ? { kind: 'pending', reason: 'topic-not-bound' } as const : { kind: 'final', value: answer.value, binding: answer.program.binding, cut } as const
@@ -2560,6 +2561,7 @@ export class LogSession {
       this.#derivations.clearWarmContinuationInstances?.()
     }
     this.#members.close()
+    for (const { end } of [...this.#arriving.values()]) end()
     this.#closing = (async () => {
       if (this.#sp1ProverDraining !== null) await this.#sp1ProverDraining.catch(() => undefined)
       // A write or peer ingest started before close is running from its call on (`#startRunning`),
@@ -2985,6 +2987,35 @@ export class LogSession {
 
   /** Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): `#applyNewBindings` skips them. */
   readonly #bindingsAfterCheckpoint = new Set<string>()
+
+  /** Domains whose state a checkpoint is bringing, until it is here or was refused (`arrived`). */
+  readonly #arriving = new Map<string, { readonly done: Promise<void>; readonly end: () => void }>()
+
+  /** A checkpoint is bringing `domains`, until the answer is called. */
+  #bringing(domains: readonly string[]): () => void {
+    if (domains.length === 0) return () => undefined
+    let resolve!: () => void
+    const done = new Promise<void>(ok => { resolve = ok })
+    const coming = { done, end: () => { for (const domain of domains) if (this.#arriving.get(domain) === coming) this.#arriving.delete(domain); resolve() } }
+    for (const domain of domains) this.#arriving.set(domain, coming)
+    return coming.end
+  }
+
+  /**
+   * Ends when no checkpoint is on its way for `domains` any more. A device that is new to a domain holds nothing of it until then, or only what it wrote itself:
+   * whoever asks what a topic says waits for this, for an answer from that would be wrong. Sending and `captureSnapshot` don't wait.
+   */
+  async arrived(domains: Iterable<string>, signal?: AbortSignal): Promise<void> {
+    for (const domain of domains) for (let coming = this.#arriving.get(domain); coming !== undefined; coming = this.#arriving.get(domain)) {
+      signal?.throwIfAborted()
+      let stop: (() => void) | undefined
+      try {
+        await Promise.race([coming.done, ...signal === undefined ? [] : [new Promise<void>(end => { stop = end; signal.addEventListener('abort', stop, { once: true }) })]])
+      } finally { if (stop !== undefined) signal!.removeEventListener('abort', stop) }
+      signal?.throwIfAborted()
+      this.#assertOpen()
+    }
+  }
 
   /**
    * Whether `domain`'s bindings wait for the checkpoint this boot is installing, whose bundle
@@ -3671,6 +3702,7 @@ export class LogSession {
   async query(topic: string, input: unknown): Promise<unknown> {
     this.#assertOpen()
     const domain = this.readDomainOf(topic) ?? this.domainOf(topic)
+    if (this.#arriving.has(domain)) await this.arrived([domain])
     if (this.#deferredFoldDomains.has(domain)) await this.flushDeferredFolds(domain)
     const engine = this.#engines.get(domain)?.ahead
     if (!engine) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
@@ -6753,6 +6785,7 @@ export class LogSession {
     return this.#whileOpen(async () => {
       if (params.shown !== undefined) await this.#takeShown(params.shown)
       const topics = params.parts.map(p => p.topic), domain = this.domainOfAll(topics)
+      await this.arrived([domain], params.signal)
       if (this.#pendingSteps.has(domain)) await this.#withDomainLock(domain, () => this.#actOnPending(domain, this.#untilFolded(domain, topics)))
       for (;;) {
         const pending = this.#pendingSteps.has(domain)
@@ -6790,7 +6823,10 @@ export class LogSession {
    * what a change of the log's programs would do before anybody carries it out.
    */
   openCandidate(name = ROOT_TOPIC, options: CandidateOptions = {}): Promise<DomainCandidate> {
-    return this.#whileOpen(async () => (await branches()).openCandidate(this.#branchesAccess, this.domainOf(name), options))
+    return this.#whileOpen(async () => {
+      await this.arrived([this.domainOf(name)])
+      return (await branches()).openCandidate(this.#branchesAccess, this.domainOf(name), options)
+    })
   }
 
   /**
@@ -6801,6 +6837,7 @@ export class LogSession {
    */
   async openBranch(name = ROOT_TOPIC, options: SessionOpenBranchOptions = {}): Promise<SessionBranchEngine> {
     this.#assertOpen()
+    await this.arrived([this.domainOf(name)])
     const branch = await (await branches()).openBranch(this.#branchesAccess, this.domainOf(name), options)
     // The session closes it on `close` unless its holder did first
     const close = branch.close.bind(branch)
@@ -6932,6 +6969,7 @@ export class LogSession {
     const domain = this.readDomainOf(topic)
     if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
     if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1)) throw new Error('RESULTS_LIMIT_INVALID')
+    await this.arrived([domain])
     if (this.#deferredFoldDomains.has(domain)) await this.flushDeferredFolds(domain)
     return structuredClone(this.#engines.get(domain)!.ahead.getTopicResults(topic).slice(-(options.limit ?? RESULTS_MAX)))
   }
@@ -14219,6 +14257,7 @@ export class LogSession {
       seatSecrets: this.seatSecrets,
       pullAuthority: (...args) => this.#pullAuthority(...args),
       bindingsAfterCheckpoint: this.#bindingsAfterCheckpoint,
+      bringing: domains => this.#bringing(domains),
       applyNewBindings: async () => { this.#onBindings?.(); await this.#applyNewBindings() },
     }
   }

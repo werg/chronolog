@@ -30,6 +30,7 @@ import type {
   LogOperationInspection,
   LogPlaceView,
   LogReadView,
+  ReadViewOptions,
   ReadTopicSource,
   LogReadViewQuery,
   LogReadViewQueryResult,
@@ -421,9 +422,9 @@ export function serveLogApplication(
     },
     query: (topic: string, input: unknown) => session.query(topic, input),
     // A past moment (`readViewAt`) when `target` names one, or a branch, of which the client has the view `since`
-    'readView.open': async (target?: LogMomentTarget, mirrorRoot?: string, of?: { readonly branch: number; readonly since: number | null }) => {
+    'readView.open': async (target?: LogMomentTarget, mirrorRoot?: string, of?: { readonly branch: number; readonly since: number | null }, options?: ReadViewOptions) => {
       const view: LogPlaceView & Partial<Pick<LogReadView, 'evidenceForDomain'> & Pick<LogMomentView, 'at' | 'cost' | 'grants'>> =
-        of !== undefined ? await logBranch(of.branch).readView() : target === undefined ? await session.readView() : await session.readViewAt(target)
+        of !== undefined ? await logBranch(of.branch).readView() : target === undefined ? await session.readView(options) : await session.readViewAt(target)
       const id = nextViewId++
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
@@ -865,7 +866,7 @@ export interface RemoteLogApplication extends Omit<PlainCalls, 'results' | 'crea
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   /** `LogApplicationSession.results`. */
   results<T = unknown>(topic: string, options?: { readonly limit?: number }): Promise<readonly WriteResult<T>[]>
-  readView(): Promise<LogReadView>
+  readView(options?: ReadViewOptions): Promise<LogReadView>
   /** `LogApplicationSession.readViewAt`, served by the owner. */
   readViewAt(target: LogMomentTarget): Promise<LogMomentView>
   onChange(listener: (change: LogChange) => void): () => void
@@ -1357,7 +1358,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   }
 
   type HeldView = { readonly id: number; readonly states: Readonly<Record<string, unknown>> }
-  const openView = async (target?: LogMomentTarget, of?: { readonly id: number; readonly last: HeldView | null; now(made: HeldView): void }): Promise<LogReadView | LogMomentView> => {
+  const openView = async (target?: LogMomentTarget, of?: { readonly id: number; readonly last: HeldView | null; now(made: HeldView): void }, options?: ReadViewOptions): Promise<LogReadView | LogMomentView> => {
     const mirror = topics
     const opened = await call<{
       readonly reuse: boolean
@@ -1378,7 +1379,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly grants: Readonly<Record<string, readonly string[]>>
       readonly at?: LogMomentView['at']
       readonly cost?: LogMomentView['cost']
-    }>('readView.open', target, revision.stateRoot, ...(of === undefined ? [] : [{ branch: of.id, since: of.last?.id ?? null }]))
+    }>('readView.open', target, revision.stateRoot, of === undefined ? undefined : { branch: of.id, since: of.last?.id ?? null }, options)
     let released = false
     const states = opened.reuse ? mirror : opened.since ? { ...of?.last?.states, ...opened.states } : opened.states
     of?.now({ id: opened.id, states })
@@ -1479,7 +1480,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       return lastOps[name] ?? null
     },
     query,
-    readView: () => openView(),
+    readView: options => openView(undefined, undefined, options),
     readViewAt: target => openView(target) as Promise<LogMomentView>,
     onChange,
     submit,

@@ -330,6 +330,11 @@ export interface LogSimulation {
   readonly authorTimeMs?: number
 }
 
+export interface ReadViewOptions {
+  /** What the view is for: it waits for these, where a device that is new here is still getting them. */
+  readonly topics?: readonly string[]
+}
+
 /** What a preview, or a write on a branch, is to answer besides its outcomes. */
 export interface NamedStates {
   /** Topics whose states after it the answer brings. Without it there are none: ask for what you need with `query`. */
@@ -1019,7 +1024,8 @@ export interface LogApplicationStatus {
   readonly missingKeys: readonly { readonly group: string; readonly epoch: string }[]
   /**
    * Domains this device may read whose data is not here yet: a new device starts them from their checkpoint, which it reads beside
-   * `sync()`. Until then their topics answer as if nobody had written, so show that they load and not that they are empty. A domain
+   * `sync()`. Until then `topic()` and views show them as if nobody had written, so show that they load and not that they are empty. Who asks for one
+   * (`query`, `simulate`, a branch, what a write came to, a view with `topics`) gets the answer when the checkpoint is here. A domain
    * without its key is under `missingKeys` instead. `caughtUp()` waits for them.
    */
   readonly arriving: readonly string[]
@@ -2158,8 +2164,12 @@ export class LogApplicationSession {
     }
   }
 
-  /** One coherent, immutable snapshot: topic states, queries, and capability checks stay pinned to this cut. */
-  async readView(): Promise<LogReadView> {
+  /**
+   * One coherent, immutable snapshot: topic states, queries, and capability checks stay pinned to this cut. It shows what is here now, and lacks the topics of
+   * a domain that is still coming (`status.arriving`), except where `topics` names one of them: then it waits for that domain.
+   */
+  async readView({ topics = [] }: ReadViewOptions = {}): Promise<LogReadView> {
+    await this.session.arrived(topics.flatMap(topic => this.session.readDomainOf(topic) ?? []))
     await this.session.flushDeferredFolds()
     const snapshot = this.session.captureSnapshot()
     return this.#viewOf(snapshot, {
@@ -2894,7 +2904,7 @@ export class LogApplicationSession {
     sql: string,
     params: readonly JsonValue[] = [],
   ): Promise<SqlJoinResult<T>> {
-    const view = await this.readView()
+    const view = await this.readView({ topics: Object.values(sources) })
     try {
       return await view.sqlJoin<T>(sources, sql, params)
     } finally {
@@ -3201,7 +3211,9 @@ export class LogApplicationSession {
    * `interruption` where this device stands still before the write at a step that it lets rest
    * (`FoldInterruption.resting`). The write stays, and `operations.retry` goes on.
    */
-  #folded(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
+  async #folded(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
+    // What it came to on a state that is still on its way nobody knows yet
+    await this.session.arrived([first.domain], signal)
     return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.#outcomes(record), signal)
   }
 
