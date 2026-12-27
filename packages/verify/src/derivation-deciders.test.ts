@@ -64,7 +64,7 @@ async function setup(context: TestContext) {
     host,
     store: new MemoryBytesStore(),
     syncIntervalMs: 0,
-    derive: { policy: { mode: 'execute' }, attest: true },
+    derive: { policy: { mode: 'execute' }, attest: 'all' },
   })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -145,7 +145,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
+      derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     context.onTestFinished(() => anonApp.close())
     await anonApp.sync()
@@ -176,7 +176,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
+      derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     context.onTestFinished(() => writerApp.close())
     await writerApp.sync()
@@ -223,7 +223,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await app.grant({ subject: '@signed-in', role: 'writer', target: 'topic:process' })
     await app.grant({ subject: `acct:${accountId}`, role: 'writer' })
     const botApp = await LogApplicationSession.open({ genesis, host, identity: bot, store: new MemoryBytesStore(),
-      syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: true },
+      syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     context.onTestFinished(() => botApp.close())
     botApp.writeAsGuest({ accountId, attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: bot.publicKeyHex, accountId, issuedAtMs: Date.now() }) })
@@ -273,7 +273,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
+      derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     context.onTestFinished(() => botApp.close())
     const att = host.issueJoinAttestation(genesis.logId, {
@@ -334,7 +334,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
+      derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     context.onTestFinished(() => anonApp.close())
     await anonApp.sync()

@@ -1527,6 +1527,33 @@ export class DomainFoldEngine {
     return this.#open === 'all' || topics.some(t => (this.#open as ReadonlySet<string>).has(t))
   }
 
+  /** Whether every fact that is not folded yet is one of `facts` or rests on one: until one of these is done, nothing more shows. */
+  restsOn(facts: ReadonlySet<string>): boolean {
+    if (this.#jobs.length === 0) return false
+    const open = new Set<string>()
+    let rests = false
+    for (const [i, job] of this.#jobs.entries()) {
+      // Nothing past these starts before the oldest is done, and that is one of `facts`
+      if (i === FOLD_AHEAD) return true
+      if (job.shown === true) continue
+      const { plan } = job, ended = job.state === 'done' || job.state === 'failed'
+      if (!facts.has(job.row.entry.id)) {
+        if (!rests) return false
+        // A barrier, one that runs alone, and one that doubted what it read wait for all before them
+        const waits = plan == null || plan.alone || job.wary === true || plan.needs.some(k => open.has(k)) || plan.own.some(o => open.has(o.topic))
+          || (ended && [...job.run!.reads.keys()].some(k => open.has(k)))
+        if (!waits) return false
+      }
+      if (plan == null) return true
+      rests = true
+      for (const k of [...plan.claims, ...this.#changes(plan), ...(ended ? job.run!.writes : [])]) open.add(k)
+    }
+    return true
+  }
+
+  /** Called whenever its schedule moved on: a fact finished, stopped, or began to wait. A copy has none of its own. */
+  moved: (() => void) | null = null
+
   #rests(open: ReadonlySet<string> | 'all', entry: LogEntry): boolean {
     if (open !== 'all' && open.size === 0) return false
     const plan = this.#planOf(entry)
@@ -1542,6 +1569,8 @@ export class DomainFoldEngine {
   readonly #jobs: FoldJob[] = []
   #ahead: DomainFoldEngine | null = null
   #active = 0
+  /** How often it was halted: what runs from before counts for nothing (`halt`). */
+  #round = 0
 
   #stands(run: FactRun): boolean {
     for (const [key, value] of run.reads) if (!sameValue(valueIn(this.#at, key), value)) return false
@@ -1568,11 +1597,12 @@ export class DomainFoldEngine {
     job.state = 'running'
     job.run = run
     job.taken = false
+    const round = this.#round
     this.#active++
     const end = (state: 'done' | 'failed', error?: unknown) => {
       job.state = state
       job.error = error
-      this.#active--
+      if (round === this.#round) this.#active--
       this.#advance()
     }
     const missing = this.#missing, tried = missing === 'all' || missing.size > 0
@@ -1732,13 +1762,14 @@ export class DomainFoldEngine {
   /** Load what `job` is judged by, and look at it again. */
   #load(job: FoldJob, page: TopicPage): void {
     job.state = 'running'
+    const round = this.#round
     this.#active++
     void page.hydrate().then(() => { job.state = 'waiting' }, (error: unknown) => {
       job.state = 'failed'
       job.run = { reads: new Map(), writes: [], outcomes: [] }
       job.error = error
     }).then(() => {
-      this.#active--
+      if (round === this.#round) this.#active--
       this.#advance()
     })
   }
@@ -1746,6 +1777,7 @@ export class DomainFoldEngine {
   #startBatch(group: BatchGroup): void {
     const earlier = group.jobs.map(job => job.row.folded?.change)
     for (const job of group.jobs) { job.state = 'running'; job.taken = false; delete job.final }
+    const round = this.#round
     this.#active++
     // The states as they are after the commands done so far, of the topics any of them reads or writes
     const now = new Map(group.topics)
@@ -1799,7 +1831,7 @@ export class DomainFoldEngine {
       // It stopped at one of them; those after it did not run
       for (const [i, job] of group.jobs.slice(done).entries()) { job.state = i === 0 ? 'failed' : 'waiting'; if (i === 0) job.error = error }
     }).then(() => {
-      this.#active--
+      if (round === this.#round) this.#active--
       this.#advance()
     })
   }
@@ -1809,9 +1841,10 @@ export class DomainFoldEngine {
     const interruption = interruptionOf(job.error, job.row.entry.id, undefined)
     if (job.call.recover === undefined) { job.final = true; return }
     job.state = 'running'
+    const round = this.#round
     this.#active++
     void job.call.recover(interruption).catch(() => false).then(recovered => {
-      this.#active--
+      if (round === this.#round) this.#active--
       job.state = recovered ? 'waiting' : 'failed'
       job.final = !recovered
       this.#advance()
@@ -1888,10 +1921,28 @@ export class DomainFoldEngine {
     // Where a fact stopped, what it would have changed is not known
     for (const job of jobs) if (job.state === 'failed') for (const o of job.plan?.own ?? []) blocked.add(o.topic)
     this.#open = all ? 'all' : blocked
+    this.moved?.()
     const head = jobs[0]
     if (head === undefined) return
     // Stopped: what still runs behind it may finish and show first
     if (head.state !== 'failed' || !head.final || this.#active > 0) return
+    this.#stop(head.error)
+  }
+
+  /**
+   * Stops at its first unfinished fact, as where that lacks something: its calls reject with `fact-unfinished`, and what is finished behind it stays shown.
+   * What still runs goes on for nobody here; a derivation in it is there for whoever asks for it next (`DerivationTable`).
+   */
+  halt(): void {
+    if (this.#jobs.length === 0) return
+    this.#round++
+    this.#active = 0
+    this.#stop(new FoldInterruptedError({ reason: 'fact-unfinished' }))
+  }
+
+  /** Ends every fold going on at the oldest unfinished fact, which `error` stopped. */
+  #stop(error: unknown): void {
+    const jobs = this.#jobs, head = jobs[0]!
     const calls = new Set(jobs.map(j => j.call))
     const behind: PendingStep[] = []
     for (const job of jobs.slice(1)) {
@@ -1901,7 +1952,7 @@ export class DomainFoldEngine {
     }
     jobs.length = 0
     const factId = head.row.entry.id
-    for (const call of calls) call.reject(new FoldInterruptedError({ ...interruptionOf(head.error, factId, { facts: call.facts, outcomes: call.outcomes }), behind, cause: head.error }))
+    for (const call of calls) call.reject(new FoldInterruptedError({ ...interruptionOf(error, factId, { facts: call.facts, outcomes: call.outcomes }), behind, cause: error }))
   }
 
   /**

@@ -88,7 +88,7 @@ async function hintsFor(options: {
   const policy = options.policy === undefined || options.policy === 'execute' ? { mode: 'execute' as const } : { mode: options.policy, trustedSigners: new Set<string>(), threshold: 1 }
   const hints = new LogBuiltinHints({
     logId: LOG, session, builtins, cas, store: options.store ?? new MemoryBytesStore(),
-    derive: { policy, ...(options.attest === true ? { attest: true } : {}) }, now: options.clock ?? Date.now,
+    derive: { policy, ...(options.attest === true ? { attest: 'all' as const } : {}) }, now: options.clock ?? Date.now,
     ...(options.prefetch !== undefined ? { prefetch: options.prefetch } : {}),
   })
   await hints.open()

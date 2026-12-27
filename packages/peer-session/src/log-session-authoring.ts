@@ -1,4 +1,5 @@
 import { opensWrites, type GuestEntry } from './datalog-authority.js'
+import { runsNote } from './announced-runs.js'
 import { domainLabel } from './domain-records.js'
 import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
@@ -17,8 +18,8 @@ import { declaredContent, sealedEntryContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewNote, previewsOf, type PreviewAttachment } from './log-previews.js'
 import type { ApprovedSigner, Approver } from './log-approver.js'
-import type { ActUntil, AttestedFold, LogSessionDerivationsAccess, OwnDraft, PreparedFold } from './log-session-derivations.js'
-import { claimsFor, commandTopics } from './log-session-derivations.js'
+import type { ActUntil, LogSessionDerivationsAccess, OwnDraft } from './log-session-derivations.js'
+import { commandTopics } from './log-session-derivations.js'
 import type { FoldedCut, PendingOutboxItem, ShownWithKeys } from './log-session-types.js'
 import type { DomainRecord } from './log-session-types.js'
 import { checkEntrySize } from './log-session-wire-limits.js'
@@ -79,17 +80,18 @@ export interface LogSessionAuthoringAccess {
    */
   ownWrite(domain: string, factId: string, origin: number | null): void
   canIAttest(entry: GuestEntry): boolean
-  /** `known`: with what is known already; it rejects where something would have to run. */
-  attestDerivations(domain: string, entry: LogEntry, signal?: AbortSignal, known?: boolean): Promise<AttestedFold>
+  /** Whether what the programs of `entry` come to is known already, so nothing has to run for it. */
+  ranAlready(domain: string, entry: LogEntry): Promise<boolean>
   readonly entries: EntryLogs
   /** Run the steps left pending that `until` rests on (this device acts on it), folding on. */
   actOnPending(domain: string, until?: ActUntil): Promise<boolean>
-  /** How often the domain's fold moved on so far. */
-  foldMoves(domain: string): number
   /** The steps each stopped fold waits for. */
   readonly pendingSteps: ReadonlyMap<string, readonly PendingStep[]>
   readonly interruptedFolds: ReadonlyMap<string, FoldInterruption>
-  readonly deferredAttestFacts: Set<string>
+  /** Own writes whose runs this device claims, once they are folded. */
+  readonly toClaim: Map<string, number>
+  /** What the programs of these topics are expected to compute for a write, by what they last did; 0 where nobody knows. Null where they run nothing that anybody claims. */
+  expectedRuns(domain: string, topics: readonly string[]): number | null
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
@@ -105,13 +107,11 @@ export interface LogSessionAuthoringAccess {
   /** Resolves once the authority answers for a write in `domain` at `atMs` (rejects where its history is not to be had); undefined where it does already. */
   coverAuthority(domain: string, atMs: number): Promise<void> | undefined
   /** Fold an authored entry held by now, at its place; `outcomes` follows (null: the fold stopped before it). Within `inDomain`. */
-  appendLive(domain: string, entry: LogEntry, prepared?: PreparedFold): Promise<{ readonly outcomes: Promise<readonly CommandOutcomeRecord[] | null> }>
+  appendLive(domain: string, entry: LogEntry): Promise<{ readonly outcomes: Promise<readonly CommandOutcomeRecord[] | null> }>
   readonly pendingOutbox: PendingOutboxItem[]
   /** This session's name on its unsent writes, when others share its store. */
   readonly outboxWriter: string | undefined
   notifyChange(domains: readonly string[]): void
-  /** Tell the peer fabric of this device's new write. */
-  hintOperation(domain: string, entry: LogEntry): void
   notifyAuthored(domain: string, factIds: readonly string[]): void
   /** Whether nobody is given the write just signed for now, so it can still be moved (`StoredOutboxItem.unsent`). */
   writesUnsent(domain: string, entry: LogEntry): boolean
@@ -124,7 +124,6 @@ export interface LogSessionAuthoringAccess {
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
   readonly claimed: LogSessionDerivationsAccess['claimed']
-  readonly claimAnySize: boolean
 }
 
 /**
@@ -176,24 +175,12 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    * signed reference to at most `PREVIEW_MAX_BYTES` of public content (`log-previews.ts`).
    */
   readonly previews?: readonly PreviewAttachment[]
-  /**
-   * Attest the write's derivations (`chronolog:derive`):
-   * - `true`: fold it once before signing, run every derivation it asks for, and carry a signed
-   *   execution claim for each in the entry itself.
-   * - `'deferred'`: shared-machine fast path — sign and enqueue the intent to the sequencer
-   *   immediately without blocking on local computation; once settled in global order, execute
-   *   once against settled state (or adopt a faster peer's claim) and publish the claim
-   *   asynchronously via `publishAttestations()`. Falls back to normal local fold when offline.
-   */
-  readonly attest?: boolean | 'deferred'
-  /**
-   * Abort this write while it is prepared on this device: checked before signing and after each
-   * local run of its derivations (`attest: true`), before anything is stored or sent. An aborted
-   * write rejects with the signal's reason and leaves no entry and no claim. A one-shot run in
-   * progress stops at once on a run lane (`modules.derive.runLane`: its worker is terminated);
-   * otherwise it finishes first (a sliced job step is bounded by its slice) and its answer is dropped.
-   */
+  /** Claim what this device runs for the write (`chronolog:derive`), in an entry that follows it. */
+  readonly attest?: boolean
+  /** Abort this write, as long as nobody has it: before it is stored. Its programs run after that. */
   readonly signal?: AbortSignal
+  /** Called once the write is stored and on its way to the links, before its programs ran. */
+  readonly onSent?: () => void
 }): Promise<AuthoredWrite> {
   const spec = session.domainSpecs.get(params.domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${params.domain}`)
@@ -233,6 +220,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
       signer, attest: false,
       ...(params.signal !== undefined ? { signal: params.signal } : {}),
       ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
+    ...(params.onSent !== undefined ? { onSent: params.onSent } : {}),
     })
   }
   return commitAuthored(session, params.domain, {
@@ -245,6 +233,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
     ...(params.authoredEpoch !== undefined ? { epoch: params.authoredEpoch } : {}),
     ...(params.signal !== undefined ? { signal: params.signal } : {}),
     ...(params.onFactId !== undefined ? { onFactId: params.onFactId } : {}),
+    ...(params.onSent !== undefined ? { onSent: params.onSent } : {}),
   })
 }
 
@@ -266,27 +255,6 @@ interface PendingSignature {
   readonly resolve: (row: KeptEntry) => void
   readonly reject: (error: unknown) => void
 }
-/** How often a signed write runs again for what other writes changed under it, before its claims go apart from it. */
-const ATTEST_TRIES = 3
-
-const turns = new WeakMap<LogSessionAuthoringAccess['engines'], Map<string, Promise<void>>>()
-
-/** Wait for the writes given a turn on any of `topics` before; the returned function ends this one's. */
-async function turnOn(session: LogSessionAuthoringAccess, domain: string, topics: readonly string[]): Promise<() => void> {
-  let taken = turns.get(session.engines)
-  if (taken === undefined) turns.set(session.engines, taken = new Map<string, Promise<void>>())
-  const all = taken, keys = [...new Set(topics)].map(t => `${domain}\0${t}`)
-  const before = keys.flatMap(k => all.get(k) ?? [])
-  let end!: () => void
-  const turn = new Promise<void>(resolve => { end = resolve })
-  for (const k of keys) all.set(k, turn)
-  await Promise.all(before)
-  return () => {
-    end()
-    for (const k of keys) if (all.get(k) === turn) all.delete(k)
-  }
-}
-
 const pendingSignatures = new WeakMap<LogSessionAuthoringAccess['engines'], Map<string, PendingSignature[]>>()
 
 /**
@@ -391,9 +359,15 @@ export function ownEntryOf(row: KeptEntry): OwnEntry {
   return { domain: row.domain, open, seal }
 }
 
-/** Sign, fold, store and queue one write (`authorCommand`, `publishAttestations`). */
+/** A write whose programs run for longer is shown as one that waits for them. */
+const SHOWN_AFTER_MS = 50
+
+/**
+ * Sign, store and send one write (`authorCommand`, `publishAttestations`), and fold it here. Whoever is linked gets it, and it waits for the service,
+ * before its programs ran: that may take long, and others can run them meanwhile.
+ */
 export async function commitAuthored(session: LogSessionAuthoringAccess, domain: string, draft: OwnDraft, options: {
-  readonly attest: boolean | 'deferred'
+  readonly attest: boolean
   /** Seal it for this epoch, not for the newest one this device has a key of. */
   readonly epoch?: string
   /** Abort before the entry is stored (`authorCommand`'s `signal`). */
@@ -403,6 +377,8 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
    * it is folded or any change names it: whatever shows the write can find it by then.
    */
   readonly onFactId?: (factId: string, entry: LogEntry) => void
+  /** Called once it is stored and on its way to the links. */
+  readonly onSent?: () => void
   /** Dated at a time the caller asked for (`authorTimeMs`), not the clock's. */
   readonly backdated?: boolean
   /** Somebody else is its author, and signs it. */
@@ -412,13 +388,14 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   const writing = session.writing(domain, draft.at)
   if (options.backdated === true) writing.keep()
   const group: PendingOutboxItem[] = []
+  let folded: () => Promise<AuthoredWrite>
   try {
     // A sync or a link meanwhile must not see an entry before this device has it for good, with its place in the outbox
-    let result: AuthoredWrite
+    let staged: StagedWrite
     let seqs: number[] | undefined
     try {
-      result = await stageAuthored(session, domain, draft, { ...options, writing }, group)
-      const origin = options.backdated ? null : result.entry.head.at
+      staged = await stageAuthored(session, domain, draft, { ...options, writing }, group)
+      const origin = options.backdated ? null : staged.entry.head.at
       const writer = session.outboxWriter
       if (writer !== undefined) group.splice(0, group.length, ...group.map(item => ({ ...item, writer })))
       // Decided before it is stored: a mark missing there can never be given it later
@@ -434,10 +411,16 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     session.pendingOutbox.push(...group.map((item, i) => seqs ? { ...item, seq: seqs[i]! } : item))
     for (const item of group) session.storing.delete(item.factId)
     session.notifyAuthored(domain, group.map(item => item.factId))
-    session.notifyChange([domain])
-    return result
+    options.onSent?.()
+    folded = staged.folded
   } finally {
     writing.end()
+  }
+  // Whoever looks on is told of it with what it came to, and before that only where its programs take a while
+  const early = setTimeout(() => { session.notifyChange([domain]) }, SHOWN_AFTER_MS)
+  try { return await folded() } finally {
+    clearTimeout(early)
+    session.notifyChange([domain])
   }
 }
 
@@ -460,17 +443,16 @@ async function haveKeys(session: LogSessionAuthoringAccess, ids: readonly Uint8A
   if (missing !== undefined) throw new Error(`ENTRY_KEY_UNKNOWN:${missing}: it holds a signature of somebody whose key neither this device nor the service has: give it to passKeys first`)
 }
 
-async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, asked: OwnDraft, options: Parameters<typeof commitAuthored>[3] & { writing: WritingDate }, group: PendingOutboxItem[]): Promise<AuthoredWrite> {
+/** A write that is signed and held, with its fold begun. */
+interface StagedWrite {
+  readonly entry: LogEntry
+  /** What it came to here, once its programs ran. */
+  readonly folded: () => Promise<AuthoredWrite>
+}
+
+async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, asked: OwnDraft, options: Parameters<typeof commitAuthored>[3] & { writing: WritingDate }, group: PendingOutboxItem[]): Promise<StagedWrite> {
   const label = domainLabel(session.domainSpecs.get(domain))!, { writing } = options
-  // A run the abort stopped fails the fold that asked for it: the write rejects with the reason.
-  const attest = (entry: LogEntry, known = false) => session.attestDerivations(domain, entry, options.signal, known).catch((error: unknown) => {
-    options.signal?.throwIfAborted()
-    throw error
-  })
   if (options.signer !== undefined) session.learnKey(options.signer.publicKey)
-  /** What its programs come to where nothing has to run for it. Null: something would. */
-  const known = (entry: LogEntry) => attest(entry, true).catch(() => { options.signal?.throwIfAborted(); return null })
-  const deferExecution = options.attest === 'deferred' && session.service !== null && session.online
   // One request, however often the entry is made anew here
   const { clock: ran, ...draft } = { ...asked, request: asked.request ?? { id: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))) } }
   const author = options.signer === undefined ? undefined : principalIdHexSync(options.signer.publicKey)
@@ -485,24 +467,22 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   }
   const unasked = entry.approved ? undefined : entry.commands.find(({ topic }) => session.engines.get(domain)?.approves(topic) === true)
   if (unasked !== undefined) throw new Error(`ENTRY_NEEDS_APPROVAL:${unasked.topic}`)
-  // A write that can still be cancelled is promised to be shown to nobody before it is stored
-  if (options.attest === true && !options.signal && label === 'public') session.hintOperation(domain, entry)
-  // A command folds on the state every replica reaches: the steps this replica left pending that it
-  // rests on run now (the user acts on its topics). Claims and other notes act on nothing.
   const topics = commandTopics(entry)
-  if (topics.length > 0 && session.pendingSteps.has(domain)) {
-    await session.withDomainLock(domain, () => session.actOnPending(domain, { topics, done: () => session.engines.get(domain)?.waits(entry) !== true }))
-  }
 
   // Its date, and what the clock said when its programs ran. It is dated when it goes out: one that ran for longer than the voters wait would come too
   // late for good. The two are apart only as far as its topics allow
   const behindMs = session.engines.get(domain)?.clockBehindMs(topics) ?? 0
   let at = draft.at, clock = ran != null && at - ran <= behindMs ? ran : at
   // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
-  const said = draftOf(entry)
-  const make = (claims: readonly EntryStatement[] = []) => {
-    ;({ open, entry } = openOwn(session, domain, { ...said, at, clock: clock < at && at - clock <= behindMs ? clock : null, notes: [...said.notes ?? [], ...claims] }, undefined, author))
-    prepared = undefined
+  let said = draftOf(entry)
+  const make = () => {
+    ;({ open, entry } = openOwn(session, domain, { ...said, at, clock: clock < at && at - clock <= behindMs ? clock : null }, undefined, author))
+  }
+  // What it computes counts in this log alone, also where other logs may take the write over
+  const runs = options.attest && topics.length > 0 && session.canIAttest({ ...entry, family: null }) ? session.expectedRuns(domain, topics) : null
+  if (runs !== null) {
+    said = { ...said, notes: [...said.notes ?? [], runsNote(runs)] }
+    make()
   }
   /** It goes out now, unless something has to run once more. */
   const date = (): boolean => {
@@ -510,136 +490,58 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     writing.take(at = session.authorNow(domain))
     return true
   }
-  /** Its programs run anew, on what is there now. */
-  const anew = (): void => {
-    writing.free()
-    at = clock = session.authorNow(domain)
-    make()
-  }
-
-  // Its programs run on a copy, while the domain folds on: other writes wait for none of it
-  let prepared: PreparedFold | undefined
-  let separateClaims: readonly EntryStatement[] = []
-  // What it computes counts in this log alone: a write other logs may take over has its claims beside it
-  const attesting = options.attest === true && session.canIAttest({ ...entry, family: null })
-  // One after another on a topic: each claims what it computes on the state the one before it left
   const covering = session.coverAuthority(domain, at)
   if (covering !== undefined) await covering
-  const release = attesting ? await turnOn(session, domain, topics) : undefined
-  let movedAt = session.foldMoves(domain)
-  let placed: { readonly folded: Awaited<ReturnType<LogSessionAuthoringAccess['appendLive']>> | null; readonly row: KeptEntry }
-  try {
-    // What a simulation found is asked first. Whatever has to run runs by the clock of now
-    let found: AttestedFold | null = null, ran = clock < at
-    if (ran) {
-      make()
-      if (!deferExecution && (found = await known(entry)) === null) { anew(); ran = false }
-    } else if (attesting && !writing.still()) anew()
-    if (attesting) {
-      found ??= await attest(entry)
-      let executions = found.answers, claims = await claimsFor(session, domain, executions, at), ranOn = at, byDate = false
-      ran ||= executions.size > 0
-      prepared = found.prepared
-      // Its id changes with the claims in it, and a program may read that: checked with them before anybody gets it.
-      // A run that goes by the request finds its answer.
-      if (entry.family !== null) separateClaims = claims
-      else for (let tries = 0; claims.length > 0;) {
-        // Dated anew it asks for the same only where its programs go by the clock
-        const dated = !byDate && date()
-        // Sealed for who may read at its date
-        if (dated && label !== 'public') claims = await claimsFor(session, domain, executions, at)
-        make(claims)
-        const moved = session.foldMoves(domain) !== movedAt
-        const final = await known(entry) ?? (dated || moved ? null : await attest(entry))
-        const confirmed: AttestedFold['answers'] = final?.answers ?? new Map<string, never>()
-        if (final !== null && executions.size === confirmed.size && [...executions].every(([key, a]) => {
-          const b = confirmed.get(key)
-          return b?.outputRoot === a.outputRoot && b.readsRoot === a.readsRoot
-        })) {
-          prepared = final.prepared
-          break
-        }
-        const now = session.foldMoves(domain)
-        if (now === movedAt) {
-          if (!dated) throw new Error('ATTESTATION_REQUEST_CHANGED')
-          if (final === null) {
-            // One goes by the date and would have to run again: it keeps the one they ran with. Where that comes too late it is written again (`LogSession.#writeAgain`)
-            byDate = true
-            writing.take(at = clock = ranOn)
-          } else {
-            // At its new date it asks for less, for one because a limit has passed and it refuses: it claims what is left
-            executions = final.answers
-            ranOn = at
-          }
-          claims = await claimsFor(session, domain, executions, at)
-          if (claims.length === 0) make()
-          continue
-        }
-        // Other writes folded meanwhile, and it asks something else on what they left: it claims that
-        movedAt = now
-        byDate = false
-        anew()
-        executions = (await attest(entry)).answers
-        claims = await claimsFor(session, domain, executions, at)
-        ranOn = at
-        if (tries++ === ATTEST_TRIES) {
-          // They keep coming: its claims follow it, as true wherever it folds
-          separateClaims = claims
-          break
-        }
-      }
-    }
-    if (date()) {
-      if (!ran) clock = at
+  // What a simulation found stands where nothing would have to run anew for it. Whatever has to run goes by the clock of now
+  let stands = clock < at
+  if (stands) {
+    make()
+    if (!await session.ranAlready(domain, entry)) {
+      stands = false
+      writing.free()
+      at = clock = session.authorNow(domain)
       make()
     }
-    const row = await signAuthored(session, { domain, open, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}), ...(options.signer !== undefined ? { signer: options.signer } : {}) })
-    entry = { ...entry, copy: row.copy }
-    checkEntrySize(row.entry ?? row.unsealed!)
-    placed = await session.inDomain(domain, async () => {
-      // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.
-      options.signal?.throwIfAborted()
-      // Before anything can refuse it: a write dated where the caller asked is never written again
-      // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`).
-      // A write of commands: an entry of claims alone answers to the write it serves
-      options.onFactId?.(entry.id, entry)
-      if (topics.length > 0 && options.signer === undefined) session.ownWrite(domain, entry.id, options.backdated ? null : at)
-      session.storing.add(entry.id)
-      session.entries.hold(domain, row, entry)
-      if (entry.signers.length > 0) session.keepKeys(entry.signers)
-      // Others moved the fold since it ran: where that is what its programs read, it claims what they
-      // compute there too, once it is folded
-      if (attesting && session.foldMoves(domain) !== movedAt) session.deferredAttestFacts.add(entry.id)
-      if (deferExecution) {
-        // Shared-machine fast path: queue the signed write at once, without waiting for it to run here
-        // or holding the domain's lock. Once it is ordered, the settled fold runs it
-        // once on the true settled state (or takes a faster peer's claim) and publishes the claim.
-        session.deferredAttestFacts.add(entry.id)
-        return { folded: null, row }
-      }
-      // At its authored place, as every replica folds it: joined to the fold going on, or onto it
-      return { folded: await session.appendLive(domain, entry, prepared), row }
-    })
-  } finally { release?.() }
-  const { folded, row } = placed, factId = entry.id
-  // No outcome until the fold gets to it, when it stopped before an earlier entry it rests on
-  let outcomes = (await folded?.outcomes) ?? []
-  if (folded !== null && topics.length > 0 && outcomes.length === 0 && session.pendingSteps.has(domain)) {
-    // Its programs read a topic it does not write, where a step waits. It is written by now: where
-    // the step cannot run here, the write stays pending with it (`interruptedFolds`)
-    const held = () => topics.flatMap((_, i) => session.engines.get(domain)?.ahead.getOutcome(factId, i) ?? [])
-    await session.withDomainLock(domain, () => session.actOnPending(domain, { topics, done: () => held().length > 0 })).catch(() => false)
-    outcomes = held()
   }
+  if (date()) {
+    if (!stands) clock = at
+    make()
+  }
+  const row = await signAuthored(session, { domain, open, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}), ...(options.signer !== undefined ? { signer: options.signer } : {}) })
+  entry = { ...entry, copy: row.copy }
+  checkEntrySize(row.entry ?? row.unsealed!)
+  const factId = entry.id
+  const { outcomes } = await session.inDomain(domain, async () => {
+    // From here on it is out: nobody takes it back
+    options.signal?.throwIfAborted()
+    // Before anything can refuse it: a write dated where the caller asked is never written again
+    // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`).
+    // A write of commands: an entry of claims alone answers to the write it serves
+    options.onFactId?.(factId, entry)
+    if (topics.length > 0 && options.signer === undefined) session.ownWrite(domain, factId, options.backdated ? null : at)
+    session.storing.add(factId)
+    session.entries.hold(domain, row, entry)
+    if (entry.signers.length > 0) session.keepKeys(entry.signers)
+    if (runs !== null) session.toClaim.set(factId, runs)
+    // At its authored place, as every replica folds it: joined to the fold going on, or onto it
+    return session.appendLive(domain, entry)
+  })
+  // Whoever asks for them finds out why there are none (`interruptedFolds`)
+  const run = outcomes.catch(() => null)
   group.push({ domain, factId, entry, row })
-
-  if (separateClaims.length > 0) {
-    const claims: OwnDraft = { at, notes: [...separateClaims, ...session.guestCredentialNotes(session.domainSpecs.get(domain)!)] }
-    if (session.canIAttest({ by: session.identity.id, notes: claims.notes!, head: { log: hexToBytes(session.logId), domain, by: hexToBytes(session.identity.id), at }, family: null })) {
-      await stageAuthored(session, domain, claims, { writing, backdated: options.backdated === true, attest: false, ...(options.epoch !== undefined ? { epoch: options.epoch } : {}) }, group)
+  return { entry, folded: async () => {
+    // No outcome until the fold gets to it, when it stopped before an earlier entry it rests on
+    // One without commands comes to nothing: it doesn't wait for what runs before it
+    let came = topics.length === 0 ? [] : await run ?? []
+    if (topics.length > 0 && came.length === 0 && session.pendingSteps.has(domain)) {
+      // A step waits in a topic that it writes or reads: this device acts on it now. Where the step cannot run here, the write stays
+      // pending with it (`interruptedFolds`)
+      const held = () => topics.flatMap((_, i) => session.engines.get(domain)?.ahead.getOutcome(factId, i) ?? [])
+      await session.withDomainLock(domain, () => session.actOnPending(domain, { topics, done: () => held().length > 0 })).catch(() => false)
+      came = held()
     }
-  }
-  return { entry, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes, pending: outcomes.length < topics.length ? session.interruptedFolds.get(domain) ?? null : null }
+    return { entry, factId, provisionalOutcome: came[0], provisionalOutcomes: came, pending: came.length < topics.length ? session.interruptedFolds.get(domain) ?? null : null }
+  } }
 }
 
 /** A write of this device said again at another time (`LogSession.#writeAgain`): the same request, a new entry. */

@@ -61,7 +61,7 @@ export interface OwnWriteRecord {
   readonly onLateRefusal: 'report' | 'rebase'
   readonly rebaseOn: readonly string[]
   readonly family?: true
-  readonly attest?: boolean | 'deferred'
+  readonly attest?: boolean
   /** The person agreed to these commands (`LogSubmission.approved`). */
   readonly approved?: true
   readonly content?: readonly string[]

@@ -1,4 +1,5 @@
 import type { PublicName } from './public-name.js'
+import { RUNS_RELATION } from './announced-runs.js'
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } from './log-entries.js'
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
@@ -524,7 +525,7 @@ const isStub = (spec: DomainRecord, { domain, label, id, copy, at }: StoredLogEn
 const KEY_NEEDED = Object.freeze({ ok: false, code: 'KEY_NEEDED', reason: 'it does not hold without the keys of those who signed it: give them with it' } as const)
 const SIGNATURE_WRONG = 'The entry\'s signatures do not hold for the keys given with it'
 /** What an entry of somebody who has not joined may say beside its commands. */
-const GUEST_NOTES: ReadonlySet<string> = new Set(['credential', 'guest_name', 'preview', 'claim'])
+const GUEST_NOTES: ReadonlySet<string> = new Set(['credential', 'guest_name', 'preview', 'claim', RUNS_RELATION])
 const suspended = (id: PrincipalId) => ({ ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${id.slice(0, 12)} is suspended on this service` } as const)
 const STRANGER = Object.freeze({ ok: false, code: 'UNAUTHORIZED', reason: 'not on this log' } as const)
 /** Undoes a joint write (`submitTogether`): the entry refused, and why. */
@@ -2565,7 +2566,7 @@ export class LogService {
     }
     if (claims.length > 0 && !claimsDecided(log, entry)) return undefined
     if (standing === undefined && claims.length > 0) {
-      // Claims that a guest makes after the command (`attest: 'deferred'`): each has to name an entry
+      // Claims that a guest makes after its command: each has to name an entry
       // of commands that this same guest wrote here
       for (const { context } of claims) {
         const of = (context as { readonly of?: unknown } | null)?.of
@@ -2722,7 +2723,7 @@ export class LogService {
       if (notHere !== null) return notHere
     }
 
-    // Claims that a guest makes later (`attest: 'deferred'`) are not counted: each names a command of the same guest, which was
+    // Claims that a guest makes later are not counted: each names a command of the same guest, which was
     if (guest !== undefined && commandTopics(said!).length > 0) {
       const { by: key, parts } = writingOf(said!), refused = this.#countGuest(log, [domain], { key, account: guest.account, bytes: encodeKernelCbor(parts).length })
       if (refused !== null && !await isNamed()) return refused

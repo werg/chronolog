@@ -10,7 +10,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, casRef, contentResourceHashes, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm, buildWasiImportCallWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from '../../peer-session/src/log-session.js'
-import { claimsIn } from '@chronolog/derivations'
+import { claimsAbout } from '../../peer-session/src/entries.fixture.js'
 
 const signer = '1'.repeat(64)
 const sandbox = { invoke: async (): Promise<never> => { throw new Error('not a machine execution') } }
@@ -114,8 +114,8 @@ describe('Layer 3 — reducer WASI derivations', () => {
           input: { stdin: text }, attest: true,
         })
         expect(authored.provisionalOutcome?.status).toBe('accepted')
-        expect(claimsIn(authored.entry)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
         await cold.syncWithHost()
+        expect(claimsAbout(cold, 'os', authored.factId)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
         await warm.syncWithHost()
         expect(await cold.query('os', 'process', null)).toEqual(await warm.query('os', 'process', null))
         expect(cold.interruptedFolds.size).toBe(0)

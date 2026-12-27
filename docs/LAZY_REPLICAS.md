@@ -77,7 +77,7 @@ and leases only add the ability to say "not any more".
 | Fold signed facts: signatures, authority, settlement, claim index | Always, for every readable domain |
 | Fold a domain with its reducers | The domain has a lease or a duty. Otherwise the domain is marked stale and folded on first observation, from its fold snapshot or checkpoint plus the tail |
 | Fetch a topic's program | On the first fold that runs it, never at binding time |
-| Answer a derivation in a fold | In order: an answer already known, a proof that binds, an eligible claim. Failing those, execute it if it is this device's fact, its topic has an `act` lease, or the grace for a late claim passed. Otherwise leave it pending |
+| Answer a derivation in a fold | In order: an answer already known, a proof that binds, an eligible claim. Failing those, execute it if it is this device's fact, its topic has an `act` lease, no claim is to be waited for, or the time for it passed: a run announced as long, or whose program this device lacks, is waited for ([DERIVATIONS.md](DERIVATIONS.md)). Otherwise leave it pending |
 | Re-execute a claimed answer | When the verification policy selects it, or on an explicit `verify`. Runs in the background after the fold and never delays what the user sees |
 | Release a result | Nothing pending, and the release's policy met (below) |
 | Fetch content | When a reader faults on a node, with the node's siblings read ahead up to the bound. A query that lacked nodes more than four times goes through a whole table, so each further request brings twice as many (`READ_AHEAD_LOOKUPS`, at most 512). A whole tree only for readers that read whole trees (a program, a package once a file in it is read), within `CONTENT_TREE_FETCH_LIMITS`. Nodes a reader reads alone (a run's package roots and library indexes) come together in one request, without what they link |
@@ -158,7 +158,7 @@ The counter names match the kit's lazy harness:
 | `executedSteps` | Derivations run here |
 | `trustedSteps` | Derivations taken from an eligible claim |
 | `provenSteps` | Derivations taken from a proof |
-| `pendingSteps` | Times a fold left a step pending (no claim yet, nobody needs it: `deferUnclaimedMs`) |
+| `pendingSteps` | Times a fold left a step pending (no claim yet, nobody needs it: `deferUnclaimedMs`, or its author said that one follows) |
 | `verifiedSteps` / `overturnedSteps` | Claimed answers re-executed, and how many of those were wrong |
 | `reducerCalls` / `foldedFacts` | Sandbox invocations and facts folded with reducers |
 | `pastReads` / `pastReusedFacts` / `pastFoldedFacts` | Reads of a past moment (`readViewAt`, `branch({ at })`), the facts they took already folded, and those they folded again (also in `foldedFacts`) |

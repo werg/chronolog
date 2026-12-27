@@ -4,7 +4,7 @@ import { QuickJsSandbox, putWasiProcV3Descriptor, type ReducerInvocationInput } 
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, LogSession } from '../../peer-session/src/log-session.js'
-import { claimsIn } from '@chronolog/derivations'
+import { claimsAbout } from '../../peer-session/src/entries.fixture.js'
 
 const source = `
 import { derive } from 'chronolog:derive';
@@ -19,7 +19,7 @@ export default {
 };
 `
 
-describe('Layer 3 — same-fact attestation isolation', () => {
+describe('Layer 3 — what is claimed of writes, each for itself', () => {
   it('attests the same predecessor state that concurrent writes in one domain commit against', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
     try {
@@ -48,8 +48,8 @@ describe('Layer 3 — same-fact attestation isolation', () => {
       const writes = await Promise.all(Array.from({ length: 4 }, (_, n) => writer.authorCommand({
         domain: 'process', topic: 'process', command: 'run', input: { n }, attest: true,
       })))
-      for (const written of writes) expect(claimsIn(written.entry)).toHaveLength(1)
       await writer.syncWithHost()
+      for (const written of writes) expect(claimsAbout(writer, 'process', written.factId)).toHaveLength(1)
       const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
         modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
           derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } } })
@@ -91,11 +91,11 @@ describe('Layer 3 — same-fact attestation isolation', () => {
         expect((await writer.bindTopic({ domain, topic: domain, module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
         const written = await writer.authorCommand({ domain, topic: domain, command: 'run', input: {}, attest: true })
         expect(written.provisionalOutcome?.status).toBe('accepted')
-        const claims = claimsIn(written.entry)
+        await writer.syncWithHost()
+        const claims = claimsAbout(writer, domain, written.factId)
         expect(claims).toHaveLength(1)
         expect('sealed' in (claims[0]!.context as object)).toBe(domain === 'private')
         // Whoever can't read the domain, the service for one, sees nothing of what was run there
-        await writer.syncWithHost()
         const kept = await Promise.all((await store.keys()).map(async key => Buffer.from((await store.get(key))!).toString('hex')))
         const drv = claims[0]!.derivationHash
         expect(kept.some(value => value.includes(drv) || value.includes(Buffer.from(drv).toString('hex')))).toBe(domain === 'public')
@@ -147,16 +147,14 @@ describe('Layer 3 — same-fact attestation isolation', () => {
           // Deliberately noncanonical caller key order; both folds must see decoded bytes.
           input: inputs[i], attest: true })))
         await bothStarted
-        // Adding claims must re-sign the captured entry, never this mutable caller object.
+        // The write is signed by now, and says what the caller asked for then
         inputs[0]!.z = 'caller-mutated-after-signing'
         const writes = await pending
-        for (const written of writes) {
-          expect(written.provisionalOutcome?.status).toBe('accepted')
-          const claims = claimsIn(written.entry)
-          expect(claims).toHaveLength(1)
-          expect(claims[0]).toMatchObject({ runtime: 'wasi-proc-v3', entryId: written.factId })
-        }
         await writer.syncWithHost()
+        for (const [i, written] of writes.entries()) {
+          expect(written.provisionalOutcome?.status).toBe('accepted')
+          expect(claimsAbout(writer, domains[i]!, written.factId)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
+        }
         const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
           modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
             derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } } })

@@ -1,4 +1,5 @@
 import { rootNamed, type WrongRoot } from './signed-root.js'
+import { CLAIMS_TOGETHER_MS } from './announced-runs.js'
 import type { AudienceQuestion } from './authority-seats.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import { operationError, SessionError } from './operation-error.js'
@@ -446,15 +447,10 @@ export interface LogSubmission {
    */
   readonly from?: Pick<LogTrial, 'operationId' | 'authorTimeMs'>
   /**
-   * Carry this write's reducer derivation claims (`chronolog:derive`):
-   * - `true`: attach inline execution claims in the entry itself (blocking local preflight).
-   * - `'deferred'`: shared-machine fast path — enqueue the intent immediately without waiting for
-   *   local VM/Wasm execution; once settled in global order, execute once (or take a faster peer's
-   *   claim) and publish the claim asynchronously via `publishAttestations()`.
-   * Defaults to the session’s `derive.attest` setting. An `operationId` retry returns the original
-   * write unchanged, including its original claims.
+   * Claim what this device runs for the write (`chronolog:derive`), in an entry that follows it. Defaults to the session's `derive.attest`.
+   * An `operationId` retry returns the original write unchanged.
    */
-  readonly attest?: boolean | 'deferred'
+  readonly attest?: boolean
   /**
    * `family`: the write is valid in every log of this log's fork family (docs/FORKS.md), so copies
    * that follow this log, or this log's parent merging from it, can admit it with its signature.
@@ -496,12 +492,8 @@ export interface LogSubmission {
    */
   readonly approved?: boolean | Approver
   /**
-   * Abort this write while this device prepares it: before signing, and after each local run of
-   * its derivations (`attest: true`). It then rejects with the signal's reason and leaves no fact
-   * and no claim; nothing it computed is recorded. A one-shot run in progress stops at once when
-   * the session has a run lane (`derive.runLane`, which terminates the run's worker); otherwise it
-   * finishes before the abort takes effect. A job step is bounded by its slice (`polls:
-   * 'io+fuel'`). Once the write is stored the signal has no effect. Never part of the fact.
+   * Abort this write as long as nobody has it: before it is stored, which takes a moment. Its programs run after that, here and
+   * wherever it arrives, and nobody takes it back. For a run that the person may stop: `simulate` it with a signal, then `submit` it `from` that. Never part of the fact.
    */
   readonly signal?: AbortSignal
   /**
@@ -1614,11 +1606,11 @@ export class LogApplicationSession {
   readonly #makeContent: () => Promise<ApplicationContent>
   readonly #unpublished = new Set<string>()
   readonly #openOptions: OpenLogApplicationOptions
-  readonly #attests: boolean | 'deferred'
+  readonly #attests: boolean
 
   private constructor(
     session: LogSession,
-    attests: boolean | 'deferred',
+    attests: boolean,
     options: OpenLogApplicationOptions,
     cas: ContentAddressedStore,
     sandbox: ReducerSandbox,
@@ -1953,9 +1945,7 @@ export class LogApplicationSession {
       ...(options.jetRegistry !== undefined ? { finalityJets: options.jetRegistry ?? new JetRegistry() } : {}),
     })
     if (options.lockboxes !== undefined) await session.ingestPeerLockboxes(options.lockboxes)
-    // Own-only signing affects authoring. Replay keeps its separate publication policy.
-    const attest = derive?.attest === 'own' ? true : derive?.attest ?? false
-    const app = new LogApplicationSession(session, attest, options, cas, sandbox)
+    const app = new LogApplicationSession(session, derive?.attest !== undefined && derive.attest !== false, options, cas, sandbox)
     prefetchReporter.report = error => {
       const message = error instanceof Error ? error.message : String(error)
       if (app.#closed || app.#lastPrefetchError === message) return
@@ -2564,7 +2554,9 @@ export class LogApplicationSession {
         ...(rest.length > 0 ? { more: rest.map(u => ({ topic: u.topic, command: commandOf(u), input: u.input })) } : {}),
         // Programs see it as `tx.operationId`
         ...(request !== undefined ? { request } : {}),
-        ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
+        ...(submission.attest ?? this.#attests ? { attest: true } : {}),
+        // To the service at once, while its programs run here
+        onSent: () => { this.#publicationDue() },
         ...(submission.expects !== undefined ? { expects: submission.expects } : {}),
         ...(submission.approved !== undefined ? { approved: submission.approved } : {}),
         ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
@@ -2580,8 +2572,6 @@ export class LogApplicationSession {
     this.#hints?.authored([first, ...rest])
     const record = recordOf(authored.entry), id = authored.entry.request!.id
     this.#operations.set(id, record)
-    // Start network push/broadcast immediately while own-write tracking persists to IndexedDB.
-    this.#publicationDue()
     // Kept by its request's id, its fact's, and those of its commands, which programs see (`tx.opId`)
     // Followed until final: refused later, it is rebased or reported, never lost unseen
     const folded = this.#outcomes(record)
@@ -2594,7 +2584,7 @@ export class LogApplicationSession {
       onLateRefusal,
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
       ...(family !== null ? { family: true as const } : {}),
-      ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
+      ...(submission.attest ?? this.#attests ? { attest: true } : {}),
       ...(submission.approved !== undefined && submission.approved !== false ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
@@ -2605,7 +2595,26 @@ export class LogApplicationSession {
     }, this.#operationIndexes(id, record))
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
+    this.#claimsDue()
     return this.#operation(id, record)
+  }
+
+  #claimsTimer: ReturnType<typeof setTimeout> | null = null
+
+  /** What this device's writes came to goes out in an entry of its own: at once where others wait for it, else with whatever else runs in a moment. */
+  #claimsDue(): void {
+    if (this.#closed || !this.session.owesClaims) return
+    const atOnce = this.session.owesPromised
+    if (this.#claimsTimer !== null) {
+      if (!atOnce) return
+      clearTimeout(this.#claimsTimer)
+    }
+    this.#claimsTimer = setTimeout(() => {
+      this.#claimsTimer = null
+      if (this.#closed) return
+      // Where it fails they are owed on, and the next sync sends them
+      this.session.publishAttestations().then(sent => { if (sent > 0 && !this.#closed) this.#publicationDue() }, () => undefined)
+    }, atOnce ? 0 : CLAIMS_TOGETHER_MS)
   }
 
   /**
@@ -2656,7 +2665,7 @@ export class LogApplicationSession {
       onLateRefusal: submission.onLateRefusal ?? 'report',
       rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
       ...(entry.family !== null ? { family: true as const } : {}),
-      ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
+      ...(submission.attest ?? this.#attests ? { attest: true } : {}),
       ...(entry.approved ? { approved: true as const } : {}),
       ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.shown !== undefined ? { shown: encodeLogWire(submission.shown) } : {}),
@@ -2765,6 +2774,7 @@ export class LogApplicationSession {
       ...(own.family === true ? { family: familyRootOf(this.genesis) } : {}),
       request: { id: own.operationId, ...(own.ends !== undefined ? { ends: own.ends } : {}) },
       ...(own.attest !== undefined ? { attest: own.attest } : {}),
+      onSent: () => { this.#publicationDue() },
       // Planned anew: each topic it relied on, as it stands now
       expects: own.expects.map(topic => ({ topic, entry: this.session.topicLastOp(topic) })),
       ...(own.content !== undefined ? { content: own.content } : {}),
@@ -7724,6 +7734,7 @@ export class LogApplicationSession {
     if (this.#voteTimer !== null) clearTimeout(this.#voteTimer)
     if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
     if (this.#checkTimer !== null) clearTimeout(this.#checkTimer)
+    if (this.#claimsTimer !== null) clearTimeout(this.#claimsTimer)
     if (this.#rightsTimer !== null) clearTimeout(this.#rightsTimer)
     if (this.#hearTimer !== null) clearTimeout(this.#hearTimer.id)
     if (this.#outboxTimer !== null) clearTimeout(this.#outboxTimer)

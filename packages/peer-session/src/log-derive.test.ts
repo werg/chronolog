@@ -69,7 +69,7 @@ describe('chronolog:derive in a log session', () => {
       const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
       const session = async (identity: typeof alice, policy: DerivePolicy, attest = false) => {
         const { sandbox, counter } = counting(quickjs)
-        const s = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy, attest } } })
+        const s = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy, attest: attest ? 'all' : false } } })
         await s.bootFromHost()
         return { s, counter }
       }
@@ -82,7 +82,7 @@ describe('chronolog:derive in a log session', () => {
         expect(r.ok, `bind ${topic}`).toBe(true)
       }
       const set = (s: LogSession, b: number) => s.authorCommand({ domain: 'd', topic: 'kv', command: 'set', input: { b } })
-      const calc = (s: LogSession, a: number) => s.authorCommand({ domain: 'd', topic: 'calc', command: 'calc', input: { a }, attest: true })
+      const calc = (s: LogSession, a: number, attest = true) => s.authorCommand({ domain: 'd', topic: 'calc', command: 'calc', input: { a }, attest })
       const out = async (s: LogSession) => ((await s.query('d', 'calc', null)) as { out?: { sum: number } } | null)?.out?.sum
       await set(submitter.s, 1)
       const first = await calc(submitter.s, 2)
@@ -94,11 +94,11 @@ describe('chronolog:derive in a log session', () => {
       expect(await out(reader.s)).toBe(3)
       expect(reader.s.interruptedFolds.size).toBe(0)
 
-      // A write the submitter has not seen is ordered before its command: the claim it made is stale
+      // A write the submitter has not seen is ordered before its command, which it doesn't claim
       const other = await session(alice, { mode: 'execute' })
       await set(other.s, 10)
       await other.s.syncWithHost()
-      await calc(submitter.s, 5)
+      await calc(submitter.s, 5, false)
       await submitter.s.syncWithHost()
       await reader.s.syncWithHost()
       const waiting = reader.s.interruptedFolds.get('d')

@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest'
-import { perfCounters } from '@chronolog/canonical'
 import {
   QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   putWasiProcV3Descriptor,
@@ -9,6 +8,7 @@ import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 import { claimsIn } from '@chronolog/derivations'
+import { claimsAbout } from './entries.fixture.js'
 
 const REDUCER = `
 import { derive } from 'chronolog:derive';
@@ -27,7 +27,7 @@ export default {
 `
 
 describe('bounded native Wasm commands as page-log reducers', () => {
-  it('resolves reducer-created inputs, signs the real profile, and folds the same state on a cold claims-only peer', async () => {
+  it('resolves reducer-created inputs, claims the real profile, and folds the same state on a cold claims-only peer', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const sandbox = new QuickJsSandbox()
@@ -65,7 +65,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const uploads = vi.spyOn(host, 'putContent')
       const submissions = vi.spyOn(host, 'submitEntries')
       const violations: Error[] = []
-      const foldsBeforeForward: number[] = []
+      const forwarded: { readonly copies: readonly string[]; readonly folds: number }[] = []
       const links = linked.map((session, i) => {
         const parent = i < 4 ? writer : linked[Math.floor(i / 4) - 1]!
         const [a, b] = memoryFrameLanePair()
@@ -77,39 +77,23 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         receive.start()
         const before = parent.costs().foldedFacts
         const unsubscribe = parent.onPeerFacts(event => {
-          if (parent !== writer) foldsBeforeForward.push(parent.costs().foldedFacts - before)
+          if (parent !== writer) forwarded.push({ copies: event.copies, folds: parent.costs().foldedFacts - before })
           send.push(event.domain, event.copies)
         })
         return { receive, stop: () => { unsubscribe(); controller.abort() } }
       })
-      const intents: unknown[] = []
-      const order: string[] = []
-      const early: number[] = []
-      writer.onOperationHint(() => order.push('hint'))
-      writer.onPeerFacts(() => order.push('fact'))
-      linked[0]!.onOperationHint(hint => {
-        intents.push(hint)
-        early.push(linked[0]!.peerItems('os').length)
-      })
-      const promotions = () => perfCounters()['session.live-fold.promoted'] ?? 0
-      const beforeWrite = promotions()
       const written = await writer.authorCommand({ domain: 'os', topic: 'process', command: 'run', input: { stdin: 'hello from inside the reducer' }, attest: true })
-      expect(promotions() - beforeWrite).toBe(1)
+      expect(await writer.publishAttestations()).toBe(2)
       try {
         expect(written.provisionalOutcome?.status).toBe('accepted')
-        expect(claimsIn(written.entry)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v3' }))
-        await vi.waitFor(() => expect(links.every(link => link.receive.stats.factsReceived === 1)).toBe(true), { timeout: 5000 })
-        expect(order.slice(0, 2)).toEqual(['hint', 'fact'])
-        expect(intents).toMatchObject([{ source: 'peer', domain: 'os', commands: [
-          { topic: 'process', command: 'run', input: { stdin: 'hello from inside the reducer' } },
-        ] }])
-        expect(early).toEqual([0])
-        expect(intents[0]).not.toHaveProperty('signature')
-        linked[0]!.receiveOperationHint({ domain: 'os', request: 'none',
-          commands: [{ topic: 'process', command: 'run', input: null }], expects: [{ topic: 'process', entry: null }] })
-        expect(intents).toHaveLength(1)
+        // The write, and then what it came to
+        await vi.waitFor(() => expect(links.every(link => link.receive.stats.factsReceived === 2)).toBe(true), { timeout: 5000 })
+        expect(claimsIn(written.entry)).toEqual([])
+        for (const session of linked) expect(claimsAbout(session, 'os', written.factId)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v3' }))
         expect(violations).toEqual([])
-        expect(foldsBeforeForward).toEqual(Array(16).fill(0))
+        expect(forwarded).toHaveLength(32)
+        // The write goes on before anybody it came to folds it
+        expect(forwarded.filter(({ copies }) => copies.includes(written.entry.copy)).map(({ folds }) => folds)).toEqual(Array(16).fill(0))
         const state = await writer.query('os', 'process', null)
         for (const session of linked) {
           expect(session.interruptedFolds.size).toBe(0)

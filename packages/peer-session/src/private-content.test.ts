@@ -10,7 +10,9 @@ import { LogSession } from './log-session.js'
 import type { PutContentRequest } from './log-session-types.js'
 import { caught, copies, fills, GROUP, KEYS, page, push, watched, writes } from './runs.fixture.js'
 
-const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: true } as const
+const EXECUTE = { policy: { mode: 'execute' } } as const, TRUST = { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: 'all' } as const
+/** For tests of how a result is sent, whatever it is worth. */
+const SENDS = { ...TRUST, claimAnySize: true } as const
 const KB = 1024
 
 /** The directory of the last commit. */
@@ -82,7 +84,7 @@ it('comes a level with each request, however many files there are', async () => 
   expect(asked.mock.calls).toHaveLength(count)
 })
 
-it('goes out after the write it is claimed with, unless all of it is small', async () => {
+it('goes out after the entry that claims it, unless all of it is small', async () => {
   const p = await page(EXECUTE, [writes('/src/new', 'small'), fills('/src/f', 4, 60 * KB)]), requests: string[] = []
   const put = p.host.putContent.bind(p.host), submit = p.host.submitEntries.bind(p.host)
   const own = new Proxy(p.host, { get: (of, name) => {
@@ -91,15 +93,15 @@ it('goes out after the write it is claimed with, unless all of it is small', asy
     const value = Reflect.get(of, name, of) as unknown
     return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(of) : value
   } })
-  const app = await p.open(p.member, 1, TRUST, {}, own)
+  const app = await p.open(p.member, 1, SENDS, {}, own)
   requests.length = 0
   await p.run(app)
   await p.settle(app)
-  expect(requests).toEqual(['write with results'])
+  expect(requests).toEqual(['write', 'write with results'])
   requests.length = 0
   await p.run(app, { program: 1 })
   await p.settle(app)
-  await vi.waitFor(() => { expect(requests).toEqual(['write', 'results']) })
+  await vi.waitFor(() => { expect(requests).toEqual(['write', 'write', 'results']) })
   const other = await p.open(p.owner, 1, TRUST)
   await caught(other)
   expect(other.session.costs()).toMatchObject({ trustedSteps: 2, executedSteps: 0 })
@@ -114,7 +116,7 @@ it('is looked for once and then made here, when its author left before sending i
     return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(of) : value
   } })
   const open = async () => {
-    const app = await LogApplicationSession.open({ genesis: p.genesis, identity: p.member, host: own, store, syncIntervalMs: 0, now: () => p.clock.t, derive: TRUST })
+    const app = await LogApplicationSession.open({ genesis: p.genesis, identity: p.member, host: own, store, syncIntervalMs: 0, now: () => p.clock.t, derive: SENDS })
     onTestFinished(() => app.close())
     app.session.setGroupKey('c7'.repeat(32), KEYS[0]!)
     await app.sync()
@@ -124,7 +126,9 @@ it('is looked for once and then made here, when its author left before sending i
   await p.run(author)
   const tree = await lastTree(author)
   await author.close()
-  const asked = vi.spyOn(p.host, 'getContent'), other = await p.open(p.owner, 1, TRUST)
+  // Its author said that it claims it: nobody waits for that any more
+  p.clock.t += 60_000
+  const asked = vi.spyOn(p.host, 'getContent'), other = await p.open(p.owner, 1, SENDS)
   await caught(other)
   expect(other.session.costs()).toMatchObject({ trustedSteps: 0, executedSteps: 1 })
   expect(await lastTree(other)).toBe(tree)
@@ -141,15 +145,31 @@ it('is looked for once and then made here, when its author left before sending i
   expect(await lastTree(again)).toBe(tree)
 })
 
-/** 400 kB that a program has ready: quicker made than brought. */
-const ready = Array.from({ length: 400 * KB / 8 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, '0')).join('')
+/** 200 kB that a program has ready: quicker made than brought. */
+const ready = Array.from({ length: 200 * KB / 8 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, '0')).join('')
 
 it('is claimed only where bringing it costs less than running it', async () => {
-  // A small result of long work is quicker brought
-  const p = await page(TRUST, [writes('/src/big', ready), fills('/src/f', 1, 40, 1_000_000)])
+  // A small result of long work is quicker brought, also with what the run before it left: both together are worth 280 kB
+  const p = await page(TRUST, [writes('/src/big', ready), fills('/src/f', 1, 40, 3_000_000)])
   await p.run(p.a)
   await p.run(p.a, { program: 1 })
   await p.settle(p.a)
+  // Past the time for which a device without the program waits for a claim
+  p.clock.t += 60_000
+  const other = await p.open(p.member)
+  await caught(other)
+  expect(other.session.costs()).toMatchObject({ trustedSteps: 1, executedSteps: 1 })
+  expect(await lastTree(other)).toBe(await lastTree(p.a))
+})
+
+it.each([true, false])('counts what a run computed as work, not what it wrote (a public domain: %s)', async open => {
+  // Each writes 120 kB. One takes about 2 million instructions, which is worth 75 kB; the other over 16 million, worth 170 kB
+  const p = await page(TRUST, [fills('/src/f', 2, 60 * KB), fills('/src/g', 2, 60 * KB, 2_000_000)], false, { open })
+  await p.run(p.a)
+  await p.run(p.a, { program: 1 })
+  await p.settle(p.a)
+  // Past the time for which a device without the program waits for a claim
+  p.clock.t += 60_000
   const other = await p.open(p.member)
   await caught(other)
   expect(other.session.costs()).toMatchObject({ trustedSteps: 1, executedSteps: 1 })

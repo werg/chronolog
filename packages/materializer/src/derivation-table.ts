@@ -328,8 +328,8 @@ export interface DerivationTableOptions {
   readonly onOverturn?: (overturn: DerivationOverturn) => void
   /** A claimed answer was run here to check it (`verifyClaimed`, `verifyRequest`), matching or not. */
   readonly onVerify?: (answer: DerivationAnswer) => void
-  /** A step is left pending (`defer`): each time a fold stops before it unanswered. */
-  readonly onPending?: (drvHash: string) => void
+  /** A step is left pending (`defer`), for `forMs` at most: each time a fold stops before it unanswered. */
+  readonly onPending?: (drvHash: string, forMs: number) => void
   /** A guest run starts here: once per attempt, so a run restarted for missing content counts again. */
   readonly onRun?: (profile: DerivationDescriptor['profile']) => void
   /** What a guest run this table started used, as its meter counted it (a machine or WASI process). */
@@ -350,16 +350,16 @@ export interface DerivationTableOptions {
   readonly abortFor?: (factId: string | undefined) => AbortSignal | undefined
   readonly runLane?: WasiRunLane
   /**
-   * `trust` only: leave a derivation nobody has claimed unexecuted for now, for the facts `applies`
-   * picks (another device's), for `forMs` from when this replica first asked. `resolve` interrupts
+   * `trust` only: leave a derivation nobody has claimed unexecuted for now, for as long as `forMs` says
+   * of the fact that asks (another device's), from when this replica first asked. `resolve` interrupts
    * the fold before that fact meanwhile (`FoldInterruptedError`, `derivation-pending`): the guest
    * never sees it, and the fold goes on from that fact once the answer is known (`forgetPending` on
    * a claim, `resolvePending`) or the time passed.
    */
   readonly defer?: {
-    readonly forMs: number
     readonly now: () => number
-    readonly applies: (factId: string | undefined) => boolean
+    /** `cold`: its program isn't here. 0 or less where it runs now. */
+    readonly forMs: (factId: string | undefined, cold: boolean) => number
   }
 }
 
@@ -371,6 +371,7 @@ interface PendingRequest {
   readonly view: DeriveView | undefined
   /** The fact whose fold asked for it: a fold that resolves it goes again from there. */
   readonly factId: string | undefined
+  readonly forMs: number
 }
 
 /**
@@ -682,12 +683,15 @@ export class DerivationTable implements DeriveHost {
     }
   }
 
-  /** Whether the request under `execKey`, asked for while folding `factId`, stays unexecuted for now. */
-  #defers(execKey: string, factId: string | undefined): boolean {
+  /** For how long the request under `execKey`, asked for while folding `factId`, stays unexecuted from when it was first asked for; 0 where it runs now. */
+  async #defers(d: DerivationDescriptor, execKey: string, factId: string | undefined): Promise<number> {
     const defer = this.#options.defer
-    if (defer === undefined || this.#options.policy.mode !== 'trust' || !defer.applies(factId)) return false
+    if (defer === undefined || this.#options.policy.mode !== 'trust') return 0
+    let forMs = defer.forMs(factId, false)
+    const ifCold = defer.forMs(factId, true)
+    if (ifCold > forMs && 'program' in d && !await this.#options.cas.ensureLoaded(parseCasRef(d.program), 'public')) forMs = ifCold
     const since = this.#firstAsked.get(execKey)
-    return since === undefined ? defer.forMs > 0 : defer.now() - since < defer.forMs
+    return forMs > 0 && (since === undefined || defer.now() - since < forMs) ? forMs : 0
   }
 
   // A bounded index into this table's own answers, never another replica's claims.
@@ -699,7 +703,7 @@ export class DerivationTable implements DeriveHost {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
     const keys = this.#keys(request, d)
-    if (!doesQueryLog(d) && this.#options.abortFor?.(factId) === undefined && !this.#defers(keys.execKey, factId)) {
+    if (!doesQueryLog(d) && this.#options.abortFor?.(factId) === undefined && await this.#defers(d, keys.execKey, factId) === 0) {
       const existing = this.#inFlight.get(keys.execKey)
       if (existing !== undefined) {
         try { await existing } catch (err) {
@@ -791,10 +795,11 @@ export class DerivationTable implements DeriveHost {
       }
       // Nobody claimed it yet: another device's step folds unexecuted, pending, until it is
       // claimed or needed here. A dispute runs at once.
-      if (taken === null && this.#defers(keys.execKey, factId)) {
+      const forMs = taken === null ? await this.#defers(d, keys.execKey, factId) : 0
+      if (forMs > 0) {
         if (!this.#firstAsked.has(keys.execKey)) this.#firstAsked.set(keys.execKey, this.#options.defer!.now())
-        if (!this.#pending.has(keys.execKey)) this.#options.onPending?.(keys.drvHash)
-        this.#pending.set(keys.execKey, { d, request, keys, view, factId })
+        if (!this.#pending.has(keys.execKey)) this.#options.onPending?.(keys.drvHash, forMs)
+        this.#pending.set(keys.execKey, { d, request, keys, view, factId, forMs })
         throw new FoldInterruptedError({ reason: 'derivation-pending', derivation: keys.drvHash })
       }
     }
@@ -832,7 +837,7 @@ export class DerivationTable implements DeriveHost {
     const defer = this.#options.defer
     const out = new Set<string>()
     for (const [execKey, p] of this.#pending) {
-      if (!due || (defer !== undefined && defer.now() - (this.#firstAsked.get(execKey) ?? 0) >= defer.forMs)) out.add(p.keys.drvHash)
+      if (!due || (defer !== undefined && defer.now() - (this.#firstAsked.get(execKey) ?? 0) >= p.forMs)) out.add(p.keys.drvHash)
     }
     return [...out].sort()
   }

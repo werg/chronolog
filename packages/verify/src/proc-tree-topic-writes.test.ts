@@ -56,7 +56,7 @@ async function fixture(context: TestContext) {
     creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'db', 'vfs'] }] })
   const open = async (derive: 'execute' | 'trust', attest: boolean) => {
     const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: derive === 'execute' ? { mode: derive } : { mode: derive, trustedSigners: '*', threshold: 1 }, attest } })
+      derive: { policy: derive === 'execute' ? { mode: derive } : { mode: derive, trustedSigners: '*', threshold: 1 }, attest: attest ? 'all' : false } })
     context.onTestFinished(() => session.close())
     await session.sync()
     return session

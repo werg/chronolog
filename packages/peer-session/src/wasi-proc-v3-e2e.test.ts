@@ -149,7 +149,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
     const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-        derive: { policy, attest },
+        derive: { policy, attest: attest ? 'all' : false },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
@@ -278,7 +278,7 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
       const before = ran()
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: stores.get(id)!, syncIntervalMs: 0,
-        derive: id === alice ? { policy: { mode: 'execute' }, attest: true } : { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, attest: false },
+        derive: id === alice ? { policy: { mode: 'execute' }, attest: 'all' } : { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, attest: false },
       })
       try {
         await app.sync()
@@ -377,7 +377,7 @@ export default {
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, role: 'writer', accountId: 'bob' })
     const open = async (id: typeof alice, policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: Set<string>; threshold: number }, attest: boolean) => {
-      const app = await LogApplicationSession.open({ genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy, attest } })
+      const app = await LogApplicationSession.open({ genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy, attest: attest ? 'all' : false } })
       context.onTestFinished(() => app.close())
       await app.sync()
       return app
@@ -475,7 +475,7 @@ export default {
     const open = async (id: typeof alice) => {
       const app = await LogApplicationSession.open({
         genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-        derive: { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, attest: true },
+        derive: { policy: { mode: 'trust', trustedSigners: new Set([alice.id]), threshold: 1 }, attest: 'all' },
       })
       context.onTestFinished(() => app.close())
       app.session.setGroupKey(group, epochKey)

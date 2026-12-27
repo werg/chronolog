@@ -32,7 +32,7 @@ Init ==
   /\ released = [r \in Replicas |-> FALSE]
   /\ policy \in {"never", "sampled", "always"} /\ picked \in BOOLEAN
   /\ actAtExec = FALSE /\ seenAtFetch = FALSE
-\* The submitter's claim reaches the replicas (it may never arrive: `attest: 'deferred'`, offline).
+\* The submitter's claim reaches the replicas, after the write itself (it may never arrive: offline, or too large to send).
 ClaimArrives ==
   /\ ~claimed
   /\ claimed' = TRUE

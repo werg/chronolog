@@ -259,7 +259,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         host,
         store: new MemoryBytesStore(),
         syncIntervalMs: 0,
-        derive: { policy, attest },
+        derive: { policy, attest: attest ? 'all' : false },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
@@ -454,7 +454,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
         host,
         store: new MemoryBytesStore(),
         syncIntervalMs: 0,
-        derive: { policy, attest },
+        derive: { policy, attest: attest ? 'all' : false },
       })
       context.onTestFinished(() => app.close())
       await app.sync()
@@ -629,7 +629,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     })
     const app = await LogApplicationSession.open({
       genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
+      derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     await app.sync()
     const std = await seedStandardModules(app.cas)
@@ -758,7 +758,7 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
       host,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
-      derive: { policy: { mode: 'execute' }, attest: true },
+      derive: { policy: { mode: 'execute' }, attest: 'all' },
     })
     context.onTestFinished(() => app.close())
     await app.sync()

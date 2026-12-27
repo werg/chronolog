@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { entryBy } from './entry.fixture.js'
 import type { LogEntry } from './log-entry.js'
-import { DomainFoldEngine, type FoldRow, ProgramRejectedError, RESULT_MAX_BYTES, type AuthorityOracle, type DomainProgram } from './domain-fold.js'
+import { DomainFoldEngine, FoldInterruptedError, type FoldRow, ProgramRejectedError, RESULT_MAX_BYTES, type AuthorityOracle, type DomainProgram } from './domain-fold.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
 
 // The parallel window and derived applies (docs/PARALLEL_FOLDS.md): whatever the schedule, a fold
@@ -69,6 +69,64 @@ describe('DomainFoldEngine: the parallel window', () => {
     }
     expect(await run(true)).toEqual([facts[0]!.id, 'write'])
     expect(await run(true)).toEqual(await run(false))
+  })
+
+  it('says when nothing is left to fold but given facts and what rests on them, as its command or its reads show', async () => {
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b', 'c'], logId: LOG_ID })
+    let finish!: () => void
+    const held = new Promise<void>(resolve => { finish = resolve })
+    e.registerProgram({ hash: PROG, parallel: true, async reduce(state, command, _input, ctx) {
+      if (command === 'long') await held
+      const seen = command === 'look' ? [ctx.readTopic('a')] : []
+      return { state: [...state as unknown[], command, ...seen] }
+    } })
+    for (const t of e.topics) e.bindInitial(t, PROG, [])
+    const facts = [['a', 'long'], ['a', 'after'], ['b', 'look'], ['c', 'free']].map(([topic, command], i) => fact(i + 1, [{ topic: topic!, command: command! }]))
+    const long = new Set([facts[0]!.id]), said: boolean[] = []
+    expect(e.restsOn(long)).toBe(false)
+    e.moved = () => { said.push(e.restsOn(long)) }
+    const done = e.fold(batch(facts))
+    expect(e.restsOn(long)).toBe(false)
+    await expect.poll(() => e.restsOn(long)).toBe(true)
+    // It told so when it came to that
+    expect(said.at(-1)).toBe(true)
+    expect(e.ahead.getTopicState('c')).toEqual(['free'])
+    // The one that read it rests on it; the second alone holds up nothing before it
+    expect([new Set<string>(), new Set([facts[1]!.id])].map(ids => e.restsOn(ids))).toEqual([false, false])
+    finish()
+    await done
+    expect(e.restsOn(long)).toBe(false)
+    expect(e.getTopicState('b')).toEqual(['look', ['long', 'after']])
+  })
+
+  it('halted, it keeps what is finished behind a long run, and goes on without what still runs', async () => {
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG_ID })
+    const held: (() => void)[] = [], ran: string[] = []
+    e.registerProgram({ hash: PROG, parallel: true, async reduce(state, command) {
+      ran.push(command)
+      if (command === 'long') await new Promise<void>(resolve => { held.push(resolve) })
+      if (command === 'fails') throw new FoldInterruptedError({ reason: 'host-fault', detail: 'gone' })
+      return { state: [...state as unknown[], command] }
+    } })
+    for (const t of e.topics) e.bindInitial(t, PROG, [])
+    const long = fact(1, [{ topic: 'a', command: 'long' }]), free = fact(2, [{ topic: 'b', command: 'free' }])
+    const rows = (all: readonly LogEntry[]) => batch(all).map(r => ({ ...r, basis: 1 }))
+    const first = e.fold(rows([long, free]))
+    await expect.poll(() => e.ahead.getTopicState('b')).toEqual(['free'])
+    e.halt()
+    await expect(first).rejects.toMatchObject({ reason: 'fact-unfinished', factId: long.id })
+    expect([e.folding, e.getTopicState('b'), e.ahead.getTopicState('b')]).toEqual([false, [], ['free']])
+    // One that fails now ends its fold, though the first run still lasts
+    await expect(e.fold(rows([fact(1, [{ topic: 'a', command: 'fails' }])]))).rejects.toMatchObject({ reason: 'host-fault' })
+    const again = e.fold(rows([long, free]))
+    await expect.poll(() => held.length).toBe(2)
+    // What the halted run comes to is nobody's
+    held[0]!()
+    await new Promise(resolve => setTimeout(resolve, 5))
+    expect([e.folding, e.getTopicState('a')]).toEqual([true, []])
+    held[1]!()
+    expect(await again).toMatchObject([{ factId: long.id, status: 'accepted' }, { factId: free.id, status: 'accepted' }])
+    expect([e.getTopicState('a'), e.getTopicState('b')]).toEqual([['long'], ['free']])
   })
 
   it('judges each fact at its own position, whichever others run with it', async () => {

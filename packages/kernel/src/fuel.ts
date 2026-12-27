@@ -45,6 +45,19 @@ export interface CostSchedule {
  */
 export const WASM_INSTRUCTIONS_PER_FUEL = 10_000
 
+/** The fuel for so many instructions of WebAssembly. */
+export const wasmFuel = (instructions: number): number => Math.ceil(instructions / WASM_INSTRUCTIONS_PER_FUEL)
+
+/** The counters of computing. The others count what is read and written. */
+const COMPUTING: readonly UsageCounterKind[] = ['wasmOps', 'jsTicks', 'sqlSteps', 'sigVerifies']
+
+/** What a run reports, in the units a meter counts in: it reports WASM by the instruction. */
+export const meteredUsage = (reported: UsageVector): UsageVector => ({ ...reported, wasmOps: wasmFuel(reported.wasmOps) })
+
+/** The fuel for what a run computed (`meteredUsage`), without what it read and wrote: about how long it takes, wherever its files lie. */
+export const computingFuel = (usage: UsageVector, schedule: CostSchedule): number =>
+  COMPUTING.reduce((sum, kind) => sum + counterFuel(schedule, kind, usage[kind]), 0)
+
 /** Bytes a fuel unit pays for, at a weight of 1: `casBytes` and `bytesHashed` weigh by it. */
 export const BYTES_PER_FUEL = 64
 

@@ -34,7 +34,7 @@ In particular it doesn't say how often the log has changed who decides or orders
 | `do/0`, `do/1` … | topic, command, input, and a fuel limit if there is one | domains with programs |
 | `say/0` … | relation and its values, as CBOR and no longer as hex text | the authority; elsewhere only `source` (section 12) |
 | `shown/0` … | rows of another log's state, whose word that is, and their proof ([Going by another log](SHOWN.md)). At most 16, and 384 KiB together | domains with programs |
-| `note/0` … | what isn't asked but shown with it: a claim, a sign-in, a guest's name, a picture | everywhere |
+| `note/0` … | what isn't asked but shown with it: a claim, how much computing its author expects (`runs`), a sign-in, a guest's name, a picture | everywhere |
 | `expects` | topic and last write, for each topic whose state the author relies on | domains with programs |
 | `content` | ids of the content its programs may read | everywhere |
 | `approved` | the leaf (section 2) of each `do/n` and `say/n`, and of a vote's `root` and `out`, in their order: the author was shown these and agreed to them. Then, as text, the origin of the page that asked, if one did | domains whose program asks for it |

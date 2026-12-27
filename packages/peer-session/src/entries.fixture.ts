@@ -1,5 +1,6 @@
 import { hexToBytes, KEY_SCHEME, principalIdSync } from '@chronolog/canonical'
 import { epochKeyCommitment, mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { claimsIn, type SaidClaim } from '@chronolog/derivations'
 import { decodeAnyEntry, decodeEntry, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryPart, entryRoot, readEntry, sealEntries, showPart, signDrafts, type Entry, type EntryDraft, type LogEntry, encodeKernelCbor, keysBeside, type WholeKey } from '@chronolog/kernel'
 import type { AuthoredEntry } from './datalog-authority.js'
 import { sealFor, type TakeOptions } from './entry-log.js'
@@ -41,6 +42,10 @@ export async function given(session: Pick<LogSession, 'peerEntries'>, domain: st
   const { entries, keys } = await session.peerEntries(domain, copies)
   return entries.map(e => ({ ...e, keys, get said() { return said(e.entry) } }))
 }
+
+/** What `session` holds that somebody claimed of the runs of the write `id`, in entries that follow it. */
+export const claimsAbout = (session: Pick<LogSession, 'heldEntries'>, domain: string, id: string): readonly SaidClaim[] =>
+  (session.heldEntries(domain) ?? []).flatMap(e => claimsIn(e.said)).filter(({ context }) => (context as { readonly of?: string } | null)?.of === id)
 
 /** The entry `id` with all somebody else needs to check it. */
 export const held = (session: Pick<LogSession, 'heldEntries'>, domain: string, id: string): AuthoredEntry | undefined =>

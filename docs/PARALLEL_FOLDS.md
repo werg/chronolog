@@ -15,6 +15,16 @@ A domain fold runs independent facts at the same time. Every replica still ends 
 
 A run about to do costly work calls `ctx.beforeWork()`. The engine stops it there if what it has read so far may still change, and starts it again once that is settled. A derivation that is already answered does not call it. Facts expected to change nothing (`keep`) do not count, so long runs go on beside each other. Where a trusted claim of the step does not hold on what was read, it calls `ctx.beforeWork(true)`: its author claimed it at the fact's turn, so the run waits for every fact before it and takes the claim then.
 
+## What a long run holds up
+
+A device's own long run is in its fold from the moment it is sent, so nothing else may wait for it:
+
+- **Its author waits for its outcome, and nobody else does.** A sync, and an entry that a peer brings, are done once everything is shown except facts that are unfinished writes of this device or rest on one (`DomainFoldEngine.restsOn`).
+- **What the fold cannot take makes it stop, not the program.** A member admitted meanwhile, or an entry that belongs before folded ones, needs a new fold. The old one stops at its first unfinished fact once only such writes are left (`halt`), and what was finished stays shown. The derivation goes on in the device's `DerivationTable`, and the new fold takes its answer: the program runs once.
+- **A fold that goes back** over entries readers already see is shown once it has folded the last of them, and not only at its end.
+
+A fact another device wrote is still waited for where this device has to run it itself. Where it trusts the author, it leaves the step pending for a while instead.
+
 ## Folding again: only what reads something else
 
 A session keeps two folds of a domain: the live one, which it shows, and the final one, which final reads and checkpoints use. So a fact is folded twice, and the live fold goes back whenever an older fact arrives or one is withdrawn. Both take over what a fact came to before (`FoldRow.folded`: what it read, its outcomes, and the states and heads its commit puts in place) wherever all it read is as it was, and run no program. That holds for refused facts too. So after a late fact only those run again that read what it changed, and those that read what these change in turn.

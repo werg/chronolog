@@ -507,7 +507,7 @@ describe('chronolog:derive reading the log', () => {
     const claims = [await claim(env, { price: 4 }, { prices: [{ q: { key: 'tea' }, answer: 4 }] }, ALICE)]
     const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
     try {
-      for (const defer of [undefined, { forMs: 60_000, now: () => 0, applies: () => true }]) {
+      for (const defer of [undefined, { forMs: () => 60_000, now: () => 0 }]) {
         const s = counting(sandbox)
         const t = new DerivationTable({ cas: env.cas, sandbox: s, allowed: new Set([env.fn]), claims: () => claims,
           policy: { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, ...(defer === undefined ? {} : { defer }) })
