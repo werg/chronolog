@@ -92,6 +92,19 @@ pub enum Space {
     Border = 14,
 }
 
+/// Cells that one owner or one memory has lie in regions of so many bits, each at a multiple of its size: a [`Class::Bear`] says of a whole region that it begins as another one was.
+pub const REGION: u32 = 30;
+/// The regions of what has this number as an owner and as a memory: slots, globals of the owner, those of the memory, and the memory itself. As the first one's place, and the bit where the number begins.
+pub const REGIONS: [(u64, u32); 4] = [
+    (SLOTS, OWNER),
+    (GLOBALS, OWNER),
+    (GLOBALS, MEMORY),
+    (memory_of(0), WINDOW + 1 - 3),
+];
+
+/// Nobody has the last two numbers. The very last one is the end of the line of births, and the one before is what it begins as.
+pub const LAST_NUMBERS: [u64; 2] = [NUMBERS - 2, NUMBERS - 1];
+
 /// The first cell of the memory that a frame's word names.
 pub const fn memory_of(who: u64) -> u64 {
     let number = (who & MEMORY_MASK) >> MEMORY;
@@ -147,7 +160,7 @@ macro_rules! classes {
 }
 classes!(
     AluI, AluR, BrI, BrR, SetI, SetR, ShiftI, ShiftR, Mul, Div, Mov, Li, Select, Load, Store, Put,
-    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Go, Settle, Halt, FSum, FMul
+    Get, Call, CallR, Ret, Show, Grow, Sha, Blake, Look, Pay, Go, Bear, Settle, Halt, FSum, FMul
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -494,6 +507,8 @@ pub struct Program {
     pub first: Unit,
     /// The program, if its runs are closed. A verifier doesn't have it if it is hidden.
     pub guest: Option<Unit>,
+    /// Those that a run may start besides, with a system: each has lines, tables and numbers of its own.
+    pub others: Vec<Unit>,
     pub hidden: bool,
     /// What the verifier tells whoever closes the run: cells of [`Space::Facts`].
     pub facts: Vec<(u64, u64)>,
@@ -504,7 +519,11 @@ impl Program {
     /// What a verifier has of it.
     pub fn known(&self) -> impl Iterator<Item = &Unit> {
         let guest = self.guest.as_ref().filter(|_| !self.hidden);
-        [&self.first].into_iter().chain(guest)
+        [&self.first].into_iter().chain(guest).chain(&self.others)
+    }
+    /// Everything that has lines.
+    pub fn units(&self) -> Vec<&Unit> {
+        [&self.first].into_iter().chain(&self.guest).chain(&self.others).collect()
     }
 }
 
