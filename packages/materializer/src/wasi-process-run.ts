@@ -156,9 +156,7 @@ const EMPTY_READS: WasiProcV3Reads = { entries: {}, dirs: {}, log: [], pure: tru
 function entryWitness(raw: Uint8Array): JsonValue {
   const e = JSON.parse(decodeUtf8(raw)) as VfsEntry & Record<string, unknown>
   if (!isRecord(e) || !['file', 'dir', 'symlink'].includes(e.kind)) throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
-  // The proof core knows only the operation's time
-  if (e.mtimeNs !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
-  if (typeof e.ref === 'string' && !e.pageRoot) throw new Error('WASI_PROCESS_NOT_PROVABLE:file_by_reference')
+  if (e.mtimeNs !== undefined && typeof e.mtimeNs !== 'string') throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
   const out: Record<string, JsonValue> = { kind: e.kind }
   for (const k of ['ino', 'version', 'mode', 'size', 'pageSize', 'updatedAtMs'] as const) {
     const v = e[k]
@@ -166,7 +164,7 @@ function entryWitness(raw: Uint8Array): JsonValue {
     if (!Number.isSafeInteger(v)) throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
     out[k] = v
   }
-  for (const k of ['pageRoot', 'target'] as const) {
+  for (const k of ['pageRoot', ...(e.pageRoot ? [] : ['ref'] as const), 'target', 'mtimeNs'] as const) {
     const v = e[k]
     if (v === undefined || v === null) continue
     if (typeof v !== 'string') throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
@@ -383,8 +381,9 @@ export async function runWasiProcessForProof(
       const raw = getProllyEntrySync(cas, treeRoot, utf8(path), { partition, onMissingCas: onMissing })
       entries[path] = raw === null ? null : entryWitness(raw)
       const e = entries[path]
-      if (isRecord(e) && e.kind === 'file' && typeof e.pageRoot === 'string' && e.pageRoot !== '' && typeof e.size === 'number' && e.size > 0) {
-        contents.push(e.pageRoot)
+      if (isRecord(e) && e.kind === 'file' && typeof e.size === 'number' && e.size > 0) {
+        const root = e.pageRoot || e.ref
+        if (typeof root === 'string') contents.push(root)
       }
     }
     for (const dir of Object.keys(observed.dirs).sort(jsCompare)) dirs[dir] = getCommittedVfsChildren(cas, treeRoot, dir, partition, onMissing)

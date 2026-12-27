@@ -123,7 +123,7 @@ export async function seedDrive(cas: ContentAddressedStore, drive: NonNullable<S
     const ref = casRef((await putBlobDag(cas, bytes, 'public')).hash)
     ops.push({
       type: 'set', key: utf8(path),
-      value: utf8(JSON.stringify({ kind: 'file', ino: ino++, path, mode: 0o644, version: 1, ref, pageRoot: null, size: size ?? bytes.byteLength, pageSize: 4096, updatedAtMs: at + 1 })),
+      value: utf8(JSON.stringify({ kind: 'file', ino: ino++, path, mode: 0o644, version: 1, ref, pageRoot: null, size: size ?? bytes.byteLength, pageSize: 4096, updatedAtMs: at + 1, ...(drive.mtimeNs === undefined ? {} : { mtimeNs: drive.mtimeNs }) })),
     })
   }
   root = mutateProllyTreeSync(cas, root, ops, { partition: 'public', readPartition: 'public', onMissingCas: onMissing })
