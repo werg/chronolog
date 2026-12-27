@@ -1,6 +1,6 @@
 # Proofs of WebAssembly as WebAssembly (prototype)
 
-Status: a prototype in `proofs/wasm-native`. **Nothing in Chronolog accepts its proofs.** Proofs that a log takes are those of [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md).
+Status: a prototype in `proofs/wasm-native`. **Nothing in Chronolog accepts its proofs.** Proofs that a log takes are those of [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md). How several proofs become one: [WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md).
 
 Today a run is proved by an interpreter (or a translated program) that itself runs on a RISC-V machine. Every WebAssembly instruction then costs many instructions of that machine. Here the instructions of WebAssembly are what is proved. The proof uses hashes and binary fields only, so a quantum computer doesn't break it.
 
@@ -51,6 +51,8 @@ Still missing before it can stand where the others do:
 - **No fuel left.** A run can be stopped anywhere, and the closing module then takes it only if it had cost more than its limit by that point. Fuel only grows, so the rules had ended it there or before, and where exactly shows in nothing that the name says. As by the reference, a trap with no fuel left is an end of the fuel.
 - **`memory.init`.** The bytes of such a segment lie behind the program's tables, and a global says how many it still has: none after `data.drop`.
 
+- **Large functions** (`lower/src/slots.rs`). A line names a slot with 12 bits. In a function with more values than that, values that live within one block share slots; all others keep one for themselves. A function that fits is lowered as if this weren't there.
+
 ## Checks
 
 `cargo test --release` in `proofs/wasm-native`. Format with `cargo fmt -p chronolog-wasm-native -p chronolog-wasm-lower`: `--all` rewrites `proofs/wasi` and `rust/core` too. A proof takes 1 to 3 GB of memory, so the tests run one after the other:
@@ -58,9 +60,10 @@ Still missing before it can stand where the others do:
 - `tests/reference.rs`: every integer instruction with awkward operands, memory at every offset and size, growth, tables, branches and calls, and two of the sealed programs give the same output, exit code and fuel as the reference interpreter, and have a proof that holds.
 - `tests/ends.rs`: traps of every kind, at the last byte that is there and at the next one, calls at the greatest depth and one deeper, and four programs with every amount of fuel from none to more than enough have the reference's names. Proofs of a trap, of the end of the fuel and of too many calls hold, also of a hidden program, and look like that of an exit. Rows of an end that didn't come don't pass, nor does fuel of instructions that is said to be of calls, or the other way round.
 - `tests/stated.rs`: a run has the name that the other provers give it, also with refused input, with just enough fuel and in too little memory. A proof holds for its name and for no other. A list of arguments that nobody can give has no proof. Hidden programs: the translation gives the commitment that native code gives, and a line, a cell or an end that the file doesn't have breaks the proof.
+- `tests/slots.rs`: random functions with many locals, deep stacks, calls, branches and loops end as by the reference, with shared slots and without; functions too large to do without them have a proof. In builds with debug assertions a second, independent check follows every value from where it is written to where it is read.
 - `src/sizes.rs`: every class commits to just as much as it says, and has room for the rows. In `tests/stated.rs`, proofs of two runs that did different things have the same sizes and lengths.
 - `src/wide.rs`: what was committed opens. Another array, other leaves, another point, other weights or another value don't.
-- `examples/rows.rs` proves nothing and says how many rows of each kind a run and its translation have.
+- `examples/count` proves nothing by itself and says how many rows, words and tuples of each kind a run and its translation have, and how much of them is padding. With `PROVE=1` and `WASM_NATIVE_TIMES=1` it gives the time of each phase and the memory. Counts don't depend on what else the computer does.
 - `tests/cheats.rs`, `tests/bus.rs`: rows that a prover could make up, open and hiding.
 
 An independent reading of the code (2026-12-27) and our own found seven ways to prove something false, all closed: a cell with two histories, the end of a space used as a cell, random numbers that didn't depend on what is claimed, impossible lists of arguments, calls without a memory, a table's segment that reaches into the next table, and calls known only by half of their name. Each has a test, but for the last, which the compiler refuses before. A second reading the same day, of the lowering, the bus, the shards, hidden programs and the commitment, found two more, both in tables: an entry that a later segment takes back could still be called, and with more than 65,535 shapes of functions one passed for another. Nobody but us has read the wrapper that hides, the commitment, the rounds of SHA-256, shards and hidden programs.

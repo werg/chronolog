@@ -1,8 +1,11 @@
 pub mod arith;
 pub mod bus;
 pub mod chip;
+pub mod drawn;
+pub mod fold;
 pub mod machine;
 pub mod opening;
+pub mod record;
 pub mod sizes;
 pub mod stated;
 pub mod system;
