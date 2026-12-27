@@ -596,18 +596,18 @@ where
     let beta = P::broadcast(beta);
     out.par_chunks_mut(TILE >> P::LOG_WIDTH)
         .enumerate()
-        .for_each(|(tile, out)| {
+        // What lies on the stack here is there once for each level of rayon's work, and there can be dozens
+        .for_each_init(|| (vec![0u64; TILE], Vec::with_capacity(TILE >> P::LOG_WIDTH)), |(words, sums), (tile, out)| {
             let n = out.len() << P::LOG_WIDTH;
-            let mut words = [0u64; TILE];
-            let mut sums: [<P as WideMul>::Output; TILE] =
-                std::array::from_fn(|_| Default::default());
+            sums.clear();
+            sums.resize_with(out.len(), <P as WideMul>::Output::default);
             for (l, g) in std::iter::once(&f.on).chain(&f.words).zip(&by) {
                 columns.eval_into(l, tile * TILE, &mut words[..n]);
                 for (s, w) in sums.iter_mut().zip(words[..n].chunks(P::WIDTH)) {
                     *s += P::wide_mul(P::from_fn(|i| elem(w[i])), *g);
                 }
             }
-            for (o, s) in out.iter_mut().zip(sums) {
+            for (o, s) in out.iter_mut().zip(sums.drain(..)) {
                 *o = beta + P::reduce(s);
             }
         });

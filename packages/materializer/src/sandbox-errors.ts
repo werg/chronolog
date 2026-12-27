@@ -70,7 +70,8 @@ export class MissingPageFileError extends MissingDependencyError {
  */
 export class MissingContentTreeError extends MissingDependencyError {
   readonly [MISSING_CONTENT_TREE_BRAND] = true
-  constructor(hash: string, readonly treeRoot: string) {
+  /** `within`: the larger tree that a device without this content asks the log for, in one request. */
+  constructor(hash: string, readonly treeRoot: string, readonly within: string = treeRoot) {
     super(hash, 'cas')
     this.name = 'MissingContentTreeError'
   }
@@ -89,7 +90,8 @@ export class MissingContentTreeError extends MissingDependencyError {
 export class MissingContentNodesError extends MissingDependencyError {
   readonly [MISSING_CONTENT_NODES_BRAND] = true
   readonly nodes: readonly string[]
-  constructor(hash: string, nodes: readonly string[] = []) {
+  /** `within`: the tree that a device without these nodes asks the log for, in one request, in place of them. */
+  constructor(hash: string, nodes: readonly string[] = [], readonly within?: string) {
     super(hash, 'cas')
     this.name = 'MissingContentNodesError'
     this.nodes = [...new Set([hash, ...nodes])].sort()

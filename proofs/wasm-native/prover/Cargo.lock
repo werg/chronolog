@@ -531,6 +531,7 @@ dependencies = [
  "chronolog-wasi-proof-core",
  "chronolog-wasm-compiler",
  "chronolog-wasm-lower",
+ "chronolog-wasm-state",
  "digest 0.11.3",
  "rand",
  "rayon",
@@ -553,6 +554,10 @@ dependencies = [
  "chronolog-wasm-native-checker",
  "rand",
 ]
+
+[[package]]
+name = "chronolog-wasm-state"
+version = "0.1.0"
 
 [[package]]
 name = "cmov"

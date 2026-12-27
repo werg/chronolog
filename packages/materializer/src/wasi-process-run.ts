@@ -13,7 +13,7 @@ import {
   type ExecuteWasiProcV3Options, type ProcTopicQueryFn, type WasiProcV3JetInput, type WasiProcV3Reads,
 } from './wasi-proc-v3.js'
 import { wasiProcUsers } from './wasi-proc-v3-users.js'
-import { getCommittedVfsChildren, INVALID_READ, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
+import { getCommittedVfsChildren, INVALID_READ, TOPIC_ANSWER_LIMITS, topicQueryKey, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { hasWasmExceptions, lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { hasWasmThreads, lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
 import { WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
@@ -237,8 +237,6 @@ export async function runWasiProcessForProof(
   const { descriptor, inputs, cas, context } = options
   const partition: CasPartition = options.partition
   if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
-  // They choose what `/src`, `/db` and `/www` show, and a statement has no place for them
-  if (isRecord(inputs) && inputs.chronologFs !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:chronologFs')
   const hidden = options.salt !== undefined && options.salt.some(b => b !== 0), place = options.place ?? new Uint8Array()
   const reference = options.by ?? hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID)
   if (reference.length !== 32) throw new Error('WASI_PROCESS_REFERENCE_INVALID')
@@ -262,7 +260,7 @@ export async function runWasiProcessForProof(
   const answers = new Map<string, JsonValue>()
   const queryTopic: ProcTopicQueryFn | undefined = options.queryTopic === undefined ? undefined : async (topic, query) => {
     const ans = await options.queryTopic!(topic, query)
-    answers.set(canonicalJson([topic, query]), ans)
+    answers.set(topicQueryKey(topic, query), ans)
     return ans
   }
   const registry = new JetRegistry({ auditSampleRate: 0 })
@@ -343,8 +341,9 @@ export async function runWasiProcessForProof(
   }
   for (const [key, ans] of answers) {
     let encoded: string
-    try { encoded = canonicalJson(ans) } catch { throw new Error(`WASI_PROCESS_NOT_PROVABLE:large_answer:${key}`) }
-    if (JSON.stringify(ans) !== encoded) throw new Error(`WASI_PROCESS_NOT_PROVABLE:answer_order:${key}`)
+    try { encoded = canonicalJson(ans, TOPIC_ANSWER_LIMITS) } catch { throw new Error(`WASI_PROCESS_NOT_PROVABLE:large_answer:${key}`) }
+    // The order a statement stands for: canonical, but for names that are numbers, which objects list first
+    if (JSON.stringify(ans) !== JSON.stringify(JSON.parse(encoded))) throw new Error(`WASI_PROCESS_NOT_PROVABLE:answer_order:${key}`)
   }
   if (out.rejected?.startsWith(`${WASM_TOO_COMPLEX_REJECTION}:`) === true) throw new Error('WASI_PROCESS_NOT_PROVABLE:module_too_complex')
   const modules = new Map([...programs].map(([key, p]) => {
@@ -415,7 +414,7 @@ export async function runWasiProcessForProof(
   }
   const lookup = wasiProcUsers(context)
   const users = Object.keys(observed.users ?? {}).sort(jsCompare).map(key => ({ key, value: lookup(key) ?? null }))
-  const observedAnswers = [...answers].filter(([key]) => observed.log.some(l => canonicalJson([l.topic, l.query]) === key))
+  const asked = new Set(observed.log.map(l => topicQueryKey(l.topic, l.query))), observedAnswers = [...answers].filter(([key]) => asked.has(key))
   const input: WasiProcessProofInput = {
     format: WASI_PROCESS_INPUT_FORMAT,
     module: name(moduleRef, rootModule?.bytes ?? new Uint8Array(0)),

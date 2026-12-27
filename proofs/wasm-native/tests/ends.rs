@@ -493,7 +493,7 @@ fn every_end_has_a_proof() {
 
 /// Whether all that rows say to each other comes out even.
 fn fits(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(1, &mut rng()).of(program);
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
@@ -503,7 +503,7 @@ fn fits(program: &Program, run: &Run) -> bool {
     left.is_empty()
 }
 fn holds(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut rng());
+    let shards = run.split(1, &mut rng()).of(program);
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
     let boundary = program.boundary(&run.shown);
