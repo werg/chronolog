@@ -879,7 +879,7 @@ an earlier one on the same store stopped, with no need for a write or for anyone
 
 Admission, roles, key epochs and bindings live in the authority domain. It has no special path.
 
-- **Order.** Authority facts fold in authored order. Each fact's rules are checked against the
+- **Order.** Authority facts fold in authored order, or as their batches place them where the log gave the rules to somebody who orders them ([ONE_TREE.md](ONE_TREE.md#who-orders-the-rules)). Each fact's rules are checked against the
   authority state just before it (`applyAuthorityFact(…, authorTime)`): the admitter's role, the
   attestation and its freshness, invite caps and expiry, and lockbox rules. Those signatures are
   the admission rule's own evidence. No receipt adds anything to them.

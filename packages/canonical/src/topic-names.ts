@@ -26,14 +26,16 @@ export const isBindName = (name: string): boolean => isTopicName(name) && (!isTe
 
 /** The topic at the root: the log itself, and the domain of every topic that no other name above it begins one for. */
 export const ROOT_TOPIC = '/'
+/** The domain of the rules. */
+export const AUTHORITY_DOMAIN = 'authority'
 
 /**
  * Which domain a name is in, given the names (but the root) that begin one: the nearest of them at or above it, else the root. The
  * name of a domain is a name in it, those of the rules (`authority`) and of the votes on a domain (`votes/<domain>`) included.
  */
-export const domainLookup = (begin: ReadonlySet<string>) => (name: string): string => {
-  if (name === 'authority' || name.startsWith('votes/')) return name
-  for (let at = begin.size > 0 ? name : ''; at !== ''; at = at.slice(0, Math.max(0, at.lastIndexOf('/')))) if (begin.has(at)) return at
+export const domainLookup = (begin: { readonly has: (name: string) => boolean }) => (name: string): string => {
+  if (name === AUTHORITY_DOMAIN || name.startsWith('votes/')) return name
+  for (let at = name; at !== ''; at = at.slice(0, Math.max(0, at.lastIndexOf('/')))) if (begin.has(at)) return at
   return ROOT_TOPIC
 }
 

@@ -93,7 +93,7 @@ A log that keeps reducers to its administrators redefines the `writer` role with
 
 Nothing below is built yet.
 
-**What of [ONE_TREE.md](ONE_TREE.md) isn't there yet.** The rules can't have every kind of order, and the outbox has an address of its own.
+**What of [ONE_TREE.md](ONE_TREE.md) isn't there yet.** The outbox has an address of its own.
 What stays true: one write is atomic, and one program reads another's state, only within one order.
 
 **The root's reducer gives the rules.** It is the first program of a log and says which rights, reducers and settings hold below. It gives them as data. The fold looks them up at the place that

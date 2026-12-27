@@ -2,7 +2,7 @@ import type { PublicName } from './public-name.js'
 import { RUNS_RELATION } from './announced-runs.js'
 import { assertGenesisRecords, domainLabel, domainsOf, type LogDomains } from './domain-records.js'
 import { evaluateLogAuthority, logTimeKey, type CheckedEntry, checkedEntry } from './log-entries.js'
-import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
+import { DEFAULT_SETTLEMENT, settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { settlingTimes } from './periods.js'
 import { openEnds } from './authority-ends.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, deadlineDates, keepDeadlines, type OpenDate, type Rush, rushed, type ToldDeadlines, voteDueAt } from './vote-due.js'
@@ -31,6 +31,7 @@ import {
 } from '@chronolog/records'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { contentNamedIn } from '@chronolog/materializer/named-content'
+import type { HeldRules } from './ordered-rules.js'
 import { createAuthorityEntry, needsMore, setsMore, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, turnsPage } from './datalog-authority.js'
 import { workerOf, worksForPersonOf } from './authority-members.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
@@ -60,7 +61,8 @@ import { checkRoot, type ShownEntry } from '@chronolog/state-tree/signers'
 import { MAX_SIGNERS } from '@chronolog/authority'
 import { isSeatGroup } from './authority-seats.js'
 import { seatBoxProblem, seatNames } from './seat-secrets.js'
-import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane.js'
+import { laneSegments, type LaneSegment } from './lane-records.js'
+import { SessionLanes } from './log-session-lane.js'
 import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
@@ -97,12 +99,14 @@ interface HostLogState {
   readonly genesis: DomainLogGenesis
   /** `StoredLogMeta.store`. */
   readonly store: string
-  /** The authority registers folded in authored order from every authority fact held (provisional: replicas decide finality). */
+  /** The authority registers folded from every authority fact held (provisional: replicas decide finality). */
   authority: AuthorityRegisters
   authorityEval: ReferenceResult
   authorityEvalFor: AuthorityRegisters
-  /** The authored-order fold behind `authority`, built on first use and dropped when an authority fact arrives. */
+  /** The fold behind `authority`, built on first use and dropped when an authority fact arrives. */
   fold: AuthorityFold | null
+  /** What folds it where somebody orders the rules, built on first use. */
+  rules?: HeldRules
   /** Names the stored state of the authority: the hash of the state before and the rows a statement changed. */
   authorityVersion: string
   /** Ingress events of the current rate window only. */
@@ -122,7 +126,7 @@ interface HostLogState {
 /** The key this service votes with in a log, after the step `under`, and what it signed there. */
 interface Voter { readonly under: string; readonly key: LogPrincipalIdentity; readonly journal: ProtocolStepJournal }
 
-/** The authority domain folded in authored order: the registers after each author time. */
+/** The authority domain folded: the registers after each time at which something counts. */
 interface AuthorityFold {
   /** Ascending author times, each with the registers after every fact at or before it. */
   readonly times: readonly number[]
@@ -1886,16 +1890,31 @@ export class LogService {
     return { ...shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null), decides: Decides }
   }
 
-  /** The authored-order fold of a log's authority facts (`evaluateLogAuthority`), at `time` if given, with `more` that aren't stored yet. */
-  async #authorityAt(log: Pick<HostLogState, 'genesis'>, time?: number, more: readonly Pick<ReadEntry, 'said' | 'keys'>[] = []) {
-    const { logId } = log.genesis, late = more.map(({ said }) => said!), entries = [...await this.#authorityEntries(logId), ...late]
+  /** The fold of a log's authority facts in the order they count, with `more` that aren't stored yet. `rules`: what folds it where somebody orders them. */
+  async #authorityAt({ genesis, rules }: Pick<HostLogState, 'genesis' | 'rules'>, more: readonly Pick<ReadEntry, 'said' | 'keys'>[] = []) {
+    const { logId } = genesis, late = more.map(({ said }) => said!)
     if (late.length > 0) await prepareAuthorityHooks({ entries: late })
-    return evaluateLogAuthority(log.genesis, entries, time, await this.#checkOfShown(logId, entries, more.flatMap(({ keys }) => keys)))
+    const entries = [...rules?.view.entries().values() ?? await this.#authorityEntries(logId), ...late], check = await this.#checkOfShown(logId, entries, more.flatMap(({ keys }) => keys))
+    if (rules === undefined) return evaluateLogAuthority(genesis, entries, check)
+    rules.check = check
+    await rules.add(late)
+    return { registers: rules.view.latest().registers, snapshots: new Map(rules.view.snapshots()), latestTimeMs: rules.view.latestTimeMs }
+  }
+
+  /** What folds the rules of a log where somebody orders them, from all that is stored of it; undefined for the others. */
+  async #rulesOf(log: HostLogState): Promise<HeldRules | undefined> {
+    if (log.rules !== undefined || this.#laneSegmentsOf(log, AUTHORITY_DOMAIN) === null) return log.rules
+    const { genesis } = log, { logId } = genesis, { HeldRules } = await import('./ordered-rules.js'), rules = new HeldRules(genesis, ref => this.#verifierBody(ref))
+    const entries = await this.#authorityEntries(logId)
+    rules.check = await this.#checkOfShown(logId, entries)
+    await rules.add(entries, (await this.#scan(EntryKeys.certificates(logId, AUTHORITY_DOMAIN))).map(row => unpackCertificate(logId, AUTHORITY_DOMAIN, decodeRecord<PackedCertificate>(row.value))))
+    return log.rules = rules
   }
 
   /** The fold behind `log.authority`, rebuilt after an authority fact arrives. */
   async #authorityFold(log: HostLogState): Promise<AuthorityFold> {
     if (log.fold !== null) return log.fold
+    await this.#rulesOf(log)
     const state = await this.#authorityAt(log)
     const times = [...state.snapshots.keys()].sort((a, b) => a - b)
     const registers = times.map(t => state.snapshots.get(t)!)
@@ -2100,10 +2119,10 @@ export class LogService {
       return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: authorTime - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${authorTime - skew}` }
     }
     const genesis = authorityGenesisOf(log.genesis)
-    // Judged where it falls in authored order: under the authority before its author time, at that time
+    // Judged where it counts: under the authority before that time, at that time.
     // Fold stored authority facts on first authority write after reopen so corrupted records never admit.
     const fold = await this.#authorityFold(log)
-    const prior = this.#registersBeforeInFold(log, fold, authorTime)
+    const { rules } = log, countsAt = rules?.view.positionOf(said) ?? authorTime, prior = this.#registersBeforeInFold(log, fold, countsAt)
     // Whoever isn't on the page yet may have a clock that is behind, and would date the entry into a time that is closed for the others.
     // The keys that say who signs may have been away for days: what they send counts from when the service saw it
     if (now && authorTime < this.#now() - skew && !isJoined(prior, said.by) && !said.says.every(s => s.relation.startsWith('signers_'))) {
@@ -2113,24 +2132,22 @@ export class LogService {
     const check = await this.#checkOfShown(logId, [said], keys, prior), beside = keysBeside(keys)
     if (said.shown.length > 0 && signersIn(said).some(id => beside(id) === null)) return KEY_NEEDED
     await prepareAuthorityHooks({ entries: [said], registers: prior })
-    const res = applyAuthorityEntry(genesis, prior, evaluateAuthority(genesis, prior), said, authorTime, undefined, check)
+    const res = applyAuthorityEntry(genesis, prior, evaluateAuthority(genesis, prior), said, countsAt, undefined, check)
     if (!res.ok) return res
     // A key that comes to the log for such an account
     if (this.#isSuspended({ genesis: log.genesis, authority: res.registers }, said.by)) return suspended(said.by)
     const before = log.authority
-    // A fact dated after every held one (the usual case) ends the authored order: the fold through
+    // A fact that counts after every held one (the usual case) ends their order: the fold through
     // it is the fold before it plus this fact, so nothing is replayed. One sorting inside the held
     // facts is folded again from the start, taking the held facts on the store's word (they were
     // checked when admitted, and this one just now)
-    const atTip = authorTime > fold.latestTimeMs
-    const registers = atTip ? res.registers : (await this.#authorityAt(log, undefined, [checked])).registers
+    const atTip = rules === undefined && countsAt > fold.latestTimeMs
+    const registers = atTip ? res.registers : (await this.#authorityAt(log, [checked])).registers
     const boxes = await this.#checkLockboxes(log, registers, lockboxes, said.by)
-    if (!boxes.ok) return { ok: false, code: 'LOCKBOX_REJECTED', reason: boxes.reason }
+    if (!boxes.ok) { rules?.view.forget(factId); return { ok: false, code: 'LOCKBOX_REJECTED', reason: boxes.reason } }
     await this.#storeEntry(logId, { row, said, keys }, skew)
     this.#askBudget(logId).came(AUTHORITY_DOMAIN)
-    log.authority = registers
-    log.authorityEval = evaluateAuthority(genesis, registers)
-    log.authorityEvalFor = registers
+    this.#authorityIs(log, registers)
     if (atTip) {
       // A role a key never held may now be held: only the positive answers stay known
       const signers = new Map([...fold.signers].filter(([, holds]) => holds))
@@ -2777,7 +2794,7 @@ export class LogService {
     const policy = log.authority.domainFinality.get(domain)?.at(-1)?.verifier.policy
     if (policy === undefined) return false
     if (isSequencePolicy(policy)) return sequenceMembers(policy).some(m => principalOf(m.key) === by)
-    const settlement = resolveSettlement(policy)
+    const settlement = settlementOf({ policy })
     return settlement !== null && await this.#maySign(log, settlement, by)
   }
 
@@ -3231,7 +3248,8 @@ export class LogService {
     const key = EntryKeys.certificate(logId, domain, height, digest)
     if ((await this.#getBytes(key)) !== null) return null
     const lanes = new SessionLanes({ logId, onReady: () => undefined, loadBody: ref => this.#verifierBody(ref) })
-    const bindings = lanes.bindings(segments, (name, position) => registryAt(log.authority, name, Math.max(position, GENESIS_POSITION)))
+    const rules = domain === AUTHORITY_DOMAIN ? await this.#rulesOf(log) : undefined
+    const bindings = rules?.bindings() ?? lanes.bindings(segments, (name, position) => registryAt(log.authority, name, Math.max(position, GENESIS_POSITION)))
     const skew = Math.max(0, ...bindings.map(b => b.policy.maxFutureSkewMs))
     if (c.batch.atMs > this.#now() + skew) return 'CERTIFICATE_FROM_FUTURE'
     // The verifier alone says whose certificate it is: the service holds no rule of its own
@@ -3250,6 +3268,7 @@ export class LogService {
     const tipKey = EntryKeys.certificateTip(logId, domain), tip = await this.#get<CertificateTip>(tipKey), last = bindings.at(-1)!.step
     const later = tip !== null && sameStep(tip.step, step) ? height > tip.height : sameStep(step, last) || tip === null || (!sameStep(tip.step, last) && height > tip.height)
     if (later) this.#put(tipKey, { height, head: digest, step } satisfies CertificateTip)
+    if (rules !== undefined) await this.#addAuthority(log, [], c)
     this.#appended.add(logId)
     this.#announce(logId).votes = true
     await this.#forgetHidden(log, domain, c.batch.height)
@@ -3313,7 +3332,7 @@ export class LogService {
    * rotation itself as late, which this service does not judge.
    */
   #policiesOf(log: HostLogState, domain: string): readonly ResolvedSettlement[] {
-    return (log.authority.domainFinality.get(domain) ?? []).flatMap(b => resolveSettlement(b.verifier.policy) ?? []).reverse()
+    return (log.authority.domainFinality.get(domain) ?? []).flatMap(b => settlementOf(b.verifier) ?? []).reverse()
   }
 
   /** The policy this service votes on `domain` by: the latest that names its key, if any does. */
@@ -3551,9 +3570,10 @@ export class LogService {
     const waitMs = Math.max(0, ...domains.map(d => d.signs === null ? 0 : Math.max(d.signs.quietMs, d.signs.intervalMs)))
     const came = this.#came.get(logId) ?? { fromMs: now, untilMs: now }
     const held = await Promise.all(domains.map(async d => ({ ...d, before: await this.#dutyOf(log, d.domain, voter.key) })))
+    const voting = new Set(domains.flatMap(d => this.#policiesOf(log, d.domain).flatMap(p => p.roles)))
     const turns: number[] = [], seen = [] as (VotedDomain & { readonly before: VoteDuty; duty: VoteDuty; readonly told: ToldDeadlines | null; readonly deadlines: readonly OpenDate[] })[]
     for (const d of held) {
-      const read = await this.#seeDates(log, d, d.before, waitMs, came)
+      const read = await this.#seeDates(log, d, d.before, waitMs, came, voting)
       if (read.more) nextAt = now
       const { due } = read.duty, told = due !== undefined && due <= now ? await this.#get<ToldDeadlines>(EntryKeys.deadlines(logId, d.domain)) : null
       const deadlines = told !== null ? deadlineDates(told.kept.map(([t]) => t), told.manyUntilMs, Number.NEGATIVE_INFINITY, now) : due === undefined ? [] : deadlineDates([due], undefined, Number.NEGATIVE_INFINITY, now)
@@ -3603,16 +3623,15 @@ export class LogService {
   }
 
   /** Note the dates of the entries that came to `domain` since the last run. `turns`: those of the authority that every domain is closed past (`turnsPage`). The first run on a log that others had written to for long takes it in parts. */
-  async #seeDates(log: HostLogState, { domain, topics }: VotedDomain, duty: VoteDuty, waitMs: number, came: Came): Promise<{ readonly duty: VoteDuty; readonly more: boolean; readonly turns: readonly number[] }> {
+  async #seeDates(log: HostLogState, { domain, topics }: VotedDomain, duty: VoteDuty, waitMs: number, came: Came, voting: ReadonlySet<string>): Promise<{ readonly duty: VoteDuty; readonly more: boolean; readonly turns: readonly number[] }> {
     const now = this.#now(), prefix = EntryKeys.entries(log.genesis.logId, domain), after = prefix + duty.seen.slice(1), skew = this.#maxFutureSkewMs(log, domain)
     let { seen } = duty, read = 0, more = false
     const times: number[] = [], turns: number[] = []
-    const voting = new Set(log.authority.began.all.map(d => d.domain).flatMap(d => this.#policiesOf(log, d).flatMap(p => p.roles)))
     for await (const row of this.store.iteratePrefix(prefix, { after })) {
       if (row.key <= after) continue
       if (++read > SEEN_RUN_ENTRIES) { more = true; break }
       const stored = decodeRecord<StoredLogEntry>(row.value), at = shownAuthorTime(stored)
-      if (domain === AUTHORITY_DOMAIN && stored.entry !== undefined && turnsPage(readEntry(decodeEntry(stored.entry)), voting)) turns.push(at!)
+      if (domain === AUTHORITY_DOMAIN && stored.entry !== undefined && turnsPage(readEntry(decodeEntry(stored.entry)), voting, log.authority)) turns.push(at!)
       // One that hides its date is closed past like one dated a moment later (so far clocks differ anyway), and again once it can't be dated ahead any more
       const dates = at === null ? [came.untilMs + CLOCK_NOISE_MS, came.untilMs + skew] : [at]
       times.push(...(topics === null ? dates : dates.flatMap(t => settlingTimes(topics, log.genesis.createdAtMs, t))))
@@ -3903,7 +3922,7 @@ export class LogService {
     const { logId } = genesis, rows = await this.#scan(LogStoreKeys.given(logId, by))
     if (log !== null && rows.length === 0) return this.#mayGive(log, by) ? null : MAY_NOT_GIVE
     const given = rows.map(({ value }): NewEntry => { const { row, keys } = decodeRecord<WaitingEntry>(value); return { row, keys, said: row.entry === undefined ? null : readEntry(decodeEntry(row.entry)) } })
-    const { registers } = await this.#authorityAt({ genesis }, undefined, given.filter(({ said }) => said !== null))
+    const { registers } = await this.#authorityAt({ genesis }, given.filter(({ said }) => said !== null))
     for (const { key } of rows) this.#del(key)
     if (!this.#mayGive({ genesis, authority: registers }, by)) return MAY_NOT_GIVE
     if (log !== null) { await this.#addAuthority(log, given); await this.#noteGiven(logId, given.map(({ row }) => row)); return null }
@@ -3965,14 +3984,20 @@ export class LogService {
     return fresh
   }
 
-  /** Authority entries that another copy has, whatever their dates: all of it is folded again, and what they withdraw or hide goes. */
-  async #addAuthority(log: HostLogState, entries: readonly NewEntry[]): Promise<void> {
-    if ((await this.#storeCopies(log, entries)).length === 0) return
-    const before = log.authority, { registers } = await this.#authorityAt(log)
+  #authorityIs(log: HostLogState, registers: AuthorityRegisters): void {
     log.authority = registers
     log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), registers)
     log.authorityEvalFor = registers
     log.fold = null
+  }
+
+  /** Authority entries that another copy has, whatever their dates, or a batch of them (`#putCertificate`): it is folded again, and what they withdraw or hide goes. */
+  async #addAuthority(log: HostLogState, entries: readonly NewEntry[], batch?: SequenceCertificate): Promise<void> {
+    const rules = await this.#rulesOf(log), fresh = new Set((await this.#storeCopies(log, entries)).map(row => row.id))
+    if (fresh.size === 0 && batch === undefined) return
+    if (batch !== undefined) await rules!.add([], [batch])
+    const before = log.authority, { registers } = await this.#authorityAt(log, rules === undefined ? [] : entries.filter(({ row, said }) => said !== null && fresh.has(row.id)))
+    this.#authorityIs(log, registers)
     this.#saveAuthority(log)
     await this.#forgetWithdrawn(log, before)
     await this.#cameNow(log)

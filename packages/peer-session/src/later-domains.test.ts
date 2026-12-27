@@ -216,21 +216,39 @@ describe('a domain that begins later', () => {
     expect(await reads(again, 'game/9')).toEqual(['ours'])
   }, 120_000)
 
-  it('waits for a second voice where a log asks for one, also from a device that knows the proposal only by a checkpoint', async () => {
-    const { desk, hers, ann, device, make, settle, say } = await log(), pid = (k: LogPrincipalIdentity) => `pid:${k.id}`
-    expect(await say(desk, { relation: 'grant', subject: pid(ann), role: 'owner', target: 'page' }, { relation: 'quorum', quorum: { gated: ['govern'], approvers: [pid(ann), pid(desk.session.identity)], need: 2 } })).toMatchObject({ ok: true })
-    const { proposalId, applied } = await desk.propose([{ relation: 'settings', topic: 'vault', readers: 'public' }])
+  // What code the rules need, a device has to find in what a checkpoint says too: in the proposals that are open, and in the quorum
+  it.each(['a topic', 'the quorum'] as const)('waits for a second voice where a log asks for one, also from a device that knows the proposal only by a checkpoint: of %s', async what => {
+    const { desk, hers, ann, device, make, settle, say, tick } = await log(), pid = (k: LogPrincipalIdentity) => `pid:${k.id}`
+    const quorum = { gated: ['govern'], approvers: [pid(ann), pid(desk.session.identity)], need: 2 }, noticed = { ...quorum, noticeMs: 60_000 }
+    expect(await say(desk, { relation: 'grant', subject: pid(ann), role: 'owner', target: 'page' }, { relation: 'quorum', quorum })).toMatchObject({ ok: true })
+    const vault: AuthorityAssertion = { relation: 'settings', topic: 'vault', readers: 'public' }
+    const { proposalId, applied } = await desk.propose([what === 'a topic' ? vault : { relation: 'quorum', quorum: noticed }])
     expect([applied, domainsOf(desk)]).toEqual([false, ['/']])
     // The rules' checkpoint reaches as far as that of what goes by them
-    expect((await make(desk, 'notes', 'one')).outcome).toBe('accepted')
-    await settle(desk, hers)
-    expect(await desk.publishCheckpoint()).toHaveLength(2)
-    await hers.close()
+    const checkpoint = async (text: string) => {
+      expect((await make(desk, `notes/${text}`, text)).outcome).toBe('accepted')
+      await settle(desk, hers)
+      expect(await desk.publishCheckpoint()).toHaveLength(2)
+    }
+    await checkpoint('one')
     const cold = await device(ann)
     expect([cold.session.checkpointBaseOf(AUTHORITY_DOMAIN)!.throughMs >= cold.proposals()[0]!.proposedAtMs, cold.proposals().map(p => p.proposalId)]).toEqual([true, [proposalId]])
     expect(await cold.endorse(proposalId)).toMatchObject({ applied: true })
-    expect(domainsOf(cold)).toEqual(['/', 'vault'])
+    if (what === 'the quorum') {
+      expect(cold.session.authority!.latest().registers.quorum).toMatchObject({ need: 2, noticeMs: 60_000 })
+      await desk.sync()
+      const next = await desk.propose([{ relation: 'settings', topic: '/', authorTime: 'sealed' }])
+      await hers.sync()
+      await checkpoint('two')
+      // Both voices, and then the notice
+      const third = await device(ann)
+      expect(third.session.checkpointBaseOf(AUTHORITY_DOMAIN)!.throughMs).toBeGreaterThan(cold.session.checkpointBaseOf(AUTHORITY_DOMAIN)!.throughMs)
+      const rootsTime = () => third.session.authority!.latest().registers.domainPrivacy.get('/')!.at(-1)!.privacy.authorTime
+      expect([await third.endorse(next.proposalId), rootsTime()]).toMatchObject([{ applied: false }, 'shown'])
+      tick(60_000)
+      expect([await say(third, { relation: 'carry_out', proposalId: next.proposalId }), rootsTime()]).toMatchObject([{ ok: true }, 'sealed'])
+    } else expect(domainsOf(cold)).toEqual(['/', 'vault'])
     await desk.sync()
-    expect([domainsOf(desk)]).toEqual([['/', 'vault']])
+    expect(domainsOf(desk)).toEqual(what === 'a topic' ? ['/', 'vault'] : ['/'])
   }, 120_000)
 })

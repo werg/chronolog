@@ -3,9 +3,9 @@
  * write and date it before the end. A domain closed past the end takes no such entry any more, and a quiet page closes by itself for nothing else
  * (docs/AUTHORITY_MODEL.md §2.14). Everything here comes from the registers, so it is the same on every device.
  */
+import { AUTHORITY_DOMAIN } from '@chronolog/canonical'
 import { ANYONE, cohortsOf, cohortUntil, domainOf, isSomebody, NEVER, NOT_HELD, PAGE, rightUntil, SIGNED_IN, subjectKind, topicTarget } from '@chronolog/authority'
 import { authorityStateOf, memberIndex, type AuthorityGenesis, type AuthorityRegisters } from './datalog-authority.js'
-import { AUTHORITY_DOMAIN } from './authority-values.js'
 
 /** How long an end may wait for others, so that one vote closes past them all: as long can somebody still date back. */
 export const END_WAIT_MS = 3_600_000

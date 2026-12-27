@@ -2,23 +2,26 @@
  * How the rules change what a topic sets (docs/ONE_TREE.md, docs/SOVEREIGN_DOMAINS.md §1). `settings` holds what each topic says itself. What it
  * leaves out follows the nearest topic above, so one change can reach several domains, and each of them gets a new segment of what changed there.
  */
-import { isTemplate, ROOT_TOPIC, type StepName } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, isTemplate, ROOT_TOPIC, type StepName } from '@chronolog/canonical'
 import type { AuthorityAssertion, AuthorityRegisters } from './datalog-authority.js'
-import { AUTHORITY_DOMAIN, type SettingName } from './authority-values.js'
-import { equal, finalityFrom, fuelOf, guestsOf, isSettingsName, limitsTogetherProblem, rulesAgeOf, sameFinality, segmentAt, templateAbove, whoOrders, widerProblem, withSegment, type LogDomains } from './domain-records.js'
-import type { TopicSettings } from './log-session-types.js'
+import type { SettingName } from './authority-values.js'
+import { equal, finalityFrom, fuelOf, guestsOf, isSettingsName, limitsTogetherProblem, rulesAgeOf, sameFinality, segmentAt, templateAbove, whoOrders, widerProblem, withSegment } from './domain-records.js'
+import type { DomainRecord, TopicSettings } from './log-session-types.js'
 
 export type SettingsAssertion = Extract<AuthorityAssertion, { readonly relation: 'settings' }>
 export interface SettingsRefusal { readonly code: 'AUTHORITY_MALFORMED' | 'AUTHORITY_SEALED' | 'AUTHORITY_UNKNOWN_DOMAIN' | 'DOMAIN_NAME_TAKEN' | 'REGISTRY_NAME_UNLISTED' | 'SETTINGS_WIDER' | 'SIGNERS_BY_STEP'; readonly reason: string }
 
+type Before = readonly (readonly [string, DomainRecord])[]
+const standing = (regs: AuthorityRegisters, topic: string): Before => regs.reachOf(topic).flatMap(name => { const record = regs.domains.get(name); return record === undefined ? [] : [[name, record] as const] })
+
 /**
  * Bring each domain to what the settings come to, from `from` on, on the caller's own registers. `changed` names the domains that become final in
- * another way, `before` is what the settings came to until now. Under a seal nothing changes: what follows nobody any more (`holdSettings`) is only reached by less above it, and that is refused.
+ * another way, `before` is what the settings of all that it can reach (`reachOf`) came to until now. Under a seal nothing changes: what follows nobody any more (`holdSettings`) is only reached by less above it, and that is refused.
  */
-export function followSettings(regs: AuthorityRegisters, before: LogDomains, from: number, step: StepName): { readonly changed: readonly string[] } | SettingsRefusal {
+export function followSettings(regs: AuthorityRegisters, before: Before, from: number, step: StepName): { readonly changed: readonly string[] } | SettingsRefusal {
   const changed: string[] = []
-  for (const record of regs.domains.all) {
-    const { domain, privacy, uses, limits } = record
+  for (const [domain, was] of before) {
+    const record = regs.domains.get(domain)!, { privacy, uses, limits } = record
     const sealed = (name: SettingName): SettingsRefusal | null => (regs.isSealed(name, domain) ? { code: 'AUTHORITY_SEALED', reason: `${name} of ${domain} is sealed` } : null)
     let refused = limitsTogetherProblem(record) === null ? null : { code: 'AUTHORITY_MALFORMED' as const, reason: limitsTogetherProblem(record)! } as SettingsRefusal
     const finality = regs.domainFinality.get(domain)!, next = finalityFrom(record, regs.settings.get(domain)!, from, step)
@@ -30,6 +33,7 @@ export function followSettings(regs: AuthorityRegisters, before: LogDomains, fro
     if (!equal(regs.domainPrivacy.get(domain)!.at(-1)!.privacy, privacy)) {
       refused ??= sealed('settings.readers')
       regs.domainPrivacy.set(domain, withSegment(regs.domainPrivacy.get(domain)!, { from, privacy }))
+      regs.readersMs = from
     }
     if (!equal(regs.domainUses.get(domain)!.at(-1)!.uses, uses)) {
       refused ??= sealed('settings.allows')
@@ -38,7 +42,7 @@ export function followSettings(regs: AuthorityRegisters, before: LogDomains, fro
       const { verifier } = segmentAt(regs.domainFinality.get(domain), from)!.verifier
       if (!uses.includes(verifier)) refused ??= { code: 'REGISTRY_NAME_UNLISTED', reason: `${domain} does not list ${verifier}` }
     }
-    if (!equal(before.get(domain)?.limits, limits)) refused ??= sealed('settings.limits')
+    if (!equal(was.limits, limits)) refused ??= sealed('settings.limits')
     if (refused !== null) return refused
   }
   return { changed }
@@ -57,34 +61,30 @@ export function changeSettings(regs: AuthorityRegisters, { relation: _, topic, l
     const wider = widerProblem(named, regs.domains.above(topic))
     if (wider !== null) return { code: 'SETTINGS_WIDER', reason: `${topic}: ${wider}` }
   }
-  const before = regs.domains
+  const before = standing(regs, topic)
   regs.setSettings(topic, next)
   return followSettings(regs, before, from, regs.signers.step)
-}
-
-/** What the rules see that `topic` or something below it is already, so that it can't begin a domain (docs/ONE_TREE.md): what a command made there they don't see. */
-function takenBelow(regs: AuthorityRegisters, topic: string): string | undefined {
-  const parts = topic.split('/'), reaches = (name: string): boolean => { const own = name.split('/'); return own.length >= parts.length && parts.every((part, i) => own[i] === part || own[i] === '*') }
-  return [...regs.settings.keys()].find(name => !isTemplate(name) && reaches(name)) ?? [...regs.bindings.values()].flatMap(b => b.topics).find(reaches)
 }
 
 /**
  * The topic `topic` begins a domain, from `from` on and for good, with the settings it says itself; `by`: whoever began it, whose the topic of that
  * name is. Or `topic` is a name like `game/*`, whose settings each domain that begins right below goes on from.
  */
-export function beginDomain(regs: AuthorityRegisters, { relation: _, topic, limits, rulesMs, ...given }: SettingsAssertion, by: string, from: number): SettingsRefusal | null {
+export function beginDomain(regs: AuthorityRegisters, { relation: _, topic, limits, rulesMs, ...given }: SettingsAssertion, by: string, from: number): { readonly changed: readonly string[] } | SettingsRefusal {
   const malformed = (reason: string): SettingsRefusal => ({ code: 'AUTHORITY_MALFORMED', reason: `${topic}: ${reason}` })
   if (!isSettingsName(topic)) return malformed('no topic can have this name')
   const { fuel = null, guests = null } = limits ?? {}
   const own: TopicSettings = { ...given, ...(limits === undefined ? {} : { limits: { ...(fuel === null ? {} : { fuel }), ...(guests === null ? {} : { guests }) } }), ...(rulesMs == null ? {} : { rulesMs }) }
   const { order, readers } = { ...regs.settings.get(templateAbove(topic)), ...own }
   if (order === undefined && readers === undefined) return { code: 'AUTHORITY_UNKNOWN_DOMAIN', reason: `${topic} begins no domain: it sets an order or readers` }
-  const taken = isTemplate(topic) ? undefined : takenBelow(regs, topic)
-  if (taken !== undefined) return { code: 'DOMAIN_NAME_TAKEN', reason: `${topic} can't begin a domain: there is ${taken}, and its history would be in two` }
+  const taken = isTemplate(topic) ? undefined : regs.takenAt(topic)
+  if (taken !== undefined) return { code: 'DOMAIN_NAME_TAKEN', reason: `${topic} can't begin a domain: there is a topic at ${taken} or below it, and its history would be in two` }
   const wider = widerProblem(own, regs.domains.above(topic))
   if (wider !== null) return { code: 'SETTINGS_WIDER', reason: `${topic}: ${wider}` }
   // Who may read the rules follows from the genesis, and whoever reads an open domain needs them
-  if (readers === 'public' && !regs.began.records.some(d => d.privacy.content === 'public')) return malformed('nobody but its members reads this log')
+  if (readers === 'public' && !regs.began.open) return malformed('nobody but its members reads this log')
+  // Domains that begin right below it later go by a pattern, and so do those that did already
+  const before = standing(regs, topic).filter(([name]) => name !== topic)
   regs.setSettings(topic, { ...own, by })
   const record = regs.domains.get(topic)!, problem = limitsTogetherProblem(record)
   if (problem !== null) return malformed(problem)
@@ -92,7 +92,9 @@ export function beginDomain(regs: AuthorityRegisters, { relation: _, topic, limi
   regs.domainFinality.set(topic, [finalityFrom(record, own, from, regs.signers.step)])
   regs.domainPrivacy.set(topic, [{ from, privacy: record.privacy }])
   regs.domainUses.set(topic, [{ from, uses: record.uses }])
-  return null
+  const out = followSettings(regs, before, from + 1, regs.signers.step)
+  const other = 'changed' in out ? out.changed.find(name => new Set(regs.domainFinality.get(name)!.slice(-2).map(s => whoOrders(s.verifier))).size > 1) : undefined
+  return other !== undefined ? { code: 'SIGNERS_BY_STEP', reason: `who orders ${other} changes by a step of the log's signers` } : 'code' in out ? out : { changed: [topic, ...out.changed] }
 }
 
 /**
@@ -108,7 +110,7 @@ export function holdSettings(regs: AuthorityRegisters, part: SettingName, domain
   const holds: TopicSettings = part === 'settings.order' ? { order: finality, ...(domain === AUTHORITY_DOMAIN ? {} : { rulesMs }) }
     : part === 'settings.readers' ? { readers: privacy.content, authorTime: privacy.authorTime }
       : part === 'settings.limits' ? { limits: { fuel: fuelOf(limits), guests: guestsOf(limits) } } : { allows: uses }
-  const before = regs.domains
+  const before = standing(regs, domain)
   regs.setSettings(domain, { ...own, ...holds })
   if (part === 'settings.order') regs.domainFinality.set(domain, regs.domainFinality.get(domain)!.map((s, i, all) => (i === all.length - 1 ? { ...s, ...(domain === AUTHORITY_DOMAIN ? {} : { rulesMs }), own: true } : s)))
   followSettings(regs, before, from, regs.signers.step)

@@ -19,6 +19,7 @@ import {
   evaluationOf,
   guestLimitsOf,
   registryAt,
+  turnsPage,
   type AuthorityAssertion,
   type AuthorityApplyResult,
   type AuthoredEntry,
@@ -285,6 +286,31 @@ describe('domain relations', () => {
     expect(less.domains.get('game/7')!.limits).toEqual({ fuel: 300 })
     expect([refused(apply(writer, t + 3, [say('game/7', { limits: { fuel: 5 } })], seven)), refused(apply(writer, t + 3, [say('game/8', { order: NOTARY })], seven)), refused(apply(owner, t + 3, [say('game/8', { order: NOTARY })], seven))]).toEqual(['AUTHORITY_UNAUTHORIZED', 'AUTHORITY_UNAUTHORIZED', 'ok'])
     expect(refused(apply(owner, t + 3, [say('game/8', { limits: { fuel: 901 } })], seven))).toBe('SETTINGS_WIDER')
+  })
+
+  it('settings on game/* that come later hold for each game that began before, but for what it says itself, and never change who orders one', () => {
+    const { apply, base } = authority(), t = T0 + 500, OPEN: VerifierBinding = { verifier: 'anchor-quorum', policy: 'none' }
+    const say = (topic: string, own: object = {}): AuthorityAssertion => ({ relation: 'settings', topic, ...own })
+    const two = ok(apply(owner, t, [say('game/1', { readers: 'public' }), say('game/2', { order: OPEN, limits: { fuel: 100 } }), say('game/2/hall', { readers: 'public' })], base))
+    const regs = ok(apply(owner, t + 1, [say('game/*', { order: NOTARY, authorTime: 'sealed', limits: { fuel: 900 } })], two))
+    const now = (domain: string) => [regs.domainFinality.get(domain)!.map(s => [s.from, s.verifier]), regs.domainPrivacy.get(domain)!.at(-1)!.privacy.authorTime, regs.domains.get(domain)!.limits]
+    expect(now('game/1')).toEqual([[[t, base.domains.get('/')!.finality], [t + 2, NOTARY]], 'sealed', { fuel: 900 }])
+    expect([now('game/2'), now('game/2/hall')]).toEqual([[[[t, OPEN]], 'sealed', { fuel: 100 }], [[[t, OPEN]], 'sealed', { fuel: 100 }]])
+    expect([regs.domainOf('game/1/x'), regs.began.get('game/*'), regs.began.all.map(d => d.domain)]).toEqual(['game/1', undefined, ['authority', '/', 'chat', 'game/1', 'game/2', 'game/2/hall']])
+    const ordered = finalityBinding(sequencerPolicy(orderingKeyOf(createLogIdentity()).publicKeyHex, { windowMs: 1000 })), listed = ok(apply(owner, t + 1, [
+      { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! }, say('/', { allows: [...STANDARD_USES, 'sequencer'].sort() })], two))
+    expect(refused(apply(owner, t + 3, [say('game/*', { order: ordered })], listed))).toBe('SIGNERS_BY_STEP')
+    expect(refused(apply(owner, t + 3, [say('hall/*', { order: ordered })], listed))).toBe('ok')
+  })
+
+  it('every domain is closed past a change of the rules, but not past the beginning of another', () => {
+    const { apply, base, genesis } = authority(), t = T0 + 500, begins: AuthorityAssertion = { relation: 'settings', topic: 'notes', readers: 'public' }
+    const turns = (at: number, ...assertions: AuthorityAssertion[]): boolean => {
+      const first = ok(apply(owner, t, [begins], base)), entry = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: at, assertions }).said
+      return turnsPage(entry, new Set(['owner']), ok(apply(owner, at, assertions, at === t ? base : first)))
+    }
+    expect([turns(t, begins), turns(t, begins, ...admitAs(createLogIdentity().publicKeyHex, 'writer'))]).toEqual([false, false])
+    expect([turns(t, begins, { relation: 'settings', topic: '/', authorTime: 'sealed' }), turns(t + 1, { ...begins, authorTime: 'sealed' }), turns(t, { ...begins, topic: 'notes/*' })]).toEqual([true, true, true])
   })
 
   it('the order: an admin changes how a domain becomes final; a writer, a seal and a malformed policy are refused', () => {

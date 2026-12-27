@@ -5,13 +5,12 @@
  * (`AuthorityCheck.decides`). The counting itself is `decide` of `@chronolog/authority`.
  */
 import { can, closesMs, fewest, MAX_VOICES, readRules, type DecidingRules } from '@chronolog/authority'
-import { bytesToHex, equalBytes, hexToBytes, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, bytesToHex, equalBytes, hexToBytes, sameStep, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry, type ShownRows } from '@chronolog/kernel'
 import { changedRules, rowsOf, domainRules, same } from './authority-changes.js'
 import { registerRowChanges, registerRowPath, type RegisterRow } from './authority-index.js'
 import { kindsOf } from './authority-values.js'
 import type { AuthorityCheck } from './authority-sources.js'
-import { AUTHORITY_DOMAIN } from './authority-values.js'
 import { VOTES_TOPICS } from './votes-binding.js'
 import {
   approverKey, authorityStateOf, deviceSubjectOf, electorate, MAX_PROPOSAL_TTL_MS, quorumApproverAccounts, quorumApproves, TOO_MANY, tryProposal,

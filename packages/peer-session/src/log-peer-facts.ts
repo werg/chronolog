@@ -825,7 +825,7 @@ export class PeerFactLink {
   /** Tell the peer how far this device's certificates reach, unless it was told so already. */
   #askCertificates(domain: string, again = false, from = this.#o.session.certificateReach(domain)): void {
     const { session } = this.#o
-    if (domain === AUTHORITY_DOMAIN || (!again && !session.onSequenceLane(domain))) return
+    if (!again && !session.onSequenceLane(domain)) return
     const { height, head } = from
     const reach = `${height}:${head}`
     if (this.#asked.get(domain) === reach) return
@@ -1406,7 +1406,7 @@ export class PeerFactLink {
       }
       case 'sequence': {
         const { d, height, head } = message
-        if (!this.#accepts(d) || d === AUTHORITY_DOMAIN) return
+        if (!this.#accepts(d)) return
         this.#peerReach.set(d, { height, head })
         // It asks for everything past here, so whatever went before did not arrive or did not stand
         for (const { digest } of session.certificatesAfter(d, { height, head })) this.#peerHas.delete(`s:${digest}`)
@@ -1420,7 +1420,7 @@ export class PeerFactLink {
       }
       case 'certificates': {
         const { d } = message
-        if (!this.#accepts(d) || d === AUTHORITY_DOMAIN) return
+        if (!this.#accepts(d)) return
         const certificates: SequenceCertificate[] = []
         for (const c of message.certificates) {
           try { certificates.push(unpackCertificate(session.logId, d, c)) } catch { this.#reject(1) }

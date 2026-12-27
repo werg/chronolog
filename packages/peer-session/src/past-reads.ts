@@ -17,7 +17,7 @@ import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms } from '
 import type { LogBase, LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { DerivationModule } from './log-session-derivations.js'
 import { type FoldItem, itemOf, LIVE_KEEP_EVERY, type LogRow, positionOf } from './log-session-fold-snapshot.js'
-import type { LaneRecord } from './log-session-lane.js'
+import type { LaneRecord } from './lane-records.js'
 import type { DomainStates } from './log-session-states.js'
 import type { DomainReadEvidence, DomainRecord, FoldedCut, ForkBase, LogMomentPending, LogMomentSnapshot, LogMomentTarget, LogSessionOptions, LogSessionSnapshot, SettledCommandRecord } from './log-session-types.js'
 import type { FoldBasis, FoldRowsOptions, LogSession } from './log-session.js'
@@ -308,7 +308,7 @@ export class PastReads {
         if (entry !== undefined) { targetDomain = domain; return { t: entry.head.at!, id } }
       }
       const authorityFact = view?.entries().get(id)
-      if (authorityFact !== undefined) return { t: authorityFact.head.at!, id }
+      if (authorityFact !== undefined) return { t: view!.positionOf(authorityFact), id }
       throw timeTravelError('TIME_TRAVEL_UNKNOWN_FACT', `this device holds no entry ${id}`)
     })()
     const createdAtMs = this.#at.createdAtMs()

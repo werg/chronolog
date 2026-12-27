@@ -27,6 +27,8 @@ export interface AloneSession {
   pull(): Promise<unknown>
   /** What the votes make of the authority. */
   decided(): DomainDecisions | null
+  /** The authority as it stands in it. */
+  view(): LogAuthorityView
   close(): Promise<void>
 }
 
@@ -64,11 +66,18 @@ export async function loadHistory(own: AuthorityHistoryAccess): Promise<boolean>
   const base = own.bases.get(AUTHORITY_DOMAIN), view = own.view()
   if (base === undefined || view === null) return false
   let lacked: string[] = []
+  const lacking = () => [...own.domains.keys()].filter(d => { const lacks = own.lacksHistory(d); return lacks === 'finality' || (lacks === 'fold' && own.interrupted(d)) })
+  // Their batches say where the changes stand, so all of them are read
+  if (view.base?.registers.order != null) {
+    const came = await decided(own, base, read => { lacked = lacking(); return view.completeFrom(read) })
+    if (came === null) throw new Error('AUTHORITY_UNDECIDED: the batches the service gives do not reach the checkpoint of the rules')
+    if (came === 'complete') own.historyRead(lacked)
+    return came === 'wrong'
+  }
   const complete = async (entries: readonly LogEntry[]): Promise<ReturnType<LogAuthorityView['completeHistory']>> => {
     await own.readyFor(entries)
-    const lacking = [...own.domains.keys()].filter(d => { const lacks = own.lacksHistory(d); return lacks === 'finality' || (lacks === 'fold' && own.interrupted(d)) })
-    const came = view.completeHistory(entries)
-    if (came === 'complete') lacked = lacking
+    const lacks = lacking(), came = view.completeHistory(entries)
+    if (came === 'complete') lacked = lacks
     return came
   }
   // Kept on this device since an earlier session, or read now
@@ -87,7 +96,7 @@ export async function loadHistory(own: AuthorityHistoryAccess): Promise<boolean>
     if (came !== 'complete') {
       // One is missing, or the service holds one the log refused as late (its effect may be hidden
       // by a later one): the signers' statements say which counted
-      const accepted = await decided(own, base)
+      const accepted = await decided(own, base, (_, said) => new Set([...said.decisions].filter(([, d]) => d === 'accepted').map(([id]) => id)))
       if (over()) return false
       taken = held.filter(e => accepted?.has(e.entry.id))
       // Wrong only where that is shown: a service that lost an entry, or the end of the log, gives
@@ -144,12 +153,12 @@ async function readHistory(own: AuthorityHistoryAccess, base: LogCheckpointBase)
 }
 
 /**
- * The ids of the authority entries that counted at or before `base`'s cut, decided from the genesis
+ * What `reads` finds in the authority as it was at `base`'s cut, decided from the genesis
  * on by votes, in a session of its own that starts from no checkpoint and keeps
  * nothing: this one goes on as it is meanwhile. Null while the votes the service gives do not
  * reach the cut, or one names an entry it does not give.
  */
-async function decided(own: AuthorityHistoryAccess, base: LogCheckpointBase): Promise<ReadonlySet<string> | null> {
+async function decided<T>(own: AuthorityHistoryAccess, base: LogCheckpointBase, reads: (view: LogAuthorityView, said: DomainDecisions) => T): Promise<T | null> {
   const { session, seen } = own
   if (Date.now() - seen.undecidedAtMs < AUTHORITY_UNDECIDED_RETRY_MS) return null
   perfCount('session.checkpoint.authority.decided')
@@ -167,7 +176,7 @@ async function decided(own: AuthorityHistoryAccess, base: LogCheckpointBase): Pr
       seen.undecidedAtMs = Date.now()
       return null
     }
-    return new Set([...said.decisions].filter(([, d]) => d === 'accepted').map(([id]) => id))
+    return reads(alone.view(), said)
   } finally {
     await alone.close()
   }

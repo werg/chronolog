@@ -62,7 +62,7 @@ export interface VerifierBinding {
   readonly policy: SettlementPolicy | SequencePolicy
 }
 
-/** A binding that finalizes authored order: the only kind the authority domain takes. */
+/** A binding that finalizes authored order. */
 export interface AnchorBinding extends VerifierBinding {
   readonly policy: SettlementPolicy
 }
