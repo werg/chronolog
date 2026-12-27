@@ -8,7 +8,7 @@ import {
 } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGNALS_NOT_ENDING, SIGSEGV, SIGWINCH, SIGXCPU } from './process-signals.js'
 import {
-  DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
+  DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
   type OutsideWait, type PipeBytes, type PipeEnd, type ProcessEnd, type ProcessScheduleState, type StoredBytes,
 } from './process-schedule.js'
 import { IN_CLOSE_WRITE, watchedCalls, type StoredWatches } from './wasi-watch.js'
@@ -3117,7 +3117,7 @@ function buildQuantumWasiHost(init: {
         return { kind: 'file', path: SHARED_MEMORY_PATH, data: new Uint8Array(0), content, offset: 0, writable: true, append: false, dirty: false, detached: true }
       },
       scheduler: {
-        schedule, capacity: PROCESS_PIPE_CAPACITY, stop, outside: true,
+        schedule, stop, outside: true,
         catches: (signals: bigint) => { me.caught = signals },
         signalled: () => me.asksSignals && signalled(),
         signals,
