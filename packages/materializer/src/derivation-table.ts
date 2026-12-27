@@ -704,12 +704,16 @@ export class DerivationTable implements DeriveHost {
       try { await one.done } finally { if (this.#inFlight.get(execKey) === one) this.#inFlight.delete(execKey) }
       return
     }
-    // One that may be stopped can't stop another's
-    if (stops !== undefined) return begin()
-    try { await existing.done } catch (err) {
+    stops?.throwIfAborted()
+    // Stopping one that joined ends its own waiting, and not what it waits for
+    let stop: (() => void) | undefined
+    try {
+      await (stops === undefined ? existing.done : Promise.race([existing.done, new Promise<never>((_, reject) => { stops.addEventListener('abort', stop = () => reject(stops.reason as Error)) })]))
+    } catch (err) {
+      stops?.throwIfAborted()
       // It stopped for the facts before its own (`beforeWork`), or whoever began it stopped it: neither says anything of this one
       if (existing.stops?.aborted !== true && (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished')) throw err
-    }
+    } finally { if (stop !== undefined) stops!.removeEventListener('abort', stop) }
     return again()
   }
 

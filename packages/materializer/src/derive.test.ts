@@ -526,6 +526,26 @@ describe('chronolog:derive reading the log', () => {
     } finally { sandbox.dispose() }
   })
 
+  it('one that may be stopped joins a run too, and stopping it leaves the run to the others', async () => {
+    const env = await setup(), sandbox = new QuickJsSandbox(), s = counting(sandbox)
+    const req = { fn: env.fn, inputs: { a: 2 }, context: { b: 40 } }
+    let begun!: () => void, go!: () => void
+    const running = new Promise<void>(resolve => { begun = resolve }), gate = new Promise<void>(resolve => { go = resolve })
+    const stops = new Map([[ALICE, new AbortController()], [BOB, new AbortController()]])
+    const t = new DerivationTable({ cas: env.cas, allowed: new Set([env.fn]), policy: { mode: 'execute' }, abortFor: id => id === undefined ? undefined : stops.get(id)?.signal,
+      sandbox: { async invoke(input) { if (input.method === 'derive') { begun(); await gate } return s.invoke(input) } } })
+    try {
+      const one = t.resolve(req)
+      await running
+      const stopped = expect(t.resolve(req, undefined, ALICE)).rejects.toThrow('stopped here'), goesOn = t.resolve(req, undefined, BOB)
+      stops.get(ALICE)!.abort(new Error('stopped here'))
+      await stopped
+      go()
+      await Promise.all([one, goesOn])
+      expect([t.known(req) !== undefined, s.counts.runs]).toEqual([true, 1])
+    } finally { go(); sandbox.dispose() }
+  })
+
   it('never runs, or leaves pending, what a claim answers once the topics it read are finished', async () => {
     const { env, at } = await logSetup(true)
     const sandbox = new QuickJsSandbox()
