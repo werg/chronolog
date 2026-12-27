@@ -208,7 +208,7 @@ pub fn run(
     ]
     .concat();
     let run = program
-        .run(&given, max_steps)
+        .run_within(&given, max_steps, of.max_fuel)
         .map_err(|e| format!("no proof: {e:?}"))?;
     let shown = lower::output(&run.shown, 0);
     let (name, known_by) = shown.split_at_checked(32).ok_or("a run without a name")?;

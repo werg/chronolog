@@ -100,7 +100,12 @@ fn by_reference(module: &[u8], of: &Question) -> (Digest, u64) {
     let fuel = journal["fuel"]["used"].as_u64().unwrap();
     let args = statement::args(of.args.iter().map(|a| &a[..])).unwrap();
     let limits = statement::limits(of.max_fuel, of.max_memory);
-    let code = output["exitCode"].as_i64().unwrap() as i32;
+    let end = match output["rejected"].as_str() {
+        None => End::Exit,
+        Some("wasi:fuel_exhausted") => End::FuelExhausted,
+        other => panic!("{other:?}"),
+    };
+    let code = output["exitCode"].as_i64().unwrap_or(0) as i32;
     let leaves = statement::leaves(hash, &of.salt, |f| match f {
         Field::Program => blob_dag_hash(module).to_vec().leak(),
         Field::Rules => PROCESS_RULES.as_bytes(),
@@ -109,16 +114,16 @@ fn by_reference(module: &[u8], of: &Question) -> (Digest, u64) {
         Field::Environment => &of.environment,
         Field::Limits => limits.to_vec().leak(),
         Field::Place => &of.place,
-        Field::Outcome => outcome(End::Exit, code, 0).to_vec().leak(),
+        Field::Outcome => outcome(end, code, 0).to_vec().leak(),
         Field::Stdout => output["stdout"]
             .as_str()
-            .unwrap()
+            .unwrap_or("")
             .as_bytes()
             .to_vec()
             .leak(),
         Field::Stderr => output["stderr"]
             .as_str()
-            .unwrap()
+            .unwrap_or("")
             .as_bytes()
             .to_vec()
             .leak(),
@@ -241,12 +246,14 @@ fn names_agree_at_the_limits() {
         ..Default::default()
     };
     assert_eq!(mine(&none).unwrap(), by_reference(&module, &none).0);
-    // As much fuel as it needs, and one less
+    // As much fuel as it needs, and one less: then the name says so
     let mut tight = of.clone();
     tight.max_fuel = fuel;
     assert_eq!(mine(&tight).unwrap(), by_reference(&module, &tight).0);
     tight.max_fuel -= 1;
-    assert!(mine(&tight).is_err());
+    let (short, all) = by_reference(&module, &tight);
+    assert_eq!(all, fuel - 1);
+    assert_eq!(mine(&tight).unwrap(), short);
     // Less memory than it takes
     let mut small = of.clone();
     small.max_memory = 65536;

@@ -45,6 +45,10 @@ struct Cpu {
 impl Cpu {
     /// The inputs that every row has: on, pc, frame, time, fields, reads, and as many constants as its class uses.
     fn new(class: Class, name: &'static str, constants: usize) -> Self {
+        Self::of(name, constants, |_| Lin::constant(class as u64))
+    }
+    /// The same for lines of several classes. `class`: which one, by more inputs.
+    fn of(name: &'static str, constants: usize, class: impl FnOnce(&mut Chip) -> Lin) -> Self {
         let mut c = Chip::new(name);
         let [on, pc, frame, time, fields, reads] = std::array::from_fn(|_| c.input());
         let k: [Lin; 3] = std::array::from_fn(|i| {
@@ -55,6 +59,7 @@ impl Cpu {
             }
         });
         c.assert_zero(&on.shr(1));
+        let class = class(&mut c);
         let more = c.add_carries(&reads, &Lin::default(), &on).0;
         for (push, reads) in [(false, reads), (true, more)] {
             c.flush(
@@ -63,7 +68,7 @@ impl Cpu {
                 &on,
                 vec![
                     pc.clone(),
-                    Lin::constant(class as u64),
+                    class.clone(),
                     fields.clone(),
                     k[0].clone(),
                     k[1].clone(),
@@ -128,6 +133,11 @@ impl Cpu {
         self.c
             .flush(true, tag::STATE, &self.on, vec![next, frame, later]);
         self.c
+    }
+    /// The program is over here, though it didn't exit.
+    fn ends(self, how: Ended) -> Chip {
+        let (next, frame) = (when(&self.on, how.line() as u64), self.frame.clone());
+        self.go(next, frame)
     }
     fn on(self) -> Chip {
         let (next, frame) = (self.next(), self.frame.clone());
@@ -603,6 +613,74 @@ fn memory(store: bool, two: bool) -> Chip {
     }
 }
 
+/// An access of the program that traps: a line that says so, whose last byte lies beyond the pages that there are. The access itself has no row then, since it has no cells. Inputs after what every row has
+/// and three constants: whether it is a store.
+fn fault() -> Chip {
+    let mut store = Lin::default();
+    let mut m = Cpu::of("fault", 3, |c| {
+        store = c.input();
+        c.assert_zero(&store.shr(1));
+        &Lin::constant(Class::Load as u64) ^ &when(&store, Class::Load as u64 ^ Class::Store as u64)
+    });
+    let store = store.mask(0);
+    let [load_marked, store_marked] =
+        [LOAD_TRAPS, STORE_TRAPS].map(|bit| m.fields.bits(bit as usize, 1));
+    let other = m.c.and(&store, &(&load_marked ^ &store_marked));
+    m.c.assert_eq(&(&load_marked ^ &other), &m.on);
+    // The number of bytes less one is where the class has it
+    let of_load = m.fields.bits(24, 3);
+    let other = m.c.and(&store, &(&of_load ^ &m.k[2]));
+    let last = &of_load ^ &other;
+    let a = m.a();
+    let pages = m.read(Lin::constant(GLOBALS | GUEST_PAGES as u64));
+    let at = m.c.add(&a, &m.k[0]);
+    let end = m.c.add(&at, &last);
+    let size = &pages.shl(16) ^ Space::Memory.base();
+    let ones = u64::MAX;
+    let beyond = m.c.add_carries(&end, &(&size ^ ones), &Lin::constant(1)).1;
+    m.c.assert_eq(&beyond.shr(63), &m.on);
+    m.ends(Ended::Trapped)
+}
+
+/// A call that would lie too deep: a line that begins one of a function of the program, by which its frame would be beyond the last one that the rules let calls have. Inputs after what every row has and
+/// two constants: whether it is a direct call, and whether it is one through a table. Else it is an argument, which goes before either.
+fn too_deep() -> Chip {
+    let mut m = Cpu::of("too deep", 2, |c| {
+        let kinds = [c.input(), c.input()];
+        kinds.iter().for_each(|k| c.assert_zero(&k.shr(1)));
+        c.assert_and(&kinds[0], &kinds[1], &Lin::default());
+        let mut class = Lin::constant(Class::Put as u64);
+        for (is, of) in kinds.iter().zip([Class::Call, Class::CallR]) {
+            class = &class ^ &when(is, Class::Put as u64 ^ of as u64);
+        }
+        class
+    });
+    let bit = CALLS_DEEPER as usize;
+    m.c.assert_eq(&m.fields.bits(bit, 1), &m.on);
+    // They stand in the line where they stand in a frame's number too
+    const { assert!(1 << DEEPER.start == FRAME) };
+    let up_to = |bit: u32| m.fields.bits(0, bit as usize);
+    let further = &up_to(DEEPER.end) ^ &up_to(DEEPER.start);
+    let frame = m.c.add(&m.frame, &further);
+    let beyond =
+        m.c.add_carries(&frame, &Lin::constant(!GUEST_STACK.1), &Lin::constant(1));
+    m.c.assert_eq(&beyond.1.shr(63), &m.on);
+    m.ends(Ended::TooDeep)
+}
+
+/// A run that goes no further, wherever it is. Whoever closes it sees to it that by then it had cost more than it may: so the rules had ended it here or before, and nothing after that is part of what is
+/// said of it. The module that closes runs can't be stopped itself: what comes then is the program's end once more, and what its lines cost is there only once. Inputs: on, pc, frame, time.
+fn stopped() -> Chip {
+    let mut c = Chip::new("stopped");
+    let [on, pc, frame, time] = std::array::from_fn(|_| c.input());
+    c.assert_zero(&on.shr(1));
+    let later = c.add(&time, &on.shl(TICK.ilog2() as usize));
+    c.flush(false, tag::STATE, &on, vec![pc, frame.clone(), time]);
+    let next = when(&on, Ended::Stopped.line() as u64);
+    c.flush(true, tag::STATE, &on, vec![next, frame, later]);
+    c
+}
+
 /// Every cell that is used, once: its first value and its last one. Inputs: on, used, image, cell, cell before, first, last, last time, whether the one before was used.
 fn cells() -> Chip {
     let mut c = Chip::new("cells");
@@ -821,20 +899,23 @@ fn brought() -> Chip {
     c
 }
 
-const N_CHIPS: usize = Class::ALL.len() + 11;
-const HIDDEN_LINES: usize = N_CHIPS - 11;
-const HIDDEN_CELLS: usize = N_CHIPS - 10;
-const HIDDEN_ENDS: usize = N_CHIPS - 9;
+const N_CHIPS: usize = Class::ALL.len() + 14;
+const HIDDEN_LINES: usize = N_CHIPS - 14;
+const HIDDEN_CELLS: usize = N_CHIPS - 13;
+const HIDDEN_ENDS: usize = N_CHIPS - 12;
 /// Those that give what the verifier would, if it knew the program.
 pub const HIDDEN: std::ops::Range<usize> = HIDDEN_LINES..HIDDEN_ENDS + 1;
-pub const BLIND: usize = N_CHIPS - 8;
-const GROWN_CELLS: usize = N_CHIPS - 7;
-const PAGES: usize = N_CHIPS - 6;
-const CELLS: usize = N_CHIPS - 5;
-const LINES: usize = N_CHIPS - 4;
-const BROUGHT: usize = N_CHIPS - 3;
-const LOAD_OVER: usize = N_CHIPS - 2;
-const STORE_OVER: usize = N_CHIPS - 1;
+pub const BLIND: usize = N_CHIPS - 11;
+const GROWN_CELLS: usize = N_CHIPS - 10;
+const PAGES: usize = N_CHIPS - 9;
+const CELLS: usize = N_CHIPS - 8;
+const LINES: usize = N_CHIPS - 7;
+const BROUGHT: usize = N_CHIPS - 6;
+const LOAD_OVER: usize = N_CHIPS - 5;
+const STORE_OVER: usize = N_CHIPS - 4;
+const FAULT: usize = N_CHIPS - 3;
+const TOO_DEEP: usize = N_CHIPS - 2;
+const STOPPED: usize = N_CHIPS - 1;
 
 pub fn chips() -> Vec<Chip> {
     let mut out: Vec<Chip> = Class::ALL
@@ -857,6 +938,9 @@ pub fn chips() -> Vec<Chip> {
         brought(),
         memory(false, true),
         memory(true, true),
+        fault(),
+        too_deep(),
+        stopped(),
     ]);
     out
 }
@@ -965,13 +1049,17 @@ struct Span {
 /// What can be done with a program.
 pub trait Runs {
     /// Runs the program. `input` has the first values of standard input and arguments.
-    fn run(&self, input: &[(u64, u64)], max_steps: u64) -> Result<Run, Stop>;
+    fn run(&self, input: &[(u64, u64)], max_steps: u64) -> Result<Run, Stop> {
+        self.run_within(input, max_steps, u64::MAX)
+    }
+    /// The same, and it stops where the program has cost more than `max_fuel`.
+    fn run_within(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64) -> Result<Run, Stop>;
     /// What the verifier puts on the bus for a run of this program that shows `shown`.
     fn boundary(&self, shown: &Shown) -> Boundary;
 }
 
 impl Runs for Program {
-    fn run(&self, input: &[(u64, u64)], max_steps: u64) -> Result<Run, Stop> {
+    fn run_within(&self, input: &[(u64, u64)], max_steps: u64, max_fuel: u64) -> Result<Run, Stop> {
         let units: Vec<&Unit> = [&self.first].into_iter().chain(&self.guest).collect();
         let mut rows: Vec<Vec<u64>> = vec![vec![]; N_CHIPS];
         let mut m = Machine {
@@ -1015,7 +1103,17 @@ impl Runs for Program {
         let begin = units[units.len() - 1];
         let (mut pc, mut frame, mut now, mut steps) = (begin.first_line, begin.stack.0, TICK, 0u64);
         let mut unit = units.len() - 1;
+        // What the program's lines have cost so far, and whether it was stopped for that
+        let (mut fuel, mut stopped) = (0u64, false);
         loop {
+            if unit == 1 && !stopped {
+                let more = m.cell(GLOBALS | GUEST_FUEL as u64).value;
+                if fuel.saturating_add(more) > max_fuel {
+                    stopped = true;
+                    rows[STOPPED].extend([1, pc as u64, frame, now]);
+                    (pc, now) = (Ended::Stopped.line(), now + TICK);
+                }
+            }
             let within = |u: usize| pc.wrapping_sub(units[u].first_line) as usize;
             if units[unit].lines.get(within(unit)).is_none() && pc == 0 {
                 // The program has settled
@@ -1036,6 +1134,7 @@ impl Runs for Program {
             let line = within(unit);
             let seen = reads[unit][line];
             reads[unit][line] += 1;
+            fuel += if unit == 1 { i.fuel } else { 0 };
             let head = [1, pc as u64, frame, now, i.fields(), seen];
             let slot = |n: u32| SLOTS | frame | n as u64;
             let [k0, k1, k2] = i.c;
@@ -1043,6 +1142,20 @@ impl Runs for Program {
             let mut next_frame = frame;
             macro_rules! row { ($chip:expr, $($part:expr),*) => { let r = &mut rows[$chip]; r.extend(head); $(r.extend($part);)* }; }
             let class = i.class as usize;
+            // Where a call begins that lies too deep
+            let kinds = [i.class == Class::Call, i.class == Class::CallR];
+            if (kinds[0] || kinds[1] || i.class == Class::Put)
+                && i.fields() >> CALLS_DEEPER & 1 == 1
+            {
+                let frames = i.fields() >> DEEPER.start & ((1 << DEEPER.len()) - 1);
+                if frame + frames * FRAME >= GUEST_STACK.1 {
+                    let r = &mut rows[TOO_DEEP];
+                    r.extend([1, pc as u64, frame, now, i.fields(), seen, k0, k1]);
+                    r.extend(kinds.map(u64::from));
+                    (pc, now) = (Ended::TooDeep.line(), now + TICK);
+                    continue;
+                }
+            }
             match i.class {
                 Class::AluI | Class::AluR => {
                     let imm = i.class == Class::AluI;
@@ -1288,10 +1401,17 @@ impl Runs for Program {
                     let at = a[0].wrapping_add(k0);
                     let last = if store { k2 } else { i.b as u64 };
                     let (cell, shift) = (at >> 3, (at & 7) as u32 * 8);
-                    let two = (at & 7) + last > 7;
-                    if at >> 56 == Space::Memory as u64 && at + last >= memory_end << 3
-                        || at >> 56 == Space::OwnMemory as u64 && at + last >= own_end << 3
-                    {
+                    let two = (at & 7) + (last & 7) > 7;
+                    let mark = if store { STORE_TRAPS } else { LOAD_TRAPS };
+                    let beyond =
+                        at >> 56 == Space::Memory as u64 && at + (last & 7) >= memory_end << 3;
+                    if beyond && i.fields() >> mark & 1 == 1 {
+                        let pages = m.read(GLOBALS | GUEST_PAGES as u64, now + 1);
+                        row!(FAULT, i.c, [store as u64], a, pages);
+                        (pc, now) = (Ended::Trapped.line(), now + TICK);
+                        continue;
+                    }
+                    if beyond || at >> 56 == Space::OwnMemory as u64 && at + last >= own_end << 3 {
                         return Err(Stop::Trap("an access outside of the memory".into()));
                     }
                     if store {
