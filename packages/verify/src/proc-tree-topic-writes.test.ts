@@ -54,14 +54,14 @@ async function fixture(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }),
     creator: identity, creatorAccountId: 'owner' })
-  const open = async (derive: 'execute' | 'trust', attest: boolean) => {
+  const open = async (derive: 'execute' | 'trust') => {
     const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: derive === 'execute' ? { mode: derive } : { mode: derive, trustedSigners: '*', threshold: 1 }, attest: attest ? 'all' : false } })
+      derive: { policy: derive === 'execute' ? { mode: derive } : { mode: derive, trustedSigners: '*', threshold: 1 } } })
     context.onTestFinished(() => session.close())
     await session.sync()
     return session
   }
-  const app = await open('execute', true)
+  const app = await open('execute')
   const imports = await seedStandardModules(app.cas)
   const descriptors: Record<string, string> = {}
   for (const [name, bytes] of Object.entries(PROGRAMS)) {
@@ -104,7 +104,7 @@ it('sends what a step synced in the fact of that step, once, and a fork sends on
   expect(await rows()).toEqual([1, 2, 2])
   for (const pid of ['a', 'b']) expect(await get(pid)).toMatchObject({ status: 'exited', exitCode: 0 })
   for (const mode of ['execute', 'trust'] as const) {
-    const replica = await open(mode, false)
+    const replica = await open(mode)
     expect(await rows(replica)).toEqual([1, 2, 2])
     expect(await get('a', replica)).toEqual(await get('a'))
   }
@@ -142,7 +142,7 @@ it('puts the files each of several commands in one write makes on the drive once
   for (const [pid, name] of [['a', 'file'], ['b', 'file2'], ['c', 'file']] as const) expect(await spawn(pid, name, ['vfs'])).toMatchObject({ outcome: 'accepted' })
   expect([await file('/f'), await file('/g')]).toEqual([null, null])
   expect(await go('a', { topic: 'procs', input: { command: 'deliver', arguments: { pid: 'b', kind: 'message', data: 'go', step: true } } })).toMatchObject({ outcome: 'accepted' })
-  for (const session of [undefined, await open('execute', false), await open('trust', false)]) {
+  for (const session of [undefined, await open('execute'), await open('trust')]) {
     expect([await file('/f', session), await file('/g', session)]).toEqual([['f', 1], ['g', 1]])
   }
   // Only the fold hands it over: no write asks for it

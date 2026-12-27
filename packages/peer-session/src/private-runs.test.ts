@@ -10,7 +10,7 @@ async function lastCommit(app: LogApplicationSession): Promise<unknown> {
   return (await app.query<{ commits: unknown[] }>('source', { kind: 'commits', shas: [head] })).commits[0]
 }
 
-const EXECUTE = { policy: { mode: 'execute' } } as const, trusting = (...signers: LogPrincipalIdentity[]) => ({ policy: { mode: 'trust', trustedSigners: signers.length === 0 ? '*' : new Set(signers.map(s => s.id)), threshold: 1 }, attest: 'all' }) as const
+const EXECUTE = { policy: { mode: 'execute' } } as const, trusting = (...signers: LogPrincipalIdentity[]) => ({ policy: { mode: 'trust', trustedSigners: signers.length === 0 ? '*' : new Set(signers.map(s => s.id)), threshold: 1 } }) as const
 
 it('can be tried before it is written, with the files it writes', async () => {
   const p = await page(EXECUTE)
@@ -48,7 +48,7 @@ it('is taken from whoever claims it, also when they had tried it before', async 
 })
 
 it('is claimed later where the write did not wait for it', async () => {
-  const p = await page({ ...trusting(), attest: 'all' })
+  const p = await page(trusting())
   await p.run(p.a)
   await p.a.sync()
   await p.a.sync()
@@ -57,12 +57,15 @@ it('is claimed later where the write did not wait for it', async () => {
   expect(other.session.costs()).toMatchObject({ trustedSteps: 1, executedSteps: 0 })
 })
 
-it('waits for a claim as long as it is told to, and is then made here', async () => {
-  const p = await page({ policy: { mode: 'execute' } })
-  await p.run(p.a)
-  const other = await p.open(p.member, 1, { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, deferUnclaimedMs: 5_000 })
+it('waits a while for the claim of an author who is there, and is then made here', async () => {
+  const p = await page(EXECUTE), other = await p.open(p.member, 1, trusting())
+  other.session.claimPeers = { online: () => new Set([p.owner.id]), ask: () => undefined }
+  p.clock.t += 1_000
+  expect(await (await p.a.submit({ updates: [{ topic: 'tool', command: 'run', input: {} }] })).materialized()).toMatchObject({ outcome: 'accepted' })
+  await p.a.sync()
+  await other.sync()
   expect(other.session.pendingDerivations()).toHaveLength(1)
-  p.clock.t += 4_999
+  p.clock.t += 1_999
   await other.sync()
   expect(other.session.costs()).toMatchObject({ trustedSteps: 0, executedSteps: 0 })
   p.clock.t += 1

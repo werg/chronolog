@@ -44,7 +44,6 @@ import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } fr
 import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
 import type { PictureGap, PictureQuestion, PictureSet } from './picture.js'
 import type { SqlJoinCache, SqlJoinCacheStats, SqlJoinResult, SqlJoinSources } from './sql-join.js'
-import type { OutboxAckResult, OutboxCourierResult } from './outbox-courier.js'
 import { hasPendingOutbox } from './outbox-pending.js'
 import { encodePicture, PICTURE_MEDIA_TYPE, signedPicture } from './published-picture.js'
 import type { DeviceActsDesk } from './device-acts.js'
@@ -60,6 +59,7 @@ import { authorityGenesisOf, domainRecordOf, isOpen } from './log-session-genesi
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import type { ShownBinding } from './shown-binding.js'
 import { openCell, sealCell } from './sealed-cell.js'
+import { readClaimAsk } from './claims-needed.js'
 import { commandsOf, commandTopics } from './log-session-derivations.js'
 import { ANYONE, closesMs, PAGE, voiceShard, type Says, type RoleDefinition, type SignerChange, accountSubject, fromOf, standsAlone } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -1090,11 +1090,11 @@ export interface LogApplicationStatus {
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'begins', 'identity', 'orderingKey', 'gatherMs', 'validates', 'engine', 'tagsFrom', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'deferInitialSync', 'lockboxes', 'hosts', 'outboxCourier',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'onPictures', 'peers', 'presence', 'bootAuthenticated', 'lockboxes', 'hosts',
 ])
 const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs', 'checkAfterMs', 'checkEntries'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
-  'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
+  'ice', 'createPeerConnection', 'endpoint', 'timeoutMs', 'lingerMs', 'retry',
 ])
 const PEERS_RETRY_OPTIONS = optionKeys<NonNullable<LogPeersOptions['retry']>>()(['baseMs', 'maxMs'])
 const PRESENCE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['presence']>>()(['ttlMs', 'siblings'])
@@ -1164,7 +1164,7 @@ export interface OpenLogApplicationOptions {
   /** Per-topic interest group & sparing background update configuration (`app.interests`). */
   readonly topicAffinity?: TopicAffinityOptions
   readonly idlePrefetch?: LogSessionOptions['idlePrefetch']
-  /** Who this device believes about derivations (`chronolog:derive`) and whether it attests what it runs (`LogSessionOptions.modules.derive`). */
+  /** Who this device believes about derivations (`chronolog:derive`), and where it runs them (`LogSessionOptions.modules.derive`). */
   readonly derive?: NonNullable<LogSessionOptions['modules']>['derive']
   /** Background sync period while online (default 2 s); 0 syncs only on writes and `sync()`. */
   readonly syncIntervalMs?: number
@@ -1224,20 +1224,8 @@ export interface OpenLogApplicationOptions {
    * anonymous device opening a public page so its initial cold boot uses cacheable GET.
    */
   readonly bootAuthenticated?: boolean
-  /**
-   * Defer the immediate background sync kick at `open()` (default `false`). Useful when a fresh
-   * device on a private log is about to call `join()` immediately and would otherwise waste a
-   * `boot` (400 `LOG_PRIVATE`) + `standing` round-trip while `selfAdmit` is in flight.
-   */
-  readonly deferInitialSync?: boolean
   /** The keys that came with this device's join (`LogEntered.lockboxes`), where it joined before it opened the log. */
   readonly lockboxes?: readonly GroupLockbox[]
-  /**
-   * Automatic stampede-free intra-log outbox courier (`docs/CROSS_DOMAIN.md §2.3`). Defaults to enabled
-   * (zero idle cost when no domain has open `out` rows). Pass `false` to drive delivery/GC manually via
-   * `deliverOutbox()` / `ackOutbox()`.
-   */
-  readonly outboxCourier?: boolean
 }
 
 const commandIdsOf = (entry: LogEntry): string[] => (entry.takes?.entry ?? entry).commands.map((_, i) => commandIdOf(entry, i))
@@ -1596,7 +1584,6 @@ export class LogApplicationSession {
   #newReader = false
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
-  readonly #outboxCourier: boolean
   #outboxRunning = false
   #lastOutboxError: string | null = null
   /** Made with the first join. */
@@ -1808,7 +1795,6 @@ export class LogApplicationSession {
     this.#firstQueries = options.firstQueries ?? []
     this.#checkpointQuietMs = Math.max(0, options.checkpoints?.quietMs ?? DEFAULT_CHECKPOINT_QUIET_MS)
     this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
-    this.#outboxCourier = options.outboxCourier !== false
     this.#store = options.store
     this.#clock = options.now ?? Date.now
     this.#own = new OwnWrites({
@@ -1983,13 +1969,13 @@ export class LogApplicationSession {
     // Before any pull or link: an empty domain starts from its checkpoint
     app.#holdEmptyDomains()
     app.#watchPeerCheckpoints()
-    // Restored state is readable at once; the host catches it up in the background unless deferred
+    // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
-    if (options.deferInitialSync !== true) app.#kick(0)
+    app.#kick(0)
     app.session.tagRelay = app.#tagRelay
     app.session.claimPeers = {
-      online: id => app.#signalEngine?.presence.active === true && app.#signalEngine.presence.online().some(e => e.device === id),
-      ask: () => { app.#signalEngine?.sendReserved(LOG_CLAIMS_TOPIC, null, CLAIMS_ASKED_TTL_MS).catch(() => undefined) },
+      online: () => app.#signalEngine?.presence.active === true ? new Set(app.#signalEngine.presence.online().map(e => e.device)) : null,
+      ask: ask => { app.#signalsEngine.sendReserved(LOG_CLAIMS_TOPIC, ask, CLAIMS_ASKED_TTL_MS).catch(() => undefined) },
     }
     app.#detachAsk = app.session.onAsk(() => { if (!app.#closed) app.#scheduleVoteDue() })
     app.session.onClaimed(() => { if (!app.#closed) app.#publicationDue() })
@@ -4118,49 +4104,6 @@ export class LogApplicationSession {
     const { record } = this.session.authority!.latest().registers.sources.get(name)!, { rule, steps } = record as SourceRecord, { number, hash } = steps.at(-1)!
     const { name: _, ...said } = (await import('@chronolog/state-tree/shown')).sourceValue(name, { ...rule, from: number === 0 ? rule.from : { number, hash }, ...more })
     return { relation: 'source', name, rule: said }
-  }
-
-  /**
-   * Deliver pending sibling-domain outbox rows readable and writable by this device (`docs/CROSS_DOMAIN.md §2.3`).
-   */
-  async deliverOutbox(options?: { readonly onlyOwn?: boolean; readonly maxBatch?: number }): Promise<OutboxCourierResult> {
-    return (await import('./outbox-courier.js')).deliverPendingOutbox(this, options)
-  }
-
-  /**
-   * Prune delivered sibling-domain outbox rows from their sending domains by showing the receiving
-   * domain's final `once` mark back via `ackOutbox`.
-   */
-  async ackOutbox(): Promise<OutboxAckResult> {
-    return (await import('./outbox-courier.js')).ackDeliveredOutbox(this)
-  }
-
-  /**
-   * Deterministically sync, deliver all pending sibling outbox rows, and (when `ack !== false`)
-   * wait for receiver finality and prune them via `ackOutbox`. Handy for tests, scripts, and CLIs.
-   */
-  async drainOutbox(options: { readonly ack?: boolean; readonly timeoutMs?: number } = {}): Promise<{ readonly delivered: number; readonly acked: number }> {
-    const deadline = Date.now() + (options.timeoutMs ?? 15_000)
-    const wantAck = options.ack !== false
-    let delivered = 0
-    let acked = 0
-    for (;;) {
-      await this.sync()
-      const del = await this.deliverOutbox()
-      delivered += del.delivered
-      if (wantAck) {
-        const ack = await this.ackOutbox()
-        acked += ack.acked
-      }
-      const plan = hasPendingOutbox(this)
-      const remainingOpen = wantAck
-        ? this.session.domains.some(d => (this.session.settledEngine(d.domain)?.outboxRows().size ?? 0) > 0)
-        : false
-      if (plan.pendingCount === 0 && (!wantAck || (plan.ackCount === 0 && !remainingOpen))) break
-      if (Date.now() >= deadline) break
-      await new Promise(resolve => setTimeout(resolve, 100))
-    }
-    return { delivered, acked }
   }
 
   /**
@@ -6891,7 +6834,7 @@ export class LogApplicationSession {
     // Last: who lost a right is never kept waiting by a release that can't be fetched
     for (const there of this.#beside.keys()) {
       await this.#hearReleases(there)
-      if (!this.#closed && !there.#closed && this.#outboxCourier) {
+      if (!this.#closed && !there.#closed) {
         const { ackCrossLogOutbox, deliverCrossLogOutbox } = await import('./outbox-courier.js')
         const res = await deliverCrossLogOutbox(there, this).catch(() => ({ delivered: 0, batches: 0 }))
         if (res.delivered > 0) this.#hearSoon()
@@ -6902,21 +6845,21 @@ export class LogApplicationSession {
 
   /** Schedule stampede-free intra-log outbox delivery & lazy GC ack (0 work when `out` is empty). */
   #scheduleOutbox(): void {
-    if (this.#closed || !this.#outboxCourier || this.#outboxRunning) return
+    if (this.#closed || this.#outboxRunning) return
     const plan = hasPendingOutbox(this)
     if (!plan.ownDue && plan.otherDelayMs === null && !plan.ackDue) return
     this.#due.in('outbox', plan.ownDue ? 0 : (plan.otherDelayMs ?? 150), () => { void this.#runOutboxPass() })
   }
 
   async #runOutboxPass(): Promise<void> {
-    if (this.#closed || !this.#outboxCourier || this.#outboxRunning) return
+    if (this.#closed || this.#outboxRunning) return
     this.#outboxRunning = true
     const prevErr = this.#lastOutboxError
     try {
       const plan = hasPendingOutbox(this)
-      if (plan.ownDue) await this.deliverOutbox({ onlyOwn: true })
-      else if (plan.otherDelayMs !== null) await this.deliverOutbox()
-      if (plan.ackDue) await this.ackOutbox()
+      const { ackDeliveredOutbox, deliverPendingOutbox } = await import('./outbox-courier.js')
+      if (plan.ownDue || plan.otherDelayMs !== null) await deliverPendingOutbox(this, { onlyOwn: plan.ownDue })
+      if (plan.ackDue) await ackDeliveredOutbox(this)
       this.#lastOutboxError = null
     } catch (err) {
       this.#lastOutboxError = err instanceof Error ? err.message : String(err)
@@ -7031,7 +6974,10 @@ export class LogApplicationSession {
       open: (topic, body) => app.#openSignal(topic, body),
       relay: (frame, to) => app.#relayFrame(frame, to),
       wakeRelay: () => app.#startSignalLoop(),
-      claimsAsked: () => { app.session.claimsAsked() },
+      claimsAsked: (by, payload) => {
+        const ask = readClaimAsk(payload)
+        if (ask !== null) app.session.claimsAsked(by, ask)
+      },
       affinityTopics: () => app.session.interests.joined(),
     }, {
       ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
@@ -7039,6 +6985,7 @@ export class LogApplicationSession {
     })
     const engine = this.#signalEngine
     this.session.onKeys(() => engine.authorityChanged())
+    engine.presence.onChange(() => { this.session.claimPeersChanged() })
     if (this.#paused) engine.setPaused(true)
     return engine
   }
@@ -7526,6 +7473,10 @@ export class LogApplicationSession {
     this.#visibilityDocument?.removeEventListener('visibilitychange', this.#visibilityChanged)
     this.#hints?.close()
     await this.session.showVotes().catch(() => undefined)
+    // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
+    const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)
+    // The last one there claims now, not once the time for that has come. Who is there it knows only until it leaves
+    const claims = await this.session.publishAttestations({ leaving: true }).catch(() => 0)
     // Tell the others this device left (bounded: a closing page does not wait on the network)
     const leaving = this.#signalEngine?.presence.leave()
     if (leaving !== undefined) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 500))])
@@ -7538,10 +7489,6 @@ export class LogApplicationSession {
     this.#due.end()
     this.#sqlJoinCache?.close()
     for (const { stop } of [...this.#beside.values()]) stop()
-    // A host gets what is on its way to it. For one that says nothing a closing page doesn't wait: what it lacks is kept and sent next time
-    const patience = setTimeout(() => this.session.leaveHost(), CLOSE_WAIT_MS)
-    // What it ran is claimed now, not once the time for that has come
-    const claims = await this.session.publishAttestations().catch(() => 0)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
     if (claims > 0 && this.session.online && !this.#needsBoot && this.#retryAt <= Date.now()) await this.session.publishPending().catch(() => undefined)
     clearTimeout(patience)

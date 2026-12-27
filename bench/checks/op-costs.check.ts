@@ -18,13 +18,15 @@
  */
 import { perfCounters, utf8 } from '../../packages/canonical/src/index.js'
 import { QuickJsSandbox } from '../../packages/materializer/src/index.js'
-import { ContentAddressedStore, MemoryBytesStore } from '../../packages/records/src/index.js'
+import { ContentAddressedStore, MemoryBytesStore, putBlobDag } from '../../packages/records/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
 import { deviceSubjectOf } from '../../packages/peer-session/src/datalog-authority.js'
 import { sharedPolicy } from '../../packages/peer-session/src/log-anchors.js'
 import { LogApplicationSession } from '../../packages/peer-session/src/log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from '../../packages/peer-session/src/log-session.js'
 import { CountingBytesStore, meteredHost, meteredRtcNetwork, meterTotals, newMeter, pushHub, resetLinks, resetMeter, type Gate, type Meter } from './page-harness.js'
+import { claimsIn } from '../../packages/derivations/src/derivations.js'
+import { page as programPage, writes } from '../../packages/peer-session/src/runs.fixture.js'
 import { SigTrace, siteTable, type SigSummary } from './sig-trace.js'
 import { BUDGET } from './budgets.js'
 
@@ -142,6 +144,37 @@ async function makePage(n: number, options: { readonly mesh?: boolean; readonly 
   return { service, identities, apps, meters, gates, stores, rtc, measure, secretKey, genesis, close: async () => { for (const a of apps) await a.close().catch(() => undefined) } }
 }
 
+/** Ten keystrokes into a program, each folded before the next, and the quiet after them: what their author makes and hands in. `there`: somebody else is online and runs them too. */
+async function keystrokes(there: boolean) {
+  const programs = Array.from({ length: 11 }, (_, key) => writes(`/src/${key}`, 'a new file')), derive = { policy: { mode: 'execute' } } as const, day = 86_400_000
+  const p = await programPage(derive, programs, false, { open: true, quietMs: day }), meter = newMeter()
+  await p.a.close()
+  const author = await p.open(p.owner, 1, derive, {}, meteredHost(p.host, pushHub(p.host), meter)), other = await p.open(p.member)
+  for (const [app, sees] of [[author, p.member.id], [other, p.owner.id]] as const) {
+    app.session.claimPeers = { online: () => new Set(there ? [sees] : []), ask: () => undefined }
+    await app.session.fetchContent(await Promise.all(programs.map(async bytes => (await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), bytes, 'public')).hash)))
+  }
+  const type = async (program: number) => {
+    p.clock.t += 200
+    expect(await (await author.submit({ updates: [{ topic: 'tool', command: 'run', input: { program, commit: false } }] })).materialized()).toMatchObject({ outcome: 'accepted' })
+    await waitFor(() => author.session.pendingCount === 0)
+  }
+  // What a device does once after it opened is over by then
+  await type(10)
+  await new Promise(resolve => { setTimeout(resolve, 1_000) })
+  resetMeter(meter)
+  const entries = () => author.session.heldEntries('/')!, claiming = () => entries().filter(({ said }) => claimsIn(said).length > 0).length, before = entries().length
+  const { sig } = await trace.measure(async () => {
+    for (let key = 0; key < 10; key++) await type(key)
+    p.clock.t += 3_600_000
+    author.session.claimPeersChanged()
+    if (there) await new Promise(resolve => { setTimeout(resolve, 1_000) })
+    else await waitFor(() => claiming() === 1 && author.session.pendingCount === 0)
+  })
+  if (there) { await other.sync(); expect(other.session.costs().executedSteps).toBe(11) }
+  return { entries: entries().length - before, claims: claiming(), entriesSigned: sig.sites.filter(s => s.kind === 'sign' && s.site.startsWith('kernel/src/entry.ts')).reduce((n, s) => n + s.calls, 0), handedIn: meter.requests.get('submitEntries') ?? 0, bytesHandedIn: meter.sent.get('submitEntries') ?? 0 }
+}
+
 const results: Record<string, Costs> = {}
 const record = (name: string, c: Costs) => {
   results[name] = c
@@ -238,6 +271,15 @@ describe('signatures and bytes per page-log operation', () => {
       for (const name of ['admitMemberAt50', 'authorPublic', 'uploadPublic', 'receivePublicViaService', 'authorPrivate', 'uploadPrivate', 'receivePrivateViaService', 'presenceUpdate', 'signalFrame', 'signalFrameAddressed', 'admitMember']) gate(name)
     } finally {
       await page.close()
+    }
+  })
+
+  it('ten keystrokes into a program: an entry each, and one of claims more only where nobody else computes them', async () => {
+    for (const [name, there] of [['computed', true], ['alone', false]] as const) {
+      const { bytesHandedIn, ...counts } = await keystrokes(there), { bytesHandedIn: most, ...exact } = BUDGET.keystrokes[name]
+      console.log(`KEYSTROKES ${name} ${JSON.stringify({ ...counts, bytesHandedIn })}`)
+      expect(counts, name).toEqual(exact)
+      expect(bytesHandedIn, name).toBeLessThanOrEqual(most)
     }
   })
 

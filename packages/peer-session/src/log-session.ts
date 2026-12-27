@@ -4,7 +4,7 @@ import type { KeptProgram, SetReducerInput } from './introduced-topics.js'
 import { type DomainFoldHeads, type DomainRows, type SharedMap, TopicPageMiss, decodeAnyEntry, draftOf, flowRulePermitsRead, isZkShownProof } from '@chronolog/kernel'
 import type { ZkSeatRuntime } from '@chronolog/zk-seat'
 import type { DomainReadSnapshot } from '@chronolog/materializer'
-import { ASKED_MS, CLAIMS_TOGETHER_MS, claimsDueAt, waitsForClaim, type ClaimPeers } from './claims-needed.js'
+import { ASKED_MS, claimAsk, CLAIMS_LATEST_MS, CLAIMS_TOGETHER_MS, OwedClaims, waitsForClaim, type ClaimAsk, type ClaimPeers, type ClaimsTaken } from './claims-needed.js'
 import { domainCut, DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateRef } from './domain-tree.js'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
@@ -213,9 +213,9 @@ import {
   ingestClaims,
   claimAllowed,
   canIAttest,
+  claimedBy,
   ensureDerivations,
   ranAlready,
-  publishAttestations,
   verifyForRelease,
   MAX_PENDING_PASSES,
   once,
@@ -949,7 +949,7 @@ export class LogSession {
   /**
    * What this device's user needs now: leases that observe or act on domains and topics
    * (`demand.observe({ topic })`, `lease.act()`, `demand.verify(target)`). Acting runs the steps the
-   * target rests on that wait for a claim (`deferUnclaimedMs`) now, and later ones as they fold.
+   * target rests on that wait for a claim now, and later ones as they fold.
    */
   readonly demand: LogDemand = new LogDemand({
     domainOf: target => {
@@ -1123,8 +1123,6 @@ export class LogSession {
   readonly #ownBuilds = new Map<string, string>()
   /** The build a run's pinned packages named for a key (`ProgramBuilds.find`), to compare one made here with. */
   readonly #pinnedBuilds = new Map<string, string>()
-  /** Builds made here that this device claims with its next attestations, by key. */
-  readonly #pendingBuildClaims = new Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>()
 
   /**
    * The builds (`ProgramBuilds`, keyed by `buildKey`) a run for `topic` of `domain` takes instead
@@ -1135,8 +1133,8 @@ export class LogSession {
    *    taken. The verification policy (`modules.derive.verify`, as for a checkpoint: lazy unless
    *    set) picks claimed builds to compile anyway.
    *  - `built`: keep a build made here (local store), report a claim it contradicts
-   *    (`derivationEvidence`, `overturn`), and claim it with the next attestations when this
-   *    device attests (`modules.derive.attest`) on a public domain.
+   *    (`derivationEvidence`, `overturn`), and claim it on a public domain with the next runs that
+   *    this device claims there (`OwedClaims`).
    *  - `claims`: who claimed which build of a key (signers allowed to claim, trusted or not), one
    *    entry per signer and build at its earliest claim, earliest first.
    * The caller checks what it takes against the key (`isContinuationBuildOf`).
@@ -1191,9 +1189,7 @@ export class LogSession {
         const keep = (): void => { if (this.#closing === null) this.#store?.putBuild(key, programRef) }, cas = this.#modulePrograms!.options.cas
         if (cas.storing) void cas.stored([parseCasRef(programRef)]).then(kept => { if (kept) keep() })
         else keep()
-        if (this.#deriveOptions?.attest !== 'all' || domainLabel(this.#specOf(domain)) !== 'public') return
-        this.#pendingBuildClaims.set(key, { domain, programRef, format })
-        this.#claimsDue()
+        if (domainLabel(this.#specOf(domain)) === 'public') this.#owed.built(key, { domain, programRef, format })
       },
       claims: key => {
         const first = new Map<string, ProgramBuildClaim>()
@@ -1244,7 +1240,7 @@ export class LogSession {
 
   /**
    * The derivation hashes of the steps this replica left unexecuted in `domain`
-   * (`deferUnclaimedMs`): its fold waits before the first of them (`interruptedFolds`, reason
+   * for now: its fold waits before the first of them (`interruptedFolds`, reason
    * `derivation-pending`).
    */
   pendingDerivations(name = ROOT_TOPIC): readonly string[] {
@@ -1302,22 +1298,32 @@ export class LogSession {
     return { topics, done: () => this.#engines.get(domain)?.unfinished(topics) !== true }
   }
 
-  /** Who else is there, for `claims-needed.ts`. Null: nobody is known to be. */
+  /** Who else is there, for `claims-needed.ts`. Null: nobody can know. */
   claimPeers: ClaimPeers | null = null
   #askedAt = Number.NEGATIVE_INFINITY
-  /** Others wait for claims until then. */
-  #askedUntil = Number.NEGATIVE_INFINITY
 
-  /** Somebody waits for what this device ran (`ClaimPeers.ask`). */
-  claimsAsked(): void {
-    this.#askedUntil = this.#now() + ASKED_MS
+  /** What this device ran for entries of the log and could claim. */
+  readonly #owed: OwedClaims
+  /** What it reads of entries older than this is history: nobody signs anything for having read it. */
+  readonly #claimsFromMs: number
+
+  /** The device `by` waits for what others ran (`ClaimPeers.ask`). */
+  claimsAsked(by: PrincipalId, ask: ClaimAsk): void {
+    this.#owed.asked(by, ask)
+    this.#claimsDue()
+  }
+
+  /** Others came or left (`ClaimPeers.online`). */
+  claimPeersChanged(): void {
+    this.#owed.peersChanged()
     this.#claimsDue()
   }
 
   #askForClaims(): void {
-    if (this.claimPeers === null || this.#now() - this.#askedAt < ASKED_MS / 2) return
+    const policy = this.#deriveOptions?.policy
+    if (this.claimPeers === null || policy === undefined || policy.mode === 'execute' || this.#now() - this.#askedAt < ASKED_MS / 2) return
     this.#askedAt = this.#now()
-    this.claimPeers.ask()
+    this.claimPeers.ask(claimAsk(policy.mode !== 'claims-only', policy.threshold, policy.trustedSigners, this.claimPeers.online()))
   }
 
   #computeSpeed: number | null = null
@@ -1333,7 +1339,7 @@ export class LogSession {
   #waitsForAuthor(domain: string, factId: string, cold: boolean): number {
     const entry = this.#entries.known.get(domain)?.get(factId), policy = this.#deriveOptions?.policy
     if (entry === undefined || policy?.mode !== 'trust' || policy.threshold > 1 || !(policy.trustedSigners === '*' || policy.trustedSigners.has(entry.by)) ||
-      this.claimPeers?.online(entry.by) !== true || !this.#claimAllowed({ signerHex: entry.by, factId })) return 0
+      this.claimPeers?.online()?.has(entry.by) !== true || !this.#claimAllowed({ signerHex: entry.by, factId })) return 0
     const wait = waitsForClaim(this.#expectedFuel(domain, commandTopics(entry)), this.#computeSpeed, cold)
     // One of long ago whose claim never came is not waited for again
     return this.#now() - entry.head.at! < wait ? wait : 0
@@ -1368,8 +1374,10 @@ export class LogSession {
     return fuel
   }
 
-  /** Resolve pending steps whose time passed (`deferUnclaimedMs`), and those a lease acts on, on sync and when it passes. */
+  /** Resolve pending steps that waited long enough for a claim, and those a lease acts on, on sync and when the time is over. */
   async #resolveDuePending(): Promise<void> {
+    // Who runs nothing waits on, and whoever could claim it may only have come by now
+    if (this.#deriveOptions?.policy.mode === 'claims-only' && [...this.#derivationTables.values()].some(tables => [...tables].some(t => t.hasPending))) this.#askForClaims()
     for (const [domain, tables] of this.#derivationTables) {
       const due = [...tables].flatMap(t => t.hasPending ? t.pending(true) : [])
       // A long run of this device goes first, and no sync waits for that
@@ -1405,8 +1413,6 @@ export class LogSession {
   /** Writes this device prepares that an abort may stop, by entry id (`simulate`). */
   readonly #abortable = new Map<string, AbortSignal>()
   readonly #overturnedDomains = new Set<string>()
-  /** Executed answers an attesting session has yet to publish claims for (`publishAttestations`). */
-  readonly #pendingAttestations = new Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly factId?: string }>()
   /** Background opt-in SP1 prover queue (`modules.derive.sp1Prover`): deduplicated by drvHash, concurrency 1. */
   readonly #sp1ProverSeen = new Set<string>()
   readonly #sp1ProverQueue: { readonly domain: string; readonly answer: DerivationAnswer }[] = []
@@ -1416,10 +1422,6 @@ export class LogSession {
   #sp1ProverClosed = false
   /** Per domain, how many bytes the runs were worth that this device left unclaimed since its last claim. */
   readonly #worthLeft = new Map<string, number>()
-  /** Own writes whose runs this device claims, once they are folded. */
-  readonly #toClaim = new Set<string>()
-  /** Non-zero while folding an unpublished local branch (cache answers, never queue parent attestations). */
-  #suppressPendingAttestations = 0
   /** Each domain's derivation tables (one per granted binding). */
   readonly #derivationTables = new Map<string, Set<DerivationTable>>()
   /** What claims this session saw contradicted: disputes, equivocations, overturned answers. */
@@ -1793,6 +1795,12 @@ export class LogSession {
     this.#onBindings = options.onBindings
     this.#now = options.now ?? Date.now
     this.#computePool = options.computePool ?? null
+    this.#claimsFromMs = this.#now() - CLAIMS_LATEST_MS
+    this.#owed = new OwedClaims({
+      id: this.identity.id, now: this.#now, online: () => this.claimPeers?.online() ?? null,
+      mayClaim: id => this.#authorityView === null || (isJoined(this.#authorityView.latest().registers, id) && this.#authorityView.canDecideDerivation(id, Number.MAX_SAFE_INTEGER)),
+      claimedBy: run => claimedBy(this.#derivationAccess, run),
+    })
     this.#finalityJets = options.finalityJets
     if (options.residentTopics) this.#residentTopics = new Set(options.residentTopics)
     this.#bytes = options.store ?? null
@@ -1908,13 +1916,13 @@ export class LogSession {
           vkWords: () => claims.vkWords(label, c => this.#claimAllowed(c)),
           compileProofs: () => claims.compileProofs(label),
           claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
-          // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`), or for a while where its author may spare this device the run
+          // Another device's step stays unexecuted for a while where its author may spare this device the run
           ...(derive?.policy.mode !== 'trust' ? {} : { defer: {
             now: this.#now,
             // Not while the user acts on a topic the table answers for: its steps run as they fold
             forMs: (factId: string | undefined, cold: boolean): number =>
               factId === undefined || !this.#othersFact(binding.domain, factId) || this.demand.actsOn(binding.domain, this.#tableTopics(table, binding.domain))
-                ? 0 : Math.max(derive.deferUnclaimedMs ?? 0, this.#waitsForAuthor(binding.domain, factId, cold)),
+                ? 0 : this.#waitsForAuthor(binding.domain, factId, cold),
           } }),
           fetchClaimNodes: (hashes, sealed) => this.#fetchClaimNodes(binding.domain, hashes, sealed),
           fetchMissing: missing => this.#fetchForRun(modules.cas, binding.domain, missing),
@@ -1956,28 +1964,17 @@ export class LogSession {
             // The latest is the last
             this.#latestAnswers.delete(a.request.fn)
             this.#latestAnswers.set(a.request.fn, a)
-            // Queue executions even if a later part interrupts preflight. Publication deduplicates
-            // against the signed entry once authoring completes.
-            if (derive?.attest === 'all' && a.basis === 'executed' && this.#suppressPendingAttestations === 0) {
-              this.#pendingAttestations.set(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a })
-            }
-            if (derive?.sp1Prover !== undefined && !isPrivate && a.basis === 'executed' && a.profile === 'wasi-proc-v3' && this.#suppressPendingAttestations === 0) {
-              this.#enqueueSp1Proof(binding.domain, a)
-            }
           },
           onUse: (a, factId) => {
-            if (factId !== undefined && this.#entries.known.get(binding.domain)?.has(factId) === true) {
-              let steps = this.#factSteps.get(factId)
-              if (steps === undefined) this.#factSteps.set(factId, steps = new Map<string, DerivationTable>())
-              steps.set(a.keys.execKey, table)
-            }
-            if (a.basis === 'executed' && factId !== undefined) {
-              const key = JSON.stringify([binding.domain, a.keys.execKey])
-              // What a simulation runs beside a write is no reason not to claim the write's own
-              if (this.#toClaim.has(factId) || (derive?.attest === 'all' && this.#suppressPendingAttestations === 0)) {
-                this.#pendingAttestations.set(key, { domain: binding.domain, answer: a, factId })
-              }
-            }
+            // What a simulation or a branch runs is for no entry of the log
+            const entry = factId === undefined ? undefined : this.#entries.known.get(binding.domain)?.get(factId)
+            if (factId === undefined || entry === undefined) return
+            let steps = this.#factSteps.get(factId)
+            if (steps === undefined) this.#factSteps.set(factId, steps = new Map<string, DerivationTable>())
+            steps.set(a.keys.execKey, table)
+            if (a.basis !== 'executed') return
+            this.#owed.ran(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a, factId, by: entry.by, forLater: entry.head.at! >= this.#claimsFromMs })
+            if (derive?.sp1Prover !== undefined && !isPrivate && a.profile === 'wasi-proc-v3') this.#enqueueSp1Proof(binding.domain, a)
           },
           onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topics[0]!, drvHash: d.drvHash, outputs: d.outputs }),
           onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topics[0]!, drvHash, signerHex, readsRoot }),
@@ -5891,7 +5888,7 @@ export class LogSession {
    * (`FoldInterruptedError`): a content node the entry's program reads that could not be fetched
    * (`reason: 'missing-content'`, `missing` names it), or a host fault (a crashed sandbox, a failed
    * fetch), or a derivation nobody has claimed yet that this replica leaves unexecuted
-   * (`reason: 'derivation-pending'`, `derivation` names it; `modules.derive.deferUnclaimedMs`), or a
+   * (`reason: 'derivation-pending'`, `derivation` names it), or a
    * private group epoch key this device does not hold yet (`reason: 'key-missing'`, `key` names it
    * when known: show it as waiting for access, not as an error). The
    * entry has no outcome here and nothing after it is folded; the domain shows what came before it.
@@ -6983,7 +6980,7 @@ export class LogSession {
       const first = await this.#syncWithHostOnce(afterBoot === this.#at.lastBoot ? afterBoot : undefined, told)
       for (const domain of this.#ownUndecided.keys()) this.#tellDeadlines(domain)
       this.#lookAtAsks()
-      // Steps left pending past `deferUnclaimedMs` run here now
+      // Steps that waited long enough for a claim run here now
       await this.#resolveDuePending()
       // Those that could not be signed before
       this.#claimsDue()
@@ -7014,33 +7011,20 @@ export class LogSession {
 
   readonly #claimedListeners = new Set<() => void>()
 
-  /** `LogSessionAuthoringAccess.willClaim`. */
-  #willClaim(domain: string, topics: readonly string[], factId: string): void {
-    const attest = this.#deriveOptions?.attest
-    if ((attest === 'own' || attest === 'all') && this.bindings().some(b => b.domain === domain && (bindingDerivations(b)?.length ?? 0) > 0 && b.topics.some(topic => topics.includes(topic)))) this.#toClaim.add(factId)
-  }
-
-  /** What this device ran and has not claimed: how much, since when, and when that last grew. */
-  #owed: { readonly count: number; readonly first: number; readonly last: number } | null = null
-  #claimsSentAt = Number.NEGATIVE_INFINITY
-
-  /**
-   * The one place that decides when claims go out: all that this device owes, in one entry, once somebody waits for them (`claimsAsked`) or it is quiet
-   * (`claims-needed.ts`). A device that claims everything (`derive.attest: 'all'`) does so shortly after each run. No sync sends them earlier. Whoever closes the
-   * session asks for the rest (`publishAttestations`).
-   */
+  /** When claims go out, by itself: `OwedClaims` says when. No sync sends them earlier. */
   #claimsDue(): void {
-    const count = this.#pendingAttestations.size + this.#pendingBuildClaims.size, now = this.#now(), before = this.#owed
-    if (count === 0) this.#owed = null
-    if (this.#closing !== null || count === 0) return
-    const { first, last } = this.#owed = { count, first: before?.first ?? now, last: before?.count === count ? before.last : now }
-    const ms = this.#deriveOptions?.attest === 'all' ? first + CLAIMS_TOGETHER_MS - now : claimsDueAt({ first, last, sent: this.#claimsSentAt, asked: now < this.#askedUntil }) - now
     this.#due.drop('claims')
-    this.#due.in('claims', Math.max(0, ms), () => {
-      this.#owed = null
-      this.#claimsSentAt = this.#now()
-      // Where it fails they are owed on, and the next fold or sync tries again
-      this.publishAttestations().then(claims => { if (claims > 0 && this.#closing === null) for (const tell of this.#claimedListeners) tell() }, () => undefined)
+    if (this.#closing !== null || this.#owed.size === 0) return
+    const at = this.#owed.dueAt(), ms = Math.max(0, at - this.#now())
+    if (at === Number.POSITIVE_INFINITY) return
+    this.#due.in('claims', ms, () => {
+      this.#claim(() => this.#owed.take(Math.max(at, this.#now()))).then(claims => {
+        if (this.#closing !== null) return
+        if (claims > 0) for (const tell of this.#claimedListeners) tell()
+        // Somebody may wait for more, or it is another device's turn first
+        this.#claimsDue()
+        // Where it fails they are owed on, and the next fold or sync tries again
+      }, () => undefined)
     }, { awaited: ms <= CLAIMS_TOGETHER_MS })
   }
 
@@ -7171,17 +7155,21 @@ export class LogSession {
   }
 
   /**
-   * Sign and queue an execution claim for each derivation this device executed while folding and
-   * has not claimed yet (`modules.derive.attest`): one claims-only entry per domain. Returns how
-   * many claims it queued. That happens by itself (`#claimsDue`): ask for it only to have them now.
+   * Claim all that this device ran and nobody claimed: one entry of claims per domain. Returns how many claims it queued. That happens by itself where somebody
+   * needs it (`#claimsDue`), so no app calls this: it is for `close` (`leaving`: only what the others would lack), and for tests that want the claims now.
    */
-  publishAttestations(): Promise<number> {
-    return this.#whileOpen(() => {
-      // One after the other, so that whoever asks finds those too that are being signed
-      const run = this.#claiming.then(() => publishAttestations(this.#derivationAccess))
-      this.#claiming = run.catch(() => 0)
-      return run
+  publishAttestations({ leaving = false }: { readonly leaving?: boolean } = {}): Promise<number> {
+    return this.#whileOpen(() => this.#claim(() => this.#owed.take(this.#now(), leaving ? { leaving } : { all: true })))
+  }
+
+  #claim(take: () => ClaimsTaken): Promise<number> {
+    // One after the other, so that whoever asks finds those too that are being signed
+    const run = this.#claiming.then(async () => {
+      const taken = take()
+      return taken.runs.size + taken.builds.size === 0 ? 0 : (await import('./derivation-claims.js')).claimTaken(this.#derivationAccess, this.#owed, taken)
     })
+    this.#claiming = run.catch(() => 0)
+    return run
   }
 
   #claiming: Promise<number> = Promise.resolve(0)
@@ -9407,11 +9395,6 @@ export class LogSession {
           if (stored === null) { taken = true; return [] }
           ;({ forgotten, seqs } = stored)
         }
-        // What was claimed beside it went with it
-        for (const [i, m] of moves.entries()) {
-          if (m.serving.length > 0 || this.#toClaim.has(m.from.id)) this.#toClaim.add(items[i]!.factId)
-          else this.#willClaim(domain, commandTopics(m.from), items[i]!.factId)
-        }
         for (const m of moves) this.#noteMoved(domain, m.from, m.code, m.reason)
         for (const id of forgotten) this.#forgetOwn(domain, id)
         for (const [i, item] of items.entries()) {
@@ -9617,7 +9600,6 @@ export class LogSession {
       // An earlier one of another guest may still take its place within the limits
       if (decision === 'accepted' && this.factStatus(domain, id) !== 'final' && (guest ??= this.guestAllowance(domain) !== null)) continue
       ids.delete(id)
-      this.#toClaim.delete(id)
       if (decision === 'accepted') this.#easeMargin(domain)
       if (decision === 'refused' && this.revisedWrite(id) === undefined) {
         perfCount(`session.ownWrite.refused:${this.refusalOf(id)?.code ?? 'refused'}`)
@@ -14067,8 +14049,6 @@ export class LogSession {
       logId: this.logId,
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       abortable: this.#abortable,
-      get suppressPendingAttestations() { return session.#suppressPendingAttestations },
-      set suppressPendingAttestations(value) { session.#suppressPendingAttestations = value },
       fold: (...args) => this.#fold(...args),
       foldRows: (...args) => this.#foldRows(...args),
       makeAuthorityOracle: (...args) => this.#makeAuthorityOracle(...args),
@@ -14120,13 +14100,10 @@ export class LogSession {
       engines: this.#engines,
       syncBindings: (...args) => this.#syncBindings(...args),
       claimed: this.#claimed,
-      claimAnySize: this.#deriveOptions?.claimAnySize === true,
       worthLeft: this.#worthLeft,
       abortable: this.#abortable,
       fold: (...args) => this.#fold(...args),
       makeAuthorityOracle: (...args) => this.#makeAuthorityOracle(...args),
-      pendingAttestations: this.#pendingAttestations,
-      pendingBuildClaims: this.#pendingBuildClaims,
       domainSpecs: this.#domainSpecs,
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),
       logId: this.logId,
@@ -14518,7 +14495,6 @@ export class LogSession {
       writing: (domain, at) => this.#startWriting(domain, at, this.#now() + CLOCK_NOISE_MS),
       ownWrite: (domain, factId, origin) => this.#noteOwnWrite(domain, factId, origin),
       learnKey: publicKey => { this.keys.add(publicKey) },
-      canIAttest: (...args) => this.#canIAttest(...args),
       claimed: this.#claimed,
       claimFacts: this.#claimFacts,
       ranAlready: (domain, entry) => ranAlready(this.#derivationAccess, domain, entry),
@@ -14530,7 +14506,6 @@ export class LogSession {
       actOnPending: (domain, until) => this.#actOnPending(domain, until),
       pendingSteps: this.#pendingSteps,
       interruptedFolds: this.#interrupted,
-      willClaim: (...args) => { this.#willClaim(...args) },
       engines: this.#engines,
       syncBindings: (...args) => this.#syncBindings(...args),
       fold: (...args) => this.#fold(...args),

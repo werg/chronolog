@@ -1,4 +1,4 @@
-import { opensWrites, type GuestEntry } from './datalog-authority.js'
+import { opensWrites } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
@@ -79,7 +79,6 @@ export interface LogSessionAuthoringAccess {
    * explicitly dated at a time asked for: that one stays refused).
    */
   ownWrite(domain: string, factId: string, origin: number | null): void
-  canIAttest(entry: GuestEntry): boolean
   /** Whether what the programs of `entry` come to is known already, so nothing has to run for it. */
   ranAlready(domain: string, entry: LogEntry): Promise<boolean>
   readonly entries: EntryLogs
@@ -88,8 +87,6 @@ export interface LogSessionAuthoringAccess {
   /** The steps each stopped fold waits for. */
   readonly pendingSteps: ReadonlyMap<string, readonly PendingStep[]>
   readonly interruptedFolds: ReadonlyMap<string, FoldInterruption>
-  /** This device wrote `factId`, with commands to `topics`: it claims what their programs run, if it claims anything (`modules.derive.attest`). */
-  willClaim(domain: string, topics: readonly string[], factId: string): void
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
   fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
@@ -476,13 +473,11 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   // late for good. The two are apart only as far as its topics allow
   const behindMs = session.engines.get(domain)?.clockBehindMs(topics) ?? 0
   let at = draft.at, clock = ran != null && at - ran <= behindMs ? ran : at
-  // Its claims go to what it said when it was asked for: the caller may change its objects meanwhile
+  // It says what it said when it was asked for: the caller may change its objects meanwhile
   const said = draftOf(entry)
   const make = () => {
     ;({ open, entry } = openOwn(session, domain, { ...said, at, clock: clock < at && at - clock <= behindMs ? clock : null }, undefined, author))
   }
-  // What it computes counts in this log alone, also where other logs may take the write over
-  const claims = options.signer === undefined && topics.length > 0 && session.canIAttest({ ...entry, family: null })
   /** It goes out now, unless something has to run once more. */
   const date = (): boolean => {
     if (writing.keep()) return false
@@ -521,7 +516,6 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     session.storing.add(factId)
     session.entries.hold(domain, row, entry)
     if (entry.signers.length > 0) session.keepKeys(entry.signers)
-    if (claims) session.willClaim(domain, topics, factId)
     // At its authored place, as every replica folds it: joined to the fold going on, or onto it
     return session.appendLive(domain, entry)
   })

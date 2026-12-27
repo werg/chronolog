@@ -18,40 +18,6 @@ function countingHost(service: LogService): { readonly host: LogService; readonl
 }
 
 describe('open fast-path optimizations', () => {
-  it('deferInitialSync skips eager background boot/standing RPCs until explicit sync()', async () => {
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity()
-    const newcomer = createLogIdentity()
-    const group = 'a'.repeat(64)
-    const genesis = await createLog(service, {
-      creator: owner,
-      creatorAccountId: 'acct:owner',
-      settings: { '/': { readers: { group } } },
-      initialGroups: [groupEpoch(group, generateEpochKey())],
-    })
-
-    const { host, counts } = countingHost(service)
-    const app = await LogApplicationSession.open({
-      genesis,
-      identity: newcomer,
-      host,
-      store: new MemoryBytesStore(),
-      syncIntervalMs: 0,
-      deferInitialSync: true,
-    })
-    try {
-      await new Promise(resolve => setTimeout(resolve, 40))
-      expect(counts.boot ?? 0).toBe(0)
-      expect(counts.standing ?? 0).toBe(0)
-      expect(counts.pullAfter ?? 0).toBe(0)
-
-      await app.sync()
-      expect((counts.boot ?? 0) + (counts.standing ?? 0)).toBeGreaterThan(0)
-    } finally {
-      await app.close()
-    }
-  })
-
   it('enrollKeyring skips redundant pre-delivery listLockboxes for freshly created keyrings and still delivers keys', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

@@ -27,7 +27,7 @@ async function log() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false }), notary = notaryPolicy(host.info().voterId, { quietMs: 100, intervalMs: 0 })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notary, settings: { '/': { readers: 'public' } } })
   const device = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore(), online = true) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host, store, now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 }, deferInitialSync: true })
+    const app = await LogApplicationSession.open({ genesis, identity, host, store, now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
     open.push(app)
     app.setOnline(online)
     if (online) await app.sync()

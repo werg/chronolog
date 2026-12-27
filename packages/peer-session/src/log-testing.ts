@@ -25,14 +25,6 @@ export { approvedBy, testApprovalWindow, testPasskey, type TestApprovalWindow } 
 /** Make a standard program of any release (0 is older than all that shipped), to test what a device does with a bound one. */
 export { releaseStandardProgram } from '@chronolog/materializer/std-modules'
 
-/** Deterministically sync, deliver pending sibling outbox rows, and optionally GC-ack them in tests. */
-export async function drainOutbox(
-  app: { drainOutbox(options?: { readonly ack?: boolean; readonly timeoutMs?: number }): Promise<{ readonly delivered: number; readonly acked: number }> },
-  options?: { readonly ack?: boolean; readonly timeoutMs?: number },
-): Promise<{ readonly delivered: number; readonly acked: number }> {
-  return app.drainOutbox(options)
-}
-
 /** The name of a group's epoch by its number, from 1, as a session or a service knows the log now. Where there is none, it is a name that no epoch has. */
 export function epochNo(of: Pick<LogSession, 'authority'> | Pick<AuthorityRegisters, 'groups'>, group: string, number: number): string {
   const { groups } = 'groups' in of ? of : of.authority!.latest().registers

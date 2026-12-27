@@ -64,7 +64,7 @@ for (const size of asked.length > 0 ? asked : [10, 1_000, 10_000]) {
   // A device, and the service
   let from = performance.now(), requests = 0
   const host = new Proxy(service, { get: (of, name) => { const is: unknown = Reflect.get(of, name, of); return typeof is === 'function' ? (...given: unknown[]) => { requests++; return (is as (...a: unknown[]) => unknown).apply(of, given) } : is } })
-  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 }, deferInitialSync: true })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0, checkpoints: { publishEvery: 0 } })
   out['device: open'] = (performance.now() - from).toFixed(0)
   from = performance.now()
   await app.sync()

@@ -13,6 +13,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   A pack isn't compressed a second time any more: that took as long as sending it, for 0.3 % of its size.
 - **A new device answers by what the log says, or not yet.** While it was still taking up a checkpoint, a `query` failed with `SESSION_TOPIC_NOT_QUERYABLE`, and after a write of its own it answered as if nobody else had written; so did `simulate`, branches and `materialized()`.
   They wait for the checkpoint now. Sending and `sync()` don't, and views show what is there; `readView({ topics })` waits for the domains of these topics.
+- **Breaking: a session's options no longer say how and when something goes out.** Gone from `LogApplicationSession.open`: `derive.attest`, `derive.deferUnclaimedMs`, `derive.claimAnySize`, `outboxCourier` (each session delivers), `deferInitialSync`, and of `peers`
+  `maxNeighbours`, `maxGroupNeighbours`, `maxLinks` and `dialConcurrency`. Gone from the session: `deliverOutbox`, `ackOutbox` and `drainOutbox` (also in `/testing`).
+- **Every device claims by one rule** ([who claims, and when](docs/DERIVATIONS.md#where-derivations-appear)). Where somebody waits, the author claims at once, else the next of those who are there. While others are online and nobody waits, nobody claims, so an operation costs one signed entry.
+  The last one there claims the rest in one entry, for others' runs as for its own. A device that takes claims only says so when it asks, and gets them at any size. A build of a program is claimed up to 4 MiB, 32 MiB before, and only along with runs.
 
 ### On-log modules
 

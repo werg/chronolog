@@ -61,6 +61,14 @@ export const BUDGET = {
     receivePublicViaPeerOnly: { signs: 2.25, verifiesDeployed: 3.81, verifyRequests: 4.75, requests: 7.25, serviceStoreReads: 6, signedBytes: 100, wireSent: 16500, wireReceived: 1000, dataLaneBytes: 4861, noticeTags: 3 },
   } as Record<string, Record<string, number>>,
   /**
+   * Ten keystrokes into a program with the quiet after them, in all (`op-costs.check.ts`; 2026-12-27): `computed` while somebody else is online who runs them too, `alone` with nobody there. Counts are exact, bytes are 48,430 and
+   * 88,894 with a fifth on top. Where each run was claimed on its own there were 20 entries.
+   */
+  keystrokes: {
+    computed: { entries: 10, claims: 0, entriesSigned: 10, handedIn: 10, bytesHandedIn: 58_000 },
+    alone: { entries: 11, claims: 1, entriesSigned: 11, handedIn: 11, bytesHandedIn: 107_000 },
+  },
+  /**
    * A device the service does not answer joining from a linked peer's checkpoint
    * (`cold-join.check.ts`): per tail fact, and the claims checked. Set 2026-12-14 from the design
    * (a tail fact folds provisionally, then final: 2; checked once: 1) with the usual headroom;
