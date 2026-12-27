@@ -16,5 +16,5 @@ fn main() {
         let need = |n: usize| (20..=30).find(|c| of_class(Kind::Known, *c, 1)[i].is_none_or(|log| n <= 1 << log));
         println!("{:<16} {:>8} {:>8} {:>10} {:?} {:?}", a.0, a.1, b.1, table[i].map_or(0, |l| 1usize << l), need(a.1), need(b.1));
     }
-    for r in &rows { let r: Vec<usize> = r.iter().map(|r| r.1).collect(); println!("{:?}", class_for(Kind::Known, &r, 1 << 24).unwrap()); }
+    for r in &rows { let r: Vec<usize> = r.iter().map(|r| r.1).collect(); println!("{:?}", class_for(Kind::Known, &r, 0, 1 << 24).unwrap()); }
 }

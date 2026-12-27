@@ -845,18 +845,102 @@ fn pages() -> Chip {
     c
 }
 
-/// Every line of the program, with how often it was read. Inputs: on, line, class, fields, three constants, reads.
+/// What a line's tuple has in place of how often it was read when it leaves for [`lines`]. No run reads a line so often.
+const TAKEN: u64 = 1 << 63;
+
+/// Every line that a run reads, with how often it was read. Inputs: on, line, class, fields, three constants, reads.
+///
+/// Whoever gives the program puts each of its lines on the bus once, unread, and takes it off again as it is, or [`TAKEN`] where it is read. This table gives back what was taken. It could give a line that
+/// there isn't, but only as a taken one: it would have to be taken off as a taken one again, and here nothing is, while those who give the program take only its own lines. This rests on the bus being a
+/// product, which counts how many of a tuple there are.
 fn lines() -> Chip {
     let mut c = Chip::new("lines");
     let [on, line, class, fields, k0, k1, k2, reads] = std::array::from_fn(|_| c.input());
     c.assert_zero(&on.shr(1));
-    c.flush(
-        false,
-        tag::ROM,
-        &on,
-        vec![line, class, fields, k0, k1, k2, reads],
-    );
+    c.assert_zero(&reads.shr(63));
+    for (push, reads) in [(true, on.shl(63)), (false, reads)] {
+        let mut words = [&line, &class, &fields, &k0, &k1, &k2].map(Lin::clone).to_vec();
+        words.push(reads);
+        c.flush(push, tag::ROM, &on, words);
+    }
     c
+}
+
+/// The lines of a program that all know, `per_row` in each row and all of them pinned. The input has a bit for each line of the row: whether the run reads it.
+fn known_lines(per_row: usize) -> Chip {
+    assert!((1..=64).contains(&per_row));
+    let mut c = Chip::new("known lines");
+    let read = c.input();
+    let on = Lin::constant(1);
+    for i in 0..per_row {
+        let line: [Lin; 6] = std::array::from_fn(|_| c.pinned());
+        for (push, reads) in [(true, Lin::default()), (false, read.shr(i).shl(63))] {
+            let words = line.iter().cloned().chain([reads]).collect();
+            c.flush(push, tag::ROM, &on, words);
+        }
+    }
+    c.finish()
+}
+
+/// How many of them a row has at most, unless there are too few.
+const PER_ROW: usize = 64;
+
+/// The table of a program's known lines: the chip, how many rows it has as a power of two, and what is pinned.
+pub struct KnownLines {
+    pub chip: Chip,
+    pub log_rows: usize,
+    pub pins: Vec<u64>,
+    /// The first line and how many there are, of each module.
+    units: Vec<(u32, usize)>,
+    per_row: usize,
+}
+impl KnownLines {
+    /// What is pinned, as a power of two of words. The tables beside it have to take as much.
+    pub fn log_words(&self) -> usize {
+        (6 * self.per_row).next_power_of_two().ilog2() as usize + self.log_rows
+    }
+
+    pub fn new(program: &Program) -> Self {
+        let mut words: Vec<u64> = vec![];
+        let mut units = vec![];
+        for unit in program.known() {
+            units.push((unit.first_line, unit.lines.len()));
+            for (line, i) in (unit.first_line..).zip(&unit.lines) {
+                words.extend(&i.tuple(line, 0)[..6]);
+            }
+        }
+        let n = words.len() / 6;
+        let log_rows = (n.div_ceil(PER_ROW).next_power_of_two().ilog2() as usize).max(LEAST);
+        let per_row = n.div_ceil(1 << log_rows);
+        // What is left over has the last line again: another copy of one is one of the program's as well
+        let last = words[words.len() - 6..].to_vec();
+        let pins = words.into_iter().chain(last.into_iter().cycle());
+        Self {
+            chip: known_lines(per_row),
+            log_rows,
+            pins: pins.take(6 * per_row << log_rows).collect(),
+            units,
+            per_row,
+        }
+    }
+
+    /// Its columns in the first of a run's shards, and in the others, where no line is read.
+    pub fn columns(&self, run: &Run, shard: usize) -> Columns {
+        let mut read = vec![0; 1 << self.log_rows];
+        let lines = &run.rows[LINES];
+        for row in lines.chunks(8).filter(|row| shard == 0 && row[0] == 1) {
+            let mut before = 0;
+            for (first, n) in &self.units {
+                let at = (row[1] as usize).wrapping_sub(*first as usize);
+                if at < *n {
+                    let at = before + at;
+                    read[at / self.per_row] |= 1 << (at % self.per_row);
+                }
+                before += n;
+            }
+        }
+        self.chip.fill_pinned(&self.pins, &read, self.log_rows)
+    }
 }
 
 /// A constant that only a row has that says something: one that says nothing has to be zero on the bus.
@@ -866,7 +950,7 @@ fn when(on: &Lin, k: u64) -> Lin {
 }
 
 /// A line of a program that stays hidden: puts on the bus what the verifier does for one that it knows, and the words that it consists of in the program's file, which is read and hashed in the same run.
-/// Inputs: on, which one, and its words.
+/// Inputs: on, which one, its words, and whether the run reads it.
 ///
 /// It is the only place where these words can come from, and each is read as often as there is a cell for it: once. So there is one row for a line of the file. That there are no other lines follows from how
 /// many the file has: the rows form a chain, and the file's header says where that ends.
@@ -874,6 +958,7 @@ fn hidden_lines() -> Chip {
     let mut c = Chip::new("hidden lines");
     let [on, n] = std::array::from_fn(|_| c.input());
     let words: [Lin; LINE] = std::array::from_fn(|_| c.input());
+    let read = c.input();
     c.assert_zero(&on.shr(1));
     let five = c.add(&n.shl(2), &n);
     let first = Space::Lines.first_cell() + HEADER as u64;
@@ -886,12 +971,11 @@ fn hidden_lines() -> Chip {
     let next = c.add(&n, &on);
     c.flush(false, tag::FILE, &on, vec![n]);
     c.flush(true, tag::FILE, &on, vec![next]);
-    c.flush(
-        true,
-        tag::ROM,
-        &on,
-        vec![line, class, fields, k0, k1, k2, Lin::default()],
-    );
+    for (push, reads) in [(true, Lin::default()), (false, read.shl(63))] {
+        let words = [&line, &class, &fields, &k0, &k1, &k2].map(Lin::clone);
+        let words = words.into_iter().chain([reads]).collect();
+        c.flush(push, tag::ROM, &on, words);
+    }
     c
 }
 
@@ -981,7 +1065,7 @@ pub const BLIND: usize = N_CHIPS - 11;
 const GROWN_CELLS: usize = N_CHIPS - 10;
 const PAGES: usize = N_CHIPS - 9;
 const CELLS: usize = N_CHIPS - 8;
-const LINES: usize = N_CHIPS - 7;
+pub const LINES: usize = N_CHIPS - 7;
 const BROUGHT: usize = N_CHIPS - 6;
 const LOAD_OVER: usize = N_CHIPS - 5;
 const STORE_OVER: usize = N_CHIPS - 4;
@@ -1157,10 +1241,6 @@ impl Runs for Program {
         if let (true, Some(guest)) = (self.hidden, &self.guest) {
             image.extend(file_cells(guest));
             let lines: Vec<u64> = guest.file()[0].iter().flat_map(|b| b.0).collect();
-            for (n, words) in (0..guest.lines.len()).zip(lines[HEADER..].chunks(LINE)) {
-                rows[HIDDEN_LINES].extend([1, n as u64]);
-                rows[HIDDEN_LINES].extend(words);
-            }
             for (n, (at, v)) in guest.cells().enumerate() {
                 rows[HIDDEN_CELLS].extend([1, n as u64, at, v]);
             }
@@ -1582,10 +1662,22 @@ impl Runs for Program {
             (pc, frame, now) = (next, next_frame, later);
         }
 
-        for (unit, reads) in units.iter().zip(&reads) {
+        for (k, (unit, reads)) in units.iter().zip(&reads).enumerate() {
+            let hidden = self.hidden && k == 1;
             for (line, (i, reads)) in (unit.first_line..).zip(unit.lines.iter().zip(reads)) {
-                rows[LINES].push(1);
-                rows[LINES].extend(i.tuple(line, *reads));
+                // Where the verifier gives the lines it takes all of them
+                if *reads > 0 || !(self.pinned || hidden) {
+                    rows[LINES].push(1);
+                    rows[LINES].extend(i.tuple(line, *reads));
+                }
+            }
+            if let (true, Some(guest)) = (hidden, &self.guest) {
+                let lines: Vec<u64> = guest.file()[0].iter().flat_map(|b| b.0).collect();
+                for ((n, words), reads) in (0..).zip(lines[HEADER..].chunks(LINE)).zip(reads) {
+                    rows[HIDDEN_LINES].extend([1, n]);
+                    rows[HIDDEN_LINES].extend(words);
+                    rows[HIDDEN_LINES].push((*reads > 0) as u64);
+                }
             }
         }
         let all = m.all();
@@ -1650,10 +1742,7 @@ impl Runs for Program {
 
     fn boundary(&self, shown: &Shown) -> Boundary {
         let mut b = Boundary::default();
-        let known: Vec<&Unit> = [&self.first]
-            .into_iter()
-            .chain(self.guest.as_ref().filter(|_| !self.hidden))
-            .collect();
+        let known: Vec<&Unit> = self.known().collect();
         let closed = self.hidden || self.guest.is_some();
         let (line, frame) = if let Some(line) = self.first.system {
             (line, self.first.first_frame())
@@ -1664,9 +1753,10 @@ impl Runs for Program {
         };
         b.push.push((tag::STATE, vec![line as u64, frame, TICK]));
         b.pull.push((tag::END, vec![]));
-        for unit in &known {
+        for unit in known.iter().filter(|_| !self.pinned) {
             for (line, i) in (unit.first_line..).zip(&unit.lines) {
                 b.push.push((tag::ROM, i.tuple(line, 0)));
+                b.pull.push((tag::ROM, i.tuple(line, TAKEN)));
             }
         }
         for s in self.spaces() {

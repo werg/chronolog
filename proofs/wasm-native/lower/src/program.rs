@@ -497,6 +497,15 @@ pub struct Program {
     pub hidden: bool,
     /// What the verifier tells whoever closes the run: cells of [`Space::Facts`].
     pub facts: Vec<(u64, u64)>,
+    /// Whether its known lines come from a pinned table and not from the verifier itself.
+    pub pinned: bool,
+}
+impl Program {
+    /// What a verifier has of it.
+    pub fn known(&self) -> impl Iterator<Item = &Unit> {
+        let guest = self.guest.as_ref().filter(|_| !self.hidden);
+        [&self.first].into_iter().chain(guest)
+    }
 }
 
 /// What a proof shows of a run.

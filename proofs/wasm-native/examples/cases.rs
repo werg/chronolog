@@ -67,6 +67,13 @@ fn one(
     }
     if !prove {
         if std::env::var_os("LEFT").is_some() {
+            let program = chronolog_wasm_native::machine::Program {
+                pinned: false,
+                ..program.clone()
+            };
+            let of = read()?.0;
+            let (run, _) =
+                stated::run_process(&program, &module, of, 1 << 28).map_err(|e| e.to_string())?;
             // What on the bus finds nothing that takes it. Slow
             let shards = run.split(1, &mut rand::rng());
             let used = chips().into_iter().zip(&shards.sizes);
