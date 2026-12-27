@@ -4,5 +4,5 @@ export const WASM_NATIVE_CHECKER_SHA256 = 'e702d579da09a80f38ea7cc0ff48281eb7eca
 export const WASM_NATIVE_CHECKER_METERED_SHA256 = 'ffd0926e80f89ee5279b3d18bde0ee896966648eb7b5ce5f8402302e5cab6828'
 /** assets/wasi-process-zk.wasm: the command that the OS installs as /pkg/zk. */
 export const WASI_PROCESS_ZK_COMMAND_SHA256 = 'f8aad3a3b181ca4c136c2aa5d10390269f36f2dcb532cfd2228c959086be4c0b'
-/** What the checker was built from (tools/lib/receipt-verifier-inputs.ts). */
-export const WASM_NATIVE_CHECKER_SOURCES_SHA256 = '791acba8b9667f31f007d49ed2ddef10d3c35099d24b290b398ba5cadf6fd2f3'
+/** What the checker was built from (tools/lib/wasm-native-checker-inputs.ts). */
+export const WASM_NATIVE_CHECKER_SOURCES_SHA256 = '721cbbce3a34b4c5fefa39448b51eb447f24a5d95e8f0ba2fec4f613fe7af5f7'

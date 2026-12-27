@@ -179,4 +179,4 @@ export { giveContent, PortBytesStore } from '@chronolog/records'
 // A node's stored and transferred body: its canonical bytes, or a compressed frame of them. Hosts
 // that keep content at rest as frames (a shared image store) write and check them with these.
 export { encodeCasBody, decodeCasBody, isCompressedCasBody, compressedCasBodyPlainLength, CAS_COMPRESSION_MIN_BYTES } from '@chronolog/records'
-export { RECEIPT_VERIFIER_SHA256, RECEIPT_VERIFIER_METERED_SHA256 } from '@chronolog/materializer'
+export { WASM_NATIVE_CHECKER_SHA256, WASM_NATIVE_CHECKER_METERED_SHA256 } from '@chronolog/materializer'

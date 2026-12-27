@@ -30,14 +30,7 @@ export type { WasmContinuationCompileOptions } from './wasm-continuation-compile
 import { wasmCheckpointParts } from './wasm-checkpoint-parts.js'
 export { wasmCheckpointParts }
 import { continuationProgramRest, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
-import {
-  adoptWasiProcessBatchProof, adoptWasiProcessProof, isWasiProcessBatchProof, wasiProcessContent, wasiProcessProofPrograms,
-  WASI_PROCESS_BATCH_PROOF_FORMAT, WASI_PROCESS_CHAIN_PROOF_FORMAT, WASI_PROCESS_PROOF_FORMAT,
-  WASI_SP1_COMPILE_PROOF_FORMAT, WASI_SP1_VK_FORMAT, wasiSp1VkWord, type WasiSp1VkWord,
-  type WasiProcessBatchProof, type WasiProcessBatchStatement, type WasiProcessChainProof,
-  type WasiProcessProof, type WasiProcessProofOptions, type WasiProcessProofOrBatch,
-  type WasiSp1CompileProof,
-} from './wasi-process-proof.js'
+import { adoptWasiProcessProof, wasiProcessContent, wasiProcessProofPrograms, WASI_PROCESS_PROOF_FORMAT, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 function isWasiQuantum(inputs: JsonValue): boolean {
@@ -239,13 +232,9 @@ export interface DerivationTableOptions {
    * blobs are in `cas`). A proof that binds to the request and whose read set is valid in its
    * context is taken instead of running it, under every policy: no signer is trusted.
    */
-  readonly proofs?: (drvHash: string) => readonly WasiProcessProofOrBatch[]
-  /** What members said of SP1 builds in this log (`DerivationClaimIndex.vkWords`), beside `processProofs.vkWords`. */
-  readonly vkWords?: () => readonly WasiSp1VkWord[]
-  /** Live on-log `chronolog-wasi-sp1-compile-proof/v1` certificates indexed by `DerivationClaimIndex` (merged with `processProofs.compileProofs`). */
-  readonly compileProofs?: () => readonly WasiSp1CompileProof[]
-  /** Which jet images, words on SP1 builds and compile proofs this replica trusts when it adopts `proofs`. */
-  readonly processProofs?: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkWords' | 'trustedVkSigners' | 'vkThreshold' | 'compileProofs' | 'trustedVkBindings' | 'moduleRoots'>
+  readonly proofs?: (drvHash: string) => readonly WasiProcessProof[]
+  /** Which hidden programs, and which roots of modules, this replica trusts when it adopts `proofs`. */
+  readonly processProofs?: Pick<WasiProcessProofOptions, 'hiddenPrograms' | 'moduleRoots'>
   /** A proof that did not bind or verify (diagnostics; the derivation resolves another way). */
   readonly onProofRejected?: (drvHash: string, error: unknown) => void
   /**
@@ -914,9 +903,9 @@ export class DerivationTable implements DeriveHost {
     return facts
   }
 
-  readonly #verifiedBatches = new Map<string, WasiProcessBatchStatement>()
+  readonly #verifiedBatches = new Set<string>()
 
-  /** The first proof (single or recursive batch) of this run that binds to the request and reads validly in its context. */
+  /** The first proof of this run that binds to the request and reads validly in its context. */
   async #fromProofs(d: WasiProcV3Descriptor, request: DeriveRequest, keys: DeriveKeys, view?: DeriveView, run?: DeriveScheduling): Promise<DerivationAnswer | null> {
     if (isWasiQuantum(request.inputs)) return null
     const partition = this.partition
@@ -925,15 +914,8 @@ export class DerivationTable implements DeriveHost {
     if (proofs.length === 0) return null
     await this.#fetchImage(d)
 
-    const policy = this.#options.policy
-    const pp = this.#options.processProofs
-    const dynamicCompileProofs = this.#options.compileProofs?.() ?? []
-    const mergedCompileProofs = pp?.compileProofs !== undefined
-      ? (dynamicCompileProofs.length > 0 ? [...pp.compileProofs, ...dynamicCompileProofs] : pp.compileProofs)
-      : (dynamicCompileProofs.length > 0 ? dynamicCompileProofs : undefined)
-
-    // Prefetch all public blob DAGs and executable packages referenced by candidate proof(s)
-    // and compile proof(s) before adoption so cold replicas adopt proofs on the first try without CAS_MISSING_NODE.
+    // Prefetch all public blob DAGs and executable packages referenced by candidate proofs
+    // before adoption so cold replicas adopt proofs on the first try without CAS_MISSING_NODE.
     const cas = this.#options.cas
     const blobRoots = new Set<string>()
     const execRoots = new Set<string>()
@@ -947,20 +929,9 @@ export class DerivationTable implements DeriveHost {
       addRef((request.inputs as Record<string, JsonValue>).stdinRef)
     }
     for (const proof of proofs) {
-      if (isWasiProcessBatchProof(proof)) {
-        addRef(proof.receiptRef)
-        addRef(proof.batchJournalRef)
-        for (const e of proof.entries) addRef(e.runRef)
-      } else {
-        addRef(proof.proof.receiptRef)
-        addRef(proof.runRef)
-      }
-    }
-    if (mergedCompileProofs !== undefined) {
-      for (const cp of mergedCompileProofs) {
-        addRef(cp.receiptRef)
-        addRef(cp.journalRef)
-      }
+      addRef(proof.proof.receiptRef)
+      addRef(proof.proof.batchRef)
+      addRef(proof.runRef)
     }
     for (const h of execRoots) blobRoots.add(h)
     if (blobRoots.size > 0 && this.#options.prefetchRun !== undefined) {
@@ -972,7 +943,7 @@ export class DerivationTable implements DeriveHost {
     }
     // The programs that a run started stand in the run itself, which is here only now
     const started = new Set<string>()
-    const runs = new Set(proofs.flatMap(proof => isWasiProcessBatchProof(proof) ? proof.entries.map(e => e.runRef) : [proof.runRef]))
+    const runs = new Set(proofs.map(proof => proof.runRef))
     for (const ref of [...runs].slice(0, MAX_PROOFS_AHEAD)) {
       if (started.size >= MAX_PROOFS_AHEAD) break
       for (const program of await wasiProcessProofPrograms(cas, ref).catch(() => [])) addRef(program, started)
@@ -989,21 +960,10 @@ export class DerivationTable implements DeriveHost {
       if (node !== null && node.links.length > 0) await cas.get(node.links[0]!, readPart)
     }
 
-    const vkWords = [...pp?.vkWords ?? [], ...this.#options.vkWords?.() ?? []]
-    const adoptOptions: WasiProcessProofOptions = {
-      ...pp,
-      ...(vkWords.length > 0 ? { vkWords } : {}),
-      ...(mergedCompileProofs !== undefined ? { compileProofs: mergedCompileProofs } : {}),
-      ...(vkWords.length > 0 && pp?.trustedVkSigners === undefined && policy.mode !== 'execute'
-        ? { trustedVkSigners: policy.trustedSigners, vkThreshold: pp?.vkThreshold ?? policy.threshold }
-        : {}),
-    }
     for (const proof of proofs) {
       let adopted: Awaited<ReturnType<typeof adoptWasiProcessProof>>
       try {
-        adopted = isWasiProcessBatchProof(proof)
-          ? await adoptWasiProcessBatchProof(cas, readPart, d, request.inputs, proof, { ...adoptOptions, verifiedBatches: this.#verifiedBatches })
-          : await adoptWasiProcessProof(cas, readPart, d, request.inputs, proof, adoptOptions)
+        adopted = await adoptWasiProcessProof(cas, readPart, d, request.inputs, proof, { ...this.#options.processProofs, verifiedBatches: this.#verifiedBatches })
       } catch (error) {
         this.#options.onProofRejected?.(keys.drvHash, error)
         continue
@@ -1043,12 +1003,11 @@ export class DerivationTable implements DeriveHost {
       }
       const store = (v: JsonValue, reads = false) => cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
       const reads = storedWasiProcV3Reads(adopted.reads as unknown as JsonValue, request.context)
-      const proofRef = isWasiProcessBatchProof(proof) ? proof.receiptRef : proof.proof.receiptRef
       return {
         profile: d.profile, request, keys, output: adopted.output,
         outputRoot: `cas:sha256-${await store(adopted.output)}`,
         readsRoot: `cas:sha256-${await store(reads, true)}`,
-        basis: 'proven', claimers: [], reads, proofRef,
+        basis: 'proven', claimers: [], reads, proofRef: proof.proof.receiptRef,
         ...(doesQueryLog(d) ? { view } : {}),
       }
     }
@@ -1931,10 +1890,7 @@ function scheduled(run: DeriveScheduling | undefined, fallback?: ComputePriority
 /** The execution claims seen in a log, by derivation: feed it every fact before the fold reaches it. */
 export class DerivationClaimIndex {
   readonly #byDrv = new Map<string, DerivationClaim[]>()
-  readonly #proofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessProofOrBatch }[]>()
-  readonly #vkWords: { readonly label: string; readonly entryId: string; readonly word: WasiSp1VkWord }[] = []
-  readonly #compileProofs: { readonly label: string; readonly proof: WasiSp1CompileProof }[] = []
-  readonly #chainProofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessChainProof }[]>()
+  readonly #proofsByDrv = new Map<string, { readonly label: string; readonly proof: WasiProcessProof }[]>()
   readonly #seen = new Set<string>()
 
   /** `label`: who may read the entry's domain. */
@@ -1947,83 +1903,21 @@ export class DerivationClaimIndex {
         readonly hotPages?: unknown
         readonly sealed?: unknown
         readonly proof?: unknown
-        readonly batchProof?: unknown
-        readonly drvHashes?: unknown
-        readonly processProof?: unknown
-        readonly compileProof?: unknown
-        readonly chainProof?: unknown
       } | null
 
-      // A word on an SP1 build
-      if (c.kind === 'build' && c.runtime === WASI_SP1_VK_FORMAT) {
-        const key = `vk:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`, word = wasiSp1VkWord(c)
-        if (word !== null && !this.#seen.has(key)) {
-          this.#seen.add(key)
-          this.#vkWords.push({ label, entryId: c.entryId, word })
-        }
-        continue
-      }
-
-      // On-log proof-carrying Mode B compile proof (`chronolog-wasi-sp1-compile-proof/v1`) note.
-      if (c.kind === 'build' && c.runtime === WASI_SP1_COMPILE_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
-        ctx.compileProof !== null && typeof ctx.compileProof === 'object') {
-        const key = `compile:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
-        if (!this.#seen.has(key)) {
-          this.#seen.add(key)
-          this.#compileProofs.push({ label, proof: ctx.compileProof as WasiSp1CompileProof })
-        }
-        continue
-      }
-
-      // On-log single process proof (`chronolog-wasi-process-proof/v2`) note.
       if (c.kind === 'execution' && c.runtime === WASI_PROCESS_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
         ctx.proof !== null && typeof ctx.proof === 'object') {
         const key = `proof:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
         if (!this.#seen.has(key)) {
           this.#seen.add(key)
-          this.#pushProof(drvHash, label, ctx.proof as WasiProcessProof)
-        }
-        continue
-      }
-
-      // On-log recursive N-to-1 batch process proof (`chronolog-wasi-process-batch-proof/v1`) note.
-      if (c.kind === 'execution' && c.runtime === WASI_PROCESS_BATCH_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
-        ctx.batchProof !== null && typeof ctx.batchProof === 'object') {
-        const hashes = Array.isArray(ctx.drvHashes)
-          ? ctx.drvHashes.filter((h): h is string => typeof h === 'string').map(h => CAS_REF.exec(h)?.[1] ?? h)
-          : [drvHash]
-        const targets = hashes.length > 0 ? hashes : [drvHash]
-        for (const target of targets) {
-          const key = `batch:${label}:${c.entryId}:${target}:${c.outputRoot}`
-          if (!this.#seen.has(key)) {
-            this.#seen.add(key)
-            this.#pushProof(target, label, ctx.batchProof as WasiProcessBatchProof)
-          }
-        }
-        continue
-      }
-
-      // On-log recursive multi-quantum chain proof (`chronolog-wasi-process-chain-proof/v1`) note.
-      if (c.kind === 'execution' && c.runtime === WASI_PROCESS_CHAIN_PROOF_FORMAT && ctx !== null && typeof ctx === 'object' &&
-        ctx.chainProof !== null && typeof ctx.chainProof === 'object') {
-        const key = `chain:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
-        if (!this.#seen.has(key)) {
-          this.#seen.add(key)
-          let list = this.#chainProofsByDrv.get(drvHash)
-          if (list === undefined) this.#chainProofsByDrv.set(drvHash, list = [])
-          list.push({ label, proof: ctx.chainProof as WasiProcessChainProof })
+          let list = this.#proofsByDrv.get(drvHash)
+          if (list === undefined) this.#proofsByDrv.set(drvHash, list = [])
+          list.push({ label, proof: ctx.proof as WasiProcessProof })
         }
         continue
       }
 
       if (c.kind !== 'execution') continue
-      if (ctx !== null && typeof ctx === 'object' && ctx.processProof !== null && typeof ctx.processProof === 'object') {
-        const pKey = `inline-proof:${label}:${c.entryId}:${drvHash}:${c.outputRoot}`
-        if (!this.#seen.has(pKey)) {
-          this.#seen.add(pKey)
-          this.#pushProof(drvHash, label, ctx.processProof as WasiProcessProofOrBatch)
-        }
-      }
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
       const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
       const sealed = label !== 'public' && ctx !== null && typeof ctx === 'object' ? sealedClaim(ctx.sealed) : undefined
@@ -2038,40 +1932,15 @@ export class DerivationClaimIndex {
     }
   }
 
-  #pushProof(drvHash: string, label: string, proof: WasiProcessProofOrBatch): void {
-    let list = this.#proofsByDrv.get(drvHash)
-    if (list === undefined) this.#proofsByDrv.set(drvHash, list = [])
-    list.push({ label, proof })
-  }
-
   claims(drvHash: string, label?: string): readonly DerivationClaim[] {
     const list = this.#byDrv.get(drvHash)
     if (list === undefined) return []
     return label === undefined ? list : list.filter(c => c.label === label)
   }
 
-  /** Process proofs (single or recursive batch) indexed for `drvHash` within `label` (or public). */
-  proofs(drvHash: string, label?: string): readonly WasiProcessProofOrBatch[] {
+  /** Process proofs indexed for `drvHash` within `label` (or public). */
+  proofs(drvHash: string, label?: string): readonly WasiProcessProof[] {
     const list = this.#proofsByDrv.get(drvHash)
-    if (list === undefined) return []
-    return (label === undefined ? list : list.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
-  }
-
-  /** What was said of SP1 builds in entries that `label` may read. `filter`: whose word counts. */
-  vkWords(label?: string, filter?: (meta: { readonly signerHex: string; readonly factId: string }) => boolean): readonly WasiSp1VkWord[] {
-    return this.#vkWords
-      .filter(v => (label === undefined || v.label === label || v.label === 'public') && filter?.({ signerHex: v.word.signerHex, factId: v.entryId }) !== false)
-      .map(v => v.word)
-  }
-
-  /** Proof-carrying Mode B compile proofs indexed within `label` (or public). */
-  compileProofs(label?: string): readonly WasiSp1CompileProof[] {
-    return (label === undefined ? this.#compileProofs : this.#compileProofs.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
-  }
-
-  /** Recursive multi-quantum chain proofs indexed for `drvHash` within `label` (or public). */
-  chainProofs(drvHash: string, label?: string): readonly WasiProcessChainProof[] {
-    const list = this.#chainProofsByDrv.get(drvHash)
     if (list === undefined) return []
     return (label === undefined ? list : list.filter(p => p.label === label || p.label === 'public')).map(p => p.proof)
   }

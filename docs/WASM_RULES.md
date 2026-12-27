@@ -60,4 +60,4 @@ The memory's declared maximum is clamped to `floor(maxMemoryBytes / 65536)`. Gro
 
 ## 7. Conformance corpus
 
-`proofs/wasi/fixtures/rules-corpus.json` encodes self-contained modules with expected admission/rejection, results, memory digests, NaN bit patterns, outcomes, and exact fuel. Every engine (TypeScript `instrumentWasmModule` and its form for one-shot runs, `tightenWasmModule`, TypeScript `compilePausing` in all modes, and Rust `proofs/wasi` reference engine) executes and validates the entire corpus.
+`proofs/system/fixtures/rules-corpus.json` encodes self-contained modules with expected admission/rejection, results, memory digests, NaN bit patterns, outcomes, and exact fuel. Every engine (TypeScript `instrumentWasmModule` and its form for one-shot runs, `tightenWasmModule`, TypeScript `compilePausing` in all modes, and Rust `proofs/wasi` reference engine) executes and validates the entire corpus.

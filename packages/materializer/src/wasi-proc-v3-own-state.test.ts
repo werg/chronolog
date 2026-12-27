@@ -12,10 +12,9 @@ import { executeWasiProcV3, putWasiProcV3Descriptor, type WasiProcV3Output, wasi
 import { runWasiProcessForProof } from './wasi-process-run.js'
 import { adoptWasiProcessProof, putWasiProcessProof } from './wasi-process-proof.js'
 import { type Case, CASES, FIXTURES, restated, type Scenario, scenarioStore } from './wasi-process-proof-fixture.js'
-import { standInReceipt } from '../../peer-session/src/sealed-stand-in.js'
-import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
+import { standInProof } from '../../peer-session/src/sealed-stand-in.js'
 
-vi.mock('./wasi-process-verifier.js', async real => (await import('../../peer-session/src/sealed-stand-in.js')).standInVerifier(await real()))
+vi.mock('./process-proof-verifier.js', async real => (await import('../../peer-session/src/sealed-stand-in.js')).standInVerifier(await real()))
 afterEach(() => { clearWarmContinuationInstances() })
 
 const own = (file: string): Buffer => readFileSync(resolve(FIXTURES, '../../system/fixtures', file))
@@ -116,8 +115,8 @@ describe('a script', () => {
     // A run that is asked for directly looks its program up by its first argument, here a path, and `grants` says so. All else is the same
     const grants = Buffer.from(Buffer.from(direct.fields.grants).toString().replace('"bin":"/bin/process-calls"', '"bin":"process-calls"'))
     expect(Buffer.from(run.fields.grants).toString()).toBe(grants.toString())
-    expect(run.journal).toEqual(restated(direct, { grants: new Uint8Array(grants) }).journal)
-    const proof = await putWasiProcessProof(cas, { profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: standInReceipt(run.journal), run })
+    expect(run.stated.run).toEqual(restated(direct, { grants: new Uint8Array(grants) }).stated.run)
+    const proof = await putWasiProcessProof(cas, { proof: standInProof(run.stated.run), run })
     await expect(adoptWasiProcessProof(cas, 'public', descriptor, inputs, proof)).resolves.toMatchObject({ output: { exitCode: 0 } })
     // A relative name counts from `/`, where every run begins
     const s = scenario('calls-scripts'), near = await scenarioStore({ ...s, packages: { ...s.packages, near: { files: { main: '#!bin/process-calls near\n' }, bin: { near: 'main' } } } })

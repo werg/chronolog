@@ -12,7 +12,7 @@ const proved = (file: string) => new Uint8Array(readFileSync(`${FIXTURES}/../../
 /** The public run of `private-balance` with its proof, as somebody hands it over, and a store that has nothing but what they handed. */
 async function handed() {
   const { cas, descriptor, inputs, context } = await scenarioStore(scenario), run = await runWasiProcessForProof({ cas, descriptor, inputs, context, partition: 'public' })
-  const { certificate, blobs } = await wasiProcessProofBundle(cas, await putWasiProcessProof(cas, { profile: 'wasm-native/v1', engine: 'program', image: run.module.slice('cas:sha256-'.length), receipt: proved('proof.bin'), run: { ...run, journal: run.stated.run } }))
+  const { certificate, blobs } = await wasiProcessProofBundle(cas, await putWasiProcessProof(cas, { proof: proved('proof.bin'), run }))
   const theirs = new ContentAddressedStore({ store: new MemoryBytesStore() })
   for (const bytes of Object.values(blobs)) await putBlobDag(theirs, base64ToBytes(bytes), 'public')
   return { certificate, theirs, fields: run.fields }

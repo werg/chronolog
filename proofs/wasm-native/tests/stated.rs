@@ -17,9 +17,9 @@ use serde_json::Value;
 
 /// A case of the other provers' tests: its module, and what it is asked.
 fn case(name: &str) -> (Vec<u8>, Question) {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/fixtures");
     let cases: Value =
-        serde_json::from_slice(&std::fs::read(fixtures.join("../../system/cases.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(fixtures.join("../cases.json")).unwrap()).unwrap();
     let mut cases = cases.as_array().unwrap().iter();
     let input = &cases.find(|c| c["name"] == name).unwrap()["input"];
     let (asked, module) = request::read(&input.to_string(), &fixtures).unwrap();

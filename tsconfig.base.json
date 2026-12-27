@@ -91,9 +91,6 @@
       "@chronolog/materializer/sandbox-errors": [
         "./packages/materializer/src/sandbox-errors.ts"
       ],
-      "@chronolog/materializer/receipt-verifier-artifact": [
-        "./packages/materializer/src/receipt-verifier-artifact.ts"
-      ],
       "@chronolog/materializer/machine-bridge": [
         "./packages/materializer/src/machine-bridge.ts"
       ],

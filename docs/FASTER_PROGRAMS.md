@@ -33,7 +33,7 @@ NaN bits, `memory.grow` and outcomes. A receipt names the module and those rules
 module. The tables are in [`wasm-rules.ts`](../packages/materializer/src/wasm-rules.ts) and, for the proof program, in
 [`meter.rs`](../proofs/system/core/src/meter.rs).
 
-`proofs/wasi/fixtures/rules-corpus.json` holds small modules with the outcome, output and fuel of each, among them every one of
+`proofs/system/fixtures/rules-corpus.json` holds small modules with the outcome, output and fuel of each, among them every one of
 the 236 SIMD instructions on numbers at their limits and on NaNs with odd bits. The metered module, the pausing pass in its
 forms and the reference guest's engine all run it: `packages/verify/src/wasm-rules-corpus.test.ts` and the tests of
 `proofs/wasi/host`. A new rule or instruction gets a case there first

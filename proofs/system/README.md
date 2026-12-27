@@ -5,7 +5,7 @@ What a `wasi-proc-v3` run does and how it is stated, in Rust. The Wasm-native sy
 - `run-statement`: the form and the name of a run ([RUN_STATEMENT.md](../../docs/RUN_STATEMENT.md)).
 - `core`: the system calls, the files, the schedule and the statement, with an interpreter to compare against (feature `reference`).
 - `compiler`: Wasm to the register code that the Wasm-native machine takes its lines from, and an executor of it.
-- `cases.json`: the cases that the runtime and the reference share. Their programs are in `../wasi/fixtures`, and in `fixtures` those that need this kernel: the older guests go on running theirs. `fixtures/process-state.txt` and `script-lines.json` are what Linux did (`guests/process-state/build.sh --linux`).
+- `cases.json`: the cases that the runtime and the reference share. Their programs are in `../system/fixtures`, and in `fixtures` those that need this kernel: the older guests go on running theirs. `fixtures/process-state.txt` and `script-lines.json` are what Linux did (`guests/process-state/build.sh --linux`).
 
 Sizes have 32 bits in a guest and 64 here. Each number that becomes one goes through `fit`, which ends the run without a proof if it is too large; `tools/check-proof-casts.ts` finds the casts that don't. What the runtime answers for a large number is compared in 64 bits first.
 

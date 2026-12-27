@@ -3,7 +3,7 @@
  * The one thing that is stood in for is the check of the receipt: `checker` checks all else that `zk verify` does.
  */
 import { readFileSync } from 'node:fs'
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, type RunField, runJournal, seeRun, sha256Sync, stateRun, takeRun, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, type RunField, seeRun, sha256Sync, stateRun, takeRun, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { expect } from 'vitest'
@@ -17,7 +17,7 @@ import { privateStateRun } from './private-state.js'
 import { readableRun } from './run-axioms.js'
 import { asSlice } from './slice-stand-in.js'
 import { KEPT_CODE_REF, PRIVATE_BALANCE_REF, PRIVATE_HISTORY_REF, PRIVATE_NOTES_REF, RUN_AXIOMS_REF } from './sealed-programs.generated.js'
-import { standInReceipt } from './sealed-stand-in.js'
+import { standInProof } from './sealed-stand-in.js'
 
 export const LOG = '12'.repeat(32), ANN = 'aa'.repeat(32), BEN = 'bb'.repeat(32), CHECKER = `cas:sha256-${'c'.repeat(64)}`
 const BUILTINS = Object.fromEntries(['crypto', 'blob', 'prolly'].map(name => [`chronolog:${name}`, DEFAULT_RUNTIME_MANIFEST.builtins[`chronolog:${name}`]]))
@@ -73,15 +73,15 @@ export async function topicOf(name: 'kept-code' | 'private-balance' | 'private-h
       inputs: { args: [...args ?? to.args], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(stdin) }, context: {}, partition: 'public', salt, place: to.place,
     })
     const fields = { ...made.fields, ...(rules === undefined ? {} : { rules: utf8(rules) }) }, stated = stateRun(salt, fields)
-    const whole = { ...made, fields, stated, journal: runJournal(stated.run, made.journal.subarray(32)) }
+    const whole = { ...made, fields, stated }
     const run = slice === undefined ? whole : asSlice(whole, salt, slice)
     const { exitCode, stderr } = run.output as { exitCode: number; stderr: string }
     const sealed = showWasiProcessRun(run, opens ?? to.opens)
     return {
-      why: exitCode === 0 ? null : stderr, run, journal: run.journal, values: run.fields, salt, fuel: run.fuelUsed, id: bytesToHex(run.stated.run), sealed,
+      why: exitCode === 0 ? null : stderr, run, values: run.fields, salt, fuel: run.fuelUsed, id: bytesToHex(run.stated.run), sealed,
       proof: await put(utf8(JSON.stringify({ shown: bytesToBase64(sealed) }))), handed: await put(sealed),
       /** For a program that checks it. */
-      read: (reads: readonly RunField[], receipt = standInReceipt(run.journal)) => readableRun(run, reads, receipt),
+      read: (reads: readonly RunField[], proof = standInProof(run.stated.run)) => readableRun(run, reads, proof),
     }
   }
   const send = async (intent: string, payload: JsonValue, author = ANN): Promise<string> => {

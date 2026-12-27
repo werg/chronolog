@@ -1,6 +1,6 @@
 /**
  * Cross-browser conformance check for `chronolog-wasm-rules/v3` (docs/WASM_RULES.md,
- * docs/FASTER_PROGRAMS.md Parts A & C): runs every case in `proofs/wasi/fixtures/rules-corpus.json`
+ * docs/FASTER_PROGRAMS.md Parts A & C): runs every case in `proofs/system/fixtures/rules-corpus.json`
  * (including all 236 SIMD instructions, NaN canonicalization, traps, fuel, and call-depth limits)
  * inside real Chromium, Firefox, and WebKit browser engines through both `instrumentWasmModule`
  * and `compilePausing` (fast, exactTrap, checked, sliced).
@@ -41,7 +41,7 @@ interface RulesBrowserGlobal {
 
 const ENGINES = { chromium, firefox, webkit }
 const requested = process.argv.slice(2).filter(arg => !arg.startsWith('-'))
-const corpusPath = fileURLToPath(new URL('../proofs/wasi/fixtures/rules-corpus.json', import.meta.url))
+const corpusPath = fileURLToPath(new URL('../proofs/system/fixtures/rules-corpus.json', import.meta.url))
 const corpus = JSON.parse(readFileSync(corpusPath, 'utf8')) as { readonly cases: readonly RulesCorpusCase[] }
 
 const browserEntry = `

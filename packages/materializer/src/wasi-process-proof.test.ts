@@ -1,34 +1,29 @@
-import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.js'
+import { readFileSync } from 'node:fs'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 import { resolveExecutableIdentity, resolveExecutableWasm, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { CAS_BLOB_CHUNK_BYTES, casRef, computeBlobDagHash, putBlobDag, putPackageDag } from '@chronolog/records'
 import binaryen from 'binaryen'
 import { describe, expect, it, vi } from 'vitest'
-import { bytesToBase64, bytesToHex, hexToBytes, PUBLIC_RUN, RUN_ENDS, RUN_FIELDS, runOutcome, SLICE_ENDS, sliceOutcome, stateRun, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, PUBLIC_RUN, RUN_ENDS, RUN_FIELDS, runOutcome, SLICE_ENDS, sliceOutcome, stateRun, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
-import { type Case, caseHiddenName, earlier, restated, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
-import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
+import { type Case, caseHiddenName, restated, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
 import { lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
 import {
-  adoptWasiProcessProof, checkProvedPrograms, putWasiProcessProof, runWasiProcessForProof, showWasiProcessRun, verifyWasiProcessProof, verifyWasiProcessReceipt, wasiProcessOutput, wasiProcessReads,
-  type WasiProcessJetBuild, type WasiProcessProof, type WasiProcessRun,
+  adoptWasiProcessProof, checkProvedPrograms, putWasiProcessProof, runWasiProcessForProof, showWasiProcessRun, verifyWasiProcessProof, wasiProcessOutput, wasiProcessReads,
+  type WasiProcessProof, type WasiProcessRun,
 } from './wasi-process-proof.js'
 
 /**
- * Differential fixtures shared with `proofs/wasi` (the reference engine's test of the same name): each case pins the leaves and
+ * Differential fixtures shared with `proofs/system` (the reference engine's test of the same name): each case pins the leaves and
  * the name of the runtime's run and the witness the guest opens. Every proving engine must state the run alike.
  */
 const cases = JSON.parse(readFileSync(new URL('../../../proofs/system/cases.json', import.meta.url), 'utf8')) as Case[]
 /** How a run ended. */
 const ended = (run: WasiProcessRun) => RUN_ENDS[run.fields.outcome[0]!]
-const REFERENCE = { profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID } as const
 const scenario = (name: string): Scenario => cases.find(c => c.name === name)!.scenario
 
 function assembled(text: string): Uint8Array {
@@ -63,7 +58,7 @@ describe('wasi-proc-v3 process proof statements', () => {
       }
       const result = await runScenario(c.scenario)
       expect(result.stated.leaves.map(bytesToHex)).toEqual(c.leaves)
-      expect(bytesToHex(result.journal)).toBe(c.journal)
+      expect(bytesToHex(result.stated.run)).toBe(c.run)
       expect(caseHiddenName(result)).toBe(c.hidden)
       expect(result.input).toEqual(c.input)
       if (c.output !== undefined) expect(result.output).toMatchObject(c.output)
@@ -87,7 +82,7 @@ describe('wasi-proc-v3 process proof statements', () => {
     const inputs = { ...st.inputs, chronologFs: { sourceTopic: 'source' } }
     await expect(run(inputs)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronologFs')
     // Nor is a proof of the run without them an answer to whoever asked with them
-    const proof = await putWasiProcessProof(st.cas, { ...REFERENCE, receipt: new Uint8Array([1]), run: await run(st.inputs) })
+    const proof = await putWasiProcessProof(st.cas, { proof: new Uint8Array([1]), run: await run(st.inputs) })
     await expect(adoptWasiProcessProof(st.cas, 'public', st.descriptor, inputs, proof)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronologFs')
   }, 60_000)
 
@@ -121,12 +116,10 @@ describe('wasi-proc-v3 process proof statements', () => {
   }, 60_000)
 
   it('names a program with threads by its plain module too, and one that also throws by both lowerings', async () => {
-    const st = await scenarioStore(scenario('threads-order')), before = readFileSync(new URL('../../../proofs/wasi/fixtures/threads.wat', import.meta.url), 'utf8')
-    // `pipe` takes flags now
-    const text = before.replace('(func $pipe (param i32) (result i32))', '(func $pipe (param i32 i32) (result i32))').replaceAll(/\(call \$pipe (\(i32\.const \d+\))\)/gu, '(call $pipe $1 (i32.const 0))')
+    const st = await scenarioStore(scenario('threads-order')), text = readFileSync(new URL('../../../proofs/system/fixtures/threads.wat', import.meta.url), 'utf8')
     const threads = assembled(text), lowered = lowerWasmThreads(threads)
     // What `WASM_THREADS_LOWERING` makes, to the byte: proofs name it
-    expect([WASM_THREADS_LOWERING, bytesToBase64(lowerWasmThreads(assembled(before)))]).toEqual(['chronolog-wasm-threads-lowering/v1', readFileSync(new URL('../../../proofs/wasi/fixtures/threads.wasm', import.meta.url)).toString('base64')])
+    expect([WASM_THREADS_LOWERING, bytesToBase64(lowered)]).toEqual(['chronolog-wasm-threads-lowering/v1', readFileSync(new URL('../../../proofs/system/fixtures/threads.wasm', import.meta.url)).toString('base64')])
     const run = async (bytes: Uint8Array) => {
       const program = casRef((await putBlobDag(st.cas, bytes, 'public')).hash)
       return runWasiProcessForProof({ cas: st.cas, descriptor: { ...st.descriptor, program }, inputs: st.inputs, context: st.context, partition: 'public' })
@@ -164,7 +157,7 @@ describe('wasi-proc-v3 process proof statements', () => {
     }
   }, 60_000)
 
-  it('proves no run of a program whose exceptions cannot be lowered, and proves dynamic linking with byte-identical Rust ZK reference parity', async () => {
+  it('proves no run of a program whose exceptions cannot be lowered, and runs dynamic linking with what it read in its statement', async () => {
     const st = await scenarioStore(scenario('pipe-no-package'))
     const run = async (source: string) => {
       const program = casRef((await putBlobDag(st.cas, wat(source), 'public')).hash)
@@ -175,7 +168,7 @@ describe('wasi-proc-v3 process proof statements', () => {
 
     // Build a real LLVM dylink.0 side module (.so) and dynamic main that exercises
     // dlopen -> deduplication -> dlsym -> call_indirect -> dl_param_counts -> dlclose -> dlerror
-    // and assert byte-identical journals, outputs, reads, and fuel against `chronolog-wasi-prover run`!
+    // The reference does the same: proofs/system/core/tests/dylink.rs
     const sideRaw = assembled(`(module
       (import "env" "memory" (memory 0))
       (import "env" "__indirect_function_table" (table 0 funcref))
@@ -257,25 +250,6 @@ describe('wasi-proc-v3 process proof statements', () => {
     expect(dynRun.output).toMatchObject({ exitCode: 0, stdout: 'dlOK\n' })
     expect(Object.keys(dynRun.observed.entries)).toContain('/libcalc.so')
     expect(Object.keys(dynRun.observed.entries)).toContain('/missing.so')
-
-    // Differential parity against native Rust ZK prover (`chronolog-wasi-prover run`)!
-    const proverCandidates = [
-      new URL('../../../proofs/wasi/target/debug/chronolog-wasi-prover', import.meta.url).pathname,
-      new URL('../../../proofs/wasi/target/release/chronolog-wasi-prover', import.meta.url).pathname,
-    ]
-    // The one that was built last: an older one goes by older rules
-    const proverBin = proverCandidates.filter(p => existsSync(p)).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]
-    if (proverBin !== undefined) {
-      const dir = ownedTempDir('chronolog-dylink-')
-      try {
-        const reqPath = join(dir, 'request.json')
-        writeFileSync(reqPath, JSON.stringify(dynRun.input))
-        const rustJournal = execFileSync(proverBin, ['run', reqPath], { encoding: 'utf8' }).trim()
-        expect(rustJournal).toBe(bytesToHex(dynRun.journal))
-      } finally {
-        rmSync(dir, { recursive: true, force: true })
-      }
-    }
   })
 
   it('charges the exact fuel the runtime meter consumed, across query restarts', async () => {
@@ -322,40 +296,35 @@ describe('wasi-proc-v3 process proof statements', () => {
     expect(write.observed.entries['/other.txt']).toBeTypeOf('string')
   }, 60_000)
 
-  it('binds a certificate to its run, its place, what is expected of it and a trusted image, before it checks the receipt', async () => {
-    const run = await runScenario(scenario('spawn-json')), cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), receipt = new Uint8Array([1, 0, 0, 0])
-    const proof = await putWasiProcessProof(cas, { ...REFERENCE, receipt, run })
+  it('binds a certificate to its run, its place, what is expected of it and a trusted image, before it checks the proof', async () => {
+    const { cas } = await scenarioStore(scenario('spawn-json')), run = await runScenario(scenario('spawn-json')), none = new Uint8Array([1, 0, 0, 0])
+    const proof = await putWasiProcessProof(cas, { proof: none, run })
     const reject = (p: WasiProcessProof, options: Parameters<typeof verifyWasiProcessProof>[2], code: string) => expect(verifyWasiProcessProof(cas, p, options)).rejects.toThrow(code)
-    // All of it holds but the receipt; the input too, which the certificate doesn't show
+    // All of it holds but the proof; the input too, which the certificate doesn't show
     await reject(proof, {}, 'WASI_PROCESS_PROOF_INVALID')
     await reject(proof, { expect: run.fields }, 'WASI_PROCESS_PROOF_INVALID')
     for (const field of RUN_FIELDS.filter(f => f !== 'place')) await reject(proof, { expect: { [field]: utf8('other') } }, 'WASI_PROCESS_RUN_MISMATCH')
     await reject(proof, { place: utf8('there') }, 'WASI_PROCESS_PLACE_MISMATCH')
-    const there = await putWasiProcessProof(cas, { ...REFERENCE, receipt, run: restated(run, { place: utf8('there') }) })
+    const there = await putWasiProcessProof(cas, { proof: none, run: restated(run, { place: utf8('there') }) })
     await reject(there, {}, 'WASI_PROCESS_PLACE_MISMATCH')
     await reject(there, { place: utf8('there') }, 'WASI_PROCESS_PROOF_INVALID')
-    // A field in it that isn't the run's, and a journal of another run
+    // A field in it that isn't the run's
     const shown = showWasiProcessRun(run)
     const forged = casRef((await putBlobDag(cas, shown.with(-1, shown.at(-1)! ^ 1), 'public')).hash)
     await reject({ ...proof, runRef: forged }, {}, 'WASI_PROCESS_RUN_INVALID')
-    await expect(putWasiProcessProof(cas, { ...REFERENCE, receipt, run: { ...run, journal: run.journal.with(0, run.journal[0]! ^ 1) } })).rejects.toThrow('WASI_PROCESS_RUN_INVALID')
-    // By another image than the pinned one, by one that nobody here trusts, or one that is another program's
+    // By another program, another verifier, or a hidden program that nobody here trusts
     await reject({ ...proof, proof: { ...proof.proof, image: '11'.repeat(32) } }, {}, 'WASI_PROCESS_IMAGE_MISMATCH')
-    await reject({ ...proof, by: '11'.repeat(32) }, {}, 'WASI_PROCESS_REFERENCE_MISMATCH')
     await reject({ ...proof, proof: { ...proof.proof, verifierRef: `cas:sha256-${'0'.repeat(64)}` } }, {}, 'WASI_PROCESS_PROOF_FORMAT')
-    const jet: WasiProcessJetBuild = { format: 'chronolog-wasi-jet-build/v2', modules: [run.module], maxMemoryBytes: run.invocation.maxMemoryBytes, translator: WASI_PROCESS_JET_TRANSLATOR, imageId: '22'.repeat(32) }
-    const by = (o: Partial<WasiProcessJetBuild>): WasiProcessProof => ({ ...proof, proof: { profile: 'risc0-wasi/v1', engine: 'jet', image: jet.imageId, jet: { ...jet, ...o }, verifierRef: proof.proof.verifierRef, receiptRef: proof.proof.receiptRef } })
-    const trusted = { trustedJetImages: new Set([jet.imageId]) }
-    await reject(by({}), {}, 'WASI_PROCESS_JET_UNTRUSTED')
-    await reject(by({}), trusted, 'WASI_PROCESS_PROOF_INVALID')
-    for (const other of [{ translator: 'sha256:other' }, { imageId: '33'.repeat(32) }, { modules: [`cas:sha256-${'0'.repeat(64)}`] }, { maxMemoryBytes: jet.maxMemoryBytes + 65536 }]) await reject(by(other), trusted, 'WASI_PROCESS_JET_MISMATCH')
+    const hidden: WasiProcessProof = { ...proof, proof: { ...proof.proof, engine: 'hidden-program', image: '22'.repeat(32) } }
+    await reject(hidden, {}, 'WASI_PROCESS_PROGRAM_UNTRUSTED')
+    await reject(hidden, { hiddenPrograms: new Set(['22'.repeat(32)]) }, 'WASI_PROCESS_PROOF_INVALID')
   }, 60_000)
 })
 
-/** A certificate for a scenario's run, in the scenario's own store (receipt bytes supplied). */
-async function certify(st: ScenarioStore, receipt: Uint8Array, as = (run: WasiProcessRun) => run): Promise<WasiProcessProof> {
+/** A certificate for a scenario's run, in the scenario's own store (`none`: what stands in it for a proof). */
+async function certify(st: ScenarioStore, none: Uint8Array, as = (run: WasiProcessRun) => run): Promise<WasiProcessProof> {
   const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic })
-  return putWasiProcessProof(st.cas, { ...REFERENCE, receipt, run: as(run) })
+  return putWasiProcessProof(st.cas, { proof: none, run: as(run) })
 }
 
 function table(st: ScenarioStore, proofs: readonly WasiProcessProof[], options: Partial<DerivationTableOptions> = {}) {
@@ -378,7 +347,7 @@ describe('process proofs as derivation answers', () => {
     const { t, rejected } = table(st, [other, forged, unverified])
     await t.resolve(request)
     expect(t.known(request)).toMatchObject({ basis: 'executed' })
-    // Another drive program, another environment, a receipt that proves nothing: none is taken.
+    // Another drive program, another environment, a proof of nothing: none is taken.
     expect(rejected).toEqual(['WASI_PROCESS_INVOCATION_MISMATCH', 'WASI_PROCESS_INVOCATION_MISMATCH', 'WASI_PROCESS_PROOF_INVALID'])
     const executed = t.known(request)!
     const waiting = table(st, [unverified], { policy: { mode: 'claims-only', trustedSigners: new Set(), threshold: 1 } })
@@ -387,28 +356,17 @@ describe('process proofs as derivation answers', () => {
   }, 60_000)
 })
 
-describe('a proof by the rules before', () => {
-  for (const [name, dir, profile, engine] of [['pipeline', 'proofs/pipeline', 'risc0-wasi/v1', 'reference'], ['notes', 'proofs-sp1/notes-ref', 'sp1-rv64-wasi/v1', 'reference']] as const) {
-    it(`by ${profile} is refused and no answer to a derivation, though its receipt holds`, async () => {
-      const file = (of: string) => new Uint8Array(readFileSync(new URL(`../../../proofs/wasi/fixtures/${dir}/${of}`, import.meta.url)))
-      const st = await scenarioStore(scenario(name)), run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
-      const before = await earlier(name, run), receipt = file('receipt.bin'), image = profile === 'risc0-wasi/v1' ? WASI_PROCESS_REFERENCE_IMAGE_ID : bytesToHex(file('vk.bin'))
-      expect(bytesToHex(file('journal.bin'))).toBe(bytesToHex(before.journal))
-      await expect(verifyWasiProcessReceipt({ receipt, journal: before.journal, ...(profile === 'risc0-wasi/v1' ? {} : { image: hexToBytes(image) }) }, { profile })).resolves.toBeUndefined()
-      const refused = async (of: WasiProcessRun, why: string, taken: string) => {
-        const proof = await putWasiProcessProof(st.cas, { profile, engine, image, receipt, run: of })
-        await expect(verifyWasiProcessProof(st.cas, proof)).rejects.toThrow(why)
-        const request = { fn: st.fn, inputs: st.inputs, context: st.context }, { t, rejected } = table(st, [proof])
-        await t.resolve(request)
-        expect(t.known(request)).toMatchObject({ basis: 'executed' })
-        expect(rejected).toEqual([taken])
-      }
-      await refused(before, 'WASI_PROCESS_RULES_MISMATCH', 'WASI_PROCESS_INVOCATION_MISMATCH')
-      // And it proves nothing of the run by today's rules
-      await refused(run, 'WASI_PROCESS_PROOF_INVALID', 'WASI_PROCESS_PROOF_INVALID')
-    }, 120_000)
-  }
-})
+it('a certificate or a note of a proof system that this device doesn\'t know gives no answer', async () => {
+  const st = await scenarioStore(scenario('drive-cat')), request = { fn: st.fn, inputs: st.inputs, context: st.context }, known = await certify(st, new Uint8Array([1, 0, 0, 0]))
+  const others = [
+    { ...known, format: 'chronolog-wasi-process-proof/v2' }, { ...known, proof: { ...known.proof, profile: 'risc0-wasi/v1', engine: 'reference' } },
+    { ...known, proof: { ...known.proof, profile: 'sp1-rv64-wasi/v1' } }, { ...known, proof: { ...known.proof, engine: 'jet' } },
+  ] as unknown as WasiProcessProof[]
+  const { t, rejected } = table(st, others)
+  await t.resolve(request)
+  expect(t.known(request)).toMatchObject({ basis: 'executed' })
+  expect(rejected).toEqual(others.map(() => 'WASI_PROCESS_PROOF_FORMAT'))
+}, 60_000)
 
 describe('a proof of a program that throws or catches', () => {
   it('stands for the program only with the module this runtime makes of it', async () => {
@@ -419,8 +377,11 @@ describe('a proof of a program that throws or catches', () => {
     const inputs = { ...st.inputs, args: ['cxx'], stdin: 'abc' }
     const run = (program: string) => runWasiProcessForProof({ cas: st.cas, descriptor: { ...descriptor, program }, inputs, context: st.context, partition: 'public' })
     const command = await run(cxx), named = command.invocation.executables
-    const adopt = async (of: WasiProcessRun) => adoptWasiProcessProof(st.cas, 'public', descriptor, inputs, await putWasiProcessProof(st.cas, { ...REFERENCE, receipt: new Uint8Array([1]), run: of }))
-    // Bound to the run: the receipt, which is none, is refused before any program is loaded
+    const adopt = async (of: WasiProcessRun) => adoptWasiProcessProof(st.cas, 'public', descriptor, inputs, await putWasiProcessProof(st.cas, { proof: new Uint8Array([1]), run: of }))
+    // The module that was proved comes with the proof, as the device can't have it from the package
+    await expect(adopt(command)).rejects.toThrow('MISSING_DEPENDENCY')
+    await putBlobDag(st.cas, lowered, 'public')
+    // Bound to the run: the proof, which is none, is refused before any program is loaded
     const get = vi.spyOn(st.cas, 'get')
     await expect(adopt(command)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
     // Nor does a run stand in for the program that took other proofs: nothing shows that these are what the program had in its hands

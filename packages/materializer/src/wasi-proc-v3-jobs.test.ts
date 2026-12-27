@@ -631,7 +631,7 @@ it('begins a program with the root directory at 3 where its parent has closed th
 })
 
 it('has the devices of a one-shot run, however the steps are cut', async () => {
-  const wat = await readFile(new URL('../../../proofs/wasi/fixtures/wat/devices.wat', import.meta.url), 'utf8')
+  const wat = await readFile(new URL('../../../proofs/system/fixtures/wat/devices.wat', import.meta.url), 'utf8')
   const devices = await job(wat.replace(/^;;.*$/gmu, '')), whole = await runAll(devices, 100_000_000)
   expect(whole).toMatchObject([{ status: 'exited', exitCode: 0, stdout: 'ok' }])
   for (const memory of ['warm', 'cold'] as const) expect((await runAll(devices, 150, memory)).at(-1)).toMatchObject({ status: 'exited', exitCode: 0, stdout: 'ok' })

@@ -1,12 +1,7 @@
 /** A private topic, followed from outside by its proofs: whoever does that comes to what the log has, or to nothing (docs/PRIVATE_STATE.md). */
-import { readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { readFileSync } from 'node:fs'
+import { hexToBytes, utf8 } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
-import { ownedTempDir } from '../../../tools/lib/owned-temp.ts'
-import { WASI_PROCESS_REFERENCE_IMAGE_ID } from '../../materializer/src/wasi-process-proof-artifact.js'
-import { type Case, CASES, runScenario } from '../../materializer/src/wasi-process-proof-fixture.js'
-import { foldedCase } from './folded-fixture.js'
 import {
   checkPrivateHistory, type FoldedRules, PRIVATE_HISTORY_READS, privateHistoryArgs, privateHistoryInput, privateHistoryWords, type PrivateRules, type PrivateStep, readPrivateHistory,
 } from './private-history.js'
@@ -14,10 +9,10 @@ import { advanceInput, privateHead, privateNote, privateNoteOwner, spendInput } 
 import { amount, ANN, BEN, checkSealed, h, LOG, openedOf, type SealedStandIn, topicOf } from './private-state-fixture.js'
 import type { RunToRead } from './run-axioms.js'
 import { PRIVATE_BALANCE_REF, PRIVATE_HISTORY_REF, PRIVATE_NOTES_REF } from './sealed-programs.generated.js'
-import { standInReceipt } from './sealed-stand-in.js'
+import { standInProof } from './sealed-stand-in.js'
 import { SLICE_OUTCOMES } from './slice-stand-in.js'
 
-vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
+vi.mock('../../materializer/src/process-proof-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
 describe('the history of a private topic', () => {
   it('leads from the first commitment to the log\'s, one proof after the other', async () => {
@@ -72,7 +67,7 @@ describe('the history of a private topic', () => {
     expect(folds).toBe(PRIVATE_HISTORY_REF)
     const rules: FoldedRules = { log: LOG, topic: 'purse', from, program: PRIVATE_BALANCE_REF }
     const read = (run: Awaited<ReturnType<typeof t.prove>>, image?: string): RunToRead =>
-      run.read(PRIVATE_HISTORY_READS, standInReceipt(run.journal, image === undefined ? undefined : hexToBytes(image)))
+      run.read(PRIVATE_HISTORY_READS, standInProof(run.run.stated.run, image === undefined ? undefined : hexToBytes(image)))
     const step = async (i: number, o: { at?: string; image?: string; asks?: bigint; slice?: Uint8Array } = {}) =>
       read(await t.prove(advanceInput({ key: h(i + 1), state: amount(left[i]!), nextKey: h(i + 2), asks: amount(o.asks ?? left[i]! - left[i + 1]!) }), { says: { to: i }, ...(o.at === undefined ? {} : { at: o.at }), ...(o.slice === undefined ? {} : { slice: o.slice }) }), o.image)
     const fold = (of: Parameters<typeof privateHistoryInput>[0], by = rules, module = folds) => t.prove(privateHistoryInput(of), { module, args: privateHistoryArgs(by) })
@@ -107,7 +102,7 @@ describe('the history of a private topic', () => {
     expect(readPrivateHistory(opened(await fold({ earlier: read(one), steps: [] })), rules)).toMatchObject({ now: privateHead(h(2), amount(70n)), steps: 1 })
     expect(await why({ steps: [] })).toBe('private-history:input')
     // Nothing is proved of a step or a history that has no proof, or one by another image
-    await expect(fold({ steps: [{ ...steps[0]!, receipt: utf8('none') }] })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
+    await expect(fold({ steps: [{ ...steps[0]!, proof: utf8('wasm-native/ none') }] })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
     await expect(fold({ steps: [await step(0, { image: h(7) })] })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
     expect(await why({ steps: [await step(0, { image: h(7) })] }, { ...rules, image: h(7) })).toBe(null)
   }, 60_000)
@@ -127,18 +122,4 @@ describe('the history of a private topic', () => {
     // And it can't be hidden one step later
     expect((await fold({ earlier: read(next), steps: [await step(2)] }, folds)).why).toBe('private-history:earlier')
   }, 60_000)
-
-  it('is proved for real by the workflow in this run (process-receipts.yml)', async () => {
-    const step = await runScenario((JSON.parse(readFileSync(CASES, 'utf8')) as Case[]).find(c => c.name === 'private-balance')!.scenario, hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID))
-    const dir = ownedTempDir('folded-case-'), image = h(7), put = (receipt: Uint8Array) => {
-      for (const [name, data] of [['journal.bin', step.journal], ['proof.json', JSON.stringify({ image })], ['receipt.bin', receipt]] as const) writeFileSync(join(dir, name), data)
-    }
-    put(standInReceipt(step.journal, hexToBytes(image)))
-    const { run, rules, now } = await foldedCase(dir)
-    expect(readPrivateHistory(run.fields, rules)).toMatchObject({ now, steps: 1 })
-    // The prover is given the one proof that it has to make a part of this one
-    expect(run.input.proofs?.map(p => [p.imageHex, p.journalHex])).toEqual([[image, bytesToHex(step.journal)]])
-    put(utf8('none'))
-    await expect(foldedCase(dir)).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
-  })
 })

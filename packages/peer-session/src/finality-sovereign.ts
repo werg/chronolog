@@ -42,12 +42,10 @@ export const DEFAULT_MAX_ZK_PROOF_BYTES = 4 * 1024 * 1024
 export const MAX_ZK_PROOF_BYTES = 16 * 1024 * 1024
 
 /** Strictly post-quantum, hash-based STARK proof systems allowed for `zk-validity` domains. */
-export type PqStarkProofSystem = 'plonky3-blake3-stark' | 'risc0-stark' | 'sp1-stark' | 'hash-stark'
+export type PqStarkProofSystem = 'plonky3-blake3-stark' | 'hash-stark'
 
 export const PQ_STARK_PROOF_SYSTEMS: readonly PqStarkProofSystem[] = Object.freeze([
   'plonky3-blake3-stark',
-  'risc0-stark',
-  'sp1-stark',
   'hash-stark',
 ])
 
@@ -472,7 +470,7 @@ export class OptimisticFinalityVerifier {
 /** Domain finality policy backed by a pinned hash-based STARK verifier in the log's `'proof'` registry. */
 export interface ZkValidityPolicy {
   readonly kind: 'zk-validity'
-  /** Name of the verifier entry in the log's `'proof'` registry (e.g. `'zk-shown'`, `'risc0'`). */
+  /** Name of the verifier entry in the log's `'proof'` registry (e.g. `'zk-shown'`, `'wasm-native'`). */
   readonly verifierName: string
   /** Pinned CAS ref (`cas:sha256-<64hex>`) of the hash-based STARK verifier program. */
   readonly verifierRef: string

@@ -1,12 +1,11 @@
 import { isModuleRejection, WASM_TOO_COMPLEX_REJECTION } from './wasm-compile-budget.js'
 import { startsWithFloat } from './wasm-call-types.js'
 import { isDynamicMain } from './wasm-dynamic-linking.js'
-import { bytesToBase64, bytesToHex, compileAsyncFirst, decodeUtf8, hexToBytes, instantiateWasm, runJournal, sha256Sync, stateRun, utf8, WasmModuleCache, type RunField, type StatedRun } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, compileAsyncFirst, decodeUtf8, hexToBytes, instantiateWasm, stateRun, utf8, WasmModuleCache, type RunField, type StatedRun } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { getProllyEntrySync } from '@chronolog/prolly/sync'
 import { casRef, computeBlobDagHash, contentResourceHashes, parseCasRef, readBlobDag, type CasNode, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
-import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
   executeWasiProcV3, wasiProcV3Packages, wasiProcV3Stdin, WASI_PROC_V3_PROFILE,
@@ -17,9 +16,9 @@ import { getCommittedVfsChildren, INVALID_READ, TOPIC_ANSWER_LIMITS, topicQueryK
 import { hasWasmExceptions, lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { hasWasmThreads, lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
 import { WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
-import { HEX64, isRecord, jsCompare, limitsDoc, normalizeWasiProcessInvocation, wasiProcessContent, wasiProcessFields, type WasiProcessExecutable, type WasiProcessInvocation, type WasiProcessStreams } from './wasi-process-statement.js'
+import { HEX64, isRecord, jsCompare, limitsDoc, normalizeWasiProcessInvocation, wasiProcessContent, wasiProcessFields, type GivenProof, type WasiProcessExecutable, type WasiProcessInvocation, type WasiProcessStreams } from './wasi-process-statement.js'
 
-/** Runs a process as a proof of it has to: the statement of the run, and the witness for the guest. */
+/** Runs a process as a proof of it has to: the statement of the run, and the witness for the prover. */
 
 export const WASI_PROCESS_INPUT_FORMAT = 'chronolog-wasi-proof-input/v4' as const
 
@@ -27,14 +26,14 @@ export const WASI_PROCESS_INPUT_FORMAT = 'chronolog-wasi-proof-input/v4' as cons
 export const LOWERINGS: ReadonlySet<string> = new Set([WASM_EXCEPTION_LOWERING, WASM_THREADS_LOWERING, `${WASM_EXCEPTION_LOWERING}+${WASM_THREADS_LOWERING}`])
 
 /**
- * The module a proof names for a program: the program itself, unless it throws or catches or has threads. The guest
+ * The module a proof names for a program: the program itself, unless it throws or catches or has threads. The prover
  * runs neither exception nor atomic instructions, and neither does the runtime: both run what the lowerings of these names
  * make of it, plain Wasm, so a proof is about that module. Whoever checks a proof makes it from the program's own bytes
  * again. Throws for exceptions and threads that cannot be lowered (the runtime rejects them).
  */
 export function wasiProcessProofModule(bytes: Uint8Array): { readonly bytes: Uint8Array; readonly lowering?: string } {
   let throwsOrCatches = false, threads = false
-  try { throwsOrCatches = hasWasmExceptions(bytes); threads = hasWasmThreads(bytes) } catch { /* malformed: rejected as it is, by the guest too */ }
+  try { throwsOrCatches = hasWasmExceptions(bytes); threads = hasWasmThreads(bytes) } catch { /* malformed: rejected as it is, by the prover too */ }
   const lowerings: string[] = []
   const by = (name: string, lower: (bytes: Uint8Array) => Uint8Array, what: string): void => {
     try { bytes = lower(bytes) } catch (error) { throw new Error(`WASI_PROCESS_NOT_PROVABLE:${what}`, { cause: error }) }
@@ -46,7 +45,7 @@ export function wasiProcessProofModule(bytes: Uint8Array): { readonly bytes: Uin
   return lowerings.length === 0 ? { bytes } : { bytes, lowering: lowerings.join('+') }
 }
 
-/** Imports the `posix/v1` host refuses; any call makes a run unprovable. `zk_verify` has rules of its own (`proofChecked`). */
+/** Imports the `posix/v1` host refuses; any call makes a run unprovable. */
 const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
   chronolog_proc: new Set(['deflate_raw', 'inflate_raw']),
 }
@@ -55,10 +54,10 @@ interface ImportWatch {
   /** Host calls in progress: a child instance is created inside its parent's call. */
   active: number
   violations: string[]
-  /** The run has POSIX processes: how deep the jobs it starts inside its own calls nest depends on frames that no guest has. */
+  /** The run has POSIX processes: how deep the jobs it starts inside its own calls nest depends on frames that no prover has. */
   posix?: boolean
   /** The other proofs that the run found to hold, once each, in the order of first use. */
-  readonly proofs: Map<string, WasiProcessInnerProof>
+  readonly given: Map<string, GivenProof>
 }
 
 /** Wrap an import object to track host-call nesting and record calls outside the provable profile. */
@@ -80,16 +79,9 @@ function guardImports(imports: WebAssembly.Imports, watch: ImportWatch): WebAsse
   return out
 }
 
-// --- Running for a proof, and the guest witness -------------------------------------------
+// --- Running for a proof, and the witness -------------------------------------------
 
-/** A proof that a run took. The prover makes it a part of the run's own, so nobody else needs it. */
-export interface WasiProcessInnerProof {
-  readonly receiptBase64: string
-  readonly journalHex: string
-  readonly imageHex: string
-}
-
-/** Everything the guest is given (`chronolog-wasi-proof-input/v4`). */
+/** Everything the prover is given (`chronolog-wasi-proof-input/v4`). */
 export interface WasiProcessProofInput {
   readonly format: typeof WASI_PROCESS_INPUT_FORMAT
   /** A module as a path the prover resolves, or `base64:<bytes>`. */
@@ -104,8 +96,6 @@ export interface WasiProcessProofInput {
   readonly saltHex: string
   /** What the run is for: the bytes of `place`. */
   readonly placeHex: string
-  /** The reference image, by which the run takes other proofs. Zero for a public run that took none. */
-  readonly byHex: string
   readonly packageInodes: boolean
   readonly queriesLog: boolean
   readonly packages: Readonly<Record<string, string>>
@@ -125,12 +115,10 @@ export interface WasiProcessProofInput {
   /** Recorded answers by `canonicalJson([topic, query])`, as their exact JSON text. */
   readonly answers: readonly { readonly key: string; readonly answerJson: string }[]
   readonly users: readonly { readonly key: string; readonly value: JsonValue }[]
-  /** The other proofs that the run took, in the order it did, once each. The guest isn't given them: the prover resolves its assumptions with them. */
-  readonly proofs?: readonly WasiProcessInnerProof[]
 }
 
 export interface WasiProcessRun {
-  /** The runtime's own result; a guest trap surfaces as `{ rejected: 'wasi:trapped' }`. */
+  /** The runtime's own result; a trap of the program surfaces as `{ rejected: 'wasi:trapped' }`. */
   readonly output: JsonValue
   /** What stdout and stderr hold where the output names them by reference. */
   readonly streams: WasiProcessStreams
@@ -147,10 +135,8 @@ export interface WasiProcessRun {
   /** The bytes of every field, and the run's name over them. Of a hidden run only its owner has these. */
   readonly fields: Readonly<Record<RunField, Uint8Array>>
   readonly stated: StatedRun
-  /** What a proof of the run shows. */
-  readonly journal: Uint8Array
   readonly invocation: WasiProcessInvocation
-  /** The guest witness. Modules are named by `moduleName` (default: inline base64). */
+  /** The witness. Modules are named by `moduleName` (default: inline base64). */
   readonly input: WasiProcessProofInput
 }
 
@@ -178,7 +164,7 @@ function entryWitness(raw: Uint8Array): JsonValue {
 
 /**
  * Run a process with the ordinary runtime and state it as a proof of this run must, with the
- * witness the guest opens. Throws `WASI_PROCESS_NOT_PROVABLE` when the run used
+ * witness that the prover opens. Throws `WASI_PROCESS_NOT_PROVABLE` when the run used
  * the runtime outside the `posix/v1` profile.
  */
 /** Modules the proof runs instantiate, by metered-module hash (compiled once per process). */
@@ -225,27 +211,18 @@ export async function runWasiProcessForProof(
     readonly salt?: Uint8Array
     /** What the run is for, in the bytes that whoever checks a proof of it expects. Default: nothing. */
     readonly place?: Uint8Array
-    /** The image by which the run takes other proofs (default: the pinned one). Only fixtures name another, so that they outlive it. */
-    readonly by?: Uint8Array
     /** How the witness names a module (default `base64:`). */
     readonly moduleName?: (ref: string, bytes: Uint8Array) => string
-    /** The run is for an SP1 guest: the other proofs that it takes are SP1's, and not RISC Zero's. */
-    readonly allowSp1HostImports?: boolean
   },
 ): Promise<WasiProcessRun> {
   const { descriptor, inputs, cas, context } = options
   const partition: CasPartition = options.partition
   if (descriptor.processes !== undefined && descriptor.processes !== 'posix-processes-v1') throw new Error('WASI_PROCESS_NOT_PROVABLE:processes')
-  const hidden = options.salt !== undefined && options.salt.some(b => b !== 0), place = options.place ?? new Uint8Array()
-  const reference = options.by ?? hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID)
-  if (reference.length !== 32) throw new Error('WASI_PROCESS_REFERENCE_INVALID')
-  // SP1 proofs do not hide.
-  if (hidden && options.allowSp1HostImports === true) throw new Error('WASI_PROCESS_NOT_PROVABLE:hidden_sp1')
+  const place = options.place ?? new Uint8Array()
   const name = options.moduleName ?? ((_ref: string, bytes: Uint8Array) => `base64:${bytesToBase64(bytes)}`)
   const captured: { bytes: Uint8Array | undefined; fuel: WebAssembly.Global | undefined; fuelRemaining: number | undefined } & ImportWatch = {
     bytes: undefined, fuel: undefined, fuelRemaining: undefined, active: 0, violations: [],
-    proofs: new Map<string, WasiProcessInnerProof>(),
-    posix: descriptor.processes !== undefined,
+    posix: descriptor.processes !== undefined, given: new Map(),
   }
   const programs = new Map<string, {
     ref: string; bin: string; wasmHash: string; bytes: Uint8Array; toolEnv: Readonly<Record<string, string>>; limits?: ChronologProgramLimits
@@ -291,7 +268,7 @@ export async function runWasiProcessForProof(
     captured.fuelRemaining = undefined
     captured.active = 0
     captured.violations.length = 0
-    captured.proofs.clear()
+    captured.given.clear()
     opened.clear()
     got.clear()
     made.clear()
@@ -317,11 +294,11 @@ export async function runWasiProcessForProof(
           return guardImports(imports, captured)
         },
         fuelRemaining: rem => { captured.fuelRemaining = rem },
-        proofChecked: ({ profile, receipt, journal, image }, told) => {
-          // A guest can show that a proof holds and not that one doesn't, and only of its own proof system. What was told of a Wasm-native proof has no place in a name yet
-          if (told !== 1 || profile !== (options.allowSp1HostImports === true ? 'sp1-rv64-wasi/v1' : 'risc0-wasi/v1')) { captured.violations.push('chronolog_proc.zk_verify'); return }
-          const imageHex = bytesToHex(image ?? reference), journalHex = bytesToHex(journal), key = `${imageHex} ${journalHex}`
-          if (!captured.proofs.has(key)) captured.proofs.set(key, { receiptBase64: bytesToBase64(receipt), journalHex, imageHex })
+        proofChecked: ({ run, image = new Uint8Array(32), module }, told) => {
+          // A run can say that a proof held, by what a hidden program is known by, and not that one didn't
+          if (told !== 1 || module !== undefined) { captured.violations.push('chronolog_proc.zk_verify'); return }
+          const key = `${bytesToHex(image)} ${bytesToHex(run)}`
+          if (!captured.given.has(key)) captured.given.set(key, { image, run })
         },
       },
     })
@@ -329,7 +306,7 @@ export async function runWasiProcessForProof(
   try {
     result = await attempt()
   } catch (error) {
-    // The default profile surfaces a guest trap as the engine's RuntimeError.
+    // The default profile surfaces a trap of the program as the engine's RuntimeError.
     if (!(error instanceof WebAssembly.RuntimeError) || captured.fuel === undefined) throw error
     result = { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
@@ -382,10 +359,7 @@ export async function runWasiProcessForProof(
       : captured.fuelRemaining !== undefined ? invocation.maxFuel - captured.fuelRemaining
         : captured.fuel === undefined ? 0
           : invocation.maxFuel - (Number(captured.fuel.value as bigint) + rootFloor)
-  // A hidden run always names the image, or everybody would see which one took proofs. A program names an SP1 proof's image itself, so that the run rests on none.
-  const proofs = [...captured.proofs.values()], by = options.allowSp1HostImports !== true && (hidden || proofs.length > 0) ? reference : new Uint8Array(32)
-  const given = proofs.map(p => ({ image: hexToBytes(p.imageHex), journalSha256: sha256Sync(hexToBytes(p.journalHex)) }))
-  const fields = wasiProcessFields({ module: moduleRef, invocation, place, reads: observed, output: result.output, fuelUsed, given, streams })
+  const fields = wasiProcessFields({ module: moduleRef, invocation, place, reads: observed, output: result.output, fuelUsed, given: [...captured.given.values()], streams })
   const stated = stateRun(invocation.salt, fields)
 
   // The witness: committed entries and listings, answers and accounts, and of the packages and files only the nodes that the run opened.
@@ -424,7 +398,7 @@ export async function runWasiProcessForProof(
     module: name(moduleRef, rootModule?.bytes ?? new Uint8Array(0)),
     args: invocation.args, env: invocation.env, stdinBase64: bytesToBase64(invocation.stdin),
     timeMs: invocation.timeMs, intentId: invocation.intentId, maxFuel: invocation.maxFuel, maxMemoryBytes: invocation.maxMemoryBytes,
-    saltHex: bytesToHex(invocation.salt), placeHex: bytesToHex(place), byHex: bytesToHex(by), packageInodes: invocation.packageInodes, queriesLog: invocation.queriesLog,
+    saltHex: bytesToHex(invocation.salt), placeHex: bytesToHex(place), packageInodes: invocation.packageInodes, queriesLog: invocation.queriesLog,
     packages: invocation.packages,
     executables: [...programs].map(([key, p]) => ({
       package: p.ref, bin: p.bin, module: name(modules.get(key)!.ref, modules.get(key)!.bytes), env: p.toolEnv, ...(limitsDoc(p.limits) === undefined ? {} : { limits: limitsDoc(p.limits)! }),
@@ -435,11 +409,9 @@ export async function runWasiProcessForProof(
     drive: { mounted: treeRoot !== null, entries, dirs, nodes: [...nodes.keys()].sort().map(h => nodes.get(h)!) },
     answers: observedAnswers.map(([key, answer]) => ({ key, answerJson: JSON.stringify(answer) })),
     users,
-    // An SP1 prover gets them with their verifying keys, not from here
-    ...(proofs.length === 0 || options.allowSp1HostImports === true ? {} : { proofs }),
   }
   const named = contentResourceHashes(isRecord(result.output) ? [result.output.writes] : []).filter(hash => made.has(hash)).map(hash => casRef(hash))
-  return { output: result.output, streams, made: [...new Set([...wasiProcessContent(result.output), ...named])], reads: result.reads, observed, fuelUsed, module: moduleRef, fields, stated, journal: runJournal(stated.run, by), invocation, input }
+  return { output: result.output, streams, made: [...new Set([...wasiProcessContent(result.output), ...named])], reads: result.reads, observed, fuelUsed, module: moduleRef, fields, stated, invocation, input }
 }
 
 export const wasiProcessSaltFromHex = (hex: string): Uint8Array => {

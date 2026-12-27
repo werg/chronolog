@@ -26,7 +26,7 @@ interface ProverExports {
   readonly chronolog_prover_alloc: (size: number) => number
   readonly chronolog_prover_prove: (asked: number, length: number, mostWords: number) => bigint
 }
-export interface WasmNativeProved { readonly run: Uint8Array; readonly receipt: Uint8Array }
+export interface WasmNativeProved { readonly run: Uint8Array; readonly proof: Uint8Array }
 
 let compiled: Promise<WebAssembly.Module> | undefined
 const proverModule = (): Promise<WebAssembly.Module> => compiled ??= (async () => {
@@ -50,5 +50,5 @@ export async function proveWasmNative(asked: Uint8Array, mostWords = MOST_WORDS)
     const why = new TextDecoder().decode(bytes)
     throw new Error(`${why.startsWith('too large') ? 'WASM_NATIVE_TOO_LARGE' : 'WASM_NATIVE_NO_PROOF'}: ${why}`)
   }
-  return { run: bytes.slice(0, 32), receipt: bytes.slice(64) }
+  return { run: bytes.slice(0, 32), proof: bytes.slice(64) }
 }

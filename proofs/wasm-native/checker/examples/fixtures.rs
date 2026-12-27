@@ -100,8 +100,8 @@ fn folded(out: &str, name: &str, module: &[u8], [public, secret]: [Question; 2])
 
 fn main() {
     let out = std::env::args().nth(1).expect("a directory");
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
-    let cases = std::fs::read(fixtures.join("../../system/cases.json")).expect("the cases");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../system/fixtures");
+    let cases = std::fs::read(fixtures.join("../cases.json")).expect("the cases");
     let cases: Value = serde_json::from_slice(&cases).expect("the cases");
     if std::env::var_os("UNFOLDED").is_none() {
         command(Path::new(&out));
@@ -187,8 +187,8 @@ fn main() {
 /// A command that starts another program: a run with the system, by one folded proof. A device makes the roots of its modules (`roots.bin`) itself.
 fn command(out: &Path) {
     let start = std::time::Instant::now();
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
-    let cases = std::fs::read(fixtures.join("../../system/cases.json")).expect("the cases");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../system/fixtures");
+    let cases = std::fs::read(fixtures.join("../cases.json")).expect("the cases");
     let cases: Value = serde_json::from_slice(&cases).expect("the cases");
     let mut all = cases.as_array().expect("a list").iter();
     let input = &all.find(|c| c["name"] == COMMAND).expect("the case")["input"];
@@ -238,7 +238,7 @@ fn with_system(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
 /// The same again with so many modules besides, real programs that the run never starts: what a check takes with each. Not among the examples that are kept (`MODULES`: how many, several numbers).
 fn many_modules(asked: impl Fn() -> Invocation, module: &[u8], n: usize, out: &Path) {
     let start = std::time::Instant::now();
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../system/fixtures");
     let files = ["", "posix-v1", "wat"].into_iter().flat_map(|dir| std::fs::read_dir(here.join(dir)).into_iter().flatten());
     let mut paths: Vec<_> = files.map(|f| f.expect("a file").path()).filter(|p| p.extension().is_some_and(|e| e == "wasm")).collect();
     paths.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).map_or(0, |m| m.len())));

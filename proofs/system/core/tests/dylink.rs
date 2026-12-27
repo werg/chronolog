@@ -397,7 +397,7 @@ fn loads(library: &str) -> Result<chronolog_wasi_proof_core::statement::Outcome,
     use chronolog_wasi_proof_core::statement::Invocation;
     use chronolog_wasi_proof_core::{content::CasNode, vfs::VfsEntry};
 
-    let fixture = |name: &str| std::fs::read(format!("{}/../../wasi/fixtures/posix-v1/{name}.wasm", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let fixture = |name: &str| std::fs::read(format!("{}/../fixtures/posix-v1/{name}.wasm", env!("CARGO_MANIFEST_DIR"))).unwrap();
     let bytes = fixture(library);
     let mut page = bytes.clone();
     page.resize(4096, 0);
