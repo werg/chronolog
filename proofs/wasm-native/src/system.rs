@@ -147,6 +147,23 @@ pub fn pin(chips: &[(&Chip, usize)], pins: &[Vec<u64>], log_inverse_rate: usize)
     places.pin(&columns, &ntt(places.log_domain()))
 }
 
+/// Only the root of the same, with room for hardly more than what is given.
+pub fn root(chips: &[(&Chip, usize)], pins: &[Vec<u64>], log_inverse_rate: usize) -> Root {
+    assert_eq!(pins.len(), chips.len());
+    let of: Vec<(usize, usize)> = chips.iter().map(|(c, n)| (c.pinned_words().0, *n)).collect();
+    for ((n, log), pins) in of.iter().zip(pins) {
+        assert!(pins.len() <= n << log && (*n == 0 || pins.len().is_multiple_of(*n)));
+    }
+    let lens = pinned_lens(chips.iter().map(|(c, n)| (*n, c.pinned_words())));
+    let places = Pins::new(lens, log_inverse_rate).expect("pinned columns");
+    // They are given row by row
+    let word = |t: usize, at: usize| {
+        let (n, log) = of[t];
+        pins[t].get((at & ((1 << log) - 1)) * n + (at >> log)).copied().unwrap_or(0)
+    };
+    places.root::<Packed, _>(word, &ntt(places.log_domain()))
+}
+
 fn ntt(log_domain: usize) -> NeighborsLastMultiThread<GaoMateerPreExpanded<B128>> {
     let domain = GaoMateerPreExpanded::generate(log_domain);
     NeighborsLastMultiThread::new(domain, rayon::current_num_threads().ilog2() as usize)

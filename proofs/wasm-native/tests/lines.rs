@@ -168,6 +168,18 @@ fn a_check_goes_by_roots_alone() {
     assert!(roots.len() > 1 && (1..roots.len()).all(|n| !roots[..n].contains(&roots[n])));
 }
 
+/// Whoever only checks makes no commitment, for which it has no room.
+#[test]
+fn a_root_is_the_one_of_the_commitment() {
+    let mut all: Vec<Module> = [0, 5, 3000].map(|n| Modules::of(&program(5, n)).unwrap().1.0.remove(0)).into();
+    all.extend(Modules::of(&stated::program(&fixture("tool.wasm")).unwrap()).unwrap().1.0);
+    for module in all {
+        for rate in [1, 2, 3] {
+            assert_eq!(module.root(rate), module.pin(rate).root, "{:?} at {rate}", module.log_rows);
+        }
+    }
+}
+
 /// What is said of a module depends on nothing else that the run knows, wherever it stands.
 #[test]
 fn a_module_has_the_same_tables_in_every_place() {

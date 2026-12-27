@@ -7,8 +7,8 @@ use crate::{
     Error,
     chip::{Chip, Columns, Lin},
     machine::{LEAST, MEMORY, NUMBERS, OWNER, WINDOW, tag},
-    system::{Packed, pin},
-    wide::{PinSize, Pinned},
+    system::{Packed, pin, root},
+    wide::{PinSize, Pinned, Root},
 };
 
 /// Above so many bits of a line's number is that of its module.
@@ -240,6 +240,12 @@ impl Module {
     pub fn pin(&self, log_inverse_rate: usize) -> Pinned<Packed> {
         let chips = self.chips(0);
         pin(&chips.each_ref().map(|(c, n)| (c, *n)), &self.pins, log_inverse_rate)
+    }
+
+    /// Its root alone, for whoever proves nothing.
+    pub fn root(&self, log_inverse_rate: usize) -> Root {
+        let chips = self.chips(0);
+        root(&chips.each_ref().map(|(c, n)| (c, *n)), &self.pins, log_inverse_rate)
     }
 
     /// Both tables in place `n` of a shard. `read`: which lines the run reads, by their numbers in the module; `gives`: whether this shard gives the cells. The first does both, and the others neither.
