@@ -15,6 +15,8 @@ import { joinBytes } from '@chronolog/canonical'
 /** The fuel of one turn, after which a process lets the others go on. */
 export const PROCESS_TURN_FUEL = 100_000_000
 export const PROCESS_PIPE_CAPACITY = 65_536
+/** What a pipe takes from a program that has no form that stops, where that would have to wait for another process to read. */
+const UNSTOPPED_PIPE_BYTES = 64 * 1024 * 1024
 /** The work that stands for a second, on the clocks and in a wait with a time limit. */
 export const PROCESS_WORK_PER_SECOND = 1_500_000_000
 /** So much work, in nanoseconds. */
@@ -766,15 +768,24 @@ export class ProcessSchedule {
 
   /**
    * How many of `bytes` the process may write now (`put`). 0: none, and with `wait` it waits for room; `EPIPE`: nobody can read
-   * them.
+   * them. `stays`: its program cannot stop where it waits.
    */
-  mayWrite(pid: number, pipe: number, bytes: number, wait: boolean): number | 'EPIPE' {
+  mayWrite(pid: number, pipe: number, bytes: number, wait: boolean, stays = false): number | 'EPIPE' {
     const at = this.#pipes.get(pipe)
     if (at === undefined || at.read.size === 0) return 'EPIPE'
-    const room = Math.max(0, PROCESS_PIPE_CAPACITY - at.length), whole = Math.min(bytes, PROCESS_PIPE_ATOMIC)
+    const room = this.roomFor(pid, pipe, wait && stays), whole = Math.min(bytes, PROCESS_PIPE_ATOMIC)
     if (room >= whole) return Math.min(room, bytes)
     if (wait) this.#block(pid, { kind: 'pipe', ends: [{ pipe, end: 'write' }], room: whole })
     return 0
+  }
+  /**
+   * How much goes into `pipe` before `pid` has to wait. The others run inside the wait of one that `stays`, and a reader that then
+   * waits there for more would never get it: such a one writes on, unless nobody else could read.
+   */
+  roomFor(pid: number, pipe: number, stays: boolean): number {
+    const { length, read } = this.#pipes.get(pipe)!
+    const others = read.size > (read.has(pid) ? 1 : 0)
+    return Math.max(0, (stays && others ? UNSTOPPED_PIPE_BYTES : PROCESS_PIPE_CAPACITY) - length)
   }
   /**
    * What is written to `pipe` comes from outside the job, by `put` between two steps: who waits to read it waits for that. A checkpoint does not say so:
