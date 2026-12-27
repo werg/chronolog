@@ -1,0 +1,13 @@
+[package]
+name = "chronolog-wasm-state"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "The state between two slices of a job: the runtime's tree of memory pages, and the hash that names a state (docs/WASM_NATIVE_JOBS.md)"
+
+[lib]
+name = "state"
+
+[dev-dependencies]
+sha2 = "0.11.0"

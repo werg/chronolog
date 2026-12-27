@@ -3,7 +3,7 @@ import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
-import { topicView } from './topic-view.js'
+import { topicView, withEntry } from './topic-view.js'
 import { blake3Sync, bytesToHex, CanonicalError, equalBytes, hexToBytes, setOwn, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
@@ -2479,7 +2479,7 @@ export class DomainFoldEngine {
             authorityGrants: () => {
               const table = row.authority.grants?.(row.authorityPosition)
               // A key whose write joins an open page holds its role's words from this write on
-              return joins === undefined || joins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: joins.words }
+              return joins === undefined || joins.words.length === 0 ? table : withEntry(table, authorHex, joins.words)
             },
             // Each of these is of the moment it is asked for, whatever commits while the program runs
             foldHeads: () => {
@@ -2717,7 +2717,7 @@ export class DomainFoldEngine {
                 declaredCapabilities: () => row.authority.declaredCapabilities?.(row.authorityPosition),
                 authorityGrants: () => {
                   const table = row.authority.grants?.(row.authorityPosition)
-                  return targetJoins === undefined || targetJoins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: targetJoins.words }
+                  return targetJoins === undefined || targetJoins.words.length === 0 ? table : withEntry(table, authorHex, targetJoins.words)
                 },
                 foldHeads: () => ctx.foldHeads(),
                 topicPrograms: () => ctx.topicPrograms(),

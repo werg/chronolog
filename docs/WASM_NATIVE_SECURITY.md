@@ -1,0 +1,82 @@
+# Wasm-native proofs: the argument, its error, what is open
+
+A review of `proofs/wasm-native` as of main `ab86c0fb2` (format 2), its floats as of `b0af4dbfa`, and runs with the system (`system.wasm`) as of `405361bc6`. How it works is in [WASM_NATIVE_PROOFS.md](WASM_NATIVE_PROOFS.md).
+
+**Claim.** If `stated::verify` (or `verify_hidden` with `verify_translation`) accepts, then the program has a run, by the reference's rules, whose name is the one shown, and such a run can be
+extracted from the prover. A proof with a secret shows only the statement, its size class and its number of shards. With the system, it also shows that the system ran and which modules the run may start (see Open).
+
+**Assumptions.**
+1. BLAKE3's compression is a random function. The hash trees are upstream's BLAKE3. The transcript (`drawn.rs`) chains single compressions, with flag bits 16 to 18, which BLAKE3 never
+   sets, for what is said, what is drawn and further draws. The length of the last block is in the compression, so no two transcripts give the same chain.
+2. Proximity gaps hold in the unique-decoding regime. These are proved: BCIKS20 for lines, Diamond–Gruen 2025 (eprint 2024/1351) for interleaved and tensor combinations, and DP24 (eprint 2024/504)
+   for FRI-Binius. No list-decoding conjecture is used.
+3. Upstream Binius64 `bd4114b` is sound, and its hiding parts hide: the m4 reduction, ring switching, `prodcheck`, BaseFold with its pad, and Iron Spartan's wrapper.
+4. `lower/`, `seal.wasm` and `translate.wasm` match the reference. This is tested, not proved.
+
+## Soundness
+
+| Step | Code | Why it holds |
+| --- | --- | --- |
+| The statement is bound before any challenge: shown words, boundary, hiding flag, chips and sizes, pinned root, number of shards. Several shards draw from all roots. | `system.rs` `about`, `shared`; `observe_words` first | Every item is hashed with a length. Rate and queries are fixed by the verifier. |
+| The proof bytes are canonical. | `finalize`; the root is the first 32 bytes | `tests/attacks.rs` `every_byte_of_a_proof_counts`; `cheats.rs` `shards_belong_together` |
+| The commitment opens to tables. | `wide.rs` `verify` | Merkle binding and proximity. The lane weights are drawn after the lane values. |
+| Claims on bits become one point. | `opening.rs` | Sumchecks and ring switching. A table's weight is cut at its true length. |
+| Every row satisfies its chip. | `arith.rs` | m4 (A3) |
+| Tagged tuples balance, as multisets, over all shards and the boundary. | `bus.rs` `verify`, `balanced` | The product of `β + on·tag·γ0 + Σγj·wj` over GF(2^128): products, because sums would count mod 2. This needs selectors that are bits (`every_selector_is_a_bit`, and `the_check_of_selectors_sees_one_that_is_free` shows the check isn't empty) and one length per tag (`every_tag_has_one_length`). |
+| A float row says the reference's bits. | `float.rs` `sum`, `product` | Each word that the prover finds is fixed by a constraint: the shifts by "nothing lost" and "first bit at 62, or the exponent is 0"; a quotient by `q·y = x·2^64 + r` with `r < y`; a root by `q² = x·2^64 + r` with `r < 2q`; the exponent, rounding, specials and sign by single bits. A NaN is always the canonical one, and the width comes from the line's constant. "The exponent is not below 0" is needed: without it, the sum of the two least subnormals can say infinity (`tests/float_attacks.rs`). A root's bound lets an exact root also be given as one more with a rest; that rounds the same, because an exact root has at most 27 significant bits. |
+| The tuples are one run. | `machine.rs` | **Control:** one path from the start to the one `END`. A cycle would need the time to wrap, which takes 2^60 rows, and at most 2^52 are possible. **Memory:** `specs/lean/WasmNativeMemory.lean` (Lean 4, no `sorry`) proves that a balanced bus where each access reads an earlier time is a consistent history, and each cell is opened once by the rising chain. **Program and fuel:** the read counts and the fuel chain can't wrap (high word 0, no carry). |
+| A program can't act as the system. | `machine.rs`, `lower/` `Role::Run` | A frame's word changes only by a line's constant (call, return), by a table entry's step (from the verifier's image), and by the system's own lines (`Go`, the landing). A step is below 2^24, and a frame that reaches bit 29 has no slot cells, so the place never carries into whose slots and memory. A program's addresses lie above 2^31 by its bound. The landing takes line, frame and time from what the machine's row wrote. Only a program's frame can be stopped. |
+| The system takes nothing from the prover unchecked. | `seal/system`, `proofs/system/core` | The prover brings cells only in stdin, args and request, and an unlisted fact opens as zero. What the request holds goes into the question (`grants` has packages, modules by hash, limits, writes) or into `reads`, and file nodes are checked against their hashes. Fuel comes from the time word, which can't carry: less than 2^31. The verifier counts every chip that moves the state: fewer than 2^29 steps. All 16 fields are the reference's `state()`. |
+| The name is computed from the run. | `seal/seal/src/lib.rs` | A4 |
+
+**Hiding.** The simulator has the statement, the class and the shards. It replaces:
+- each inner message: a ciphertext under a one-time key from the precommit oracle;
+- each public claim: we checked every one, and each follows from the challenges and the sizes. With several shards, each ratio is blinded by 256 random bits (`blind`);
+- the opened lane symbols: these are uniform by the pad of `q` rows, and the combined codeword `C = M + Σ w·L` is uniform by the full mask `M`.
+
+**The step that needed a salt.** A Merkle opening carries the sibling leaf's hash. FRI opens `C` on that sibling's coset, so whoever can predict all rows can solve the pad, recompute
+the sibling leaf, and confirm the guess. Name proofs were safe even before, because their rows always hold a 256-bit secret (the run's salt, or a hidden program's). `System` with `hiding` alone was not.
+**Fixed in `ab86c0fb2`:** a random salt of 128 bits in each leaf, hashed and never combined (`wide.rs` `a_leaf_beside_an_opened_one_tells_nothing`), for about 4 KB per proof.
+
+## Error in bits
+
+These are upper bounds as powers of two, from the code's own sizes:
+- queries: `((1+ρ)/2)^q`, per opening, and there are two;
+- code: `8n/|F|`, lanes and folds, for code length `n`;
+- bus: `2N/|F|`, for `N` tuples over all shards. One half is the identity test. The other half is a fingerprint of 0, which would leave `ratio` free.
+
+Everything else is below 2^-115. A forger gets the worst step per hash tried. The rate is 1/2. Before `ab86c0fb2`, `q` was 232 and every size below was accepted:
+
+| Size | queries | code | bus | worst step | one proof |
+| --- | --- | --- | --- | --- | --- |
+| class 22, 1 shard (`private-balance`) | −96.3 | −107.0 | −107.7 | −96.3 | −95.3 |
+| class 25, 1 shard | −96.3 | −104.0 | −104.7 | −96.3 | −95.3 |
+| class 26, 20 shards (a translation) | −96.3 | −103.0 | −99.4 | −96.3 | −95.2 |
+| class 30, 1 shard | −96.3 | −99.0 | −99.7 | −96.3 | −95.1 |
+| class 30, 20 shards | −96.3 | −99.0 | −95.4 | −95.4 | −94.3 |
+| class 30, 65,536 shards (accepted) | −96.3 | −99.0 | −83.7 | −83.7 | −83.7 |
+| `Sizes::Each`, 2^30 rows per chip, 65,536 shards (accepted) | −96.3 | −87.0 | −73.5 | −73.5 | −73.5 |
+
+**From 96 to 100 bits.** The target is 2^-100 for the worst step, which is what a forger's hash tries win. The sum over one proof is reported and not held: holding it would take about 103-bit queries.
+1. **241 queries** in place of 232, from our own `SECURITY_BITS = 100`. This adds 9 queries per opening, about 2% to the proof.
+2. **Cap the sizes.** Classes stop at 29: class 30's code term is 2^-99. Every `System` computes its terms and refuses to exist above 2^-100 a step, and `stated` refuses such sizes before
+   building anything. This allows 64 shards up to class 23, 20 for classes 24 and 25, 4 for 26 and 27, 2 for 28 and 1 for 29. Before this, a forger could pay once for huge tables (accepted
+   down to 2^-73.5) and then try cheap hashes.
+3. **For longer translations:** two independent sets of β, γ for the bus. That squares its term, for about twice the bus's share of proving.
+
+Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2^-100.03), and one proof sums to 2^-99 to 2^-98.2. `tests/limits.rs` checks every class with up to 65,536 shards, and the refusals. A fold of folds adds no worse step. WASM_NATIVE_FOLDING.md agrees, now with the zero-fingerprint half of the bus term.
+
+## Open
+
+- With the system, a proof with a secret shows the set of modules that the run may start, because the verifier builds its facts from them, and that the system ran at all. Hidden sets of programs (stage 6 of WASM_NATIVE_PROCESSES.md) would close this.
+- Hidden sets of programs (stage 6) must keep two things that hold today only because processes are known programs. A space whose cells come by file (a hidden program's lines and image) has no
+  end on its chain, so that chain could run on into a region born later and open its cells as zero: such spaces need an end, or must lie above every region that can be born. And hidden lines must
+  not hold the system's own classes (`Bear`, `Go`, `Settle`): with a system, a hidden `Bear` could begin a region as any other one was.
+- `seal/build.sh --check`, which says that `system.wasm`, `seal.wasm` and `translate.wasm` are what their sources give, runs in no workflow or hook.
+- The lowering, `seal.wasm` and `translate.wasm` are tested, not proved. So are the chips against their instructions: the next machine check is an exporter of constraint systems and a bit-vector
+  proof per chip.
+- Upstream's wrapper and m4 have no published proof that we know of.
+- The `8n/|F|` constant is our reading of the papers. It needs checking against their exact statements.
+- `grown cells` ends its chain on the end cell with no "used" bit. It is safe only because a grown cell needs a `grow` of its page, which the lowering never does beyond the maximum.
+- Pinned columns aren't used by name proofs, only by folds, whose check is fixed by the verifier. Their root is bound in `about`.
+- BLAKE3 has 7 rounds, against SHA-256's 64. Using its compression with our own flags is beyond what BLAKE3's designers claim.

@@ -5,7 +5,8 @@
 \* private (`priv`, chosen at the start): a cut on a private topic limits read too.
 \*
 \* A grant needs admit on its target and every capability of its role there (dominance). Adding to
-\* or removing from a group, and revoking a device, need dominance over the whole subject. Below a
+\* or removing from a group, and revoking a device, need dominance over the whole subject. What is
+\* given lasts no longer than the author has it (`CanAt`). Below a
 \* cut, grants above give non-read capabilities (and read, when private) only to govern holders. A change that leaves no live
 \* principal holding govern without expiry is refused (the non-bricking probe). `escalated` and
 \* `sealBroken` are ghost variables: what an unguarded step would break.
@@ -33,16 +34,21 @@ VARIABLES grant, members, revoked, cut, sealed, now, sealBroken, escalated, priv
 vars == <<grant, members, revoked, cut, sealed, now, sealBroken, escalated, priv>>
 
 SubjectsOf(p) == IF p \in revoked THEN {} ELSE {p} \cup (IF p \in members THEN {G} ELSE {})
-Live(s, t) == (<<s, t>> \in Slots /\ grant[<<s, t>>] # "none" /\ (now = 0 \/ ~Expiring(grant[<<s, t>>]))) = TRUE
-HoldsOn(S, c, t) == (\E s \in S : Live(s, t) /\ c \in RoleCaps(RoleOf(grant[<<s, t>>]))) = TRUE
+LiveAt(s, t, at) == (<<s, t>> \in Slots /\ grant[<<s, t>>] # "none" /\ (at = 0 \/ ~Expiring(grant[<<s, t>>]))) = TRUE
+HoldsAt(S, c, t, at) == (\E s \in S : LiveAt(s, t, at) /\ c \in RoleCaps(RoleOf(grant[<<s, t>>]))) = TRUE
+HoldsOn(S, c, t) == HoldsAt(S, c, t, now)
 \* The evaluator: a subject holds a capability on the target, or on the page above it unless a cut
 \* keeps it from anyone but a govern holder: a non-read capability always, read when the topic is private
-CanSet(S, c, t) ==
-  (HoldsOn(S, c, t) \/ (t = "t" /\ HoldsOn(S, c, "page") /\ (~cut \/ (c = "read" /\ ~priv) \/ HoldsOn(S, "govern", "page")))) = TRUE
+CanAt(S, c, t, at) ==
+  (HoldsAt(S, c, t, at) \/ (t = "t" /\ HoldsAt(S, c, "page", at) /\ (~cut \/ (c = "read" /\ ~priv) \/ HoldsAt(S, "govern", "page", at)))) = TRUE
+CanSet(S, c, t) == CanAt(S, c, t, now)
 Can(p, c, t) == CanSet(SubjectsOf(p), c, t)
 \* Whole-subject dominance: the author holds everything the subject holds, everywhere
 SubjectSet(s) == IF s = G THEN {G} ELSE SubjectsOf(s)
 Dominates(p, s) == (\A c \in Caps, t \in Targets : CanSet(SubjectSet(s), c, t) => Can(p, c, t)) = TRUE
+\* At `at` too, now or once the clock has passed, `p` has what a grant of `v` gives then, or what the group has then
+Lasts(p, t, v, at) == ((at = 1 /\ Expiring(v)) \/ \A c \in RoleCaps(RoleOf(v)) : CanAt(SubjectsOf(p), c, t, at)) = TRUE
+LastsAsGroup(p, at) == (\A c \in Caps, t \in Targets : CanAt({G}, c, t, at) => CanAt(SubjectsOf(p), c, t, at)) = TRUE
 \* Whether some live principal holds govern without expiry, over the given registers
 GovernableIn(gr, mem, rev) == (\E p \in Principals \ rev : \E s \in {p} \cup (IF p \in mem THEN {G} ELSE {}) :
   <<s, "page">> \in Slots /\ gr[<<s, "page">>] = "owner") = TRUE
@@ -64,9 +70,10 @@ Grant(p, slot, v) ==
   /\ grant[slot] # v
   /\ Can(p, "admit", slot[2])
   /\ \A c \in RoleCaps(RoleOf(v)) : Can(p, c, slot[2])
+  /\ Lasts(p, slot[2], v, 1)
   /\ GovernableIn([grant EXCEPT ![slot] = v], members, revoked)
   /\ grant' = [grant EXCEPT ![slot] = v]
-  /\ escalated' = (escalated \/ ~(\A c \in RoleCaps(RoleOf(v)) : Can(p, c, slot[2])))
+  /\ escalated' = (escalated \/ ~(\A at \in {now, 1} : Lasts(p, slot[2], v, at)))
   /\ sealBroken' = (sealBroken \/ slot[2] \in sealed)
   /\ UNCHANGED <<members, revoked, cut, sealed, now, priv>>
 
@@ -84,8 +91,9 @@ AddMember(p, q) ==
   /\ q \notin members
   /\ Can(p, "admit", "page")
   /\ Dominates(p, G)
+  /\ LastsAsGroup(p, 1)
   /\ members' = members \cup {q}
-  /\ escalated' = (escalated \/ ~Dominates(p, G))
+  /\ escalated' = (escalated \/ ~(\A at \in {now, 1} : LastsAsGroup(p, at)))
   /\ UNCHANGED <<grant, revoked, cut, sealed, now, sealBroken, priv>>
 
 RemoveMember(p, q) ==
@@ -129,7 +137,7 @@ Next ==
   \/ \E p \in Principals \ revoked, q \in Principals : AddMember(p, q) \/ RemoveMember(p, q) \/ RevokeDevice(p, q)
   \/ Tick
 
-\* Every grant and membership change was made by an author holding what it gave
+\* Every grant and membership change was made by an author holding what it gave, for as long as it gave it
 NoEscalation == ~escalated
 RevokedHoldsNothing == \A p \in revoked, c \in Caps, t \in Targets : ~Can(p, c, t)
 \* A capability always rests on a grant that has not expired

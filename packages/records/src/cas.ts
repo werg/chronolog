@@ -514,6 +514,8 @@ export class ContentAddressedStore {
   readonly #batches = new Map<CasBatch, BatchData>()
   readonly #publications = new WeakMap<CasPublication, PublicationData>()
   readonly #known = new Map<string, Set<CasPartition>>()
+  /** Of those, the ones read or written here that link nothing, with the size of their payload (`leafSize`). */
+  readonly #leaves = new Map<string, number>()
   readonly #pinned = new Set<string>()
   readonly #pinOwners = new Map<string, Promise<string | null>>()
   #sweepEpoch = 0n
@@ -661,6 +663,30 @@ export class ContentAddressedStore {
   #readable(hash: string, parts: ReadonlySet<CasPartition>, allowed: CasPartition | 'any'): boolean {
     if ((allowed === 'public' || allowed === 'any') && parts.has('public')) return true
     return allowed !== 'public' && parts.has('private') && (this.#scope === null || this.#privateGrants.has(hash))
+  }
+
+  #knowPart(hash: string, partition: CasPartition): void {
+    const parts = this.#known.get(hash)
+    if (parts === undefined) this.#known.set(hash, new Set([partition]))
+    else parts.add(partition)
+  }
+
+  /** The store holds `hash` in `partition`, as was just read or written, and this scope may read it. `node`: what it is, where that is at hand. */
+  #learn(hash: string, partition: CasPartition, node?: CasNode): void {
+    this.#knowPart(hash, partition)
+    this.#grantRead(hash, partition)
+    // JSON is left out: it may name content that it doesn't link (a program's descriptor), so whoever walks reads it
+    if (node !== undefined && node.links.length === 0 && node.bytes[0] !== 0x7b) this.#leaves.set(hash, node.bytes.byteLength)
+  }
+
+  /**
+   * The payload size of a node that links nothing and is no JSON, where this store has seen it and holds it for `partition`; null: read it to know. What
+   * walks a graph for its links or its size needs no more of a leaf, and nearly all nodes are one: the pages of a memory image, the chunks of a file.
+   * What a hash names never changes, so only whether it is still held can, and that is asked each time.
+   */
+  leafSize(hash: string, partition: CasPartition): number | null {
+    const size = this.#leaves.get(hash)
+    return size !== undefined && this.#persisted(hash, partition) ? size : this.#syncParent?.leafSize(hash, partition) ?? null
   }
 
   #persisted(hash: string, partition: CasPartition): boolean {
@@ -868,10 +894,7 @@ export class ContentAddressedStore {
       const verifiedHash = hashAgainstExpected(hash, encoded)
       if (verifiedHash !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
     }
-    const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-    parts.add(partition)
-    this.#known.set(hash, parts)
-    this.#grantRead(hash, partition)
+    this.#learn(hash, partition)
     const shouldPreload = options.preloadCache ?? (partition === 'public' || this.#cache.size < this.#maxCacheEntries)
     if (shouldPreload) this.#touchCache(hash, encoded, partition)
     return true
@@ -889,9 +912,7 @@ export class ContentAddressedStore {
     if (partition === null) return true
     const hash = rest.slice(partition === 'public' ? 4 : 5)
     if (!HEX32.test(hash)) return true
-    const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-    parts.add(partition)
-    this.#known.set(hash, parts)
+    this.#knowPart(hash, partition)
     // A key proves physical presence, not this log's grant. Full exports must still resolve
     // private envelopes even when the session has listed every physical CAS key already.
     if (partition === 'private' && this.#scope !== null && !this.#privateGrants.has(hash)) this.#partial = true
@@ -929,6 +950,7 @@ export class ContentAddressedStore {
 
   #invalidatePresence(): void {
     this.#known.clear()
+    this.#leaves.clear()
     this.#reading.clear()
     this.#privateGrants.clear()
     this.#cache.clear()
@@ -1062,10 +1084,7 @@ export class ContentAddressedStore {
       }
       for (const node of chunk) {
         this.#recent?.add(node.hash)
-        const parts = this.#known.get(node.hash) ?? new Set<CasPartition>()
-        parts.add(node.partition)
-        this.#known.set(node.hash, parts)
-        this.#grantRead(node.hash, node.partition)
+        this.#learn(node.hash, node.partition, node.node)
       }
     }
     return written
@@ -1485,9 +1504,6 @@ export class ContentAddressedStore {
     }
     const written = await this.#persistNodes(stagedMeta, publication)
     for (const meta of stagedMeta) {
-      const parts = this.#known.get(meta.hash) ?? new Set<CasPartition>()
-      parts.add(meta.partition)
-      this.#known.set(meta.hash, parts)
       this.#touchCache(meta.hash, meta.encoded, meta.partition, true)
     }
     return written
@@ -1701,10 +1717,7 @@ export class ContentAddressedStore {
       await assertCasHashesMatch(held)
       for (const { hash, partition, raw } of held) {
         const node = decodeCasNode(raw)
-        const known = this.#known.get(hash) ?? new Set<CasPartition>()
-        known.add(partition)
-        this.#known.set(hash, known)
-        this.#grantRead(hash, partition)
+        this.#learn(hash, partition, node)
         this.#touchCache(hash, raw, partition)
         // Read-ahead is a guess: it may fill only half the retained bound, so the nodes a reader
         // faults on next are still held when a tree is larger than the bound.
@@ -1854,10 +1867,7 @@ export class ContentAddressedStore {
       await assertCasHashesMatch([{ hash, raw }])
       if (epoch !== this.#sweepEpoch) return this.get(hash, allowedPartition, options)
       const node = decodeCasNode(raw)
-      const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-      parts.add(partition)
-      this.#known.set(hash, parts)
-      this.#grantRead(hash, partition)
+      this.#learn(hash, partition, node)
       // decodeCasNode already returned a fresh copy; only a cached node needs a defensive one.
       if (options.cache === false) return node
       this.#touchCache(hash, raw, partition)
@@ -1927,10 +1937,7 @@ export class ContentAddressedStore {
       if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
       for (const { hash, partition, raw } of fetched) {
         const node = decodeCasNode(raw)
-        const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-        parts.add(partition)
-        this.#known.set(hash, parts)
-        this.#grantRead(hash, partition)
+        this.#learn(hash, partition, node)
         if (options.cache !== false) this.#touchCache(hash, raw, partition)
         const positions = missingPositions.get(hash)!
         for (const pos of positions) {
@@ -2019,10 +2026,7 @@ export class ContentAddressedStore {
       await assertCasHashesMatch(fetched)
       if (epoch !== this.#sweepEpoch) return this.#readMany(requests, asStored)
       for (const { hash, partition } of fetched) {
-        this.#grantRead(hash, partition)
-        const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-        parts.add(partition)
-        this.#known.set(hash, parts)
+        this.#learn(hash, partition)
       }
     }
     const handed = new Set<Uint8Array>()
@@ -2051,10 +2055,7 @@ export class ContentAddressedStore {
     const raw = this.#readBody(stored, partition, hash)
     if (raw === null) return null
     if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
-    this.#grantRead(hash, partition)
-    const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-    parts.add(partition)
-    this.#known.set(hash, parts)
+    this.#learn(hash, partition)
     return raw
   }
 
@@ -2140,9 +2141,7 @@ export class ContentAddressedStore {
     if (hashAgainstExpected(hash, plain) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
     // The bytes are the node's whatever a sweep removed meanwhile; whether the store holds it is known only without one
     if (epoch === this.#sweepEpoch) {
-      const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-      parts.add('public')
-      this.#known.set(hash, parts)
+      this.#knowPart(hash, 'public')
     }
     return { plain, body: copyBytes(stored) }
   }
@@ -2363,7 +2362,7 @@ export class ContentAddressedStore {
       const parts = this.#known.get(item.hash)
       if (parts !== undefined) {
         parts.delete(item.partition)
-        if (parts.size === 0) this.#known.delete(item.hash)
+        if (parts.size === 0) { this.#known.delete(item.hash); this.#leaves.delete(item.hash) }
       }
       const cached = this.#cache.get(item.hash)
       if (cached !== undefined) {

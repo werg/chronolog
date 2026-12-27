@@ -8,7 +8,7 @@ import type { VotersThen } from './voting-periods.js'
 import { staticSignerSegments, withStops, withWeights, type NamedEnd, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified entries of the authority, each where it counts; index registers by time. */
 import type { ReferenceResult } from '@chronolog/datalog'
-import type { Ballot, GuestStanding, LogEntry } from '@chronolog/kernel'
+import { lazyRecord, type Ballot, type GuestStanding, type LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import type { Circles } from './circles.js'
@@ -156,6 +156,8 @@ export class LogAuthorityView {
   #timeline: ReturnType<typeof foldLogAuthority> | undefined
   #fold: AuthorityFoldSession | undefined
   readonly #times = new Map<number | string, AuthorityAt>()
+  /** `snapshots()` as a list, for as long as they stay as they are. */
+  #steps: (readonly [number, AuthorityRegisters])[] | undefined
   #version = 0
   /** A fold that this device could not finish may have left a part of itself in `#fold`: the next one starts again. */
   #torn = false
@@ -244,7 +246,7 @@ export class LogAuthorityView {
     this.#past.clear()
     for (const entry of entries) { this.#past.set(entry.id, entry); this.#keepInlineBodies(entry) }
     this.#pastSnapshots = history.snapshots
-    this.#times.clear()
+    this.#moved()
     return 'complete'
   }
 
@@ -255,7 +257,7 @@ export class LogAuthorityView {
     this.#past.clear()
     for (const [id, entry] of read.#entries) if (read.#placed.has(id) && read.positionOf(entry) <= throughMs) { this.#past.set(id, entry); this.#keepInlineBodies(entry) }
     this.#pastSnapshots = new Map([...read.snapshots()].filter(([ms]) => ms <= throughMs))
-    this.#times.clear()
+    this.#moved()
     return 'complete'
   }
 
@@ -307,7 +309,7 @@ export class LogAuthorityView {
     if (fold !== undefined) evaluation = fold.snapshot()
     this.#rows.push(...rows)
     this.#timeline = { registers, evaluation, latestTimeMs, snapshots, fold: fold! }
-    this.#times.clear()
+    this.#moved()
     this.#version++
     return true
   }
@@ -329,6 +331,7 @@ export class LogAuthorityView {
 
   /** Nothing is placed but by the state this view starts from. */
   #unplaced(): void {
+    this.#steps = undefined
     this.#placed.clear()
     this.#settled.clear()
     this.#closedMs = this.#base?.registers.order?.atMs ?? Number.NEGATIVE_INFINITY
@@ -361,7 +364,7 @@ export class LogAuthorityView {
     if (!asFolded) { this.#refold(); return }
     this.#done += rows.length
     if (next === undefined) this.#timeline = { ...this.#timeline!, registers }
-    this.#times.clear()
+    this.#moved()
     this.#version++
   }
 
@@ -406,6 +409,12 @@ export class LogAuthorityView {
     return this.#base !== null && this.#pastSnapshots === null ? this.#base.registers : this.#initial
   }
 
+  /** The registers at some time are others now. */
+  #moved(): void {
+    this.#times.clear()
+    this.#steps = undefined
+  }
+
   /** The registers after each author time this view holds, oldest first: from the genesis, or from the base. */
   * snapshots(): Iterable<readonly [number, AuthorityRegisters]> {
     if (this.#pastSnapshots !== null) yield* this.#pastSnapshots
@@ -439,6 +448,7 @@ export class LogAuthorityView {
 
   #refold(): void {
     this.refolds++
+    this.#steps = undefined
     const rows = this.#open(this.#entries.values()), placed = this.#settled.size > 0 ? this.settled() : undefined
     const folded = perfTime('fold.authority', () => foldLogAuthority(this.#genesis, rows, placed === undefined ? this.#base ?? undefined : { throughMs: this.#closedMs, registers: placed }, this.#check()))
     this.#timeline = folded
@@ -446,7 +456,7 @@ export class LogAuthorityView {
     this.#done = 0
     this.#fold = folded.fold
     this.#torn = false
-    this.#times.clear()
+    this.#moved()
     this.#version++
   }
 
@@ -573,12 +583,14 @@ export class LogAuthorityView {
   /** The registers through `timeMs` (`atTime` without evaluating them). */
   registersAt(timeMs: number): AuthorityRegisters {
     if (timeMs < this.startsAtMs) throw new AuthorityBeforeBaseError(timeMs, this.startsAtMs)
-    let registers = this.#startRegisters()
-    for (const [ms, snapshot] of this.snapshots()) {
-      if (ms > timeMs) break
-      registers = snapshot
+    const steps = this.#steps ??= [...this.snapshots()]
+    let lo = 0
+    for (let hi = steps.length; lo < hi;) {
+      const mid = (lo + hi) >> 1
+      if (steps[mid]![0] > timeMs) hi = mid
+      else lo = mid + 1
     }
-    return registers
+    return lo === 0 ? this.#startRegisters() : steps[lo - 1]![1]
   }
 
   /**
@@ -653,7 +665,7 @@ export class LogAuthorityView {
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
    * as actions, the words they grant (`logCapabilitiesOf`), `agent` for an agent account's devices, and
-   * each circle it is in by its id.
+   * each circle it is in by its id. Somebody's are worked out when they are asked for, everybody's only for whoever lists them.
    */
   grants(cutTimeMs: number, placeMs?: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs, placeMs)
@@ -662,17 +674,18 @@ export class LogAuthorityView {
     if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>())
     const known = tables.get(key)
     if (known?.circles === circles) return known.table
-    const circlesOf = new Map<string, string[]>()
-    for (const [id, circle] of circles) for (const member of circle.keys()) circlesOf.set(member, [...(circlesOf.get(member) ?? []), id])
-    const table: Record<string, string[]> = {}
-    const principals = authorityPrincipals(at.registers)
-    for (const p of [...principals].sort()) {
+    const principals = authorityPrincipals(at.registers), words = new Map<string, readonly string[]>()
+    const wordsFor = (p: string): readonly string[] => {
+      let held = words.get(p)
+      if (held !== undefined || !principals.has(p as PrincipalId)) return held ?? []
       const subject = deviceSubjectOf(p)
       const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities, at.state.withheld(subject) === null)
-      if (caps.includes('read')) caps.push(...(circlesOf.get(subject.slice(4)) ?? []))
-      if (caps.length > 0) table[p] = caps
+      if (caps.includes('read')) for (const [id, circle] of circles) if (circle.has(p as PrincipalId)) caps.push(id)
+      words.set(p, held = caps)
+      return held
     }
-    Object.freeze(table)
+    const has = (p: string): boolean => wordsFor(p).length > 0
+    const table = lazyRecord({ has, names: () => [...principals].sort().filter(has), get: wordsFor })
     tables.set(key, { circles, table })
     return table
   }

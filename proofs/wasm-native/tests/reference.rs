@@ -60,7 +60,7 @@ fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
     for ((c, _), t) in used.iter().zip(&columns) {
         c.check(t).unwrap_or_else(|e| panic!("{e}"));
     }
-    let took = run.shown.fuel + value(lower::SHOWN_FUEL);
+    let took = value(lower::SHOWN_FUEL);
     assert_eq!(
         (took, took + value(lower::SHOWN_CALLS)),
         (instructions, fuel)
@@ -76,7 +76,7 @@ fn agree(wasm: &[u8], args: &[&str], stdin: &[u8], prove: bool) {
 fn sealed_programs() {
     let cases = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../wasi/fixtures/cases.json"
+        "/../system/cases.json"
     ))
     .unwrap();
     let read = |name: &str| {
@@ -403,6 +403,41 @@ fn branches_tables_and_calls() {
     put("(call_indirect (type $f) (i32.const 11) (i32.const 2))".into());
     body += "(call $put (call $swap (i64.const 1) (i64.const -3) (i32.const 9))) (call $two (i32.const 8)) (call $put) (call $put (i64.extend_i32_u))";
     agree(&wat(items, &body, (n + 3) * 8), &[], &[], true);
+}
+
+/// More fuel than a line has room for, before one that begins a call.
+#[test]
+fn a_call_after_much_fuel() {
+    let items = r#"
+  (global $n (mut i32) (i32.const 0))
+  (func $loop (local i32)
+    (loop (global.set $n (i32.add (global.get $n) (i32.const 1)))
+      (br_if 0 (i32.lt_u (local.tee 0 (i32.add (local.get 0) (i32.const 1))) (i32.const 4)))))"#;
+    let much = "(drop (i32.const 1))".repeat(20);
+    let body = format!(
+        "(call $loop) {much} (if (global.get $n) (then (call $loop) {much} (call $loop) {much})) (call $put (i64.extend_i32_u (global.get $n)))"
+    );
+    agree(&wat(items, &body, 8), &[], &[], true);
+}
+
+/// Whether there is a reference, wherever it comes from.
+#[test]
+fn references() {
+    let items = r#"
+  (table $t 4 funcref) (elem (table $t) (i32.const 1) func $put)
+  (global $none funcref (ref.null func)) (global $some funcref (ref.func $put))
+  (func $null (param funcref) (result i64) (i64.extend_i32_u (ref.is_null (local.get 0))))"#;
+    let mut body = String::from("(local $l funcref)");
+    let mut n = 0;
+    for r in ["local.get $l", "ref.null func", "ref.func $put", "global.get $none", "global.get $some"]
+        .into_iter()
+        .map(|r| format!("({r})"))
+        .chain((0..4).map(|i| format!("(table.get $t (i32.const {i}))")))
+    {
+        body += &format!("(call $put (call $null {r}))");
+        n += 8;
+    }
+    agree(&wat(items, &body, n), &[], &[], true);
 }
 
 /// A table whose functions take more or less of the stack, called by one that goes on using its own slots, also from within each other.

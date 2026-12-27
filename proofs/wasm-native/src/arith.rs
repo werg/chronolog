@@ -104,6 +104,10 @@ impl Setup {
         }
     }
 
+    pub fn cs(&self) -> &ConstraintSystem {
+        &self.cs
+    }
+
     pub fn verify<C>(
         &self,
         chip: usize,

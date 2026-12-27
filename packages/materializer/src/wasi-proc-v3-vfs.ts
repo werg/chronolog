@@ -657,6 +657,12 @@ async function loadHeld(
   return cas.ensureLoaded(error.hash, partition, siblingsOf === undefined ? {} : { siblingsOf })
 }
 
+/** `all` from behind `root` on, then from the start; null when it isn't in it. */
+function after(all: readonly string[], root: string): readonly string[] | null {
+  const at = all.indexOf(root)
+  return at < 0 ? null : [...all.slice(at + 1), ...all.slice(0, at)]
+}
+
 /** The stops of one run that load only what it faulted on; each later one also reads ahead (`FaultReadAhead`). */
 const FAULTS_WITHOUT_READ_AHEAD = 4
 const FIRST_READ_AHEAD_BYTES = 256 * 1024
@@ -672,14 +678,23 @@ const FIRST_READ_AHEAD_BYTES = 256 * 1024
 export class FaultReadAhead {
   #stops = 0
   #reading = false
-  readonly #faulted: string[] = []
+  /** Nodes that may hold what a stop is for, and were not held themselves yet: the packages, then what the run stopped for. */
+  #holders: string[]
+  /** What the held ones link, by each link: a run stops hundreds of times, and there are hundreds of packages. */
+  readonly #beside = new Map<string, readonly string[]>()
+  /** The packages' libraries, in the packages' order. */
+  readonly #libraries = new Set<string>()
+  readonly #ofPackages: ReadonlySet<string>
 
   constructor(
     private readonly cas: ContentAddressedStore,
     private readonly partition: CasPartition | 'any',
     private readonly treeRoot: string | null,
-    private readonly packages: Readonly<Record<string, string>>,
-  ) {}
+    packages: Readonly<Record<string, string>>,
+  ) {
+    this.#holders = Object.values(packages).map(parseCasRef)
+    this.#ofPackages = new Set(this.#holders)
+  }
 
   /**
    * After a stop's own load (`loadWasiFault`): what it reads ahead, one stop's at a time. It never fails a run: what is wrong here, the
@@ -687,38 +702,39 @@ export class FaultReadAhead {
    */
   async after(error: MissingDependencyError): Promise<void> {
     const root = error instanceof MissingContentTreeError ? error.treeRoot : error.hash
-    this.#faulted.push(root)
+    this.#holders.push(root)
     if (++this.#stops <= FAULTS_WITHOUT_READ_AHEAD || this.#reading) return
     this.#reading = true
     const bytes = FIRST_READ_AHEAD_BYTES * 2 ** Math.min(this.#stops - FAULTS_WITHOUT_READ_AHEAD - 1, 20)
     try {
-      if (this.treeRoot !== null) await this.cas.readAhead([this.treeRoot], this.partition, bytes)
-      const next = this.#beside(root)
-      if (next.length > 0) await this.cas.readAhead(next, this.partition, bytes)
+      let next = this.#next(root)
+      if (next === null && this.treeRoot !== null) {
+        await this.cas.readAhead([this.treeRoot], this.partition, bytes)
+        next = after(this.#driveContents(), root)
+      }
+      if (next !== null && next.length > 0) await this.cas.readAhead(next, this.partition, bytes)
     } catch { /* read when it is asked for */ } finally { this.#reading = false }
   }
 
-  /** The contents beside `root` in what holds it, those after it first; none when nothing here names it. */
-  #beside(root: string): readonly string[] {
-    const from = (all: readonly string[]): readonly string[] => {
-      const at = all.indexOf(root)
-      return at < 0 ? [] : [...all.slice(at + 1), ...all.slice(0, at)]
-    }
-    const drive = from(this.#driveContents())
-    if (drive.length > 0) return drive
+  /** The contents beside `root` in what holds it, those after it first; null when no package and nothing the run stopped for names it. */
+  #next(root: string): readonly string[] | null {
+    this.#holders = this.#holders.filter(hash => {
+      const node = this.cas.getSyncView(hash, this.partition)
+      if (node === null) return true
+      const lib = this.#ofPackages.has(hash) ? packageNodeOf(node)?.tool?.libRoot : undefined
+      if (lib !== undefined) this.#libraries.add(parseCasRef(lib))
+      for (const link of node.links) if (!this.#beside.has(link)) this.#beside.set(link, node.links)
+      return false
+    })
     // A search path is looked through one library after another (Python's, for a module or a
     // distribution's metadata): those the run has listed, whose index is held
-    const libraries = from(Object.values(this.packages).flatMap(ref => {
-      const node = this.cas.getSyncView(parseCasRef(ref), this.partition), lib = node === null ? undefined : packageNodeOf(node)?.tool?.libRoot
-      return lib !== undefined && this.cas.getSyncView(parseCasRef(lib), this.partition) !== null ? [parseCasRef(lib)] : []
-    }))
-    if (libraries.length > 0) return libraries
-    // Packages, their libraries, and trees read by reference link what they hold
-    for (const holder of [...Object.values(this.packages).map(ref => parseCasRef(ref)), ...this.#faulted]) {
-      const links = from(this.cas.getSyncView(holder, this.partition)?.links ?? [])
-      if (links.length > 0) return links
+    if (this.#libraries.has(root)) {
+      const others = after([...this.#libraries].filter(lib => lib === root || this.cas.getSyncView(lib, this.partition) !== null), root)
+      if (others !== null && others.length > 0) return others
     }
-    return []
+    // Packages, their libraries, and trees read by reference link what they hold
+    const holder = this.#beside.get(root)
+    return holder === undefined ? null : after(holder, root)
   }
 
   /** What the drive's held index leads to, in path order: each file's content, or its entry while that is not held. */
