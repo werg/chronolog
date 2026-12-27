@@ -56,9 +56,16 @@ const NODE: &[u8; 21] = b"\0\0\0\x10chronolog/cas/v1\0";
 /// What stands before a page's bytes: that, a list of two, and in it 4096 bytes. After the page comes [`PAGE_END`], the empty list of what it links to.
 pub const PAGE_HEAD: &[u8; 25] = b"\0\0\0\x10chronolog/cas/v1\0\x82\x59\x10\0";
 pub const PAGE_END: [u8; 1] = [0x80];
+/// Whether these are zeros only, 64 at a time: a proof has steps for each look.
+pub fn is_zero(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<8>();
+    let any = |some: &[[u8; 8]]| some.iter().fold(0, |all, w| all | u64::from_le_bytes(*w)) != 0;
+    let (eights, few) = words.as_chunks::<8>();
+    !eights.iter().any(|e| any(e)) && !any(few) && rest.iter().all(|b| *b == 0)
+}
 /// What a page hashes to, or a hole.
 pub fn page(hash: Hash, bytes: &[u8; PAGE]) -> Digest {
-    if bytes.iter().all(|b| *b == 0) {
+    if is_zero(bytes) {
         return HOLE;
     }
     hash(&[PAGE_HEAD, bytes, &PAGE_END])

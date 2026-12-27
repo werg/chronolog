@@ -1,6 +1,6 @@
 //! Runs a job in slices and says what each takes, and with PROVE set proves each and checks the chain (docs/WASM_NATIVE_JOBS.md).
 //!
-//! `slices <module.wasm or .wat> <quantum> [input]`. MOST_SLICES=n stops after n. LEFT=1 looks for rows that don't fit and for what nothing takes from the bus. Slow. LOG_WORDS: how much is committed to for each shard.
+//! `slices <module.wasm or .wat> <quantum> [input or @file]`. ARGS: its arguments, with a space between two. MOST_SLICES=n stops after n. LEFT=1 looks for rows that don't fit and for what nothing takes from the bus. Slow. LOG_WORDS: how much is committed to for each shard.
 
 use std::time::Instant;
 
@@ -15,16 +15,20 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let module = wat::parse_file(&args[0]).unwrap();
     let quantum = args[1].parse().unwrap();
-    let input = args.get(2).cloned().unwrap_or_default();
+    let input = args.get(2).map_or(vec![], |of| match of.strip_prefix('@') {
+        Some(file) => std::fs::read(file).unwrap(),
+        None => of.clone().into_bytes(),
+    });
+    let arguments = std::env::var("ARGS").unwrap_or("job".into());
     let number =
         |name: &str, otherwise: u64| std::env::var(name).map_or(otherwise, |n| n.parse().unwrap());
     let words = 1 << number("LOG_WORDS", 24);
     let most = number("MOST_SLICES", u64::MAX);
     let prove = std::env::var_os("PROVE").is_some();
     let of = || Invocation {
-        args: vec!["job".into()],
+        args: arguments.split(' ').map(String::from).collect(),
         cwd: "/".into(),
-        stdin: input.clone().into_bytes(),
+        stdin: input.clone(),
         max_fuel: number("FUEL", 1 << 24),
         max_memory_bytes: 1 << 24,
         ..Default::default()

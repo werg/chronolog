@@ -237,6 +237,27 @@ fn a_slice_may_end_inside_of_a_character() {
     assert_eq!((job.fuel, "é€"), (whole.fuel_used, &whole.stdout[..]));
 }
 
+/// As compiled programs do where they give up: the calls have nowhere to go on, and each has a frame all the same.
+#[test]
+fn calls_that_nothing_follows_have_frames_of_their_own() {
+    let module = wat::parse_str(
+        r#"(module (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (func $give_up (param $n i32) (loop $l (br_if $l (local.tee $n (i32.sub (local.get $n) (i32.const 1))))) (call $exit (i32.const 3)))
+  (func $one (param i32) (call $give_up (local.get 0)) (unreachable))
+  (func $other (param i32) (if (local.get 0) (then (call $one (i32.const 50)) (unreachable))) (call $give_up (i32.const 60)) (unreachable))
+  (func (export "_start") (call $other (i32.const 1)) (unreachable)))"#,
+    )
+    .unwrap();
+    let program = slices::program(&module).unwrap();
+    let slices = Slices::of(&program, &module, b"", 40);
+    assert!(slices.names.len() > 3);
+    let job = slices.follow(&module, b"", &slices.came).unwrap();
+    assert_eq!(job.now, Err(slice_outcome(SliceEnd::Ended(End::Exit), 3, 0)));
+    let whole = exec::run(asked(b""), &module).unwrap().result;
+    assert_eq!(job.fuel, whole.fuel_used);
+}
+
 #[test]
 fn no_other_slices_are_the_job() {
     let module = wat::parse_str(JOB).unwrap();

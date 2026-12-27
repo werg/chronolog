@@ -11,7 +11,7 @@ use chronolog_wasi_proof_core::slices::{conclude, is_plain, Asked, How, NOTHING}
 use chronolog_wasi_proof_core::statement::sha256;
 use chronolog_wasm_lower::program::GUEST_LINES;
 use chronolog_wasm_lower::slices::{at_border, sites, FULL};
-use state::{follow, page, Children, Digest, Nodes, Page, Pages, State, HOLE, PAGE};
+use state::{follow, is_zero, page, Children, Digest, Nodes, Page, Pages, State, HOLE, PAGE};
 
 use super::*;
 
@@ -56,6 +56,21 @@ impl Nodes for Whole {
     }
 }
 
+/// The name of a memory that has these pages, and zeros everywhere else.
+fn named<'a>(bytes: u64, all: impl Iterator<Item = (u32, &'a [u8])>) -> Digest {
+    let mut pages = vec![];
+    for (number, of) in all {
+        let is = page(sha256, of.try_into().unwrap_or_else(|_| no()));
+        if is != HOLE {
+            pages.push(Page { number, was: HOLE, is });
+        }
+    }
+    let nothing = Pages { bytes: 0, root: HOLE };
+    let all = follow(sha256, &nothing, bytes, &pages, &mut Whole);
+    let named = all.and_then(|all| all.name(sha256));
+    named.unwrap_or_else(|_| no())
+}
+
 /// A program between its slices.
 struct Stopped {
     live: LiveInstance,
@@ -78,17 +93,7 @@ impl Stopped {
     /// Its memory as it is now.
     fn memory(&mut self) -> Digest {
         let bytes = self.live.len as u64;
-        let mut pages = vec![];
-        for (number, of) in (0..).zip(self.live.memory().chunks_exact(PAGE)) {
-            let is = page(sha256, of.try_into().unwrap_or_else(|_| no()));
-            if is != HOLE {
-                pages.push(Page { number, was: HOLE, is });
-            }
-        }
-        let nothing = Pages { bytes: 0, root: HOLE };
-        let all = follow(sha256, &nothing, bytes, &pages, &mut Whole);
-        let named = all.and_then(|all| all.name(sha256));
-        named.unwrap_or_else(|_| no())
+        named(bytes, (0..).zip(self.live.memory().chunks_exact(PAGE)))
     }
 
     fn globals(&mut self) -> Vec<u8> {
@@ -242,7 +247,8 @@ pub fn main() {
         // From here on it is what it hashes to, whoever brought it
         asked.from = State {
             salt: was.salt,
-            memory: it.memory(),
+            // They are what its memory has now
+            memory: named(it.live.len as u64, was.numbers.iter().copied().zip(was.memory.chunks_exact(PAGE))),
             frames: &was.frames,
             globals: &was.globals,
             slices: was.slices,
@@ -330,8 +336,8 @@ fn put_pages(memory: &mut [u8], was: &Before) {
         match brought.next_if(|(n, _)| **n == number) {
             Some((_, page)) => to.copy_from_slice(page),
             // What the program itself begins with is there
-            None if to.iter().any(|b| *b != 0) => to.fill(0),
-            None => {}
+            None if is_zero(to) => {}
+            None => to.fill(0),
         }
     }
     must(brought.next().is_none());

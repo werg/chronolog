@@ -36,7 +36,11 @@ const PLAIN: &[&str] = &[
     "args_get", "args_sizes_get", "environ_get", "environ_sizes_get", "fd_fdstat_get", "fd_prestat_dir_name", "fd_prestat_get", "fd_read", "fd_write", "proc_exit",
 ];
 pub fn is_plain(module: &str, field: &str) -> bool {
-    module == "wasi_snapshot_preview1" && PLAIN.contains(&field)
+    match module {
+        "wasi_snapshot_preview1" => PLAIN.contains(&field),
+        "chronolog_proc" => matches!(field, "sha256" | "sha1"),
+        _ => false,
+    }
 }
 
 impl Shared {

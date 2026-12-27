@@ -1959,7 +1959,8 @@ impl Out {
                     self.settle();
                 }
                 End::Trap(_) if self.traps.is_some() => {
-                    if self.fuel > 0 {
+                    // All traps are one line, and a block that somebody has to find needs one of its own
+                    if self.fuel > 0 || marked[b] && self.here() == place[b] {
                         self.put(Class::Li, 0, spare, 0, [0; 3]);
                     }
                     let to = Ended::Trapped.line();
