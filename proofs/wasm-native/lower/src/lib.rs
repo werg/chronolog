@@ -15,6 +15,7 @@ use chronolog_wasm_compiler::{
 };
 
 mod float;
+pub mod open;
 pub mod program;
 mod slots;
 pub mod stops;
@@ -171,7 +172,9 @@ impl I {
                 f(a);
                 f(b);
             }
-            I::Select(_, a, b, c) | I::Blake(a, b, c) | I::Bear(a, b, c) => [a, b, c].into_iter().for_each(f),
+            I::Select(_, a, b, c) | I::Blake(a, b, c) | I::Bear(a, b, c) => {
+                [a, b, c].into_iter().for_each(f)
+            }
             I::Get(..) | I::Call(_) | I::Fuel(_) | I::Settle | I::Time(_) | I::Frame(..) => {}
         }
     }
@@ -2422,7 +2425,11 @@ pub struct At {
 }
 impl Default for At {
     fn default() -> Self {
-        Self { number: 1, line: GUEST_LINES, entries: 0 }
+        Self {
+            number: 1,
+            line: GUEST_LINES,
+            entries: 0,
+        }
     }
 }
 /// The word of a frame of a program, without its place.
@@ -2438,7 +2445,11 @@ pub fn beside(m: &CompiledModule, at: At) -> Result<Unit, String> {
 fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, String> {
     let place = match role {
         Role::Open => FIRST,
-        Role::Guest | Role::Run => Place { who: who(at.number), entries: at.entries, ..GUEST },
+        Role::Guest | Role::Run => Place {
+            who: who(at.number),
+            entries: at.entries,
+            ..GUEST
+        },
         Role::Closing => OWN,
         Role::System => SYSTEM,
     };
@@ -2502,8 +2513,8 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         }
     }
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
-    // Rows of the machine lead to the ends that the first program has, whichever runs
-    let ends = if guest && at.line == GUEST_LINES { 3 } else { 0 };
+    // Rows of the machine lead to the ends that the first program has, whichever runs. The others have them too, so that a module has the same lines everywhere
+    let ends = if guest { 3 } else { 0 };
     let landing = (role == Role::System) as usize;
     let before = 2 + ends + landing;
     let mut l = Lower {
@@ -2623,7 +2634,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         out.lines[line].next = entries[f];
     }
     assert_eq!(entries[0], out.first, "a program begins at its first line");
-    if ends > 0 {
+    if guest && at.line == GUEST_LINES {
         let lines = Ended::ALL.map(Ended::line);
         assert_eq!(entries[2..5], lines, "rows of the machine lead there");
     }
@@ -2740,6 +2751,8 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         memory_pages: pages,
         max_pages: most,
         table_len,
+        first_entry: place.table() >> 3,
+        entries: l.tables.clone(),
         image: image.into_iter().filter(|(_, v)| *v != 0).collect(),
         missing: out.missing,
     })

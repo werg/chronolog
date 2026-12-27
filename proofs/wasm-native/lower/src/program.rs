@@ -54,6 +54,8 @@ pub enum Ended {
 }
 impl Ended {
     pub const ALL: [Self; 3] = [Self::Trapped, Self::TooDeep, Self::Stopped];
+    /// All that are for them.
+    pub const LINES: core::ops::Range<u32> = Self::Trapped.line()..Self::Stopped.line() + 3;
     pub const fn line(self) -> u32 {
         GUEST_LINES + 5 + 3 * (self as u32 - 1)
     }
@@ -317,6 +319,9 @@ pub struct Unit {
     pub memory_pages: u32,
     pub max_pages: u32,
     pub table_len: u64,
+    /// The first cell of its tables, and which of theirs say where a function begins: from this one on, so many.
+    pub first_entry: u64,
+    pub entries: Vec<(u64, u64)>,
     /// Whole cells of its memory and its table that aren't zero at first.
     pub image: Vec<(u64, u64)>,
     /// Why a line that isn't there can't be proved.
@@ -550,7 +555,11 @@ impl Program {
     }
     /// Everything that has lines.
     pub fn units(&self) -> Vec<&Unit> {
-        [&self.first].into_iter().chain(&self.guest).chain(&self.others).collect()
+        [&self.first]
+            .into_iter()
+            .chain(&self.guest)
+            .chain(&self.others)
+            .collect()
     }
 }
 
