@@ -6,6 +6,7 @@ import { bytesToHex } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import * as Decides from './authority-decides.js'
+import { RegisterRows, rowsOf } from './authority-rows.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import {
   AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, replayAuthority, signJoinAttestation,
@@ -41,6 +42,16 @@ export const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
 /** All the code that a fold of the rules can ask for, as a service has it. */
 export const wholeCheck: AuthorityCheck = { ...shownCheck(() => null), decides: Decides }
 
+/** Rows that were kept up are those that would be made of everything. */
+export function expectSameRows(genesis: AuthorityGenesis, regs: AuthorityRegisters): void {
+  const all = (rows: RegisterRows) => ({
+    who: new Map([...rows.who].map(([k, v]) => [k, v.text])), rules: new Map([...rows.rules].map(([k, v]) => [k, v.text])), topics: new Map([...rows.topics].map(([k, v]) => [k, v.text])),
+    lists: new Map(rows.lists), held: new Map(rows.held),
+  })
+  const [kept, made] = [all(rowsOf(genesis, regs)), all(new RegisterRows(genesis, regs, regs.timeMs))]
+  for (const table of ['who', 'rules', 'topics', 'lists', 'held'] as const) expect(kept[table], table).toEqual(made[table])
+}
+
 /** `check`: for a page that goes by another log. `service`: who counts the days of a change of who signs. */
 export function page(overrides?: Partial<AuthorityGenesis>, check: AuthorityCheck = wholeCheck, service?: LogPrincipalIdentity) {
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
@@ -55,7 +66,7 @@ export function page(overrides?: Partial<AuthorityGenesis>, check: AuthorityChec
     now = Math.max(now, at)
     const entry = createAuthorityEntry({ logId: LOG, author, authorTimeMs: at, assertions, ...(shown === undefined ? {} : { shown }) }).said
     const res = applyAuthorityEntry(genesis, regs, entry, at, check)
-    if (res.ok) { regs = res.registers; history.push({ entry, timeMs: at }) }
+    if (res.ok) { regs = res.registers; history.push({ entry, timeMs: at }); expectSameRows(genesis, regs) }
     return res
   }
   const ok = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[], at?: number): number => {

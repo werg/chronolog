@@ -3795,6 +3795,9 @@ function applyAs(genesis: AuthorityGenesis, regs: AuthorityRegisters, entry: Sta
           if (a.accountId !== undefined && scope !== undefined) {
             return reject('AUTHORITY_KEYRING_ACCOUNT', 'this key is a keyring, which acts for no account')
           }
+          if (a.accountId !== undefined && (next.removedPeople.has(a.accountId) || next.banned.has(accountSubject(a.accountId)))) {
+            return reject('AUTHORITY_UNAUTHORIZED', `${a.accountId} was removed or banned: give them something here first`)
+          }
           if (a.keyringScope !== undefined && scope !== undefined && scope !== a.keyringScope) {
             return reject('AUTHORITY_KEYRING_SCOPE', `this keyring serves ${scope}: remove it before giving it another scope`)
           }

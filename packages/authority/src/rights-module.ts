@@ -28,7 +28,9 @@ const write = (to: Uint8Array, at: number, text: string): void => { for (let i =
 /** Questions asked of the module, and the rows that it read for them: what a change costs, the same on every machine. */
 export const rightsWork = { calls: 0, reads: 0 }
 
-interface Calls { readonly memory: WebAssembly.Memory; alloc(size: number): number; call(at: number, size: number): bigint }
+interface Calls { readonly memory: WebAssembly.Memory; alloc(size: number): number; call(at: number, size: number): bigint; untouched(): bigint }
+/** Two numbers that the module gives as one. */
+const parts = (both: bigint): readonly [number, number] => [Number(BigInt.asUintN(64, both) >> 32n), Number(both & 0xffff_ffffn)]
 const NONE: RightsRows = { get: () => undefined, list: () => [] }
 
 class Runner {
@@ -76,14 +78,17 @@ class Runner {
   get spent(): boolean { return this.#x.memory.buffer.byteLength !== this.#image.length }
   call(rows: RightsRows, question: Uint8Array): { readonly said: Uint8Array; readonly wrote: RightsEdits } {
     rightsWork.calls++
-    this.#memory.set(this.#image)
+    // All but what the call before never took, which is most of it
+    const [taken, end] = parts(this.#x.untouched()), memory = this.#memory
+    memory.set(this.#image.subarray(0, taken))
+    memory.set(this.#image.subarray(end), end)
     this.#rows = rows
     this.#wrote = []
     try {
       const at = this.#x.alloc(question.length)
       this.#memory.set(question, at)
-      const said = BigInt.asUintN(64, this.#x.call(at, question.length)), from = Number(said >> 32n)
-      return { said: this.#memory.slice(from, from + Number(said & 0xffff_ffffn)), wrote: this.#wrote }
+      const [from, size] = parts(this.#x.call(at, question.length))
+      return { said: this.#memory.slice(from, from + size), wrote: this.#wrote }
     } finally { this.#rows = NONE }
   }
 }

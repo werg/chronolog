@@ -20,11 +20,11 @@ mod raw {
 /// Enough for some dozens of facts in one change. A call that needs more lets the memory grow, and then the runner has to make a new one.
 const ARENA: usize = 768 << 10;
 #[repr(align(16))]
-struct Room(UnsafeCell<[u8; ARENA]>, UnsafeCell<(usize, usize)>);
+struct Room(UnsafeCell<[u8; ARENA]>, UnsafeCell<(usize, usize)>, UnsafeCell<usize>);
 unsafe impl Sync for Room {}
 /// Memory is only taken: a call is short, and the next one begins anew.
 #[global_allocator]
-static ROOM: Room = Room(UnsafeCell::new([0; ARENA]), UnsafeCell::new((0, 0)));
+static ROOM: Room = Room(UnsafeCell::new([0; ARENA]), UnsafeCell::new((0, 0)), UnsafeCell::new(0));
 unsafe impl GlobalAlloc for Room {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let (at, end) = &mut *self.1.get();
@@ -34,6 +34,7 @@ unsafe impl GlobalAlloc for Room {
         let from = at.next_multiple_of(layout.align());
         if layout.size() <= *end - from.min(*end) {
             *at = from + layout.size();
+            *self.2.get() = (*self.2.get()).max(*at);
             return from as *mut u8;
         }
         let pages = layout.size().div_ceil(1 << 16).max(core::arch::wasm32::memory_size(0));
@@ -51,6 +52,12 @@ unsafe impl GlobalAlloc for Room {
             *at = p as usize
         }
     }
+}
+/// The part of the room that this call never took, as `from << 32 | to`: it is still as it was compiled, so the runner puts back everything but this.
+#[no_mangle]
+pub extern "C" fn untouched() -> u64 {
+    let (start, taken) = (ROOM.0.get() as usize, unsafe { *ROOM.2.get() });
+    ((start.max(taken) as u64) << 32) | (start + ARENA) as u64
 }
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
