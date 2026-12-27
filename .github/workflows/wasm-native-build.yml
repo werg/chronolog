@@ -36,7 +36,7 @@ jobs:
         run: |
           for pin in rust-toolchain.toml proofs/wasm-native/rust-toolchain.toml; do
             channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$pin")
-            rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
+            rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --target wasm32-wasip1 --no-self-update
           done
       - run: node tools/build-wasm-native.ts
       - name: What it changed
