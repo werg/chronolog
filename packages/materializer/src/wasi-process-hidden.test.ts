@@ -1,14 +1,14 @@
 import { readFileSync } from 'node:fs'
-import { bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, RUN_FIELDS, type RunField, runKey, runOutcome, sha256Sync, takeRun, utf8 } from '@chronolog/canonical'
+import { bytesToBase64, bytesToHex, decodeUtf8, handOverRun, hexToBytes, PROCESS_RULES, RUN_FIELDS, type RunField, runKey, runOutcome, sha256Sync, stateRun, takeRun, utf8 } from '@chronolog/canonical'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { runScenario, scenarioStore, type Case, type Scenario } from './wasi-process-proof-fixture.js'
-import { putWasiProcessProof, runWasiProcessForProof, showWasiProcessRun, verifyWasiProcessProof, type WasiProcessJetBuild, type WasiProcessRun } from './wasi-process-proof.js'
+import { putShownWasiProcessProof, putWasiProcessProof, runWasiProcessForProof, showWasiProcessRun, verifyWasiProcessProof, type WasiProcessJetBuild, type WasiProcessRun } from './wasi-process-proof.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 import { wat } from './wasi-proc-v3-test-fixture.js'
 
-const cases = JSON.parse(readFileSync(new URL('../../../proofs/wasi/fixtures/cases.json', import.meta.url), 'utf8')) as Case[]
+const cases = JSON.parse(readFileSync(new URL('../../../proofs/system/cases.json', import.meta.url), 'utf8')) as Case[]
 const count: Scenario = cases.find(c => c.name === 'filter-count')!.scenario, place = new Uint8Array(32).fill(0x22)
 const hidden = (salt = '11', change: Partial<Scenario> = {}): Promise<WasiProcessRun> => runScenario({ ...count, ...change, saltHex: salt.repeat(32), placeHex: bytesToHex(place) }, hexToBytes(WASI_PROCESS_REFERENCE_IMAGE_ID))
 const differing = (a: WasiProcessRun, b: WasiProcessRun) => RUN_FIELDS.filter((_, i) => bytesToHex(a.stated.leaves[i]!) !== bytesToHex(b.stated.leaves[i]!))
@@ -21,9 +21,9 @@ describe('hidden process runs', () => {
     expect(bytesToHex(run.journal)).toBe(bytesToHex(run.stated.run) + WASI_PROCESS_REFERENCE_IMAGE_ID)
     expect(run.fields.given.length).toBe(0)
     const shown = showWasiProcessRun(run, []), read = takeRun(shown)!
-    expect(Object.keys(read.open)).toEqual(['place'])
+    expect(Object.keys(read.open).sort()).toEqual(['place', 'rules'])
     expect(read.open.place!.bytes).toEqual(place)
-    for (const field of RUN_FIELDS.filter(f => f !== 'place' && run.fields[f].length > 4)) expect(Buffer.from(shown).includes(Buffer.from(run.fields[field])), field).toBe(false)
+    for (const field of RUN_FIELDS.filter(f => f !== 'place' && f !== 'rules' && run.fields[f].length > 4)) expect(Buffer.from(shown).includes(Buffer.from(run.fields[field])), field).toBe(false)
   })
 
   it('are alike to nobody else under another salt, and differ in one leaf for another input', async () => {
@@ -35,7 +35,7 @@ describe('hidden process runs', () => {
 
   it('open the fields that their owner picks', async () => {
     const run = await hidden(), { open } = takeRun(showWasiProcessRun(run, ['stdout', 'program', 'outcome']))!
-    expect(Object.keys(open).sort()).toEqual(['outcome', 'place', 'program', 'stdout'])
+    expect(Object.keys(open).sort()).toEqual(['outcome', 'place', 'program', 'rules', 'stdout'])
     expect(casRef(bytesToHex(open.program!.bytes))).toBe(run.module)
     expect(open.outcome!.bytes).toEqual(runOutcome('exit'))
     expect(decodeUtf8(open.stdout!.bytes)).toBe((run.output as { stdout: string }).stdout)
@@ -57,6 +57,18 @@ describe('hidden process runs', () => {
     await refuse({ place, expect: { program: run.fields.program } }, 'WASI_PROCESS_RUN_MISMATCH')
     // All of it is in order but the receipt
     await refuse({ place, expect: { stdout: run.fields.stdout } }, 'WASI_PROCESS_PROOF_INVALID')
+  })
+
+  it('are of no use by other rules than this device\'s, nor without saying by which', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), run = await hidden(), other = { ...run.fields, rules: utf8(`${PROCESS_RULES}, but others`) }
+    const stated = stateRun(run.invocation.salt, other), proof = await putWasiProcessProof(cas, { ...REFERENCE, receipt: none, run: { ...run, fields: other, stated, journal: stated.run }, open: [] })
+    await expect(verifyWasiProcessProof(cas, proof, { place })).rejects.toThrow('WASI_PROCESS_RULES_MISMATCH')
+    const shown = handOverRun(run.stated.leaves, { place: { key: runKey(run.invocation.salt, 'place'), bytes: place } })
+    const closed = await putShownWasiProcessProof(cas, { ...REFERENCE, receipt: none, shown, journal: run.stated.run })
+    await expect(verifyWasiProcessProof(cas, closed, { place })).rejects.toThrow('WASI_PROCESS_RULES_MISMATCH')
+    // A public run has them also where they stay closed
+    const free = await runScenario(count), name = await putShownWasiProcessProof(cas, { ...REFERENCE, receipt: none, shown: handOverRun(free.stated.leaves, { place: { key: runKey(new Uint8Array(32), 'place'), bytes: new Uint8Array() } }), journal: free.stated.run })
+    await expect(verifyWasiProcessProof(cas, name)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
   })
 
   it('are proved by a translated program only if they open what its image says: the program and its memory', async () => {

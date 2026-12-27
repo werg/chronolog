@@ -103,6 +103,15 @@ export const WASM_ARTIFACTS: readonly WasmArtifact[] = [
     cargoLock: 'proofs/wasi/sp1/verifier/Cargo.lock',
     target: 'wasm32-unknown-unknown',
   },
+  {
+    id: 'wasm-native-checker-metered.wasm',
+    workspacePath: 'packages/materializer/assets/wasm-native-checker-metered.wasm',
+    tarballPath: 'wasm/wasm-native-checker-metered.wasm',
+    exportPath: './wasm-native-checker-metered.wasm',
+    cargoManifest: 'proofs/wasm-native/checker/Cargo.toml',
+    cargoLock: 'proofs/wasm-native/checker/Cargo.lock',
+    target: 'wasm32-unknown-unknown',
+  },
 ]
 
 /** Deduplicated Cargo manifests + targets backing bundled WASM artifacts. */

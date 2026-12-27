@@ -2,6 +2,7 @@
  * One statement about a run (docs/RUN_STATEMENT.md): 16 fields of bytes, a leaf for each, and a name over the leaves.
  * `proofs/system/run-statement` has the same for the programs that are proved.
  */
+import { PROCESS_RULES } from './process-rules.js'
 import { utf8 } from './bytes.js'
 import { CanonicalError } from './errors.js'
 import { sha256Sync } from './sync-hash.js'
@@ -9,8 +10,7 @@ import { sha256Sync } from './sync-hash.js'
 /** The first eight are the question, the others the answer. */
 export const RUN_FIELDS = ['program', 'rules', 'args', 'input', 'environment', 'grants', 'limits', 'place', 'outcome', 'stdout', 'stderr', 'effects', 'reads', 'state', 'fuel', 'given'] as const
 export type RunField = (typeof RUN_FIELDS)[number]
-/** The `rules` of a process. */
-export const PROCESS_RULES = 'wasi-proc-v3 chronolog-wasm-rules/v3'
+export { PROCESS_RULES }
 /** The salt of a public run: everybody has its keys. */
 export const PUBLIC_RUN: Uint8Array = new Uint8Array(32)
 

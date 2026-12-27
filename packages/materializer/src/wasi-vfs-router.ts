@@ -220,6 +220,9 @@ export const opensToWrite = (rights: bigint): boolean => rights === 0n || (right
 /** The rights `fd_fdstat_get` tells of: every one, but a file opened to read has not the one to write, nor the other way round. */
 export const descriptorRights = (entry: { readonly kind: string; readonly writable: boolean; readonly writeOnly?: true }): bigint =>
   entry.kind !== 'file' ? ALL_RIGHTS : ALL_RIGHTS & ~(entry.writable ? 0n : RIGHT_FD_WRITE) & ~(entry.writeOnly ? RIGHT_FD_READ : 0n)
+/** The rights that what is opened from `fd` may have: those of a file that lies on the root directory's number say nothing about other files. */
+export const openingRights = (files: ReadonlyMap<number, Opened & Parameters<typeof descriptorRights>[0]>, fd: number): bigint =>
+  isRoot(files, fd) ? ALL_RIGHTS : descriptorRights(files.get(fd)!)
 
 /**
  * Shared `path_open` semantics for the unified Chronolog virtual mounts (`/src`, `/db`, `/www`,

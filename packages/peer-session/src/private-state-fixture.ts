@@ -3,7 +3,7 @@
  * The one thing that is stood in for is the check of the receipt: `checker` checks all else that `zk verify` does.
  */
 import { readFileSync } from 'node:fs'
-import { base64ToBytes, bytesToBase64, bytesToHex, type RunField, seeRun, sha256Sync, takeRun, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, type RunField, runJournal, seeRun, sha256Sync, stateRun, takeRun, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { expect } from 'vitest'
@@ -61,12 +61,14 @@ export async function topicOf(name: 'kept-code' | 'private-balance' | 'private-h
     return res.value
   }
   /** Runs the program sealed and gives its proof but for the receipt, or why it refused. */
-  const prove = async (stdin: Uint8Array, { author = ANN, says, at = topic, opens, args, module }: { author?: string; says?: JsonValue; at?: string; opens?: readonly RunField[]; args?: readonly string[]; module?: string } = {}) => {
+  const prove = async (stdin: Uint8Array, { author = ANN, says, at = topic, opens, args, module, rules }: { /** Says that the run went by these. */ rules?: string; author?: string; says?: JsonValue; at?: string; opens?: readonly RunField[]; args?: readonly string[]; module?: string } = {}) => {
     const to = privateStateRun({ log: LOG, topic: at, author, ...(says === undefined ? {} : { says }) }), salt = new Uint8Array(32).fill(7 + seq)
-    const run = await runWasiProcessForProof({
+    const made = await runWasiProcessForProof({
       cas, descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: module ?? program, maxFuel: 100_000_000, maxMemoryBytes: 256 * 65536 },
       inputs: { args: [...args ?? to.args], timeMs: 0, intentId: 'x', stdinBase64: bytesToBase64(stdin) }, context: {}, partition: 'public', salt, place: to.place,
     })
+    const fields = { ...made.fields, ...(rules === undefined ? {} : { rules: utf8(rules) }) }, stated = stateRun(salt, fields)
+    const run = { ...made, fields, stated, journal: runJournal(stated.run, made.journal.subarray(32)) }
     const { exitCode, stderr } = run.output as { exitCode: number; stderr: string }
     const sealed = showWasiProcessRun(run, opens ?? to.opens)
     return {

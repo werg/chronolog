@@ -6,6 +6,8 @@ on:
       - 'proofs/**'
       - 'packages/materializer/assets/receipt-verifier*.wasm'
       - 'packages/materializer/assets/sp1-receipt-verifier*.wasm'
+      - 'packages/materializer/assets/wasm-native-checker*.wasm'
+      - 'packages/materializer/src/wasm-native-*'
       - 'packages/materializer/src/receipt-*'
       - 'packages/materializer/src/sp1-*'
       - 'packages/materializer/src/wasi-process-*'
@@ -14,6 +16,7 @@ on:
       - 'packages/canonical/**'
       - 'test/receipt-verifier/**'
       - 'tools/*receipt-verifier*'
+      - 'tools/*wasm-native*'
       - 'tools/*sp1*'
       - 'tools/lib/receipt-verifier-inputs.ts'
       - 'tools/install-proof-toolchain.sh'
@@ -66,6 +69,12 @@ jobs:
           git diff --exit-code -- packages/materializer/src/receipt-verifier-artifact.ts packages/materializer/src/sp1-receipt-verifier-artifact.ts packages/materializer/src/sp1-receipt-verifier-wasm.ts packages/materializer/assets
           cargo test --locked --release --manifest-path proofs/wasi/Cargo.toml -p chronolog-wasi-verifier
           pnpm exec vitest run packages/verify/src/receipt-verifier-pins.test.ts
+      - name: Rebuild the pinned checker of Wasm-native proofs, and test what it refuses
+        run: |
+          (cd proofs/wasm-native && rustup target add wasm32-unknown-unknown)
+          node tools/build-wasm-native-checker.ts
+          git diff --exit-code -- packages/materializer/src/wasm-native-checker-artifact.ts packages/materializer/src/wasm-native-checker-wasm.ts packages/materializer/assets
+          cd proofs/wasm-native/checker && cargo test --locked --release
       - name: Test and lint the deterministic Wasm->RV64IM compiler
         run: |
           source "$RUNNER_TEMP/chronolog-risc0/env.sh"

@@ -69,6 +69,9 @@ Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2
 ## Open
 
 - With the system, a proof with a secret shows the set of modules that the run may start, because the verifier builds its facts from them, and that the system ran at all. Hidden sets of programs (stage 6 of WASM_NATIVE_PROCESSES.md) would close this.
+- Hidden sets of programs (stage 6) must keep two things that hold today only because processes are known programs. A space whose cells come by file (a hidden program's lines and image) has no
+  end on its chain, so that chain could run on into a region born later and open its cells as zero: such spaces need an end, or must lie above every region that can be born. And hidden lines must
+  not hold the system's own classes (`Bear`, `Go`, `Settle`): with a system, a hidden `Bear` could begin a region as any other one was.
 - `seal/build.sh --check`, which says that `system.wasm`, `seal.wasm` and `translate.wasm` are what their sources give, runs in no workflow or hook.
 - The lowering, `seal.wasm` and `translate.wasm` are tested, not proved. So are the chips against their instructions: the next machine check is an exporter of constraint systems and a bit-vector
   proof per chip.
