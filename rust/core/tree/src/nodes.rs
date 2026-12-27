@@ -510,7 +510,7 @@ impl Nodes {
         if self.parts.contains_key(&store.digest(tree)) {
             return Ok(Vec::new());
         }
-        self.written(store, tree, Was::Any)
+        self.written(store, tree, Before::Any)
     }
 
     /// The nodes of `tree` that the state `before` doesn't have at the same place, for whoever has all of that one and maybe nothing else: a part that an
@@ -519,12 +519,17 @@ impl Nodes {
     pub fn write_after(&mut self, store: &Store, tree: Id, before: Option<Id>) -> Result<Vec<Node>> {
         match before {
             Some(before) if store.digest(before) == store.digest(tree) => Ok(Vec::new()),
-            Some(part) => self.written(store, tree, Was::Here { part, node: store.digest(part) }),
-            None => self.written(store, tree, Was::NOTHING),
+            Some(part) => self.written(store, tree, Before::State(part)),
+            None => self.written(store, tree, Before::Nothing),
         }
     }
 
-    fn written(&mut self, store: &Store, tree: Id, was: Was) -> Result<Vec<Node>> {
+    fn written(&mut self, store: &Store, tree: Id, before: Before) -> Result<Vec<Node>> {
+        let was = match before {
+            Before::Any => Was::Any,
+            Before::Nothing => Was::NOTHING,
+            Before::State(part) => Was::Here { part, node: store.digest(part), links: self.links_of(&store.digest(part)) },
+        };
         let mut writer = Writer { nodes: self, store, out: Vec::new(), links: Vec::new(), made: Vec::new(), new: BTreeMap::new(), left: MAX_PARTS, near: 0, turns: None, values: Vec::new() };
         if let Body::Map { .. } = store.body(store.content(tree)) {
             writer.turns = Some(0);
@@ -539,7 +544,7 @@ impl Nodes {
                 let here = (node.digest, at as u32);
                 let from = self.from.entry(*link).or_insert(here);
                 // An earlier node that names it may be gone
-                if !matches!(was, Was::Any) {
+                if !matches!(before, Before::Any) {
                     *from = here;
                 }
             }
@@ -835,16 +840,25 @@ fn around(own: usize, inside: impl Iterator<Item = Cut> + Clone, most: usize) ->
     (if fits { Cut { level, size, holds } } else { Cut { level: level + 1, size: own + inside.count() * LINK, holds } }, fits)
 }
 
-/// What stood in the state before where a part is written now.
+/// The state before the one that is written.
 #[derive(Clone, Copy)]
-enum Was {
+enum Before {
     /// Nobody asks: every node that was ever known is there.
     Any,
-    /// `part`, or NONE, inside the node with this digest. That a part is the same doesn't mean that it had a node of its own: that is for what stands beside it to say.
-    Here { part: Id, node: Digest },
+    Nothing,
+    State(Id),
 }
-impl Was {
-    const NOTHING: Self = Self::Here { part: NONE, node: EMPTY };
+
+/// What stood in the state before where a part is written now.
+#[derive(Clone, Copy)]
+enum Was<'a> {
+    /// Nobody asks: every node that was ever known is there.
+    Any,
+    /// `part`, or NONE, inside the node with this digest and these links. They are carried along since every entry of a node that is written asks for them. That a part is the same doesn't mean that it had a node of its own: that is for what stands beside it to say.
+    Here { part: Id, node: Digest, links: &'a [Digest] },
+}
+impl Was<'_> {
+    const NOTHING: Self = Self::Here { part: NONE, node: EMPTY, links: &[] };
 }
 
 /// What a part belongs to.
@@ -866,7 +880,7 @@ struct Part {
 }
 
 struct Writer<'a> {
-    nodes: &'a mut Nodes,
+    nodes: &'a Nodes,
     store: &'a Store,
     /// The part under way, with everything that lies in the same node.
     out: Vec<u8>,
@@ -881,13 +895,13 @@ struct Writer<'a> {
     values: Vec<Digest>,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
     /// Writes a part: as a link if it has a node already, unless `open`.
-    fn part(&mut self, id: Id, of: Of, open: bool, was: Was) -> Result<Part> {
+    fn part(&mut self, id: Id, of: Of, open: bool, was: Was<'a>) -> Result<Part> {
         let (from, links, digest) = (self.out.len(), self.links.len(), self.store.digest(id));
         let there = self.is_there(&digest, was);
-        let known = self.new.get(&digest).map_or_else(|| self.nodes.parts.get(&digest).copied(), |(_, cut)| *cut);
-        if let Some(cut) = known.filter(|_| there && !open) {
+        let known = || self.new.get(&digest).map_or_else(|| self.nodes.parts.get(&digest).copied(), |(_, cut)| *cut);
+        if let Some(cut) = if there && !open { known() } else { None } {
             self.link(&digest, cut);
             return Ok(Part { cut, from, links, linked: true, there });
         }
@@ -929,28 +943,25 @@ impl Writer<'_> {
         Ok(Part { cut, from, links, linked: false, there })
     }
     /// Whether nobody has to be given the node with this digest, if it is one.
-    fn is_there(&self, digest: &Digest, was: Was) -> bool {
+    fn is_there(&self, digest: &Digest, was: Was<'a>) -> bool {
         match was {
             Was::Any => true,
             // What stood here had a node of its own, and it is the same one
-            Was::Here { node, .. } => node == *digest || self.names(&node, digest) || self.new.contains_key(digest),
+            Was::Here { node, links, .. } => node == *digest || links.contains(digest) || self.new.contains_key(digest),
         }
     }
-    fn names(&self, node: &Digest, link: &Digest) -> bool {
-        self.nodes.made.get(node).or_else(|| self.nodes.loaded.get(node)).is_some_and(|links| links.contains(link))
-    }
     /// What `find` finds one step inside of what stood here.
-    fn inside(&self, was: Was, find: impl FnOnce(&Store, Id) -> Id) -> Was {
-        let Was::Here { part, node } = was else { return was };
+    fn inside(&self, was: Was<'a>, find: impl FnOnce(&Store, Id) -> Id) -> Was<'a> {
+        let Was::Here { part, node, links } = was else { return was };
         let part = if part == NONE { NONE } else { find(self.store, part) };
         if part == NONE {
             return Was::NOTHING;
         }
         let digest = self.store.digest(part);
-        Was::Here { part, node: if self.names(&node, &digest) { digest } else { node } }
+        if links.contains(&digest) { Was::Here { part, node: digest, links: self.nodes.links_of(&digest) } } else { Was::Here { part, node, links } }
     }
     /// What a part at `depth` of a map has on one side.
-    fn side(&self, was: Was, right: bool, depth: usize) -> Was {
+    fn side(&self, was: Was<'a>, right: bool, depth: usize) -> Was<'a> {
         self.inside(was, |store, was| match store.body(was) {
             Body::MapInner { left, right: other } => if right { *other } else { *left },
             Body::Leaf { place, .. } if layout::turn(place, depth) == right => was,
@@ -958,7 +969,7 @@ impl Writer<'_> {
         })
     }
     /// The value of the entry `place` in a part of a map.
-    fn entry_in(&self, mut was: Was, place: &Digest, mut depth: usize) -> Was {
+    fn entry_in(&self, mut was: Was<'a>, place: &Digest, mut depth: usize) -> Was<'a> {
         while let Was::Here { part, .. } = was {
             if part == NONE || !matches!(self.store.body(part), Body::MapInner { .. }) {
                 break;
@@ -972,7 +983,7 @@ impl Writer<'_> {
         })
     }
     /// One half of a list part that is so many levels above the items.
-    fn half(&self, was: Was, second: bool, level: u32) -> Was {
+    fn half(&self, was: Was<'a>, second: bool, level: u32) -> Was<'a> {
         self.inside(was, |store, was| match store.body(was) {
             Body::ListInner { left, right, level: at } if *at as u32 == level => if second { *right } else { *left },
             // The list was shorter
@@ -980,7 +991,7 @@ impl Writer<'_> {
         })
     }
     /// What is in a place, if it is the same kind of thing. Of a list its first part that is not above `level`.
-    fn root_in(&self, was: Was, list: Option<u32>) -> Was {
+    fn root_in(&self, was: Was<'a>, list: Option<u32>) -> Was<'a> {
         let mut was = self.inside(was, |store, was| match store.body(store.content(was)) {
             Body::Map { root, .. } if list.is_none() => *root,
             Body::List { root, .. } if list.is_some() => *root,
@@ -1007,7 +1018,7 @@ impl Writer<'_> {
     }
 
     /// Writes the parts that lie directly in one that has `own` bytes beside them, and cuts off what has to be a node of its own.
-    fn with(&mut self, own: usize, inside: &[Id], of: Of, was: &[Was]) -> Result<Cut> {
+    fn with(&mut self, own: usize, inside: &[Id], of: Of, was: &[Was<'a>]) -> Result<Cut> {
         let (from, links) = (self.out.len(), self.links.len());
         let mut open = [false; 2];
         loop {
@@ -1110,7 +1121,7 @@ impl Writer<'_> {
     }
 
     /// Writes the place of an entry's value. A state of its own is only named, and so is what the cut takes off.
-    fn entry(&mut self, id: Id, own: usize, was: Was) -> Result<Cut> {
+    fn entry(&mut self, id: Id, own: usize, was: Was<'a>) -> Result<Cut> {
         let (digest, from, links) = (self.store.digest(id), self.out.len(), self.links.len());
         let there = self.is_there(&digest, was);
         if !(there && self.nodes.states.contains(&digest)) {
@@ -1140,7 +1151,7 @@ impl Writer<'_> {
     }
 
     /// Writes a place that has `own` bytes before it in the same part. Its cut, and with `own` 0 that of what is in it.
-    fn place(&mut self, id: Id, own: usize, was: Was) -> Result<(Cut, Cut)> {
+    fn place(&mut self, id: Id, own: usize, was: Was<'a>) -> Result<(Cut, Cut)> {
         let mut own = own;
         let (content, tag) = (self.store.content(id), self.out.len());
         self.out.push(0);
@@ -1224,7 +1235,7 @@ impl Writer<'_> {
         self.out.extend((bytes.len() as u32).to_le_bytes());
         self.out.extend(bytes);
     }
-    fn container(&mut self, count: u64, root: Id, of: Of, own: usize, was: Was) -> Result<(Cut, Cut)> {
+    fn container(&mut self, count: u64, root: Id, of: Of, own: usize, was: Was<'a>) -> Result<(Cut, Cut)> {
         self.out.extend(count.to_le_bytes());
         let inside = if count == 0 { Cut::plain(own) } else { self.with(own, &[root], of, &[was])? };
         Ok((Cut { level: 0, size: inside.size, holds: true }, inside))

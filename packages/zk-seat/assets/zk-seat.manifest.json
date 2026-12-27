@@ -36,6 +36,6 @@
     "rust/zk-seat/src/seat.rs",
     "rust/zk-seat/src/thin.rs"
   ],
-  "sourceSha256": "f99b4194df84a98b5dee1a00014ed7589cda2964bc888b957602663cd3151c09",
-  "wasmSha256": "f7612491445ac76835b424f9085da2a100ca8bf1451ca7e4f2bd70a5b019fd6d"
+  "sourceSha256": "75612850988ab061a39196261d82e4aaf4df1eb16883687d2b0f63197137915f",
+  "wasmSha256": "8659f4528ce7f6ef7a92e0c7cb204be65de5e5634e347394d3870520461ddb0d"
 }

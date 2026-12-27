@@ -455,6 +455,7 @@ class Program implements BatchProgram {
   bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[] {
     return facts.map(fact => {
       try {
+        batchCounters.bounds++
         const { answer } = this.#ask(boundMessage(this.module, context, fact), READING, null)
         if (answer.kind === 'fault' && answer.reason === 'config') throw new BatchFaultError('config')
         if (answer.kind !== 'bound') throw unexpected(answer)

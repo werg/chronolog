@@ -84,7 +84,8 @@ export class BatchMachine implements Speaker {
     new Uint8Array(this.#memory.buffer, at >>> 0, bytes.length).set(bytes)
   }
   pay(instructions: number): void {
-    const left = (this.#fuel.value as bigint) - BigInt(Math.ceil(instructions))
+    const held = this.#fuel.value as bigint, left = held - BigInt(Math.ceil(instructions))
+    batchCounters.charged += Number(left < 0n ? held : held - left)
     this.#fuel.value = left < 0n ? -1n : left
     if (left < 0n) throw new Stopped('work', 'its fuel ran out')
   }

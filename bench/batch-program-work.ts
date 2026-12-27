@@ -30,8 +30,13 @@ export interface Row {
   readonly usPerEntry: number
   /** Of that, what the host took outside of the calls: messages, new nodes, hashes. */
   readonly hostUsPerEntry: number
+  /** What the program did itself, in `bound` and `run`. */
   readonly instructionsPerEntry: number
-  readonly callsPerEntry: number
+  /** What it was charged besides, for words and bytes: a price, and no work of this device. */
+  readonly chargedPerEntry: number
+  /** Without those that only asked for the bound. A session asks for that once for each payload (`BatchBinding`). */
+  readonly runsPerEntry: number
+  readonly boundsPerEntry: number
   readonly newNodesPerEntry: number
   readonly moduleMiB: number
 }
@@ -50,8 +55,8 @@ export async function entries(wasm: Uint8Array, rounds: number, sizes: readonly 
       const report = (what: string, count: number, ms: number, host: number, nodes: number): void => {
         const c = batchCounters
         rows.push({
-          what: `${what}, ${where}`, usPerEntry: round(ms * 1_000 / count), hostUsPerEntry: round(host * 1_000 / count), instructionsPerEntry: Math.round(c.instructions / count),
-          callsPerEntry: round(c.calls / count), newNodesPerEntry: round(nodes / count), moduleMiB: round(c.memoryBytes / MiB),
+          what: `${what}, ${where}`, usPerEntry: round(ms * 1_000 / count), hostUsPerEntry: round(host * 1_000 / count), instructionsPerEntry: Math.round((c.instructions - c.charged) / count), chargedPerEntry: Math.round(c.charged / count),
+          runsPerEntry: round((c.calls - c.bounds) / count), boundsPerEntry: round(c.bounds / count), newNodesPerEntry: round(nodes / count), moduleMiB: round(c.memoryBytes / MiB),
         })
       }
       /** `bound` and `run`, as whoever folds calls them. */

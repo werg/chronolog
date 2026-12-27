@@ -22,7 +22,7 @@
 import { bytesToHex, concatBytes, equalBytes, hexToBytes, fitsTemplate, isTemplate, sha256Sync, templateOf, utf8 } from '@chronolog/canonical'
 import { aes256GcmOpenSync, aes256GcmSealSync, epochKeyCommitment, hkdfSha256, throwHostFault } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer/state-node'
-import { contentMaps, contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
+import { contentMaps, contentResourceHashes, mayNameContent, sealedContentIds, type CasNode } from '@chronolog/records'
 import { ALLOWANCE_BYTES, EntryHistory, markPath, noRows, OnceMarks, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type OutboxRow, type OwnTopic, type TopicResults, type TreeState, type WriteResult } from '@chronolog/kernel'
 import { type HistoryEnd, historyAfter, historyLength, outcomeRoot } from './domain-history.js'
 import type { ChainRow, LogRows } from './log-rows.js'
@@ -662,7 +662,7 @@ export class DomainTree {
   }
 
   /** The content that the values of a part name: a store keeps it as long as the part. */
-  #namesIn(bytes: Uint8Array): readonly string[] { return contentResourceHashes(valuesIn(bytes, this.#key !== undefined)) }
+  #namesIn(bytes: Uint8Array): readonly string[] { return mayNameContent(bytes) ? contentResourceHashes(valuesIn(bytes, this.#key !== undefined)) : [] }
 
   /** The part's own bytes, once it is sure that it leads to the content its values name and to nothing else: others keep whatever it leads to. */
   #readNames(bytes: Uint8Array, places: readonly string[]): Uint8Array {

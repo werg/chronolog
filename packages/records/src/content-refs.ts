@@ -27,6 +27,16 @@ export function contentHash(value: unknown): string | null {
   return (profile === 'chronolog-blob-v2' || profile === CONTENT_MAP) && typeof hash === 'string' && HASH.test(hash) ? hash : null
 }
 
+/** The bytes of `cas:` and `profile`: one of the two is in all that `contentHash` takes for a reference. */
+const MARKS = ['cas:', 'profile'].map(mark => Uint8Array.from(mark, c => c.charCodeAt(0)))
+/** Whether values whose texts and keys lie in these bytes in one piece can name content. Whoever has the bytes at hand needn't decode what has none. */
+export function mayNameContent(bytes: Uint8Array): boolean {
+  return MARKS.some(mark => {
+    for (let at = bytes.indexOf(mark[0]!); at >= 0; at = bytes.indexOf(mark[0]!, at + 1)) if (mark.every((byte, i) => bytes[at + i] === byte)) return true
+    return false
+  })
+}
+
 /** The maps of content that `values` name. */
 export function contentMaps(values: readonly unknown[]): readonly string[] {
   const maps = new Set<string>()

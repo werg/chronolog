@@ -84,9 +84,9 @@ impl Nodes {
         Ok(if lacking.is_empty() { Whole::Value(out) } else { Whole::Lacking(lacking) })
     }
 
-    /// What the links of a node name that was made here (`write`), in their order.
+    /// What the links of a node name, in their order, if it was made here (`write`) or loaded.
     pub fn links_of(&self, node: &Digest) -> &[Digest] {
-        self.made.get(node).map_or(&[], |names| names)
+        self.made.get(node).or_else(|| self.loaded.get(node)).map_or(&[], |names| names)
     }
 
     /// It looks into all of it with `Store::open`, so a witness recorded meanwhile shows it. What such a witness can't have is told apart (`Nodes::told`), and where

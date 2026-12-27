@@ -72,6 +72,8 @@ its length (4) before it. A step is 1 and a text, 2 and bytes, or 3 and a whole 
   a table, drops a segment) is refused when it is loaded.
 - **The words are a thin shell.** Nothing forces them into the middle of a computation. A contract can be a pure function that gets what was asked for and answers with changes; only what calls
   it says `get` before and `set` after. If it needs to know more after a first look, it answers with the next question.
+- **Each fact is a call of its own, and so is its `bound`.** Several in one call would let a program answer one by what it saw of another, and devices don't cut batches alike. A session
+  asks for the bound of a payload once and remembers it, so a fact that runs again is one call.
 - **How much a fact may read follows from its bytes.** `bound` gives its `fuel` from them alone, and a name of a list costs 5,000 instructions besides its bytes, so it can be no more than 2 for each unit of
   fuel. A program that wants a smaller limit puts it into `most`.
 - **Changes count together or not at all.** A program that refuses can still have written, such as a fee. One that fails, or needs more than its fuel, has written nothing.

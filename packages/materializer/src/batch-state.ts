@@ -7,7 +7,7 @@
  *   the tree at once, so that the nodes that they share are made once.
  */
 import { AMOUNT, AMOUNTS, bytesToHex, compareBytes, equalBytes, stepBytes } from '@chronolog/canonical'
-import { contentResourceHashes } from '@chronolog/records'
+import { contentResourceHashes, mayNameContent } from '@chronolog/records'
 import { stateParts, TreeKeyError, valuesIn, WitnessError, type NewPart, type NotShown, type PartsTree, type PlaceKind, type StateParts, type TreeWords, type WordEdits } from '@chronolog/state-tree'
 import { Stopped } from './batch-stopped.js'
 import { BatchFaultError, WrongNodeError, type BatchHost, type BatchKey, type BatchNode, type BatchState } from './batch-types.js'
@@ -235,7 +235,7 @@ export class TopicMemory implements TreeSource {
     this.#links.set(name, { hash: part.hash, links: state.links })
     return null
   }
-  #namesIn(bytes: Uint8Array): readonly string[] { return contentResourceHashes(valuesIn(bytes, this.keys !== undefined)) }
+  #namesIn(bytes: Uint8Array): readonly string[] { return mayNameContent(bytes) ? contentResourceHashes(valuesIn(bytes, this.keys !== undefined)) : [] }
 
   edit(tree: PartsTree, edits: WordEdits): PartsTree | NotShown {
     try { return this.words.with(tree, edits) } catch (error) {
