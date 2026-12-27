@@ -17,6 +17,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   `chronolog/private-state` (release 6, `private-state:rules`), `checkPrivateHistory` (`PRIVATE_HISTORY_RUN_RULES`), `readRunAxioms`, `readKeptCode`, `readBoundCode`, `readPrivateHistory`, `readRootFollows` (`…_RULES`), and the programs `run-axioms`, `kept-code`, `private-history` and `root-follows`,
   which have new refs. The guests of RISC Zero and SP1 go by the rules before and stay as they are, so they prove nothing that is taken. **Until there are Wasm-native proofs of such runs these have none:** a program that reads files or starts others, a proof inside of a proof, and with it private histories,
   `run-axioms`, `kept-code` and private topics that go by such proofs. `zk verify` checks the receipts of the earlier guests only, and says by which rules a run went (`--json`: `opened.rules`).
+- **Fixed: RISC Zero's reference guest of 0.9.0 can prove a run that the runtime doesn't do.** If a process forks after another process has written into memory that they share, the interpreter gave the child the memory from before. The runtime was right all along. From this version on, proofs by that guest are refused, since they are of runs by the rules before.
 
 ### On-log modules
 
