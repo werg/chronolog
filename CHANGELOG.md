@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.10.0] - 2026-12-27
+
+### Outer shell
+
 - **Nodes are read and stored with fewer copies.** What a store fetched or received itself is hashed and decoded where it lies; only what it hands out is copied. Compressed nodes get buffers of their size instead of 16 KB each, and nodes below 32 KiB
   deflate at level 3. For 4 KiB nodes storing takes about 30 % less time, and a cold read holds a third of the memory. Which bytes a node hashes to is unchanged.
 - **Breaking: `IndexedDbBytesStore` keeps no changelog.** Each write stored a second row for every value, so a new device waited about twice as long until its content was kept. Nothing read those rows, and nothing pruned them.
