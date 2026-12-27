@@ -1,17 +1,13 @@
 import {
   assertCanonicalCbor,
   assertKnownOptions,
-  bytesToHex,
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
   equalBytes,
   optionKeys,
-  sha256Sync,
-  utf8,
   type CborMapKey,
   type CborValue,
 } from '@chronolog/canonical'
-import { canonicalJson, isDerivationClaimKind, isSigningPublicKeyHex, verifyClaim, type JsonValue, type SignedClaim } from '@chronolog/protocol'
 import {
   casRef,
   computeCasHash,
@@ -28,7 +24,6 @@ import {
   parseCasRef,
   tryParseCasRef,
   type BytesStore,
-  type BytesStoreEntry,
   type ContentAddressedStore,
 } from '@chronolog/records'
 
@@ -44,11 +39,6 @@ export const CAS_SUBGRAPH_MEDIA_TYPE = 'application/vnd.chronolog.cas-subgraph+c
  */
 export const CAS_BODY_ENCODING_HEADER = 'Chronolog-Cas-Encoding'
 
-/** A derivation claim (`build`, `publication`, `state`, `control`, `checkpoint`) a mirror serves per drv hash. */
-export type MirrorDerivationClaim = SignedClaim
-/** An audit claim a mirror serves per output hash. */
-export type MirrorAuditClaim = SignedClaim<'audit'>
-
 export interface MirrorCasNode {
   readonly hash: string
   readonly bytes: Uint8Array
@@ -58,21 +48,6 @@ export interface CasMirrorStore {
   getNode(hash: string): Promise<Uint8Array | null>
   hasNode?(hash: string): Promise<boolean>
   putNode?(hash: string, encodedNode: Uint8Array): Promise<void>
-  listAttestations?(drvHash: string): Promise<readonly MirrorDerivationClaim[]>
-  putAttestation?(drvHash: string, attestation: MirrorDerivationClaim): Promise<void>
-  listAudits?(pkgHash: string): Promise<readonly MirrorAuditClaim[]>
-  putAudit?(pkgHash: string, audit: MirrorAuditClaim): Promise<void>
-}
-
-export function verifyMirrorDerivationClaim(att: unknown): att is MirrorDerivationClaim {
-  if (att === null || typeof att !== 'object') return false
-  const claim = att as SignedClaim
-  return claim.payload !== null && typeof claim.payload === 'object' && isDerivationClaimKind(claim.payload.kind) && verifyClaim(claim)
-}
-
-export function verifyMirrorAuditClaim(att: unknown): att is MirrorAuditClaim {
-  if (att === null || typeof att !== 'object') return false
-  return verifyClaim(att as SignedClaim, 'audit')
 }
 
 /**
@@ -142,84 +117,20 @@ export function decodeCasSubgraphBundle(bytes: Uint8Array): { readonly root: str
   return { root, nodes }
 }
 
-/** Default upper bound on attestations retained and listed per derivation / package hash. */
-export const DEFAULT_MAX_MIRROR_ATTESTATIONS_PER_SUBJECT = 64
-
-/** Thrown by `putAttestation` / `putAudit` when a subject already holds the maximum number of attestations. */
-export const MIRROR_ATTESTATION_LIMIT = 'MIRROR_ATTESTATION_LIMIT'
-
 export interface BytesStoreCasMirrorStoreOptions {
   /** Key prefix for every mirror record (default `mirror/`). */
   readonly prefix?: string
-  /** Upper bound on distinct attestations kept per derivation / package hash (default 64). */
-  readonly maxAttestationsPerSubject?: number
   /** How node bodies are held (`deflate-raw`, the default, or `none`); either reads back. */
   readonly compression?: CasCompression
 }
 
-const BYTES_STORE_CAS_MIRROR_STORE_OPTIONS = optionKeys<BytesStoreCasMirrorStoreOptions>()(['prefix', 'maxAttestationsPerSubject', 'compression'])
+const BYTES_STORE_CAS_MIRROR_STORE_OPTIONS = optionKeys<BytesStoreCasMirrorStoreOptions>()(['prefix', 'compression'])
 
-function attestationSlot(signer: string, discriminator: JsonValue): string {
-  return `${signer}.${bytesToHex(sha256Sync(utf8(canonicalJson(discriminator))))}`
-}
-
-/**
- * Back a `CasMirrorStore` with any Chronolog `BytesStore` (Memory, node:sqlite, DO SQLite, IndexedDB).
- *
- * Every attestation lives under its own key, `<prefix>drv/<drvHash>/<signer>.<digest>` (or
- * `<prefix>audit/<pkgHash>/...`), where the digest covers the fields that distinguish two
- * attestations from the same signer. Concurrent writers never overwrite each other's records,
- * re-publishing the same attestation is idempotent, and listing enumerates the subject's key
- * prefix in key order, truncated to `maxAttestationsPerSubject`. Writes beyond the bound throw
- * `MIRROR_ATTESTATION_LIMIT` (concurrent writers can overshoot it by at most their own count;
- * listings never do).
- *
- * Attestation listing needs `iteratePrefix` or `iterateEntries` on the store; without either,
- * the returned mirror store serves CAS nodes only.
- */
+/** Back a `CasMirrorStore` with any Chronolog `BytesStore` (Memory, node:sqlite, DO SQLite, IndexedDB). */
 export function createBytesStoreCasMirrorStore(store: BytesStore, options: BytesStoreCasMirrorStoreOptions = {}): CasMirrorStore {
   assertKnownOptions(options, BYTES_STORE_CAS_MIRROR_STORE_OPTIONS, 'createBytesStoreCasMirrorStore')
   const prefix = options.prefix ?? 'mirror/'
-  const maxPerSubject = Math.max(1, Math.floor(options.maxAttestationsPerSubject ?? DEFAULT_MAX_MIRROR_ATTESTATIONS_PER_SUBJECT))
-  const dec = new TextDecoder()
-
-  const scan: ((keyPrefix: string) => AsyncIterable<BytesStoreEntry>) | null = store.iteratePrefix !== undefined
-    ? keyPrefix => store.iteratePrefix!(keyPrefix)
-    : store.iterateEntries !== undefined
-      ? async function* (keyPrefix: string) {
-        for await (const entry of store.iterateEntries!()) if (entry.key.startsWith(keyPrefix)) yield entry
-      }
-      : null
-
-  const listSubject = async <T>(subjectPrefix: string, verify: (value: unknown) => value is T): Promise<T[]> => {
-    const entries: BytesStoreEntry[] = []
-    for await (const entry of scan!(subjectPrefix)) {
-      if (entry.key.startsWith(subjectPrefix)) entries.push(entry)
-    }
-    entries.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-    const out: T[] = []
-    for (const entry of entries) {
-      if (out.length >= maxPerSubject) break
-      try {
-        const parsed = JSON.parse(dec.decode(entry.value)) as unknown
-        if (verify(parsed)) out.push(parsed)
-      } catch { /* skip corrupt record */ }
-    }
-    return out
-  }
-
-  const putSubject = async (subjectPrefix: string, slot: string, value: unknown): Promise<void> => {
-    const key = `${subjectPrefix}${slot}`
-    if ((await store.get(key)) !== null) return
-    let count = 0
-    for await (const entry of scan!(subjectPrefix)) {
-      if (entry.key.startsWith(subjectPrefix)) count += 1
-      if (count >= maxPerSubject) throw new Error(MIRROR_ATTESTATION_LIMIT)
-    }
-    await store.put(key, utf8(JSON.stringify(value)))
-  }
-
-  const nodes: CasMirrorStore = {
+  return {
     async getNode(hash: string): Promise<Uint8Array | null> {
       return store.get(`${prefix}cas/${hash}`)
     },
@@ -232,38 +143,13 @@ export function createBytesStoreCasMirrorStore(store: BytesStore, options: Bytes
       await store.put(`${prefix}cas/${hash}`, options.compression === 'none' ? encodedNode : encodeCasBody(encodedNode))
     },
   }
-  if (scan === null) return nodes
-  return {
-    ...nodes,
-    listAttestations: drvHash => listSubject(`${prefix}drv/${drvHash}/`, verifyMirrorDerivationClaim),
-    putAttestation: (drvHash, attestation) => putSubject(
-      `${prefix}drv/${drvHash}/`,
-      attestationSlot(attestation.signer, { kind: attestation.payload.kind, outputRef: attestation.payload.outputRef, runtime: attestation.payload.runtime ?? '' }),
-      attestation,
-    ),
-    listAudits: pkgHash => listSubject(`${prefix}audit/${pkgHash}/`, verifyMirrorAuditClaim),
-    putAudit: (pkgHash, audit) => putSubject(
-      `${prefix}audit/${pkgHash}/`,
-      attestationSlot(audit.signer, { notes: audit.payload.notes ?? '', verdict: audit.payload.verdict ?? '', drvRef: audit.payload.drvRef ?? '' }),
-      audit,
-    ),
-  }
 }
 
 /**
  * Expose the **public** partition of an existing `ContentAddressedStore` as a `CasMirrorStore`.
  * The private partition is never reachable through a mirror: mirrors are public HTTP surfaces.
  */
-export function createCasAdapterMirrorStore(
-  cas: ContentAddressedStore,
-  options: { readonly attestationStore?: BytesStore } & BytesStoreCasMirrorStoreOptions = {},
-): CasMirrorStore {
-  const attStore = options.attestationStore !== undefined
-    ? createBytesStoreCasMirrorStore(options.attestationStore, {
-      ...(options.prefix === undefined ? {} : { prefix: options.prefix }),
-      ...(options.maxAttestationsPerSubject === undefined ? {} : { maxAttestationsPerSubject: options.maxAttestationsPerSubject }),
-    })
-    : undefined
+export function createCasAdapterMirrorStore(cas: ContentAddressedStore): CasMirrorStore {
   return {
     // The stored compressed body where there is one, so a subgraph reply need not deflate again.
     getNode: async hash => (await cas.getTransferBody(hash))?.body ?? null,
@@ -271,12 +157,6 @@ export function createCasAdapterMirrorStore(
     putNode: async (hash, encodedNode) => {
       await cas.putRaw(hash, encodedNode, 'public')
     },
-    ...(attStore?.listAttestations === undefined ? {} : {
-      listAttestations: drvHash => attStore.listAttestations!(drvHash),
-      putAttestation: (drvHash, att) => attStore.putAttestation!(drvHash, att),
-      listAudits: pkgHash => attStore.listAudits!(pkgHash),
-      putAudit: (pkgHash, audit) => attStore.putAudit!(pkgHash, audit),
-    }),
   }
 }
 
@@ -381,12 +261,12 @@ function applyRangeResponse(request: Request, bytes: Uint8Array, headers: Header
 
 export interface CasMirrorHandlerOptions {
   readonly store: CasMirrorStore
-  /** Optional path prefix stripped before matching `/cas/...`, `/derivations/...`, `/audits/...`, `/trees/...`. */
+  /** Optional path prefix stripped before matching `/cas/...`, `/trees/...`. */
   readonly basePath?: string
   /** Whether PUT/POST writes are enabled (default false unless authorizeWrite is supplied). */
   readonly allowWrites?: boolean
-  /** Optional write authorization hook for PUT /cas/:hash, POST /cas/batch, PUT /derivations/:drvHash, PUT /audits/:pkgHash. */
-  readonly authorizeWrite?: (request: Request, kind: 'cas' | 'derivation' | 'audit') => boolean | Promise<boolean>
+  /** Optional write authorization hook for PUT /cas/:hash and POST /cas/batch. */
+  readonly authorizeWrite?: (request: Request) => boolean | Promise<boolean>
   /**
    * Allowlist for rendering `/trees/:treeHash/*path` files as web content. Only trees for which this
    * returns true are served with their resolved media type and an immutable cache policy. Every
@@ -432,8 +312,7 @@ function jsonResponse(body: unknown, status = 200, extra?: Readonly<Record<strin
 
 /**
  * Create a reusable, WinterCG-native (Cloudflare Workers, Deno, Bun, Node 24.5+) HTTP handler
- * serving content-addressed CAS nodes, BFS subgraphs (`?subgraph=1`), ML-DSA-65-verified
- * derivation/audit attestations, and `chronolog-tree/v1` static files with metadata-first 304 & Range/206.
+ * serving content-addressed CAS nodes, BFS subgraphs (`?subgraph=1`) and `chronolog-tree/v1` static files with metadata-first 304 & Range/206.
  */
 export function createCasMirrorHandler(options: CasMirrorHandlerOptions): (request: Request) => Promise<Response> {
   assertKnownOptions(options, CAS_MIRROR_HANDLER_OPTIONS, 'createCasMirrorHandler')
@@ -453,8 +332,8 @@ function createCasMirrorRoutes(options: CasMirrorHandlerOptions): (request: Requ
   const maxSubgraphBytes = options.maxSubgraphBytes ?? 8 * 1024 * 1024
   const maxTreeFileBytes = options.maxTreeFileBytes ?? 16 * 1024 * 1024
 
-  const canWrite = async (request: Request, kind: 'cas' | 'derivation' | 'audit'): Promise<boolean> => {
-    if (options.authorizeWrite !== undefined) return Boolean(await options.authorizeWrite(request, kind))
+  const canWrite = async (request: Request): Promise<boolean> => {
+    if (options.authorizeWrite !== undefined) return Boolean(await options.authorizeWrite(request))
     return options.allowWrites === true
   }
 
@@ -470,7 +349,7 @@ function createCasMirrorRoutes(options: CasMirrorHandlerOptions): (request: Requ
 
     // 1. POST /cas/batch
     if (path === '/cas/batch' && request.method === 'POST') {
-      if (!(await canWrite(request, 'cas')) || options.store.putNode === undefined) {
+      if (!(await canWrite(request)) || options.store.putNode === undefined) {
         return jsonResponse({ error: 'forbidden' }, 403, options.headers)
       }
       const raw = new Uint8Array(await request.arrayBuffer())
@@ -509,7 +388,7 @@ function createCasMirrorRoutes(options: CasMirrorHandlerOptions): (request: Requ
       if (hash === null) return jsonResponse({ error: 'invalid_cas_hash' }, 400, options.headers)
 
       if (request.method === 'PUT') {
-        if (!(await canWrite(request, 'cas')) || options.store.putNode === undefined) {
+        if (!(await canWrite(request)) || options.store.putNode === undefined) {
           return jsonResponse({ error: 'forbidden' }, 403, options.headers)
         }
         const body = new Uint8Array(await request.arrayBuffer())
@@ -593,84 +472,7 @@ function createCasMirrorRoutes(options: CasMirrorHandlerOptions): (request: Requ
       return applyRangeResponse(request, verified, headers)
     }
 
-    // 3. GET / PUT /derivations/:drvHash
-    if (path.startsWith('/derivations/')) {
-      const seg = path.slice('/derivations/'.length)
-      const drvHash = parseHashSegment(seg)
-      if (drvHash === null) return jsonResponse({ error: 'invalid_derivation_hash' }, 400, options.headers)
-      const drvRef = casRef(drvHash)
-
-      if (request.method === 'PUT') {
-        if (!(await canWrite(request, 'derivation')) || options.store.putAttestation === undefined) {
-          return jsonResponse({ error: 'forbidden' }, 403, options.headers)
-        }
-        let body: unknown
-        try { body = await request.json() } catch { return jsonResponse({ error: 'invalid_json' }, 400, options.headers) }
-        if (!verifyMirrorDerivationClaim(body) || body.payload.drvRef !== drvRef) {
-          return jsonResponse({ error: 'invalid_attestation' }, 400, options.headers)
-        }
-        try {
-          await options.store.putAttestation(drvHash, body)
-        } catch (err) {
-          if (err instanceof Error && err.message === MIRROR_ATTESTATION_LIMIT) {
-            return jsonResponse({ error: 'attestation_limit' }, 507, options.headers)
-          }
-          throw err
-        }
-        return jsonResponse({ ok: true, drvRef, outputRef: body.payload.outputRef, signer: body.signer }, 201, options.headers)
-      }
-
-      if (request.method !== 'GET') return jsonResponse({ error: 'method_not_allowed' }, 405, options.headers)
-      const all = options.store.listAttestations !== undefined
-        ? (await options.store.listAttestations(drvHash)).filter(a => verifyMirrorDerivationClaim(a) && a.payload.drvRef === drvRef)
-        : []
-      const signersParam = url.searchParams.get('signers')
-      const signers = signersParam !== null && signersParam.length > 0
-        ? signersParam.split(',').map(s => s.trim()).filter(isSigningPublicKeyHex)
-        : null
-      const filtered = signers !== null ? all.filter(a => signers.includes(a.signer)) : all
-      return jsonResponse({
-        format: 'chronolog-derivation-cache/v1',
-        drvRef,
-        attestations: filtered,
-      }, 200, options.headers)
-    }
-
-    // 4. GET / PUT /audits/:pkgHash
-    if (path.startsWith('/audits/')) {
-      const seg = path.slice('/audits/'.length)
-      const pkgHash = parseHashSegment(seg)
-      if (pkgHash === null) return jsonResponse({ error: 'invalid_package_hash' }, 400, options.headers)
-      const pkgRef = casRef(pkgHash)
-
-      if (request.method === 'PUT') {
-        if (!(await canWrite(request, 'audit')) || options.store.putAudit === undefined) {
-          return jsonResponse({ error: 'forbidden' }, 403, options.headers)
-        }
-        let body: unknown
-        try { body = await request.json() } catch { return jsonResponse({ error: 'invalid_json' }, 400, options.headers) }
-        if (!verifyMirrorAuditClaim(body) || body.payload.outputRef !== pkgRef) {
-          return jsonResponse({ error: 'invalid_audit' }, 400, options.headers)
-        }
-        try {
-          await options.store.putAudit(pkgHash, body)
-        } catch (err) {
-          if (err instanceof Error && err.message === MIRROR_ATTESTATION_LIMIT) {
-            return jsonResponse({ error: 'attestation_limit' }, 507, options.headers)
-          }
-          throw err
-        }
-        return jsonResponse({ ok: true, pkgRef, verdict: body.payload.verdict, signer: body.signer }, 201, options.headers)
-      }
-
-      if (request.method !== 'GET') return jsonResponse({ error: 'method_not_allowed' }, 405, options.headers)
-      const audits = options.store.listAudits !== undefined
-        ? (await options.store.listAudits(pkgHash)).filter(a => verifyMirrorAuditClaim(a) && a.payload.outputRef === pkgRef)
-        : []
-      return jsonResponse({ format: 'chronolog-audit-cache/v1', pkgRef, audits }, 200, options.headers)
-    }
-
-    // 5. GET / HEAD /trees/:treeHash/*filePath
+    // 3. GET / HEAD /trees/:treeHash/*filePath
     if (path.startsWith('/trees/')) {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
         return jsonResponse({ error: 'method_not_allowed' }, 405, options.headers)
@@ -757,20 +559,11 @@ export interface CasMirrorClient {
   fetchSubgraph(hash: string, options?: { readonly maxNodes?: number; readonly maxBytes?: number }): Promise<readonly MirrorCasNode[]>
   pushNode(hash: string, bytes: Uint8Array): Promise<boolean>
   pushSubgraph(rootHash: string, nodes: readonly MirrorCasNode[]): Promise<boolean>
-  fetchDerivationAttestations(
-    drvRefOrHash: string,
-    options?: { readonly signers?: readonly string[] },
-  ): Promise<{
-    readonly attestations: readonly MirrorDerivationClaim[]
-  }>
-  publishDerivationAttestation(attestation: MirrorDerivationClaim): Promise<boolean>
-  fetchAuditAttestations(pkgRefOrHash: string): Promise<readonly MirrorAuditClaim[]>
-  publishAuditAttestation(audit: MirrorAuditClaim): Promise<boolean>
 }
 
 /**
- * Zero-trust HTTP client for any Chronolog CAS & derivation mirror.
- * Every CAS node hash and every ML-DSA-65 attestation signature is re-verified locally.
+ * Client of any Chronolog CAS mirror. The hash of every node is checked here. A mirror says nothing about what is in them: who built
+ * something, or what they think of it, stands in a log (`chronolog/builders`, `chronolog/registry`).
  */
 export function createCasMirrorClient(baseUrl: string, options: CasMirrorClientOptions = {}): CasMirrorClient {
   assertKnownOptions(options, CAS_MIRROR_CLIENT_OPTIONS, 'createCasMirrorClient')
@@ -882,53 +675,6 @@ export function createCasMirrorClient(baseUrl: string, options: CasMirrorClientO
         method: 'POST',
         headers: { ...baseHeaders, 'Content-Type': CAS_SUBGRAPH_MEDIA_TYPE },
         body: bundle.slice(),
-      })
-      return resp.ok
-    },
-    async fetchDerivationAttestations(drvRefOrHash, opts = {}) {
-      const drvHash = tryParseCasRef(drvRefOrHash) ?? drvRefOrHash
-      const drvRef = casRef(drvHash)
-      const params = new URLSearchParams()
-      if (opts.signers !== undefined && opts.signers.length > 0) {
-        params.set('signers', opts.signers.join(','))
-      }
-      const qs = params.toString()
-      const resp = await doFetch(`${base}/derivations/sha256-${drvHash}${qs ? `?${qs}` : ''}`, { headers: baseHeaders })
-      if (!resp.ok) return { attestations: [] }
-      const data = await resp.json() as { readonly attestations?: unknown[] }
-      const verified = Array.isArray(data.attestations)
-        ? data.attestations.filter(verifyMirrorDerivationClaim).filter(a => a.payload.drvRef === drvRef)
-        : []
-      // Claims authenticate their publishers, never the truth of a computation result.
-      const attestations = opts.signers === undefined ? verified : verified.filter(a => opts.signers!.includes(a.signer))
-      return { attestations }
-    },
-    async publishDerivationAttestation(attestation): Promise<boolean> {
-      if (attestation.payload.drvRef === undefined) return false
-      const drvHash = parseCasRef(attestation.payload.drvRef)
-      const resp = await doFetch(`${base}/derivations/sha256-${drvHash}`, {
-        method: 'PUT',
-        headers: { ...baseHeaders, 'Content-Type': 'application/json' },
-        body: JSON.stringify(attestation),
-      })
-      return resp.ok
-    },
-    async fetchAuditAttestations(pkgRefOrHash): Promise<readonly MirrorAuditClaim[]> {
-      const pkgHash = tryParseCasRef(pkgRefOrHash) ?? pkgRefOrHash
-      const pkgRef = casRef(pkgHash)
-      const resp = await doFetch(`${base}/audits/sha256-${pkgHash}`, { headers: baseHeaders })
-      if (!resp.ok) return []
-      const data = await resp.json() as { readonly audits?: unknown[] }
-      return Array.isArray(data.audits)
-        ? data.audits.filter(verifyMirrorAuditClaim).filter(a => a.payload.outputRef === pkgRef)
-        : []
-    },
-    async publishAuditAttestation(audit): Promise<boolean> {
-      const pkgHash = parseCasRef(audit.payload.outputRef)
-      const resp = await doFetch(`${base}/audits/sha256-${pkgHash}`, {
-        method: 'PUT',
-        headers: { ...baseHeaders, 'Content-Type': 'application/json' },
-        body: JSON.stringify(audit),
       })
       return resp.ok
     },

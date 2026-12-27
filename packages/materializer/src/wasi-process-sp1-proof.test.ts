@@ -2,7 +2,6 @@ import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { bytesToBase64, bytesToHex, concatBytes, sha256Sync } from '@chronolog/canonical'
-import { generateSigningKeyPair } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, deflateRawDeterministic, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { FuelMeter } from './fuel.js'
 import { DerivationTable } from './derivation-table.js'
@@ -18,7 +17,7 @@ import {
   adoptWasiProcessBatchProof, adoptWasiProcessProof, compressSp1Receipt, parseWasiProcessBatchJournal,
   parseWasiProcessChainJournal, parseWasiSp1CompileJournal,
   putWasiProcessBatchProof, putWasiProcessChainProof, putWasiProcessProof, putWasiSp1CompileProof,
-  runWasiProcessForProof, signWasiSp1VkAttestation,
+  runWasiProcessForProof,
   verifyWasiProcessBatchProof, verifyWasiProcessChainProof, verifyWasiProcessProof,
   verifyWasiProcessReceipt, verifyWasiSp1CompileProof, wasiProcessBatchProofBundle,
   wasiProcessChainProofBundle, wasiProcessProofBundle, wasiSp1CompileProofBundle, WASI_SP1_BASE_HOST_REF,
@@ -281,7 +280,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
       cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public', queryTopic: st.queryTopic,
     })
     const proof = await certified(st.cas, run, fx)
-    // Zero trustedJetImages and zero vkAttestations!
+    // Zero trustedJetImages and zero vkWords!
     const adopted = await adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof)
     expect(adopted.output).toEqual(run.output)
     await expect(verifyWasiProcessProof(st.cas, { ...proof, proof: { ...proof.proof, image: '0'.repeat(64) } }))
@@ -436,10 +435,8 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
       expect(await client.health()).toEqual({ ok: true, baseHost: PINNED_SP1_BASE_HOST })
       expect((await client.vk(run.input)).vkHash).toBe(fx.vkHex)
       const { certificate, sp1: provedSp1 } = await client.proveRun(st.cas, run)
-      const kp = await generateSigningKeyPair()
-      const attestation = await signWasiSp1VkAttestation(provedSp1, bytesToHex(kp.publicKey), kp.privateKey)
       const adopted = await adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, certificate, {
-        vkAttestations: [attestation], trustedVkSigners: '*',
+        vkWords: [{ signerHex: 'a'.repeat(64), sp1: provedSp1 }], trustedVkSigners: '*',
       })
       expect(adopted.output).toEqual(run.output)
     } finally {
@@ -555,7 +552,7 @@ describe('SP1 Hypercube v6.10.0 RV64IM Mode B process proofs (sp1-rv64-wasi/v1)'
     })
     const trustedVkBindings = new Map([[compileStmt.stampedElfSha256, vkHex]])
 
-    // Succeeds with ZERO trustedJetImages and ZERO vkAttestations!
+    // Succeeds with ZERO trustedJetImages and ZERO vkWords!
     const adopted = await adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof, {
       compileProofs: [compileCert],
       trustedVkBindings,

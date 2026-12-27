@@ -375,17 +375,18 @@ fn call_import_with_sp1_ext(
                     return Ok((-2i32) as u32);
                 }
                 let is_sp1 = rl >= 8 && &inst.memory()[rp..rp + 4] == b"CGZ1";
+                if is_sp1 && ip == 0 {
+                    return Ok((-2i32) as u32);
+                }
+                charge_host_units(sh, inst, host_bytes_units((rl + jl) as u64))?;
+                charge_host_units(sh, inst, ZK_VERIFY_FUEL)?;
+                // Up to here it is what every runtime does, also where the fuel is out
                 if !is_sp1 {
                     return Err(Stop::Unsupported(String::from(
                         "chronolog_proc.zk_verify (non-SP1 receipt inside SP1 guest)",
                     )));
                 }
-                if ip == 0 {
-                    return Ok((-2i32) as u32);
-                }
                 let vk_bytes: [u8; 32] = inst.memory()[ip..ip + 32].try_into().unwrap();
-                charge_host_units(sh, inst, host_bytes_units((rl + jl) as u64))?;
-                charge_host_units(sh, inst, ZK_VERIFY_FUEL)?;
                 if vk_bytes == [0u8; 32] {
                     return Ok(0);
                 }

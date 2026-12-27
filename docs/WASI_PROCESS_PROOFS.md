@@ -368,9 +368,11 @@ gated by `packages/verify/src/receipt-verifier-pins.test.ts`):
   `#![no_std]` Wasm → RV64IM compiler and ELF stamper inside SP1 to cryptographically attest
   `(baseHost, compiler, modules, maxMemoryBytes) -> stampedElfSha256` with zero compiler trust.
 
-Mode B builds eliminate manual `trustedJetImages` via on-log ML-DSA-65 `chronolog-attestation/v1`
-(`chronolog-wasi-sp1-vk/v1`) claims (`signWasiSp1VkAttestation` / `wasiSp1VkClaimNote`),
-automatically indexed from log entries by `DerivationClaimIndex` and wired directly into `LogSession`
+Mode B builds need no list of `trustedJetImages` where members give their word on them: a note in an
+ordinary entry says which key a build has (`wasiSp1VkNote`). The entry's author is who says so, and
+nothing else is signed. `DerivationClaimIndex` takes the words from the entries (`vkWords`), and
+`trustedVkSigners` and `vkThreshold` say whose count and how many it takes. Anybody can check one by
+stamping the program again. `LogSession` uses them
 alongside single and recursive batch proof notes (`wasiProcessProofClaimNote`,
 `wasiProcessBatchProofClaimNote`). Proved on 2026-12-26 on an ARM computer with 8 cores and no graphics
 card, beside other work; peak memory was 15 GB, and 37 to 47 GB for the runs above 10 million instructions:
@@ -595,10 +597,10 @@ Measured with earlier guests, whose instruction counts were up to 13% lower.
   quantum guest, ~1.9x faster on `wat/float.wasm`). `ContinuationChain.advanceFromSp1Chain` advances
   a `ContinuationChain` frontier directly from a verified `WasiProcessChainProof`.
 - **On-log plumbing & opt-in orchestration**: `DerivationClaimIndex` auto-ingests
-  `chronolog-wasi-process-proof/v2`, `chronolog-wasi-process-batch-proof/v1`,
+  `chronolog-wasi-process-proof/v3`, `chronolog-wasi-process-batch-proof/v1`,
   `chronolog-wasi-sp1-vk/v1`, `chronolog-wasi-sp1-compile-proof/v1`, and
   `chronolog-wasi-process-chain-proof/v1`; `DerivationTable` prefetches missing proof/compile blob
-  DAGs and drive Prolly nodes from cold CAS; `LogSession` and `PastReads` filter VK attestations
+  DAGs and drive Prolly nodes from cold CAS; `LogSession` and `PastReads` filter words on builds
   through live `authorityView` + withdrawn-entry checks and support opt-in background proving via
   `modules.derive.sp1Prover`.
 - **Host extensions & quantum VFS**: `wasi-sp1-base` supports `chronolog_proc.inflate_raw`, exact

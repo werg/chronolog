@@ -127,11 +127,6 @@ export {
   type GitCommitHashInput,
 } from '@chronolog/records'
 export {
-  signClaim,
-  verifyClaim,
-  claimId,
-  createDerivationChallenge,
-  CLAIM_FORMAT,
   CHRONOLOG_VERSION,
   CHRONOLOG_PROTOCOL,
   CHRONOLOG_RUNTIME_INFO,
@@ -142,10 +137,6 @@ export {
   type ChronologRuntimeInfo,
   type ParsedSemver,
   type RuntimeCompatibilityResult,
-  type SignedClaim,
-  type ClaimPayload,
-  type ClaimKind,
-  type DerivationChallenge,
   type JsonValue,
 } from '@chronolog/protocol'
 export {

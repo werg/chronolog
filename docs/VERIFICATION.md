@@ -1,6 +1,6 @@
 # Chronolog Verification Architecture
 
-Verification in Chronolog uses the same core model as builds, publications, and replay checkpoints ([Derivations](DERIVATIONS.md)): **a verification check is a deterministic `chronolog-drv/v2` derivation** producing a canonical `chronolog-verify-result/v1` CAS node, vouched for by a `chronolog-attestation/v1` claim (`kind: 'verify'`), challengeable in `$builders`, and ratchetable through `$seals.specs`.
+Verification in Chronolog uses the same core model as builds, publications, and replay checkpoints ([Derivations](DERIVATIONS.md)): **a verification check is a deterministic `chronolog-drv/v2` derivation** producing a canonical `chronolog-verify-result/v1` CAS node, vouched for by a member's claim, challengeable in `$builders`, and ratchetable through `$seals.specs`.
 
 **Core principle:** everyday applications (such as an agentic shopping list or note app) incur zero workflow ceremony beyond extra compute that holds human and AI-authored reducers to a higher bar, while high-assurance logs can require verifiable builds, re-derive every claim and freeze reviewed programs with `bind` seals.
 

@@ -1,11 +1,8 @@
 import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
-import { casRef } from '@chronolog/records'
 import {
-  canonicalClaimMessage,
-  generateSigningKeyPair, importSigningPrivateKey, signClaim,
-  signingPublicKey, signMLDSA65, verifyClaim,
+  importSigningPrivateKey,
+  signingPublicKey, signMLDSA65,
   verifyMLDSA65, verifyMLDSA65Sync,
 } from '@chronolog/protocol'
 
@@ -31,16 +28,5 @@ describe('ML-DSA-65 signature and replay properties', () => {
         }
       },
     ), { seed: 20261203, numRuns: 20 })
-  })
-
-  it('a claim signature stands for its own kind and message only', async () => {
-    const key = await generateSigningKeyPair(), publicKey = signingPublicKey(key.privateKey)
-    const claim = await signClaim({ kind: 'build', drvRef: casRef('11'.repeat(32)), outputRef: casRef('22'.repeat(32)), runtime: 'chronolog-quickjs/v2' }, bytesToHex(publicKey), key.privateKey)
-    expect(verifyClaim(claim, 'build')).toBe(true)
-    expect(verifyClaim(claim, 'publication')).toBe(false)
-    expect(verifyClaim({ ...claim, payload: { ...claim.payload, kind: 'publication' } })).toBe(false)
-    expect(verifyMLDSA65Sync(publicKey, utf8(canonicalClaimMessage(claim.payload)), hexToBytes(claim.signature))).toBe(true)
-    // The claim's own prefix is part of what is signed
-    expect(verifyMLDSA65Sync(publicKey, utf8(canonicalClaimMessage(claim.payload).replace('chronolog/attestation/v1:', '')), hexToBytes(claim.signature))).toBe(false)
   })
 })

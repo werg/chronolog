@@ -2,14 +2,13 @@ import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { importSigningPrivateKey } from '@chronolog/protocol'
 import {
   adoptWasiProcessProof, computeMerkleRamRoot4KiB, createSp1ProverClient, DerivationClaimIndex, DerivationTable,
   parseWasiProcessChainJournal, parseWasiSp1CompileJournal, proveQuantumChainViaClient,
   putWasiProcessBatchProof, putWasiProcessChainProof, putWasiProcessProof, putWasiSp1CompileProof,
-  QuickJsSandbox, runWasiProcessForProof, signWasiSp1VkAttestation, verifyWasiProcessChainProof,
+  QuickJsSandbox, runWasiProcessForProof, verifyWasiProcessChainProof,
   wasiProcessBatchProofClaimNote, wasiProcessChainProofClaimNote, wasiProcessProofClaimNote,
-  wasiSp1CompileProofClaimNote, wasiSp1VkClaimNote, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+  wasiSp1CompileProofClaimNote, wasiSp1VkNote, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   WASI_SP1_AGGREGATOR_VK, WASI_SP1_BASE_HOST_REF, WASI_SP1_COMPILER_VK, WASI_SP1_QUANTUM_VK,
   type WasiProcessSp1Build,
 } from '@chronolog/materializer'
@@ -56,7 +55,6 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
   it('ingests on-log VK attestation + single/batch proof notes and resolves claims-only DerivationTable with zero manual trustedJetImages', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const authority = createLogIdentity()
-    const authorityKey = await importSigningPrivateKey(authority.signingSeed)
 
     const items = await Promise.all((['notes', 'pipeline', 'call-fork'] as const).map(async name => {
       const c = CASES.find(x => x.name === name)!
@@ -77,8 +75,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       const drvHash = new DeriveKeyMemo().keys(req, {
         profile: st.descriptor.profile, maxFuel: st.descriptor.maxFuel, maxMemoryBytes: st.descriptor.maxMemoryBytes,
       }).drvHash
-      const vkClaim = await signWasiSp1VkAttestation(sp1, authority.publicKeyHex, authorityKey)
-      return { name, st, run, fx, sp1, req, drvHash, vkClaim }
+      return { name, st, run, fx, sp1, req, drvHash }
     }))
 
     // 1. Build a single proof (for notes) and a 3-in-1 recursive batch proof (for notes + pipeline + call-fork).
@@ -94,9 +91,9 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       })),
     })
 
-    // 2. Author signed log entries carrying the VK attestations and the batch proof note — exactly as LogSession.ingestClaims sees them.
+    // 2. Author signed log entries that give a word on each build, and the batch proof note — exactly as LogSession.ingestClaims sees them.
     const vkEntry = entryBy(authority.signingSeed, 1000, {
-      notes: items.map(i => wasiSp1VkClaimNote(i.vkClaim)),
+      notes: items.map(i => wasiSp1VkNote(i.sp1)),
     })
 
     const batchEntry = entryBy(authority.signingSeed, 1001, {
@@ -110,10 +107,10 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
     index.ingest(vkEntry, 'public')
     index.ingest(batchEntry, 'public')
 
-    expect(index.vkAttestations('public')).toHaveLength(3)
-    expect(index.vkAttestations('public', ({ signerHex, factId }) => signerHex === authority.id && factId === vkEntry.id)).toHaveLength(3)
-    expect(index.vkAttestations('public', ({ signerHex }) => signerHex !== authority.id)).toHaveLength(0)
-    expect(index.vkAttestations('public', ({ factId }) => factId !== vkEntry.id)).toHaveLength(0)
+    expect(index.vkWords('public')).toHaveLength(3)
+    expect(index.vkWords('public', ({ signerHex, factId }) => signerHex === authority.id && factId === vkEntry.id)).toHaveLength(3)
+    expect(index.vkWords('public', ({ signerHex }) => signerHex !== authority.id)).toHaveLength(0)
+    expect(index.vkWords('public', ({ factId }) => factId !== vkEntry.id)).toHaveLength(0)
     expect(index.proofs(items[0]!.drvHash, 'public')).toHaveLength(2) // batch + single
     expect(index.proofs(items[1]!.drvHash, 'public')).toHaveLength(1) // batch
     expect(index.proofs(items[2]!.drvHash, 'public')).toHaveLength(1) // batch
@@ -128,7 +125,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       allowed: new Set(items.map(i => i.st.fn)),
       policy: { mode: 'claims-only', trustedSigners: new Set([authority.id]), threshold: 1 },
       proofs: drvHash => index.proofs(drvHash, 'public'),
-      vkAttestations: () => index.vkAttestations('public'),
+      vkWords: () => index.vkWords('public'),
     })
     for (const item of items) {
       await table.resolve(item.req)
@@ -172,8 +169,6 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
 
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity()
-      const ownerKey = await importSigningPrivateKey(owner.signingSeed)
-      const vkClaim = await signWasiSp1VkAttestation(sp1, owner.publicKeyHex, ownerKey)
 
       const genesis = await createLog(host, {
         creator: owner, creatorAccountId: 'owner',
@@ -215,7 +210,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         logId: genesis.logId, domain: 'os', at: writer.nextAuthorTime('os'),
         commands: [],
         notes: [
-          wasiSp1VkClaimNote(vkClaim),
+          wasiSp1VkNote(sp1),
           wasiProcessProofClaimNote(drvHash, proof),
         ],
       })
@@ -239,11 +234,9 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
       expect(reader.attestation({ domain: 'os' })).toMatchObject({ proven: 1, executed: 0, claimed: 0 })
       expect(reader.costs().instantiations).toBe(0)
 
-      // Untrusted signer's VK attestation MUST be rejected by a cold reader — both under an explicit
-      // trustedSigners allowlist AND under `trustedSigners: '*'` (live LogSession authority gating).
+      // A stranger's word on a key counts for nothing on a cold reader, neither with a list of signers nor
+      // with `trustedSigners: '*'`, which means everybody whose word counts in the log.
       const untrusted = createLogIdentity()
-      const untrustedKey = await importSigningPrivateKey(untrusted.signingSeed)
-      const untrustedVkClaim = await signWasiSp1VkAttestation(sp1, untrusted.publicKeyHex, untrustedKey)
 
       const untrustedGenesis = await createLog(host, {
         creator: owner, creatorAccountId: 'owner',
@@ -271,16 +264,12 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         attest: false,
       })
       await untrustedWriter.syncWithHost()
-      // Even when wrapped in an owner-authored entry, the inner VK claim signed by `untrusted` must be rejected.
-      const untrustedProofEntry = written(owner, {
-        logId: untrustedGenesis.logId, domain: 'os', at: untrustedWriter.nextAuthorTime('os'),
-        commands: [],
-        notes: [
-          wasiSp1VkClaimNote(untrustedVkClaim),
-          wasiProcessProofClaimNote(drvHash, proof),
-        ],
-      })
-      expect(await host.submitEntries(untrustedGenesis.logId, { domain: 'os', items: [untrustedProofEntry] })).toMatchObject([{ ok: true }])
+      // The owner sends the proof; the word on its key comes from somebody else, in an entry of their own
+      const send = async (who: typeof owner, notes: Parameters<typeof written>[1]['notes'] & object) => (await host.submitEntries(untrustedGenesis.logId, {
+        domain: 'os', items: [written(who, { logId: untrustedGenesis.logId, domain: 'os', at: untrustedWriter.nextAuthorTime('os'), commands: [], notes })],
+      }))[0]
+      expect(await send(owner, [wasiProcessProofClaimNote(drvHash, proof)])).toMatchObject({ ok: true })
+      await send(untrusted, [wasiSp1VkNote(sp1)])
 
       for (const trustedSigners of [new Set([owner.id]), '*' as const]) {
         const coldRejectReader = new LogSession({
@@ -346,7 +335,6 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
 
       // 1. Verify DerivationClaimIndex ingests compile-proof/v1 and chain-proof/v1 without polluting claims/proofs.
       const authority = createLogIdentity()
-      const authorityKey = await importSigningPrivateKey(authority.signingSeed)
       const chainDrvHash = 'c'.repeat(64)
       const noteEntry = entryBy(authority.signingSeed, 2000, {
         notes: [
@@ -368,17 +356,16 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         ...sp1,
         compiler: 'vk-binding-only',
       }
-      const vkBindingClaim = await signWasiSp1VkAttestation(vkBindingBuild, authority.publicKeyHex, authorityKey)
       const adoptedViaVkBinding = await adoptWasiProcessProof(writerCas, 'public', st.descriptor, st.inputs, proof, {
         compileProofs: [compileCert],
-        vkAttestations: [vkBindingClaim],
+        vkWords: [{ signerHex: authority.id, sp1: vkBindingBuild }],
         trustedVkSigners: new Set([authority.id]),
       })
       expect(adoptedViaVkBinding.output).toEqual(run.output)
       // Untrusted VK binding signer must still be rejected.
       await expect(adoptWasiProcessProof(writerCas, 'public', st.descriptor, st.inputs, proof, {
         compileProofs: [compileCert],
-        vkAttestations: [vkBindingClaim],
+        vkWords: [{ signerHex: authority.id, sp1: vkBindingBuild }],
         trustedVkSigners: new Set(['0'.repeat(64)]),
       })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
 
@@ -800,7 +787,7 @@ describe('DerivationClaimIndex automatic SP1 VK attestation & batch proof ingest
         const expected = await writer.query('os', 'process', null)
         expect(expected).toEqual({ count: 1, out: run.output })
 
-        // Background prover automatically proves and publishes wasiProcessProofClaimNote + wasiSp1VkClaimNote.
+        // Background prover automatically proves and publishes wasiProcessProofClaimNote + wasiSp1VkNote.
         const provedInfo = await provedPromise
         expect(errors).toEqual([])
         expect(provedInfo).toEqual({ domain: 'os', drvHash, vkHash: fx.vkHex })

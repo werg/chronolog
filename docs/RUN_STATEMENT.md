@@ -54,5 +54,5 @@ Nothing takes the place of another by itself. Who asks for a `proof` gets a proo
 1. Done: the form, and Wasm-native proofs that show it.
 2. Done: the processes' rules (`proofs/wasi/core`), the runtime's statement and both older proof systems, and the programs that check other runs (`run-axioms`, `private-history`, `root-follows`, `kept-code`,
    `bound-code`, `private-state`).
-3. The log: derivations, claims and challenges name a question and an answer. The signed attestation beside the log (`chronolog-attestation/v1`) goes; members speak by commands.
+3. The log. Done: members speak by commands alone, and the signed attestation beside the log is gone ([claims](DERIVATIONS.md#claims)). Still to do: a claim names the question and the answer of a run.
 4. Steps of batch programs, contracts and reducers: the entry is `input`, what they read is `reads`, the new root is `state`.

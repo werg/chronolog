@@ -97,7 +97,7 @@ organization can have a release log of its own, public or private, that takes re
 ## Checks before production, and going back
 
 Staging followers (staging hosts, chaos harnesses, canary workspaces, independent rebuilders) can
-optionally publish signed `chronolog-attestation/v1` records (`kind: 'audit'`, `verdict: 'pass' | 'fail'`,
+optionally write what they found (`kind: 'audit'`, `verdict: 'pass' | 'fail'`,
 referencing the exact `drvRef` / `treeRoot` / `commitSha` + deterministic reproducer trace) back to
 the Release Channel Log’s `builders` topic:
 

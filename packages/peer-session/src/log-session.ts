@@ -1842,7 +1842,7 @@ export class LogSession {
           policy: derive?.policy ?? { mode: 'execute' },
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
           proofs: drvHash => claims.proofs(drvHash, label),
-          vkAttestations: () => claims.vkAttestations(label, c => this.#claimAllowed(c)),
+          vkWords: () => claims.vkWords(label, c => this.#claimAllowed(c)),
           compileProofs: () => claims.compileProofs(label),
           claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
           // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`, `runs` in its entry)
@@ -6985,10 +6985,7 @@ export class LogSession {
       this.#sp1ProverQueue.length = 0
       return
     }
-    const [mat, proto] = await Promise.all([
-      import('@chronolog/materializer'),
-      import('@chronolog/protocol'),
-    ])
+    const mat = await import('@chronolog/materializer')
     const baseFetch = globalThis.fetch
     const abortCtrl = this.#sp1ProverAbort ??= new AbortController()
     const fetchWithAbort: typeof fetch = (input, init) => {
@@ -7014,7 +7011,6 @@ export class LogSession {
       ...(cfg.bearerToken !== undefined ? { bearerToken: cfg.bearerToken } : {}),
       fetch: fetchWithAbort,
     })
-    let signingKey: Awaited<ReturnType<typeof proto.importSigningPrivateKey>> | null = null
     while (this.#sp1ProverQueue.length > 0 && !this.#sp1ProverClosed && this.#closing === null) {
       const job = this.#sp1ProverQueue.shift()!
       const { domain, answer } = job
@@ -7048,13 +7044,11 @@ export class LogSession {
         let vkKey: string | null = null
         if (canAttest) {
           vkKey = `${proved.sp1.vkHash}:${mat.wasiSp1BuildDrvRef(proved.sp1)}:${proved.sp1.stampedElfSha256 ?? ''}`
-          const existingVks = this.#derivationClaims?.vkAttestations('public', c => this.#claimAllowed(c)) ?? []
+          const vkWords = this.#derivationClaims?.vkWords('public', c => this.#claimAllowed(c)) ?? []
           const alreadyAttested = this.#sp1AttestedVks.has(vkKey) ||
-            mat.isTrustedSp1Build(proved.sp1, { vkAttestations: existingVks, trustedVkSigners: new Set([this.identity.id]) })
+            mat.isTrustedSp1Build(proved.sp1, { vkWords, trustedVkSigners: new Set([this.identity.id]) })
           if (!alreadyAttested) {
-            signingKey ??= await proto.importSigningPrivateKey(this.identity.signingSeed)
-            const vkClaim = await mat.signWasiSp1VkAttestation(proved.sp1, this.identity.publicKeyHex, signingKey)
-            notes.push(mat.wasiSp1VkClaimNote(vkClaim))
+            notes.push(mat.wasiSp1VkNote(proved.sp1))
           } else {
             vkKey = null
           }

@@ -4,7 +4,7 @@
  * or libraries are refused: only RISC Zero's reference image proves them. The other tests run the shared Rust code and the compiled
  * programs, but not the guest around them.
  *
- *   node tools/test-sp1-guest-cases.ts <wasi-sp1-prover> [guest directory] [cases at a time]
+ *   node --import tsx tools/test-sp1-guest-cases.ts <wasi-sp1-prover> [guest directory] [cases at a time]
  */
 import './lib/contain-tmp.ts'
 import { execFile } from 'node:child_process'
@@ -31,7 +31,7 @@ interface Sp1GuestCase {
 
 const at = (path: string): string => fileURLToPath(new URL(`../proofs/wasi/${path}`, import.meta.url))
 const [prover, guests = at('artifacts/sp1'), jobs = '4'] = process.argv.slice(2)
-if (prover === undefined) throw new Error('usage: node tools/test-sp1-guest-cases.ts <wasi-sp1-prover> [guest directory] [cases at a time]')
+if (prover === undefined) throw new Error('usage: node --import tsx tools/test-sp1-guest-cases.ts <wasi-sp1-prover> [guest directory] [cases at a time]')
 // Some are no runs that can be proven
 const allCases = JSON.parse(readFileSync(at('fixtures/cases.json'), 'utf8')) as readonly Sp1GuestCase[]
 const cases = allCases.filter((c): c is Sp1GuestCase & { readonly input: Sp1GuestCaseInput } => c.input !== undefined)

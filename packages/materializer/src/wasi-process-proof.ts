@@ -1,7 +1,7 @@
-import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, handOverRun, hexToBytes, optionKeys, principalOf, PUBLIC_RUN, runJournal, runKey, RUN_FIELDS, sha256Sync, stateRun, takeRun, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
-import { claimNote } from '@chronolog/derivations'
+import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, handOverRun, hexToBytes, optionKeys, PUBLIC_RUN, runJournal, runKey, RUN_FIELDS, sha256Sync, stateRun, takeRun, utf8, type HandedRun, type OpenField, type RunField } from '@chronolog/canonical'
+import { claimNote, type SaidClaim } from '@chronolog/derivations'
 import type { EntryStatement } from '@chronolog/kernel'
-import { canonicalJson, signClaim, verifyClaim, type JsonValue, type SignedClaim, type SigningPrivateKey } from '@chronolog/protocol'
+import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, deflateRawDeterministic, putBlobDag, readBlobDag, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_MAX_RECEIPT_BYTES, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessProofProfile } from './wasi-process-verifier.js'
@@ -56,7 +56,13 @@ export interface WasiProcessSp1Build {
   readonly stampedElfSha256?: string
 }
 
-export const WASI_SP1_VK_ATTESTATION_FORMAT = 'chronolog-wasi-sp1-vk/v1' as const
+export const WASI_SP1_VK_FORMAT = 'chronolog-wasi-sp1-vk/v1' as const
+
+/** Somebody's word that a build has the verifying key that it names. `signerHex`: who wrote the entry that says so (`wasiSp1VkWord`). Anybody can check it by stamping the program again, in about 1 ms. */
+export interface WasiSp1VkWord {
+  readonly signerHex: string
+  readonly sp1: WasiProcessSp1Build
+}
 
 /** Canonical build derivation ref for a Mode B SP1 build record (binds baseHost, compiler, modules, maxMemoryBytes). */
 export function wasiSp1BuildDrvRef(sp1: Omit<WasiProcessSp1Build, 'vkHash'>): string {
@@ -93,69 +99,23 @@ function sp1BuildsEqual(a: WasiProcessSp1Build, b: WasiProcessSp1Build): boolean
     a.modules.every((m, i) => m === b.modules[i])
 }
 
-/**
- * Sign an on-log `chronolog-attestation/v1` (`kind: 'build'`) claim binding a Mode B SP1 build
- * `(baseHost, compiler, modules, maxMemoryBytes)` to its verifying key `vkHash`. Replicas that
- * trust the signer's authority accept Mode B proofs for this VK without a manual `trustedJetImages`
- * list, and any replica can challenge a dishonest claim by re-stamping in ~1 ms.
- */
-export async function signWasiSp1VkAttestation(
-  sp1: WasiProcessSp1Build,
-  signerPublicKeyHex: string,
-  privateKey: SigningPrivateKey,
-): Promise<SignedClaim<'build'>> {
-  if (!isValidSp1Build(sp1)) throw new Error('WASI_PROCESS_JET_MISMATCH')
-  return signClaim({
-    kind: 'build',
-    drvRef: wasiSp1BuildDrvRef(sp1),
-    outputRef: casRef(sp1.vkHash),
-    runtime: WASI_SP1_VK_ATTESTATION_FORMAT,
-    context: { format: WASI_SP1_VK_ATTESTATION_FORMAT, sp1: sp1 as unknown as JsonValue },
-  }, signerPublicKeyHex, privateKey)
+/** The word on an SP1 build that a claim gives (`wasiSp1VkNote`), null if it is about something else. */
+export function wasiSp1VkWord(claim: Pick<SaidClaim, 'kind' | 'derivationHash' | 'outputRoot' | 'runtime' | 'context' | 'signerHex'>): WasiSp1VkWord | null {
+  if (claim.kind !== 'build' || claim.runtime !== WASI_SP1_VK_FORMAT || !isRecord(claim.context) || !isValidSp1Build(claim.context.sp1)) return null
+  const sp1 = claim.context.sp1
+  return claim.derivationHash === wasiSp1BuildDrvRef(sp1) && claim.outputRoot === casRef(sp1.vkHash) ? { signerHex: claim.signerHex, sp1 } : null
 }
 
-/** Verify one on-log SP1 VK attestation against `trustedSigners` (by 64-hex principal ID or `'*'`). */
-export function verifyWasiSp1VkAttestation(
-  claim: SignedClaim,
-  trustedSigners: ReadonlySet<string> | '*',
-  options: { readonly expectedBaseHost?: string } = {},
-): { readonly signerId: string; readonly sp1: WasiProcessSp1Build } | null {
-  if (!verifyClaim(claim, 'build')) return null
-  if (claim.payload.runtime !== WASI_SP1_VK_ATTESTATION_FORMAT) return null
-  const ctx = claim.payload.context
-  if (!isRecord(ctx) || ctx.format !== WASI_SP1_VK_ATTESTATION_FORMAT || !isValidSp1Build(ctx.sp1)) return null
-  const sp1 = ctx.sp1
-  if (claim.payload.drvRef !== wasiSp1BuildDrvRef(sp1) || claim.payload.outputRef !== casRef(sp1.vkHash)) return null
-  if (options.expectedBaseHost !== undefined && sp1.baseHost !== options.expectedBaseHost) return null
-  const signerId = principalOf(claim.signer)
-  if (trustedSigners !== '*' && !trustedSigners.has(signerId)) return null
-  return { signerId, sp1 }
+/** Whether enough of `trustedVkSigners` said something that `says` accepts. Several words of one signer count as one. */
+function vouched(options: Pick<WasiProcessProofOptions, 'vkWords' | 'trustedVkSigners' | 'vkThreshold'>, says: (sp1: WasiProcessSp1Build) => boolean): boolean {
+  const { vkWords = [], trustedVkSigners: trusted, vkThreshold = 1 } = options
+  if (trusted === undefined || !Number.isSafeInteger(vkThreshold) || vkThreshold < 1) return false
+  return new Set(vkWords.filter(w => (trusted === '*' || trusted.has(w.signerHex)) && isValidSp1Build(w.sp1) && says(w.sp1)).map(w => w.signerHex)).size >= vkThreshold
 }
 
-/** Check whether a Mode B SP1 build is trusted via `trustedJetImages` or on-log `vkAttestations`. */
-export function isTrustedSp1Build(
-  sp1: WasiProcessSp1Build,
-  options: {
-    readonly trustedJetImages?: ReadonlySet<string>
-    readonly vkAttestations?: readonly SignedClaim[]
-    readonly trustedVkSigners?: ReadonlySet<string> | '*'
-    readonly vkThreshold?: number
-  },
-): boolean {
-  if (options.trustedJetImages?.has(sp1.vkHash) === true) return true
-  if (options.vkAttestations === undefined || options.vkAttestations.length === 0 || options.trustedVkSigners === undefined) return false
-  const threshold = options.vkThreshold ?? 1
-  if (!Number.isSafeInteger(threshold) || threshold < 1) return false
-  const validSigners = new Set<string>()
-  for (const claim of options.vkAttestations) {
-    const verified = verifyWasiSp1VkAttestation(claim, options.trustedVkSigners)
-    if (verified !== null && sp1BuildsEqual(verified.sp1, sp1)) {
-      validSigners.add(verified.signerId)
-      if (validSigners.size >= threshold) return true
-    }
-  }
-  return false
-}
+/** Whether an SP1 build is trusted: this replica names its key itself (`trustedJetImages`), or enough of those it trusts gave their word (`vkWords`). */
+export const isTrustedSp1Build = (sp1: WasiProcessSp1Build, options: Pick<WasiProcessProofOptions, 'trustedJetImages' | 'vkWords' | 'trustedVkSigners' | 'vkThreshold'>): boolean =>
+  options.trustedJetImages?.has(sp1.vkHash) === true || vouched(options, said => sp1BuildsEqual(said, sp1))
 
 /** What made a proof. The image is a claim: verifiers check it against what they trust. */
 export type WasiProcessEngine =
@@ -286,7 +246,7 @@ export interface VerifyWasiProcessProofOptions extends Omit<WasiProcessProofOpti
 }
 const VERIFY_WASI_PROCESS_RECEIPT_OPTIONS = optionKeys<VerifyWasiProcessReceiptOptions>()(['fuel', 'profile'])
 const VERIFY_WASI_PROCESS_PROOF_OPTIONS = optionKeys<VerifyWasiProcessProofOptions>()([
-  'fuel', 'trustedJetImages', 'vkAttestations', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings', 'expect', 'place',
+  'fuel', 'trustedJetImages', 'vkWords', 'trustedVkSigners', 'vkThreshold', 'compileProofs', 'trustedVkBindings', 'expect', 'place',
 ])
 
 /**
@@ -512,9 +472,9 @@ export async function wasiProcessBatchProofBundle(
 export interface WasiProcessProofOptions {
   /** Jet images / SP1 VKs this replica reproduced or otherwise trusts (data, never a callback). */
   readonly trustedJetImages?: ReadonlySet<string>
-  /** Signed `chronolog-wasi-sp1-vk/v1` claims from log authority (eliminates manual `trustedJetImages`). */
-  readonly vkAttestations?: readonly SignedClaim[]
-  /** 64-hex principal IDs (or `'*'`) trusted to attest SP1 Mode B VKs. */
+  /** What members said of SP1 builds, in entries that a log took (`wasiSp1VkWord`). */
+  readonly vkWords?: readonly WasiSp1VkWord[]
+  /** Whose word on an SP1 build counts, by id (or `'*'`). */
   readonly trustedVkSigners?: ReadonlySet<string> | '*'
   /** Distinct trusted VK signers required per Mode B build (default `1`). */
   readonly vkThreshold?: number
@@ -589,21 +549,10 @@ export const WASI_SP1_BASE_HOST_REF = `sha256:${WASI_SP1_BASE_ELF_SHA256}` as co
 
 // --- On-log claim notes for automatic LogSession / DerivationClaimIndex ingestion ---------
 
-/** Build a log entry `claim` note carrying a signed `chronolog-wasi-sp1-vk/v1` VK attestation. */
-export function wasiSp1VkClaimNote(claim: SignedClaim<'build'>): { readonly relation: 'claim'; readonly value: Record<string, unknown> } {
-  if (claim.payload.runtime !== WASI_SP1_VK_ATTESTATION_FORMAT || claim.payload.drvRef === undefined) {
-    throw new Error('WASI_SP1_VK_CLAIM_INVALID')
-  }
-  return {
-    relation: 'claim',
-    value: {
-      kind: 'build',
-      derivationHash: claim.payload.drvRef,
-      outputRoot: claim.payload.outputRef,
-      runtime: WASI_SP1_VK_ATTESTATION_FORMAT,
-      context: { signedClaim: claim },
-    },
-  }
+/** The note by which the author of an entry gives their word that a build has the key it names. Whoever trusts them takes its proofs without a list of `trustedJetImages`. */
+export function wasiSp1VkNote(sp1: WasiProcessSp1Build): EntryStatement {
+  if (!isValidSp1Build(sp1)) throw new Error('WASI_PROCESS_JET_MISMATCH')
+  return claimNote({ kind: 'build', derivationHash: wasiSp1BuildDrvRef(sp1), outputRoot: casRef(sp1.vkHash), runtime: WASI_SP1_VK_FORMAT, context: { sp1 } })
 }
 
 /** Build a log entry `claim` note carrying a single `WasiProcessProof` for `drvHash`. */
@@ -746,35 +695,13 @@ export async function wasiSp1CompileProofBundle(
 async function verifySp1BuildViaCompileProof(
   cas: ContentAddressedStore,
   sp1: WasiProcessSp1Build,
-  options: {
-    readonly compileProofs?: readonly WasiSp1CompileProof[]
-    readonly trustedVkBindings?: ReadonlyMap<string, string>
-    readonly vkAttestations?: readonly SignedClaim[]
-    readonly trustedVkSigners?: ReadonlySet<string> | '*'
-    readonly vkThreshold?: number
-  },
+  options: Pick<WasiProcessProofOptions, 'compileProofs' | 'trustedVkBindings' | 'vkWords' | 'trustedVkSigners' | 'vkThreshold'>,
   fuel: FuelMeter,
 ): Promise<boolean> {
   if (sp1.stampedElfSha256 === undefined || sp1.baseHost !== WASI_SP1_BASE_HOST_REF) return false
   if (options.compileProofs === undefined || options.compileProofs.length === 0) return false
-  let hasVkBinding = options.trustedVkBindings?.get(sp1.stampedElfSha256) === sp1.vkHash
-  if (!hasVkBinding && options.vkAttestations !== undefined && options.vkAttestations.length > 0 && options.trustedVkSigners !== undefined) {
-    const threshold = options.vkThreshold ?? 1
-    if (Number.isSafeInteger(threshold) && threshold >= 1) {
-      const validSigners = new Set<string>()
-      for (const claim of options.vkAttestations) {
-        const verified = verifyWasiSp1VkAttestation(claim, options.trustedVkSigners, { expectedBaseHost: WASI_SP1_BASE_HOST_REF })
-        if (verified !== null && verified.sp1.stampedElfSha256 === sp1.stampedElfSha256 && verified.sp1.vkHash === sp1.vkHash) {
-          validSigners.add(verified.signerId)
-          if (validSigners.size >= threshold) {
-            hasVkBinding = true
-            break
-          }
-        }
-      }
-    }
-  }
-  if (!hasVkBinding) return false
+  if (options.trustedVkBindings?.get(sp1.stampedElfSha256) !== sp1.vkHash &&
+    !vouched(options, said => said.baseHost === WASI_SP1_BASE_HOST_REF && said.stampedElfSha256 === sp1.stampedElfSha256 && said.vkHash === sp1.vkHash)) return false
   for (const cp of options.compileProofs) {
     if (cp.format !== WASI_SP1_COMPILE_PROOF_FORMAT || cp.profile !== 'sp1-rv64-wasi/v1' ||
       cp.verifierRef !== SP1_RECEIPT_VERIFIER_CAS_REF || cp.compilerVk !== WASI_SP1_COMPILER_VK) {

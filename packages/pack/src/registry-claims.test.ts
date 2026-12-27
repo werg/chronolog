@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
+import { casRef } from '@chronolog/records'
 import { packReducers } from './packer.js'
 import { RegistryClient } from './registry-client.js'
 
@@ -30,6 +31,15 @@ describe('registry packages on application logs', () => {
       await expect(client.installInto(target, { name: 'counter', requireAudit: true })).rejects.toThrow('REGISTRY_AUDIT_REQUIRED')
       await client.attestAudit({ pkgRef: release.pkgRef, verdict: 'approved' })
       await expect(client.installInto(target, { name: 'counter', requireAudit: true, trustedAuditors: [] })).rejects.toThrow('REGISTRY_AUDIT_REQUIRED')
+      // Whoever writes the command says it: the key that a list names, or its id
+      const [drvRef, other] = await Promise.all(['a recipe', 'another'].map(async text => casRef(await registry.cas.put(new TextEncoder().encode(text), [], 'public')))) as [string, string]
+      const wants = { name: 'built', minBuildAttestations: 1, trustedBuilders: [identity.id] }
+      expect((await (await client.publish({ ...release, name: 'built', drvRef })).materialized()).outcome).toBe('accepted')
+      await client.attestBuild({ drvRef: other, outputRef: release.pkgRef, runtime: 'esbuild' })
+      await expect(client.installInto(target, wants)).rejects.toThrow('REGISTRY_BUILD_ATTESTATIONS_INSUFFICIENT:0<1')
+      await client.attestBuild({ drvRef, outputRef: release.pkgRef, runtime: 'esbuild' })
+      await expect(client.installInto(target, { ...wants, trustedBuilders: [createLogIdentity().id] })).rejects.toThrow('REGISTRY_BUILD_ATTESTATIONS_INSUFFICIENT:0<1')
+      expect((await client.resolve('built'))!.attestations.filter(a => a.kind === 'build').map(a => a.signer)).toEqual([identity.id, identity.id])
       await registry.sync()
       const reader = await LogApplicationSession.open({ host, genesis: registry.genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       try {
@@ -38,6 +48,8 @@ describe('registry packages on application logs', () => {
       } finally {
         await reader.close()
       }
+      await client.attestAudit({ pkgRef: release.pkgRef, verdict: 'revoked', notes: 'it lies' })
+      await expect(client.installInto(target, wants)).rejects.toThrow(`REGISTRY_PACKAGE_REVOKED_BY_AUDITOR:${release.pkgRef}:${identity.id}`)
       expect((await (await target.write('counter', 'add', 7)).materialized()).outcome).toBe('accepted')
       expect(target.topic('counter')).toBe(7)
     } finally {
