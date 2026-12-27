@@ -655,11 +655,14 @@ impl Known {
     }
     /// The tables of all modules in a shard.
     fn columns(&self, run: &Run, shard: usize) -> Vec<Columns> {
-        let read = if shard == 0 { run.lines_read() } else { vec![] };
+        self.tables(&if shard == 0 { run.lines_read() } else { vec![] }, shard == 0)
+    }
+    /// `read`: the lines that they say somebody reads. `gives`: whether they give the cells.
+    fn tables(&self, read: &[u64], gives: bool) -> Vec<Columns> {
         let each = (0..).zip(&self.modules).flat_map(|(n, (m, _))| {
             let own = read.iter().filter(|line| *line >> LINE_BITS == n);
             let own = own.map(|line| (line & ((1 << LINE_BITS) - 1)) as usize);
-            m.columns(n, own, shard == 0)
+            m.columns(n, own, gives)
         });
         each.collect()
     }
@@ -763,8 +766,18 @@ impl Apart {
         Ok(Self { class, shards, modules, log_inverse_rate, outline, pair, own })
     }
 
+    /// The roots of these modules in the places of these tables.
+    #[cfg(test)]
+    pub(crate) fn roots(&self, program: &Program) -> Result<Vec<Root>, Error> {
+        Ok(Known::by(Modules::within(program, self.modules)?, self.log_inverse_rate)?.checked.roots)
+    }
+
     /// `program`: with its modules in the places of these tables.
-    pub(crate) fn prove(&self, program: &Program, run: &Run, mut rng: impl CryptoRng) -> Result<Proved, Error> {
+    pub(crate) fn prove(&self, program: &Program, run: &Run, rng: impl CryptoRng) -> Result<Proved, Error> {
+        self.prove_reading(program, run, &run.lines_read(), rng)
+    }
+    /// `read`: the lines that the modules' proof says the run reads. With any but those that it does there is no proof of it all.
+    pub(crate) fn prove_reading(&self, program: &Program, run: &Run, read: &[u64], mut rng: impl CryptoRng) -> Result<Proved, Error> {
         let known = Known::by(Modules::within(program, self.modules)?, self.log_inverse_rate)?;
         if known.checked.outline != self.outline {
             return Err("a program of another kind".into());
@@ -775,7 +788,7 @@ impl Apart {
         let pair = self.pair.clone().with_roots(roots.clone());
         let pinned: Vec<_> = known.modules.iter().map(|(m, hash)| pinned(m, *hash, self.log_inverse_rate)).collect();
         let pinned: Vec<&Pinned<Packed>> = pinned.iter().map(|p| &**p).collect();
-        let proofs = pair.prove(&pinned, &self.outline.boundary(&run.shown), |shard| shards.columns(shard), || known.columns(run, 0), rng);
+        let proofs = pair.prove(&pinned, &self.outline.boundary(&run.shown), |shard| shards.columns(shard), || known.tables(read, true), rng);
         Ok(Proved { pair, roots, proofs })
     }
 }

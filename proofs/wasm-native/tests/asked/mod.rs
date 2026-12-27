@@ -8,6 +8,7 @@ use chronolog_wasm_native::stated::Question;
 use serde_json::Value;
 
 /// A case's module, and what it is asked.
+#[allow(dead_code)]
 pub fn case(name: &str) -> (Vec<u8>, Question) {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
     let cases: Value =

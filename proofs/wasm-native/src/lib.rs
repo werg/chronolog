@@ -26,3 +26,10 @@ pub use chronolog_wasm_lower as lower;
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 /// Claims that are still to be shown, and what is known to all and still to be computed.
 type Outcome<A, B> = Result<(A, B), Error>;
+
+/// What the tests in `tests/` are asked, for those that need the inside of this crate.
+#[cfg(test)]
+extern crate self as chronolog_wasm_native;
+#[cfg(test)]
+#[path = "../tests/asked/mod.rs"]
+mod asked;
