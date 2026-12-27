@@ -14,7 +14,7 @@
 
 use crate::cas::{blob_dag_hash, cas_ref};
 use crate::host::{Executable, Limits, UserAnswer};
-use crate::json::Json;
+use crate::json::{self, Json};
 use crate::content::CasNode;
 use crate::vfs::{DriveWitness, VfsEntry};
 use alloc::collections::BTreeMap;
@@ -485,13 +485,34 @@ pub struct ModuleIdentity {
     pub module: [u8; 32],
 }
 
+/// What a run wrote to stdout or stderr.
+#[derive(Debug, Default)]
+pub struct Stream {
+    pub bytes: Vec<u8>,
+    /// Their blob's root, by which the output names them: they are no text, or it was too large with them.
+    pub root: Option<[u8; 32]>,
+}
+impl Stream {
+    pub fn by_reference(&mut self) {
+        self.root = Some(blob_dag_hash(&self.bytes));
+    }
+    pub fn text(&self) -> Option<&str> {
+        json::decode_utf8(&self.bytes)
+    }
+    /// `[name]` and, by reference, `[name]Ref`.
+    fn put(&self, fields: &mut Vec<(&str, Json)>, name: &'static str, root: &'static str) {
+        fields.push((name, Json::Str(String::from(self.text().filter(|_| self.root.is_none()).unwrap_or("")))));
+        fields.extend(self.root.as_ref().map(|hash| (root, Json::Str(cas_ref(hash)))));
+    }
+}
+
 /// Everything the run produced, in runtime terms.
 #[derive(Debug)]
 pub struct RunResult {
     pub outcome: Outcome,
     pub signal: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
+    pub stdout: Stream,
+    pub stderr: Stream,
     pub cwd: Option<String>,
     pub commands: Vec<Json>,
     pub writes: Vec<(String, Vec<Json>)>,
@@ -516,7 +537,8 @@ fn writes_json(writes: &[(String, Vec<Json>)]) -> Json {
 /// Whether the runtime records this output inline (`fitsWasiProcV3Output`): one past that is recorded in part by reference, or refused.
 pub fn fits(r: &RunResult) -> bool {
     // A character takes at most six bytes in JSON, and the rest of an output without effects far less than 1,024: so most need not be written out for this
-    let text = r.stdout.len() + r.stderr.len() + r.cwd.as_ref().map_or(0, String::len);
+    let len = |s: &Stream| if s.root.is_some() { 0 } else { s.bytes.len() };
+    let text = len(&r.stdout) + len(&r.stderr) + r.cwd.as_ref().map_or(0, String::len);
     if r.commands.is_empty() && r.writes.is_empty() && text <= (65_536 - 1024) / 6 {
         return true;
     }
@@ -538,8 +560,8 @@ fn output_value(r: &RunResult) -> Json {
             if let Some(sig) = r.signal {
                 fields.push(("signal", Json::Int(i64::from(sig))));
             }
-            fields.push(("stdout", Json::Str(r.stdout.clone())));
-            fields.push(("stderr", Json::Str(r.stderr.clone())));
+            r.stdout.put(&mut fields, "stdout", "stdoutRef");
+            r.stderr.put(&mut fields, "stderr", "stderrRef");
             if let Some(cwd) = &r.cwd {
                 fields.push(("cwd", Json::Str(cwd.clone())));
             }
@@ -563,6 +585,11 @@ fn effects(r: &RunResult) -> Vec<u8> {
     }
     if let Some(cwd) = &r.cwd {
         entries.push(("cwd", Json::Str(cwd.clone())));
+    }
+    // The streams that the output names by reference. Their own fields hold the bytes
+    let by_reference: Vec<Json> = [("stdout", &r.stdout), ("stderr", &r.stderr)].iter().filter(|(_, s)| s.root.is_some()).map(|(name, _)| Json::Str(String::from(*name))).collect();
+    if !by_reference.is_empty() {
+        entries.push(("byReference", Json::Array(by_reference)));
     }
     if entries.is_empty() { Vec::new() } else { obj(entries).canonical_string().into_bytes() }
 }
@@ -670,7 +697,7 @@ pub fn state(header: &Header, id: &ModuleIdentity, r: &RunResult, given: &[([u8;
     let outcome = run::outcome(end, if let Outcome::Exit(code) = r.outcome { code } else { 0 }, signal);
     let fuel = run::fuel(r.fuel_used, if exited { r.wasm_ops } else { 0 });
     let given: Vec<u8> = given.iter().flat_map(|(image, journal)| image.iter().chain(journal)).copied().collect();
-    let (stdout, stderr, effects) = if exited { (r.stdout.as_bytes(), r.stderr.as_bytes(), effects(r)) } else { (&b""[..], &b""[..], Vec::new()) };
+    let (stdout, stderr, effects) = if exited { (&r.stdout.bytes[..], &r.stderr.bytes[..], effects(r)) } else { (&b""[..], &b""[..], Vec::new()) };
     let reads = reads(r);
     let mut leaves = [[0; 32]; 16];
     leaves[..8].copy_from_slice(&header.question);

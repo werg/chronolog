@@ -15,6 +15,7 @@ use crate::host::Stop;
 use crate::json::{js_cmp, Json};
 use crate::meter::{Reader, Rejected};
 use crate::packages::{Packages, Seen};
+use crate::staging::{command, time_command, Deleted, Phase, Sealed, Written};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -37,10 +38,6 @@ pub const ERRNO_XDEV: u32 = 75;
 
 /// The largest file that a run changes and a proof shows: a larger one is recorded by its pages.
 pub const PROVEN_FILE_BYTES: u64 = 16 << 20;
-/// `DRIVE_INLINE_WRITE_BYTES`: past it the runtime records files by reference, which a proof does not.
-const INLINE_WRITE_BYTES: u64 = 16 * 1024;
-/// `DRIVE_INLINE_WRITE_FILES`: more files than this go by reference too, however small.
-const INLINE_WRITE_FILES: usize = 64;
 
 /// The devices, each with its inode (`DEVICE_INODES`).
 pub const DEVICES: [(&str, i64); 9] = [
@@ -165,6 +162,8 @@ pub struct OverlayNode {
     pub mtime_ns: Option<u64>,
     /// Nobody has said which mode the file has (`modeOf`).
     pub unset: bool,
+    /// Of a file by reference with `unset`: whether it is a program.
+    pub program: bool,
     /// The run's phase that wrote it on the drive (`rename`): only the current phase's nodes are
     /// staged with it. `None` in `/tmp` and `/nix`.
     pub phase: Option<i64>,
@@ -405,7 +404,7 @@ pub struct Vfs {
     /// The current phase's deletes: those of `mnt_deleted` the phase made.
     /// What the phase deleted and no other of its kind replaced, by the kind that stood there first.
     phase_deleted: BTreeMap<String, NodeKind>,
-    sealed: Vec<Json>,
+    sealed: Vec<Sealed>,
     sealed_present: BTreeSet<String>,
     sealed_gone: BTreeSet<String>,
     /// At least the bytes that the runtime counts as held since the run began (`HeldMemory`).
@@ -440,7 +439,7 @@ impl Vfs {
     pub fn new(mut drive: DriveWitness, packages: Vec<(String, String)>, path_inodes: bool, time_ms: i64) -> Vfs {
         let packages = Packages::new(Rc::new(core::mem::take(&mut drive.nodes)), packages, path_inodes);
         let mut tmp_nodes = BTreeMap::new();
-        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Content::default(), base: false, target: None, updated_at_ms: time_ms, mtime_ns: None, unset: false, phase: None });
+        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Content::default(), base: false, target: None, updated_at_ms: time_ms, mtime_ns: None, unset: false, program: false, phase: None });
         Vfs {
             drive,
             packages,
@@ -483,6 +482,7 @@ impl Vfs {
             updated_at_ms: self.time_ms,
             mtime_ns: None,
             unset: false,
+            program: false,
             phase: None,
         });
     }
@@ -591,6 +591,7 @@ impl Vfs {
             updated_at_ms: self.time_ms,
             mtime_ns,
             unset: false,
+            program: false,
             phase,
         };
         match ns {
@@ -927,7 +928,7 @@ impl Vfs {
     }
 
     /// `writeFile`, keeping a reference to the writer's buffer (the overlay stores the view).
-    pub fn write_file_shared(&mut self, raw: &str, mut bytes: Content, base: bool, set_mode: Option<i64>) -> Result<u32, Stop> {
+    pub fn write_file_shared(&mut self, raw: &str, bytes: Content, base: bool, set_mode: Option<i64>) -> Result<u32, Stop> {
         let mode = set_mode.unwrap_or(0o644);
         let Some((ns, sub)) = self.place(raw)? else { return Ok(ERRNO_ROFS) };
         if !matches!(ns, Ns::Tmp | Ns::Nix | Ns::Mnt) {
@@ -961,11 +962,9 @@ impl Vfs {
         };
         let unset = self.posix && if cur.is_none() { set_mode.is_none() } else { map.get(&sub).is_some_and(|n| n.unset) };
         let mode = cur.filter(|_| !unset).map_or(mode, |c| c.mode);
-        if unset {
-            // `mode_of` looks whether it is a program
-            bytes.to_change(u64::MAX)?;
-        }
-        let node = OverlayNode { kind: NodeKind::File, ino, mode, bytes, base, target: None, updated_at_ms: self.time_ms, mtime_ns, unset, phase };
+        // `mode_of` looks whether it is a program. A file by reference is looked at here, and keeps its reference
+        let program = unset && matches!(bytes, Content::Stored(_)) && is_program(&bytes.whole()?);
+        let node = OverlayNode { kind: NodeKind::File, ino, mode, bytes, base, target: None, updated_at_ms: self.time_ms, mtime_ns, unset, program, phase };
         match ns {
             Ns::Tmp => { self.tmp_nodes.insert(sub, node); }
             Ns::Nix => { self.nix_nodes.insert(sub, node); }
@@ -1003,7 +1002,7 @@ impl Vfs {
         self.holds_node(&sub);
         let mtime_ns = self.touched(ns, &sub);
         let phase = (ns == Ns::Mnt).then_some(self.phase);
-        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Content::default(), base: false, target: None, updated_at_ms: self.time_ms, mtime_ns, unset: false, phase };
+        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Content::default(), base: false, target: None, updated_at_ms: self.time_ms, mtime_ns, unset: false, program: false, phase };
         match ns {
             Ns::Tmp => { self.tmp_nodes.insert(sub, node); }
             Ns::Nix => { self.nix_nodes.insert(sub, node); }
@@ -1130,11 +1129,11 @@ impl Vfs {
         let phase_owns = from_ns == Ns::Mnt && (self.mnt_overlay.get(&from).is_some_and(|n| n.phase == Some(self.phase)) || self.phase_deleted.contains_key(&from));
         if from_ns == Ns::Mnt && (st.kind == NodeKind::Dir || (self.drive.mounted && !phase_owns && self.at_phase_start(&from)?)) {
             self.seal()?;
-            let mut args = alloc::vec![(String::from("from"), Json::Str(from.clone())), (String::from("to"), Json::Str(to.clone()))];
+            let mut args = alloc::vec![("from", Json::Str(from.clone())), ("to", Json::Str(to.clone()))];
             if dst.is_some() {
-                args.push((String::from("overwrite"), Json::Bool(true)));
+                args.push(("overwrite", Json::Bool(true)));
             }
-            self.sealed.push(Json::Object(alloc::vec![(String::from("command"), Json::Str(String::from("move"))), (String::from("arguments"), Json::Object(args))]));
+            self.sealed.push(Sealed::Move(command("move", args)));
             move_keys(&mut self.mnt_overlay, &from, &to);
             move_set(&mut self.mnt_deleted, &from, &to);
             move_set(&mut self.sealed_present, &from, &to);
@@ -1168,55 +1167,32 @@ impl Vfs {
         self.unlink(from_raw, false)
     }
 
-    /// The commands for what the run did on the drive in its current phase. A deleted path counts
-    /// only if the drive holds it as the phase begins, which the run observes (and records) here.
-    fn phase_commands(&mut self) -> Result<Vec<Json>, Stop> {
-        let mut cmds = Vec::new();
-        let cmd = |command: &str, args: Vec<(&str, Json)>| {
-            Json::Object(alloc::vec![
-                (String::from("command"), Json::Str(String::from(command))),
-                (String::from("arguments"), Json::Object(args.into_iter().map(|(k, v)| (String::from(k), v)).collect())),
-            ])
-        };
-        let len16 = |s: &str| s.encode_utf16().count();
-        let mut deleted: Vec<String> = self.phase_deleted.keys().cloned().collect();
-        deleted.sort_by(|a, b| len16(b).cmp(&len16(a)).then_with(|| if js_cmp(a, b) == core::cmp::Ordering::Less { core::cmp::Ordering::Less } else { core::cmp::Ordering::Greater }));
-        for p in deleted {
-            if !self.at_phase_start(&p)? {
-                continue;
-            }
-            cmds.push(cmd("delete", alloc::vec![("path", Json::Str(p))]));
-        }
+    /// What the run did on the drive in its current phase. A deleted path counts only if the drive holds it as the phase
+    /// begins, which the run observes (and records) here; with `anew` also of each directory that stands there now.
+    fn this_phase(&mut self, anew: bool) -> Result<Phase, Stop> {
         let phase = Some(self.phase);
-        let mut entries: Vec<(&String, &OverlayNode)> = self.mnt_overlay.iter().filter(|(_, n)| n.phase == phase).collect();
-        entries.sort_by(|a, b| js_cmp(a.0, b.0));
-        let mut dirs: Vec<&(&String, &OverlayNode)> = entries.iter().filter(|(_, n)| n.kind == NodeKind::Dir).collect();
-        dirs.sort_by(|a, b| len16(a.0).cmp(&len16(b.0)).then_with(|| js_cmp(a.0, b.0)));
-        for (p, e) in dirs {
-            cmds.push(cmd("mkdir", alloc::vec![("path", Json::Str((*p).clone())), ("mode", Json::Int(e.mode))]));
+        let mut written: Vec<(&String, &OverlayNode)> = self.mnt_overlay.iter().filter(|(_, n)| n.phase == phase).collect();
+        written.sort_by(|a, b| js_cmp(a.0, b.0));
+        let written: Vec<Written> = written.into_iter().map(|(p, n)| Written::new(p.clone(), n.clone())).collect();
+        let mut paths: Vec<Deleted> = self.phase_deleted.keys().map(|p| Deleted { path: p.clone(), anew: false }).collect();
+        if anew {
+            paths.extend(self.mnt_overlay.iter().filter(|(p, n)| n.phase == phase && n.kind == NodeKind::Dir && !self.phase_deleted.contains_key(*p)).map(|(p, _)| Deleted { path: p.clone(), anew: true }));
         }
-        for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::Symlink) {
-            cmds.push(cmd("symlink", alloc::vec![("path", Json::Str((*p).clone())), ("target", Json::Str(e.target.clone().unwrap_or_default()))]));
+        let len16 = |d: &Deleted| d.path.encode_utf16().count();
+        paths.sort_by(|a, b| len16(b).cmp(&len16(a)).then_with(|| js_cmp(&a.path, &b.path)));
+        let mut deleted = Vec::new();
+        for d in paths {
+            if self.at_phase_start(&d.path)? {
+                deleted.push(d);
+            }
         }
-        if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).count() > INLINE_WRITE_FILES {
-            return Err(Stop::Unsupported(String::from("large_output (more than 64 files written to the drive)")));
-        }
-        if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).map(|(_, n)| n.bytes.len()).sum::<u64>() > INLINE_WRITE_BYTES {
-            return Err(Stop::Unsupported(String::from("large_output (more than 16 KiB written to the drive)")));
-        }
-        for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::File) {
-            cmds.push(cmd(
-                "writeFile",
-                alloc::vec![("path", Json::Str((*p).clone())), ("base64", Json::Str(crate::json::base64(&e.bytes.whole()?))), ("mode", Json::Int(mode_of(e)))],
-            ));
-        }
-        Ok(cmds)
+        Ok(Phase { deleted, written })
     }
 
-    /// Stage the phase's commands, and begin the next phase on the drive they leave.
+    /// Keep what the phase did, and begin the next phase on the drive that leaves.
     fn seal(&mut self) -> Result<(), Stop> {
-        let cmds = self.phase_commands()?;
-        self.sealed.extend(cmds);
+        let done = self.this_phase(true)?;
+        self.sealed.push(Sealed::Phase(done));
         for (p, _) in core::mem::take(&mut self.phase_deleted) {
             self.sealed_present.remove(&p);
             self.sealed_gone.insert(p);
@@ -1232,29 +1208,22 @@ impl Vfs {
         Ok(())
     }
 
-    /// `stagedVfsCommands`: the drive commands a replica applies, sealed phases first.
-    pub fn staged_commands(&mut self) -> Result<Vec<Json>, Stop> {
-        let mut cmds = self.sealed.clone();
-        cmds.extend(self.phase_commands()?);
-        let cmd = |command: &str, args: Vec<(&str, Json)>| {
-            Json::Object(alloc::vec![
-                (String::from("command"), Json::Str(String::from(command))),
-                (String::from("arguments"), Json::Object(args.into_iter().map(|(k, v)| (String::from(k), v)).collect())),
-            ])
-        };
+    /// `stagedVfsCommands`: the drive commands a replica applies, sealed phases first. `by_reference`: every file by reference,
+    /// and the fewest commands.
+    pub fn staged_commands(&mut self, by_reference: bool) -> Result<Vec<Json>, Stop> {
+        let (last, mut times, mut cmds) = (self.this_phase(by_reference)?, self.times.clone(), Vec::new());
+        for sealed in &self.sealed {
+            match sealed {
+                Sealed::Phase(phase) => phase.commands(by_reference, None, &mut cmds)?,
+                Sealed::Move(rename) => cmds.push(rename.clone()),
+            }
+        }
+        last.commands(by_reference, Some(&mut times), &mut cmds)?;
         let mut modes: Vec<(&String, &i64)> = self.modes.iter().filter(|(p, _)| !self.mnt_overlay.contains_key(*p)).collect();
         modes.sort_by(|a, b| js_cmp(a.0, b.0));
-        for (p, &m) in modes {
-            cmds.push(cmd("chmod", alloc::vec![("path", Json::Str(p.clone())), ("mode", Json::Int(m))]));
-        }
-        if !self.times.is_empty() {
-            if self.times.len() > INLINE_WRITE_FILES {
-                return Err(Stop::Unsupported(String::from("large_output (more than 64 timed drive paths)")));
-            }
-            let mut times: Vec<(&String, &u64)> = self.times.iter().collect();
-            times.sort_by(|a, b| js_cmp(a.0, b.0));
-            let map = Json::Object(times.into_iter().map(|(p, t)| (p.clone(), Json::Str(alloc::format!("{t}")))).collect());
-            cmds.push(cmd("utimes", alloc::vec![("times", map)]));
+        cmds.extend(modes.into_iter().map(|(p, &m)| command("chmod", alloc::vec![("path", Json::Str(p.clone())), ("mode", Json::Int(m))])));
+        if !times.is_empty() {
+            cmds.push(time_command(&times));
         }
         Ok(cmds)
     }
@@ -1269,8 +1238,12 @@ fn ns_name(ns: Ns) -> &'static str {
 }
 
 /// A file's mode: a linked program is executable until a `chmod` says otherwise.
-fn mode_of(n: &OverlayNode) -> i64 {
-    if n.unset && matches!(&n.bytes, Content::Held(bytes) if is_program(bytes)) { 0o755 } else { n.mode }
+pub fn mode_of(n: &OverlayNode) -> i64 {
+    let program = || match &n.bytes {
+        Content::Held(bytes) => is_program(bytes),
+        Content::Stored(_) => n.program,
+    };
+    if n.unset && program() { 0o755 } else { n.mode }
 }
 
 /// Whether a file is a linked program (`isProgramModule`): a module that exports the function `_start`, looked for among its

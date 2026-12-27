@@ -45,7 +45,7 @@ fn compiler_matches_rules_corpus_exact() {
                 let r = &finished.result;
                 let got_outcome = r.outcome.name();
                 let got_exit = if let Outcome::Exit(code) = r.outcome { Some(i64::from(code)) } else { None };
-                let (got_fuel, got_stdout) = (r.fuel_used, r.stdout.as_str());
+                let (got_fuel, got_stdout) = (r.fuel_used, r.stdout.text().unwrap());
                 if got_outcome != exp_outcome || got_exit != exp_exit || got_fuel != exp_fuel || got_stdout != exp_stdout {
                     failures.push(format!(
                         "{name}: expected ({exp_outcome}, {exp_exit:?}, fuel={exp_fuel}, stdout={exp_stdout:?}), got ({got_outcome}, {got_exit:?}, fuel={got_fuel}, stdout={got_stdout:?})"

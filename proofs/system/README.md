@@ -24,6 +24,24 @@ A package that holds no program can't be started (`NOEXEC`), and its node shows 
 
 The recorder in `packages/materializer` hands over these nodes from the version after 0.9.0.
 
+## Outputs by reference
+
+`core/src/staging.rs` makes the drive commands that the runtime makes: small files in the command, larger ones as `writeFile { casRef }` or
+`{ pageRoot }`, several as one `writeTree`, and where the output would be over its limit all files, deletes and times as lists. The core makes each
+reference from the bytes that the run has, by the runtime's own hashes; only a file that the run left as it was keeps the reference by which it was
+opened. stdout and stderr that are no text, or too large, are named by their blob's root in the output. The statement has them as they are in their own
+fields and says in `effects` (`byReference`) which the output names so, without the root: a hidden run that opens its effects gives nothing to guess its
+stdout by.
+
+## Content by hash
+
+A run gets the content that it has heard of, and nobody else (`cas_get`, `cas_put`, `spawn { program }`; [the rule](../../docs/WASI_PROCESSES.md#content-by-hash)). The
+core makes the list of it (`Shared::heard`) from the arguments, the environment and the packages, from the answers of the log as they come, from the links of the
+nodes that the run got, and from what it kept. The prover hands over the nodes and says nothing about that list: one that leaves a node out has no proof, one
+that adds a node changes nothing, and a node with other bytes or links has another hash. `tests/content.rs` tries each.
+
+A program that a run starts by its reference has to be one of the run's packages, since the statement says only of these what they are (`program_by_reference`).
+
 ## Turns
 
 A process that has used 100,000,000 fuel in one turn makes way for others that could run. The runtime can stop it only at the head of a loop or at the beginning of a function that may run long, once what comes next is paid for. `core/src/stops.rs` says where these places are, for the reference and for the compiler alike:

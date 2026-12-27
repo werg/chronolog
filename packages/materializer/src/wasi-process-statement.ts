@@ -1,6 +1,6 @@
 import { concatBytes, decodeUtf8, hexToBytes, PROCESS_RULES, RUN_ENDS, runArgs, runEnvironment, runFuel, runLimits, runOutcome, setOwn, utf8, type RunField } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
-import { parseCasRef, type ChronologProgramLimits } from '@chronolog/records'
+import { casRef, computeBlobDagHash, parseCasRef, type ChronologProgramLimits } from '@chronolog/records'
 import type { WasiProcV3Descriptor, WasiProcV3Reads } from './wasi-proc-v3.js'
 import { WASI_PACKAGE_NAME_RE } from './wasi-ext.js'
 
@@ -161,6 +161,9 @@ export function wasiProcessQuestion(module: string, inv: WasiProcessInvocation, 
   return { program: hexToBytes(parseCasRef(module)), rules: utf8(PROCESS_RULES), args, input: inv.stdin, environment, grants: grants(inv), limits: runLimits(inv.maxFuel, inv.maxMemoryBytes), place }
 }
 
+const STREAMS = ['stdout', 'stderr'] as const
+export type WasiProcessStreams = Partial<Readonly<Record<typeof STREAMS[number], Uint8Array>>>
+
 /** All fields of a run. One that did not exit has no streams and no effects. */
 export function wasiProcessFields(run: {
   readonly module: string
@@ -170,17 +173,26 @@ export function wasiProcessFields(run: {
   readonly output: JsonValue
   readonly fuelUsed: number
   readonly given?: readonly GivenProof[]
+  /** What the output names by reference of these. */
+  readonly streams?: WasiProcessStreams
 }): Readonly<Record<RunField, Uint8Array>> {
   const { outcome, exitCode } = outcomeOf(run.output)
   const out = outcome === 'exit' && isRecord(run.output) ? run.output as Record<string, JsonValue> : {}
   const signal = typeof out.signal === 'number' ? out.signal : 0, usage = isRecord(out.usage) ? out.usage.wasmOps : 0
-  const stream = (value: JsonValue | undefined): Uint8Array => utf8(typeof value === 'string' ? value : '')
+  const byReference = STREAMS.filter(name => out[`${name}Ref`] !== undefined)
+  const stream = (name: typeof STREAMS[number]): Uint8Array => {
+    if (!byReference.includes(name)) return utf8(typeof out[name] === 'string' ? out[name] : '')
+    const bytes = run.streams?.[name]
+    if (bytes === undefined || casRef(computeBlobDagHash(bytes)) !== out[`${name}Ref`]) throw new Error('WASI_PROCESS_OUTPUT_INVALID')
+    return bytes
+  }
   return {
     ...wasiProcessQuestion(run.module, run.invocation, run.place ?? new Uint8Array()),
     outcome: runOutcome(signal === 0 ? outcome : 'signal', exitCode ?? 0, signal),
-    stdout: stream(out.stdout),
-    stderr: stream(out.stderr),
+    stdout: stream('stdout'),
+    stderr: stream('stderr'),
     effects: some({
+      ...(byReference.length > 0 ? { byReference } : {}),
       ...(Array.isArray(out.commands) && out.commands.length > 0 ? { commands: out.commands } : {}),
       ...(typeof out.cwd === 'string' ? { cwd: out.cwd } : {}),
       ...(isRecord(out.writes) && Object.keys(out.writes).length > 0 ? { writes: out.writes } : {}),
@@ -224,13 +236,29 @@ export function wasiProcessFuel(open: OpenFields): { readonly used: number; read
 export function wasiProcessOutput(open: OpenFields): JsonValue {
   const outcome = shown(open, 'outcome'), end = RUN_ENDS[outcome[0]!]!
   if (end !== 'exit' && end !== 'signal') return { rejected: `wasi:${end}` }
-  const effects = record(shown(open, 'effects'))
+  const effects = record(shown(open, 'effects')), byReference = Array.isArray(effects.byReference) ? effects.byReference : []
+  const stream = (name: typeof STREAMS[number]): Record<string, JsonValue> => byReference.includes(name)
+    ? { [name]: '', [`${name}Ref`]: casRef(computeBlobDagHash(shown(open, name))) } : { [name]: decodeUtf8(shown(open, name)) }
   return {
     exitCode: new DataView(outcome.buffer, outcome.byteOffset, outcome.length).getInt32(1, true), ...(end === 'signal' ? { signal: outcome[5]! } : {}),
-    stdout: decodeUtf8(shown(open, 'stdout')), stderr: decodeUtf8(shown(open, 'stderr')), ...(effects.cwd === undefined ? {} : { cwd: effects.cwd }),
+    ...stream('stdout'), ...stream('stderr'), ...(effects.cwd === undefined ? {} : { cwd: effects.cwd }),
     commands: effects.commands ?? [], writes: effects.writes ?? {},
     usage: { wasmOps: wasiProcessFuel(open).instructions, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 },
   }
+}
+/** The streams that the output of an open run names by reference: they stand in the run. */
+export function wasiProcessStreams(open: OpenFields): WasiProcessStreams {
+  const { byReference } = record(shown(open, 'effects'))
+  return Object.fromEntries(STREAMS.filter(name => Array.isArray(byReference) && byReference.includes(name)).map(name => [name, shown(open, name)]))
+}
+/** The content that an output's drive commands name, which is not in the run: whoever applies them has to get it. */
+export function wasiProcessContent(output: JsonValue): readonly string[] {
+  const refs = new Set<string>()
+  for (const c of isRecord(output) && Array.isArray(output.commands) ? output.commands : []) {
+    if (!isRecord(c) || !isRecord(c.arguments)) continue
+    for (const name of ['casRef', 'pageRoot', 'tree', 'paths', 'list']) if (typeof c.arguments[name] === 'string') refs.add(c.arguments[name])
+  }
+  return [...refs]
 }
 /** The read set of a run whose `reads` is open. */
 export function wasiProcessReads(open: OpenFields): WasiProcV3Reads {
