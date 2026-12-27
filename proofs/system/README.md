@@ -5,7 +5,7 @@ What a `wasi-proc-v3` run does and how it is stated, in Rust. The Wasm-native sy
 - `run-statement`: the form and the name of a run ([RUN_STATEMENT.md](../../docs/RUN_STATEMENT.md)).
 - `core`: the system calls, the files, the schedule and the statement, with an interpreter to compare against (feature `reference`).
 - `compiler`: Wasm to the register code that the Wasm-native machine takes its lines from, and an executor of it.
-- `cases.json`: the cases that the runtime and the reference share. Their programs are in `../wasi/fixtures`, and in `fixtures` those that need this kernel: the older guests go on running theirs. `fixtures/process-state.txt` and `script-lines.json` are what Linux did (`guests/process-state/build.sh --linux`).
+- `cases.json`: the cases that the runtime and the reference share. Their programs are in `fixtures`. `fixtures/process-state.txt` and `script-lines.json` are what Linux did (`guests/process-state/build.sh --linux`).
 
 Sizes have 32 bits in a guest and 64 here. Each number that becomes one goes through `fit`, which ends the run without a proof if it is too large; `tools/check-proof-casts.ts` finds the casts that don't. What the runtime answers for a large number is compared in 64 bits first.
 
@@ -68,6 +68,6 @@ A process that has used 100,000,000 fuel in one turn makes way for others that c
 
 If somebody else sees how far a process has come, the place of the cut is in the run's name: the cases `posix-long-turns` and `threads-long-turns` get another name if the turn is one round of the loop longer or shorter. A program that the runtime may be unable to stop is refused if it computes for that long while others wait (`posix-long-turn-whole`).
 
-`proofs/wasi`, with `rust/core/run-statement`, is a frozen copy: the guests and checkers of RISC Zero and SP1 as version 0.9.0 pins them, by the paths and bytes of these files. Nothing in it changes any more. The programs of sealed proofs (`rust/core`) are built from that run statement too, because their receipts name them. Such a guest may refuse a run that this reference states. In one kind of run its interpreter differs from the runtime: a process that forks after another process has written into memory that they share. The copy there has the memory as it was before (`posix-shared-then-fork`). Its proofs are of runs by the earlier rules, which are not taken any more.
+## Tests
 
     cargo test --release --features chronolog-wasi-proof-core/reference

@@ -101,6 +101,12 @@ pub extern "C" fn mounted(of: usize, size: usize) -> i32 {
 pub extern "C" fn listed(of: usize, size: usize) {
     view(of).listed(text(size)).for_each(|(name, place)| say(&[name, "\0", place, "\0"]));
 }
+/// Three texts for each: a name, a place, and `r` or `w`.
+#[no_mangle]
+pub extern "C" fn mounts(of: usize) {
+    state().output.clear();
+    view(of).mounts().for_each(|(name, place, read_only)| say(&[&name, "\0", place, "\0", if read_only { "r" } else { "w" }, "\0"]));
+}
 #[no_mangle]
 pub extern "C" fn own(of: usize) -> i32 {
     number(view(of).own())

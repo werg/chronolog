@@ -270,7 +270,7 @@ it('a one-shot run moves as a resident step does: the same answers, the same com
 
 type VectorOp = readonly [string, ...string[]]
 interface VectorCase { readonly name: string; readonly drive: readonly Record<string, JsonValue>[] | null; readonly ops: readonly VectorOp[]; readonly expect?: JsonValue }
-const VECTOR = resolve(import.meta.dirname, '../../../proofs/wasi/fixtures/vfs-moves.json')
+const VECTOR = resolve(import.meta.dirname, '../../../proofs/system/fixtures/vfs-moves.json')
 
 /** Run one case of the shared vector on the one-shot namespace: each op's answer, the staged commands, the reads and the committed entries and listings the run looked at. */
 function runVectorCase(c: VectorCase) {

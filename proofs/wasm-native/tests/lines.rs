@@ -144,8 +144,7 @@ fn a_proof_is_of_the_module_with_this_root() {
 }
 
 fn fixture(name: &str) -> Vec<u8> {
-    let of = if ["tool.wasm", "pipeline.wasm"].contains(&name) { "../system/fixtures" } else { "../wasi/fixtures" };
-    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(of).join(name)).unwrap()
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/fixtures").join(name)).unwrap()
 }
 
 /// Whoever checks a run has nothing of our own modules but their constants, and of the program its root.
@@ -250,7 +249,7 @@ fn both_boundaries_say_the_same() {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cases: serde_json::Value = serde_json::from_slice(&std::fs::read(here.join("../system/cases.json")).unwrap()).unwrap();
     let input = &cases.as_array().unwrap().iter().find(|c| c["name"] == "private-balance").unwrap()["input"];
-    let (of, module) = request::read(&input.to_string(), &here.join("../wasi/fixtures")).unwrap();
+    let (of, module) = request::read(&input.to_string(), &here.join("../system/fixtures")).unwrap();
     let program = stated::process(&module, &[]).unwrap();
     let (run, _) = stated::run_process(&program, &module, of, 1 << 22).unwrap();
     assert_eq!(fits(&program, &run, &|_| ()), [true, true]);

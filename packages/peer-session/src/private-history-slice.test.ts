@@ -26,12 +26,12 @@ it('a private topic takes the step of a whole run, and not the last slice that s
 
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   await putBlobDag(cas, new Uint8Array(readFileSync(new URL('../wasm/private-balance.wasm', import.meta.url))), 'public')
-  const check = async (fields: WasiProcessRun['fields'], receipt: Uint8Array, open: readonly RunField[] = opens) => {
+  const check = async (fields: WasiProcessRun['fields'], bytes: Uint8Array, open: readonly RunField[] = opens) => {
     const stated = stateRun(salt, fields)
-    const proof = await putWasiProcessProof(cas, { profile: 'wasm-native/v1', engine: 'program', image: PRIVATE_BALANCE_REF.slice(-64), receipt, run: { ...run, fields, stated, journal: stated.run }, open })
+    const proof = await putWasiProcessProof(cas, { proof: bytes, run: { ...run, fields, stated }, open })
     return checkPrivateHistory({ log: LOG, topic: 'purse', rules: { program: PRIVATE_BALANCE_REF }, from: { head: was.was }, steps: [{ does: 'advance', author: ANN, proof: await wasiProcessProofBundle(cas, proof) }] }, verifySealedBundle)
   }
-  const receipt = file('private-balance-last-slice', 'proof.bin'), output = { stdout: utf8(slice.stdout), stderr: utf8(slice.stderr) }
+  const last = file('private-balance-last-slice', 'proof.bin'), output = { stdout: utf8(slice.stdout), stderr: utf8(slice.stderr) }
   expect((await check(run.fields, file('private-balance-hidden-run', 'proof.bin'))).now).toEqual({ head: was.is })
 
   // As what it is. The name that the prover proved is made here again, so nothing but the topic's rules is between the lie and the log
@@ -40,11 +40,11 @@ it('a private topic takes the step of a whole run, and not the last slice that s
     outcome: hexToBytes(slice.outcome), state: new Uint8Array(), fuel: runFuel(slice.fuel, slice.instructions),
   }
   expect(bytesToHex(stateRun(salt, honest).run)).toBe(bytesToHex(file('private-balance-last-slice', 'run.bin')))
-  await expect(check(honest, receipt)).rejects.toThrow('WASI_PROCESS_RULES_MISMATCH')
+  await expect(check(honest, last)).rejects.toThrow('WASI_PROCESS_RULES_MISMATCH')
   // As a run by the usual rules with all else that the slice says, as one that exits, and as the whole run with another output
-  await expect(check({ ...honest, rules: run.fields.rules }, receipt)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
-  await expect(check({ ...honest, rules: run.fields.rules, outcome: runOutcome('exit') }, receipt)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
-  await expect(check({ ...run.fields, ...output }, receipt)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+  await expect(check({ ...honest, rules: run.fields.rules }, last)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+  await expect(check({ ...honest, rules: run.fields.rules, outcome: runOutcome('exit') }, last)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+  await expect(check({ ...run.fields, ...output }, last)).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
   // And if the checker itself did take it, the topic still wouldn't
   const believed = (fields: WasiProcessRun['fields']) => checkPrivateHistory({ log: LOG, topic: 'purse', rules: { program: PRIVATE_BALANCE_REF }, from: { head: was.was }, steps: [{ does: 'advance', author: ANN, proof: fields }] },
     opened => Promise.resolve({ opened }))

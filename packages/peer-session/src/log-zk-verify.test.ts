@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { bytesToHex } from '@chronolog/canonical'
 import {
   QuickJsSandbox, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, putWasiProcessProof, putWasiProcV3Descriptor, wasiProcessProofBundle,
 } from '@chronolog/materializer'
@@ -34,9 +33,9 @@ async function balanceBundle(forged = false): Promise<string> {
   const cases = JSON.parse(readFileSync(new URL('../../../proofs/system/cases.json', import.meta.url), 'utf8')) as Case[]
   const { saltHex: _salt, placeHex: _place, ...scenario } = cases.find(c => c.name === 'private-balance')!.scenario
   const st = await scenarioStore(scenario), run = await runScenario(scenario)
-  const receipt = new Uint8Array(readFileSync(new URL('../../../proofs/wasm-native/fixtures/private-balance-public/proof.bin', import.meta.url)))
-  if (forged) receipt[receipt.length - 9]! ^= 1
-  const certificate = await putWasiProcessProof(st.cas, { profile: 'wasm-native/v1', engine: 'program', image: bytesToHex(run.fields.program), receipt, run })
+  const proof = new Uint8Array(readFileSync(new URL('../../../proofs/wasm-native/fixtures/private-balance-public/proof.bin', import.meta.url)))
+  if (forged) proof[proof.length - 9]! ^= 1
+  const certificate = await putWasiProcessProof(st.cas, { proof, run })
   return JSON.stringify(await wasiProcessProofBundle(st.cas, certificate))
 }
 

@@ -4,10 +4,9 @@
  */
 import { concatBytes, hexToBytes } from '@chronolog/canonical'
 import { type ContentAddressedStore, parseCasRef } from '@chronolog/records'
-import { MODULE_ROOT_BYTES, type RunBeside } from './receipt-runtime.js'
 import { readProofBlob } from './proof-blobs.js'
 import type { FuelMeter } from './wasm-sandbox.js'
-import { WASI_PROCESS_VERIFIER_MEMORY, wasiProcessReceiptVerifier, WASM_NATIVE_MAX_MODULE_BYTES } from './wasi-process-verifier.js'
+import { MODULE_ROOT_BYTES, processProofVerifier, type ProcessProofVerifier, type RunBeside, WASM_NATIVE_MAX_MODULE_BYTES } from './process-proof-verifier.js'
 
 /** One module of a run. `exceptions`: of a library, that it is there for programs with exceptions. */
 export interface RunModule { readonly module: string; readonly exceptions?: boolean }
@@ -30,26 +29,31 @@ export function parseModuleRoots(text: string): ModuleRoots {
   return all
 }
 
-/** Those that this device made, with what each took: a check costs the same whether or not somebody else had the module checked before. */
-const made = new Map<string, { readonly root: Uint8Array; readonly fuel: number }>()
+/** What the verifier made of modules on this device, with what each took: a check costs the same whether or not somebody else had the module checked before. */
+const made = new Map<string, { readonly bytes: Uint8Array; readonly fuel: number }>()
 const MOST_MADE = 4096
+async function once(cas: ContentAddressedStore, at: string, ref: string, fuel: FuelMeter, make: (verifier: ProcessProofVerifier, module: Uint8Array) => Uint8Array): Promise<Uint8Array> {
+  let mine = made.get(at)
+  if (mine !== undefined) fuel.charge(mine.fuel)
+  else {
+    const before = fuel.remaining, bytes = make(await processProofVerifier(), await readProofBlob(cas, ref, WASM_NATIVE_MAX_MODULE_BYTES, fuel))
+    mine = { bytes, fuel: before - fuel.remaining }
+    if (made.size >= MOST_MADE) made.delete(made.keys().next().value!)
+    made.set(at, mine)
+  }
+  return mine.bytes
+}
+
+/** What a module is known by in the list of a batch. */
+export const moduleKnownBy = (cas: ContentAddressedStore, module: string, fuel: FuelMeter): Promise<Uint8Array> =>
+  once(cas, `${parseCasRef(module)} known`, module, fuel, (verifier, bytes) => verifier.knownBy(bytes, fuel))
 
 /** The roots of these modules, one after the other, as the checker takes them. */
 export async function moduleRoots(cas: ContentAddressedStore, modules: readonly RunModule[], beside: RunBeside, { roots, fuel }: { readonly roots?: ModuleRoots; readonly fuel: FuelMeter }): Promise<Uint8Array> {
   const all: Uint8Array[] = []
   for (const one of modules) {
     const at = key(one, beside), listed = roots?.get(at)
-    if (listed !== undefined) { all.push(listed); continue }
-    let mine = made.get(at)
-    if (mine !== undefined) fuel.charge(mine.fuel)
-    else {
-      const before = fuel.remaining, module = await readProofBlob(cas, one.module, WASM_NATIVE_MAX_MODULE_BYTES, fuel)
-      const root = (await wasiProcessReceiptVerifier('wasm-native/v1')).root({ module, beside, exceptions: one.exceptions ?? false }, { fuel, maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
-      mine = { root, fuel: before - fuel.remaining }
-      if (made.size >= MOST_MADE) made.delete(made.keys().next().value!)
-      made.set(at, mine)
-    }
-    all.push(mine.root)
+    all.push(listed ?? await once(cas, at, one.module, fuel, (verifier, module) => verifier.root({ module, beside, exceptions: one.exceptions ?? false }, fuel)))
   }
   return concatBytes(...all)
 }

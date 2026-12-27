@@ -89,9 +89,6 @@ export function takeRun(bytes: Uint8Array): HandedRun | null {
   return at === bytes.length ? { leaves, ...namesOf(leaves), open } : null
 }
 
-/** What a proof of a run shows: its name. If the run could take other proofs for shown, then the image by which it did follows, since no program knows its own. */
-export const runJournal = (run: Uint8Array, by?: Uint8Array): Uint8Array => by === undefined || by.every(byte => byte === 0) ? run : concat([run, by])
-
 /** The fields that are opened, if they are those of `run`. Null: something here isn't. */
 export function openRun(run: Uint8Array, leaves: readonly Uint8Array[], open: Readonly<Partial<Record<RunField, OpenField>>>): Partial<Record<RunField, Uint8Array>> | null {
   if (leaves.length !== 16 || leaves.some(leaf => leaf.length !== 32) || !same(namesOf(leaves).run, run)) return null

@@ -36,14 +36,15 @@ exits with 1 and an empty output if any of it isn't so.
 
 - **What it doesn't say:** what the program computes. [Axioms of its runs](#axioms-of-a-hidden-programs-runs) do. It doesn't say either that the log's state is what the program makes of its entries.
 - **What stays visible:** that somebody asked `bound-code`, the limits of the run, and in `under.logs` how many logs there are to choose from. With `under.root` the log is known.
-- **How well it hides** is what the proof system's authors claim, and nobody has written down a proof of it ([Hidden runs](WASI_PROCESS_PROOFS.md#hidden-runs)).
-- **Cost:** 0.4 million fuel under a root, 25 million with the signatures. `bound-code` is public, so its translated program (jet) may prove it.
+- **How well it hides** is what we claim of our proof system, and nobody outside has reviewed it ([Hidden runs](WASI_PROCESS_PROOFS.md#hidden-runs)).
+- **Cost:** 0.4 million fuel under a root, 25 million with the signatures.
 
 ## Axioms of a hidden program's runs
 
 What a hidden program does is held to axioms that everybody sees. The proof of the program's own run opens nothing. `run-axioms` (`rust/core/run-axioms`) is public. It reads that run in a hidden run of its own,
-checks its proof and the axioms, and says [the run's name](RUN_STATEMENT.md). [The first proof becomes a part of the second](WASI_PROCESS_PROOFS.md#runs-that-take-other-proofs), so one is left, and nobody but
-the owner sees the program, its input or its output.
+checks its proof and the axioms, and says [the run's name](RUN_STATEMENT.md). The proof of that second run has the first one in it, so one is left, and nobody but
+the owner sees the program, its input or its output. **That second proof can't be made yet**: the prover has no way to fold a proof that a run took
+([Runs that take other proofs](WASI_PROCESS_PROOFS.md#runs-that-take-other-proofs)). So for now a log can't go by axioms of hidden programs or by laws, and what is below is tested with stand-ins for proofs.
 
 ```js
 import { privateCode, runAxiomsArgs, runAxiomsInput, readRunAxioms } from '@chronolog/peer-session/run-axioms'
@@ -82,9 +83,6 @@ axioms are the topic's, the state before is the log's, and **the code is the top
 `code` is a commitment to everything that a run is given besides its input: program, arguments, environment, grants, limits, and what it read of the drive. The program alone would say little: an interpreter
 with another script is another program. A run that took other proofs (`given`) has no code: its proof shows that there are such proofs, not that the program had one in its hands, so on one input it could say two things
 (`run-axioms:code`). So the state is what one hidden program makes of the owner's commands, one after the other, and each time the axioms held.
-
-The hidden run is proved on the reference image, since a jet's image names its program. That costs about 250 to 300 cycles for each byte of the hidden module and 25 for each unit of its fuel, so it is for small programs as yet.
-`run-axioms` itself is public and may be proved on a jet. No proof of either has been made and measured yet.
 
 ## A hidden program that was proved to keep a law
 

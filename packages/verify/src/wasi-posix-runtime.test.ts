@@ -291,7 +291,7 @@ it('gives a pipe that is full one size and one ending, in the form of a program 
   // `whole`: with a table that it could change, so that no device has a form of it that stops
   const run = async (name: string, whole: boolean, ...more: string[]) => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const module = binaryen.readBinary(readFileSync(new URL(`../../../proofs/wasi/fixtures/wat/${name}.wasm`, import.meta.url)))
+    const module = binaryen.readBinary(readFileSync(new URL(`../../../proofs/system/fixtures/wat/${name}.wasm`, import.meta.url)))
     const text = module.emitText().trimEnd()
     module.dispose()
     const program = casRef(await cas.put(wasm(whole ? `${text.slice(0, -1)} (table 1 1 funcref) (func (export "change") (table.set (i32.const 0) (table.get (i32.const 0)))))` : text), [], 'public'))

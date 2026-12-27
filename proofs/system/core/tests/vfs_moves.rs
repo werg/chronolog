@@ -6,7 +6,7 @@ use chronolog_wasi_proof_core::json::{parse, Json};
 use chronolog_wasi_proof_core::vfs::{DriveWitness, NodeKind, Vfs, VfsEntry};
 use std::collections::BTreeMap;
 
-const VECTOR: &str = include_str!("../../../wasi/fixtures/vfs-moves.json");
+const VECTOR: &str = include_str!("../../fixtures/vfs-moves.json");
 
 fn items(v: &Json) -> &[Json] {
     match v {

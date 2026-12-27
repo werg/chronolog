@@ -27,8 +27,8 @@ fn main() {
     let words = std::env::var("LOG_WORDS").map_or(24, |n| n.parse().unwrap());
     let (dir, cases) = match std::env::var_os("REQUESTS") {
         None => {
-            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
-            let cases = std::fs::read(dir.join("../../system/cases.json")).unwrap();
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/fixtures");
+            let cases = std::fs::read(dir.join("../cases.json")).unwrap();
             let cases: Vec<serde_json::Value> = serde_json::from_slice(&cases).unwrap();
             (dir, cases)
         }
@@ -70,7 +70,7 @@ fn one(
     prove: bool,
     words: usize,
 ) -> Result<String, String> {
-    let hide = std::env::var_os("HIDE").is_some() && case["journal"].is_null();
+    let hide = std::env::var_os("HIDE").is_some() && case["run"].is_null();
     let read = || {
         request::read(&case["input"].to_string(), dir).map(|(mut of, module)| {
             if hide {
@@ -86,13 +86,13 @@ fn one(
     let program = stated::process(&module, &others).map_err(|e| e.to_string())?;
     let lowered = start.elapsed();
     let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let journal = match case["journal"].as_str() {
-        Some(journal) => {
+    let run = match case["run"].as_str() {
+        Some(run) => {
             if std::env::var_os("THEIRS").is_some() {
                 let theirs = exec::run(read()?.0, &module).map_err(|e| format!("not in the reference: {e:?}"))?;
                 println!("{name}: {:?}, fuel {}", theirs.result.outcome, theirs.result.fuel_used);
             }
-            journal.into()
+            run.into()
         }
         None => {
             // The compiled reference has no libraries, and the interpreter is slow
@@ -113,7 +113,7 @@ fn one(
         "{steps} steps, lowered in {lowered:.2?}, ran in {:.2?}",
         start.elapsed()
     );
-    if hex(&said) != journal[..64] {
+    if hex(&said) != run {
         return Err("ANOTHER NAME".into());
     }
     // What the lists of sizes are fitted to (src/sizes.rs)
@@ -162,7 +162,7 @@ fn one(
     let start = Instant::now();
     stated::verify(&program, &proof).map_err(|e| format!("a proof that doesn't hold: {e}"))?;
     let checked = start.elapsed();
-    if hex(&proof.run) != journal[..64] {
+    if hex(&proof.run) != run {
         return Err("A PROOF OF ANOTHER NAME".into());
     }
     let mut other = proof.clone();

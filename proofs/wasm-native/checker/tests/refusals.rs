@@ -167,8 +167,8 @@ fn a_folded_command_is_taken_for_its_modules_alone() {
     quiet();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/spawn-program-folded");
     let [proof, run] = ["proof.bin", "run.bin"].map(|f| std::fs::read(dir.join(f)).unwrap());
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
-    let [content, tool] = ["wat/content.wasm", "../../system/fixtures/tool.wasm"].map(|f| std::fs::read(fixtures.join(f)).unwrap());
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../system/fixtures");
+    let [content, tool] = ["wat/content.wasm", "tool.wasm"].map(|f| std::fs::read(fixtures.join(f)).unwrap());
     let listed = |beside, module: &[u8]| Listed { beside, root: stated::rooted(beside, module, false).unwrap() };
     let (own, started, other) = (listed(Beside::Folded, &content), listed(Beside::Folded, &tool), listed(Beside::Folded, &module("private-balance")));
     let by = |run: &[u8], roots: &[Listed]| takes(&proof, run, By::Roots(roots));

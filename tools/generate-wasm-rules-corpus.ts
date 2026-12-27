@@ -1,5 +1,5 @@
 /**
- * Generates `proofs/wasi/fixtures/rules-corpus.json`, the shared conformance corpus for
+ * Generates `proofs/system/fixtures/rules-corpus.json`, the shared conformance corpus for
  * `chronolog-wasm-rules/v3` (docs/WASM_RULES.md). Every case is a self-contained WASI `_start`
  * module tested across:
  *   1. TS `instrumentWasmModule`
@@ -486,6 +486,6 @@ const cases: CorpusCase[] = rawCases.map(c => {
   }
 })
 
-const outPath = resolve(process.cwd(), 'proofs/wasi/fixtures/rules-corpus.json')
+const outPath = resolve(process.cwd(), 'proofs/system/fixtures/rules-corpus.json')
 writeFileSync(outPath, `${JSON.stringify({ rules: WASM_RULES_VERSION, cases }, null, 2)}\n`)
 console.log(`Wrote ${cases.length} cases to ${outPath}`)

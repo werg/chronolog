@@ -16,7 +16,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A program has a say in what is written below its topic** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#what-stands-above-has-a-say)): with `config.phases`, it is asked before a write (`admit`) and after it (`settle`), can refuse it, and can tell the programs below something (`tx.above`).
 - **Breaking: nobody introduces a topic above others that are there** (`REDUCER_ABOVE_OTHERS`), but who holds `bind`.
 - A page's tab starts with 5 KB less code (gzip): that of WebRTC connections comes right after its first script.
-
+- **Breaking: Chronolog has one proof system for processes, its own** ([WASI_PROCESS_PROOFS.md](docs/WASI_PROCESS_PROOFS.md), [WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md)). It has had no outside review yet.
+  Proofs by RISC Zero and SP1 are refused as unknown, and their verifiers, guests, provers and fixtures are gone. What an application changes:
+  - `installReceiptVerifierModule(module, profile)` is `installProcessProofVerifier(module)` in `@chronolog/peer-session/proofs`. The file to serve is `wasm-native-checker-metered.wasm`;
+    `receipt-verifier-metered.wasm` and `sp1-receipt-verifier-metered.wasm` are gone, as are `RECEIPT_VERIFIER_CAS_REF` and `SP1_RECEIPT_VERIFIER_CAS_REF` (`WASM_NATIVE_CHECKER_CAS_REF`).
+  - `processProofs.trustedJetImages` is `hiddenPrograms`: what the hidden programs are known by that the device takes proofs of. The error is `WASI_PROCESS_PROGRAM_UNTRUSTED`. `processProofs` has this and `moduleRoots`, and nothing else.
+  - `putWasiProcessProof(cas, { proof, run })` needs no profile, engine or image. A verdict of `verifyWasiProcessProof` is `{ run, open }`.
+  - The session's option `sp1Prover`, the client of SP1's prover, notes about verifying keys and proofs of compilation are gone, and `advanceFromSp1Chain` of a `ContinuationChain` (`advanceFromSlices` moves it by our own proofs).
+  - A batch is a certificate with a list (`batchRef`), and no entry of its own. Its proof is checked once for all runs in it.
+  - A run whose program calls `zk_verify` on something that is no proof of ours is told 0.
+- **Breaking: the protocol's number is 8.** A log's registry names the verifier of process proofs `wasm-native`, so a genesis has other facts.
 - **Breaking: removed, with no replacement.** The machine emulator (`chronolog:machine`, `riscv-linux-v1`, `machineProvider`); a host descriptor (`chronolog-host-descriptor/v1`, profile `esm-quickjs`) is what remains of its descriptor, and working sets are `chronolog-hot-pages/v1`. Native engines for whole processes (`jetRegistry`, `auditMode`, `jetDiagnostics`, `runWithEngine`, jets on reducer workers, `runWithJets`, jet manifests). `finality-sovereign`.
 - **Breaking: `JetRegistry` is `VerifierJetRegistry`**, for finality verifier jets alone. A jet's `invoke` returns its answer (no `JetOutcome`), and the application option is `finalityJets`.
 
@@ -28,6 +37,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   0.0125 for each byte that stands there. So the fuel of a fact bounds what a judge elsewhere has to be shown, at 80 bytes a unit, and nobody can cheaply make a step that is too large for it. A program has to give more fuel in its `bound`.
 - `buildTry` of `@chronolog/ui` also returns `wasm/quickjs.wasm`, which the page fetches for its new log. A server that had only the other files answered 404. A file can now be bytes (`string | Buffer`).
 - **A draft that only its author can finish** ([DRAFTS.md](docs/DRAFTS.md#when-it-goes-out-and-when-it-ends)): `app.draft({ updates, untilEnd: true })`, for what means nothing before its end, like a shape that is being dragged. A page loads the code of drafts with its first draft.
+- **epoll, eventfd and signalfd** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#waiting-for-many)): `epoll_open`, `epoll_ctl` and `epoll_wait`, `event_open` and `sig_open`, with Linux's numbers and rules (`EPOLLET`, `EPOLLONESHOT`,
+  `EPOLLEXCLUSIVE`, epolls in epolls). They watch all that a job has but files. A wait costs by what has changed and not by what is watched.
+- **An ELF file starts the command `/bin/ld.so`** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#scripts)), as a script starts its interpreter. A package by that name says what becomes of Linux executables.
+  Without one, starting such a file stays `NOEXEC`.
 
 ### On-log modules
 

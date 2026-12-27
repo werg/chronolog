@@ -16,7 +16,11 @@ export interface ScriptLine {
 }
 
 /** Whether a file that begins so is a script for the kernel. */
-export const isScript = (head: Uint8Array): boolean => head[0] === HASH && head[1] === BANG
+const isScript = (head: Uint8Array): boolean => head[0] === HASH && head[1] === BANG
+/** Whether it is one of Linux's executables. */
+const isElf = (head: Uint8Array): boolean => head[0] === 0x7f && head[1] === 0x45 && head[2] === 0x4c && head[3] === 0x46
+/** Whether a file that begins so has another program started in its place. */
+export const startsAnother = (head: Uint8Array): boolean => isScript(head) || isElf(head)
 
 /**
  * The first line of a script, of which `head` is the first `SCRIPT_HEAD` bytes: Linux's `load_script` (`fs/binfmt_script.c` of 6.8), of which
@@ -53,30 +57,40 @@ export function scriptLine(head: Uint8Array): ScriptLine | null | undefined {
 export const scriptArguments = ({ interpreter, argument }: ScriptLine, path: string, args: readonly string[]): string[] =>
   [interpreter, ...(argument === undefined ? [] : [argument]), path, ...args.slice(1)]
 
-const ACCES = 2, INVAL = 28, LOOP = 32, NOEXEC = 45
+const ACCES = 2, INVAL = 28, LOOP = 32, NOENT = 44, NOEXEC = 45
+
+/** The command that starts ELF files, with the arguments that glibc's takes. */
+const ELF_LOADER = '/bin/ld.so'
 
 /** Where a host looks for what a process starts. */
 export interface ProgramFiles<Place, Program extends object> {
   /** What is at `named`, counted from the directory of the process, or an errno. `interpreter`: a script names it, and then it has to have the execute right whatever it is. */
   readonly find: (named: string, interpreter: boolean) => Place | number
-  /** The program there, or the head of a script that may be run, or an errno. */
-  readonly read: (place: Place) => { readonly program: Program } | { readonly script: Uint8Array; /** What it is called by. */ readonly path: string } | number
+  /** The program there, or the head of a file that may be run and `startsAnother`, or an errno. */
+  readonly read: (place: Place) => { readonly program: Program } | { readonly head: Uint8Array; /** What it is called by. */ readonly path: string } | number
 }
 
 /**
- * The program that a process starts by `named` with `args`, and the arguments that it gets, or an errno: `#!` is done here (docs/WASI_PROCESSES.md, "Scripts").
+ * The program that a process starts by `named` with `args`, and the arguments that it gets, or an errno: `#!` and ELF files are done here (docs/WASI_PROCESSES.md, "Scripts").
  * What is wrong with a script comes before what is wrong with its interpreter, and that before their number, as on Linux.
  */
 export function programOf<Place, Program extends object>(named: string, args: readonly string[], { find, read }: ProgramFiles<Place, Program>): { readonly program: Program; readonly args: readonly string[] } | number {
-  for (let scripts = 0; ; scripts++) {
+  for (let scripts = 0, elf = false; ; scripts++) {
     // No name at all is the directory, as Linux finds the interpreter of a file that is `#!` and no more
     const place = scripts > 0 && named === '' ? ACCES : find(named, scripts > 0)
-    if (typeof place === 'number') return place
+    // Without the command, an ELF file is one for another machine
+    if (typeof place === 'number') return elf && place === NOENT ? NOEXEC : place
     if (scripts > MAX_SCRIPTS) return LOOP
     const found = read(place)
     if (typeof found === 'number') return found
     if ('program' in found) return { program: found.program, args }
-    const line = scriptLine(found.script)
+    elf = isElf(found.head)
+    if (elf) {
+      args = [ELF_LOADER, '--argv0', args[0] ?? found.path, found.path, ...args.slice(1)]
+      named = ELF_LOADER
+      continue
+    }
+    const line = scriptLine(found.head)
     if (line === null) return NOEXEC
     if (line === undefined) return INVAL
     args = scriptArguments(line, found.path, args)

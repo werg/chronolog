@@ -113,7 +113,7 @@ pnpm verify:all
 | `pnpm verify:lean` and `pnpm verify:lean-export` | Core proofs, then warning-checked compilation and exact regeneration of the core and both ledger exports |
 | `pnpm test:fast` | Serial run of every Vitest file |
 | `pnpm test:fuzz` | All fuzz and chaos suites, including the peer-session multi-replica scenarios, on new random draws. `pnpm test:fast` includes them |
-| `pnpm test:protocols` | Rust tests of both engine cores (step ABI, checkpoints and the Stateright models) and of the WASI proof core (its file namespace and jet sources) |
+| `pnpm test:protocols` | Rust tests of both engine cores (step ABI, checkpoints and the Stateright models) and of the WASI proof core (its file namespace) |
 | `pnpm test:verify-determinism --require-browser` | Two independent Node processes and real Chromium with identical observations and verification outputs |
 | `pnpm test:quickjs-stack --require-all` | Identical stack boundaries on Node, Chromium, Firefox, WebKit and workerd. A missing host fails the check |
 | `pnpm test:paused-reads --require-all` | One log on Node and on two devices each in Chromium, Firefox and WebKit, one that pauses a step where it lacks content and one without `WebAssembly.Suspending` that starts it again: same state, fuel, outputs and reads. A browser that is missing or can't pause fails the check |

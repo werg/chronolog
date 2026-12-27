@@ -14,7 +14,7 @@ A long job runs in slices. Each goes on from the state that the last one saved. 
   - what the host keeps: arguments, unread input, the last 64 KiB of each output, open files, clocks, signals
 - **A job of several processes** has such an image for each, and a schedule, pipes, pending signals and budgets beside them.
 - **A small step saves no state.** Its checkpoint names the last saved one and what each step since was given: at most 32 steps and 500 million fuel. `quantum.save: true` saves. Only such a checkpoint has a root that a proof can start from or end at.
-- **`ContinuationChain`** moves a frontier forward by running each step through the `DerivationTable`. By proof it moves only over SP1's own slices. Those have a checkpoint format of their own (`CQCK`) and are not the runtime's quanta, which have no proof by any prover.
+- **`ContinuationChain`** moves a frontier forward by running each step through the `DerivationTable`. By proof it moves over slices (`advanceFromSlices`, [below](#what-is-built)).
 
 ### How large slices are
 

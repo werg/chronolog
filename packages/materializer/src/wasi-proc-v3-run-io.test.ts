@@ -112,7 +112,7 @@ describe('paths outside the drive', () => {
 
   it('makes, deletes and moves nothing there, and says which names cannot be one, in both hosts', async () => {
     // The program of the process proofs, which says what each number is
-    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/posix-v1/paths-outside.wasm', import.meta.url)))
+    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/posix-v1/paths-outside.wasm', import.meta.url)))
     const run = await both(new ContentAddressedStore({ store: new MemoryBytesStore() }), bytes)
     const there = '44 69 44 69 69 69 ', expected = `${there}${there}69 37 37 28 00 `
     expect((await run.once()).output).toMatchObject({ exitCode: 0, stdout: expected })
@@ -120,7 +120,7 @@ describe('paths outside the drive', () => {
   })
 
   it('reads no file through a descriptor that is open to write only, and says what each is open for, in both hosts', async () => {
-    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/posix-v1/access.wasm', import.meta.url)))
+    const bytes = new Uint8Array(readFileSync(new URL('../../../proofs/system/fixtures/posix-v1/access.wasm', import.meta.url)))
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), mounted = drive(cas, { '/f': utf8('hello') })
     const run = await both(cas, bytes), expected = '00 64 08 00 08 02 00 00 66 00 74 00 00 00 00 02 00 74 00 00 08 '
     const once = await run.once(mounted), resident = await run.resident(mounted)

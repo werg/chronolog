@@ -8,10 +8,10 @@ import { privateHead } from './private-state.js'
 import { ANN, BEN, CHECKER, checkSealed, h, LOG, openedOf, topicOf } from './private-state-fixture.js'
 import { privateAxiomsArgs, privateCode, privateJson, readRunAxioms, type RunAxiom, RUN_AXIOMS_READS, runAxiomsArgs, runAxiomsInput } from './run-axioms.js'
 import { PRIVATE_BALANCE_REF, RUN_AXIOMS_REF } from './sealed-programs.generated.js'
-import { standInReceipt } from './sealed-stand-in.js'
+import { standInProof } from './sealed-stand-in.js'
 import { SLICE_OUTCOMES } from './slice-stand-in.js'
 
-vi.mock('../../materializer/src/wasi-process-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
+vi.mock('../../materializer/src/process-proof-verifier.js', async real => (await import('./sealed-stand-in.js')).standInVerifier(await real()))
 
 const escaped = (bytes: Uint8Array) => bytesToHex(bytes).replace(/../gu, '\\$&')
 /** Prints what stands between `{"asks":` and `,` before the first line's end: the next state and what it says, as they were asked for. With `takes` it also checks a proof of these bytes. */
@@ -20,9 +20,9 @@ const obeys = (mark = '', takes?: Uint8Array) => binaryen.parseText(`(module
   (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1) (data (i32.const 32) "${mark}")
-  ${takes === undefined ? '' : `(data (i32.const 61000) "${escaped(standInReceipt(takes))}") (data (i32.const 62000) "${escaped(takes)}")`}
+  ${takes === undefined ? '' : `(data (i32.const 61000) "${escaped(standInProof(takes))}") (data (i32.const 62000) "${escaped(takes)}")`}
   (func (export "_start") (local $at i32)
-    ${takes === undefined ? '' : `(drop (call $holds (i32.const 61000) (i32.const ${standInReceipt(takes).length}) (i32.const 62000) (i32.const ${takes.length}) (i32.const 0)))`}
+    ${takes === undefined ? '' : `(drop (call $holds (i32.const 61000) (i32.const ${standInProof(takes).length}) (i32.const 62000) (i32.const ${takes.length}) (i32.const 0)))`}
     (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 60000)) (drop (call $read (i32.const 0) (i32.const 0) (i32.const 1) (i32.const 8)))
     (local.set $at (i32.const 64))
     (loop $on (local.set $at (i32.add (local.get $at) (i32.const 1))) (br_if $on (i32.ne (i32.load8_u (local.get $at)) (i32.const 10))))
@@ -44,10 +44,10 @@ async function hiddenTopic(axioms = AXIOMS, program = obeys()) {
   const code = privateCode(codeKey, values), t = await topicOf('run-axioms', { head: privateHead(key(0), privateJson(first)) }, 'purse', undefined, { checker: CHECKER, code, axioms: axioms as unknown as JsonValue })
   const module = await t.put(program), other = await t.put(obeys('another'))
   let at = 0
-  const step = async (from: JsonValue, to: JsonValue, says: JsonValue, o: { module?: string; words?: JsonValue; author?: string; args?: readonly string[]; axioms?: readonly RunAxiom[]; receipt?: Uint8Array } = {}) => {
+  const step = async (from: JsonValue, to: JsonValue, says: JsonValue, o: { module?: string; words?: JsonValue; author?: string; args?: readonly string[]; axioms?: readonly RunAxiom[]; unproven?: Uint8Array } = {}) => {
     const words = o.words ?? says, author = o.author ?? ANN
     const hidden = await t.prove(asks(from, to, says), { module: o.module ?? module, args: o.args ?? ['x'], opens: [] })
-    const said = await t.prove(runAxiomsInput(hidden.read(RUN_AXIOMS_READS, o.receipt), { key: key(at), nextKey: key(at + 1), codeKey }), { author, args: privateAxiomsArgs(o.axioms ?? axioms, { author, says: words }) })
+    const said = await t.prove(runAxiomsInput(hidden.read(RUN_AXIOMS_READS, o.unproven), { key: key(at), nextKey: key(at + 1), codeKey }), { author, args: privateAxiomsArgs(o.axioms ?? axioms, { author, says: words }) })
     return { why: said.why, fuel: said.fuel, sends: { proof: said.proof, says: words }, seen: { does: 'advance' as const, author, says: words, proof: said.sealed } }
   }
   const send = async (sends: JsonValue, author = ANN) => { const code = await t.send('advance', sends, author); if (code === 'ok') at++; return code }
@@ -86,7 +86,7 @@ describe('a topic whose program and state nobody sees', () => {
     expect(await no(first, { fee: 0 }, { axioms: [['fine']] })).toBe('run-axioms:axiom')
     expect(await no(first, { fee: 0 }, { axioms: [] })).toBe('run-axioms:axiom')
     // Nor of a hidden run that nobody proved: a device tells the program so, and a proof can't be had of that
-    await expect(step(first, first, { fee: 0 }, { receipt: utf8('none') })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
+    await expect(step(first, first, { fee: 0 }, { unproven: utf8('wasm-native/ none') })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:chronolog_proc.zk_verify')
   }, 60_000)
 
   it('takes no step by a run that took another proof: nothing shows that the program had it in its hands, so on one input it could say two things', async () => {

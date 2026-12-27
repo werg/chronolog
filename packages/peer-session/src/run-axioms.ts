@@ -42,16 +42,14 @@ const sha256: Sha256Hex = bytes => bytesToHex(sha256Sync(bytes))
 export interface RunToRead {
   /** The run with the fields that these programs have to see (`handOverRun`): `RUN_AXIOMS_READS`, or what the axioms are about, `outcome` and `given`. */
   readonly shown: Uint8Array
-  /** What its proof shows. */
-  readonly journal: Uint8Array
   /** The proof of the run. The proof that is made of reading it has this one in it, so nobody else needs it. */
-  readonly receipt: Uint8Array
+  readonly proof: Uint8Array
 }
 /** What the owner of a run hands to such a program. */
-export const readableRun = (run: Pick<WasiProcessRun, 'fields' | 'stated' | 'invocation' | 'journal'>, opens: readonly RunField[], receipt: Uint8Array): RunToRead =>
-  ({ shown: showWasiProcessRun(run, opens), journal: run.journal, receipt })
-export const runToRead = ({ shown, journal, receipt }: RunToRead): Uint8Array =>
-  concatBytes(value(shown), journal.length === 64 ? journal.subarray(32) : new Uint8Array(32), value(receipt))
+export const readableRun = (run: Pick<WasiProcessRun, 'fields' | 'stated' | 'invocation'>, opens: readonly RunField[], proof: Uint8Array): RunToRead =>
+  ({ shown: showWasiProcessRun(run, opens), proof })
+/** Between the two the programs read 32 bytes that no proof uses. */
+export const runToRead = ({ shown, proof }: RunToRead): Uint8Array => concatBytes(value(shown), new Uint8Array(32), value(proof))
 
 /** The input of `run-axioms`. It has all that is to be hidden. `state`: 32 random bytes each, for a topic: the key of the state before, of the one after, and of the code. */
 export const runAxiomsInput = (run: RunToRead, state?: { readonly key: string; readonly nextKey: string; readonly codeKey: string }): Uint8Array =>

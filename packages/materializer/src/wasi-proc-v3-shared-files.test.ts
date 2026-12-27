@@ -10,7 +10,7 @@ import { wat } from './wasi-proc-v3-test-fixture.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 // The descriptions a resident program has open at one path have one file, before and after a checkpoint.
-// `proofs/wasi/fixtures/wat/shared-files.wat` is the same for a one-shot run, with several processes and in the proof.
+// `proofs/system/fixtures/wat/shared-files.wat` is the same for a one-shot run, with several processes and in the proof.
 
 /** A program that has `file` for its path. */
 const program = (file: string, body: string) => `(module
@@ -142,7 +142,7 @@ it('a file that another puts in place of an open one between two steps is a file
   }
 })
 
-// A libc reaches every path by descriptor 3 (`proofs/wasi/fixtures/wat/root.wat`)
+// A libc reaches every path by descriptor 3 (`proofs/system/fixtures/wat/root.wat`)
 it('a program that closes descriptor 3 or puts a file there finds its files, across checkpoints', async () => {
   const { drive, run } = await job(wat(program('mnt/a', `
     (call $ok (call $close (i32.const 3)))
