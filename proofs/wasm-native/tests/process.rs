@@ -7,7 +7,7 @@ use chronolog_wasm_compiler::exec;
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
-    machine::{ALONE, Class, GLOBALS, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
+    machine::{ALONE, Class, GLOBALS, Keep, Lie, OWNER_MASK, Passes, Program, REGION, REGIONS, Run, Runs, SLOTS, SLOT_MASK, Space, chips},
     stated,
     system::System,
 };
@@ -319,13 +319,15 @@ fn a_child_begins_as_its_parent_was() {
     let honest = program.run(&asked, MOST).unwrap();
     assert!(sound(&program, &honest));
     // A long run makes the same rows again
-    let long = program.passes(&asked, MOST, u64::MAX, None, 0).unwrap();
     let tables = |run: &Run| -> Vec<Vec<u64>> {
         let shards = run.split(3, &mut StdRng::seed_from_u64(1)).of(&program);
         let all = (0..3).flat_map(|i| shards.columns(i));
         all.map(|c| c.words).collect()
     };
-    assert!(tables(&honest) == tables(&long));
+    for snaps in [512, 1] {
+        let long = program.passes(&asked, MOST, u64::MAX, None, Keep { rows: 0, snaps }).unwrap();
+        assert!(tables(&honest) == tables(&long));
+    }
     let name = |run: &Run| lower::output(&run.shown, 0);
     assert_eq!(name(&honest), theirs.stated.names.run);
     assert_eq!(accepted(&program, &honest), [Some(true); 2]);
@@ -350,7 +352,7 @@ fn a_child_begins_as_its_parent_was() {
     const CHAIN: u64 = 4;
     const BIRTH: u64 = 14;
     for (lie, stops) in [(Lie::Late(cell), BIRTH), (Lie::Fresh(cell), CHAIN)] {
-        let run = program.passes(&asked, MOST, u64::MAX, Some(lie), usize::MAX).unwrap();
+        let run = program.passes(&asked, MOST, u64::MAX, Some(lie), Keep::default()).unwrap();
         assert_ne!(name(&run), name(&honest), "{lie:?}");
         assert_eq!(left(&run), [stops].into(), "{lie:?}");
         // Each row is right by itself, so there is a proof, and it is the verifier that refuses it

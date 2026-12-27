@@ -225,7 +225,7 @@ pub fn look_at_process(
     of: Invocation,
     max_steps: u64,
 ) -> Result<(u64, Digest), Error> {
-    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None, 0)?.0);
+    let run = |asked: &[(u64, u64)]| Ok(program.pass(asked, max_steps, u64::MAX, None, None, Default::default())?.0);
     name_of(module, of, run).map(|(run, name)| (run.steps, name))
 }
 

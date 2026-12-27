@@ -1,7 +1,7 @@
 //! A long run doesn't keep its rows. What each shard gets of it is what it would get of one that does.
 
 use chronolog_wasm_native::{
-    machine::Passes,
+    machine::{Keep, Passes, Program, Run},
     stated::{self, Question},
 };
 use rand::{SeedableRng, rngs::StdRng};
@@ -34,15 +34,22 @@ fn rows_made_again_are_the_same() {
         ..Default::default()
     };
     let given = stated::given(None, &of);
-    let run = |kept| program.passes(&given, 1 << 24, of.max_fuel, None, kept).unwrap();
-    let (kept, long) = (run(usize::MAX), run(0));
+    let run = |rows, snaps| program.passes(&given, 1 << 24, of.max_fuel, None, Keep { rows, snaps }).unwrap();
+    let kept = run(usize::MAX, 512);
+    // With the rows of the end and without, and with fewer places to go on from than it has pieces
+    for long in [run(1 << 20, 512), run(0, 512), run(0, 2), run(0, 1)] {
+        same(&program, &kept, &long);
+    }
+}
+
+fn same(program: &Program, kept: &Run, long: &Run) {
     assert_eq!((kept.steps, &kept.shown), (long.steps, &long.shown));
     assert!(kept.steps > 4 << 16, "{}", kept.steps);
     assert_eq!(kept.n_rows(), long.n_rows());
     assert_eq!(kept.logs, long.logs);
     for n in [1, 3, 7] {
         let rng = || StdRng::seed_from_u64(1);
-        let (kept, long) = (kept.split(n, &mut rng()), long.split(n, &mut rng()).of(&program));
+        let (kept, long) = (kept.split(n, &mut rng()), long.split(n, &mut rng()).of(program));
         // In order as the prover asks for them, which does it twice, and then in another
         for shard in (0..n).chain(0..n).chain((0..n).rev()) {
             for (kept, long) in kept.columns(shard).iter().zip(long.columns(shard)) {
