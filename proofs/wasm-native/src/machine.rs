@@ -1699,7 +1699,7 @@ impl Machine {
     }
     /// A cell that was touched, as it is.
     fn seen(&self, at: u64) -> &Cell {
-        &self.blocks[self.places[&(at / BLOCK as u64)]][at as usize % BLOCK]
+        &self.blocks[self.places[&(at / BLOCK as u64)]][within::<BLOCK>(at)]
     }
     /// All cells of these blocks in order, touched or not.
     fn all(&self) -> Vec<(u64, &Cell)> {

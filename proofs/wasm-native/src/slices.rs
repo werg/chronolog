@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use chronolog_run_statement::{Digest, SliceEnd, slice_outcome};
 use chronolog_wasi_proof_core::{
     cas::blob_dag_hash,
+    fit,
     slices::state_slice,
     statement::{Invocation, ModuleIdentity, sha256},
 };
@@ -176,7 +177,7 @@ fn bytes_of(run: &Run, first: u64, at: u64, n: usize) -> Vec<u8> {
 fn came(run: &Run) -> Came {
     let word = |i: usize| at_the_border(run, at_border::CAME + i as u32);
     let [outcome, fuel, instructions, out, n, err, m] = std::array::from_fn(word);
-    let bytes = |at, n| bytes_of(run, SYSTEM_MEMORY >> 3, at, n as usize);
+    let bytes = |at, n| bytes_of(run, SYSTEM_MEMORY >> 3, at, fit(n));
     Came {
         outcome: outcome.to_le_bytes()[..6].try_into().expect("six bytes"),
         state: None,
@@ -194,7 +195,7 @@ fn left(run: &Run, slice: &Slice, input: &[u8]) -> Option<Kept> {
     if n == 0 {
         return None;
     }
-    let own = |at, n| bytes_of(run, SYSTEM_MEMORY >> 3, at, n as usize);
+    let own = |at, n| bytes_of(run, SYSTEM_MEMORY >> 3, at, fit(n));
     let pages = run.left(GLOBALS | ALONE & MEMORY_MASK | GUEST_PAGES as u64) as u32;
     let memory = (0..pages * 16).filter_map(|n| {
         let page = bytes_of(run, memory_of(ALONE), n as u64 * PAGE as u64, PAGE);
@@ -208,7 +209,7 @@ fn left(run: &Run, slice: &Slice, input: &[u8]) -> Option<Kept> {
         globals: own(globals, m),
         slices: slice.from.map_or(0, |was| was.slices) + 1,
         fuel,
-        unread: input[input.len() - unread as usize..].to_vec(),
+        unread: input[input.len() - fit(unread)..].to_vec(),
         written: [out, err],
     })
 }

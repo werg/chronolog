@@ -174,7 +174,7 @@ Each has a test that tries it and has to fail, with a proof that holds next to i
 
 ## What is built
 
-- **Stops** (`proofs/system/compiler/src/stops.rs`): where a program can stop, and what its frames hold there.
+- **Stops** (`proofs/system/core/src/stops.rs`): where a program can stop, and what its frames hold there.
 - **State** (`proofs/wasm-native/state`): the tree of memory pages, and a state's hash.
 - **Lines for frames** (`lower/src/slices.rs`): for each stop some that write its frame as the runtime has it, and some that read it. A table of public cells (`Space::Sites`) says which lines belong to which stop. The system goes to them between slices, and they talk to it through a few cells (`Space::Border`).
 - **The system** (`seal/system/src/slices.rs`, built as `slices.wasm`): takes the state before in, runs the slice, hashes the state after it, and says the slice's name.

@@ -1647,7 +1647,7 @@ impl Process {
     /// What it hasn't read of its input. It has that as its first descriptor.
     pub fn unread<'a>(&self, sh: &'a Shared) -> &'a [u8] {
         match self.entry(sh, 0).map(|e| (&e.data, e.offset)) {
-            Some((Content::Held(bytes), at)) => bytes.get(at.max(0) as usize..).unwrap_or(&[]),
+            Some((Content::Held(bytes), at)) => bytes.get(crate::fit(at.max(0) as u64)..).unwrap_or(&[]),
             // Of a job in slices neither is so
             _ => unreachable!("input that isn't held"),
         }
