@@ -8,6 +8,7 @@ import { give } from './entries.fixture.js'
 import { settlementOf, type SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
+import { SessionPresence } from './log-session-presence.js'
 import type * as GroupSize from './group-size.js'
 import { AGED } from './member-draw.js'
 import { groupsOf } from './member-groups.js'
@@ -47,11 +48,13 @@ describe('a log whose voters are enough for two groups', () => {
       for (let i = 1; i < who.length; i++) await reconcilePeerSessions(who[i - 1]!, who[i]!)
       for (let i = who.length - 1; i > 0; i--) await reconcilePeerSessions(who[i - 1]!, who[i]!)
     }
+    const looks = vi.spyOn(SessionPresence.prototype, 'look')
     const run = async (until: number, stepMs: number, who: readonly LogSession[] = sessions) => {
       while (clock.t < until) {
         clock.t = Math.min(until, clock.t + stepMs)
         for (const s of who) await s.publishVotes()
-        await new Promise(r => setTimeout(r, 2))
+        // No vote waits for what a session says of being there: a real clock leaves it a minute, this one goes on at once
+        await Promise.all(looks.mock.results.splice(0).map(({ value }) => value as Promise<void>))
         await gossip(who)
       }
     }

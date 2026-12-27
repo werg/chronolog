@@ -1,10 +1,10 @@
 //! Closes a run that is proved as WebAssembly: this module begins where the program ended, in a memory of its own, and says the run's name (docs/RUN_STATEMENT.md).
 //!
-//! What it finds is what the machine kept of the run: arguments, input, both outputs, exit code, fuel and pages. What the prover adds (salt, limits, environment, place) only goes into the name: the
+//! What it finds is what the machine kept of the run: arguments, input, both outputs, exit code, fuel, pages, and how it ended. What the prover adds (salt, limits, environment, place) only goes into the name: the
 //! program can't have seen it. A run with grants, effects or anything read besides its input has no proof here, so those fields are empty.
 
 use chronolog_run_statement::{End, FIELDS, Field, PROCESS_RULES, fuel, head, key, names, outcome};
-use chronolog_wasm_lower::program::{GUEST_LINES, HEADER, LINE, Space};
+use chronolog_wasm_lower::program::{Ended, GUEST_LINES, HEADER, LINE, Space};
 use runtime::{Message, blake3_of, bytes, commitment, must, number, say};
 
 type Digest = [u8; 32];
@@ -45,7 +45,7 @@ fn args(salt: &Digest) -> Digest {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() {
-    let [instructions, code, stdout, stderr, pages, calls, end] =
+    let [instructions, code, stdout, stderr, pages, calls, ended, end] =
         core::array::from_fn(|i| number(Space::Facts, 8 * i as u32));
     // What the prover adds: the run's salt, a hidden program's salt and its module's hash, and the rest of the question
     let from_prover = |at: u32| -> Digest {
@@ -70,7 +70,25 @@ pub extern "C" fn _start() {
     };
     // Neither comes near to 64 bits in a run that has a proof
     let took = instructions + calls;
-    must(took <= most_fuel);
+    // A run that didn't exit says nothing but how it ended, and all that it took. It had no fuel left if it cost as much as it may, wherever it then came to
+    let exited = ended == 0;
+    let how = if exited {
+        must(took <= most_fuel);
+        End::Exit
+    } else if ended == Ended::Stopped as u64 {
+        must(took > most_fuel);
+        End::FuelExhausted
+    } else if took >= most_fuel {
+        End::FuelExhausted
+    } else if ended == Ended::TooDeep as u64 {
+        End::StackExhausted
+    } else {
+        must(ended == Ended::Trapped as u64);
+        End::Trapped
+    };
+    let took = took.min(most_fuel);
+    let [instructions, code, stdout, stderr] =
+        [instructions, code, stdout, stderr].map(|n| if exited { n } else { 0 });
     // The machine's memory ends where the module says. If it stayed within the limit, then the limit refused nothing
     must(pages * 65536 <= most_memory);
     let from = |field, space, at, n| leaf(&salt, field, n, |to| to.take(64, space, at, n));
@@ -87,7 +105,7 @@ pub extern "C" fn _start() {
         Field::Environment => from(field, Space::Request, 136, environment),
         Field::Limits => from(field, Space::Request, 104, 16),
         Field::Place => from(field, Space::Request, 136 + environment, place),
-        Field::Outcome => own(field, &outcome(End::Exit, code as u32 as i32, 0)),
+        Field::Outcome => own(field, &outcome(how, code as u32 as i32, 0)),
         Field::Stdout => from(field, Space::Stdout, 0, short(stdout)),
         Field::Stderr => from(field, Space::Stderr, 0, short(stderr)),
         Field::Fuel => own(field, &fuel(took, instructions)),

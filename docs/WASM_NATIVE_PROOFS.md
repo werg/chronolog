@@ -17,7 +17,9 @@ With both, a name is about a real module, though nobody but the prover knows whi
 
 `lower::lower` alone gives a proof of less, for tests and measurements: there are arguments and an input with which the program shows this output, exit code and fuel. Nothing ties them down, and the list of arguments may be one that no caller can give.
 
-What has no proof yet is refused, and never proved differently: runs that trap or run out of fuel, floating point, vectors, `memory.init`, and every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them, more output than is kept.
+A run may also trap, run out of fuel, or have too many calls in each other. Its name then says which of these it was and all that it had cost (its limit, if the fuel ran out in an instruction or a call), and has no output, as by the reference. How much of the fuel was for instructions only an exit says.
+
+What has no proof yet is refused, and never proved differently: floating point, vectors, instructions that change a table, and every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them or outside of the memory, more output than is kept, a call of the system from the deepest frame that the rules allow, and calls that get too deep through a table which also has calls of the system.
 
 Still missing before it can stand where the others do:
 
@@ -45,12 +47,16 @@ Still missing before it can stand where the others do:
   follows from the program and from what is shown is computed outside of that proof, so it doesn't grow with the program.
 - **Fuel** is a line's cost times how often it was read, added up over the program and not over the steps.
 - **Depth** is where a frame lies: one that is too deep lies outside of the space of slots.
+- **Ends without an exit.** Most traps are branches like any other: the program compares what the trap depends on, and goes to a line that writes down how it ended. Two kinds have rows of their own, so that they cost nothing where they don't happen. An access beyond the memory has no cells and so no row of the usual kind; its own row shows that the last byte lies beyond the pages that there are. A call that is too deep has no frame; its row shows that. Both are only for lines that the lowering has marked, so that nobody can use them for our own copying loops or for calls of the system.
+- **No fuel left.** A run can be stopped anywhere, and the closing module then takes it only if it had cost more than its limit by that point. Fuel only grows, so the rules had ended it there or before, and where exactly shows in nothing that the name says. As by the reference, a trap with no fuel left is an end of the fuel.
+- **`memory.init`.** The bytes of such a segment lie behind the program's tables, and a global says how many it still has: none after `data.drop`.
 
 ## Checks
 
 `cargo test --release` in `proofs/wasm-native`. Format with `cargo fmt -p chronolog-wasm-native -p chronolog-wasm-lower`: `--all` rewrites `proofs/wasi` and `rust/core` too. A proof takes 1 to 3 GB of memory, so the tests run one after the other:
 
-- `tests/reference.rs`: every integer instruction with awkward operands, memory at every offset and size, growth, tables, branches and calls, and two of the sealed programs give the same output, exit code and fuel as the reference interpreter, and have a proof that holds. What traps there has none here.
+- `tests/reference.rs`: every integer instruction with awkward operands, memory at every offset and size, growth, tables, branches and calls, and two of the sealed programs give the same output, exit code and fuel as the reference interpreter, and have a proof that holds.
+- `tests/ends.rs`: traps of every kind, at the last byte that is there and at the next one, calls at the greatest depth and one deeper, and four programs with every amount of fuel from none to more than enough have the reference's names. Proofs of a trap, of the end of the fuel and of too many calls hold, also of a hidden program, and look like that of an exit. Rows of an end that didn't come don't pass, nor does fuel of instructions that is said to be of calls, or the other way round.
 - `tests/stated.rs`: a run has the name that the other provers give it, also with refused input, with just enough fuel and in too little memory. A proof holds for its name and for no other. A list of arguments that nobody can give has no proof. Hidden programs: the translation gives the commitment that native code gives, and a line, a cell or an end that the file doesn't have breaks the proof.
 - `src/sizes.rs`: every class commits to just as much as it says, and has room for the rows. In `tests/stated.rs`, proofs of two runs that did different things have the same sizes and lengths.
 - `src/wide.rs`: what was committed opens. Another array, other leaves, another point, other weights or another value don't.
@@ -74,6 +80,8 @@ On a laptop (i7-1360P, 6 to 8 threads) that was busy with other work, 2026-12-27
 These are from before a hidden program's file was hashed with BLAKE3. That took the rows of a hidden `private-balance` from 4.05 to 2.88 million words, and its proof from 0.92 to 0.79 s (the medians of 5 runs of each, in turns). For `private-notes` the difference was within the noise.
 
 They are also from before sizes were hidden. That makes the proof of `private-balance` take about 1.3 times as long, and that of `private-notes` about 1.9 times, because it needs the next class. Of 9 programs that we measured, 7 need no larger array than before. Loops that do one thing only need up to four times as large a one.
+
+The three tables for ends without an exit are in every proof, so that nobody sees whether they were used. They add 9 KB. In 5 runs each the median for `private-balance` went from 0.93 to 0.98 s, and for `private-notes` the difference was within the noise (3.9 and 3.8 s).
 
 A translation is proved once for a program. With upstream's commitment and 3 cores of the ARM server, that of `private-balance` took 500 s (11 shards, 13.3 MB together, 12.7 GB of memory) and that of `private-notes` 628 s (14 shards, 16.9 MB, 13.1 GB). They are checked in 0.7 and 1.0 s. With our commitment and hidden sizes the laptop takes 54 s for the first (14 shards, 18.2 MB, 4.2 GB) and 60 s for the second (20 shards, 26.1 MB, 4.8 GB), and checks each in about 0.5 s.
 

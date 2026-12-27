@@ -181,12 +181,14 @@ fn names_agree_at_the_limits() {
         ..Default::default()
     };
     assert_eq!(mine(&none).unwrap(), by_reference(&module, &none).0);
-    // As much fuel as it needs, and one less
+    // As much fuel as it needs, and one less: then the name says so
     let mut tight = of.clone();
     tight.max_fuel = fuel;
     assert_eq!(mine(&tight).unwrap(), by_reference(&module, &tight).0);
     tight.max_fuel -= 1;
-    assert!(mine(&tight).is_err());
+    let (short, all) = by_reference(&module, &tight);
+    assert_eq!(all, fuel - 1);
+    assert_eq!(mine(&tight).unwrap(), short);
     // Less memory than it takes
     let mut small = of.clone();
     small.max_memory = 65536;

@@ -21,6 +21,7 @@ if (!toolchain) throw new Error('Expected an exact Rust release in rust-toolchai
 const programs = [
   { name: 'nanoda-lean4', crate: 'specs/lean/wasi-checker', driver: 'packages/verify/src/lean.ts', constant: 'NANODA_WASM_SHA256' },
   { name: 'lean-program', crate: 'specs/lean/program', driver: 'packages/verify/src/lean-program.ts', constant: 'LEAN_PROGRAM_WASM_SHA256' },
+  { name: 'lean-second', crate: 'specs/lean/second', driver: 'packages/verify/src/lean-program.ts', constant: 'LEAN_SECOND_WASM_SHA256' },
 ] as const
 const cargoHome = join(homedir(), '.cargo')
 const cargo = join(cargoHome, 'bin', process.platform === 'win32' ? 'cargo.exe' : 'cargo')

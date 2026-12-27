@@ -13,7 +13,8 @@
 //! is computed by a native version, the components of a library, what the kernel itself takes a short way for). It pins all
 //! else of the reference that isn't of the author's own module too, so that a release needn't prove that again. A name of
 //! `<fixed>` that isn't in the reference may not be in a release either, and one that ends in a dot, such as `Ui.`, stands for
-//! all that are called so. `spec` checks the whole reference first.
+//! all that are called so. `spec` checks the whole reference first. The theorem has its name in the author's own module, as
+//! `Board.keeps` for `Board.app`: elsewhere it would be pinned itself.
 //!
 //! **A release** passes if each declaration of a pinned name is the pinned one, everything else is accepted by the kernel on
 //! the three axioms of Lean's library, and the theorem is there with just that statement. What is pinned has been checked
@@ -206,7 +207,13 @@ fn spec(input: impl std::io::Read, theorem: &str, program: &[String], fixed: &[S
     }
     let (statement, digests) = ef.with_ctx(|ctx| pinned(ctx, &ef, claim, about, roots))?;
     pins.extend(digests);
+    own_theorem(theorem, &pins)?;
     Ok(Spec { format: FORMAT.into(), theorem: theorem.into(), statement, program: program.to_vec(), closed, pins })
+}
+
+/// What is pinned isn't proved again. So the theorem itself may not be, and it has to have its name in the module of the program.
+fn own_theorem(theorem: &str, pins: &BTreeMap<String, Option<String>>) -> Res<()> {
+    if pins.contains_key(theorem) { Err(format!("theorem_of_another_module:{theorem}")) } else { Ok(()) }
 }
 
 /// The digest of the statement, and those of all that it and `roots` rest on, but for the program itself.
@@ -264,6 +271,7 @@ fn check(input: impl std::io::Read, spec: &Spec) -> Res<Vec<u8>> {
     if spec.format != FORMAT {
         return Err("another_format_of_spec".into());
     }
+    own_theorem(&spec.theorem, &spec.pins)?;
     let ef = read(input)?;
     let free = ef.with_ctx(|ctx| free(ctx, &ef, spec))?;
     let roots = places(&ef, &spec.program)?;
