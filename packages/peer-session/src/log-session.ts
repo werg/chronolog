@@ -5609,8 +5609,16 @@ export class LogSession {
     return applied.ok ? null : { ok: false, code: applied.code, reason: applied.reason }
   }
 
+  /** The changes on their way to the service, whoever sends them. A service that is slow to answer is asked once. */
+  readonly #underway = new Map<string, Promise<SubmitEntryResult>>()
+
   /** Give the service a change made here: the content it names, then the entry with its lockboxes. What the log has past this device's comes back with the answer. */
-  async #handInChange(row: KeptEntry): Promise<SubmitEntryResult> {
+  #handInChange(row: KeptEntry): Promise<SubmitEntryResult> {
+    const work = this.#giveChange(row).finally(() => { this.#underway.delete(row.id) })
+    this.#underway.set(row.id, work)
+    return work
+  }
+  async #giveChange(row: KeptEntry): Promise<SubmitEntryResult> {
     const content = contentOf(row), given: GivenEntry = { entry: row.entry!, keys: signerKeys([row.entry!], this.keyOf) }
     if (content.length > 0) await this.#contentAhead(content)
     // A request stays within LOG_BATCH_BYTES: the entry takes the lockboxes that fit, the rest follow it
@@ -5656,6 +5664,9 @@ export class LogSession {
     }
     for (const row of this.#changesToSend()) {
       if (this.renewChanges !== null && this.#isLate(row)) continue
+      // Who made it hears the answer. Without one it is sent again here
+      const underway = this.#underway.get(row.id)
+      if (underway !== undefined && await underway.then(() => true, () => false)) continue
       let answer: SubmitEntryResult
       try { answer = await this.#handInChange(row) } catch (err) {
         if (!namesNothing(err)) throw err
