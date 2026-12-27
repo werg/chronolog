@@ -24,14 +24,19 @@ concurrency:
 jobs:
   modules:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install the pinned Rust toolchain
+      - name: Install the pinned Rust toolchains
+        # The modules are built with the repository's, the prover has one of its own
         run: |
-          channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --target wasm32-unknown-unknown --no-self-update
+          for pin in rust-toolchain.toml proofs/wasm-native/rust-toolchain.toml; do
+            channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$pin")
+            rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
+          done
       - name: Build the trusted modules and compare them with those in the repository
         run: proofs/wasm-native/seal/build.sh --check
+      - name: No number is cut off where sizes have 32 bits
+        run: node tools/check-proof-casts.ts

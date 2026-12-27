@@ -28,7 +28,7 @@ import { DESCRIPTOR_CONTENT, WASI_PROC_V3_DESCRIPTOR_FORMAT } from './named-cont
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import type { FetchMissing } from './derivation-job.js'
 import {
-  committedPathOf, listingDigest, vfsRegionDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
+  committedPathOf, listingDigest, vfsRegionDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, listedDeletes, outermostDeletes, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault,
   inPackages, missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, SYSTEM_DIRS, timeCommands, treeTimed, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -1971,27 +1971,6 @@ export function fitsWasiProcV3Output(output: JsonValue): boolean {
   }
 }
 
-/**
- * Whether a run's output is what this runtime records for it: within the output limits, and every
- * file write inline under `WASI_PROC_V3_INLINE_WRITE_BYTES` and `DRIVE_INLINE_WRITE_FILES` (a `posix/v1` proof records writes
- * inline, so only such a proven output equals the executed one).
- */
-export function isInlineWasiProcV3Output(output: JsonValue): boolean {
-  if (!fitsWasiProcV3Output(output)) return false
-  if (isRecord(output) && (output.stdoutRef !== undefined || output.stderrRef !== undefined)) return false
-  if (!isRecord(output) || !Array.isArray(output.commands)) return true
-  let inline = 0, files = 0
-  for (const c of output.commands) {
-    if (!isRecord(c) || !isRecord(c.arguments)) continue
-    if (c.command === 'writeTree' || c.command === 'delete' && c.arguments.paths !== undefined || c.command === 'utimes' && c.arguments.list !== undefined) return false
-    if (c.command !== 'writeFile') continue
-    if (typeof c.arguments.base64 !== 'string') return false
-    inline += base64ToBytes(c.arguments.base64).byteLength
-    if (inline > WASI_PROC_V3_INLINE_WRITE_BYTES || ++files > DRIVE_INLINE_WRITE_FILES) return false
-  }
-  return true
-}
-
 // --- Read-set validation for trusting replicas (zero Wasm execution!) ----------------------------
 
 export type ProcTopicQueryFn = (topic: string, query: JsonValue) => Promise<{ readonly value?: JsonValue; readonly error?: string }>
@@ -2249,6 +2228,8 @@ export interface WasiProcV3Observer {
   readonly proofChecked?: (proof: { readonly profile: WasiProcessProofProfile; readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
   /** The store that the run's files are read from, those of its packages and of the drive, in place of the run's own. */
   readonly filesFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
+  /** The same for the content that it asks for by hash (`cas_get`). */
+  readonly contentFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
   /** Remaining fuel of the run right before conclusion (used by process-proof capture). */
   readonly fuelRemaining?: (remaining: number) => void
 }
@@ -2414,6 +2395,11 @@ interface SharedProcState {
   charge: (bytes: number) => void
   /** The distinct log queries the run asked, and the work they repeat. */
   readonly queries: RepeatedQueries
+  /**
+   * The content the run has heard of, which it may read and link: what its arguments, its environment and its packages name, then what answers of the log and
+   * the content it reads name, and what it makes. Nothing else that a device knows, such as the drive's root: whether a run gets something then rests on
+   * what a statement of the run says.
+   */
   readonly admittedCas: Set<string>
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition
@@ -2483,6 +2469,11 @@ interface ProcessLaunch {
   readonly args: readonly string[]
   readonly env: Readonly<Record<string, string>>
   readonly cwd: string
+}
+
+/** A program that is given no `PWD` has its folder there, and hands it on like one that it was given: a proof's statement can't tell the two apart. */
+function startingIn(cwd: string, env: ProcessLaunch['env']): Pick<ProcessLaunch, 'cwd' | 'env'> {
+  return { cwd, env: { PWD: cwd, ...env } }
 }
 
 /** What a process has besides its memory. A fork starts with a copy. */
@@ -2641,7 +2632,7 @@ function buildProcessHost(
     }) as ChronologDeviceAnswer
   }
 
-  const envList = Object.entries({ PWD: invocation.cwd, ...invocation.env })
+  const envList = Object.entries(invocation.env)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${k}=${v}`)
   const argBytes = invocation.args.map(a => utf8(a))
@@ -3347,11 +3338,10 @@ function buildProcessHost(
       }
       const text = readStr(reqPtr, reqLen), req = guestObject(text), maxFuel = guestFuelLimit(req, text)
       chargeHost(reqLen >>> 0)
+      const program = typeof req.program === 'string' ? tryParseCasRef(req.program) ?? req.program : ''
       const targetRef = typeof req.package === 'string'
         ? Object.hasOwn(shared.packages, req.package) ? shared.packages[req.package] : undefined
-        : typeof req.program === 'string' && shared.admittedCas.has(tryParseCasRef(req.program) ?? req.program)
-          ? req.program
-          : undefined
+        : shared.admittedCas.has(program) ? casRef(program) : undefined
       if (targetRef === undefined) {
         return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:unknown_package' })), outPtr, outCap)
       }
@@ -3373,7 +3363,7 @@ function buildProcessHost(
       shared.stacked.push(frameUnits)
       try {
         ended = finishNow(runJob(shared, childExec, {
-          args: childArgs, env: { ...childExec.defaults, ...baseEnv }, cwd: typeof req.cwd === 'string' ? guestString(req.cwd) : invocation.cwd, stdin: childStdin,
+          args: childArgs, ...startingIn(typeof req.cwd === 'string' ? guestString(req.cwd) : invocation.cwd, { ...childExec.defaults, ...baseEnv }), stdin: childStdin,
         }, level + 1, budget, leastFuel(childExec.maxFuel, maxFuel)))
       } finally {
         shared.stacked.pop()
@@ -3604,7 +3594,7 @@ function* runJob(
           if (typeof started === 'number') return started
           if (started.mod.stoppable === undefined && stackFull(shared)) return ERRNO_AGAIN
           host.started()
-          const launch = { args, env: { ...started.defaults, ...(options.env ?? given.env) }, cwd: options.cwd ?? given.cwd }
+          const launch = { args, ...startingIn(options.cwd ?? given.cwd, { ...started.defaults, ...(options.env ?? given.env) }) }
           const its = within(budget, leastFuel(started.maxFuel, options.maxFuel))
           if (replaces) {
             turn.replacement = { program: started, launch, budget: its, table: child }
@@ -4498,9 +4488,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (queryTopic === undefined) throw new Error('PROC_TOPIC_QUERY_UNAVAILABLE:$content')
           return queryTopic('$content', query)
         })
-        const admittedCas = new Set<string>([
-          ...contentResourceHashes([inputs, context, descriptor]),
-        ])
+        const admittedCas = new Set<string>()
         const time = new RunTime(() => fuel.used)
         const vfs = new DemandVfs({
           cas: options.observer?.filesFrom?.(cas) ?? cas,
@@ -4534,7 +4522,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           charge: () => {},
           queries: repeated,
           admittedCas,
-          cas,
+          cas: options.observer?.contentFrom?.(cas) ?? cas,
           partition,
           descriptor,
           packages: effectivePackages,
@@ -4601,11 +4589,13 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0], 'root')
-          shared.superuser = { ...exec.defaults, ...env }.UID === '0'
+          const variables = startingIn(cwd, { ...exec.defaults, ...env }).env
+          shared.superuser = variables.UID === '0'
+          for (const hash of contentResourceHashes([args, Object.values(variables), Object.values(effectivePackages)])) admittedCas.add(hash)
           let res: JobEnd
           try {
             // The root program and those the top of the job starts are compiled before they run, not by stopping the run
-            const job = runJob(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, RUN_BUDGET, exec.maxFuel)
+            const job = runJob(shared, exec, { args, cwd, env: variables, stdin }, 0, RUN_BUDGET, exec.maxFuel)
             let step = job.next()
             for (; step.done !== true; step = job.next()) await (step.value instanceof Promise ? step.value : compileV3Async(step.value))
             res = step.value

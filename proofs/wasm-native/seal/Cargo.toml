@@ -6,6 +6,8 @@ members = ["runtime", "seal", "system", "translate"]
 sha2 = { path = "sha2" }
 
 [profile.release]
+# Sizes have 32 bits in WebAssembly. A sum that doesn't fit ends the program, and nothing is proved or accepted by a wrong one. It costs 3 to 5 % of the steps.
+overflow-checks = true
 opt-level = 3
 lto = true
 codegen-units = 1

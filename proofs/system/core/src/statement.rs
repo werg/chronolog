@@ -14,7 +14,7 @@
 
 use crate::cas::{blob_dag_hash, cas_ref};
 use crate::host::{Executable, Limits, UserAnswer};
-use crate::json::Json;
+use crate::json::{self, Json};
 use crate::content::CasNode;
 use crate::vfs::{DriveWitness, VfsEntry};
 use alloc::collections::BTreeMap;
@@ -105,6 +105,25 @@ impl Invocation {
         self.program_limits.max_memory_bytes.unwrap_or(self.max_memory_bytes).min(self.max_memory_bytes)
     }
 
+    /// No list names anything twice. A statement and a run could each take another of two values.
+    pub fn names_once(&self) -> bool {
+        fn once<T: Ord>(names: impl Iterator<Item = T>) -> bool {
+            let mut seen = alloc::collections::BTreeSet::new();
+            names.into_iter().all(|name| seen.insert(name))
+        }
+        fn keys<T>(pairs: &[(String, T)]) -> bool {
+            once(pairs.iter().map(|(name, _)| name))
+        }
+        keys(&self.env)
+            && keys(&self.packages)
+            && keys(&self.answers)
+            && keys(&self.users)
+            && once(self.writes.iter())
+            && once(self.executables.iter().map(|e| (&e.package, &e.bin)))
+            && self.executables.iter().all(|e| keys(&e.env))
+            && self.drive.dirs.values().all(|names| once(names.iter()))
+    }
+
     fn sorted_writes(&self) -> Vec<String> {
         let mut writes = self.writes.clone();
         writes.sort_by(|a, b| crate::json::js_cmp(a, b));
@@ -137,30 +156,43 @@ impl Invocation {
 
     /// `grants`: what the run may do besides running. `root`: the blob DAG root of what stands for a program.
     fn grants(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Vec<u8> {
+        enum Grant<'a> {
+            /// A run of the shell has hundreds of them
+            Packages(&'a [(String, String)]),
+            Other(Json),
+        }
         let mut entries = Vec::new();
         if !self.packages.is_empty() {
-            entries.push(("packages", Json::Object(self.packages.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())));
+            entries.push(("packages", Grant::Packages(&self.packages)));
             match self.executables_json(root) {
                 Json::Array(l) if l.is_empty() => {}
-                executables => entries.push(("executables", executables)),
+                executables => entries.push(("executables", Grant::Other(executables))),
             }
         }
         if self.package_inodes {
-            entries.push(("packageInodes", Json::Bool(true)));
+            entries.push(("packageInodes", Grant::Other(Json::Bool(true))));
         }
         if let Some(p) = &self.processes {
-            entries.push(("processes", Json::Str(p.clone())));
+            entries.push(("processes", Grant::Other(Json::Str(p.clone()))));
         }
         if let Some(l) = limits_json(&self.program_limits) {
-            entries.push(("programLimits", l));
+            entries.push(("programLimits", Grant::Other(l)));
         }
         if self.queries_log {
-            entries.push(("queriesLog", Json::Bool(true)));
+            entries.push(("queriesLog", Grant::Other(Json::Bool(true))));
         }
         if !self.writes.is_empty() {
-            entries.push(("writes", str_list(&self.sorted_writes())));
+            entries.push(("writes", Grant::Other(str_list(&self.sorted_writes()))));
         }
-        if entries.is_empty() { Vec::new() } else { obj(entries).canonical_string().into_bytes() }
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut out = String::new();
+        crate::json::object(&mut out, entries.into_iter(), |k| k, |grant, out| match grant {
+            Grant::Packages(all) => crate::json::object(out, all.iter().map(|(k, v)| (k, v)), |k| k, |v, out| crate::json::string(out, v)),
+            Grant::Other(value) => value.canonical(out),
+        });
+        out.into_bytes()
     }
 
     /// Wire encoding of the private guest input: `CWPI6`, then length-prefixed fields.
@@ -307,11 +339,15 @@ impl Invocation {
             } else {
                 None
             };
-            inv.drive.entries.insert(path, entry);
+            if inv.drive.entries.insert(path, entry).is_some() {
+                return None;
+            }
         }
         for _ in 0..r.u32()? {
             let dir = r.string()?;
-            inv.drive.dirs.insert(dir, r.strs()?);
+            if inv.drive.dirs.insert(dir, r.strs()?).is_some() {
+                return None;
+            }
         }
         for _ in 0..r.u32()? {
             // What the prover says: a node is hashed once the run looks at it
@@ -347,7 +383,7 @@ impl Invocation {
         if inv.salt != [0; 32] && inv.by == [0; 32] {
             return None;
         }
-        if inv.max_fuel == 0 || inv.max_fuel > (1 << 53) - 1 {
+        if inv.max_fuel == 0 || inv.max_fuel > (1 << 53) - 1 || !inv.names_once() {
             return None;
         }
         Some((inv, module, &bytes[r.p..]))
@@ -485,13 +521,34 @@ pub struct ModuleIdentity {
     pub module: [u8; 32],
 }
 
+/// What a run wrote to stdout or stderr.
+#[derive(Debug, Default)]
+pub struct Stream {
+    pub bytes: Vec<u8>,
+    /// Their blob's root, by which the output names them: they are no text, or it was too large with them.
+    pub root: Option<[u8; 32]>,
+}
+impl Stream {
+    pub fn by_reference(&mut self) {
+        self.root = Some(blob_dag_hash(&self.bytes));
+    }
+    pub fn text(&self) -> Option<&str> {
+        json::decode_utf8(&self.bytes)
+    }
+    /// `[name]` and, by reference, `[name]Ref`.
+    fn put(&self, fields: &mut Vec<(&str, Json)>, name: &'static str, root: &'static str) {
+        fields.push((name, Json::Str(String::from(self.text().filter(|_| self.root.is_none()).unwrap_or("")))));
+        fields.extend(self.root.as_ref().map(|hash| (root, Json::Str(cas_ref(hash)))));
+    }
+}
+
 /// Everything the run produced, in runtime terms.
 #[derive(Debug)]
 pub struct RunResult {
     pub outcome: Outcome,
     pub signal: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
+    pub stdout: Stream,
+    pub stderr: Stream,
     pub cwd: Option<String>,
     pub commands: Vec<Json>,
     pub writes: Vec<(String, Vec<Json>)>,
@@ -516,7 +573,8 @@ fn writes_json(writes: &[(String, Vec<Json>)]) -> Json {
 /// Whether the runtime records this output inline (`fitsWasiProcV3Output`): one past that is recorded in part by reference, or refused.
 pub fn fits(r: &RunResult) -> bool {
     // A character takes at most six bytes in JSON, and the rest of an output without effects far less than 1,024: so most need not be written out for this
-    let text = r.stdout.len() + r.stderr.len() + r.cwd.as_ref().map_or(0, String::len);
+    let len = |s: &Stream| if s.root.is_some() { 0 } else { s.bytes.len() };
+    let text = len(&r.stdout) + len(&r.stderr) + r.cwd.as_ref().map_or(0, String::len);
     if r.commands.is_empty() && r.writes.is_empty() && text <= (65_536 - 1024) / 6 {
         return true;
     }
@@ -538,8 +596,8 @@ fn output_value(r: &RunResult) -> Json {
             if let Some(sig) = r.signal {
                 fields.push(("signal", Json::Int(i64::from(sig))));
             }
-            fields.push(("stdout", Json::Str(r.stdout.clone())));
-            fields.push(("stderr", Json::Str(r.stderr.clone())));
+            r.stdout.put(&mut fields, "stdout", "stdoutRef");
+            r.stderr.put(&mut fields, "stderr", "stderrRef");
             if let Some(cwd) = &r.cwd {
                 fields.push(("cwd", Json::Str(cwd.clone())));
             }
@@ -563,6 +621,11 @@ fn effects(r: &RunResult) -> Vec<u8> {
     }
     if let Some(cwd) = &r.cwd {
         entries.push(("cwd", Json::Str(cwd.clone())));
+    }
+    // The streams that the output names by reference. Their own fields hold the bytes
+    let by_reference: Vec<Json> = [("stdout", &r.stdout), ("stderr", &r.stderr)].iter().filter(|(_, s)| s.root.is_some()).map(|(name, _)| Json::Str(String::from(*name))).collect();
+    if !by_reference.is_empty() {
+        entries.push(("byReference", Json::Array(by_reference)));
     }
     if entries.is_empty() { Vec::new() } else { obj(entries).canonical_string().into_bytes() }
 }
@@ -670,7 +733,7 @@ pub fn state(header: &Header, id: &ModuleIdentity, r: &RunResult, given: &[([u8;
     let outcome = run::outcome(end, if let Outcome::Exit(code) = r.outcome { code } else { 0 }, signal);
     let fuel = run::fuel(r.fuel_used, if exited { r.wasm_ops } else { 0 });
     let given: Vec<u8> = given.iter().flat_map(|(image, journal)| image.iter().chain(journal)).copied().collect();
-    let (stdout, stderr, effects) = if exited { (r.stdout.as_bytes(), r.stderr.as_bytes(), effects(r)) } else { (&b""[..], &b""[..], Vec::new()) };
+    let (stdout, stderr, effects) = if exited { (&r.stdout.bytes[..], &r.stderr.bytes[..], effects(r)) } else { (&b""[..], &b""[..], Vec::new()) };
     let reads = reads(r);
     let mut leaves = [[0; 32]; 16];
     leaves[..8].copy_from_slice(&header.question);

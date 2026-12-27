@@ -28,7 +28,7 @@ pub fn run(name: &str, paths: &[&str], change: impl FnOnce(&mut Invocation)) -> 
     change(&mut inv);
     // Through the bytes that a guest gets
     let (inv, module) = Invocation::decode(&inv.encode(&module)).unwrap();
-    reference::run(inv, &module).map(|f| (f.result.stdout.clone(), f.journal))
+    reference::run(inv, &module).map(|f| (String::from_utf8_lossy(&f.result.stdout.bytes).into_owned(), f.journal))
 }
 pub fn refused(name: &str, paths: &[&str], change: impl FnOnce(&mut Invocation), why: &str) {
     let said = run(name, paths, change).expect_err("a refusal");

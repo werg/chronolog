@@ -98,7 +98,7 @@ impl<'a> Value<'a> {
     fn next(&self) -> Value<'a> {
         let (major, n, mut at) = self.head();
         match major {
-            3 => at += n as usize,
+            3 => at += crate::fit(n),
             4 | 5 => {
                 for _ in 0..n * (u64::from(major) - 3) {
                     at = Value { of: self.of, at }.next().at;
@@ -117,7 +117,7 @@ impl<'a> Value<'a> {
     }
     pub fn text(&self) -> Option<&'a str> {
         let (major, n, at) = self.head();
-        (major == 3).then(|| core::str::from_utf8(&self.of[at..at + n as usize]).expect("a checked document"))
+        (major == 3).then(|| core::str::from_utf8(&self.of[at..at + crate::fit(n)]).expect("a checked document"))
     }
     pub fn array(&self) -> Option<impl Iterator<Item = Value<'a>>> {
         let (major, n, at) = self.head();
@@ -154,7 +154,7 @@ pub struct Map<'a> {
 
 impl<'a> Map<'a> {
     pub fn len(&self) -> usize {
-        self.n as usize
+        crate::fit(self.n)
     }
     pub fn is_empty(&self) -> bool {
         self.n == 0
