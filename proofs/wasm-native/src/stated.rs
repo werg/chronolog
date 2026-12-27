@@ -207,8 +207,16 @@ fn prove_run(
     most_words: usize,
     mut rng: impl CryptoRng,
 ) -> Result<Shards, Error> {
-    let shards = run.shards(most_words, &mut rng);
-    let system = system(program, &shards.sizes, shards.count())?;
+    // What is committed besides the tables is only known with their sizes
+    let mut room = most_words;
+    let (shards, system) = loop {
+        let shards = run.shards(room, &mut rng);
+        let system = system(program, &shards.sizes, shards.count())?;
+        if system.committed_words() <= most_words || shards.words() > room {
+            break (shards, system);
+        }
+        room = shards.words() - 1;
+    };
     let proofs = system.prove(
         &[],
         &program.boundary(&run.shown),
@@ -221,7 +229,7 @@ fn prove_run(
     })
 }
 
-/// `most_words`: how much of a run goes into one shard. A shard takes about 200 bytes of memory for each of these words.
+/// `most_words`: how much is committed to for each shard, a power of two. A shard takes about 100 bytes of memory for each of these words.
 pub fn prove(
     program: &Program,
     secret: Option<&Secret>,
