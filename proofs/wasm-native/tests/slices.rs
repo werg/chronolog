@@ -204,7 +204,7 @@ fn slices_of_any_size_come_to_the_same_end() {
             job.now,
             Err(slice_outcome(SliceEnd::Ended(End::Exit), 0, 0))
         );
-        assert_eq!(String::from_utf8(job.stdout).unwrap(), whole.stdout);
+        assert_eq!(job.stdout, whole.stdout.bytes);
         assert_eq!((job.fuel, job.slices), (whole.fuel_used, n as u64));
         let instructions: u64 = slices.came.iter().map(|(_, c)| c.instructions).sum();
         assert_eq!(instructions, whole.wasm_ops);
@@ -235,7 +235,7 @@ fn a_slice_may_end_inside_of_a_character() {
     let job = slices.follow(&module, b"", &slices.came).unwrap();
     assert_eq!(job.stdout, "é€".as_bytes());
     let whole = exec::run(asked(b""), &module).unwrap().result;
-    assert_eq!((job.fuel, "é€"), (whole.fuel_used, &whole.stdout[..]));
+    assert_eq!((job.fuel, "é€"), (whole.fuel_used, whole.stdout.text().unwrap()));
 }
 
 /// As compiled programs do where they give up: the calls have nowhere to go on, and each has a frame all the same.
@@ -502,7 +502,7 @@ fn a_job_is_proved_slice_by_slice() {
     );
     assert_eq!(
         (job.fuel, job.stdout),
-        (whole.fuel_used, whole.stdout.into_bytes())
+        (whole.fuel_used, whole.stdout.bytes)
     );
 
     let refused = |what: &str, told: &[Told]| assert!(holds(told).is_err(), "{what}");

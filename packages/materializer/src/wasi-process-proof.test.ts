@@ -73,6 +73,15 @@ describe('wasi-proc-v3 process proof statements', () => {
     }, 60_000)
   }
 
+  it('has one run for one name, whether PWD is given or not', async () => {
+    // Its children start in another folder, without an environment and with one
+    const plain = scenario('folder-of-a-child'), [without, given, other] = await Promise.all([undefined, '/mnt', '/tmp'].map(PWD => runScenario(PWD === undefined ? plain : { ...plain, env: { PWD } })))
+    expect(given!.output).toEqual(without!.output)
+    expect(given!.journal).toEqual(without!.journal)
+    expect(other!.output).not.toEqual(without!.output)
+    expect(other!.journal).not.toEqual(without!.journal)
+  }, 60_000)
+
   it('proves no run with an unknown processes profile', async () => {
     const cat = { ...scenario('drive-cat'), args: ['tool', 'cat', '/mnt/f'] }
     const st = await scenarioStore(cat)
@@ -271,6 +280,13 @@ describe('wasi-proc-v3 process proof statements', () => {
       expect([ended(short), short.fuelUsed]).toEqual(['fuel_exhausted', used - 1])
     }
   }, 120_000)
+
+  it('says what the run made and its output names, and not what it only names or only made', async () => {
+    const { output, made } = await runScenario(cases.find(c => c.name === 'content-own-written')!.scenario)
+    const { mine, other } = (output as { writes: { t: [{ arguments: Record<string, string> }] } }).writes.t[0].arguments
+    expect(made).toEqual([mine])
+    expect(other).not.toBe(mine)
+  })
 
   it('commits drive metadata, listings and delete lookups in the read set', async () => {
     const base = scenario('drive-ls-stat')

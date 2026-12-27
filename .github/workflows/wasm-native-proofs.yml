@@ -24,7 +24,7 @@ concurrency:
 jobs:
   modules:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -32,6 +32,8 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: |
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --target wasm32-unknown-unknown --no-self-update
+          rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
       - name: Build the trusted modules and compare them with those in the repository
         run: proofs/wasm-native/seal/build.sh --check
+      - name: No number is cut off where sizes have 32 bits
+        run: node tools/check-proof-casts.ts

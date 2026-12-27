@@ -14,11 +14,11 @@ use chronolog_wasm_compiler::{
     },
 };
 
+pub use chronolog_wasm_compiler::stops;
 mod float;
 pub mod program;
 pub mod slices;
 mod slots;
-pub mod stops;
 mod tables;
 mod vector;
 use program::*;
@@ -125,6 +125,8 @@ enum I {
     Blake(V, V, V),
     /// The region that begins at the second cell was the one at the first when it was then: [`Class::Bear`].
     Bear(V, V, V),
+    /// Of what kind, and where the eight words begin that say what another proof shows: [`Class::Claim`].
+    Claim(V, V),
     Fuel(u64),
     /// The same, by what a register has.
     Pay(V),
@@ -149,6 +151,8 @@ enum End {
     Halt,
     /// To this line, with this frame. Only the system goes so.
     Go(V, V),
+    /// To the first block once the program has cost as much as its turn may, with what these lines cost, and else to the second.
+    Due(Block, Block),
     /// The run is over, and this function goes on.
     Settle,
     /// By the rules.
@@ -174,6 +178,7 @@ impl I {
             | I::Float(_, _, _, a, b)
             | I::Show(a, b)
             | I::Sha(a, b)
+            | I::Claim(a, b)
             | I::Store { a, v: b, .. } => {
                 f(a);
                 f(b);
@@ -216,7 +221,7 @@ impl End {
     fn to(&self) -> [Option<Block>; 2] {
         match self {
             End::Jump(a) => [Some(*a), None],
-            End::Br(.., a, b) | End::BrFloat(.., a, b) | End::Site(a, b) => [Some(*a), Some(*b)],
+            End::Br(.., a, b) | End::BrFloat(.., a, b) | End::Due(a, b) | End::Site(a, b) => [Some(*a), Some(*b)],
             _ => [None; 2],
         }
     }
@@ -934,7 +939,12 @@ impl Lower<'_> {
         match *op {
             Op::EnterDepth(_) | Op::ExitDepth(_) => {}
             Op::ChargeFuel(_) | Op::ChargeFuelBulk(_) if self.place.free => {}
-            Op::ChargeFuel(n) => g.i(I::Fuel(n as u64)),
+            Op::ChargeFuel(n) => {
+                g.i(I::Fuel(n as u64));
+                if f.asks.binary_search(&at).is_ok() {
+                    g.ask();
+                }
+            }
             Op::ChargeFuelBulk(n) => g.bulk_fuel(R(n)),
             Op::ConstI32(d, v) => g.mov(d, K(v as u32 as u64)),
             Op::ConstI64(d, v) => g.mov(d, K(v as u64)),
@@ -1669,8 +1679,10 @@ impl Fun {
             place[*r as usize] = i as u32;
         }
         let size = among.len().div_ceil(64);
+        // Came out small in 32 bits, live registers would be taken for dead ones
+        let room = size.checked_mul(n).expect("a function too large");
         let bits = |all: &[Reg], ends: &mut dyn Iterator<Item = usize>| {
-            let mut bits = vec![0u64; size * n];
+            let mut bits = vec![0u64; room];
             let mut from = 0;
             for (b, to) in ends.enumerate() {
                 for r in &all[from..to] {
@@ -1873,7 +1885,6 @@ fn join(
 struct Out {
     /// From how many slots on the values of a function share them.
     room: Reg,
-    first: u32,
     lines: Vec<Inst>,
     missing: Vec<(u32, String)>,
     /// The index of the first function of the program, if its traps have a proof.
@@ -1892,7 +1903,7 @@ const UNPLACED: u32 = 1 << 31;
 
 impl Out {
     fn here(&self) -> u32 {
-        self.first + self.lines.len() as u32
+        self.lines.len() as u32
     }
     fn put(&mut self, class: Class, a: Reg, d: Reg, b: Reg, c: [u64; 3]) {
         let more = [Class::Look, Class::Pay, Class::Settle, Class::Halt].contains(&class);
@@ -2014,6 +2025,14 @@ impl Out {
                         }
                     }
                 }
+                End::Due(stop, on) => {
+                    let mut much = 0;
+                    if self.fuel > LINE_FUEL {
+                        much = std::mem::take(&mut self.fuel) << FUEL_BIT;
+                    }
+                    self.put(Class::Due, 0, 0, 0, [Border::Due.cell(), to(stop) as u64, much]);
+                    self.lines.last_mut().unwrap().next = to(on);
+                }
                 End::Go(line, frame) => {
                     let (line, frame) = (self.reg(line, spare), self.reg(frame, spare + 1));
                     self.put(Class::Go, line, 0, frame, [0; 3]);
@@ -2069,7 +2088,7 @@ impl Out {
         (self.marks).extend(f.marks.iter().map(|(b, m)| (*m, place[*b])));
         for i in &mut self.lines[base..] {
             i.next = find(i.next);
-            if matches!(i.class, Class::BrI | Class::BrR) {
+            if matches!(i.class, Class::BrI | Class::BrR | Class::Due) {
                 i.c[1] = (find(i.c[1] as u32) ^ i.next) as u64;
             }
             if i.class == Class::FSum && i.c[1] != 0 {
@@ -2120,6 +2139,10 @@ impl Out {
 
     /// After the last line. A call goes on there when it comes back.
     fn go_on(&mut self, to: u32) {
+        if self.lines.last().unwrap().class == Class::Settle {
+            // That one goes to the first line of all, and whoever comes back does so to the next one
+            self.put(Class::Li, 0, BRIDGE, 0, [0; 3]);
+        }
         let last = self.lines.last_mut().unwrap();
         if matches!(last.class, Class::Call | Class::CallR) {
             last.c[0] = to as u64
@@ -2352,6 +2375,10 @@ impl Out {
                 );
                 self.put(Class::Bear, a, 0, b, [c as u64, 0, 0]);
             }
+            I::Claim(a, b) => {
+                let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
+                self.put(Class::Claim, a, 0, b, [0; 3]);
+            }
             I::Show(a, b) => {
                 let (a, b) = (self.reg(a, spare), self.reg(b, spare + 1));
                 self.put(Class::Show, a, 0, b, [0; 3]);
@@ -2464,13 +2491,12 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
 pub struct At {
     /// The owner and the memory that have what it begins with.
     pub number: u64,
-    pub line: u32,
     /// So many entries of tables come before its own.
     pub entries: u64,
 }
 impl Default for At {
     fn default() -> Self {
-        Self { number: 1, line: GUEST_LINES, entries: 0 }
+        Self { number: 1, entries: 0 }
     }
 }
 /// The word of a frame of a program, without its place.
@@ -2555,8 +2581,7 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         return Err("a program beside the system that writes to a table".into());
     }
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
-    // Rows of the machine lead to the ends that the first program has, whichever runs
-    let ends = if guest && at.line == GUEST_LINES { 3 } else { 0 };
+    let ends = if guest { 3 } else { 0 };
     let landing = (role == Role::System) as usize;
     let before = 2 + ends + landing;
     let mut l = Lower {
@@ -2662,7 +2687,6 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
 
     let steps: Vec<u64> = all.iter().map(|f| f.step).collect();
     let mut out = Out {
-        first: if guest { at.line } else { 0 },
         traps: guest.then_some(l.funcs),
         room,
         ..Default::default()
@@ -2674,7 +2698,7 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
     for (line, f) in calls {
         out.lines[line].next = entries[f];
     }
-    assert_eq!(entries[0], out.first, "a program begins at its first line");
+    assert_eq!(entries[0], 0, "a program begins at its first line");
     if ends > 0 {
         let lines = Ended::ALL.map(Ended::line);
         assert_eq!(entries[2..5], lines, "rows of the machine lead there");
@@ -2782,12 +2806,8 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         image.extend(l.table_of_sites(start, &out.marks, data_at)?);
     }
     // Every number of a line has one meaning
-    let (lines, most_globals) = match role {
-        Role::Closing | Role::System => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
-        // Lines that rows of the machine lead to belong to a program whose runs are closed
-        Role::Open => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
-        Role::Guest | Role::Run => (NOWHERE as usize - out.missing.len(), GUEST_ROOM as usize),
-    };
+    let lines = NOWHERE as usize - out.missing.len();
+    let most_globals = if guest { GUEST_ROOM } else { GUEST_GLOBALS } as usize;
     if out.here() as usize >= lines || globals.len() + FIRST_GLOBAL as usize > most_globals {
         return Err(format!(
             "a program with too many lines or globals: {} and {}",
@@ -2808,7 +2828,6 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
     };
     Ok(Unit {
         lines: out.lines,
-        first_line: out.first,
         stack,
         globals,
         of_memory,
@@ -2822,6 +2841,19 @@ fn build<'m>(m: &'m CompiledModule, role: Role, room: u32, at: At, slices: Optio
         image,
         missing: out.missing,
     })
+}
+
+impl Fun {
+    /// A place where the program makes way for others if its turn is over: the system decides that, and then the program goes on right here.
+    fn ask(&mut self) {
+        let (stop, on) = (self.block(), self.block());
+        self.end(End::Due(stop, on));
+        self.at = stop;
+        self.set_global(ENDED, K(ASKED));
+        self.i(I::Settle);
+        self.end(End::Jump(on));
+        self.at = on;
+    }
 }
 
 /// The system's first line: a program comes here. It keeps where that goes on, and goes back to where the system went to the program.
@@ -2944,6 +2976,14 @@ fn system_import(name: &str, place: Place) -> Option<Fun> {
                 });
                 f.i(I::Bear(from, to, R(at)));
             }
+            f.mov(0, K(0));
+            f.end(End::Return);
+        }
+        // claim(kind, at, _, _): there is another proof, which shows these 64 bytes. Nobody checks that here
+        "deflate_raw" => {
+            f = Fun::new(4, 4, FRAME, place);
+            let words = f.alu(Alu::Add, true, R(1), K(place.memory));
+            f.i(I::Claim(R(0), words));
             f.mov(0, K(0));
             f.end(End::Return);
         }
@@ -3110,6 +3150,6 @@ pub fn output(shown: &Shown, which: usize) -> Vec<u8> {
     let mut out: Vec<u8> = (0..n.div_ceil(8))
         .flat_map(|i| find(SHOWN_OUTPUT[which] + i).to_le_bytes())
         .collect();
-    out.truncate(n as usize);
+    out.truncate(usize::try_from(n).expect("what is shown fits into memory"));
     out
 }

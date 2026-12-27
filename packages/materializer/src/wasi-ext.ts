@@ -697,7 +697,8 @@ export class WasiExt<F extends FileDescription> {
       vectors.push(memory.subarray(base, base + len))
       total += len
     }
-    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, total), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0, () => undefined)
+    // A longer one than a pipe holds is refused, however long it is
+    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, Math.min(total, PROCESS_PIPE_CAPACITY + 1)), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0, () => undefined)
     return this.stream(ep, fd, vectors, total, out, write, 0)
   }
 

@@ -3196,7 +3196,8 @@ function buildQuantumWasiHost(init: {
             }
           }
           pay(PROCESS_START_FUEL)
-          const launch = { args, env: options.env ?? me.launch.env, cwd: options.cwd ?? me.launch.cwd }
+          // As in a run that ends: `PWD` is handed on like every other variable
+          const launch = { args, env: options.env ?? { PWD: me.launch.cwd, ...me.launch.env }, cwd: options.cwd ?? me.launch.cwd }
           const most = options.maxFuel === undefined ? {} : { maxFuel: options.maxFuel }
           if (replaces) {
             me.starts = { pid: me.pid, program, ...most, replaces: { launch, table: child } }

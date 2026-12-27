@@ -16,13 +16,13 @@ pub const SAVED: u64 = 8;
 /// Words of the border, after those for a call. Where to write a frame or the globals; how long the frame is, how much deeper than its caller's, and the line that it goes back to. And where to read them
 /// from, or to how many pages the memory is to grow.
 pub mod at_border {
-    pub const TO: u32 = 24;
-    pub const SIZE: u32 = 25;
-    pub const STEP: u32 = 26;
-    pub const BACK: u32 = 27;
-    pub const FROM: u32 = 28;
+    pub const TO: u32 = super::super::Border::Arguments as u32 + super::super::MOST_ARGUMENTS as u32;
+    pub const SIZE: u32 = TO + 1;
+    pub const STEP: u32 = TO + 2;
+    pub const BACK: u32 = TO + 3;
+    pub const FROM: u32 = TO + 4;
     /// Only for whoever makes the proof, and the next slice's: where the frames lie and how many bytes they have, the same of the globals, how much of the input is left, how long the outputs are, and the job's fuel so far.
-    pub const LEFT: u32 = 29;
+    pub const LEFT: u32 = TO + 5;
     pub const LEFT_WORDS: usize = 8;
     /// And what it says that the slice came to: the outcome, its fuel and instructions, where the outputs lie and how long they are.
     pub const CAME: u32 = LEFT + LEFT_WORDS as u32;
@@ -240,7 +240,7 @@ impl Lower<'_> {
         };
         part(&mut g, Mark::Begin);
         g.i(I::Put(
-            K(GUEST_LINES as u64 + 1),
+            K(1),
             Far::Frame(self.step(start), RETURN, false),
         ));
         g.end(End::Settle);
@@ -331,8 +331,8 @@ impl Lower<'_> {
         if next >= sites::BACK {
             return Err("more stops than there is room for".into());
         }
-        let back = |line: u32| sites::BACK + (line - GUEST_LINES);
-        add(back(GUEST_LINES + 1), sites::FIRST);
+        let back = |line: u32| sites::BACK + line;
+        add(back(1), sites::FIRST);
         // Those of one site follow each other
         let mut returns = BTreeMap::new();
         let saves: BTreeMap<(u32, Option<u32>), u32> = (marks.iter())

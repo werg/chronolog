@@ -3,8 +3,12 @@
 //! The numbers of functions and sites and the values that live at each are part of a saved state, so a proof of a slice has to have the same ones as `wasm-pausing.ts` and `wasm-body-walk.ts` in
 //! `packages/materializer`. Both are compared on random programs and on real ones (`tests/stops.rs`, `bench/pausing/frames.ts`).
 
-use std::collections::BTreeMap;
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use alloc::vec;
 
+use crate::meter::{dl_function_arity, LinkingMode};
 use wasmparser::{
     CompositeInnerType, ExternalKind, FuncType, FuncValidatorAllocations, FunctionBody, Operator,
     Parser, Payload, TypeRef, ValType, Validator, WasmFeatures,
@@ -37,6 +41,26 @@ const WAITS: [(&str, &str, Wait); 16] = [
     ("wasi_ext", "proc_exec", Wait::Stops),
     ("wasi_ext", "futex_wait", Wait::Stops),
 ];
+
+/// Where a program of a one-shot run may wait as well (`FORKS`): the child that it starts is there when the call returns, and it loads libraries and starts threads outside of a worker.
+fn wait_of(module: &str, name: &str, of: Of) -> Option<Wait> {
+    if of != Of::Job {
+        match (module, name) {
+            ("wasi_ext", "posix_spawn") => return Some(Wait::Always),
+            ("wasi_ext", "thread_start") => return Some(Wait::Stops),
+            ("env", name) if dl_function_arity(name).is_some() => return Some(Wait::Stops),
+            _ => {}
+        }
+    }
+    WAITS.iter().find(|w| (w.0, w.1) == (module, name)).map(|w| w.2)
+}
+
+/// Whose program it is: one of a job that is saved and goes on, or one of a one-shot run, whose libraries are modules of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Of {
+    Job,
+    OneShot(LinkingMode),
+}
 
 /// A function without a loop that calls only such functions runs on to its end when all of it is no more than this many instructions.
 const SHORT: usize = 2048;
@@ -132,6 +156,8 @@ struct Source<'a> {
     /// Of every function, imports first.
     functions: Vec<u32>,
     imports: Vec<Option<Wait>>,
+    /// Of every import, whether it is a function of another module of the process.
+    guests: Vec<bool>,
     asks_signals: bool,
     raise: Option<u32>,
     bodies: Vec<FunctionBody<'a>>,
@@ -143,6 +169,32 @@ impl Source<'_> {
     fn imported(&self) -> u32 {
         self.imports.len() as u32
     }
+    /// Whether a call of the function may stop.
+    fn may_stop(&self, function: u32, heights: &[u64]) -> bool {
+        match function.checked_sub(self.imported()) {
+            None => self.waits(function),
+            Some(own) => heights[own as usize] == 0,
+        }
+    }
+    /// Whether an import may stop there, or in the module that it's from.
+    fn waits(&self, import: u32) -> bool {
+        self.imports[import as usize].is_some() || self.guests[import as usize]
+    }
+    /// Whether a function that may stop does so before its first instruction. One that only waits doesn't run long.
+    fn asks_at_entry(&self, own: usize, of: &Summary, heights: &[u64]) -> bool {
+        let imported = self.imported();
+        let mut height = 0;
+        let (mut may_run_long, mut only_waits) = (of.indirect, false);
+        for &c in &of.calls {
+            if self.may_stop(c, heights) {
+                may_run_long |= c >= imported || self.guests[c as usize];
+                only_waits |= c < imported && self.imports[c as usize].is_some();
+            } else if let Some(c) = c.checked_sub(imported) {
+                height = height.max(heights[c as usize]);
+            }
+        }
+        may_run_long || self.weight(imported + own as u32, of) + height > LEAF_DEPTH || !of.loops && !only_waits
+    }
     fn weight(&self, function: u32, of: &Summary) -> u64 {
         let params = self.type_of(function).params();
         1 + (params.iter().map(|t| units(*t)).sum::<u64>() + of.locals + 3) / 16
@@ -152,28 +204,44 @@ fn units(t: ValType) -> u64 {
     if t == ValType::V128 { 4 } else { 1 }
 }
 
-/// Where a module, which has to be one by the rules, can be stopped by the runtime.
-pub fn stops(module: &[u8]) -> Fail<Stops> {
+/// Where a function of a one-shot run asks whether its process's turn is over, once what the code there costs is paid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Asks {
+    /// Before its first instruction.
+    pub entry: bool,
+    /// At the head of each of its loops, every time round.
+    pub loops: bool,
+}
+
+/// For each function of the module that isn't imported, where it asks (`slices` in `wasm-pausing.ts`).
+pub fn asks(module: &[u8], linking: LinkingMode) -> Fail<Vec<Asks>> {
+    let source = read(module, Of::OneShot(linking))?;
+    let summaries = source.bodies.iter().map(summary);
+    let summaries = summaries.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+    let heights = heights(&source, &summaries);
+    let each = summaries.iter().enumerate();
+    Ok(each
+        .map(|(i, of)| Asks {
+            entry: heights[i] == 0 && source.asks_at_entry(i, of, &heights),
+            loops: heights[i] == 0 && of.loops,
+        })
+        .collect())
+}
+
+fn read(module: &[u8], of: Of) -> Fail<Source<'_>> {
     let fail = |e: wasmparser::BinaryReaderError| e.to_string();
-    let mut validator = Validator::new_with_features(WasmFeatures::all());
+    let side = of == Of::OneShot(LinkingMode::Side);
     let mut source = Source {
         types: vec![],
         functions: vec![],
         imports: vec![],
+        guests: vec![],
         asks_signals: false,
         raise: None,
         bodies: vec![],
     };
-    let mut validators = vec![];
     for payload in Parser::new(0).parse_all(module) {
-        let payload = payload.map_err(fail)?;
-        if let wasmparser::ValidPayload::Func(to_validate, body) =
-            validator.payload(&payload).map_err(fail)?
-        {
-            validators.push(to_validate);
-            source.bodies.push(body);
-        }
-        match payload {
+        match payload.map_err(fail)? {
             Payload::TypeSection(all) => {
                 for group in all {
                     for t in group.map_err(fail)?.into_types() {
@@ -188,14 +256,16 @@ pub fn stops(module: &[u8]) -> Fail<Stops> {
                 for import in all {
                     let import = import.map_err(fail)?;
                     let TypeRef::Func(t) = import.ty else {
+                        if side {
+                            continue;
+                        }
                         return Err("imported state".into());
                     };
                     let (module, name) = (import.module, import.name);
                     source.asks_signals |= (module, name) == ("wasi_ext", "sig_next");
-                    let wait = WAITS.iter().find(|w| (w.0, w.1) == (module, name));
-                    let answers = source.types[t as usize].results() == [ValType::I32];
-                    let wait = wait.filter(|_| answers).map(|w| w.2);
-                    source.imports.push(wait);
+                    let answers = source.types.get(t as usize).ok_or("a type")?.results() == [ValType::I32];
+                    source.imports.push(wait_of(module, name, of).filter(|_| answers));
+                    source.guests.push(side && dl_function_arity(name).is_none());
                     source.functions.push(t);
                 }
             }
@@ -212,6 +282,7 @@ pub fn stops(module: &[u8]) -> Fail<Stops> {
                     }
                 }
             }
+            Payload::CodeSectionEntry(body) => source.bodies.push(body),
             _ => {}
         }
     }
@@ -220,16 +291,28 @@ pub fn stops(module: &[u8]) -> Fail<Stops> {
         let t = source.type_of(*f);
         *f >= source.imported() && t.params() == one && t.results() == one
     });
+    Ok(source)
+}
+
+/// Where a module, which has to be one by the rules, can be stopped by the runtime.
+pub fn stops(module: &[u8]) -> Fail<Stops> {
+    let fail = |e: wasmparser::BinaryReaderError| e.to_string();
+    let mut validator = Validator::new_with_features(WasmFeatures::all());
+    let mut validators = vec![];
+    for payload in Parser::new(0).parse_all(module) {
+        let payload = payload.map_err(fail)?;
+        if let wasmparser::ValidPayload::Func(to_validate, _) = validator.payload(&payload).map_err(fail)? {
+            validators.push(to_validate);
+        }
+    }
+    let source = read(module, Of::Job)?;
 
     let summaries = source.bodies.iter().map(summary);
     let summaries = summaries.collect::<Result<Vec<_>, _>>().map_err(fail)?;
     let heights = heights(&source, &summaries);
     let (imported, defined) = (source.imported(), source.bodies.len() as u32);
     // Whether a call of the function may stop
-    let may_stop = |f: u32| match f.checked_sub(imported) {
-        None => source.imports[f as usize].is_some(),
-        Some(own) => heights[own as usize] == 0,
-    };
+    let may_stop = |f: u32| source.may_stop(f, &heights);
     let own = own_functions(&source, defined, &may_stop);
 
     let mut functions = Vec::with_capacity(source.bodies.len() + own.functions.len());
@@ -243,15 +326,7 @@ pub fn stops(module: &[u8]) -> Fail<Stops> {
         let t = source.type_of(index);
         let mut sites = vec![];
         if may_stop(index) {
-            let below = |f: u32| f.checked_sub(imported).map_or(0, |f| heights[f as usize]);
-            let calls = of.calls.iter().map(|c| (*c, may_stop(*c)));
-            let within = calls.clone().filter(|(_, stops)| !stops);
-            let height = weight + within.map(|(c, _)| below(c)).max().unwrap_or(0);
-            // A function that only waits doesn't run long
-            let entry = of.indirect
-                || height > LEAF_DEPTH
-                || calls.clone().any(|(c, stops)| c >= imported && stops)
-                || !of.loops && !calls.clone().any(|(c, stops)| c < imported && stops);
+            let entry = source.asks_at_entry(i, of, &heights);
             sites = walk.sites(entry, |callee| callee.is_none_or(may_stop));
             for (site, callee) in &mut sites {
                 site.callee = (site.kind == Kind::Call).then(|| match callee {
@@ -325,10 +400,10 @@ fn heights(source: &Source, summaries: &[Summary]) -> Vec<u64> {
             let more = !of.loops && !of.indirect;
             if let Some(callee) = of.calls.get(*looked).filter(|_| more) {
                 *looked += 1;
-                if let Some(callee) = (*callee as usize).checked_sub(imported)
-                    && matches!(lengths[callee], Length::Unknown)
-                {
-                    open.push((callee, 0));
+                if let Some(callee) = (*callee as usize).checked_sub(imported) {
+                    if matches!(lengths[callee], Length::Unknown) {
+                        open.push((callee, 0));
+                    }
                 }
                 continue;
             }
@@ -340,7 +415,7 @@ fn heights(source: &Source, summaries: &[Summary]) -> Vec<u64> {
             for callee in &of.calls {
                 let callee = *callee as usize;
                 let (n, h) = match callee.checked_sub(imported) {
-                    None => (source.imports[callee].is_none().then_some(0), 0),
+                    None => ((!source.waits(callee as u32)).then_some(0), 0),
                     Some(c) => match lengths[c] {
                         Length::Of(n) => (Some(n), heights[c]),
                         _ => (None, 0),
@@ -545,7 +620,7 @@ impl Walk {
                     }
                     Step::Else => {
                         let a = around.last_mut().expect("an if around it");
-                        a.other = Some(std::mem::replace(&mut live, a.after.clone()));
+                        a.other = Some(core::mem::replace(&mut live, a.after.clone()));
                     }
                     Step::Block => {
                         around.pop();
@@ -676,9 +751,9 @@ fn own_functions(source: &Source, first: u32, may_stop: &impl Fn(u32) -> bool) -
     out
 }
 
-impl std::fmt::Display for Stops {
+impl core::fmt::Display for Stops {
     /// As `bench/pausing/frames.ts` writes what the runtime has: a line for each function, and one for each of its sites.
-    fn fmt(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
+    fn fmt(&self, to: &mut core::fmt::Formatter) -> core::fmt::Result {
         let list = |types: &[ValType]| types.iter().map(name).collect::<Vec<_>>().join(",");
         for (i, f) in self.functions.iter().enumerate() {
             let what = match self.interrupt {

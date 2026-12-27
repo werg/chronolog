@@ -26,6 +26,8 @@ unsafe extern "C" {
     fn look(memory: u32, _: u32, _: u32, _: u32) -> i32;
     #[link_name = "spawn"]
     fn begin(from: u32, to: u32, at: u32, _: u32) -> i32;
+    #[link_name = "deflate_raw"]
+    fn say_of_another(kind: u32, what: *const Claimed, _: u32, _: u32) -> i32;
 }
 
 /// The program goes on where the border says, until it comes back. Only for the system that runs programs, like the next two.
@@ -75,6 +77,16 @@ pub fn see(memory: u32) {
 /// The slots, globals and memory with the number `to`, which nobody has had so far, are those of `from`: as they were at this time before the run, or as they are now.
 pub fn bear(from: u32, to: u32, at: Option<u32>) {
     unsafe { begin(from, to, at.unwrap_or(0), 0) };
+}
+
+/// Its lines are read as whole words that lie at a multiple of their size.
+#[repr(C, align(64))]
+struct Claimed([[u8; 32]; 2]);
+/// Says that there is another proof by who has this image, of the run with this name. It is for whoever folds that proof into this one to check: alone, a proof of this run doesn't hold.
+pub fn claim(image: &[u8; 32], name: &[u8; 32]) {
+    let what = Claimed([*image, *name]);
+    // SAFETY: it only reads them
+    unsafe { say_of_another(1, &what, 0, 0) };
 }
 
 pub fn no() -> ! {

@@ -98,7 +98,7 @@ pub fn state_slice(header: &Header, id: &ModuleIdentity, asked: &Asked, came: &C
         fuel_used: 0,
         reads: crate::statement::reads_json(&Default::default(), &Default::default(), &[], &Default::default(), None),
     };
-    let mut leaves = crate::statement::state(header, id, &of(String::new(), String::new()), &[]).leaves;
+    let mut leaves = crate::statement::state(header, id, &of(Default::default(), Default::default()), &[]).leaves;
     for (field, bytes) in [
         (Field::Rules, RULES.as_bytes()),
         (Field::Input, &asked.encode()),

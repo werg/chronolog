@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use chronolog_wasi_proof_core::host::Process;
 use chronolog_wasi_proof_core::slices::{conclude, is_plain, Asked, How, NOTHING};
 use chronolog_wasi_proof_core::statement::sha256;
-use chronolog_wasm_lower::program::GUEST_LINES;
+use chronolog_wasm_lower::program::{GUEST_LINES, NOWHERE};
 use chronolog_wasm_lower::slices::{at_border, sites, FULL};
 use runtime::Message;
 use state::{follow, is_zero, put_page, Children, Digest, Nodes, Page, Pages, State, HOLE, PAGE, PAGE_AT, PAGE_END, PAGE_HEAD, PAGE_WORDS};
@@ -83,11 +83,11 @@ struct Stopped {
 impl Stopped {
     /// The lines from `line` on in `frame`, until they come back. They cost nothing. `at` is for those that read or write something.
     fn go(&mut self, line: u32, frame: u64, at: u64) {
-        must(line >= GUEST_LINES);
+        must(line != 0 && line < NOWHERE);
         // SAFETY: there is one thread
         let used = unsafe { USED };
-        give(Border::Line, &[line as u64, frame]);
-        give(Border::Allowed, &[used]);
+        give(Border::Line, &[GUEST_LINES | line as u64, frame]);
+        give(Border::Allowed, &[used, u64::MAX]);
         put_border(at_border::TO, at);
         put_border(at_border::FROM, at);
         enter();
@@ -101,7 +101,7 @@ impl Stopped {
     }
 
     fn globals(&mut self) -> Vec<u8> {
-        let n = site(sites::GLOBALS) as usize;
+        let n = fit(site(sites::GLOBALS));
         let mut out = vec![0u8; n];
         if n > 0 {
             self.go(site(sites::SAVE_GLOBALS) as u32, self.first_frame, out.as_mut_ptr() as u64);
@@ -113,12 +113,13 @@ impl Stopped {
     fn frames(&mut self, mut out: Vec<u8>, mut frame: u64) -> Vec<u8> {
         loop {
             let [size, step, back] = [at_border::SIZE, at_border::STEP, at_border::BACK].map(border);
-            must(size as usize <= out.capacity() - out.len());
+            let size = fit(size);
+            must(size <= out.capacity() - out.len());
             // SAFETY: the program's lines wrote so many bytes there
-            unsafe { out.set_len(out.len() + size as usize) };
+            unsafe { out.set_len(out.len() + size) };
             frame -= step;
-            must(back >= GUEST_LINES as u64 && back < 1 << 24);
-            match site(sites::BACK + (back as u32 - GUEST_LINES)) {
+            must(back < NOWHERE as u64);
+            match site(sites::BACK + back as u32) {
                 sites::FIRST => break,
                 // No call goes back there
                 0 => no(),
@@ -163,7 +164,7 @@ impl Stopped {
                 // Only a program that stands between two instructions goes on by itself
                 must(high(about) as u64 == sites::BETWEEN);
                 put_border(at_border::FROM, from);
-                self.live.at = Some([low(load) as u64, frame]);
+                self.live.at = Some([GUEST_LINES | low(load) as u64, frame]);
                 return;
             }
             must(high(about) as u64 == sites::CALL);
@@ -304,7 +305,8 @@ pub fn main() {
                 let imports = it.live.module.clone();
                 let Import { module, field, .. } = &imports.imports[import];
                 must(is_plain(module, field));
-                let mut host = CoreHost { sh: &mut sh, proc: &mut process, ctx: ctx.clone() };
+                // Only plain calls come here, and those of the linker are none
+                let mut host = CoreHost { sh: &mut sh, proc: &mut process, ctx: ctx.clone(), linker: (None, &mut false) };
                 match host.call(&mut it.live, module, field, &args) {
                     Ok(value) => {
                         it.live.answer = value;
@@ -319,7 +321,8 @@ pub fn main() {
             }
             Why::Ended(Ended::Trapped) => End::Trap { depth: 0, grow_refused: false },
             Why::Ended(Ended::TooDeep) => End::Trap { depth: WASM_MAX_CALL_DEPTH + 1, grow_refused: false },
-            Why::Ended(Ended::Stopped) => no(),
+            // It runs alone, and so its lines ask for nobody
+            Why::Asked | Why::Ended(Ended::Stopped) => no(),
         };
         break How::Ended(classify(&mut sh, &mut it.live, end));
     };

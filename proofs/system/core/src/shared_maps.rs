@@ -70,7 +70,7 @@ pub fn diff_blocks(content: &[u8], slice: &[u8]) -> Vec<(usize, usize)> {
     let shown = slice.len().min(content.len());
     let mut pos = 0;
     while pos < shown {
-        let end = (pos + MAP_BLOCK as usize).min(shown);
+        let end = (pos + crate::fit(MAP_BLOCK)).min(shown);
         if slice[pos..end] != content[pos..end] {
             if let Some(last) = ranges.last_mut() {
                 if last.1 == pos {
