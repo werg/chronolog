@@ -2,11 +2,13 @@
 
 use chronolog_wasm_native::chip::Chip;
 use chronolog_wasm_native::machine::{
-    Class, FRAME, Inst, Program, Run, Runs, Shards, Shown, Space, Unit, chips,
+    Class, FRAME, FUEL_BIT, Inst, Program, Run, Runs, Shards, Shown, Space, Unit, WINDOW, chips,
 };
 use chronolog_wasm_native::system::System;
 use rand::{Rng, SeedableRng, rng, rngs::StdRng};
 
+/// Where the memory of whoever has no number begins.
+const MEMORY: u64 = Space::Memory.base() | 1 << WINDOW;
 /// Inputs of a row of `cells`.
 const CELL: usize = 9;
 
@@ -27,6 +29,9 @@ fn program(lines: Vec<Inst>, memory_pages: u32) -> Program {
         stack: (0, 2 * FRAME),
         memory_pages,
         max_pages: memory_pages,
+        // How many pages there are, and may be
+        globals: vec![memory_pages as u64; 2 * (memory_pages > 0) as usize],
+        of_memory: 2,
         ..Default::default()
     };
     Program {
@@ -79,7 +84,7 @@ fn five() -> Program {
 }
 /// Shows the first word of the memory.
 fn first_word(pages: u32) -> Program {
-    let load = inst(Class::Load, 0, 1, 7, 1, [Space::Memory.base(), u64::MAX, 0]);
+    let load = inst(Class::Load, 0, 1, 7, 1, [MEMORY, u64::MAX, 0]);
     program(
         vec![
             load,
@@ -96,7 +101,6 @@ fn an_honest_run_holds_and_shows_only_what_it_did() {
     assert_eq!(
         run.shown,
         Shown {
-            fuel: 3,
             values: vec![(0, 5)]
         }
     );
@@ -105,26 +109,64 @@ fn an_honest_run_holds_and_shows_only_what_it_did() {
         &p,
         &run,
         &Shown {
-            fuel: 2,
-            ..run.shown.clone()
+            values: vec![(0, 4)]
         }
     ));
-    assert!(!holds(
-        &p,
-        &run,
-        &Shown {
-            values: vec![(0, 4)],
-            ..run.shown.clone()
-        }
-    ));
-    assert!(!holds(
-        &p,
-        &run,
-        &Shown {
-            values: vec![],
-            ..run.shown.clone()
-        }
-    ));
+    assert!(!holds(&p, &run, &Shown { values: vec![] }));
+}
+
+/// The time says what all lines before have cost: by themselves, by a constant, and by what a slot has.
+#[test]
+fn fuel_is_in_the_time() {
+    let (li, look) = (Class::Li, Class::Look);
+    let free = |class, a, d, b, next, c| Inst {
+        fuel: 0,
+        ..inst(class, a, d, b, next, c)
+    };
+    let lines = vec![
+        inst(li, 0, 1, 0, 1, [1000, 0, 0]),
+        Inst {
+            fuel: 15,
+            ..inst(li, 0, 3, 0, 2, [0; 3])
+        },
+        free(Class::Pay, 1, 0, 0, 3, [0; 3]),
+        free(look, 0, 3, 0, 4, [0, 0, 200 << FUEL_BIT]),
+        free(look, 0, 2, 0, 5, [u64::MAX << FUEL_BIT, 0, 0]),
+        free(Class::Show, 1, 0, 2, 6, [0; 3]),
+        free(Class::Halt, 0, 0, 0, 7, [0; 3]),
+    ];
+    let p = program(lines.clone(), 0);
+    let run = p.run(&[], 10).unwrap();
+    let says = |fuel: u64| Shown {
+        values: vec![(1000, fuel << FUEL_BIT)],
+    };
+    assert_eq!(run.shown, says(1216));
+    assert!(holds(&p, &run, &run.shown));
+    assert!(!holds(&p, &run, &says(1215)));
+    // Who takes a line for one that costs less
+    for (at, change) in [
+        (0, inst(li, 0, 1, 0, 1, [1, 0, 0])),
+        (1, free(li, 0, 3, 0, 2, [0; 3])),
+        (2, free(Class::Mov, 1, 3, 0, 3, [0; 3])),
+        (3, free(look, 0, 3, 0, 4, [0; 3])),
+    ] {
+        let mut lines = lines.clone();
+        lines[at] = change;
+        let run = program(lines, 0).run(&[], 10).unwrap();
+        assert_ne!(run.shown, says(1216));
+        assert!(!holds(&p, &run, &run.shown));
+    }
+    // More than there is room for: the sum begins again, and no row takes it
+    let much = |n: u64| {
+        let mut lines = lines.clone();
+        lines[0].c[0] = (1 << 31) - n;
+        program(lines, 0)
+    };
+    let most = much(1 + 1 + 15 + 200);
+    let run = most.run(&[], 10).unwrap();
+    assert!(holds(&most, &run, &run.shown));
+    let over = much(1 + 15 + 200);
+    assert!(over.run(&[], 10).is_err());
 }
 
 #[test]
@@ -168,7 +210,7 @@ fn the_end_of_a_space_is_not_a_cell_of_it() {
     let mut run = first_word(1).run(&[], 10).unwrap();
     assert!(holds(&first_word(1), &run, &run.shown));
     // The chain of a memory without cells ends where the first one would be
-    let end = Space::Memory.base() / 8 + 8192;
+    let end = MEMORY / 8 + 8192;
     let cells = run.rows_of("cells");
     let at = cells.chunks(CELL).position(|r| r[3] == end).unwrap();
     cells.drain(at * CELL..(at + 1) * CELL);
@@ -219,7 +261,7 @@ fn a_hiding_proof_is_another_one_each_time() {
 /// Hashes one block, which holds "abc" and its end, and shows the state.
 #[test]
 fn a_block_is_hashed_and_not_otherwise() {
-    let base = Space::Memory.base() + 128;
+    let base = MEMORY + 128;
     let mut block = [0u8; 64];
     block[..4].copy_from_slice(b"abc\x80");
     block[63] = 24;
@@ -292,7 +334,7 @@ fn a_block_is_hashed_and_not_otherwise() {
 #[test]
 fn a_step_of_blake3_is_done_and_not_otherwise() {
     use chronolog_wasm_native::lower::program::blake;
-    let base = Space::Memory.base() + 128;
+    let base = MEMORY + 128;
     let only = blake::START | blake::END | blake::ROOT;
     // The first hashes three bytes and nothing else
     let steps = [

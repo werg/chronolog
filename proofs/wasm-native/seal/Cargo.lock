@@ -72,6 +72,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "chronolog-wasm-native-system"
+version = "0.1.0"
+dependencies = [
+ "chronolog-wasi-proof-core",
+ "chronolog-wasm-lower",
+ "chronolog-wasm-native-runtime",
+]
+
+[[package]]
 name = "chronolog-wasm-native-translate"
 version = "0.1.0"
 dependencies = [

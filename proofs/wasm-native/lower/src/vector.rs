@@ -7,7 +7,7 @@ use chronolog_wasm_compiler::{
     ir::{CompiledModule, ConstExpr, ConvOp, FloatBinOp, FloatUnOp, FuncSig, Op, ValType},
 };
 
-use super::{Alu, BRIDGE, Cc, End, FIRST_GLOBAL, Far, Fun, I, K, LOW, Lower, NONE, R, Reg, Sh, V};
+use super::{Alu, BRIDGE, Cc, End, Far, Fun, I, K, LOW, Lower, NONE, R, Reg, Sh, V};
 
 /// Lower half and upper half.
 type Pair = [V; 2];
@@ -57,15 +57,11 @@ pub(super) fn upper_globals(m: &CompiledModule) -> Vec<u64> {
 }
 
 impl Lower<'_> {
-    /// The upper halves come after all other globals.
+    /// The upper halves come after all globals of the program.
     pub(super) fn upper_global(&self, idx: u32) -> Option<Far> {
         let (before, of) = self.m.globals.split_at(idx as usize);
-        if of[0].ty != ValType::V128 {
-            return None;
-        }
-        let first = self.m.globals.len() + self.data.iter().flatten().count();
-        let i = first + before.iter().filter(|g| g.ty == ValType::V128).count();
-        Some(Far::Global(self.place.globals + FIRST_GLOBAL + i as u32))
+        let vectors = before.iter().filter(|g| g.ty == ValType::V128).count();
+        (of[0].ty == ValType::V128).then(|| self.own((self.m.globals.len() + vectors) as u32))
     }
     fn signature(&self, f: &CompiledFunc) -> &FuncSig {
         &self.m.types[f.type_idx as usize]
