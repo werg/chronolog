@@ -88,6 +88,18 @@ They are also from before sizes were hidden. That makes the proof of `private-ba
 
 The three tables for ends without an exit are in every proof, so that nobody sees whether they were used. They add 9 KB. In 5 runs each the median for `private-balance` went from 0.93 to 0.98 s, and for `private-notes` the difference was within the noise (3.9 and 3.8 s).
 
+Floating point: 131,072 of each in a hiding proof (`examples/float.rs`), the best of three, with 8 threads on the ARM server. Its load was 30 to 45 on 20 cores, so these are rough. Seconds are those of all cores together, less what the loop takes without them.
+
+| Instruction | Rows for each | Core seconds | Core seconds for a million |
+| --- | --- | --- | --- |
+| `i64.add`, `i64.mul` | 1 | 2.3, 4.9 | 17, 37 |
+| `f64.add`, `f32.add` | 1 | 6.6 | 51 |
+| `f64.mul`, `f64.div`, `f64.sqrt` | 1 | 9.2 to 9.7 | 70 to 74 |
+| `f64.lt` | 12 | 36 | 277 |
+| `f64.floor` | 12 | 62 | 471 |
+
+The array is a power of two: that of `f64.floor` is twice as large as that of `f64.lt`. The other instructions take 1 to 3 rows (`abs`, `neg`, `copysign`, changes of width), 4 or 7 (from whole numbers of 32 and of 64 bits), 7 (`eq`, `ne`), 9 (`nearest`) and 12 to 16 (`min`, `max`, `ceil`, `trunc`, the other comparisons, to whole numbers). For a hidden `private-balance`, which has no floating point, the two tables add 118 KB to a proof of 1.28 MB; a difference in time was within the noise (8.6 to 8.9 core seconds with them, 8.5 to 9.0 without).
+
 A translation is proved once for a program. With upstream's commitment and 3 cores of the ARM server, that of `private-balance` took 500 s (11 shards, 13.3 MB together, 12.7 GB of memory) and that of `private-notes` 628 s (14 shards, 16.9 MB, 13.1 GB). They are checked in 0.7 and 1.0 s. With our commitment and hidden sizes the laptop takes 54 s for the first (14 shards, 18.2 MB, 4.2 GB) and 60 s for the second (20 shards, 26.1 MB, 4.8 GB), and checks each in about 0.5 s.
 
 RISC Zero's fastest way, a guest translated ahead of time for one program, proved `private-notes` in 23 minutes and `private-balance` in 8, on GitHub's runners and with starting up included. Its verifier doesn't need the program, and its proof is folded into 225 KB, which is part of what that time buys.
