@@ -8,7 +8,9 @@ import { FuelMeter } from '../../packages/materializer/src/wasm-sandbox.js'
 /** The committed process receipts (`proofs/wasi/fixtures/proofs` + `proofs-sp1`, `proofs/wasm-native/fixtures`) under the pinned checkers: the same answers and fuel in Node, Chromium and workerd. */
 export interface ProbeInput {
   /** `module`: the program of a Wasm-native proof. `image`: a jet's, an SP1 VK's or what a hidden program is known by, 32 bytes. Without them the receipt is one of the RISC Zero reference image. Byte fields accept base64 strings or byte arrays. */
-  proofs: { name: string; profile?: WasiProcessProofProfile; receipt: string | number[]; journal: string | number[]; image?: string | number[]; module?: string | number[] }[]
+  proofs: { name: string; profile?: WasiProcessProofProfile; receipt: string | number[]; journal: string | number[]; image?: string | number[]; module?: string | number[]
+    /** A proof that is right and of no run, as that of a job's last slice is: every checker refuses it as one. */
+    noRun?: true }[]
 }
 
 export interface ProbeResult { fuel: Record<string, number>; refused: number; ms: number }
@@ -44,14 +46,16 @@ export async function probe(
   }
   const proofs = input.proofs.map(p => ({
     name: p.name,
+    noRun: p.noRun === true,
     profile: p.profile ?? 'risc0-wasi/v1',
     proof: {
       receipt: decodeBytes(p.receipt), journal: decodeBytes(p.journal), ...(p.image === undefined ? {} : { image: decodeBytes(p.image) }), ...(p.module === undefined ? {} : { module: decodeBytes(p.module) }),
     } satisfies ReceiptProof,
   }))
-  for (const { name, profile, proof } of proofs) {
+  for (const { name, noRun, profile, proof } of proofs) {
     const verifier = await wasiProcessReceiptVerifier(profile)
     const maxReceiptBytes = WASI_PROCESS_MAX_RECEIPT_BYTES[profile]
+    if (noRun) { refuses(`${name} as a run`, () => verifier.verify(proof, { maxReceiptBytes })); continue }
     const first = new FuelMeter(4_000_000), again = new FuelMeter(4_000_000)
     verifier.verify(proof, { fuel: first, maxReceiptBytes })
     verifier.verify(proof, { fuel: again, maxReceiptBytes })
