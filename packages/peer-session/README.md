@@ -136,8 +136,6 @@ and byte arrays. Use `createViewStore` for local drafts. Browser storage persist
 is opt-in through `requestPersistentStorage()`. `wipeBrowserProfile` deletes the
 profile's data and view databases.
 
-`forwardSessionEvents` reconciles verified captured events against a durable delivery
-checkpoint. Use idempotent receivers because an interrupted delivery can repeat.
 `createSessionEffects` releases an effect only once its sealed release record is in
 its domain's final prefix. `readSessionEffects(session)` is its reading half for any
 `LogSession`, a replica without a service included.

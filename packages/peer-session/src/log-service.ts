@@ -171,7 +171,7 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'content', 'authorityCache', 'copies',
+  'identity', 'store', 'now', 'origins', 'suspendedAccount', 'prefetch', 'autoVote', 'content', 'authorityCache', 'copies',
 ])
 
 /** The calls that hand in entries, each with a log and what goes there. */
@@ -190,8 +190,6 @@ export function openLogServiceHost(options: {
   readonly origins?: LogServiceOptions['origins']
   /** Accounts the service no longer serves on a log (see `LogService`'s `suspendedAccount`). */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
-  /** Storage batch window; does not change what is stored or its order. */
-  readonly batchWindowMs?: number
   /** The heavy builtins a log's page uses, sent in its boot answer (see `LogService`'s `prefetch`). */
   readonly prefetch?: (logId: string) => readonly string[] | undefined
   /** Vote in logs whose settlement policy names this service's key, as they change (default true). */
@@ -212,7 +210,6 @@ export function openLogServiceHost(options: {
     store: options.store,
     ...(options.now ? { now: options.now } : {}),
     ...(options.origins !== undefined ? { origins: options.origins } : {}),
-    ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoVote !== undefined ? { autoVote: options.autoVote } : {}),

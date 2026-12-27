@@ -387,8 +387,6 @@ export class PastReads {
     const parts = this.#at.commitmentParts(engines, cut.t)
     const rawGrants = view?.grants(cut.t)
     const snapshot: LogSessionSnapshot = {
-      // Never pinned: it holds no local view roots
-      pinId: -1,
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,

@@ -76,7 +76,7 @@ import type { RecoveryGuardianSpec } from './recovery-shares.js'
 import type { LogJoin } from './log-entrance.js'
 import type { LogStanding } from './authority-standing.js'
 import type { SharedBranchParent } from './shared-branch.js'
-import type { createEffectDeliverySupervisor, EffectSink, LogEffectDeliveryPass } from './effect-delivery.js'
+import type { EffectSink, LogEffectDeliveryPass } from './effect-delivery.js'
 import {
   ENTRY_OFFER_SIGNAL,
   type EntryOffer,
@@ -2259,12 +2259,7 @@ export class LogApplicationSession {
         if (snapshot.authorityGrants === undefined) return true
         return grantsHeld(snapshot.authorityGrants, principalHex).includes(capability)
       },
-      release: () => {
-        if (!released) {
-          released = true
-          this.session.releaseSnapshot(snapshot.pinId)
-        }
-      },
+      release: () => { released = true },
     }
   }
 
@@ -7353,24 +7348,6 @@ export class LogApplicationSession {
   }): Promise<LogEffectDeliveryPass> {
     const { topic, ...rest } = options
     return (await import('./effect-delivery.js')).deliverLogEffects({ ...rest, effects: this.effects(topic !== undefined ? { topic } : {}), store: this.#store })
-  }
-
-  /**
-   * Built-in durable effect delivery supervisor (`createEffectDeliverySupervisor`) backed by this
-   * session's local `BytesStore`.
-   */
-  async createEffectSupervisor(options: {
-    readonly sink: EffectSink
-    readonly dispatchTimeoutMs?: number
-    readonly now?: () => number
-  }): Promise<ReturnType<typeof createEffectDeliverySupervisor>> {
-    return (await import('./effect-delivery.js')).createEffectDeliverySupervisor({
-      store: this.#store,
-      owner: { logId: this.logId, owner: 'application' },
-      sink: options.sink,
-      ...(options.dispatchTimeoutMs !== undefined ? { dispatchTimeoutMs: options.dispatchTimeoutMs } : {}),
-      ...(options.now !== undefined ? { now: options.now } : {}),
-    })
   }
 
   /**

@@ -263,7 +263,7 @@ A page log's service is an ordinary participant that holds only the `public` lab
 ### Snapshots, views and signals
 
 - **Page-log checkpoints:** a page-log reader starts each domain from the newest checkpoint an owner or admin claimed. It checks the claim's signature, that its cut is inside the authority domain's final prefix, the claimer's role in the authority registers at that cut and the bundle's state root, and folds only the facts after it. Replay from the genesis is opt-in (CRDT contract §4, "Page-log checkpoints").
-- **Reactive views:** `createLiveView` (coherent snapshots with topic and SQL-table invalidation, over a page log's `LogApplicationSession`), `forwardSessionEvents` (explicit retractions on suffix rewind) and `createViewStore` (local drafts).
+- **Reactive views:** `createLiveView` (coherent snapshots with topic and SQL-table invalidation, over a page log's `LogApplicationSession`) and `createViewStore` (local drafts).
 - **Signals:** a page log's signed, bounded, ephemeral live lane (`log-signals.ts`), carried by the peer mesh and governed by the log's signal rules.
 
 ---

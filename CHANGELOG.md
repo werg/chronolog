@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: gone, since nobody used them:** the service's `batchWindowMs`, `forwardSessionEvents` (use `createSessionEffects`), `app.createEffectSupervisor`, `framePeerStream`, `frameLivePeerStream`, `ProllyMemoryTree`, and of a session `releaseSnapshot`, `pinnedSnapshotCount` and a snapshot's `pinId`: a snapshot is held by whoever has it.
 - **A client of an owner's session may ask `queryFinal` and `leftOut` without being an administrator**, and has `branchPolicies` and `setBranchPolicy`. Its `removeDevice` and `removePerson` answer what the session's do (`Removed`).
 - **Breaking: the device store from before page logs is gone:** `openApplicationDevice`, `openBrowserDevice`, `openNativeDevice`, `openDisposableNativeDevice`, `exportDeviceCheckpoint`, `restoreDeviceCheckpoint`. A page log takes its `identity` and `store` from whoever opens it. A browser profile has two databases, its records and its pictures.
 - **Devices take Wasm-native proofs** ([WASM_NATIVE_PROOFS.md](docs/WASM_NATIVE_PROOFS.md#checking-one)), profile `wasm-native/v1`: `putWasiProcessProof`, `verifyWasiProcessProof`, `adoptWasiProcessProof` and derivation tables, without an option. The checker is WebAssembly without imports, the same in Node,

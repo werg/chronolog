@@ -667,7 +667,6 @@ export type RebindTopicResult =
   | Extract<AuthorityFactResult, { readonly ok: false }> & { readonly assertions?: readonly AuthorityAssertion[] }
 
 export interface LogSessionSnapshot {
-  readonly pinId: number
   readonly stateRoot: string
   readonly authorityRoot: string | null
   readonly bindingsRoot: string

@@ -29,7 +29,7 @@ Each domain's sequencer settles its facts into an order, and the domain fold run
 Late earlier writes can revise topic states, SQL rows and events, so:
 
 - derive UI state from coherent reads with `createLiveView(app, derive)` and keep drafts separate (`createViewStore`), rather than accumulating arrival events;
-- for durable external side effects (webhooks, notifications), use `forwardSessionEvents()`, which reconciles by stable event id and emits explicit `retract` callbacks when a late write changes a provisional outcome;
+- for durable external side effects (webhooks, notifications), use `createSessionEffects(app)`, which releases an effect only once its release record is in the final prefix;
 - for writes that depend on reads, pass `expects` to `submit`: each `{ topic, entry }` names the topic's last accepted write the author saw (`null` for an untouched topic), and the write applies only if that still holds when it folds. A write may expect something only of topics of its own domain.
 
 ## 5. Checkpoints

@@ -414,8 +414,6 @@ export interface LogServiceOptions {
    * (`PRINCIPAL_SUSPENDED`), before an administrator removes them on the log itself.
    */
   readonly suspendedAccount?: (logId: string, accountId: string) => boolean
-  /** Group submits into storage batches under load (0: no delay). */
-  readonly batchWindowMs?: number
   /**
    * The heavy builtins a log's page uses, as the hosting service knows it (a SQL page, a VM page):
    * sent in the boot answer (`BootResponse.prefetch`) so clients start loading them with the boot.
@@ -491,7 +489,7 @@ export function contentOfLog({ logId, store }: { readonly logId: string; readonl
 }
 
 const TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
-const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'origins', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'voteStore', 'content', 'authorityCache'])
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'now', 'origins', 'suspendedAccount', 'prefetch', 'autoVote', 'voteStore', 'content', 'authorityCache'])
 
 /**
  * The service stores and relays signed facts and serves content, checkpoints and views. It
@@ -596,11 +594,8 @@ export class LogService {
 
   /** Wall clock that signed requests are checked against (not a log's logical clock). */
   readonly #now: () => number
-  readonly #batchWindowMs: number
   /** Submits waiting to share a storage batch, by log and domain (`submitEntries`). */
   readonly #submitQueues = new Map<string, { waiters: SubmitWaiter[]; scheduled: boolean }>()
-  /** When each log and domain last committed a batch (wall clock). */
-  readonly #lastBatchAt = new Map<string, number>()
   readonly #suspendedAccount: ((logId: string, accountId: string) => boolean) | null
   readonly #prefetch: ((logId: string) => readonly string[] | undefined) | null
   readonly #autoVote: boolean
@@ -624,7 +619,6 @@ export class LogService {
       },
     }
     this.#prefetch = options?.prefetch ?? null
-    this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
     const origins = options?.origins ?? []
     this.#isOrigin = typeof origins === 'function' ? origins : origin => origins.includes(origin)
@@ -2423,17 +2417,12 @@ export class LogService {
   #scheduleSubmits(key: string, logId: string, domain: string): void {
     const q = this.#submitQueues.get(key)!
     q.scheduled = true
-    const wait = this.#batchWindowMs === 0 ? 0 : Math.max(0, (this.#lastBatchAt.get(key) ?? -Infinity) + this.#batchWindowMs - this.#now())
-    const flush = () => {
-      // A waiter hears of its entries once they are stored, or that they are not
-      const taken: SubmitWaiter[] = []
-      this.#run(() => this.#flushSubmits(key, logId, domain, taken)).then(results => {
-        let at = 0
-        for (const w of taken) w.resolve(results.slice(at, at += w.items.length))
-      }, err => { for (const w of taken) w.reject(err) })
-    }
-    if (wait > 0) setTimeout(flush, wait)
-    else flush()
+    // A waiter hears of its entries once they are stored, or that they are not
+    const taken: SubmitWaiter[] = []
+    this.#run(() => this.#flushSubmits(key, logId, domain, taken)).then(results => {
+      let at = 0
+      for (const w of taken) w.resolve(results.slice(at, at += w.items.length))
+    }, err => { for (const w of taken) w.reject(err) })
   }
 
   /** Commit the waiting submits of one domain, up to a batch at a time; `taken` gets the waiters of this one. */
@@ -2450,12 +2439,9 @@ export class LogService {
     else {
       // The rest go in the next batch, at once
       q.scheduled = false
-      this.#lastBatchAt.delete(key)
       this.#scheduleSubmits(key, logId, domain)
     }
-    const results = await this.#submitEntries(logId, domain, taken.flatMap(w => w.items), taken.flatMap(w => w.items.map(() => w.caller)))
-    if (this.#batchWindowMs > 0) this.#lastBatchAt.set(key, this.#now())
-    return results
+    return this.#submitEntries(logId, domain, taken.flatMap(w => w.items), taken.flatMap(w => w.items.map(() => w.caller)))
   }
 
   /** Check each item independently; a retry answers with the entry already stored. */

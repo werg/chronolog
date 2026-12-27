@@ -10,7 +10,6 @@ export * from './content-lists.js'
 export * from './verification-objects.js'
 export * from './git-source.js'
 export type * from './connection.js'
-export * from './stream.js'
 export * from './message-channel.js'
 export * from './live-channel.js'
 

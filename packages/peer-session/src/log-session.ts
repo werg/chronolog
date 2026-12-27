@@ -1002,8 +1002,6 @@ export class LogSession {
   readonly #genesis: DomainLogGenesis
   readonly #domainSpecs = new Map<string, DomainRecord>()
   readonly #engines = new Map<string, DomainFoldEngine>()
-  readonly #pinnedSnapshots = new Map<number, { readonly stateRoot: string }>()
-  #nextSnapshotPinId = 1
   /** Each domain's settled prefix, applied once: a sync applies only the records it added. `withdrawn`: the withdrawals it was folded under. */
   readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number; readonly withdrawn: ReadonlySet<string> }>()
   readonly #initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
@@ -2514,7 +2512,6 @@ export class LogSession {
       this.#settledEngines.clear()
       this.#shownFolds.clear()
       this.#states.close()
-      this.#pinnedSnapshots.clear()
       try { await this.#store?.close() } finally { this.#writers?.release() }
     })()
     return this.#closing
@@ -3421,16 +3418,6 @@ export class LogSession {
     this.#store?.putPastCheckpoint(base.domain, base.throughMs, checkpointBaseRecord(base))
   }
 
-  /** Number of currently pinned immutable snapshots (prevents premature CAS GC while handles are open). */
-  get pinnedSnapshotCount(): number {
-    return this.#pinnedSnapshots.size
-  }
-
-  /** Release a pinned snapshot handle once the caller is done reading from it. */
-  releaseSnapshot(pinId: number): boolean {
-    return this.#pinnedSnapshots.delete(pinId)
-  }
-
   /** Canonical SHA-256 state commitment across all domains, authority cut, bindings, and local Prolly views. */
   computeStateRoot(): string {
     this.#assertOpen()
@@ -3438,7 +3425,7 @@ export class LogSession {
   }
 
   /**
-   * Capture an immutable, GC-pinned point-in-time snapshot of all active domains, dynamic + genesis topics,
+   * Capture an immutable point-in-time snapshot of all active domains, dynamic + genesis topics,
    * topic bindings, authority grants, and registered local Prolly view roots.
    */
   captureSnapshot(): LogSessionSnapshot {
@@ -3457,10 +3444,7 @@ export class LogSession {
       ? undefined
       : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])])))
     const parts = this.#computeCommitmentParts()
-    const pinId = this.#nextSnapshotPinId++
-    this.#pinnedSnapshots.set(pinId, { stateRoot: parts.stateRoot })
     return {
-      pinId,
       stateRoot: parts.stateRoot,
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
