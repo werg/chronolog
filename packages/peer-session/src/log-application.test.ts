@@ -1808,6 +1808,29 @@ describe('guardian recovery', () => {
     expect((await (await d.write('notes', 'add', { text: 'recovered' })).finalized()).outcome).toBe('accepted')
     await d.close()
   }, 120_000)
+
+  it.each([700, 0, -700])('recovers where the clocks of the guardians are %i ms off: what it answers to comes first on the log', async off => {
+    let time = Date.now()
+    const now = () => time
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now }), owner = createLogIdentity(), device = createLogIdentity()
+    const guardians = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, createdAtMs: time - 60_000, creatorAccountId: 'acct:owner', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+    const a = await open(owner)
+    expect(await a.setGuardians({ guardians: guardians.map(g => ({ publicKeyHex: g.id, wrapPublicKey: g.wrapPublicKey })), threshold: 3, delayMs: 0 })).toBe(null)
+    await a.close()
+    time += 1_000
+    const d = await open(device)
+    const { code } = await d.requestRecovery({ attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: device.publicKeyHex, accountId: 'acct:owner', issuedAtMs: time }) })
+    for (const identity of guardians) await new LogEntrance({ host, logId: genesis.logId, identity, now: () => time + off }).approveRecovery(device.publicKeyHex, { code })
+    expect(await d.completeRecovery()).toMatchObject({ role: 'owner' })
+    // And so it is for whoever reads the log from its start
+    const reader = await open(owner)
+    await reader.sync()
+    expect(reader.members().find(m => m.principalHex === device.id)).toMatchObject({ role: 'owner' })
+    await reader.close()
+    await d.close()
+  }, 60_000)
 })
 
 describe('members and keys over a log service', () => {

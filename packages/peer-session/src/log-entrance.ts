@@ -80,8 +80,10 @@ export class LogEntrance {
   }
 
   /** What the log holds of this key. */
-  standing(): Promise<LogStanding> {
-    return this.#inTime(() => this.#o.host.standing(this.#o.logId, this.#request('standing', {})))
+  async standing(): Promise<LogStanding> {
+    const standing = await this.#inTime(() => this.#o.host.standing(this.#o.logId, this.#request('standing', {})))
+    this.#afterMs = Math.max(this.#afterMs, standing.recovery?.afterMs ?? 0, ...(standing.guards?.requests ?? []).map(r => r.afterMs))
+    return standing
   }
 
   /** The genesis, which opens the log, for a key that reads it. */
@@ -276,8 +278,8 @@ export class LogEntrance {
   }
 
   #entry(author: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], notBefore = 0, shown?: ShownWithKeys): { readonly given: GivenEntry; readonly id: string } {
-    // One key's entries never share an author time
-    const authorTimeMs = this.#lastMs = Math.max(this.#hostNow(), notBefore, this.#lastMs + 1)
+    // One key's entries never share an author time. What a recovery answers to comes before it on the log too, also where another's clock runs ahead
+    const authorTimeMs = this.#lastMs = Math.max(this.#hostNow(), notBefore, this.#lastMs + 1, this.#afterMs + 1)
     const { entry, keys, said } = createAuthorityEntry({ logId: this.#o.logId, author, authorTimeMs, assertions, ...(shown === undefined ? {} : { shown }) })
     return { given: { entry, keys }, id: said.id }
   }
@@ -287,6 +289,8 @@ export class LogEntrance {
   }
 
   #lastMs = 0
+  /** When the last entry was written that the service counted for a recovery this key takes part in. */
+  #afterMs = 0
 
   #hostNow(): number { return this.#now() + this.#skewMs }
 

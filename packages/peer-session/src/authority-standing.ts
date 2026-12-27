@@ -45,6 +45,8 @@ export interface StandingRecovery {
   readonly keyringHex: string
   readonly threshold: number
   readonly readyAtMs: number
+  /** The author time of the last entry that this rests on: what is said to it is dated later. */
+  readonly afterMs: number
   readonly shares: readonly { readonly shareIndex: number; readonly shareCommitment: string; readonly sealed: SealedRecoveryShare }[]
   /** The guardians that answered with a value for the number both compare, and whether this device has opened its own to them. */
   readonly numbers: readonly { readonly principalHex: PrincipalId; readonly shareIndex: number; readonly label?: string; readonly valueHex: string; readonly opened: boolean; readonly shared: boolean }[]
@@ -60,6 +62,7 @@ export interface StandingGuard {
     readonly label?: string
     readonly requestedAtMs: number
     readonly readyAtMs: number
+    readonly afterMs: number // as in `StandingRecovery`
     /** Whether this guardian answered it, and how many did, of how many. */
     readonly answered: boolean
     /** The device's commitment for this guardian, what this guardian answered to it, and what the device then opened. */
@@ -74,7 +77,7 @@ export interface StandingGuard {
 export function recoveryOf(regs: AuthorityRegisters, who: PrincipalId): StandingRecovery | null {
   const g = regs.guardians, asked = regs.recoveryRequests.get(who)
   return g === null || asked === undefined ? null : {
-    keyringHex: g.keyringHex, threshold: g.threshold, readyAtMs: asked.requestedAtMs + g.delayMs,
+    keyringHex: g.keyringHex, threshold: g.threshold, readyAtMs: asked.requestedAtMs + g.delayMs, afterMs: regs.timeMs,
     shares: g.guardians.flatMap(({ principalHex, shareIndex, shareCommitment }) => {
       const sealed = Object.hasOwn(asked.shares, principalHex) ? asked.shares[principalHex] : undefined
       return sealed === undefined ? [] : [{ shareIndex, shareCommitment, sealed }]
@@ -110,7 +113,7 @@ export function standingOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, 
     guards: g === null || guard === undefined ? null : {
       keyringHex: g.keyringHex, shareIndex: guard.shareIndex, sealedShare: guard.sealedShare,
       requests: [...regs.recoveryRequests].map(([principalHex, r]) => ({
-        principalHex, wrapKeyHex: r.wrapKeyHex, ...(r.label !== undefined ? { label: r.label } : {}), requestedAtMs: r.requestedAtMs, readyAtMs: r.requestedAtMs + g.delayMs,
+        principalHex, wrapKeyHex: r.wrapKeyHex, ...(r.label !== undefined ? { label: r.label } : {}), requestedAtMs: r.requestedAtMs, readyAtMs: r.requestedAtMs + g.delayMs, afterMs: regs.timeMs,
         answered: Object.hasOwn(r.shares, who), commitmentHex: r.commitments[guard.shareIndex - 1]!, number: (Object.hasOwn(r.numbers, who) ? r.numbers[who] : undefined) ?? null, shares: recoveryShareCount(g, r), threshold: g.threshold,
       })).sort((a, b) => a.requestedAtMs - b.requestedAtMs || (a.principalHex < b.principalHex ? -1 : 1)),
     },
