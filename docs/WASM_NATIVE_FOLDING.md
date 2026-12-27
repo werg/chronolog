@@ -220,8 +220,10 @@ memory and its tables go.
   has a module's root once has it for every run.
 - **A run takes the lines that it reads, and all cells.** A line that isn't read costs a row's bit. The rows with cells form a chain whose ends the verifier has, so nobody can keep a cell back, which would be zero then,
   or let a memory end somewhere else.
-- A place that is left empty has a module with no cell, and one line that no row can read.
+- What a module leaves empty says nothing: a line there is one that no row can read, and a row of cells leads from 0 to 0, which is no part of the chain. A place that is left empty has nothing else.
 - Tables of modules come in few sizes, since the size is a part of what a proof is of. The commitments of several modules lie beside each other in one opening.
+- **A root takes as long as its module is large, not as its tables.** Where a module leaves much of them empty, its rows stand in groups with the same gap before each (`Module::row`). The codeword then has each row of a
+  shorter one 2^gap times, one after the other, so a device encodes and hashes the shorter one, and joins each hash with itself for the rest of the tree. The gap follows from the sizes alone, so a module has one root.
 
 **A run's modules have one proof of their own.** With their tables in every shard, a run of a hundred shards with CPython would pay for its three million lines a hundred times. So the shards have none
 (`system::Pair`): they read lines from the bus, and one more proof of the run, after all of theirs, has the tables of all modules on that bus. The first cells are there as well.
@@ -267,6 +269,8 @@ Proofs that aren't folded go by the same roots, which are open there: `src/modul
   | large | 1,376,000 | 237,000 | the shell with all of its commands (986,000 and 53,000) |
   | huge | 5,505,000 | 475,000 | CPython (3,070,000 and 468,000) |
 
+- **What a device makes itself**: roots of modules up to 1,000,000 bytes (`WASM_NATIVE_MAX_MODULE_BYTES`) that fit a small place. The metered checker takes 0.1 million units of fuel and 0.1 s for 2 to 18 KB, 1.1 million and 0.6 s
+  for 114 KB, and 9.6 million and 5.3 s for 837 KB, which fill the tables (Node 24, one run each, 96 MiB at most). The roots of Node.js, the shell and CPython have to come from the list with the image.
 - **There are three sets of places** (`SETS`): four small ones; two large and six small ones; and one huge, two large and 13 small ones. A run has the first set with room for its modules. Each module goes to the first place of
   its own size that is free, in the order of the certificate: the program, then libraries, then other programs. So whoever checks finds the same places. A place that is left has the root of an empty module, which is a constant
   (`own.roots`). A run with more modules is refused, and the message says which places there are.

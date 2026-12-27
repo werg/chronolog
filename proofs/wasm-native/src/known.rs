@@ -108,6 +108,8 @@ fn lines(n: u64) -> Chip {
     for i in 0..LINES {
         let mut line: [Lin; 6] = std::array::from_fn(|_| c.pinned());
         line[0] = &line[0] ^ n << LINE_BITS;
+        // So a line with nothing pinned is `NOTHING`
+        line[1] = &line[1] ^ NOTHING[1];
         for (push, reads) in [(true, Lin::default()), (false, read.shr(i).shl(63))] {
             let words = line.iter().cloned().chain([reads]).collect();
             c.flush(push, tag::ROM, &on, words);
@@ -152,7 +154,7 @@ fn cells(n: u64) -> Chip {
     c.finish()
 }
 
-/// A line that no row can read: the module of a place that is left empty has only this one.
+/// A line that no row can read. A table has it wherever the module has none.
 const NOTHING: [u64; 6] = [0, u64::MAX, 0, 0, 0, 0];
 
 /// The smallest tables with room for so many lines, cells and spaces.
@@ -166,7 +168,10 @@ pub fn chips(log_rows: [usize; 2], n: u64) -> [(Chip, usize); 2] {
 }
 /// How much the tables beside it have to take, as a power of two of words: they need as many rows of their array as the pinned one has.
 pub fn log_words(log_rows: [usize; 2]) -> usize {
-    PinSize::of_tables(&[(LINES * 6) << log_rows[0], WIDTH << log_rows[1]])
+    pin_size(log_rows).beside()
+}
+fn pin_size(log_rows: [usize; 2]) -> PinSize {
+    PinSize::of_tables(&[(LINES * 6) << log_rows[0], WIDTH << log_rows[1]]).expect("pinned columns")
 }
 /// The ends of its chain of rows: what the verifier pushes, and what it pulls.
 pub fn ends(log_rows: [usize; 2], n: u64) -> [(u64, Vec<u64>); 2] {
@@ -177,11 +182,40 @@ pub fn ends(log_rows: [usize; 2], n: u64) -> [(u64, Vec<u64>); 2] {
 pub struct Module {
     /// Rows of both tables, as powers of two.
     pub log_rows: [usize; 2],
-    /// Of both tables, row by row.
+    /// Of both tables, row by row, but for those that have nothing. Where a row is says [`Module::row`].
     pub pins: [Vec<u64>; 2],
     n_lines: usize,
+    spread: Spread,
+}
+
+/// Which rows of its tables a module has something in, if it is much smaller than they are: as many as make a row of the code, then a gap of `2^gap - 1` times as many before each of those. In such an order the codeword
+/// has each number `2^gap` times, one after the other (see [`crate::wide::Pins`]), so a root takes as long as the module is large, and not as its tables.
+#[derive(Clone, Copy, Debug)]
+struct Spread {
+    log_few: usize,
+    gap: usize,
+}
+impl Spread {
+    fn new(log_rows: [usize; 2], rows: [usize; 2]) -> Self {
+        // Two rows are in each number
+        let log_few = pin_size(log_rows).log_lanes + 1;
+        let gaps = log_rows.iter().zip(rows).map(|(log, rows)| {
+            let used = rows.div_ceil(1 << log_few).next_power_of_two().ilog2() as usize;
+            log.saturating_sub(log_few + used)
+        });
+        Self { log_few, gap: gaps.min().unwrap_or(0) }
+    }
+    fn row(self, i: usize) -> usize {
+        let Self { log_few, gap } = self;
+        (((i >> log_few) + 1 << gap) - 1) << log_few | i & ((1 << log_few) - 1)
+    }
 }
 impl Module {
+    /// The row of the table that has the module's `i`th row.
+    pub fn row(&self, i: usize) -> usize {
+        self.spread.row(i)
+    }
+
     /// `lines`: as the tuples have them but for how often they were read, with their numbers in the module. In tables that are as small as they can be.
     pub fn new(lines: &[[u64; 6]], cells: &[Cell], spans: &[Span]) -> Result<Self, Error> {
         Self::within(lines, cells, spans, log_rows([lines.len(), cells.len(), spans.len()]))
@@ -194,16 +228,16 @@ impl Module {
         if lines.len() > room[0] || cells.len() > room[1] || spans.len() > SPANS << log_rows[1] {
             return Err("tables that are too small for the module".into());
         }
-        // What is left over has the last line again: another copy of one is one of the module's as well
-        let last = lines.last().unwrap_or(&NOTHING);
-        let all = lines.iter().chain(std::iter::repeat(last)).take(room[0]);
-        let of_lines = all.flatten().copied().collect();
-        let mut of_cells = Vec::with_capacity(WIDTH << log_rows[1]);
-        for row in 0..1usize << log_rows[1] {
+        let mut of_lines: Vec<u64> = lines.iter().flat_map(|line| (0..6).map(|i| line[i] ^ NOTHING[i])).collect();
+        of_lines.resize(lines.len().div_ceil(LINES) * LINES * 6, 0);
+        // At least one, since the chain has to come to its end. A row that has nothing leads from 0 to 0, so it is in no chain
+        let rows = cells.len().div_ceil(CELLS).max(spans.len().div_ceil(SPANS)).max(1);
+        let mut of_cells = Vec::with_capacity(WIDTH * rows);
+        for row in 0..rows {
             let from = (row * CELLS).min(cells.len());
             let cells = &cells[from..(from + CELLS).min(cells.len())];
             let mut words = [0; ROW];
-            [words[0], words[1]] = [row as u64, row as u64 + 1];
+            [words[0], words[1]] = [row as u64, if row + 1 < rows { row as u64 + 1 } else { 1 << log_rows[1] }];
             for (i, cell) in cells.iter().enumerate() {
                 words[2] |= 1 << i;
                 words[3] |= (cell.entry as u64) << i;
@@ -226,6 +260,7 @@ impl Module {
         }
         Ok(Self {
             log_rows,
+            spread: Spread::new(log_rows, [lines.len().div_ceil(LINES), rows]),
             pins: [of_lines, of_cells],
             n_lines: lines.len(),
         })
@@ -239,13 +274,26 @@ impl Module {
     /// What the root stands for. It is the same for every place.
     pub fn pin(&self, log_inverse_rate: usize) -> Pinned<Packed> {
         let chips = self.chips(0);
-        pin(&chips.each_ref().map(|(c, n)| (c, *n)), &self.pins, log_inverse_rate)
+        pin(&chips.each_ref().map(|(c, n)| (c, *n)), &[0, 1].map(|t| self.table(t)), log_inverse_rate)
     }
 
-    /// Its root alone, for whoever proves nothing.
+    /// All rows of a table.
+    pub fn table(&self, t: usize) -> Vec<u64> {
+        let width = [LINES * 6, WIDTH][t];
+        let mut all = vec![0; width << self.log_rows[t]];
+        for (i, row) in self.pins[t].chunks_exact(width).enumerate() {
+            all[self.row(i) * width..][..width].copy_from_slice(row);
+        }
+        all
+    }
+
+    /// Its root alone, for whoever proves nothing. It takes as long as the module is large.
     pub fn root(&self, log_inverse_rate: usize) -> Root {
         let chips = self.chips(0);
-        root(&chips.each_ref().map(|(c, n)| (c, *n)), &self.pins, log_inverse_rate)
+        let Spread { log_few, gap } = self.spread;
+        // Only the rows that `row` gives are asked for
+        let nth = |row: usize| row >> (log_few + gap) << log_few | row & ((1 << log_few) - 1);
+        root(&chips.each_ref().map(|(c, n)| (c, *n)), &self.pins, nth, gap, log_inverse_rate)
     }
 
     /// Both tables in place `n` of a shard. `read`: which lines the run reads, by their numbers in the module; `gives`: whether this shard gives the cells. The first does both, and the others neither.
@@ -253,11 +301,11 @@ impl Module {
         let mut lines = vec![0; 1 << self.log_rows[0]];
         for line in read {
             assert!(line < self.n_lines, "a line of the module");
-            lines[line / LINES] |= 1 << (line % LINES);
+            lines[self.row(line / LINES)] |= 1 << (line % LINES);
         }
         let cells = vec![gives as u64; 1 << self.log_rows[1]];
         let [(a, log_a), (b, log_b)] = self.chips(n);
-        [a.fill_pinned(&self.pins[0], &lines, log_a), b.fill_pinned(&self.pins[1], &cells, log_b)]
+        [a.fill_pinned(&self.table(0), &lines, log_a), b.fill_pinned(&self.table(1), &cells, log_b)]
     }
 
     /// See [`ends`].

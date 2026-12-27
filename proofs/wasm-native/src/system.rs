@@ -150,8 +150,8 @@ pub fn pin(chips: &[(&Chip, usize)], pins: &[Vec<u64>], log_inverse_rate: usize)
     places.pin(&columns, &ntt(places.log_domain()))
 }
 
-/// Only the root of the same, with room for hardly more than what is given.
-pub fn root(chips: &[(&Chip, usize)], pins: &[Vec<u64>], log_inverse_rate: usize) -> Root {
+/// Only the root of the same, with room for hardly more than what is given: all rows that have something. They are the last ones of each `2^gap` rows of the code, and `nth` says which of those in `pins` a row is.
+pub fn root(chips: &[(&Chip, usize)], pins: &[Vec<u64>], nth: impl Fn(usize) -> usize + Sync, gap: usize, log_inverse_rate: usize) -> Root {
     assert_eq!(pins.len(), chips.len());
     let of: Vec<(usize, usize)> = chips.iter().map(|(c, n)| (c.pinned_words().0, *n)).collect();
     for ((n, log), pins) in of.iter().zip(pins) {
@@ -162,9 +162,9 @@ pub fn root(chips: &[(&Chip, usize)], pins: &[Vec<u64>], log_inverse_rate: usize
     // They are given row by row
     let word = |t: usize, at: usize| {
         let (n, log) = of[t];
-        pins[t].get((at & ((1 << log) - 1)) * n + (at >> log)).copied().unwrap_or(0)
+        pins[t].get(nth(at & ((1 << log) - 1)) * n + (at >> log)).copied().unwrap_or(0)
     };
-    places.root::<Packed, _>(word, &ntt(places.log_domain()))
+    places.root::<Packed, _>(word, gap, &ntt(places.log_domain() - gap))
 }
 
 fn ntt(log_domain: usize) -> NeighborsLastMultiThread<GaoMateerPreExpanded<B128>> {

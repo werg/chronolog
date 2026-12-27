@@ -637,6 +637,10 @@ impl Known {
     fn by((outline, Modules(modules)): (Outline, Modules), log_inverse_rate: usize) -> Result<Self, Error> {
         let hash = |m: &Module| {
             let mut hash = blake3::Hasher::new();
+            // The same rows have another root in larger tables
+            m.log_rows.iter().for_each(|log| {
+                hash.update(&(*log as u64).to_le_bytes());
+            });
             for pins in &m.pins {
                 hash.update(&(pins.len() as u64).to_le_bytes());
                 pins.iter().for_each(|w| {

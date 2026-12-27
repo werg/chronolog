@@ -149,12 +149,12 @@ fn a_row_of_cells_cant_be_kept_back() {
     let lines = [in_place(module_lines(9, 1)[0], 1)];
         let whole = Tables::of(&[(1, &one)], &[0], &[true]);
     assert!(whole.even(&boundary(&[(1, &one)], &[9], &lines, &given)));
-    // Its spaces are in the first three rows, and its cells in the first nine
-    for back in [0, 3, 8, 15] {
+    // Its spaces are in the first three rows, and its cells in all nine
+    for back in [0, 3, 8] {
         let mut on = vec![1; 1 << one.log_rows[1]];
-        on[back] = 0;
+        on[one.row(back)] = 0;
         let mut tables = Tables::of(&[(1, &one)], &[0], &[true]);
-        tables.shards[0][1] = tables.chips[1].fill_pinned(&one.pins[1], &on, one.log_rows[1]);
+        tables.shards[0][1] = tables.chips[1].fill_pinned(&one.table(1), &on, one.log_rows[1]);
         let left = given.chunks(CELLS).enumerate().filter(|(row, _)| *row != back);
         let left: Vec<_> = left.flat_map(|(_, cells)| cells.to_vec()).collect();
         assert!(tables.rows_hold());
