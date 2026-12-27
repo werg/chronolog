@@ -1,4 +1,4 @@
-import { EntryHistory, noRows, type FoldedEntry } from '@chronolog/kernel'
+import { EntryHistory, noRows, partOutcome, type FoldedEntry } from '@chronolog/kernel'
 import { check, checkWhole, Tree } from '@chronolog/state-tree'
 import { describe, expect, it } from 'vitest'
 import { DomainTree, stateKeyOf } from './domain-tree.js'
@@ -50,6 +50,15 @@ describe.each([['public', false], ['private', true]] as const)('what came of an 
     expect(check(tree.root, way, tree.prove(way))).toMatchObject({ found: 'value', value: 'not_now' })
     expect(checkWhole(tree.root, ['parts', 0], tree.proveWhole(['parts', 0], { answer: { n: 150 } }), { answer: { n: 150 } })).toBe(true)
     tree.release()
+  })
+
+  it('names the topic below whose program refused, and shows that there is none where the one that was asked did', () => {
+    const refused = { factId: id(1), index: 0, topic: 'bank', status: 'rejected', reason: 'not_now', usage: { steps: 0 } as never, totalFuel: 0 } as const, part = ['parts', 0], at = 'bank/deal/1'
+    const below = outcomeTree({ ...outcome(1, isPrivate), parts: [partOutcome({ ...refused, at })] }), here = outcomeTree({ ...outcome(1, isPrivate), parts: [partOutcome(refused)] })
+    expect(check(below.root, [...part, 'at'], below.prove([...part, 'at']))).toMatchObject({ found: 'value', value: at })
+    expect(checkWhole(here.root, part, here.proveWhole(part, { refused: 'not_now' }), { refused: 'not_now' })).toBe(true)
+    expect(checkWhole(below.root, part, below.proveWhole(part, { refused: 'not_now', at }), { refused: 'not_now' })).toBe(false)
+    for (const tree of [below, here]) tree.release()
   })
 
   it(isPrivate ? 'is hidden from whoever guesses it' : 'is the same for everybody', () => {

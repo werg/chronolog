@@ -4,7 +4,9 @@
 \*
 \*     root / ledger / guild / deal / part
 \*
-\* A topic's row (program, state, end) is changed by a topic above it, by its rights, and the root's program by a step
+\* A topic's row (program, state, end) stands in the topic's own tree, where only the runner writes. So there is no second
+\* table: no row there means that nothing began ("free"), and one that ended stays.
+\* It is changed by a topic above it, by its rights, and the root's program by a step
 \* of the log's signers. One condition says: whoever changes the deal needs two thirds of the members. It stands in the
 \* state of the root, the ledger or the guild (`holder`), and that program asks for it. A program that was exchanged for a
 \* bad one asks for nothing. `part` is a name inside the deal: what stands there is the deal's, until a topic begins there.
@@ -18,7 +20,8 @@
 \* (B) It is asked for changes above the place too: to end a topic above, or have it go back, takes the deal along; and to
 \*     exchange the program that asks, or one above that, leaves nobody who asks.
 \* (C) Who is asked is protected by the same condition: to let people into the set that votes, or take some out.
-\* (D) Names that were used stay apart from the state that goes back.
+\* (D) A state that goes back to a time before a topic began leaves that topic's row, as ended. Were it gone with the state,
+\*     the name could be given again.
 \* (E) Where no row gives `replace`, nobody ends a topic above or has it go back either, before the rules are changed.
 \*
 \* THE SIGNERS' STEP TAKES NO VOTE of those below, and that is meant. A condition is a rule of the program above, and goes when
@@ -32,7 +35,7 @@ VARIABLES
   holder,  \* In whose state the condition stands
   asks,    \* Whether it still stands there
   row,     \* At each name: nothing yet ("free"), the program that was agreed on ("good"), another ("bad"), or "ended"
-  used,    \* Names that were given
+  used,    \* Names that were given. Nothing asks for it: it only shows whether the rows say as much
   twice,   \* Whether one was given again
   crowd,   \* Whether one admin changed the set that votes, so that those of their choice are two thirds
   plan,    \* The change that was voted for last, and whether those who were members before made it pass
@@ -135,11 +138,11 @@ End(a, t) ==
   /\ Do(<<"end", t>>, a, [u \in Topics |-> IF u = t \/ (u \in Below(t) /\ On(u)) THEN "ended" ELSE row[u]])
   /\ asks' = (asks /\ holder \notin {t} \cup Below(t))
   /\ UNCHANGED <<holder, used, twice, crowd, gives>>
-\* To a time before the deal and before the condition. What the names were used for stays known (D)
+\* To a time before the deal and before the condition (D)
 Back(a, t) ==
   /\ Controls(a, t)
   /\ May(<<"back", t>>)
-  /\ Do(<<"back", t>>, a, [u \in Topics |-> IF u \in Below(t) \cap {"deal", "part"} THEN "free" ELSE row[u]])
+  /\ Do(<<"back", t>>, a, [u \in Topics |-> IF u \in Below(t) \cap {"deal", "part"} /\ row[u] # "free" THEN "ended" ELSE row[u]])
   /\ asks' = (asks /\ holder \notin {t} \cup Below(t))
   /\ UNCHANGED <<holder, used, twice, crowd, gives>>
 Begin(a, t, p) ==
@@ -148,7 +151,6 @@ Begin(a, t, p) ==
   /\ a \in Above(t)
   /\ row[t] = "free"
   /\ \A u \in Above(t) : On(u)
-  /\ t \notin used
   /\ t = "part" => May(<<"begin", t>>)
   /\ Do(<<"begin", t>>, a, [row EXCEPT ![t] = p])
   /\ used' = used \cup {t}
