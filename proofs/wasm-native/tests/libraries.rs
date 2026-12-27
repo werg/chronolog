@@ -112,6 +112,9 @@ fn a_library_is_called_as_by_the_reference() {
 
 /// A program for libraries that want something of it, which says with its exit code what the body makes of them.
 fn main(body: &str) -> Vec<u8> {
+    main_with("", body)
+}
+fn main_with(items: &str, body: &str) -> Vec<u8> {
     wat::parse_str(format!(
         r#"(module
           (import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))
@@ -135,6 +138,7 @@ fn main(body: &str) -> Vec<u8> {
             (local.get $at))
           (func $twice (export "twice") (type $one) (i32.mul (local.get 0) (i32.const 2)))
           (func $other (type $one) (i32.add (local.get 0) (i32.const 1)))
+          {items}
           (func (export "_start") (local $a i32) (local $b i32) (local $c i32) {body}))"#
     ))
     .unwrap()
@@ -245,6 +249,39 @@ fn a_library_is_refused_after_its_names_are_found() {
         let (run, name) = stated::run_process(&program, &module, of(), MOST).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert_eq!(name, theirs.stated.names.run, "{what}");
         assert!(sound(&program, &run), "{what}");
+    }
+}
+
+/// A library has other lines for programs with exceptions than for those without, and both forms go by one hash. A run with the wrong one has no proof, whatever it would come to.
+#[test]
+fn a_library_has_the_form_that_its_program_wants() {
+    const EXCEPTIONS: &str = r#"(global (export "__chronolog_exn") (mut i64) (i64.const 0))"#;
+    let missing = library(16, 0, "", r#"(import "env" "nobody" (func (param i32) (result i32))) (func (export "f") (param i32) (result i32) (local.get 0))"#);
+    let loads = "(local.set $a (call $dlopen (i32.const 64) (i32.const 2)))";
+    let calls = format!("{loads} (call $exit (call_indirect (type $one) (i32.const 1) (call $dlsym (local.get $a) (i32.const 128))))");
+    let fails = format!("{loads} (call $exit (i32.load8_u offset=13 (call $dlerror)))");
+    for (what, one, body) in [("a call", &one(), &calls), ("a name is missing", &missing, &fails)] {
+        let all = [EXCEPTIONS, ""].map(|items| {
+            let module = main_with(items, body);
+            let of = || asked(&[("one.so", one)]);
+            let program = program(&module, &of());
+            let (_, name) = stated::run_process(&program, &module, of(), MOST).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(name, reference::run(of(), &module).unwrap().stated.names.run, "{what}");
+            (program, module, of())
+        });
+        for (n, (program, module, of)) in all.iter().enumerate() {
+            let theirs = &all[1 - n].0;
+            // The library is the only other module, with all that is said of it
+            let first = Space::Facts.first_cell() + 2 * lower::program::FACTS_CELLS;
+            let of_library = |cell: &(u64, u64)| cell.0 >= first;
+            let mut wrong = program.clone();
+            wrong.others = theirs.others.clone();
+            wrong.facts.retain(|f| !of_library(f));
+            wrong.facts.extend(theirs.facts.iter().filter(|f| of_library(f)));
+            assert!(wrong.facts != program.facts, "{what}");
+            let request = lower::request(&of.encode(&blob_dag_hash(module)));
+            assert!(wrong.run(&request, MOST).is_err(), "{what} {n}");
+        }
     }
 }
 

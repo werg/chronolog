@@ -435,10 +435,8 @@ impl LiveInstance {
             }
             resolved.push(all);
         }
-        let exceptions = self.dl().exceptions;
         for (i, p) in plan.iter().enumerate() {
-            // Its lines are there for programs of one kind, and its globals once for each program
-            must(p.of.exceptions == exceptions);
+            // Its globals are there once for each program
             if !p.of.refused.is_empty() {
                 return link(format!("{}: refused ({})", p.path, p.of.refused));
             }
@@ -529,6 +527,8 @@ impl LiveInstance {
             File::Refused(why) => return link(format!("{path}: {why}")),
             File::Library(of) => of,
         };
+        // It has other lines for programs with exceptions than for those without. Whoever makes the proof may have brought the wrong ones, and nothing that they say counts
+        must(of.exceptions == self.dl().exceptions);
         let from = match path.rfind('/') {
             Some(0) | None => "/",
             Some(i) => &path[..i],
