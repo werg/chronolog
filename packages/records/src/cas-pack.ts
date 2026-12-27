@@ -51,6 +51,7 @@ export interface StreamDecodeCasPackOptions {
   readonly maxNodes: number
   readonly maxNodeBytes: number
   readonly signal?: AbortSignal
+  /** One call after the other. The next nodes are read and checked while it works on these, so at most two batches are held. */
   readonly onBatch: (nodes: readonly VerifiedPackNode[]) => Promise<void>
 }
 
@@ -89,6 +90,8 @@ export async function streamDecodeCasPack(
 
   let pendingFrames: Uint8Array[] = []
   let pendingBytes = 0
+  /** What `onBatch` is at. */
+  let taking: Promise<void> = Promise.resolve()
 
   const flushPending = async (): Promise<void> => {
     if (pendingFrames.length === 0) return
@@ -113,7 +116,11 @@ export async function streamDecodeCasPack(
       for (const link of decoded.links) allowed.add(link)
       verified.push({ hash, encoded, payloadBytes: decoded.bytes.byteLength, links: decoded.links })
     }
-    await onBatch(verified)
+    await taking
+    signal?.throwIfAborted()
+    taking = onBatch(verified)
+    // Heard by whoever awaits it next
+    taking.catch(() => undefined)
   }
 
   let carry: Uint8Array = new Uint8Array(0)
@@ -192,6 +199,7 @@ export async function streamDecodeCasPack(
 
     if (ended === null) throw new Error('CAS_PACK_TRUNCATED')
     await flushPending()
+    await taking
     if (!received.has(rootHash)) throw new Error('CAS_PACK_INCOMPLETE:missing_root')
     const frontier: string[] = []
     for (const hash of allowed) {
@@ -208,6 +216,8 @@ export async function streamDecodeCasPack(
       frontier,
     }
   } catch (err) {
+    // Nobody works on a batch any more once this has failed
+    await taking.catch(() => undefined)
     try { await reader.cancel() } catch { /* ignore cancel errors */ }
     throw err
   } finally {

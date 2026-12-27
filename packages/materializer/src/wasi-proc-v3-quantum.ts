@@ -26,6 +26,7 @@ import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
   CAS_BLOB_ENCODING_HEADER,
+  CAS_NODES_AT_ONCE,
   CasContentInvalidError,
   CasMissingNodeError,
   casRef,
@@ -1373,7 +1374,7 @@ class StepSideBuilds {
 
 /**
  * Fault a checkpoint memory file's whole graph (manifest, interior nodes, pages) into the retained
- * cache level by level, 64 nodes at a time, so a cold resume costs one pass over the image instead
+ * cache level by level, `CAS_NODES_AT_ONCE` at a time, so a cold resume costs one pass over the image instead
  * of one restart per missing page. Bounded by the nodes a `memoryBytes` image can have; the first
  * missing node, in level order, is reported as the missing dependency.
  */
@@ -1384,8 +1385,8 @@ async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string,
   let level = [rootHash]
   while (level.length > 0) {
     const next: string[] = []
-    for (let at = 0; at < level.length; at += 128) {
-      const batch = level.slice(at, at + 128)
+    for (let at = 0; at < level.length; at += CAS_NODES_AT_ONCE) {
+      const batch = level.slice(at, at + CAS_NODES_AT_ONCE)
       const toLoad = batch.filter(hash => lookupStreamedLeaf(hash) === null)
       const loaded = toLoad.length > 0 ? await cas.ensureLoadedMany(toLoad, partition) : []
       for (const [i, hash] of toLoad.entries()) {

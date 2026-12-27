@@ -171,6 +171,8 @@ const CAS_WRITE_BYTES = 8 * 1024 * 1024
 const MAX_WHOLE = 16_384
 /** Max keys per single `BytesStore.getMany` call (`BYTES_STORE_CONDITIONAL_BATCH_LIMIT`). */
 const CAS_GET_MANY_CHUNK = 128
+/** What `getMany` reads side by side. Who reads a graph level by level asks for so many at a time: with fewer, each batch waits for the one before. */
+export const CAS_NODES_AT_ONCE = CAS_READS_AT_ONCE * CAS_GET_MANY_CHUNK
 
 /** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. `own`: as `hashAgainstExpected`'s. */
 async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[], own = false): Promise<void> {
@@ -1804,7 +1806,7 @@ export class ContentAddressedStore {
 
   /**
    * Load the whole graph under `root` into the nodes this store's readers retain, breadth first,
-   * 128 reads at a time, for a reader holding `retainReads()` that would otherwise restart once per
+   * `CAS_NODES_AT_ONCE` at a time, for a reader holding `retainReads()` that would otherwise restart once per
    * missing node. Best effort: a node the store does not hold is skipped (a read that needs it
    * still faults on it). A graph past the retained bound is not held: loading stops at the bound
    * and releases what it added. Returns whether the whole graph is held. Loading changes what is in memory, never what a read returns.
@@ -1819,8 +1821,8 @@ export class ContentAddressedStore {
     let complete = true
     while (level.length > 0) {
       const next: string[] = []
-      for (let at = 0; at < level.length; at += 128) {
-        const batch = level.slice(at, at + 128)
+      for (let at = 0; at < level.length; at += CAS_NODES_AT_ONCE) {
+        const batch = level.slice(at, at + CAS_NODES_AT_ONCE)
         // Read without caching: the retained set holds them, and the LRU keeps serving other readers.
         const nodes = await this.getMany(batch, allowedPartition, { cache: false, view: true })
         for (const [i, node] of nodes.entries()) {
@@ -2429,13 +2431,12 @@ export class ContentAddressedStore {
           reach(staged?.node.links ?? cached?.node?.links ?? trustedCasNodeLinks(held.encoded), next)
         } else unheld.push(hash)
       }
-      for (let at = 0; at < unheld.length; at += CAS_GET_MANY_CHUNK) {
-        const chunk = unheld.slice(at, at + CAS_GET_MANY_CHUNK)
-        const stored = await readBytesMany(this.#store, chunk.map(hash => this.#key('public', hash)))
+      for (let at = 0; at < unheld.length; at += CAS_NODES_AT_ONCE) {
+        const chunk = unheld.slice(at, at + CAS_NODES_AT_ONCE)
+        const stored = await this.#readBodies(chunk, 'public', epoch, false)
         // A sweep between reads may have removed what was read: start again, as reads do
-        if (epoch !== this.#sweepEpoch) return this.exportOwnBodies(rootList)
-        for (let i = 0; i < chunk.length; i++) {
-          const body = stored[i] ?? null
+        if (stored === null) return this.exportOwnBodies(rootList)
+        for (const [i, body] of stored.entries()) {
           if (body === null) return null
           const plain = isCompressedCasBody(body) ? this.#readBody(body, 'public', chunk[i]!)! : body
           out.push({ hash: chunk[i]!, body: copyBytes(body) })
@@ -2455,7 +2456,7 @@ export class ContentAddressedStore {
       if (HEX32.test(hash) && !visited.has(hash)) { visited.add(hash); queue.push(hash) }
     }
     while (queue.length > 0) {
-      const batch = queue.splice(0, CAS_GET_MANY_CHUNK)
+      const batch = queue.splice(0, CAS_NODES_AT_ONCE)
       const nodes = await this.getMany(batch, 'any', { cache: false, view: true })
       for (const node of nodes) {
         if (node === null) continue
@@ -2479,7 +2480,7 @@ export class ContentAddressedStore {
       if (HEX32.test(hash) && !known.has(hash) && !visited.has(hash)) { visited.add(hash); queue.push(hash) }
     }
     while (queue.length > 0) {
-      const batch = queue.splice(0, CAS_GET_MANY_CHUNK)
+      const batch = queue.splice(0, CAS_NODES_AT_ONCE)
       const nodes = await this.getMany(batch, 'any', { cache: false, view: true })
       for (const node of nodes) {
         if (node === null) continue

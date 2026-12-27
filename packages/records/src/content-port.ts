@@ -1,5 +1,5 @@
 import { MemoryBytesStore, type BytesStore } from './bytes-store.js'
-import type { CasPartition, ContentAddressedStore } from './cas.js'
+import { CAS_NODES_AT_ONCE, type CasPartition, type ContentAddressedStore } from './cas.js'
 
 /**
  * Content of one thread for a program in another, over a port that both also use for something else: the program's side is a store
@@ -19,8 +19,6 @@ interface Fails { readonly contentGive: number; readonly error: string }
 
 /** An answer goes on its way once it has this much: the asker works on it meanwhile, and neither side holds more than one twice. */
 export const CONTENT_ANSWER_BYTES = 4 * 1024 * 1024
-/** Read together, which the store does side by side. */
-const READ_AT_ONCE = 512
 const KEY = /^cas\/(pub|priv)\/([0-9a-f]{64})$/u
 
 const contentKey = (key: string): { readonly partition: CasPartition; readonly hash: string } | null => {
@@ -118,8 +116,8 @@ export function giveContent(port: ContentPort, cas: Pick<ContentAddressedStore, 
       bytes = 0
       port.postMessage({ contentGive: id, sizes, bytes: all } satisfies Gives, [all.buffer])
     }
-    for (let from = 0; from < keys.length; from += READ_AT_ONCE) {
-      const asked = keys.slice(from, from + READ_AT_ONCE).map(key => {
+    for (let from = 0; from < keys.length; from += CAS_NODES_AT_ONCE) {
+      const asked = keys.slice(from, from + CAS_NODES_AT_ONCE).map(key => {
         const node = contentKey(key)
         if (node === null) throw new Error('CONTENT_KEY_INVALID')
         return node
