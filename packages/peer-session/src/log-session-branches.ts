@@ -4,7 +4,7 @@ import { exactNames, needsBindingSync, syncBinding } from './binding-sync.js'
 import { domainLabel, settingsOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
-import { assertKnownOptions, bytesToHex, optionKeys, ROOT_TOPIC, setOwn, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, ROOT_TOPIC, setOwn, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import {
   reconstructCleanForkDb,
   type CleanForkReconstructionResult,
@@ -55,6 +55,7 @@ import { haveKeys, openOwn, refusePrivate } from './log-session-authoring.js'
 import type { LogSessionDerivationsAccess } from './log-session-derivations.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
+import type { DomainWithDrafts, DraftSays } from './log-drafts.js'
 import type { BlobAsked } from './process-prefetch.js'
 
 export interface LogSessionBranchesAccess {
@@ -135,20 +136,20 @@ export interface LogSessionBranchesAccess {
  * says and what it is written on: the same write simulated and then applied is the same entry, and finds the same runs.
  */
 async function isolatedEntry(session: LogSessionBranchesAccess, spec: DomainRecord, engine: DomainFoldEngine, parts: Parameters<SessionBranchEngine['apply']>[0], options: CandidateSimulationOptions) {
-  const at = options.authorTimeMs ?? session.now()
+  const at = options.authorTimeMs ?? session.now(), by = options.by?.id ?? session.identity.id
   const draft = {
-    at, commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input })), notes: session.guestCredentialNotes(spec),
+    at, commands: parts.map(p => ({ topic: p.topic, command: p.command, input: p.input })), notes: options.by?.notes ?? session.guestCredentialNotes(spec),
     expects: options.expects ?? [], content: [...options.content ?? []].sort(), family: options.family ?? null, shown: options.shown?.rows ?? [],
     // What it would do once its author agreed
     approved: true,
   }
   const key: Uint8Array = sha256Sync(encodeKernelCbor([spec.domain, draft, options.request ?? null, parts.map(p => engine.getTopicLastOp(p.topic))]))
-  const said = { ...draft, request: options.request ?? { id: bytesToHex(key) } }, { entry } = openOwn(session, spec.domain, said, key)
+  const said = { ...draft, request: options.request ?? { id: bytesToHex(key) } }, { entry } = openOwn(session, spec.domain, said, key, by)
   // Whose signatures its commands carry, as `stageAuthored` names them and has their keys: a batch program refuses an entry that leaves one out
-  const signers = engine.signersOf(entry).filter(id => bytesToHex(id) !== session.identity.id)
+  const signers = engine.signersOf(entry).filter(id => bytesToHex(id) !== by)
   if (signers.length === 0) return { entry, key: bytesToHex(key) }
   await haveKeys(session, signers)
-  return { entry: openOwn(session, spec.domain, { ...said, signers }, key).entry, key: bytesToHex(key) }
+  return { entry: openOwn(session, spec.domain, { ...said, signers }, key, by).entry, key: bytesToHex(key) }
 }
 
 /** Candidates and local branches both fold one isolated entry. Only
@@ -605,6 +606,32 @@ export async function simulateCommand(session: LogSessionBranchesAccess, params:
   const candidate = await openCandidate(session, domain, { trial: trial === true })
   const run = await candidate.simulate(parts, options)
   return { outcomes: run.outcomes, topicStates: await namedStates({ getTopicState: topic => run.topicState(topic) }, states), onlyRead: run.onlyRead }
+}
+
+/** `domain` as this device has it, with `drafts` on it, each as the entry of its author. What one of them is refused for leaves the others as they are. */
+export async function withDrafts(session: LogSessionBranchesAccess, domain: string, drafts: readonly { readonly by: PrincipalId; readonly says: DraftSays }[], trial: boolean): Promise<DomainWithDrafts> {
+  const spec = session.domainSpecs.get(domain)
+  if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+  const live = session.engines.get(domain)!, family = drafts.some(d => d.says.family) ? (await session.familyRootIfCopy()).familyRootLogId ?? session.logId : null
+  let engine = trial ? live.trial() : live.ahead.clone()
+  await session.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+  const refused: (string | null)[] = [], authority = session.makeAuthorityOracle()
+  for (const { by, says } of drafts) {
+    const next = engine.clone()
+    try {
+      const { outcomes } = await foldIsolated(session, spec, next, says.commands, {
+        by: { id: by, notes: says.notes }, authorTimeMs: says.atMs, request: { id: says.request }, content: says.content, family: says.family ? family : null,
+      }, { authority })
+      const not = outcomes.find(o => o.status !== 'accepted')
+      refused.push(not === undefined ? null : not.reason ?? not.status)
+      engine = next
+    } catch (error) {
+      if (error instanceof FoldInterruptedError && error.reason === 'fact-unfinished') throw error
+      // It can't run here yet, or is no entry at all: the others can
+      refused.push(error instanceof FoldInterruptedError ? error.reason : error instanceof Error ? error.message : String(error))
+    }
+  }
+  return { refused, query: (topic, input) => session.queryEngine(engine, topic, input), topicState: topic => engine.getTopicState(topic) }
 }
 
 /** Copies of the states of the topics that a caller named. One that is still in storage is loaded. */

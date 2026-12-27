@@ -10,7 +10,7 @@ import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations/clean-fork'
 import type { ComputeRunner, DomainFoldEngine, GuestLimits, JetRegistry } from '@chronolog/kernel'
-import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
+import type { ShownRows, WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, EntryStatement, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
 import type { NegentropyMessage } from '@chronolog/kernel/negentropy'
 import type { KeptEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
@@ -845,6 +845,8 @@ export interface CandidateSimulationOptions {
   /** Content ids the write declares beyond its parts' references (`LogSubmission.content`): what its programs may read. */
   readonly content?: readonly string[]
   readonly shown?: ShownWithKeys
+  /** Whose write it is, and what the entry says of that: this device's, if nothing is said. */
+  readonly by?: { readonly id: PrincipalId; readonly notes: readonly EntryStatement[] }
   /** Stops a one-shot run of this simulation on a run lane at once (`modules.derive.runLane`); it then rejects with the reason. */
   readonly signal?: AbortSignal
 }

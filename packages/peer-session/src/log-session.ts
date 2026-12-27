@@ -208,6 +208,7 @@ import type * as LogContentProbe from './log-content-probe.js'
 import type { ContentToSend, walkContent as WalkContentFn } from './log-content-probe.js'
 import { casNodeNamed, CONTENT_TREE_FETCH_LIMITS, type ContentFetchLimits } from './content-limits.js'
 import type { LogSessionBranchesAccess, SessionOpenBranchOptions } from './log-session-branches.js'
+import type { DomainWithDrafts, DraftSays } from './log-drafts.js'
 import {
   type LogSessionDerivationsAccess, type OwnDraft,
   ingestClaims,
@@ -6787,12 +6788,19 @@ export class LogSession {
     return this.#whileOpen(async () => {
       if (params.shown !== undefined) await this.#takeShown(params.shown)
       const topics = params.parts.map(p => p.topic), domain = this.domainOfAll(topics)
-      await this.arrived([domain], params.signal)
+      return this.#onFolded(domain, topics, params.signal, async pending => (await branches()).simulateCommand(this.#branchesAccess, { ...params, domain, trial: pending }))
+    })
+  }
+
+  /** What `run` finds on this device's state of `domain`, once all that `topics` rest on is folded. `pending`: other entries wait. */
+  #onFolded<T>(domain: string, topics: readonly string[], signal: AbortSignal | undefined, run: (pending: boolean) => Promise<T>): Promise<T> {
+    return this.#whileOpen(async () => {
+      await this.arrived([domain], signal)
       if (this.#pendingSteps.has(domain)) await this.#withDomainLock(domain, () => this.#actOnPending(domain, this.#untilFolded(domain, topics)))
       for (;;) {
         const pending = this.#pendingSteps.has(domain)
         try {
-          return await (await branches()).simulateCommand(this.#branchesAccess, { ...params, domain, trial: pending })
+          return await run(pending)
         } catch (err) {
           // Its programs read another topic that waits
           if (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished' || !await this.#withDomainLock(domain, () => this.#actOnPending(domain, once(topics)))) throw err
@@ -6800,6 +6808,20 @@ export class LogSession {
       }
     })
   }
+
+  /** `domain` as it will be once `drafts` are entries of their authors (log-drafts.ts). It stays as it is, whatever the log does meanwhile. */
+  withDrafts(domain: string, drafts: readonly { readonly by: PrincipalId; readonly says: DraftSays }[]): Promise<DomainWithDrafts> {
+    return this.#onFolded(domain, [...new Set(drafts.flatMap(d => d.says.commands.map(c => c.topic)))], undefined, async pending =>
+      (await branches()).withDrafts(this.#branchesAccess, domain, drafts, pending))
+  }
+
+  /** What entries of this device in `domain` say of it as a guest now. */
+  guestNotes(domain: string): readonly EntryStatement[] { return this.#guestCredentialNotes(this.#domainSpecs.get(domain)!) }
+
+  #written: ((author: PrincipalId, request: string, atMs: number) => void) | null = null
+
+  /** Tells `listener` of each entry that comes to be held here, by whom and for which request it is. */
+  onWritten(listener: (author: PrincipalId, request: string, atMs: number) => void): void { this.#written = listener }
 
   /**
    * Make a write that perhaps changes nothing (`readOrWrite`): what it answers if its programs end soon and only read, or what `write` made of it. `write` authors
@@ -13560,6 +13582,7 @@ export class LogSession {
         if (this.#domainSpecs.has(domain)) this.#noteKnown(domain, row.copy)
         if (!isNew || entry === null || !this.#domainSpecs.has(domain)) return
         this.#noteOwnRequest(domain, entry)
+        if (entry.request !== null) this.#written?.(entry.by, entry.request.id, entry.head.at!)
         this.#ingestClaims(domain, entry)
         if (this.#anybodyWrites(domain)) this.#spared.note(domain, this.#personOf(entry), entry.head.at!, entry.id)
       },

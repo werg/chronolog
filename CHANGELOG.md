@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Drafts: writes that are still open** ([DRAFTS.md](docs/DRAFTS.md)). `app.draft({ updates })` shows the others at once what somebody types, drags or draws; `amend` changes it, and it becomes one signed entry
+  when it ends, by itself or with `end()`. `app.drafts.view()` is the state with everybody's drafts in it. The entry takes over what ran for its draft.
+
 ### On-log modules
 
 ## [0.11.0] - 2026-12-27
