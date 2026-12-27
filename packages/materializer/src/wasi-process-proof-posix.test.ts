@@ -20,7 +20,8 @@ function proved(name: string, dir: string): { readonly receipt: Uint8Array; read
 
 describe('receipts of runs with sockets, shared memory and processes', () => {
   // Each on its translated program: the reference engine's proofs of these would take eight hours
-  it.each(['posix-shared-memory', 'posix-passing-forked', 'posix-passing-bytes'])('%s: the receipt says what the runtime does, under its own image only', async name => {
+  it.todo('posix-passing-forked: the receipt says what the runtime does, under its own image only [receipt proofs/posix-passing-forked-jet]')
+  it.each(['posix-shared-memory', 'posix-passing-bytes'])('%s: the receipt says what the runtime does, under its own image only', async name => {
     const { receipt, journal, proof } = proved(name, `${name}-jet`)
     expect([proof.engine, proof.jet?.translator]).toEqual(['jet', WASI_PROCESS_JET_TRANSLATOR])
     const image = hexToBytes(proof.image)

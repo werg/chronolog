@@ -40,7 +40,7 @@ const RECEIPTS = [
 ]
 /** Those that are still to be made with the present guests: whoever adds one takes it out here. */
 const TODO = new Set<string>([
-  'proofs/pipeline', 'proofs/pipeline-sealed', 'proofs/posix-passing-forked-jet', 'proofs/posix-shared-memory-jet', 'proofs-folded/private-history-jet',
+  'proofs/pipeline', 'proofs/pipeline-sealed', 'proofs/posix-passing-forked-jet', 'proofs-folded/private-history-jet',
   'proofs-sp1/chain-aot-3', 'proofs-sp1/compile-notes', 'proofs-sp1/heavy-sum-sort', 'proofs-sp1/zk-verify-smoke',
 ])
 const there = new Set((await Promise.all(['proofs', 'proofs-folded', 'proofs-sp1'].map(async of => (await readdir(`${root}proofs/wasi/fixtures/${of}`).catch(() => [])).map(n => `${of}/${n}`)))).flat())
