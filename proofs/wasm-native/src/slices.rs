@@ -1,7 +1,7 @@
 //! A long job, proved slice by slice (docs/WASM_NATIVE_JOBS.md). A slice goes from one saved state to the next, and its name says both, so that slices with fitting names are one job. For now of one
 //! process that reads its input, writes its outputs and has no files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chronolog_run_statement::{Digest, SliceEnd, slice_outcome};
 use chronolog_wasi_proof_core::{
@@ -17,7 +17,7 @@ use crate::{
     Error,
     lower::{self, slices::at_border},
     machine::{
-        ALONE, Border, GLOBALS, GUEST_PAGES, MEMORY_MASK, Program, Run, Runs, SYSTEM_MEMORY,
+        ALONE, Border, GLOBALS, GUEST_PAGES, MEMORY_MASK, Passes, Program, Run, Runs, SYSTEM_MEMORY,
         memory_of,
     },
     stated::{self, Proof},
@@ -45,16 +45,27 @@ pub struct Kept {
     pub written: [u64; 2],
 }
 
-/// A store that has nothing yet.
-struct Empty;
-impl Nodes for Empty {
-    fn children(&mut self, _: &Digest) -> Children {
-        [HOLE; _]
+/// The nodes of a memory's tree by their hashes, and those that a slice was asked for, in this order.
+#[derive(Default)]
+struct Tree {
+    nodes: HashMap<Digest, Children>,
+    asked: Vec<Children>,
+}
+impl Nodes for Tree {
+    fn children(&mut self, of: &Digest) -> Children {
+        self.asked.push(self.nodes[of]);
+        self.nodes[of]
+    }
+    fn made(&mut self, hash: &Digest, children: &Children) {
+        self.nodes.insert(*hash, *children);
     }
 }
 impl Kept {
     /// Its memory as the runtime's tree.
     pub fn pages(&self) -> Pages {
+        self.tree().expect("pages in order").0
+    }
+    fn tree(&self) -> Result<(Pages, Tree), Error> {
         let page = |(number, bytes): (&u32, &Vec<u8>)| Page {
             number: *number,
             was: HOLE,
@@ -66,7 +77,9 @@ impl Kept {
             root: HOLE,
         };
         let bytes = self.memory_pages as u64 * 65536;
-        state::follow(sha256, &nothing, bytes, &all, &mut Empty).expect("pages in order")
+        let mut tree = Tree::default();
+        let pages = state::follow(sha256, &nothing, bytes, &all, &mut tree);
+        Ok((pages.map_err(|e| format!("no memory: {e:?}"))?, tree))
     }
 
     /// What the runtime calls its memory.
@@ -113,18 +126,17 @@ fn sized(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend((bytes.len() as u64).to_le_bytes());
     padded(out, bytes);
 }
-/// What the system reads (`seal/system/src/slices.rs`).
-fn asked(module: &[u8], mut of: Invocation, slice: &Slice) -> Vec<u8> {
-    if let Some(was) = slice.from {
-        of.stdin = was.unread.clone();
-    }
+/// What the system reads (`seal/system/src/slices.rs`). `of`: the invocation. `looked`: which pages of the memory it brings along, or has to look at after the slice.
+fn asked(of: &[u8], slice: &Slice, looked: &BTreeSet<u32>) -> Result<Vec<u8>, Error> {
     let mut out = vec![];
-    sized(&mut out, &of.encode(&blob_dag_hash(module)));
+    sized(&mut out, of);
     out.extend(slice.quantum.to_le_bytes());
     out.extend(slice.salt);
     let Some(was) = slice.from else {
         out.extend(0u64.to_le_bytes());
-        return out;
+        out.extend((looked.len() as u64).to_le_bytes());
+        looked.iter().for_each(|n| out.extend(((*n as u64) << 1).to_le_bytes()));
+        return Ok(out);
     };
     out.extend(1u64.to_le_bytes());
     out.extend(was.salt);
@@ -133,32 +145,84 @@ fn asked(module: &[u8], mut of: Invocation, slice: &Slice) -> Vec<u8> {
     }
     sized(&mut out, &was.frames);
     sized(&mut out, &was.globals);
-    for word in [was.memory_pages as usize, was.memory.len()] {
-        out.extend((word as u64).to_le_bytes());
+    let (memory, mut tree) = was.tree()?;
+    out.extend(memory.bytes.to_le_bytes());
+    out.extend(memory.root);
+    out.extend((looked.len() as u64).to_le_bytes());
+    for n in looked {
+        out.extend(((*n as u64) << 1 | was.memory.contains_key(n) as u64).to_le_bytes());
     }
-    was.memory
-        .keys()
-        .for_each(|n| out.extend((*n as u64).to_le_bytes()));
-    was.memory.values().for_each(|page| out.extend(page));
-    out
+    let mut same = vec![];
+    for number in looked {
+        let page = was.memory.get(number);
+        out.extend(page.into_iter().flatten());
+        let was = page.map_or(HOLE, |page| state::page(sha256, page[..].try_into().expect("a page")));
+        same.push(Page { number: *number, was, is: was });
+    }
+    // How far the memory grows makes no difference to which nodes of the tree before are asked for
+    let least = looked.last().map_or(0, |n| (*n as u64 + 1) * PAGE as u64);
+    state::follow(sha256, &memory, memory.bytes.max(least), &same, &mut tree).map_err(|e| format!("no memory: {e:?}"))?;
+    tree.asked.iter().flatten().for_each(|child| out.extend(child));
+    Ok(out)
 }
 
 /// Runs a slice: its rows, its name, what it came to, and what the job goes on from if it hasn't ended.
 pub fn run(
     program: &Program,
     module: &[u8],
-    of: Invocation,
+    mut of: Invocation,
     slice: &Slice,
     max_steps: u64,
 ) -> Result<(Run, Digest, Came, Option<Kept>), Error> {
-    let whole = slice.from.map_or(&of.stdin, |was| &was.unread).clone();
-    let given = lower::request(&asked(module, of, slice));
+    if let Some(was) = slice.from {
+        of.stdin.clone_from(&was.unread);
+    }
+    let looked = looks(program, module, &of, slice, max_steps)?;
+    run_looking(program, module, of, slice, &looked, max_steps)
+}
+
+/// The pages of 4 KiB that a slice has to look at: those that it uses, and those with what the program itself begins with. `of` has only the input that wasn't read yet.
+#[doc(hidden)]
+pub fn looks(program: &Program, module: &[u8], of: &Invocation, slice: &Slice, max_steps: u64) -> Result<BTreeSet<u32>, Error> {
+    let guest = program.guest.as_ref().ok_or("no program")?;
+    let first = memory_of(ALONE);
+    let number = |cell: u64| u32::try_from((cell - first) >> 9).expect("a page of the memory");
+    // Which others the slice uses, a run finds out in which all of them are simply there
+    let cells = guest.cells().filter(|(at, _)| at >> 53 == first >> 53);
+    let mut looked: BTreeSet<u32> = cells.map(|(at, _)| number(at)).collect();
+    if let (None, Some(first), Some(last)) = (slice.from, looked.first().copied(), looked.last().copied()) {
+        // The first slice has to say what lies between them, too
+        looked.extend(first..=last);
+    }
+    let mut given = lower::request(&asked(&of.encode(&blob_dag_hash(module)), slice, &looked)?);
+    let memory = slice.from.into_iter().flat_map(|was| &was.memory);
+    for (n, page) in memory.filter(|(n, _)| !looked.contains(n)) {
+        let words = page.as_chunks::<8>().0.iter().map(|w| u64::from_le_bytes(*w));
+        given.extend((first + ((*n as u64) << 9)..).zip(words).filter(|(_, w)| *w != 0));
+    }
+    let once = program.pass(&given, max_steps, u64::MAX, None, None, Default::default());
+    let (once, _) = once.map_err(|e| format!("no proof: {e:?}"))?;
+    looked.extend(once.opened_at_rest().into_iter().map(number));
+    Ok(looked)
+}
+
+/// The run of a slice that looks at these pages, and shows that it opens no others. `of`: as for [`looks`].
+#[doc(hidden)]
+pub fn run_looking(
+    program: &Program,
+    module: &[u8],
+    of: Invocation,
+    slice: &Slice,
+    looked: &BTreeSet<u32>,
+    max_steps: u64,
+) -> Result<(Run, Digest, Came, Option<Kept>), Error> {
+    let given = lower::request(&asked(&of.encode(&blob_dag_hash(module)), slice, looked)?);
     let run = program
         .run_within(&given, max_steps, u64::MAX)
         .map_err(|e| format!("no proof: {e:?}"))?;
     let name = lower::output(&run.shown, 0);
     let name = name.try_into().map_err(|_| "a slice without a name")?;
-    let kept = left(&run, slice, &whole);
+    let kept = left(&run, slice, looked, &of.stdin);
     let mut came = came(&run);
     came.state = kept.as_ref().map(Kept::name);
     Ok((run, name, came, kept))
@@ -189,7 +253,7 @@ fn came(run: &Run) -> Came {
 }
 
 /// What the system leaves of the state after the slice.
-fn left(run: &Run, slice: &Slice, input: &[u8]) -> Option<Kept> {
+fn left(run: &Run, slice: &Slice, looked: &BTreeSet<u32>, input: &[u8]) -> Option<Kept> {
     let word = |i: usize| at_the_border(run, at_border::LEFT + i as u32);
     let [frames, n, globals, m, unread, out, err, fuel] = std::array::from_fn(word);
     if n == 0 {
@@ -197,14 +261,20 @@ fn left(run: &Run, slice: &Slice, input: &[u8]) -> Option<Kept> {
     }
     let own = |at, n| bytes_of(run, SYSTEM_MEMORY >> 3, at, fit(n));
     let pages = run.left(GLOBALS | ALONE & MEMORY_MASK | GUEST_PAGES as u64) as u32;
-    let memory = (0..pages * 16).filter_map(|n| {
-        let page = bytes_of(run, memory_of(ALONE), n as u64 * PAGE as u64, PAGE);
-        page.iter().any(|b| *b != 0).then_some((n, page))
-    });
+    // Nobody opened any others
+    let mut memory = slice.from.map_or_else(BTreeMap::new, |was| was.memory.clone());
+    for n in looked {
+        let page = bytes_of(run, memory_of(ALONE), *n as u64 * PAGE as u64, PAGE);
+        if page.iter().any(|b| *b != 0) {
+            memory.insert(*n, page);
+        } else {
+            memory.remove(n);
+        }
+    }
     Some(Kept {
         salt: slice.salt,
         memory_pages: pages,
-        memory: memory.collect(),
+        memory,
         frames: own(frames, n),
         globals: own(globals, m),
         slices: slice.from.map_or(0, |was| was.slices) + 1,
