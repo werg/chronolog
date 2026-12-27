@@ -14,6 +14,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- `@chronolog/peer-session/testing` has the runner of batch programs itself (`loadBatchProgram`, `readJudge`, `verdictMessage`) and the tree of a state (`Tree`), so whoever writes a program can test it on states in memory, without a log.
+- `@chronolog/peer-session/canonical` has the paths of amounts (`amount`, `amounts`), and `stepBytes`, by which steps are compared.
 - **What a device fetches can be read before it is stored**, and is stored right after: joining a run no longer waits for the browser's store. Whoever names it to others waits, as before (`cas.assertStored`). `putManyVerified(nodes, { soon: true })`; from 32 MB on its way it waits.
 - **A pack of content that is still on its way to the service brings what is there** (`getBlob` with `t=pack`, `cache-control: no-store`), and says that it isn't all. It was refused, and a device that joined a run just then asked for thousands of nodes, 64 at a time.
   A pack isn't compressed a second time any more: that took as long as sending it, for 0.3 % of its size.
