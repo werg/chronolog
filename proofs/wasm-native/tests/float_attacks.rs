@@ -6,7 +6,7 @@ fn sums() -> (Chip, chronolog_wasm_native::chip::Lin) {
     let mut c = Chip::new("float sums");
     let [_on, a, b, k] = std::array::from_fn(|_| c.input());
     let found = c.input_or(float::find_sum(0, 0, 0));
-    let out = float::sum(&mut c, &a, &b, &k, &found);
+    let [out, _] = float::sum(&mut c, &a, &b, &k, &found);
     (c, out)
 }
 
@@ -27,12 +27,16 @@ fn a_sum_too_small_for_its_exponent_is_no_infinity() {
     assert_eq!(chip.broken_bits(&columns, 0), 0);
     assert_eq!(columns.eval(&out, 0), 2);
 
-    // Up by 52 in place of 1: digits 4 and 6; the exponent 1 - 52 in 12 bits; infinite
+    // Up by 52 in place of 1: digits 4 and 6; the exponent 1 - 52 in 12 bits; too large, and so infinite
     let up = digit(52 & 7) | digit(52 >> 3) << 7;
     let mut found = honest & !(((1 << 14) - 1) << 14) | up << 14;
-    found = found & !(((1 << 12) - 1) << 32) | ((1u64 << 12) + 1 - 52) << 32;
-    found |= 1 << 45;
+    found = found & !(((1 << 12) - 1) << 31) | ((1u64 << 12) + 1 - 52) << 31;
+    found |= 3 << 45;
     let columns = chip.fill(&[1, a, b, k, found], 0);
     assert_eq!(columns.eval(&out, 0), 0x7ff0_0000_0000_0000);
-    assert_eq!(chip.broken_bits(&columns, 0), 1, "one constraint, and only that one");
+    assert_eq!(
+        chip.broken_bits(&columns, 0),
+        1,
+        "one constraint, and only that one"
+    );
 }

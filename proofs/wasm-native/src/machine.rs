@@ -311,13 +311,15 @@ fn chip(class: Class) -> Chip {
             m.d(&(&v ^ &r))
         }
         FSum => {
-            // Constant: which sum, by `float::sum`. The prover brings along how it comes about
+            // Constant: which sum or comparison, by `float::sum`. The prover brings along how it comes about
             let mut m = Cpu::new(class, "float sum", 1);
             let (a, b) = (m.a(), m.b());
             let found = m.c.input_or(float::find_sum(0, 0, 0));
             let k = m.k[0].clone();
-            let v = float::sum(&mut m.c, &a, &b, &k, &found);
-            m.d(&v)
+            let [v, other_way] = float::sum(&mut m.c, &a, &b, &k, &found);
+            m.write(m.slot(1), &v);
+            let (next, frame) = (&m.next() ^ &other_way, m.frame.clone());
+            m.go(next, frame)
         }
         FMul => {
             // Constant: a product, a quotient or a root, by `float::product`
@@ -531,7 +533,12 @@ const BLAKE_ORDER: [[usize; 16]; 7] = {
 };
 
 /// The rounds of BLAKE3's compression, down to 32 bytes: `words` is the block, `old` the chaining value, `with` the last four words of the state (the counter, the length and the flags), two in one each.
-pub(crate) fn blake3_rounds(c: &mut Chip, words: &[Lin; 8], old: &[Lin; 4], with: [Lin; 2]) -> [Lin; 4] {
+pub(crate) fn blake3_rounds(
+    c: &mut Chip,
+    words: &[Lin; 8],
+    old: &[Lin; 4],
+    with: [Lin; 2],
+) -> [Lin; 4] {
     let low = |w: &Lin| w.shl(32).shr(32);
     let high = |w: &Lin| w.shr(32).shl(32);
     // Two words of the block, one in each half
@@ -1465,6 +1472,9 @@ impl Runs for Program {
                     if i.class == Class::FSum {
                         let d = m.write(slot(i.d), now + 2, float::sum_of(x, y, k0));
                         row!(class, [k0], a, b, [float::find_sum(x, y, k0)], d);
+                        if k0 & float::sum::ORDER != 0 && float::holds(x, y, k0) {
+                            next ^= (k0 >> float::sum::WHERE) as u32 & 0xff_ffff;
+                        }
                     } else {
                         let d = m.write(slot(i.d), now + 2, float::product_of(x, y, k0));
                         row!(class, [k0], a, b, float::find_product(x, y, k0), d);
