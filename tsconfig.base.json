@@ -202,6 +202,9 @@
       "@chronolog/authority/definition": [
         "./packages/authority/src/definition.ts"
       ],
+      "@chronolog/authority/rights": [
+        "./packages/authority/src/rights.ts"
+      ],
       "@chronolog/authority/seats": [
         "./packages/authority/src/seats.ts"
       ],

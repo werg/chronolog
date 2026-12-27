@@ -1,0 +1,10 @@
+[package]
+name = "chronolog-rights"
+description = "Who may do what in a log: people, sets, powers and conditions as rows of its state, and the judge of every change to them."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib"]

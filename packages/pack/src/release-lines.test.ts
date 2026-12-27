@@ -1,11 +1,12 @@
 /** Bindings that follow a release line: whoever may write puts in what is out, and nothing but that (docs/SHOWN.md §3). */
 import { PAGE } from '@chronolog/authority'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { casRef, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import {
   buildLogGenesis, createLog, createLogIdentity, genesisLogId, LogApplicationSession, LogService, notaryPolicy, type AuthorityAssertion, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
+import { lawId, signLawClaim } from '@chronolog/peer-session/log-service'
 import { approvedBy } from '@chronolog/peer-session/testing'
 import { afterEach, describe, expect, it } from 'vitest'
 import { refOf, SAYS_OTHERWISE } from '../../materializer/src/quickjs-builds.fixture.js'
@@ -125,6 +126,33 @@ describe('a binding that follows a release line', () => {
     expect(w.page.followedReleases()).toEqual([])
     await a.sync()
     expect(await tries(a, {})).toBe('AUTHORITY_RELEASE')
+  }, 90_000)
+
+  it('brings no program that isn\'t shown to keep the laws of the topic', async () => {
+    const w = await world(), own = await w.session(w.lineGenesis, createLogIdentity()), { session } = w.page, digest = (label: string) => bytesToHex(sha256Sync(utf8(label)))
+    const law = lawId({ checker: digest('checker'), asks: ['keeps(', ')'], shell: null, of: 'answer' })
+    await session.setLawPolicy({ liars: 0, checkers: [w.owner.publicKeyHex] })
+    const show = async (program: string) => {
+      const said = { law, program, proof: digest(`proof ${program}`), marks: digest('marks') }
+      await session.commitLawCheck(said)
+      await session.showLaw({ program, law, by: 'claims', from: said.proof, marks: said.marks, claims: [signLawClaim(w.genesis.logId, w.owner, said)] })
+    }
+    const bound = session.authority!.latest().registers.bindings.get('notes')!
+    await show(bound.programHash)
+    await w.page.rebindTopic({ topic: 'notes', module: bound.module, config: { kept: true }, laws: [law] })
+    await w.release('1.1.0', notes(1, '!'), { stateSchemaVersion: '1' })
+    const { releaseNews } = await import('../../peer-session/src/release-news.js')
+    let news!: Awaited<ReturnType<typeof releaseNews>>[number]
+    await until(async () => { await w.line.sync(); await own.sync(); news = (await releaseNews(session.authority!.latest().registers, own))[0]!; return news.shown !== null }, true)
+    const says = news.says as Extract<AuthorityAssertion, { readonly relation: 'rebind' }>
+    await own.session.fetchContent(news.content)
+    await w.page.cas.putManyVerified(await own.cas.collectSubgraph(news.content, { allowedPartition: 'public' }))
+    await session.publishContent(news.content)
+    const tries = async () => { const res = await session.submitAuthority([says], { shown: news.shown! }); return res.ok ? 'in' : res.code }
+    expect(await tries()).toBe('AUTHORITY_LAW_NOT_SHOWN')
+    await show(session.programToBind({ module: says.module, config: { kept: true } }).program)
+    expect(await tries()).toBe('in')
+    expect(session.authority!.latest().registers.bindings.get('notes')).toMatchObject({ module: says.module, laws: [law] })
   }, 90_000)
 
   it('brings its releases without an approval where the topic asks for one, and only the owner\'s approval changes the line', async () => {

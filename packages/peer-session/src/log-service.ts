@@ -765,3 +765,4 @@ export {
   type ShownRecord,
 } from './laws.js'
 export { installStateTree } from '@chronolog/state-tree'
+export { installRights } from '@chronolog/authority/rights'

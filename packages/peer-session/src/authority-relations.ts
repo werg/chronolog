@@ -15,7 +15,7 @@ import type { SeatShown } from './authority-sources.js'
 import {
   canonicalOrgGroups, isBindConfig, isKeyringScope, isProposable, isStringRecord, parseBranchPolicy, policyByIds, parseGuestLimits, parseHistoryRetention, parseQuorum, MAX_BIND_TOPICS, validDisplayName, validOrgGroups, validSeal,
 } from './authority-values.js'
-import type { ApprovalRule, AuthorityAssertion, AuthorityHookBody, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
+import type { ApprovalRule, AuthorityAssertion, BranchPolicy, HistoryRetention, JoinAttestation, LogGuardian, LogGuardiansConfig, QuorumConfig, ReleaseFile, SealableAction, SealedRecoveryShare, KeyLimit, WithdrawnRequest, WithdrawnSealings } from './datalog-authority.js'
 import { isLaw, lawId, MAX_BIND_LAWS, MAX_LAW_ASK_BYTES, MAX_LAW_CHECKERS, MAX_LAW_REASON_BYTES, type Law, type LawClaim, type LawPolicy } from './laws.js'
 import { readHosts, writeHosts } from './log-hosts.js'
 import { MAX_FACT_FUEL, settingsProblem } from './domain-records.js'
@@ -251,7 +251,6 @@ const files: Kind<Readonly<Record<string, ReleaseFile>>> = {
     return out
   },
 }
-const hook = record<AuthorityHookBody>({ ref: must('ref', module), wasm: must('wasm', of((v): v is Uint8Array => v instanceof Uint8Array)) })
 /** A word on a proposal, or whose word counts for one's own: their name as a voter (`voterName`). */
 const says: Kind<Says> = {
   write: v => (typeof v === 'string' ? v : { for: hexToBytes(v.for) }),
@@ -391,12 +390,8 @@ const TABLE: { readonly [R in Relation]: Kind<Omit<Of<R>, 'relation'>> } = {
     rulesMs: may('rulesMs', orBack(setting<number>('rulesMs'))),
   }),
   registry_entry: record({
-    registry: must('registry', one('interpreter', 'proof', 'finality', 'rules', 'hook')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),
+    registry: must('registry', one('interpreter', 'proof', 'finality')), name: must('name', matching(v => REGISTRY_NAME.test(v))), ref: must('ref', module), profile: must('profile', text(MAX_PROFILE)),
     body: may('body', of((v): v is Uint8Array => v instanceof Uint8Array)),
-  }),
-  authority_rules: record({
-    rules: must('rules', module), source: may('source', text(Infinity, 0)),
-    hooks: may('hooks', record<{ readonly authorize?: AuthorityHookBody; readonly post?: AuthorityHookBody }>({ authorize: may('authorize', hook), post: may('post', hook) }, h => h.authorize !== undefined || h.post !== undefined)),
   }),
   law_policy: record({
     policy: orNull('policy', record<LawPolicy>({

@@ -113,7 +113,6 @@ describe('the authority view', () => {
     whole.ingest([...base, ...joins])
     expect(encodeLogWire(view.latest().registers.toRecord())).toBe(encodeLogWire(whole.latest().registers.toRecord()))
     expect(encodeLogWire(view.latest().registers.toRecord())).not.toBe(before)
-    expect(view.latest().evaluation).toEqual(whole.latest().evaluation)
   })
 })
 

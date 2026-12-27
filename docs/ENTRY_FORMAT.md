@@ -95,7 +95,7 @@ others, for example who signs for the log. Its bytes are `CBOR([seed, parts])`, 
 | `creator` | The id of the key that made the log |
 | `account` | The account it signed in as |
 | `created` | The date in ms |
-| `rules`, `roles` | The hashes of the rules and of the roles it starts with |
+| `rights`, `roles` | The hashes of the program of rights and of the roles it starts with |
 | `interpreter` | The hash of the interpreter of its JavaScript reducers ([Domains](SOVEREIGN_DOMAINS.md) §4) |
 | `grants` | What it grants from its start |
 | `signers` | Whose keys change who signs, and who counts the days |
@@ -710,6 +710,5 @@ enters it in the authority first.
 | `display_name` | `name?` (*none*: unset) |
 | `settings` | `topic`, and at least one of `order`, `readers`, `authorTime`, `limits` { `fuel?`, `guests?` }, `allows`, `rulesMs`. `rulesMs`, `fuel` and `guests` can be null: what stands above counts again |
 | `registry_entry` | `registry`, `name`, `ref`, `profile`, `body?` |
-| `authority_rules` | `rules`, `source?`, `hooks?` |
 
 Within `changes`, a branch's `policy` and the settings, ids are hex text, since maps are keyed by them.

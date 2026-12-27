@@ -7,7 +7,7 @@
  *
  * - `finality`: finality verifier programs (a `VerifierBinding` names one);
  * - `proof`: pinned proof verifiers (the sequence verifier, the Lean kernel checker);
- * - `interpreter`, `rules`, `hook`: program runtimes, authority rule sets and their hooks.
+ * - `interpreter`: program runtimes.
  *
  * A domain lists the names it uses (`DomainRecord.uses`, what its topics allow; default every
  * standard name): a replica loads only those programs, and a binding may name only a listed one.
@@ -19,7 +19,7 @@ import { ANCHOR_QUORUM_PROGRAM_REF, SEQUENCE_PROGRAM_REF } from './finality-prog
 import { programRef } from './program-bodies.js'
 import { SEQUENCE_KINDS, type SequenceKind } from './settled-sequence.js'
 
-export type RegistryKind = 'interpreter' | 'proof' | 'finality' | 'rules' | 'hook'
+export type RegistryKind = 'interpreter' | 'proof' | 'finality'
 
 /** One registry entry from `from` on. */
 export interface RegistrySegment {

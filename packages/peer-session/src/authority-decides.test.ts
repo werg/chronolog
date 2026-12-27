@@ -1,13 +1,14 @@
 /** How a log decides about its own rules where that takes more than a number of voices (docs/AUTHORITY_MODEL.md §2.9): the fold alone. */
 import { describe, expect, it } from 'vitest'
-import { can, PAGE, type SignerChange } from '@chronolog/authority'
+import { PAGE, type SignerChange } from '@chronolog/authority'
+import { can } from './authority-rights.js'
 import { hexToBytes, principalOf, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import * as Decides from './authority-decides.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import {
-  admitAs, applyAuthorityEntry, AuthorityRegisters, authorityStateOf, createAuthorityEntry, evaluationOf, MAX_PROPOSAL_TTL_MS, proposalIdOf, replayAuthority, signJoinAttestation, voterName,
+  admitAs, applyAuthorityEntry, AuthorityRegisters, authorityStateOf, createAuthorityEntry, MAX_PROPOSAL_TTL_MS, proposalIdOf, replayAuthority, signJoinAttestation, voterName,
   type AuthorityAssertion, type QuorumConfig,
 } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -64,7 +65,7 @@ class Log {
   say(by: LogPrincipalIdentity, assertions: readonly AuthorityAssertion[], shown?: ShownWithKeys, after = MIN): string {
     this.time += after
     const { said } = createAuthorityEntry({ logId: this.logId, author: by, authorTimeMs: this.time, assertions, ...(shown === undefined ? {} : { shown }) })
-    const res = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), said, this.time, undefined, this.check)
+    const res = applyAuthorityEntry(this.rules, this.regs, said, this.time, this.check)
     if (!res.ok) return res.code
     this.regs = res.registers
     this.history.push({ entry: said, timeMs: this.time })
@@ -278,7 +279,6 @@ describe('nothing gets around whoever decides', () => {
     const acts: AuthorityAssertion[][] = [
       [{ relation: 'quorum', quorum: { gated: ['govern'], approvers: acct(ann), need: 1 } }], [{ relation: 'quorum', quorum: null }], [log.fee(9)],
       [{ relation: 'bind', topics: ['other'], ...program('export default {}') }],
-      [{ relation: 'authority_rules', rules: `cas:sha256-${'a'.repeat(64)}` }],
       [{ relation: 'settings', topic: '/', order: { ...verifier, policy: notaryPolicy(other.publicKeyHex) } }], [{ relation: 'settings', topic: '/', rulesMs: 5000 }],
       [{ relation: 'settings', topic: '/', limits: { fuel: 5 } }], [{ relation: 'settings', topic: '/', authorTime: 'sealed' }], [{ relation: 'settings', topic: '/', allows: [verifier.verifier] }],
       [{ relation: 'history_retention', retention: { keep: 'auto', minAgeMs: DAY } }],

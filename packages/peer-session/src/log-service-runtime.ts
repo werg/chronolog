@@ -12,7 +12,6 @@ import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import type { BatchBound, BatchLimits, BatchProgram } from '@chronolog/materializer/batch-program'
 import { ownSealedChecks, parseBatchBindConfig } from './own-seal.js'
 import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC } from './log-signals.js'
-import type { ReferenceResult } from '@chronolog/datalog'
 import { APPLY_OUTBOX, MAX_OUTBOX_DELIVER_BATCH, decodeAnyEntry, decodeEntry, encodeEntry, flowRulePermitsRead, markName, markPath, MAX_ENTRY_CONTENT, onceMark, parseOutboxReceiverKey, readEntry, signDrafts, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot, readVote, type ShownRows } from '@chronolog/kernel'
 import { preloadStateTree, stateParts, type Path, type PartsTree } from '@chronolog/state-tree'
 import { selfWordValues } from '@chronolog/state-tree/shown'
@@ -35,11 +34,12 @@ import {
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { contentNamedIn } from '@chronolog/materializer/named-content'
 import type { HeldRules } from './ordered-rules.js'
-import { createAuthorityEntry, needsMore, setsMore, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, prepareAuthorityHooks, AUTHORITY_DOMAIN, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, turnsPage } from './datalog-authority.js'
+import { createAuthorityEntry, needsMore, setsMore, domainFactKey, factsNamedIn, historyRetentionOf, isBannedSigner, applyAuthorityEntry, epochReaderExpired, AUTHORITY_DOMAIN, AuthorityRegisters, authorityStateOf, capable, mayRestore, deviceSubjectOf, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest, type KeyLimit, turnsPage } from './datalog-authority.js'
 import { workerOf, worksForPersonOf } from './authority-members.js'
 import { registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { resourceTarget } from './log-authority-view.js'
-import { accountSubject, can as canOn, fromOf, PAGE, holdsWithin, topicTarget } from '@chronolog/authority'
+import { accountSubject, fromOf, PAGE, topicTarget } from '@chronolog/authority'
+import { can as canOn, holdsWithin } from './authority-rights.js'
 import { contentOf } from './log-programs.js'
 import { commandTopics } from './log-session-derivations.js'
 import { GENESIS_POSITION } from './domain-records.js'
@@ -51,7 +51,7 @@ import { shownCheck } from './shown-check.js'
 import * as Decides from './authority-decides.js'
 import { needsLawProof, needsSources, logOf, type AuthorityCheck } from './authority-sources.js'
 import { readStatement } from './authority-relations.js'
-import { lawProofKey, readLawChecker, type LawProofCheckResult } from './laws.js'
+import { lawProofKey, type LawProofCheckResult } from './laws.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { earlyBetween, newsBetween, type EarlyAuthority, type SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
@@ -106,8 +106,6 @@ interface HostLogState {
   readonly store: string
   /** The authority registers folded from every authority fact held (provisional: replicas decide finality). */
   authority: AuthorityRegisters
-  authorityEval: ReferenceResult
-  authorityEvalFor: AuthorityRegisters
   /** The fold behind `authority`, built on first use and dropped when an authority fact arrives. */
   fold: AuthorityFold | null
   /** What folds it where somebody orders the rules, built on first use. */
@@ -461,7 +459,6 @@ export interface LogAuthorityCache {
   readonly maxEntries: number
   readonly entries: Map<string, {
     readonly registers: AuthorityRegisters
-    readonly authorityEval: ReferenceResult
     fold?: { readonly times: readonly number[]; readonly registers: readonly AuthorityRegisters[]; readonly latestTimeMs: number }
   }>
 }
@@ -1075,19 +1072,15 @@ export class LogService {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
     if (log === null || !(log.state === 'open' || (log.state === 'filling' && by !== undefined && this.#mayGive(log, by)))) return null
-    if (log.authorityEvalFor !== log.authority) {
-      log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
-      log.authorityEvalFor = log.authority
-    }
     return log
   }
 
-  #cacheAuthority(logId: string, version: string, registers: AuthorityRegisters, authorityEval: ReferenceResult): void {
+  #cacheAuthority(logId: string, version: string, registers: AuthorityRegisters): void {
     const cache = this.#authorityCache
     if (cache === null || !version) return
     const key = `${logId}:${version}`
     cache.entries.delete(key)
-    cache.entries.set(key, { registers, authorityEval })
+    cache.entries.set(key, { registers })
     while (cache.entries.size > cache.maxEntries) {
       const oldest = cache.entries.keys().next().value
       if (oldest === undefined) break
@@ -1100,7 +1093,6 @@ export class LogService {
     let auth: StoredAuthority | null
     let ingress: HostLogState['ingressEvents'] | null
     let authority: AuthorityRegisters
-    let authorityEval: ReferenceResult
     let cachedFold: AuthorityFold | null = null
     if (this.#authorityCache !== null) {
       const [loadedMeta, loadedAuth, loadedIngress] = await readTogether(
@@ -1119,14 +1111,12 @@ export class LogService {
         this.#authorityCache.entries.delete(cacheKey)
         this.#authorityCache.entries.set(cacheKey, hit)
         authority = hit.registers
-        authorityEval = hit.authorityEval
         if (hit.fold !== undefined) {
           cachedFold = { times: hit.fold.times, registers: hit.fold.registers, latestTimeMs: hit.fold.latestTimeMs, signers: new Map() }
         }
       } else {
         authority = await this.#readRegisterRows(logId)
-        authorityEval = evaluateAuthority(authorityGenesisOf(meta.genesis), authority)
-        this.#cacheAuthority(logId, auth.version, authority, authorityEval)
+        this.#cacheAuthority(logId, auth.version, authority)
       }
     } else {
       meta = await this.#meta(logId)
@@ -1141,16 +1131,12 @@ export class LogService {
       ingress = loadedIngress
       authority = loadedRegisters
       if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
-      authorityEval = evaluateAuthority(authorityGenesisOf(meta.genesis), authority)
     }
     const genesis = meta.genesis
     const log: HostLogState = {
       genesis,
       store: meta.store,
       authority,
-      // The evaluation the latest authority statement settled, at its time
-      authorityEval,
-      authorityEvalFor: authority,
       fold: cachedFold,
       authorityVersion: auth.version,
       ingressEvents: ingress ?? [],
@@ -1242,9 +1228,8 @@ export class LogService {
     const logId = genesis.logId
 
     const registers = AuthorityRegisters.initial(authorityGenesisOf(genesis))
-    const initialEval = evaluateAuthority(authorityGenesisOf(genesis), registers)
     const log: HostLogState = {
-      genesis, store: newStoreName(), authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
+      genesis, store: newStoreName(), authority: registers, fold: null,
       authorityVersion: '', ingressEvents: [], state: 'open', restored: false, lacks: false, since: {},
     }
     this.#touched.add(logId)
@@ -1883,7 +1868,6 @@ export class LogService {
       return entry?.id === row.id ? [entry] : []
     })
     // Their hooks compile here, asynchronously, not in the folds that take them
-    await prepareAuthorityHooks({ entries })
     return entries
   }
 
@@ -1921,7 +1905,6 @@ export class LogService {
   /** The fold of a log's authority facts in the order they count, with `more` that aren't stored yet. `rules`: what folds it where somebody orders them. */
   async #authorityAt({ genesis, rules }: Pick<HostLogState, 'genesis' | 'rules'>, more: readonly Pick<ReadEntry, 'said' | 'keys'>[] = []) {
     const { logId } = genesis, late = more.map(({ said }) => said!)
-    if (late.length > 0) await prepareAuthorityHooks({ entries: late })
     const entries = [...rules?.view.entries().values() ?? await this.#authorityEntries(logId), ...late], check = await this.#checkOfShown(logId, entries, more.flatMap(({ keys }) => keys))
     if (rules === undefined) return evaluateLogAuthority(genesis, entries, check)
     rules.check = check
@@ -1996,7 +1979,7 @@ export class LogService {
   #allows(log: HostLogState, principalHex: PrincipalId, cap: string, resource: string): boolean {
     // Another host of the log may fetch whatever this one has. It gets no key
     if (cap === 'read' && isLogHost(log.authority.hosts, principalHex)) return true
-    return canOn(authorityStateOf(authorityGenesisOf(log.genesis), log.authority, log.authorityEval), deviceSubjectOf(principalHex), cap, resourceTarget(log.genesis.logId, resource), this.#now())
+    return canOn(authorityStateOf(authorityGenesisOf(log.genesis), log.authority), deviceSubjectOf(principalHex), cap, resourceTarget(log.genesis.logId, resource), this.#now())
   }
 
   /** Whether the log's rights are open to `principalHex` (null: whoever asks unsigned). */
@@ -2006,8 +1989,7 @@ export class LogService {
 
   /** Whether a member writes anything in `domain` (without it, on the page) under `registers`, those in force at an authored time (`#registersAt`). A sealed entry does not say where: the fold judges its topic. */
   #writesIn(log: HostLogState, registers: AuthorityRegisters, principalHex: PrincipalId, at: number, domain?: string): boolean {
-    const evaluation = registers === log.authority ? log.authorityEval : undefined
-    return holdsWithin(authorityStateOf(authorityGenesisOf(log.genesis), registers, evaluation), deviceSubjectOf(principalHex), 'write', at, domain)
+    return holdsWithin(authorityStateOf(authorityGenesisOf(log.genesis), registers), deviceSubjectOf(principalHex), 'write', at, domain)
   }
 
   /**
@@ -2159,8 +2141,7 @@ export class LogService {
     // Whose word it shows, their keys are here or come with it
     const check = await this.#checkOfShown(logId, [said], keys, prior), beside = keysBeside(keys)
     if (said.shown.length > 0 && signersIn(said).some(id => beside(id) === null)) return KEY_NEEDED
-    await prepareAuthorityHooks({ entries: [said], registers: prior })
-    const res = applyAuthorityEntry(genesis, prior, evaluateAuthority(genesis, prior), said, countsAt, undefined, check)
+    const res = applyAuthorityEntry(genesis, prior, said, countsAt, check)
     if (!res.ok) return res
     // A key that comes to the log for such an account
     if (this.#isSuspended({ genesis: log.genesis, authority: res.registers }, said.by)) return suspended(said.by)
@@ -2491,10 +2472,6 @@ export class LogService {
     const spec = domainRecordOf(log.authority.began, domain), on = votedOn(domain)
     if (items.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     const batch = new Map<string, PendingEntry>()
-    if (log.authorityEvalFor !== log.authority) {
-      log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
-      log.authorityEvalFor = log.authority
-    }
     if (on === null) await this.#closeDeadlines(log)
     const evaluations = new Map<number, AuthorityRegisters>()
     const admitted: (SubmitEntryResult | PendingEntry)[] = []
@@ -2671,7 +2648,7 @@ export class LogService {
   /** Whether a reader of `label`'s epoch had lost read by `atMs`: what is sealed for it then would still reach them. */
   async #epochOver(log: HostLogState, label: string, epoch: string, atMs: number, evaluations: Map<number, AuthorityRegisters>): Promise<boolean> {
     const registers = await this.#registersAt(log, atMs, evaluations)
-    return epochReaderExpired(() => authorityStateOf(authorityGenesisOf(log.genesis), registers, registers === log.authority ? log.authorityEval : undefined), registers, label, epoch, atMs)
+    return epochReaderExpired(authorityGenesisOf(log.genesis), registers, label, epoch, atMs)
   }
 
   /**
@@ -4123,8 +4100,6 @@ export class LogService {
 
   #authorityIs(log: HostLogState, registers: AuthorityRegisters): void {
     log.authority = registers
-    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), registers)
-    log.authorityEvalFor = registers
     log.fold = null
   }
 

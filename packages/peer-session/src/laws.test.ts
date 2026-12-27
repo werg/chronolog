@@ -1,10 +1,6 @@
-// Comprehensive tests for Step 2 of docs/specs/28-WHAT-IS-LEFT-TO-BUILD.md:
-// Unified Chronolog `Law` + `shown` (law-pinned LawChecker WASI verification, program-bound proofs,
-// L+1 commit-reveal claims, lemmas, conviction), adversarial rejection, and real enforcement on `bindTopic` / `rebindTopic`.
-import binaryen from 'binaryen'
+// Laws of programs (docs/AUTHORITY_MODEL.md#laws-and-letting-in): their form, proofs checked by the law's own checker, claims of enrolled checkers, lemmas, convictions, and what a topic may be bound to.
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer/wasi-proc-v3'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { afterAll, describe, expect, it, onTestFinished } from 'vitest'
 import {
@@ -20,93 +16,17 @@ import {
   LogService,
   LogSession,
   parseLawPolicy,
-  putLawChecker,
   signLawClaim,
   signLawRefutation,
   type Law,
 } from './index.js'
+import { putHashChecker } from './law-checker.fixture.js'
 
 const digest = (label: string): string => bytesToHex(sha256Sync(utf8(label)))
 const sandbox = new QuickJsSandbox()
 afterAll(() => { sandbox.dispose() })
 
-/**
- * Real WASI P1 proof-checker module compiled with binaryen:
- * - Reads `/pkg/program/hash` (64 ASCII hex bytes) via `path_open` + `fd_read`
- * - Reads `stdin` (fd 0, proof bytes) via `fd_read`
- * - Checks `args_sizes_get` + `args_get` that `argc >= 2` and `argv[1]` starts with `'v'` (`verify`)
- * - Exits 0 ONLY when proof equals the exact 64-byte hex hash of `/pkg/program/hash` AND `argv[1]` starts with `'v'`;
- *   otherwise exits 1.
- */
-function buildProgramProofCheckerWasm(): Uint8Array {
-  const wat = `(module
-    (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
-    (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
-    (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
-    (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
-    (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
-    (memory (export "memory") 1)
-    ;; "pkg/program/hash" (16 bytes) at offset 0
-    (data (i32.const 0) "pkg/program/hash")
-    (func (export "_start")
-      (local $fd i32)
-      (local $i i32)
-      (local $n1 i32)
-      (local $n2 i32)
-      (local $arg1 i32)
-      ;; Check argv: args_sizes_get(argc@256, buf_size@260)
-      (if (call $args_sizes_get (i32.const 256) (i32.const 260))
-        (then (call $proc_exit (i32.const 2))))
-      (if (i32.lt_u (i32.load (i32.const 256)) (i32.const 2))
-        (then (call $proc_exit (i32.const 3))))
-      ;; args_get(argv_ptrs@300, argv_buf@400)
-      (if (call $args_get (i32.const 300) (i32.const 400))
-        (then (call $proc_exit (i32.const 4))))
-      ;; Require argv[1][0] == 'v' (118) — i.e. law-pinned 'verify', NOT submitter 'skip'
-      (local.set $arg1 (i32.load (i32.const 304)))
-      (if (i32.ne (i32.load8_u (local.get $arg1)) (i32.const 118))
-        (then (call $proc_exit (i32.const 5))))
-      ;; Open /pkg/program/hash from root preopen fd 3 -> fd stored at 100
-      (if (call $path_open (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 16) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 100))
-        (then (call $proc_exit (i32.const 6))))
-      (local.set $fd (i32.load (i32.const 100)))
-      ;; iov at 112: buf=1024, len=128 -> nread at 104
-      (i32.store (i32.const 112) (i32.const 1024))
-      (i32.store (i32.const 116) (i32.const 128))
-      (if (call $fd_read (local.get $fd) (i32.const 112) (i32.const 1) (i32.const 104))
-        (then (call $proc_exit (i32.const 7))))
-      (local.set $n1 (i32.load (i32.const 104)))
-      (if (i32.ne (local.get $n1) (i32.const 64))
-        (then (call $proc_exit (i32.const 8))))
-      ;; Read stdin (fd 0) into 2048 (up to 128 bytes) -> nread at 108
-      (i32.store (i32.const 120) (i32.const 2048))
-      (i32.store (i32.const 124) (i32.const 128))
-      (if (call $fd_read (i32.const 0) (i32.const 120) (i32.const 1) (i32.const 108))
-        (then (call $proc_exit (i32.const 9))))
-      (local.set $n2 (i32.load (i32.const 108)))
-      (if (i32.ne (local.get $n2) (i32.const 64))
-        (then (call $proc_exit (i32.const 10))))
-      ;; Compare all 64 bytes: stdin must match /pkg/program/hash
-      (local.set $i (i32.const 0))
-      (block $done
-        (loop $cmp
-          (br_if $done (i32.ge_u (local.get $i) (i32.const 64)))
-          (if (i32.ne
-                (i32.load8_u (i32.add (i32.const 1024) (local.get $i)))
-                (i32.load8_u (i32.add (i32.const 2048) (local.get $i))))
-            (then (call $proc_exit (i32.const 11))))
-          (local.set $i (i32.add (local.get $i) (i32.const 1)))
-          (br $cmp)))
-      (call $proc_exit (i32.const 0))))`
-  const mod = binaryen.parseText(wat)
-  try {
-    return mod.emitBinary()
-  } finally {
-    mod.dispose()
-  }
-}
-
-describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof checks, commit-reveal claims, lemmas, conviction, bind enforcement)', () => {
+describe('laws of programs', () => {
   it('computes canonical Law ids, validates Law / LawPolicy / LawChecker shapes, and binds lawProofKey to program and law', () => {
     const law: Law = {
       checker: digest('rattle-checker'),
@@ -208,19 +128,7 @@ describe('Step 2: Unified Laws (part 1 — law, shown, law-pinned WASI proof che
     expect(sOwner.isLawShown('aa'.repeat(32), lawId(fakeLawSpec))).toBe(false)
 
     // ---- Real WASI 'program'-mode contract checker: proof MUST match the exact contract, args come from the law ----
-    const checkerWasm = buildProgramProofCheckerWasm()
-    const checkerProg = await putBlobDag(ownerCas, checkerWasm, 'public')
-    const checkerDesc = await putWasiProcV3Descriptor(ownerCas, {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
-      profile: WASI_PROC_V3_PROFILE,
-      program: casRef(checkerProg.hash),
-      maxMemoryBytes: 16 * 1024 * 1024,
-      maxFuel: 10_000_000,
-    })
-    const contractCheckerHash = await putLawChecker(ownerCas, {
-      binding: 'program',
-      steps: [{ descriptor: checkerDesc, args: ['contract-checker', 'verify'] }],
-    })
+    const { hash: contractCheckerHash } = await putHashChecker(ownerCas)
     const contractLaw: Law = {
       checker: contractCheckerHash,
       asks: ['forall s cmd, safe ', ' s cmd'],

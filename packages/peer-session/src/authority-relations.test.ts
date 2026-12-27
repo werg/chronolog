@@ -104,8 +104,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
     { topic: '/', readers: { group: hash('team') }, authorTime: 'sealed', limits: { fuel: 1000, guests: { perKey: 3 } }, allows: ['quickjs'], rulesMs: 60_000 },
     { topic: 'app', limits: { fuel: null, guests: null }, rulesMs: null },
   ],
-  registry_entry: [{ registry: 'interpreter', name: 'other-js', ref: MODULE, profile: 'p' }, { registry: 'hook', name: 'own', ref: MODULE, profile: 'p', body: new Uint8Array([1, 2]) }],
-  authority_rules: [{ rules: MODULE }, { rules: MODULE, source: '', hooks: { post: { ref: MODULE, wasm: new Uint8Array([0]) } } }],
+  registry_entry: [{ registry: 'interpreter', name: 'other-js', ref: MODULE, profile: 'p' }, { registry: 'proof', name: 'own', ref: MODULE, profile: 'p', body: new Uint8Array([1, 2]) }],
   law_policy: [{ policy: { liars: 0, checkers: [whole as KeyHex] } }, { policy: null }],
   law_commit: [{ program: hash('prog'), law: hash('law'), commitment: hash('commit') }],
   law_show: [

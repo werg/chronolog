@@ -31,6 +31,7 @@ import type { CommandOutcomeRecord, WriteResult, EntryExpectation, FoldInterrupt
 import { SOURCE_TOPICS, isComputeRunner, type VerifierJetRegistry, commandIdOf, MAX_REQUEST_MS } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, ROOT_TOPIC, type KeyHex, type Path, type PrincipalId, type Step, type StepName } from '@chronolog/canonical'
 import { importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
+import { preloadRights } from '@chronolog/authority/rights'
 import { preloadStateTree } from '@chronolog/state-tree'
 import type { SourceRecord, SourceRule } from '@chronolog/state-tree/shown'
 import { heardOf } from './authority-sources.js'
@@ -1896,7 +1897,7 @@ export class LogApplicationSession {
     // bench/checks/page-size.check.ts counts these (`ON_OPEN`)
     const [, , { LogBuiltinHints: Hints }] = await Promise.all([
       import('@chronolog/materializer/reducer-host-local'),
-      Promise.all([preloadMLDSA65(), preloadStateTree()]),
+      Promise.all([preloadMLDSA65(), preloadStateTree(), preloadRights()]),
       import('./log-builtin-hints.js'),
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
@@ -3612,7 +3613,7 @@ export class LogApplicationSession {
   /** Whether a reader's `until` passed since `group`'s current epoch started (`epochReaderExpired`): it is rotated before anything is sealed under it. */
   #epochExpired(group: string, at: AuthorityAt): boolean {
     const g = at.registers.groups.get(group)
-    return g !== undefined && epochReaderExpired(() => at.state, at.registers, group, g.currentEpoch, this.#keyTime(at))
+    return g !== undefined && epochReaderExpired(authorityGenesisOf(this.genesis), at.registers, group, g.currentEpoch, this.#keyTime(at))
   }
 
   /** The key group a topic's domain is encrypted under (null for a public topic). */

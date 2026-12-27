@@ -9,12 +9,12 @@
  *   - the root equals that of the same registers built whole, as a device starting from a checkpoint does;
  *   - the stored rows, read back in any order, are the same registers and take the next fact the same way.
  */
+import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   genesisSigners,
-  STANDARD_AUTHORITY_RULES_REF,
   QUICKJS_INTERPRETER_REF,
   STANDARD_ROLES_REF,
   AuthorityRegisters,
@@ -25,7 +25,6 @@ import {
   createAuthorityEntry,
   createLogIdentity,
   deviceSubjectOf,
-  evaluateAuthority,
   registerRowAt,
   registerRowChanges,
   registerRowPath,
@@ -100,7 +99,7 @@ describe('page-log authority: its root and its stored rows change by what a fact
           logId: sha(`authority-index:${run++}`),
           creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
           creatorAccountId: 'acct:owner',
-          authorityRules: STANDARD_AUTHORITY_RULES_REF,
+          rights: RIGHTS_REF,
           roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
           grants: [{ subject: '@signed-in', role: 'writer', target: 'page' }, { subject: '@anyone', role: 'reader', target: 'page' }],
           trustedIssuers: [],
@@ -156,8 +155,8 @@ describe('page-log authority: its root and its stored rows change by what a fact
                                         : [{ relation: 'propose', nonce: sha(`nonce:${t}`), expiresAtMs: 900_000, assertions: admitAs(device, 'admin') }]
           t += 1
           const fact = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: t, assertions })
-          const res = applyAuthorityEntry(genesis, regs, evaluateAuthority(genesis, regs), fact.said, t)
-          const again = applyAuthorityEntry(genesis, loaded, evaluateAuthority(genesis, loaded), fact.said, t)
+          const res = applyAuthorityEntry(genesis, regs, fact.said, t)
+          const again = applyAuthorityEntry(genesis, loaded, fact.said, t)
           expect(again.ok ? 'ok' : again.code).toBe(res.ok ? 'ok' : res.code)
           if (!res.ok || !again.ok) continue
           for (const a of assertions) if (a.relation === 'group_epoch') epochs.set(g, a.epoch)

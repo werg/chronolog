@@ -3,7 +3,7 @@ import { principalIdSync, utf8 } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
 import { sealChecks } from '@chronolog/kernel'
 import { PAGE } from '@chronolog/authority'
-import { admitAs, admitKeyringAs, applyAuthorityEntry, approvedHere, AuthorityRegisters, createAuthorityEntry, evaluationOf, type AuthorityAssertion } from './datalog-authority.js'
+import { admitAs, admitKeyringAs, applyAuthorityEntry, approvedHere, AuthorityRegisters, createAuthorityEntry, type AuthorityAssertion } from './datalog-authority.js'
 import { approvedBy } from './approved-by.js'
 import { alsoApproved, signsAlso, type Approver } from './log-approver.js'
 import { receiveApprover, sendApprover } from './approver-port.js'
@@ -46,7 +46,7 @@ class Log {
     const logId = this.genesis.logId
     const entry = 'ask' in who ? await createApprovedAuthorityEntry({ logId, creator: this.owner.id, approver: who, now: () => this.time, assertions })
       : createAuthorityEntry({ logId, author: who, authorTimeMs: this.time, assertions })
-    const result = applyAuthorityEntry(this.rules, this.regs, evaluationOf(this.rules, this.regs), entry.said, this.time, undefined, shownCheck(() => null))
+    const result = applyAuthorityEntry(this.rules, this.regs, entry.said, this.time, shownCheck(() => null))
     if (!result.ok) return result.code
     this.regs = result.registers
     return 'ok'

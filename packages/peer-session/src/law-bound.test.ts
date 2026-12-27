@@ -1,9 +1,11 @@
 /** What a law asks of a topic holds as long as the topic runs, and is about all that decides what its program does. */
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { MemoryBytesStore } from '@chronolog/records'
-import { casRef } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { expect, it, onTestFinished } from 'vitest'
 import { admitAs } from './index.js'
+import { putHashChecker } from './law-checker.fixture.js'
+import { runLawProofCheck } from './law-proof-runner.js'
+import { DEFAULT_INTERPRETER } from './program-registry.js'
 import { committeePolicy, createLog, createLogIdentity, lawId, LogApplicationSession, LogService, signLawClaim, signLawRefutation } from './log-service.js'
 
 const digest = (label: string): string => bytesToHex(sha256Sync(utf8(label)))
@@ -75,4 +77,52 @@ it('a law is shown of a program with all that decides what it does, not of its m
   expect(await bind('another-import', { imports: { step: other } })).toBe('AUTHORITY_LAW_NOT_SHOWN')
   expect(await bind('another-config', { imports: { step: by }, config: { times: 1000 } })).toBe('AUTHORITY_LAW_NOT_SHOWN')
   expect(await bind('as-shown', { imports: { step: by } })).toBe('bound')
+}, 60_000)
+
+it('what a device lacks is no verdict about a proof: it waits, and has one once all is there', async () => {
+  const all = new ContentAddressedStore({ store: new MemoryBytesStore() }), { hash: checker, content } = await putHashChecker(all), { mine } = await log()
+  const module = await all.put(utf8(COUNTS), [], 'public'), { program, bound } = mine.session.programToBind({ module: casRef(module) })
+  const [proof, wrong, what] = (await Promise.all([utf8(program), utf8('00'.repeat(32)), bound].map(b => putBlobDag(all, b, 'public')))).map(b => b.hash) as [string, string, string]
+  const lawSpec = { checker, asks: ['keeps(', ')'], shell: null, of: 'answer' } as const, asked = { program, law: lawId(lawSpec), lawSpec, proof, bound: what }
+  expect(await runLawProofCheck(asked, { cas: all })).toEqual({ ok: true, output: null })
+  for (const lacks of [checker, content[1]!, proof, what, module]) {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // The descriptor lies below the checker, and the checker's program below that
+    await cas.putManyVerified((await all.collectSubgraph([checker, proof, what, module], { allowedPartition: 'public' })).filter(node => node.hash !== lacks))
+    expect([lacks, await runLawProofCheck(asked, { cas })]).toEqual([lacks, 'pending'])
+    const fetchMissing = async (hashes: readonly string[]) => { await cas.putManyVerified(await all.collectSubgraph([...hashes], { allowedPartition: 'public' })) }
+    expect([lacks, await runLawProofCheck(asked, { cas, fetchMissing })]).toEqual([lacks, { ok: true, output: null }])
+  }
+  // With all of it there, what doesn't hold is refused
+  expect(await runLawProofCheck({ ...asked, proof: wrong }, { cas: all })).toMatchObject({ ok: false })
+  expect(await runLawProofCheck({ ...asked, bound: module }, { cas: all })).toMatchObject({ ok: false, reason: 'this is not what the program is the hash of' })
+  const { bound: _, ...alone } = asked
+  expect(await runLawProofCheck(alone, { cas: all })).toMatchObject({ ok: false })
+}, 60_000)
+
+it('refuses a statement with an output that the checker didn\'t give, and takes the same proof without it', async () => {
+  const { mine } = await log(), { hash: checker, content } = await putHashChecker(mine.cas), module = await mine.cas.put(utf8(COUNTS), [], 'public')
+  const lawSpec = { checker, asks: ['keeps(', ')'], shell: null, of: 'answer' } as const, { program, bound } = mine.session.programToBind({ module: casRef(module) })
+  const [proof, what] = (await Promise.all([utf8(program), bound].map(b => putBlobDag(mine.cas, b, 'public')))).map(b => b.hash) as [string, string]
+  await mine.session.publishContent([...content, module, proof, what])
+  const says = { relation: 'law_show', by: 'proof', program, law: lawId(lawSpec), lawSpec, from: proof, bound: what } as const
+  expect(await mine.session.submitAuthority([{ ...says, output: digest('another output') }])).toMatchObject({ ok: false, code: 'AUTHORITY_LAW_PROOF_INVALID' })
+  expect(await mine.session.submitAuthority([says])).toMatchObject({ ok: true })
+  expect(mine.session.isLawShown(program, says.law)).toBe(true)
+}, 60_000)
+
+it('holds a topic that runs already to a law that a rebind adds, and lets none go', async () => {
+  const { mine, put, programOf, show, convict, write } = await log(), code = await put(COUNTS), program = await programOf(code)
+  await mine.bindTopic({ topic: 'held', module: casRef(code) })
+  const says = (what: Promise<unknown>) => what.then(() => 'bound', (e: unknown) => (e as { code?: string }).code ?? String(e)), laws = () => mine.session.bindings().find(b => b.topics.includes('held'))?.laws
+  expect(await says(mine.rebindTopic({ topic: 'held', module: casRef(code), laws: [law] }))).toBe('AUTHORITY_LAW_NOT_SHOWN')
+  await show(program)
+  // Another `bind` isn't taken for the one that stands
+  const bind = { relation: 'bind', topics: ['held'], module: casRef(code), exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, laws: [law] } as const
+  expect(await mine.session.submitAuthority([bind])).toMatchObject({ ok: false, code: 'AUTHORITY_BIND_EXISTS' })
+  expect([await says(mine.rebindTopic({ topic: 'held', module: casRef(code), laws: [law] })), laws()]).toEqual(['bound', [law]])
+  expect([await says(mine.rebindTopic({ topic: 'held', module: casRef(code) })), laws()]).toEqual(['bound', [law]])
+  expect(await write('held')).toBe('accepted')
+  await convict(program)
+  expect(await write('held')).toBe('PROGRAM_NOT_SHOWN:held')
 }, 60_000)

@@ -45,7 +45,6 @@ export const CHANGES: { readonly [K in ChangeKind]: ChangeRow } = {
   approval: { waitsIf: 'it guards a topic of the domain, or did', otherwise: 'it guards nothing of the domain' },
   issuers: { waits: 'who says which person a device belongs to' },
   history_retention: { waits: 'how long anybody can check the past' },
-  authority_rules: { waits: 'the rules by which rights are derived, and their hooks' },
   seal: { waitsIf: 'it freezes a rule', otherwise: 'it freezes a page' },
   // Who decides about the rules
   quorum: { waits: 'how many decide, and who' },
@@ -139,7 +138,6 @@ export interface DomainRules {
   /** Most fuel one fact may spend. */
   readonly fuel: number
   readonly registry: readonly (readonly [string, RegistrySegment])[]
-  readonly authorityRules: unknown
   readonly retention: AuthorityRegisters['historyRetention']
   /** What of the domain changes only with an approval, and whose: its programs are told (`tx.approved`). */
   readonly approval: { readonly rule: ApprovalRule; readonly by: readonly string[] } | null
@@ -215,7 +213,6 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
     uses,
     fuel: fuelOf(regs.domains.get(domain)?.limits),
     registry: uses.flatMap(name => { const entry = regs.registry.get(name)?.at(-1); return entry === undefined ? [] : [[name, entry] as const] }),
-    authorityRules: regs.authorityRules.at(-1),
     retention: regs.historyRetention,
     approval: regs.approval?.on.some(t => t.startsWith('topic:') && names(topics, t.slice(6), domain)) ? { rule: regs.approval, by: approvalKeys(regs, regs.approval) } : null,
     seals: [...regs.seals, ...[...regs.cuts].filter(cutHere).map(t => `cut:${t}`)].filter(s => !s.startsWith('release:')).sort(),

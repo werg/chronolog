@@ -1,10 +1,11 @@
 /**
- * What a log says to a key about itself (docs/AUTHORITY_MODEL.md §11.6). Where nothing of a log is public, its rights
+ * What a log says to a key about itself (docs/AUTHORITY_MODEL.md). Where nothing of a log is public, its rights
  * are open to whoever reads it, and this is all anybody else hears: whether the key is on the page, waits or was
  * removed, what it may do, and what it needs for a step it has begun. Never another member, nor how many there are.
  */
-import { accountSubject, ANYONE, PAGE, SIGNED_IN, subjectsOf, type Signers, type SignersAsk } from '@chronolog/authority'
+import { accountSubject, ANYONE, PAGE, SIGNED_IN, type Signers, type SignersAsk } from '@chronolog/authority'
 import type { PrincipalId } from '@chronolog/canonical'
+import { subjectsOf } from './authority-rights.js'
 import { takenOver, type TakenOver } from './device-confirm.js'
 import { workerOf } from './authority-members.js'
 import {

@@ -3,18 +3,18 @@
  *
  *   npx tsx bench/datalog.bench.ts [rights|tables]
  */
+import { RIGHTS_REF } from '@chronolog/authority/rights'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { checkTables, DerivedTables, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt, vString, type DatalogTuple } from '@chronolog/datalog'
+import { checkTables, DerivedTables, } from '@chronolog/datalog'
 import { TopicState } from '@chronolog/kernel'
 // First: the package's own entry can't be the first module of a run, since domain-records and authority-relations import each other
 import '../packages/peer-session/src/datalog-authority.js'
 import {
-  admitAs, AuthorityRegisters, applyAuthorityEntry, authorityRoot, createAuthorityEntry, createLogIdentity, evaluationOf, genesisSigners, PAGE, replayAuthority, SIGNED_IN,
-  QUICKJS_INTERPRETER_REF, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, type AuthorityAssertion, type AuthorityGenesis,
+  admitAs, AuthorityRegisters, applyAuthorityEntry, authorityRoot, createAuthorityEntry, createLogIdentity, genesisSigners, PAGE, replayAuthority, SIGNED_IN,
+  QUICKJS_INTERPRETER_REF, STANDARD_ROLES_REF, type AuthorityAssertion, type AuthorityGenesis,
 } from '@chronolog/peer-session'
 
 const hash = (text: string): string => bytesToHex(sha256Sync(utf8(text)))
-const row = (...columns: (string | number)[]): DatalogTuple => columns.map(c => typeof c === 'string' ? vString(c) : vInt(c))
 const median = (ms: readonly number[]): number => [...ms].sort((a, b) => a - b)[ms.length >> 1]!
 const timed = (run: () => void): number => { const from = performance.now(); run(); return performance.now() - from }
 const say = (what: string, figures: Record<string, unknown>): void => console.log(JSON.stringify({ what, ...figures }, (_, v: unknown) => typeof v === 'number' ? Math.round(v * 1000) / 1000 : v))
@@ -30,7 +30,7 @@ function rightsOfALog(): void {
   } })
   const owner = createLogIdentity({ signingSeed: sha256Sync(utf8('bench owner')), wrapSeed: new Uint8Array(64).fill(7) }), logId = hash('bench rights')
   const genesis: AuthorityGenesis = {
-    logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
+    logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner', rights: RIGHTS_REF, roles: STANDARD_ROLES_REF, interpreter: QUICKJS_INTERPRETER_REF,
     grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
   }
   const device = (i: number): string => Array.from({ length: 61 }, (_, k) => hash(`device ${i} ${k}`)).join('')
@@ -44,34 +44,14 @@ function rightsOfALog(): void {
       : i % 4 === 2 ? [{ relation: 'group_member', group: `grp:g${i % 40}`, member: `grp:g${(i % 40) + 40}` }]
       : [{ relation: 'revoke_grant', subject: `grp:g${(i - 2) % 40}`, role: roles[(i - 2) % 3]!, target: `topic:t${(i - 2) % 60}` }]
     const entry = createAuthorityEntry({ logId, author: owner, authorTimeMs: 1_000 + i, assertions }).said
-    const res = applyAuthorityEntry(genesis, regs, evaluationOf(genesis, regs), entry, 1_000 + i)
+    const res = applyAuthorityEntry(genesis, regs, entry, 1_000 + i)
     if (res.ok) regs = res.registers
     else refused[res.code] = (refused[res.code] ?? 0) + 1
     history.push({ entry, timeMs: 1_000 + i })
   }
   let replayed = replayAuthority(genesis, history)
   const ms = Array.from({ length: 7 }, () => timed(() => { replayed = replayAuthority(genesis, history) }))
-  const derived = hash(JSON.stringify(['subject_cap', 'group_closure'].map(r => replayed.evaluation.query(r).map(t => t.map(v => String((v as { value: unknown }).value))))))
-  say('rights: a fold of 600 entries', { medianMs: median(ms), leastMs: Math.min(...ms), refused, root: authorityRoot(replayed.registers), derived, asFolded: authorityRoot(regs) === authorityRoot(replayed.registers) })
-}
-
-/** The standard rules alone, over many groups: one right more and less, and one group put below another. */
-function rightsRules(): void {
-  const caps = ['read', 'write', 'introduce', 'admit', 'bind', 'govern'], groups = 2_000
-  const facts = {
-    grant: Array.from({ length: 10_000 }, (_, i) => row(`grp:${i % groups}`, `role${i % 5}`, `topic:t${i}`, 9_007_199_254_740_991)),
-    role_cap: Array.from({ length: 5 }, (_, r) => caps.slice(0, r + 2).map(c => row(`role${r}`, c))).flat(),
-    group_member: Array.from({ length: groups - 1 }, (_, i) => row(`grp:${i >> 1}`, `grp:${i + 1}`, 9_007_199_254_740_991)),
-  }
-  const engine = new IncrementalDatalogViews(STANDARD_AUTHORITY_RULES, {})
-  const first = timed(() => { engine.syncBaseFactsSync(facts, {}) })
-  const change = (relation: string, tuple: DatalogTuple): number => median(Array.from({ length: 101 }, (_, i) => timed(() => {
-    engine.applyDeltaSync(i % 2 === 0 ? { inserts: { [relation]: [tuple] } } : { retractions: { [relation]: [tuple] } }, {})
-  })))
-  say('rights: the rules alone, 10,000 grants to 2,000 nested groups', {
-    firstMs: first, grantMs: change('grant', row('grp:7', 'role4', 'topic:new', 5)), nestMs: change('group_member', row('grp:1000', 'grp:new', 5)),
-    lookupMs: median(Array.from({ length: 1001 }, (_, i) => timed(() => { engine.liveLookup('subject_cap', 4, [0, 1, 2], row(`grp:${i}`, 'read', `topic:t${i}`)) }))),
-  })
+  say('rights: a fold of 600 entries', { medianMs: median(ms), leastMs: Math.min(...ms), refused, root: authorityRoot(replayed.registers), asFolded: authorityRoot(regs) === authorityRoot(replayed.registers) })
 }
 
 /** Processes, each a topic of its own with its parent, and all that are below each: ten to a parent, or in chains of `chain` below the first. */
@@ -119,5 +99,5 @@ function tablesOfProcesses(count: number, chain?: number): void {
 }
 
 const which = process.argv[2]
-if (which !== 'tables') { rightsOfALog(); rightsRules() }
+if (which !== 'tables') rightsOfALog()
 if (which !== 'rights') for (const [count, chain] of [[10_000], [10_000, 50], [100_000], [100_000, 15]] as const) tablesOfProcesses(count, chain)

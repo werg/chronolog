@@ -2,11 +2,9 @@
  * Adversarial & unified letting-in tests with the REAL Lean checkers (`lean-program` + `lean-second`):
  * 1. `lean-program take` on a release without its theorem is REFUSED (checker args come strictly from the law).
  * 2. A valid proof of program A is REFUSED for program B in BOTH `showLaw` and `bindTopic`.
- * 3. Both an app release (verified by `lean-program` + `lean-second`) AND a contract (verified by a
- *    law-pinned WASI proof checker) are let in by the EXACT SAME `session.showLaw(...)` call on one log,
- *    while a contract without its proof is REFUSED.
+ * 3. An app release, which those two check, and a contract are let in by the same `session.showLaw(...)` on one log, and a contract without its proof is refused. The contract's
+ *    checker is a stand-in that only looks for the program's hash: a contract with a real proof is one of the ledger's.
  */
-import binaryen from 'binaryen'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { admitAs, committeePolicy, createLogIdentity } from '@chronolog/peer-session'
 import {
@@ -14,12 +12,10 @@ import {
   MemoryBytesStore,
   parseCasRef,
   putBlobDag,
-  putWasiProcV3Descriptor,
-  WASI_PROC_V3_DESCRIPTOR_FORMAT,
-  WASI_PROC_V3_PROFILE,
 } from '@chronolog/peer-session/kernel'
-import { createLog, lawId, LogApplicationSession, LogService, putLawChecker, type Law } from '@chronolog/peer-session/log-service'
+import { createLog, lawId, LogApplicationSession, LogService, type Law } from '@chronolog/peer-session/log-service'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { putHashChecker } from '../../peer-session/src/law-checker.fixture.js'
 import { checkers } from './lean.js'
 import { appLaw, bindReleases, type Asks, type Checkers } from './release.js'
 import { made } from './made.fixture.js'
@@ -57,44 +53,6 @@ async function openLog() {
   await ann.sync()
   await ben.sync()
   return { ann, ben }
-}
-
-/** Real WASI P1 contract proof checker: requires `/pkg/program/hash` == 64-byte stdin proof AND `argv[1] == "verify"`. */
-function buildContractCheckerWasm(): Uint8Array {
-  const wat = `(module
-    (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
-    (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
-    (import "wasi_snapshot_preview1" "args_sizes_get" (func $args_sizes_get (param i32 i32) (result i32)))
-    (import "wasi_snapshot_preview1" "args_get" (func $args_get (param i32 i32) (result i32)))
-    (import "wasi_snapshot_preview1" "proc_exit" (func $proc_exit (param i32)))
-    (memory (export "memory") 1)
-    (data (i32.const 0) "pkg/program/hash")
-    (func (export "_start")
-      (local $fd i32) (local $i i32) (local $arg1 i32)
-      (if (call $args_sizes_get (i32.const 256) (i32.const 260)) (then (call $proc_exit (i32.const 2))))
-      (if (i32.lt_u (i32.load (i32.const 256)) (i32.const 2)) (then (call $proc_exit (i32.const 3))))
-      (if (call $args_get (i32.const 300) (i32.const 400)) (then (call $proc_exit (i32.const 4))))
-      (local.set $arg1 (i32.load (i32.const 304)))
-      (if (i32.ne (i32.load8_u (local.get $arg1)) (i32.const 118)) (then (call $proc_exit (i32.const 5))))
-      (if (call $path_open (i32.const 3) (i32.const 0) (i32.const 0) (i32.const 16) (i32.const 0) (i64.const 2) (i64.const 0) (i32.const 0) (i32.const 100)) (then (call $proc_exit (i32.const 6))))
-      (local.set $fd (i32.load (i32.const 100)))
-      (i32.store (i32.const 112) (i32.const 1024)) (i32.store (i32.const 116) (i32.const 128))
-      (if (call $fd_read (local.get $fd) (i32.const 112) (i32.const 1) (i32.const 104)) (then (call $proc_exit (i32.const 7))))
-      (if (i32.ne (i32.load (i32.const 104)) (i32.const 64)) (then (call $proc_exit (i32.const 8))))
-      (i32.store (i32.const 120) (i32.const 2048)) (i32.store (i32.const 124) (i32.const 128))
-      (if (call $fd_read (i32.const 0) (i32.const 120) (i32.const 1) (i32.const 108)) (then (call $proc_exit (i32.const 9))))
-      (if (i32.ne (i32.load (i32.const 108)) (i32.const 64)) (then (call $proc_exit (i32.const 10))))
-      (local.set $i (i32.const 0))
-      (block $done
-        (loop $cmp
-          (br_if $done (i32.ge_u (local.get $i) (i32.const 64)))
-          (if (i32.ne (i32.load8_u (i32.add (i32.const 1024) (local.get $i))) (i32.load8_u (i32.add (i32.const 2048) (local.get $i))))
-            (then (call $proc_exit (i32.const 11))))
-          (local.set $i (i32.add (local.get $i) (i32.const 1)))
-          (br $cmp)))
-      (call $proc_exit (i32.const 0))))`
-  const mod = binaryen.parseText(wat)
-  try { return mod.emitBinary() } finally { mod.dispose() }
 }
 
 let seq = 0
@@ -214,19 +172,8 @@ describe('Real Lean checkers: law-pinned args, program-bound proofs, and unified
     })
     expect(shownApp.output).not.toBeNull()
 
-    // 2. Define a contract law with a real WASI 'program'-mode checker
-    const checkerProg = await putBlobDag(ann.cas, buildContractCheckerWasm(), 'public')
-    const checkerDesc = await putWasiProcV3Descriptor(ann.cas, {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
-      profile: WASI_PROC_V3_PROFILE,
-      program: casRef(checkerProg.hash),
-      maxMemoryBytes: 16 * 1024 * 1024,
-      maxFuel: 10_000_000,
-    })
-    const contractCheckerHash = await putLawChecker(ann.cas, {
-      binding: 'program',
-      steps: [{ descriptor: checkerDesc, args: ['contract-check', 'verify'] }],
-    })
+    // 2. A law of contracts, whose checker gets the program that a topic is to run. This one proves nothing: what is shown here is that both kinds go one way
+    const { hash: contractCheckerHash, content: contractChecker } = await putHashChecker(ann.cas)
     const contractLaw: Law = { checker: contractCheckerHash, asks: ['contract_keeps(', ')'], shell: null, of: 'answer' }
     const contractLawId = lawId(contractLaw)
 
@@ -237,7 +184,7 @@ describe('Real Lean checkers: law-pinned args, program-bound proofs, and unified
     )
     const runs = ann.session.programToBind({ module: casRef(contractMod) })
     const contractProof = (await putBlobDag(ann.cas, new TextEncoder().encode(runs.program), 'public')).hash
-    await ann.session.publishContent([contractCheckerHash, parseCasRef(checkerDesc), contractMod, contractProof]).catch(() => undefined)
+    await ann.session.publishContent([...contractChecker, contractMod, contractProof]).catch(() => undefined)
 
     // Contract without its proof is REFUSED
     await expect(ann.bindTopic({ topic: 'vault', module: casRef(contractMod), laws: [contractLawId] }))
