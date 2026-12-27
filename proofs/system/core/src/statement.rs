@@ -205,8 +205,10 @@ impl Invocation {
                     }
                     w.opt_str(&e.page_root);
                     w.opt_int(e.page_size);
+                    w.opt_str(&e.blob);
                     w.opt_str(&e.target);
                     w.opt_int(e.updated_at_ms);
+                    w.opt_str(&e.mtime_ns);
                 }
             }
         }
@@ -297,8 +299,10 @@ impl Invocation {
                     size: r.opt_int()?,
                     page_root: r.opt_str()?,
                     page_size: r.opt_int()?,
+                    blob: r.opt_str()?,
                     target: r.opt_str()?,
                     updated_at_ms: r.opt_int()?,
+                    mtime_ns: r.opt_str()?,
                 })
             } else {
                 None

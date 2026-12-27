@@ -1,4 +1,4 @@
-;; Looks at the paths it is told, each after a letter that says how: s what it is (kind, size, inode), l what the directory
+;; Looks at the paths it is told, each after a letter that says how: s what it is (kind, size, inode), t its time, l what the directory
 ;; holds (each name with its kind and inode), r its content, e the last eight bytes, w whether it can be written.
 ;; A line each, which begins with the errno.
 (module
@@ -86,6 +86,10 @@
             (call $num (i64.extend_i32_u (i32.load8_u (i32.const 144))))
             (call $num (i64.load (i32.const 160)))
             (call $num (i64.load (i32.const 136)))))))
+        (if (i32.eq (local.get $how) (i32.const 116)) (then
+          (local.set $rc (call $stat (i32.const 3) (i32.const 1) (local.get $at) (local.get $len) (i32.const 128)))
+          (call $num (i64.extend_i32_u (local.get $rc)))
+          (if (i32.eqz (local.get $rc)) (then (call $num (i64.load (i32.const 176)))))))
         (if (i32.eq (local.get $how) (i32.const 108)) (then (call $list (local.get $at) (local.get $len))))
         (if (i32.eq (local.get $how) (i32.const 114)) (then (call $content (local.get $at) (local.get $len) (i32.const 0))))
         (if (i32.eq (local.get $how) (i32.const 101)) (then (call $content (local.get $at) (local.get $len) (i32.const 1))))

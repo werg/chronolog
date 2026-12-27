@@ -504,7 +504,7 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   signal stops a process or drops one that is queued, or that calls `waitpid` with 2, 8 or a process group.
 - **Exchanges with the outside.** A run that opens `/dev/http` or looks at it.
 - **Watching files.** A run that calls `watch_open`.
-- **Times that a program set.** A run that reads a drive entry with one (`drive_entry`).
+- **Times that a program set.** The guests of RISC Zero and SP1 prove no run that reads a drive entry with one. The Wasm-native system does.
 - **With `processes`:** `chronolog_proc.spawn` (how deep such jobs nest depends on the frames of each on the host's stack), a start
   of a program that cannot start, a file's time before 1970, and a run that may hold more than 1 GiB in files, past which the runtime counts what is held. The
   guest takes each page that is written for a new one, so 16,000 writes to one file may be too many.
@@ -526,7 +526,7 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
   more than 64 files written to the drive, or more than 64 KiB in all (`large_output`).
 - **Many questions.** More than 255 questions to the log, a question of more than 64 KiB, and JSON
   nested more than 30 deep.
-- **Files by reference.** A drive file that is stored as a blob and not in pages (`file_by_reference`).
+- **Files by reference.** The guests of RISC Zero and SP1 read no drive file that is stored as a blob and not in pages. The Wasm-native system does.
 - **Broken files.** A drive file whose pages contradict themselves: a page, or a node's child, that
   is not among the links of the node naming it. The runtime answers the read with `EIO`.
 - **Quanta.** `wasi-proc-v3` quanta (continuations: one quantum from a pre-snapshot
