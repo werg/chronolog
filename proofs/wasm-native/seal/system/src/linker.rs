@@ -179,6 +179,8 @@ pub struct Linker {
     len: u32,
     buffer: u32,
     error: Option<String>,
+    /// Whether the system has called what runs: a library's constructor, say. Nobody else runs before that is through, so it starts no threads.
+    pub inside: bool,
 }
 
 enum Fail {
@@ -217,7 +219,7 @@ impl LiveInstance {
             let number = self.thread.at.unwrap_or_else(|| no())[0] >> 24;
             self.linker = Some(alloc::boxed::Box::new(Linker {
                 main, exceptions, number, own, len: own,
-                modules: Vec::new(), entries: BTreeMap::new(), buffer: 0, error: None,
+                modules: Vec::new(), entries: BTreeMap::new(), buffer: 0, error: None, inside: false,
             }));
         }
         // It goes on where it called this from, to call something else first or to take the answer (`Out::linker`)
@@ -255,6 +257,7 @@ impl LiveInstance {
     fn guest(&mut self, host: &mut CoreHost<'_>, entry: u64, args: [u32; 2]) -> core::result::Result<u32, End> {
         give(Border::Entry, &[entry, args[0] as u64, args[1] as u64]);
         let end = core::mem::replace(&mut self.turn_end, -1);
+        let inside = core::mem::replace(&mut self.dl().inside, true);
         let answer = loop {
             let why = self.go();
             if self.fuel < 0 {
@@ -275,6 +278,7 @@ impl LiveInstance {
             }
         };
         self.turn_end = end;
+        self.dl().inside = inside;
         Ok(answer)
     }
 

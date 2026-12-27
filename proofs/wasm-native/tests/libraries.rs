@@ -87,7 +87,7 @@ fn case(name: &str) -> (Vec<u8>, Invocation, String) {
 #[test]
 fn a_library_is_called_as_by_the_reference() {
     let mut wrong = vec![];
-    for name in ["libraries-called", "libraries-missing", "libraries-trapping", "libraries-atomics", "libraries-atomics-all", "libraries-waits", "libraries-threads", "libraries-throw", "libraries-uncaught", "libraries-throw-early", "libraries-throw-alloc", "libraries-throw-cxx"] {
+    for name in ["libraries-called", "libraries-missing", "libraries-trapping", "libraries-atomics", "libraries-atomics-all", "libraries-waits", "libraries-threads", "libraries-throw", "libraries-uncaught", "libraries-throw-early", "libraries-throw-alloc", "libraries-start-inside", "libraries-throw-cxx"] {
         let (module, of, theirs) = case(name);
         let program = program(&module, &of);
         match stated::run_process(&program, &module, of, MOST) {
@@ -108,6 +108,10 @@ fn a_library_is_called_as_by_the_reference() {
         let (module, of, _) = case(name);
         assert!(stated::run_process(&program(&module, &of), &module, of, MOST).is_err(), "{name}");
     }
+    // Nor has the runtime of this one
+    let module = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../system/fixtures/libraries/looks-inside.wasm")).unwrap();
+    let of = asked(&[]);
+    assert!(stated::run_process(&program(&module, &of), &module, of, MOST).is_err());
 }
 
 /// A program for libraries that want something of it, which says with its exit code what the body makes of them.

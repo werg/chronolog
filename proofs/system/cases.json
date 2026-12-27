@@ -27040,6 +27040,97 @@
   }
  },
  {
+  "name": "libraries-start-inside",
+  "scenario": {
+   "module": "../../system/fixtures/libraries/starts-inside.wasm",
+   "args": [
+    "prog"
+   ],
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "base64:AGFzbQEAAAABJAdgAn9/AX9gAAF/YAF/AX9gBH9/f38Bf2ABfwBgAn9/AGAAAAJ7BQNlbnYGZGxvcGVuAAADZW52B2RsZXJyb3IAAQh3YXNpX2V4dAx0aHJlYWRfc3RhcnQAAhZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxCGZkX3dyaXRlAAMWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQtzY2hlZF95aWVsZAABAwUEBAAFBgQEAXAAAQUEAQEBBAYGAX4BQgALB2UGBm1lbW9yeQIAGV9faW5kaXJlY3RfZnVuY3Rpb25fdGFibGUBAA1hbGlnbmVkX2FsbG9jAAYRd2FzaV90aHJlYWRfc3RhcnQABwZfc3RhcnQACA9fX2Nocm9ub2xvZ19leG4DAAwBAQpuBC4BAX5BgARBLUE3IABBAEgbOgAAQQBBgAQ2AgBBBEEBNgIAQQFBAEEBQQgQAxoLDQEBfkEBEAIQBUGAIAsLAQF+QSBBATYCAAsjAQF+QcAAQQIQABoQARpBAhACEAUDQBAEGkEgKAIARQ0ACwsLEAEAQcAACwkvbm9uZS5zbwA=",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-1bf9caa9642a19fa21af2def0a28b41381f47f2540e915ad42270f7a75dcb398",
+     "bin": "prog",
+     "module": "base64:AGFzbQEAAAABJAdgAn9/AX9gAAF/YAF/AX9gBH9/f38Bf2ABfwBgAn9/AGAAAAJ7BQNlbnYGZGxvcGVuAAADZW52B2RsZXJyb3IAAQh3YXNpX2V4dAx0aHJlYWRfc3RhcnQAAhZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxCGZkX3dyaXRlAAMWd2FzaV9zbmFwc2hvdF9wcmV2aWV3MQtzY2hlZF95aWVsZAABAwUEBAAFBgQEAXAAAQUEAQEBBAYGAX4BQgALB2UGBm1lbW9yeQIAGV9faW5kaXJlY3RfZnVuY3Rpb25fdGFibGUBAA1hbGlnbmVkX2FsbG9jAAYRd2FzaV90aHJlYWRfc3RhcnQABwZfc3RhcnQACA9fX2Nocm9ub2xvZ19leG4DAAwBAQpuBC4BAX5BgARBLUE3IABBAEgbOgAAQQBBgAQ2AgBBBEEBNgIAQQFBAEEBQQgQAxoLDQEBfkEBEAIQBUGAIAsLAQF+QSBBATYCAAsjAQF+QcAAQQIQABoQARpBAhACEAUDQBAEGkEgKAIARQ0ACwsLEAEAQcAACwkvbm9uZS5zbwA=",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "66fd35e345fb22b70453ceeb5cc0cfe4ada7851e0bf1860754dd6017fe4fe55c",
+  "leaves": [
+   "ac90db753487ad500c786f02ea1d210337599add2ced7656ab0e88104b609b01",
+   "dd437791d51e95c88635c9b061bfcf8cdb9e346de171825c03294dd0f53b65b8",
+   "cafb09732380cb016820a5b8d9224a5d55be70d42c3c73597956e0fb63dc957e",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "e6fe7456138677876afc84d978b7b736f10b2d6fdd588d226539246212be7cc3",
+   "56b4386f511573f6edc1c41ee1932a7f11edc82177a554202aed5363a291d80f",
+   "b80a6224f702b30dfcbeecd9c2af9cb2688a3ab660db03cc4649445f2524fe47",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "cbbfd09b58a38a39e25cb27e326de1646590d7028acb86799f224a887cc40943",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "62193d67a9351119a0b49c45855ebe9ea61c0a0f5c39861decf244def74a68a8",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "edaf3307db6ba08a753059b49ca5d969d91a34c20a9382c1f850335437c0fb88",
+  "output": {
+   "exitCode": 0,
+   "stdout": "-7",
+   "stderr": ""
+  }
+ },
+ {
+  "name": "libraries-look-inside",
+  "scenario": {
+   "module": "../../system/fixtures/libraries/looks-inside.wasm",
+   "args": [
+    "prog"
+   ],
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "unprovable": "WASI_PROCESS_NOT_PROVABLE:wait of a program that cannot stop"
+ },
+ {
   "name": "libraries-throw-cxx",
   "scenario": {
    "module": "../../../packages/materializer/src/fixtures/dynamic-linking/main.wasm",

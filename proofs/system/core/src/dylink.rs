@@ -730,6 +730,8 @@ pub(crate) mod runtime {
         pub error_buffer: u32,
         pub error: Option<String>,
         used: bool,
+        /// How many calls of its own the host is in: for a library's constructor, say.
+        inside: u32,
     }
 
     /// Accessor bridging `wasmi::Store<T>` to `Shared`, `Process`, `DynamicLinkRuntime`, and `Engine`.
@@ -765,6 +767,10 @@ pub(crate) mod runtime {
         }
         fn set_fuel(&mut self, value: i64) {
             let _ = self.fuel.set(&mut *self.ctx, Val::I64(value));
+        }
+        // Only the linker's calls get one, and those never wait
+        fn stays(&mut self) -> bool {
+            true
         }
     }
 
@@ -808,12 +814,18 @@ pub(crate) mod runtime {
                 error_buffer: 0,
                 error: None,
                 used: false,
+                inside: 0,
             }
         }
 
         /// Whether the program has asked the linker for anything.
         pub fn used(&self) -> bool {
             self.used
+        }
+
+        /// Whether the host has called what runs. Nobody else runs before that is through, so it starts no threads.
+        pub fn is_calling(&self) -> bool {
+            self.inside > 0
         }
 
         fn fail(&mut self, msg: String) -> u32 {
@@ -969,17 +981,19 @@ pub(crate) mod runtime {
         }
 
         fn call_guest_0<T: DlStoreData>(
-            self,
+            mut self,
             sh: Shared,
             proc: Process,
             caller: &mut Caller<'_, T>,
             func: Func,
         ) -> Result<(Self, Shared, Process), Error> {
+            self.inside += 1;
             caller.data_mut().dl_put_state(sh, proc, self);
             let end = T::dl_alone(caller, None);
             let res = func.call(&mut *caller, &[], &mut []);
             T::dl_alone(caller, Some(end));
-            let (sh2, proc2, dl2) = caller.data_mut().dl_take_state();
+            let (sh2, proc2, mut dl2) = caller.data_mut().dl_take_state();
+            dl2.inside -= 1;
             match res {
                 Ok(()) => {
                     if let Some(exn) = dl2.exn_global {
@@ -998,7 +1012,7 @@ pub(crate) mod runtime {
         }
 
         fn call_aligned_alloc<T: DlStoreData>(
-            self,
+            mut self,
             sh: Shared,
             proc: Process,
             caller: &mut Caller<'_, T>,
@@ -1009,12 +1023,14 @@ pub(crate) mod runtime {
                 Some(Extern::Func(f)) => f,
                 _ => return Ok((self, sh, proc, Err("the main does not export aligned_alloc".into()))),
             };
+            self.inside += 1;
             caller.data_mut().dl_put_state(sh, proc, self);
             let mut results = [Val::I32(0)];
             let end = T::dl_alone(caller, None);
             let res = aligned.call(&mut *caller, &[Val::I32(align as i32), Val::I32(size as i32)], &mut results);
             T::dl_alone(caller, Some(end));
-            let (sh2, proc2, dl2) = caller.data_mut().dl_take_state();
+            let (sh2, proc2, mut dl2) = caller.data_mut().dl_take_state();
+            dl2.inside -= 1;
             match res {
                 Ok(()) => {
                     if let Some(exn) = dl2.exn_global {
