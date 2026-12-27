@@ -83,6 +83,8 @@ export function normalizeWasiProcessInvocation(
 ): WasiProcessInvocation {
   if (!isRecord(inputs) || stdin === null) throw new Error('WASI_PROCESS_INPUT_INVALID')
   if (isRecord(inputs.quantum)) throw new Error('WASI_PROCESS_QUANTUM_UNSUPPORTED')
+  // They choose what `/src`, `/db` and `/www` show, and a statement has no place for them
+  if (inputs.chronologFs !== undefined) throw new Error('WASI_PROCESS_NOT_PROVABLE:chronologFs')
   const salt = options.salt ?? new Uint8Array(32)
   if (salt.length !== 32) throw new Error('WASI_PROCESS_SALT_INVALID')
   const env: Record<string, string> = isRecord(inputs.env)
