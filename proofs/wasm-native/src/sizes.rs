@@ -31,61 +31,8 @@ pub enum Kind {
 pub const CLASSES: std::ops::RangeInclusive<usize> = 20..=29;
 /// The class that the lists are for. Each table has twice the rows in the next one.
 const LISTED: usize = 24;
-<<<<<<< ours
-/// Rows as a power of two, in a run and in a translation. Of what happens once there are always the fewest.
-const ROWS: [(&str, usize, usize); 49] = [
-    ("alu imm", 16, 17),
-    ("alu", 16, 16),
-    ("branch imm", 16, 16),
-    ("branch", 13, 14),
-    ("compare imm", 12, 14),
-    ("compare", 11, 13),
-    ("shift imm", 15, 15),
-    ("shift", 10, 11),
-    ("mul", 15, 13),
-    ("div", 14, 9),
-    ("mov", 15, 14),
-    ("const", 15, 16),
-    ("select", 12, 13),
-    ("load", 15, 17),
-    ("store", 15, 16),
-    ("put", 14, 14),
-    ("get", 12, 12),
-    ("call", 14, 12),
-    ("call indirect", 13, 3),
-    ("return", 12, 12),
-    ("show", 13, 3),
-    ("grow", 8, 3),
-    ("sha256", 9, 5),
-    ("blake3", 13, 7),
-    ("look", 11, 3),
-    ("pay", 8, 3),
-    ("due", 11, 3),
-    ("go", 11, 3),
-    ("bear", 6, 3),
-    ("claim", 3, 3),
-    ("settle", 10, 3),
-    ("halt", ONCE, ONCE),
-    ("float sum", 10, 3),
-    ("float product", 9, 3),
-    ("inherited", 11, 3),
-    ("hidden lines", 14, 0),
-    ("hidden cells", 13, 0),
-    ("hidden ends", ONCE, 0),
-    ("blind", ONCE, ONCE),
-    ("grown cells", 13, 3),
-    ("pages", 8, 3),
-    ("cells", 16, 13),
-    ("lines", 16, 14),
-    ("input", 15, 6),
-    ("load over", 11, 11),
-    ("store over", 11, 11),
-    ("fault", ONCE, ONCE),
-    ("too deep", ONCE, ONCE),
-    ("stopped", ONCE, ONCE),
-=======
 /// Rows as a power of two: in a run of a program that is known, of a hidden one, and in a translation. Of what happens once there are always the fewest.
-const ROWS: [(&str, usize, usize, usize); 47] = [
+const ROWS: [(&str, usize, usize, usize); 49] = [
     ("alu imm", 17, 17, 17),
     ("alu", 16, 16, 16),
     ("branch imm", 16, 15, 16),
@@ -112,8 +59,10 @@ const ROWS: [(&str, usize, usize, usize); 47] = [
     ("blake3", 4, 12, 7),
     ("look", 13, 13, 3),
     ("pay", 10, 10, 3),
+    ("due", 11, 11, 3),
     ("go", 10, 12, 3),
     ("bear", 6, 6, 3),
+    ("claim", 3, 3, 3),
     ("settle", 10, 11, 3),
     ("halt", ONCE, ONCE, ONCE),
     ("float sum", 10, 11, 3),
@@ -133,7 +82,6 @@ const ROWS: [(&str, usize, usize, usize); 47] = [
     ("fault", ONCE, ONCE, ONCE),
     ("too deep", ONCE, ONCE, ONCE),
     ("stopped", ONCE, ONCE, ONCE),
->>>>>>> theirs
 ];
 const ONCE: usize = usize::MAX;
 

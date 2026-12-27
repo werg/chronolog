@@ -994,12 +994,7 @@ pub struct KnownLines {
     /// Of what is pinned.
     pub hash: [u8; 32],
     /// The first line and how many there are, of each module.
-<<<<<<< ours
     units: Vec<(u64, usize)>,
-    per_row: usize,
-=======
-    units: Vec<(u32, usize)>,
->>>>>>> theirs
 }
 impl KnownLines {
     /// What is pinned, as a power of two of words. The tables beside it have to take as much.

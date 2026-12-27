@@ -244,13 +244,8 @@ export function wasiProcessOutput(open: OpenFields): JsonValue {
   const stream = (name: typeof STREAMS[number]): Record<string, JsonValue> => byReference.includes(name)
     ? { [name]: '', [`${name}Ref`]: casRef(computeBlobDagHash(shown(open, name))) } : { [name]: decodeUtf8(shown(open, name)) }
   return {
-<<<<<<< ours
-    exitCode: new DataView(outcome.buffer, outcome.byteOffset, outcome.length).getInt32(1, true), ...(end === 'signal' ? { signal: outcome[5]! } : {}),
-    ...stream('stdout'), ...stream('stderr'), ...(effects.cwd === undefined ? {} : { cwd: effects.cwd }),
-=======
     exitCode: code, ...(end === 'signal' ? { signal } : {}),
-    stdout: decodeUtf8(shown(open, 'stdout')), stderr: decodeUtf8(shown(open, 'stderr')), ...(effects.cwd === undefined ? {} : { cwd: effects.cwd }),
->>>>>>> theirs
+    ...stream('stdout'), ...stream('stderr'), ...(effects.cwd === undefined ? {} : { cwd: effects.cwd }),
     commands: effects.commands ?? [], writes: effects.writes ?? {},
     usage: { wasmOps: wasiProcessFuel(open).instructions, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 0, casBytes: 0, bytesHashed: 0, sigVerifies: 0 },
   }

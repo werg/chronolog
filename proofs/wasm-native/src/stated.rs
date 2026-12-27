@@ -21,11 +21,7 @@ use crate::{
     chip::Chip,
     record::Num,
     lower::{self, At, Role},
-<<<<<<< ours
-    machine::{self, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
-=======
-    machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, NOWHERE, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
->>>>>>> theirs
+    machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, log_committed, time},
     wide::{Pinned, Root},
@@ -176,17 +172,13 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     };
     let header = &root.header;
     let begins = header.segments_fit && header.start_func.is_some();
-<<<<<<< ours
-    let unit = at.filter(|_| begins);
     // Only a program that somebody started has others beside it from its first line on, and asks for them
-    let unit = unit.map(|at| lower::beside(if at.number == 1 { &root } else { &child }, at)).transpose()?;
-=======
-    let unit = match at.filter(|_| begins).map(|at| (at.number, lower::beside(&root, at))) {
+    let begun = |at: At| (at.number, lower::beside(if at.number == 1 { &root } else { &child }, at));
+    let unit = match at.filter(|_| begins).map(begun) {
         // One that has no proof may stand in the list. The system has nothing to begin it with then, so a run that does start it has none
         Some((2.., Err(_))) => None,
         unit => unit.map(|(_, unit)| unit).transpose()?,
     };
->>>>>>> theirs
     let flags = [
         true,
         header.segments_fit,

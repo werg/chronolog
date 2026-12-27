@@ -18,11 +18,7 @@ pub use chronolog_wasm_compiler::stops;
 mod float;
 pub mod program;
 mod slots;
-<<<<<<< ours
-=======
-pub mod stops;
 mod tables;
->>>>>>> theirs
 mod vector;
 use program::*;
 
@@ -218,11 +214,7 @@ impl End {
     fn to(&self) -> [Option<Block>; 2] {
         match self {
             End::Jump(a) => [Some(*a), None],
-<<<<<<< ours
-            End::Br(.., a, b) | End::Due(a, b) => [Some(*a), Some(*b)],
-=======
-            End::Br(.., a, b) | End::BrFloat(.., a, b) => [Some(*a), Some(*b)],
->>>>>>> theirs
+            End::Br(.., a, b) | End::BrFloat(.., a, b) | End::Due(a, b) => [Some(*a), Some(*b)],
             _ => [None; 2],
         }
     }
