@@ -30,7 +30,7 @@ export function bindingRefOf(binding: VerifierBinding, program: string | null): 
 }
 
 export interface DecideFinalityInput {
-  /** The domain's binding segments (`domain_finality`), ascending; the first from genesis. */
+  /** The domain's binding segments (`followSettings`), ascending; the first from genesis. */
   readonly bindings: readonly { readonly from: number; readonly verifier: VerifierBinding }[]
   /** The authority domain decides itself: its signer sets come from its own earlier facts. */
   readonly isAuthority: boolean

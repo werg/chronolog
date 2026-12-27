@@ -1,7 +1,7 @@
 # Log templates: many page logs from one set of programs
 
 An application that creates many logs of the same kind (one per agent session, project or customer)
-keeps its programs in one **template**: the domains and topics each log starts with, and the module,
+keeps its programs in one **template**: the settings and topics each log starts with, and the module,
 export, imports and initial state each topic binds. Pinning makes the template reproducible: the
 same sources give the same `cas:sha256-…` refs in every log, so any replica can tell which template
 version a log runs by reading its bindings (`LogSession.bindings()`).
@@ -20,10 +20,7 @@ import { packReducers } from '@chronolog/pack'
 const packed = await packReducers({
   entries: { 'app/session': { source: SESSION_SOURCE, name: 'session', version: '1.0.0' } },
 })
-const genesis = await createLog(service, {
-  creator: owner,
-  domains: [{ domain: 'app', isDefaultDomain: true, topics: ['session'] }],
-})
+const genesis = await createLog(service, { creator: owner })
 const app = await LogApplicationSession.open({ host: service, identity: owner, genesis, store })
 try {
   await app.caughtUp()

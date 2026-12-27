@@ -12,9 +12,9 @@ import { type LogRows, NO_LOG_ROWS } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
 import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { type ContentAddressedStore, contentResourceHashes, decodeCasNode, encodeCasNode } from '@chronolog/records'
-import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, type BindRegister } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, type BindRegister, type FoldsOnto } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import type { LogAuthorityView } from './log-authority-view.js'
+import type { AuthorityCheckpointBase, LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import { loadAfter, type LogSessionStore } from './log-session-store.js'
 import type { BootCheckpoint, DomainRecord, DomainLogGenesis, SettledCommandRecord } from './log-session-types.js'
@@ -28,7 +28,7 @@ import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
   /** Loads what the folds of these, and of others onto such registers, need (`LogSession.#readyFor`). */
-  readyFor(entries: readonly LogEntry[], registers?: Pick<AuthorityRegisters, 'quorum' | 'authorityRules'>): Promise<void>
+  readyFor(entries: readonly LogEntry[], registers?: FoldsOnto): Promise<void>
   readonly prunedBehind: Set<string>
   lacksContent(domain: string): boolean
   readonly keyOf: KeyOf
@@ -42,7 +42,8 @@ export interface LogSessionCheckpointsAccess {
   readonly entries: EntryLogs
   readonly domainSpecs: Map<string, DomainRecord>
   authorityView: LogAuthorityView | null
-  ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
+  /** Begin the authority with this state of it. */
+  startAuthority(base: AuthorityCheckpointBase): void
   rebuildDomainEngine(domain: string): Promise<void>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
   verifyForRelease(domain: string, release: 'final' | 'checkpoint'): Promise<boolean>
@@ -52,7 +53,7 @@ export interface LogSessionCheckpointsAccess {
   readonly modulePrograms: ModulePrograms | null
   readonly host: LogSession['host']
   readonly states: DomainStates
-  logGenesis(): Promise<DomainLogGenesis>
+  readonly genesis: DomainLogGenesis
   readonly store: LogSessionStore | null
   /** What the log goes by once the first `count` settled facts of `domain` since its base are folded. */
   logRows(domain: string, count: number): LogRows
@@ -109,13 +110,14 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     const decided = session.decide(AUTHORITY_DOMAIN)
     const finalMs = decided?.finalThroughMs ?? null
     if (decided === null || finalMs === null) return null
-    const throughMs = Math.min(finalMs, atMostMs)
+    // Where somebody orders the rules, it stands at the end of a batch
+    const { order } = view.latest().registers, throughMs = order === null ? Math.min(finalMs, atMostMs) : view.registersAt(Math.min(finalMs, atMostMs)).order?.atMs ?? Number.NEGATIVE_INFINITY
     // Behind the base this device started from: it has published or taken a later one
-    if (throughMs < (view.base?.throughMs ?? (await session.logGenesis()).createdAtMs)) return null
+    if (throughMs < (view.base?.throughMs ?? session.genesis.createdAtMs)) return null
     const at = view.atTime(throughMs)
     if (at.registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') return null
     let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
-    for (const [id, entry] of view.entries()) if (entry.head.at! > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
+    for (const [id, entry] of view.entries()) if (view.positionOf(entry) > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
     if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.authority!.entryCount) return null
     const inlineBodies = view.programs.snapshot()
@@ -287,7 +289,7 @@ const takeSteps = (session: LogSessionCheckpointsAccess, genesis: DomainLogGenes
  * genesis, and the votes. What this device knows of the log goes before both. Throws where they aren't enough.
  */
 export async function signedRoot(session: LogSessionCheckpointsAccess, { domain, votes }: BootCheckpoint, steps: readonly ShownStep[] = []): Promise<RootAnswer> {
-  const genesis = await session.logGenesis(), first = signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis)))
+  const genesis = session.genesis, first = signersOf(session.logId, AuthorityRegisters.initial(authorityGenesisOf(genesis)))
   return checkRoot(laterSigners(session.signers(), walkSteps(first, steps, session.keyOf, undefined, isNew(session))), domain, votes, session.keyOf, session.checkpointBases.get(domain)?.cut.throughMs)
 }
 
@@ -308,7 +310,7 @@ async function installAuthority(session: LogSessionCheckpointsAccess, genesis: D
   if (session.checkpointBases.has(AUTHORITY_DOMAIN) || [...(session.authorityView?.entries().values() ?? [])].some(entry => entry.head.at! <= named.cut.throughMs)) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
   const base = baseOf(session.logId, AUTHORITY_DOMAIN, named, { log: NO_LOG_ROWS, before, authority, signedBy })
   const { inlineBodies, programBindings, entryCount } = authority
-  session.ensureAuthorityView(genesis).installBase({
+  session.startAuthority({
     throughMs: base.throughMs, entryCount, registers,
     ...(inlineBodies !== undefined ? { inlineBodies } : {}), ...(programBindings !== undefined ? { programBindings } : {}),
   })
@@ -334,7 +336,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   const refused: { domain: string; reason: string }[] = [], installed: string[] = []
   // Everything checked here is on this device: a replica with no service (peers only) installs a checkpoint
   // a peer handed it alike. The log's genesis is loaded and checked against its id before anything is installed
-  const genesis = await session.logGenesis()
+  const genesis = session.genesis
   for (const candidate of candidates) {
     const domain = candidate.checkpoint?.domain ?? '?'
     try {
@@ -402,7 +404,6 @@ async function checkCovered(session: LogSessionCheckpointsAccess, candidate: Che
  * the newest `PAST_CHECKPOINTS` of them.
  */
 export async function addPastCheckpoints(session: LogSessionCheckpointsAccess, candidates: readonly CheckpointCandidate[]): Promise<{ readonly kept: readonly string[]; readonly refused: readonly { readonly domain: string; readonly reason: string }[] }> {
-  await session.logGenesis()
   const kept: string[] = [], refused: { domain: string; reason: string }[] = []
   for (const candidate of candidates) {
     const domain = candidate.checkpoint?.domain ?? '?'

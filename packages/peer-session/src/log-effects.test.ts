@@ -40,7 +40,6 @@ async function setup() {
   const writer = createLogIdentity()
   const genesis = await createLog(host, { finality: quickFinality(host),
     creator: owner,
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payments'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const device = new MemoryBytesStore()
@@ -48,7 +47,7 @@ async function setup() {
   const app = await open()
   await app.sync()
   const module = `cas:sha256-${await app.cas.put(utf8(PAYMENTS), [], 'public')}`
-  expect((await app.session.bindTopic({ domain: 'app', topic: 'payments', module, initialState: { intentions: {} } })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'payments', module, initialState: { intentions: {} } })).ok).toBe(true)
   await bindLogEffects(app, CONFIG)
   await app.sync()
   return { host, owner, writer, genesis, app, device, open }
@@ -83,7 +82,7 @@ describe('effects on the page log', () => {
     const released = await effects.release(intention!.id)
     if (released.kind !== 'released') throw new Error(JSON.stringify(released))
     expect(released.release.record).toMatchObject({ effectId: intention!.id, destination: 'ledger', payload: { amount: 5, to: 'bob' } })
-    expect(released.release.settlement).toMatchObject({ kind: 'log-final', logId: app.logId, domain: 'app' })
+    expect(released.release.settlement).toMatchObject({ kind: 'log-final', logId: app.logId, domain: '/' })
 
     // A writer is not the configured capability: its release is refused by the program
     const other = await open(writer, new MemoryBytesStore())
@@ -92,7 +91,7 @@ describe('effects on the page log', () => {
     expect((await refused.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'effect_capability_required: administrator' })
 
     // A payment asked for again, on this device or another of the same person, counts once and has one effect
-    const again = await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, request: app.session.requestNamed('pay-1', null) })
+    const again = await app.session.authorCommand({ topic: 'payments', command: 'pay', input: { amount: 5, to: 'bob' }, request: app.session.requestNamed('pay-1', null) })
     expect(again.provisionalOutcome).toMatchObject({ status: 'rejected', reason: expect.stringMatching(/^operation:counted:/u) as string })
     expect(await intentions(app)).toHaveLength(1)
     await (await effects.request(request, { operationId: 'release-2' })).finalized()
@@ -141,7 +140,7 @@ describe('effects on the page log', () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { createBuiltinRuntime, sqliteProvider } = await import('./index.js')
     const sandbox = new QuickJsSandbox({ builtins: createBuiltinRuntime({ providers: [sqliteProvider()] }) })
-    const replica = new LogSession({ logId: genesis.logId, genesis, identity: createLogIdentity(), domains: genesis.domains, modules: { cas, sandbox } })
+    const replica = new LogSession({ logId: genesis.logId, genesis, identity: createLogIdentity(), modules: { cas, sandbox } })
     const releases = readSessionEffects(replica)
     await app.write('payments', 'pay', { amount: 5, to: 'bob' }, { operationId: 'pay-1' })
     const [intention] = await intentions(app)
@@ -164,7 +163,7 @@ describe('effects on the page log', () => {
 
   it('releases nothing from an effects topic whose program is not the sealed effects program', async () => {
     const { app } = await setup()
-    expect((await app.session.bindTopic({ domain: 'app', topic: 'loose', module: EFFECTS_PROGRAM_REF, exportName: 'effects', initialState: {}, config: CONFIG })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'loose', module: EFFECTS_PROGRAM_REF, exportName: 'effects', initialState: {}, config: CONFIG })).ok).toBe(true)
     await app.sync()
     expect(await app.effects({ topic: 'loose' }).release('a'.repeat(64))).toEqual({ kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' })
     expect(await app.effects({ topic: 'nowhere' }).release('a'.repeat(64))).toEqual({ kind: 'unsupported', reason: 'effect-topic-unknown' })

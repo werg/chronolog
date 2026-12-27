@@ -2,11 +2,10 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { PAGE } from '@chronolog/authority'
 import { bytesToHex, principalIdHexSync, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readStatement, writeStatement } from './authority-relations.js'
 import { circleId } from './circles.js'
 import { acceptMessage, joinAttestationMessage, type AuthorityAssertion } from './datalog-authority.js'
-import { DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
 
 /**
  * One statement and more of each relation, for readers in other languages: `fields` with bytes as { hex }, and `bytes`, the canonical CBOR
@@ -41,7 +40,6 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   target_policy: [{ target: 'topic:notes', inherit: false }],
   join: [{ accountId: 'ann', ...attested }, { accountId: 'ann', ...attested, groups: ['github:org/a', 'github:org/b'], inviteId: hash('invite') }, { accountId: 'ann', ...attested, limit: { grants: [{ role: 'reader', target: PAGE }, { role: 'writer', target: 'topic:notes', untilMs: T0 }], page: 'tendriller.dev/choir' } }],
   open_join: [{}],
-  domain_guest_limits: [{ domain: 'app', limits: { perKey: 3 } }, { domain: 'app', limits: null }],
   hosts: [{ hosts: [{ address: 'https://one.test/log', keeps: 'all', key: ann }, { address: 'https://files.test/', keeps: 'content' }] }, { hosts: null }],
   approval: [{ approval: { origin: 'https://home.example', on: ['branch:main', 'topic:source'] } }, { approval: { origin: 'http://localhost:8080', on: ['topic:source'], by: [ann] } }, { approval: null }],
   issuers: [{ issuers: [whole], outFromMs: T0 }, { issuers: [] }],
@@ -65,7 +63,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   group_pseudonyms: [{ group: 'team', epoch: hash('key'), pseudonyms: [hash('p')] }],
   source: [{ name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'], at: [['seats'], ['audience'], ['registers']], stronger: 'stop' } }, { name: 'home', rule: { of: [new Uint8Array(32).fill(5), 'authority'] } }, { name: 'home', rule: null }],
   seated: [{ source: 'home', audience: 'admins', people: [{ deviceHex: ann, seat: 7, cohort: 12, until: 29_000_000, slots: new Uint8Array(80).fill(4) }] }],
-  bind: [{ topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topics: ['notes'], domain: 'app', ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null }],
+  bind: [{ topics: ['notes'], ...program, interpreter: 'quickjs', initialState: { n: [1, 'a', null] } }, { topics: ['notes'], ...program, interpreter: 'quickjs', config: { fee: 1 }, initialState: null }],
   rebind: [
     { topics: ['notes'], ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 } },
     { topics: ['notes'], ...program, interpreter: 'quickjs', from: { programHash: hash('program'), revision: 0 }, initialState: null },
@@ -98,9 +96,11 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   recover: [{ principalHex: ann }],
   display_name: [{ displayName: 'Ann' }, { displayName: null }],
   circle: [{ circle: circleId(ann, '01'.repeat(16)), keepers: [ann], members: [], gone: [] }, { circle: circleId(ann, '01'.repeat(16)), keepers: [], members: [ben], gone: [ann] }],
-  domain_finality: [{ domain: 'app', verifier: { verifier: 'anchor-quorum', policy: { signers: { keys: [id] }, quorum: 'majority', quietMs: 1, intervalMs: 1, maxFutureSkewMs: 1 } } }],
-  domain_privacy: [{ domain: 'app', privacy: DEFAULT_DOMAIN_PRIVACY }],
-  domain_uses: [{ domain: 'app', uses: ['quickjs'] }],
+  settings: [
+    { topic: 'app', order: { verifier: 'anchor-quorum', policy: { signers: { keys: [id] }, quorum: 'majority', quietMs: 1, intervalMs: 1, maxFutureSkewMs: 1 } } },
+    { topic: '/', readers: { group: hash('team') }, authorTime: 'sealed', limits: { fuel: 1000, guests: { perKey: 3 } }, allows: ['quickjs'], rulesMs: 60_000 },
+    { topic: 'app', limits: { fuel: null, guests: null }, rulesMs: null },
+  ],
   registry_entry: [{ registry: 'interpreter', name: 'other-js', ref: MODULE, profile: 'p' }, { registry: 'hook', name: 'own', ref: MODULE, profile: 'p', body: new Uint8Array([1, 2]) }],
   authority_rules: [{ rules: MODULE }, { rules: MODULE, source: '', hooks: { post: { ref: MODULE, wasm: new Uint8Array([0]) } } }],
 }
@@ -150,6 +150,13 @@ describe('how the authority\'s statements are written', () => {
       }
     }
     for (const relation of ['nothing', '', 'constructor', '__proto__', null, 1]) expect(readStatement(relation, {})).toBeNull()
+  })
+
+  it('reads a limit of fuel whichever module is loaded first', async () => {
+    const [, fields] = sent(writeStatement({ relation: 'settings', topic: 'app', limits: { fuel: 1000 } }))
+    vi.resetModules()
+    await import('./domain-records.js')
+    expect((await import('./authority-relations.js')).readStatement('settings', fields)).toEqual({ relation: 'settings', topic: 'app', limits: { fuel: 1000 } })
   })
 
   it('refuses by name what can\'t be written, before anything is signed', () => {

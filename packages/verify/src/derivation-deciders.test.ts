@@ -54,9 +54,6 @@ async function setup(context: TestContext) {
     creator: owner, creatorAccountId: 'owner',
     grants: [],
     trustedIssuers: [issuer.publicKeyHex],
-    domains: [
-      { domain: 'os', isDefaultDomain: true, topics: ['process'] },
-    ],
   })
   const app = await LogApplicationSession.open({
     genesis,
@@ -85,7 +82,6 @@ async function setup(context: TestContext) {
     builtins: ['chronolog:derive', 'chronolog:cas'],
   }, 'public')
   expect((await app.session.bindTopic({
-    domain: 'os',
     topic: 'process',
     module: module.ref,
     imports: {},
@@ -158,16 +154,16 @@ describe('who decides derivations (the decide capability), end to end', () => {
     expect((await anonOp.finalized()).outcome).toBe('accepted')
 
     const forged = written(anon, {
-      logId: genesis.logId, domain: 'os', at: Date.now(), commands: [{ topic: 'process', command: 'run', input: { stdin: 'forged-claim' } }],
+      logId: genesis.logId, domain: '/', at: Date.now(), commands: [{ topic: 'process', command: 'run', input: { stdin: 'forged-claim' } }],
       notes: [claimNote({
         kind: 'execution', derivationHash: '1'.repeat(64), outputRoot: casRef(fixture.programHash), runtime: 'wasi-proc-v3',
         context: { reads: casRef(fixture.programHash) },
       })],
     })
-    expect(await handIn(host, genesis.logId, { domain: 'os', ...forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
+    expect(await handIn(host, genesis.logId, { domain: '/', ...forged })).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     const reader = await openClaimsReader(context, fixture)
-    expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+    expect(reader.session.interruptedFolds.get('/')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
 
     // 2. The writer (decide on the page) attests: claims-only reader converges without executing Wasm.
     const writerApp = await LogApplicationSession.open({
@@ -202,7 +198,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     expect((await wOp.finalized()).outcome).toBe('accepted')
 
     const coldAfterTighten = await openClaimsReader(context, fixture)
-    expect(coldAfterTighten.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+    expect(coldAfterTighten.session.interruptedFolds.get('/')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
 
     // Ban check: a grant naming a key it never admitted is overridden by a ban of that key.
     const bannedWorker = createLogIdentity()
@@ -243,7 +239,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     })
     context.onTestFinished(() => quiet.close())
     await quiet.sync()
-    expect(await quiet.publishCheckpoint('os')).toHaveLength(1)
+    expect(await quiet.publishCheckpoint('/')).toHaveLength(1)
     await quiet.ban(`acct:${accountId}`)
     expect(await (await quiet.submit({ updates, attest: false })).finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await quiet.query('process', null)).toMatchObject({ count: 2 })
@@ -252,7 +248,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
     await warm.sync()
     await warmInProcess.sync()
     for (const app of [warm, warmInProcess, cold]) {
-      expect(app.session.interruptedFolds.get('os')).toMatchObject({ message: expect.stringContaining('DERIVATION_AWAITING_ATTESTATION') })
+      expect(app.session.interruptedFolds.get('/')).toMatchObject({ message: expect.stringContaining('DERIVATION_AWAITING_ATTESTATION') })
       expect(await app.query('process', null)).toEqual(settled)
     }
   }, 30_000)
@@ -300,7 +296,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
 
     // Publish checkpoint and verify a cold replica booted from the checkpoint preserves who decides.
     await app.sync()
-    expect((await app.publishCheckpoint('os')).length).toBe(1)
+    expect((await app.publishCheckpoint('/')).length).toBe(1)
     await app.sync()
 
     const coldFromCheckpoint = await openClaimsReader(context, fixture)
@@ -310,12 +306,12 @@ describe('who decides derivations (the decide capability), end to end', () => {
     // A banned account decides nothing, even when its device's key is also granted writer.
     // Evaluate from the reader's verified authority cut, not the host facade.
     await app.grant({ subject: deviceSubjectOf(bot.publicKeyHex), role: 'writer' })
-    const claimSource = written(bot, { logId: genesis.logId, domain: 'os', at: att.issuedAtMs, notes: [credentialNote('acct:ci-bot', att)] })
+    const claimSource = written(bot, { logId: genesis.logId, domain: '/', at: att.issuedAtMs, notes: [credentialNote('acct:ci-bot', att)] })
     const canBotDecide = () => decides(coldFromCheckpoint, bot.publicKeyHex, { entry: claimSource.said, timeMs: att.issuedAtMs })
     // Another signed-in account only writes
     const other = createLogIdentity()
     const otherAtt = host.issueJoinAttestation(genesis.logId, { deviceHex: other.publicKeyHex, accountId: 'acct:other', issuedAtMs: Date.now() })
-    const otherSource = written(other, { logId: genesis.logId, domain: 'os', at: otherAtt.issuedAtMs, notes: [credentialNote('acct:other', otherAtt)] })
+    const otherSource = written(other, { logId: genesis.logId, domain: '/', at: otherAtt.issuedAtMs, notes: [credentialNote('acct:other', otherAtt)] })
     await coldFromCheckpoint.caughtUp()
     expect(canBotDecide()).toBe(true)
     expect(decides(coldFromCheckpoint, other.id, { entry: otherSource.said, timeMs: otherAtt.issuedAtMs })).toBe(false)

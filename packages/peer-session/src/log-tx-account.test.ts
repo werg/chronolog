@@ -24,14 +24,13 @@ describe('tx.account: the account a write was signed in as', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner,
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['who'] }],
       trustedIssuers: [host.identity.publicKeyHex],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
     const module = `cas:sha256-${await cas.put(new TextEncoder().encode(LAST_ACCOUNT), [], 'public')}`
-    expect((await setup.bindTopic({ domain: 'app', topic: 'who', module, initialState: { last: null } })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'who', module, initialState: { last: null } })).ok).toBe(true)
 
     const open = async (identity: ReturnType<typeof createLogIdentity>) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

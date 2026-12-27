@@ -2,15 +2,16 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { PAGE, signMLDSA65Sync, type SignerChange } from '@chronolog/authority'
+import * as Decides from './authority-decides.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import { readSources, settleSources } from './source-rules.js'
 import { circleId } from './circles.js'
-import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
+import { CHANGES, changedRules, domainRules, type ChangeKind } from './authority-changes.js'
 import {
   acceptMessage, admitAs, admitKeyringAs, applyAuthorityEntry, AuthorityRegisters, createAuthorityEntry, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
   AUTHORITY_DOMAIN, type AuthorityAssertion,
 } from './datalog-authority.js'
-import { anchorBinding, DEFAULT_DOMAIN_PRIVACY } from './domain-records.js'
+import { anchorBinding } from './domain-records.js'
 import { ANSWER_MS, nextCall, VOTING_PERIODS } from './periods.js'
 import { notaryPolicy } from './log-anchors.js'
 import { RECOVERY_COMMITMENTS } from './log-recovery.js'
@@ -24,7 +25,7 @@ import { REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 
 const T0 = 1_000_000
-const LEDGER = 'money'
+const LEDGER = '/'
 const KEYS = 'a'.repeat(64)
 const [owner, second, writer, stranger, phone, issuer, inviteKey, guardian, passkey] =
   Array.from({ length: 9 }, () => createLogIdentity()) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
@@ -36,7 +37,7 @@ const hex = 'c'.repeat(64)
 
 /** Takes any root and any seat: what is asked here is what comes of them. */
 const believes: AuthorityCheck = {
-  source: v => ({ name: 'home', record: { rule: v, steps: [], roots: [] } }), seated: () => true, rules: { readSources, settleSources },
+  source: v => ({ name: 'home', record: { rule: v, steps: [], roots: [] } }), seated: () => true, rules: { readSources, settleSources }, decides: Decides,
   take: ({ of, root, rows }, record) => ({ record, takes: [], ended: false, given: { of, root, by: { throughMs: T0, authorityMs: T0, step: { number: 0, hash: hex }, weight: 1 },
     rows: rows.map(({ path }) => (path[0] === 'seats' ? { path, found: 'record' as const, value: new Uint8Array(64), taken: null } : { path, found: 'value' as const, value: 0xffff_ffff, taken: null })) } }),
 }
@@ -48,7 +49,7 @@ const seat: ShownWithKeys = { rows: [{ of: 'home', root: new Uint8Array(32), wor
 class Log {
   readonly genesis = buildLogGenesis({
     creator: owner, creatorAccountId: 'ann', createdAtMs: T0, trustedIssuers: [issuer.publicKeyHex],
-    domains: [{ domain: LEDGER, topics: ['ledger'], isDefaultDomain: true }, { domain: 'notes', topics: ['list'] }],
+    settings: { list: { readers: 'public' } },
     signers: { proofs: { [passkey.id]: 'passkey' } },
   }).genesis
   readonly rules = authorityGenesisOf(this.genesis)
@@ -56,7 +57,7 @@ class Log {
   time = T0
 
   constructor() {
-    this.act(owner, [{ relation: 'bind', topics: ['ledger'], domain: LEDGER, ...program(PROGRAM) }])
+    this.act(owner, [{ relation: 'bind', topics: ['ledger'], ...program(PROGRAM) }])
     this.act(owner, [...admitAs(second.publicKeyHex, null, 'ben'), { relation: 'grant', subject: 'acct:ben', role: 'owner', target: PAGE }])
     this.act(owner, admitAs(writer.publicKeyHex, 'writer'))
   }
@@ -121,20 +122,20 @@ const share: Act = async log => {
   return guardian
 }
 
-/** For every relation what waits and what holds at once. One without a case does not compile. */
-const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; readonly atOnce?: Case } } = {
-  bind: { waits: by(owner, { relation: 'bind', topics: ['points'], domain: LEDGER, ...program(PROGRAM) }) },
+/** For every relation, and each part of the settings, what waits and what holds at once. One without a case does not compile. */
+const CASES: { readonly [K in ChangeKind]: { readonly waits?: Case; readonly atOnce?: Case } } = {
+  bind: { waits: by(owner, { relation: 'bind', topics: ['points'], ...program(PROGRAM) }) },
   rebind: { waits: log => by(owner, { relation: 'rebind', topics: ['ledger'], ...program(PROGRAM), config: { fee: 1 }, from: { programHash: log.regs.bindings.get('ledger')!.programHash, revision: 0 } })(log) },
   registry_entry: {
     waits: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'quickjs', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),
     atOnce: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),
   },
-  domain_uses: {
+  'settings.allows': {
     waits: after(log => log.act(owner, [{ relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }]),
-      by(owner, { relation: 'domain_uses', domain: LEDGER, uses: [...STANDARD_USES, 'other-js'].sort() })),
+      by(owner, { relation: 'settings', topic: LEDGER, allows: [...STANDARD_USES, 'other-js'].sort() })),
   },
-  domain_finality: { waits: by(owner, { relation: 'domain_finality', domain: LEDGER, verifier: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
-  domain_privacy: { waits: by(owner, { relation: 'domain_privacy', domain: LEDGER, privacy: { ...DEFAULT_DOMAIN_PRIVACY, disclosure: { exports: 'public' } } }) },
+  'settings.order': { waits: by(owner, { relation: 'settings', topic: LEDGER, order: { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex) } }) },
+  'settings.readers': { waits: by(owner, { relation: 'settings', topic: LEDGER, authorTime: 'sealed' }) },
   approval: {
     waits: after(log => log.act(owner, admitKeyringAs(passkey.id, 'admin', 'approval', false)), by(owner, { relation: 'approval', approval: { origin: 'https://home.example', on: ['topic:ledger'] } })),
     atOnce: after(log => log.act(owner, admitKeyringAs(passkey.id, 'admin', 'approval', false)), by(owner, { relation: 'approval', approval: { origin: 'https://home.example', on: ['branch:main'] } })),
@@ -239,7 +240,10 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
   admission_mode: { atOnce: by(owner, { relation: 'admission_mode', mode: 'approval' }) },
   approval_scope: { atOnce: by(owner, { relation: 'approval_scope', scope: 'every' }) },
   default_role: { atOnce: by(owner, { relation: 'default_role', role: 'owner' }) },
-  domain_guest_limits: { atOnce: by(owner, { relation: 'domain_guest_limits', domain: LEDGER, limits: { perKey: 1 } }) },
+  'settings.limits': {
+    waits: by(owner, { relation: 'settings', topic: LEDGER, limits: { fuel: 1000 } }),
+    atOnce: by(owner, { relation: 'settings', topic: LEDGER, limits: { guests: { perKey: 1 } } }),
+  },
   hosts: { atOnce: by(owner, { relation: 'hosts', hosts: [{ address: 'https://one.test/log', keeps: 'all', key: second.id }] }) },
   recovery_request: { atOnce: after(withGuardian, async log => { await asksBack(log); return phone }) },
   recovery_number: { atOnce: after(asksBack, by(guardian, { relation: 'recovery_number', deviceHex: phone.id, guardianHex: guardian.id, valueHex: hex })) },
@@ -269,7 +273,7 @@ async function changedBy(c: Case): Promise<{ readonly changed: readonly string[]
 }
 
 describe('what waits in a domain with a waiting time', () => {
-  for (const relation of Object.keys(CHANGES) as AuthorityRelation[]) {
+  for (const relation of Object.keys(CHANGES) as ChangeKind[]) {
     it(relation, async () => {
       const row = CHANGES[relation]
       const { waits, atOnce } = CASES[relation]
@@ -365,8 +369,8 @@ describe('what waits in a domain with a waiting time', () => {
   it('a log whose rows the programs of the domain get waits, and one for another domain does not', () => {
     const log = new Log(), of = (domain: string): AuthorityAssertion => ({ relation: 'source', name: 'bank', domain, rule: { of: [hex, 'app'] } })
     const changed = (a: AuthorityAssertion) => { const before = log.regs; log.act(owner, [a]); return changedRules(before, log.regs, LEDGER, owner.id) }
-    expect([changed(of(LEDGER)), changed(of('notes')), changed({ ...of(LEDGER), rule: null } as AuthorityAssertion)]).toEqual([['goesBy'], [], ['goesBy']])
-    expect(() => log.act(owner, [of('notes')])).toThrow('AUTHORITY_SOURCE')
+    expect([changed(of(LEDGER)), changed(of('list')), changed({ ...of(LEDGER), rule: null } as AuthorityAssertion)]).toEqual([['goesBy'], [], ['goesBy']])
+    expect(() => log.act(owner, [of('list')])).toThrow('AUTHORITY_SOURCE')
     expect(() => log.act(owner, [of('nowhere')])).toThrow('AUTHORITY_UNKNOWN_DOMAIN')
     expect(() => log.act(owner, [of(AUTHORITY_DOMAIN)])).toThrow('AUTHORITY_UNKNOWN_DOMAIN')
     expect(() => log.act(writer, [of(LEDGER)])).toThrow('AUTHORITY_UNAUTHORIZED')

@@ -200,21 +200,18 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
     creator: owner,
     ...(options.finality !== undefined ? { finality: options.finality(service, identities) } : {}),
     ...(options.roots !== undefined ? { signers: { roots: { keys: options.roots.by.map(i => identities[i]!.id), quorum: options.roots.quorum } } } : {}),
-    domains: [
-      { domain: 'feed', ...(options.closed === true ? { privacy: { content: { group: SECRET } } } : {}), isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'secret', privacy: { content: { group: SECRET } }, isDefaultDomain: false, topics: ['notes'] },
-    ],
+    settings: { '/': { ...(options.closed === true ? { readers: { group: SECRET } } : {}) }, notes: { readers: { group: SECRET } } },
     // Only the writers hold the secret group's keys: its inheritance cut limits read, and each writer is granted it
     initialAuthority: [{ relation: 'target_policy', target: `keys:${SECRET}`, inherit: false }],
     initialGroups: [groupEpoch(SECRET, secretKey)],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   setup.setGroupKey(SECRET, secretKey)
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
-  for (const [domain, topic] of [['feed', 'feed'], ['secret', 'notes']] as const) {
-    expect((await setup.bindTopic({ domain, topic, module, initialState: [] })).ok).toBe(true)
+  for (const topic of ['feed', 'notes']) {
+    expect((await setup.bindTopic({ topic, module, initialState: [] })).ok).toBe(true)
   }
   const writers = options.writers ?? n - 1
   for (let i = 1; i < n; i++) {

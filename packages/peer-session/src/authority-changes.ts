@@ -6,12 +6,16 @@
  * can: an act that changes it waits, and `CHANGES` says for every relation which of the two it is, and why.
  */
 import { principalOf, templateOf, type PrincipalId } from '@chronolog/canonical'
-import { fromOf, keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
+import { fromOf, keyringSubject, PAGE, SIGNED_IN, topicTarget, type SignerList } from '@chronolog/authority'
 import { approvalKeys, AUTHORITY_DOMAIN, deviceSubjectOf, type AuthorityAssertion, type ApprovalRule, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
 import type { RegistrySegment } from './program-registry.js'
+import { kindsOf, type SettingName } from './authority-values.js'
+import { fuelOf } from './domain-records.js'
 import type { DomainPrivacy, VerifierBinding } from './log-session-types.js'
 
 export type AuthorityRelation = AuthorityAssertion['relation']
+/** What a statement changes, as a row names it: its relation, or a part of the settings (`kindsOf`). */
+export type ChangeKind = Exclude<AuthorityRelation, 'settings'> | SettingName
 
 /** What becomes of an act in a log whose quorum names a notice, and why. */
 export type ChangeRow =
@@ -26,18 +30,18 @@ export type ChangeRow =
   /** It is refused in such a domain, whoever asks. */
   | { readonly refused: string }
 
-/** Every relation has its row: one without does not compile. */
-export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
+/** Every relation has its row, and each part of the settings: one without does not compile. */
+export const CHANGES: { readonly [K in ChangeKind]: ChangeRow } = {
   // The programs, and what they run on
   bind: { waits: 'the program of a topic, and its config' },
   rebind: { waits: 'the program of a topic, and its config' },
   registry_entry: { waitsIf: 'the domain uses the name', otherwise: 'no program of the domain names it' },
-  domain_uses: { waits: 'which interpreters and ways of finality the domain may use' },
+  'settings.allows': { waits: 'which interpreters and ways of finality the domain may use' },
   // Who orders, and what is seen
-  domain_finality: { waits: 'who makes the domain final' },
+  'settings.order': { waits: 'who makes the domain final, and by how old rules' },
   signers_ask: { atOnce: 'it only asks: it takes another key, or days, to make a step of it' },
   signers_say: { atOnce: 'a stolen key has to go quickly; how many it takes and how long, only whoever decides about the rules changes' },
-  domain_privacy: { waits: 'who can read the domain' },
+  'settings.readers': { waits: 'who can read the domain' },
   approval: { waitsIf: 'it guards a topic of the domain, or did', otherwise: 'it guards nothing of the domain' },
   issuers: { waits: 'who says which person a device belongs to' },
   history_retention: { waits: 'how long anybody can check the past' },
@@ -80,7 +84,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   admission_mode: { atOnce: 'how one comes to a page, not what one may do there' },
   approval_scope: { atOnce: 'how one comes to a page, not what one may do there' },
   default_role: { atOnce: 'it gives nobody anything: the approval that uses it has its own row' },
-  domain_guest_limits: { atOnce: "a ledger's entries are not counted against them" },
+  'settings.limits': { waitsIf: 'it changes the fuel of a fact of the domain', otherwise: "a ledger's entries are not counted against what guests may write" },
   hosts: { atOnce: 'where the log lies, not what it says' },
   recovery_request: { atOnce: 'it only asks' },
   recovery_number: { atOnce: 'it only lets two people compare' },
@@ -105,6 +109,9 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   circle: { atOnce: 'it decides who can open a cell, and gives no say' },
 }
 
+/** The rows of what a statement does. */
+export const rowsOf = (a: { readonly relation: AuthorityRelation }): readonly ChangeRow[] => kindsOf(a).map(kind => CHANGES[kind as ChangeKind])
+
 /** The capabilities with which somebody can change the rules, or sign for what is final. */
 const SAY = ['anchor', 'bind', 'govern', 'seal'] as const
 /** Somebody with a say over the rules: a device, an account, or whoever another service names (`org:`, `@anyone`). */
@@ -120,11 +127,13 @@ interface Governor {
 /** All of the authority that can reach the outcome of an entry of `domain`. A ledger is judged by this and by nothing else of it. */
 export interface DomainRules {
   readonly programs: readonly BindRegister[]
-  readonly finality: VerifierBinding | undefined
+  readonly finality: { readonly verifier: VerifierBinding; readonly rulesMs: number | undefined } | undefined
   /** Whose signatures close it, by the log's steps (`signers.ts`). */
   readonly closers: SignerList | undefined
   readonly privacy: DomainPrivacy | undefined
   readonly uses: readonly string[]
+  /** Most fuel one fact may spend. */
+  readonly fuel: number
   readonly registry: readonly (readonly [string, RegistrySegment])[]
   readonly authorityRules: unknown
   readonly retention: AuthorityRegisters['historyRetention']
@@ -153,8 +162,8 @@ function sayOf(regs: AuthorityRegisters, role: string): readonly string[] {
   return SAY.filter(cap => caps.includes(cap))
 }
 
-/** Whether one of a domain's bindings stands for `topic`: by its name, or by one like `account/*`. */
-const names = (bound: ReadonlySet<string>, topic: string): boolean => bound.has(topic) || bound.has(templateOf(topic) ?? topic)
+/** Whether one of the bindings of `domain` stands for `topic`: by its name, or by one like `account/*`. */
+const names = (bound: ReadonlySet<string>, topic: string, domain: string): boolean => bound.has(topic) || bound.has(templateOf(topic, domain) ?? topic)
 
 /** Who has a say on `domain`: groups taken apart, each with the time after which it ends. */
 function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlySet<string>): Governor[] {
@@ -168,7 +177,7 @@ function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlyS
     for (const m of regs.groupMembers.values()) if (m.group === subject) take(m.member, role, target, least(untilMs, m.untilMs), new Set([...seen, subject]))
   }
   for (const g of regs.grants.values()) {
-    const reaches = g.target === 'page' || g.target === `domain:${domain}` || (g.target.startsWith('topic:') && names(topics, g.target.slice(6)))
+    const reaches = g.target === 'page' || g.target === topicTarget(domain) || (g.target.startsWith('topic:') && names(topics, g.target.slice(6), domain))
     if (reaches && sayOf(regs, g.role).length > 0) take(g.subject, g.role, g.target, g.untilMs, new Set())
   }
   // Whoever approves a proposal has a say through that alone
@@ -191,18 +200,19 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
   const programs = [...regs.bindings.values()].filter(b => b.domain === domain).sort((a, b) => (a.topics[0]! < b.topics[0]! ? -1 : 1))
   const topics = new Set(programs.flatMap(b => b.topics))
   const uses = regs.domainUses.get(domain)?.at(-1)?.uses ?? []
-  const governors = governorsOf(regs, domain, topics)
-  const cutHere = (target: string) => target === `domain:${domain}` || (target.startsWith('topic:') && names(topics, target.slice(6)))
+  const governors = governorsOf(regs, domain, topics), finality = regs.domainFinality.get(domain)?.at(-1)
+  const cutHere = (target: string) => target === topicTarget(domain) || (target.startsWith('topic:') && names(topics, target.slice(6), domain))
   return {
     programs,
-    finality: regs.domainFinality.get(domain)?.at(-1)?.verifier,
+    finality: finality && { verifier: finality.verifier, rulesMs: finality.rulesMs },
     closers: regs.signerLists.get(`closings:${domain}`) ?? regs.signerLists.get('closings'),
     privacy: regs.domainPrivacy.get(domain)?.at(-1)?.privacy,
     uses,
+    fuel: fuelOf(regs.domains.get(domain)?.limits),
     registry: uses.flatMap(name => { const entry = regs.registry.get(name)?.at(-1); return entry === undefined ? [] : [[name, entry] as const] }),
     authorityRules: regs.authorityRules.at(-1),
     retention: regs.historyRetention,
-    approval: regs.approval?.on.some(t => t.startsWith('topic:') && names(topics, t.slice(6))) ? { rule: regs.approval, by: approvalKeys(regs, regs.approval) } : null,
+    approval: regs.approval?.on.some(t => t.startsWith('topic:') && names(topics, t.slice(6), domain)) ? { rule: regs.approval, by: approvalKeys(regs, regs.approval) } : null,
     seals: [...regs.seals, ...[...regs.cuts].filter(cutHere).map(t => `cut:${t}`)].filter(s => !s.startsWith('release:')).sort(),
     quorum: regs.quorum,
     guardians: regs.guardians,

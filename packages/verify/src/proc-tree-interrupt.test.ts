@@ -57,7 +57,7 @@ async function fixture(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+    creator: identity, creatorAccountId: 'owner',
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -75,7 +75,7 @@ async function fixture(context: TestContext) {
     })
   }
   expect((await app.session.bindTopic({
-    domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+    topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: Object.values(descriptors) } },
   })).ok).toBe(true)
   await app.sync()
@@ -121,12 +121,12 @@ it('reuses speculative work across process intents without changing fuel or trus
   const result = await tree()
   expect(result[0]!.step).toBe(before[0]!.step + 1)
   expect(BigInt(result[0]!.fuelUsed)).toBeGreaterThan(BigInt(before[0]!.fuelUsed))
-  const engine = app.session.getEngine('os')
+  const engine = app.session.getEngine()
   for (const mode of ['execute', 'trust'] as const) {
     clearPureWasiProcV3Memo()
     const reader = await reopen(mode)
     expect(await tree(reader)).toEqual(result)
-    const replay = reader.session.getEngine('os')
+    const replay = reader.session.getEngine()
     expect(stateRootOf(replay)).toBe(stateRootOf(engine))
     expect(replay.listOutcomes()).toEqual(engine.listOutcomes())
     if (mode === 'trust') expect(reader.costs().trustedSteps).toBeGreaterThan(0)

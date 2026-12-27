@@ -130,10 +130,10 @@ afterEach(() => { for (const sandbox of sandboxes.splice(0)) sandbox.dispose() }
 async function rlsLog(driver: SqliteDriver, writers: readonly Identity[]) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sql'] }] })
+  const genesis = await createLog(host, { creator: owner })
   for (const w of writers) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: w.id, role: 'writer' })
   const open = async (identity: Identity, cas = new ContentAddressedStore({ store: new MemoryBytesStore() })) => {
-    const session = await LogSession.open({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox: track(new QuickJsSandbox({ sqliteDriver: driver })) } })
+    const session = await LogSession.open({ logId: genesis.logId, identity, host, genesis, modules: { cas, sandbox: track(new QuickJsSandbox({ sqliteDriver: driver })) } })
     await session.bootFromHost()
     return session
   }
@@ -141,13 +141,13 @@ async function rlsLog(driver: SqliteDriver, writers: readonly Identity[]) {
   const admin = await open(owner, cas)
   const imports = await seedStandardModules(cas)
   const module = `cas:sha256-${await cas.put(utf8(RLS_SQL_MODULE), [], 'public')}`
-  expect((await admin.bindTopic({ domain: 'app', topic: 'sql', module, imports, initialState: { dbRoot: null } })).ok).toBe(true)
+  expect((await admin.bindTopic({ topic: 'sql', module, imports, initialState: { dbRoot: null } })).ok).toBe(true)
   await admin.syncWithHost()
   return { admin, open }
 }
 
 /** Every write's first part, as `[factId, status, reason]`, in the fold's authored order. */
-const outcomesOf = (s: LogSession) => s.getEngine('app').listOutcomes().map(o => [o.factId, o.status, o.reason ?? null])
+const outcomesOf = (s: LogSession) => s.getEngine().listOutcomes().map(o => [o.factId, o.status, o.reason ?? null])
 
 describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite on the page log', () => {
   it('converges identically across shuffled submissions, incremental refolds and CAS LRU eviction while enforcing RLS', async () => {
@@ -209,7 +209,7 @@ describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite on 
           // Replica B: a CAS that keeps 8 nodes in memory, refolding as writes arrive out of authored order
           const replica = await open(createLogIdentity(), new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheEntries: 8 }))
           const t0 = Date.now() + 1
-          expect((await admin.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: { action: 'init' }, authorTimeMs: t0 })).provisionalOutcome?.status).toBe('accepted')
+          expect((await admin.authorCommand({ topic: 'sql', command: 'run', input: { action: 'init' }, authorTimeMs: t0 })).provisionalOutcome?.status).toBe('accepted')
           await admin.syncWithHost()
 
           // Reference ownership model: who owns each row, so RLS never leaks writes across owners
@@ -260,24 +260,24 @@ describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite on 
             const w = shuffled[i]!
             const author = authors[w.who]
             await author.syncWithHost()
-            await author.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: w.input, authorTimeMs: w.authorTimeMs })
+            await author.authorCommand({ topic: 'sql', command: 'run', input: w.input, authorTimeMs: w.authorTimeMs })
             await author.syncWithHost()
             if (i % 3 === 2) await replica.syncWithHost()
           }
           // Replica A folds every write in one pass; replica B folded them as they arrived
           await admin.syncWithHost()
           await replica.syncWithHost()
-          const a = admin.getEngine('app'), b = replica.getEngine('app')
+          const a = admin.getEngine(), b = replica.getEngine()
           expect(stateRootOf(b)).toBe(stateRootOf(a))
           expect(outcomesOf(replica)).toEqual(outcomesOf(admin))
           expect(a.listOutcomes()).toHaveLength(writes.length + 1)
 
-          const rowsA = await admin.query('app', 'sql', { kind: 'rows' }) as { rows: [string, string, string, string][] }
-          expect(await replica.query('app', 'sql', { kind: 'rows' })).toEqual(rowsA)
+          const rowsA = await admin.query('sql', { kind: 'rows' }) as { rows: [string, string, string, string][] }
+          expect(await replica.query('sql', { kind: 'rows' })).toEqual(rowsA)
           expect(new Map(rowsA.rows.map(r => [r[0], r[1]]))).toEqual(expectedOwners)
           // FTS5 and sqlite-vec answer identically, including under LRU eviction
-          expect(await replica.query('app', 'sql', { kind: 'fts', q: 'alpha' })).toEqual(await admin.query('app', 'sql', { kind: 'fts', q: 'alpha' }))
-          expect(await replica.query('app', 'sql', { kind: 'vec', q: [0.5, -0.5] })).toEqual(await admin.query('app', 'sql', { kind: 'vec', q: [0.5, -0.5] }))
+          expect(await replica.query('sql', { kind: 'fts', q: 'alpha' })).toEqual(await admin.query('sql', { kind: 'fts', q: 'alpha' }))
+          expect(await replica.query('sql', { kind: 'vec', q: [0.5, -0.5] })).toEqual(await admin.query('sql', { kind: 'vec', q: [0.5, -0.5] }))
           for (const sandbox of sandboxes.splice(0)) sandbox.dispose()
         },
       ),
@@ -289,8 +289,8 @@ describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite on 
     const driver = await createSqliteCasDriver()
     const { admin } = await rlsLog(driver, [])
     let at = Date.now() + 1
-    expect((await admin.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: { action: 'init' }, authorTimeMs: at++ })).provisionalOutcome?.status).toBe('accepted')
-    const engine = admin.getEngine('app')
+    expect((await admin.authorCommand({ topic: 'sql', command: 'run', input: { action: 'init' }, authorTimeMs: at++ })).provisionalOutcome?.status).toBe('accepted')
+    const engine = admin.getEngine()
     const baseSql = engine.getTopicState('sql')
     const maliciousExprs = [
       '1); DROP TABLE notes; --',
@@ -302,12 +302,12 @@ describe('SQLite-CAS + FTS5 + sqlite-vec + chronolog/rls stateful fuzz suite on 
       'NEW.owner = actor() END; CREATE TRIGGER pwn AFTER INSERT ON notes BEGIN SELECT 1; END; --',
     ]
     for (const expr of maliciousExprs) {
-      const res = await admin.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: { action: 'setRlsExpr', expr }, authorTimeMs: at++ })
+      const res = await admin.authorCommand({ topic: 'sql', command: 'run', input: { action: 'setRlsExpr', expr }, authorTimeMs: at++ })
       expect(engine.getOutcome(res.factId, 0)?.status).toBe('rejected')
     }
     expect(engine.getTopicState('sql')).toEqual(baseSql)
     // The nearest accepted policy: a clean deterministic expression installs
-    const clean = await admin.authorCommand({ domain: 'app', topic: 'sql', command: 'run', input: { action: 'setRlsExpr', expr: 'NEW.owner = actor()' }, authorTimeMs: at })
+    const clean = await admin.authorCommand({ topic: 'sql', command: 'run', input: { action: 'setRlsExpr', expr: 'NEW.owner = actor()' }, authorTimeMs: at })
     expect(engine.getOutcome(clean.factId, 0)?.status).toBe('accepted')
   }, 60_000)
 })

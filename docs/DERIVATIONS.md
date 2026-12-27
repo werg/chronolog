@@ -147,7 +147,7 @@ and RAM roots without copying their content or refunding spent fuel. `spawn` acc
 running the Wasm yet. `capabilities.vfsAllow` is a narrowing allowlist of `/mnt` path prefixes;
 malformed paths are rejected even without an allowlist.
 
-`app.branch({ domain, follow: false, scratchpad: true })` gives a local writable branch to a reader
+`app.branch({ topic, follow: false, scratchpad: true })` gives a local writable branch to a reader
 without conferring any parent-log capabilities. It runs the actual programs and executes local
 derivations in a copy-on-write in-memory CAS. Cold reads consult the parent CAS and remote service;
 fetches and outputs stay in the overlay. It cannot be shared or published and closing it discards
@@ -179,7 +179,7 @@ older one's exact cut (`{ atMs: checkpoint.throughMs }`); moments between them s
 history. It is a read: it adds no transition to the fold, so the
 bounded fold models are unchanged.
 
-`app.branch({ domain, shared, follow: false, at: { factId } })` starts a branch from that moment,
+`app.branch({ topic, shared, follow: false, at: { factId } })` starts a branch from that moment,
 folded the same way and then run with the log's own programs and latest bindings. A shared one
 names the moment as its fork base (the final prefix through a time every fact of which is at or
 before it, then the tail through it), which every participant folds. A branch from the past does

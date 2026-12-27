@@ -4,6 +4,7 @@ import { PAGE, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF, signMLDSA65Sync
 import { bytesToHex } from '@chronolog/canonical'
 import { memberChanging, memberCommitment, memberLasting } from '@chronolog/crypto'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
+import * as Decides from './authority-decides.js'
 import type { AuthorityCheck } from './authority-sources.js'
 import {
   AuthorityRegisters, acceptMessage, applyAuthorityEntry, authorityStateOf, createAuthorityEntry, deviceSubjectOf, evaluationOf, replayAuthority, signJoinAttestation,
@@ -12,6 +13,7 @@ import {
 import { genesisSigners } from './authority-signers.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
 import type { ShownWithKeys } from './log-session-types.js'
+import { shownCheck } from './shown-check.js'
 
 export const MIN = 60_000, HOUR = 60 * MIN, START = 1_000_000 * MIN
 export const LOG = 'd'.repeat(64)
@@ -34,8 +36,11 @@ export const accept = (key: LogPrincipalIdentity, job: string, person: string): 
 export const responsible = (job: string, person?: string): AuthorityAssertion => ({ relation: 'responsible', job, ...(person !== undefined ? { person } : {}) })
 export const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
 
+/** All the code that a fold of the rules can ask for, as a service has it. */
+export const wholeCheck: AuthorityCheck = { ...shownCheck(() => null), decides: Decides }
+
 /** `check`: for a page that goes by another log. `service`: who counts the days of a change of who signs. */
-export function page(overrides?: Partial<AuthorityGenesis>, check?: AuthorityCheck, service?: LogPrincipalIdentity) {
+export function page(overrides?: Partial<AuthorityGenesis>, check: AuthorityCheck = wholeCheck, service?: LogPrincipalIdentity) {
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
   const genesis: AuthorityGenesis = {
     logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex, service?.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,

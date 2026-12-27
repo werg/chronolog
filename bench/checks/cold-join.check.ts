@@ -34,7 +34,7 @@ async function write(app: LogApplicationSession, n: number, tag: string): Promis
 }
 
 async function finalAt(app: LogApplicationSession, count: number): Promise<void> {
-  await expect.poll(async () => { await app.sync(); return app.session.finality('feed').finalCount }, { timeout: 120_000, interval: 250 }).toBe(count)
+  await expect.poll(async () => { await app.sync(); return app.session.finality().finalCount }, { timeout: 120_000, interval: 250 }).toBe(count)
 }
 
 /** Device 1 cold (a new store), its service pulls refused: what it reads comes over its link. */
@@ -66,14 +66,14 @@ describe('a peers-only cold join', () => {
     const owner = page.apps[0]!
     await write(owner, FACTS - TAIL, 'before')
     await finalAt(owner, FACTS - TAIL)
-    expect((await owner.publishCheckpoint('feed')).length).toBe(1)
+    expect((await owner.publishCheckpoint('/')).length).toBe(1)
     await write(owner, TAIL, 'after')
     await finalAt(owner, FACTS)
-    const root = stateRootOf(owner.session.getEngine('feed'))
+    const root = stateRootOf(owner.session.getEngine())
 
     const fromCheckpoint = await join(page)
-    expect(fromCheckpoint.app.session.checkpointBaseOf('feed')?.entryCount).toBe(FACTS - TAIL)
-    expect(stateRootOf(fromCheckpoint.app.session.getEngine('feed'))).toBe(root)
+    expect(fromCheckpoint.app.session.checkpointBaseOf('/')?.entryCount).toBe(FACTS - TAIL)
+    expect(stateRootOf(fromCheckpoint.app.session.getEngine())).toBe(root)
     const measured = {
       reducesPerTailFact: fromCheckpoint.reduces / TAIL,
       // The authority's own facts are checked once each, whatever the domain's size
@@ -85,7 +85,7 @@ describe('a peers-only cold join', () => {
     let genesis: Awaited<ReturnType<typeof join>> | null = null
     if (process.env.BENCH_COLD_GENESIS === '1') {
       genesis = await join(page, 'none')
-      expect(stateRootOf(genesis.app.session.getEngine('feed'))).toBe(root)
+      expect(stateRootOf(genesis.app.session.getEngine())).toBe(root)
     }
     console.log(`COLD_JOIN ${JSON.stringify({
       facts: FACTS, tail: TAIL,

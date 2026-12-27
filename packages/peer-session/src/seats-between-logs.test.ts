@@ -75,10 +75,10 @@ it('on a page where the word of the Home ages, whoever was away for three weeks 
   await says(page.owner, { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' })
   await page.owner.setSource('home', { logId: home.genesis.logId })
   expect(page.owner.sources()).toMatchObject([{ name: 'home', age: 14 * DAY, heardMs: null }])
-  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: page.genesis.logId, identity: owner, host, domains: page.genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), setup = new LogSession({ logId: page.genesis.logId, identity: owner, host, genesis: page.genesis, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(`export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text] } } }`), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'notes', module, initialState: [] })).ok).toBe(true)
   await setup.close()
   await says(page.owner, grant(fromSubject('home', 'writer'), 'writer'))
   await says(home.owner, { relation: 'admit', principalHex: ann.id }, grant(`pid:${ann.id}`, 'writer'))

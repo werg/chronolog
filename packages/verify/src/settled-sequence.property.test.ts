@@ -23,7 +23,7 @@ const WINDOW = 2_000
 /** The settled order the certificates state, given each fact's author time, and which of them count: `removed` says from when on whose do not. */
 function oracle(logId: string, certificates: readonly SequenceCertificate[], times: ReadonlyMap<string, number>, removed: { readonly atMs: number; readonly ids: ReadonlySet<string> }): { readonly order: string[]; readonly counts: string[]; readonly head: string; readonly floor: number } {
   const order: string[] = [], counts: string[] = [], done = new Set<string>()
-  let head = sequenceGenesisHead(logId, 'app'), floor = Number.NEGATIVE_INFINITY, height = 0, last = Number.NEGATIVE_INFINITY
+  let head = sequenceGenesisHead(logId, '/'), floor = Number.NEGATIVE_INFINITY, height = 0, last = Number.NEGATIVE_INFINITY
   for (const { batch } of [...certificates].sort((a, b) => a.batch.height - b.batch.height)) {
     if (batch.height !== ++height || batch.prev !== head) throw new Error(`certificates break at height ${height}`)
     if (batch.atMs <= last) throw new Error(`height ${height} is dated no later than the one before it`)
@@ -38,12 +38,12 @@ function oracle(logId: string, certificates: readonly SequenceCertificate[], tim
       // By the place of its batch, whatever its own date says
       if (!removed.ids.has(id) || batch.authorityMs < removed.atMs) counts.push(id)
     }
-    head = sequenceBatchDigest(logId, 'app', batch)
+    head = sequenceBatchDigest(logId, '/', batch)
   }
   return { order, counts, head, floor }
 }
-const settled = (s: LogSession): string[] => s.finalCommands('app', { limit: 10_000 }).map(c => c.factId)
-const counted = (s: LogSession): string[] => s.finalCommands('app', { limit: 10_000 }).filter(c => c.parts.every(p => p.outcome === 'accepted')).map(c => c.factId)
+const settled = (s: LogSession): string[] => s.finalCommands('/', { limit: 10_000 }).map(c => c.factId)
+const counted = (s: LogSession): string[] => s.finalCommands('/', { limit: 10_000 }).filter(c => c.parts.every(p => p.outcome === 'accepted')).map(c => c.factId)
 
 describe('a sequenced domain over a faulty network', () => {
   it.each([7, 424])('settles one order everywhere, never takes back what it settled, and equals the oracle (seed=%i)', async seed => {
@@ -55,10 +55,10 @@ describe('a sequenced domain over a faulty network', () => {
     const genesis = await createLog(service, {
       creator: owner, creatorAccountId: 'acct:owner', createdAtMs: cluster.virtualTimeMs,
       finality: { signers: { roles: ['owner'] }, quietMs: 200, intervalMs: 0 },
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: WINDOW, intervalMs: 100 }) }],
+      settings: { '/': { order: sequencerPolicy(orderingKey.publicKeyHex, { windowMs: WINDOW, intervalMs: 100 }) } },
     })
     for (const w of [...writers, sequencer]) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })
-    const base = { host: service, genesis, programs: [LIST], initialBindings: [{ domain: 'app', topic: 'list', programHash: LIST.hash, initialState: [] }] }
+    const base = { host: service, genesis, programs: [LIST], initialBindings: [{ topic: 'list', programHash: LIST.hash, initialState: [] }] }
     const ids = ['owner', 'sequencer', 'w0', 'w1']
     for (const [i, identity] of [owner, sequencer, ...writers].entries()) await cluster.addPeer({ ...base, id: ids[i]!, identity, ...(identity === sequencer ? { orderingKey } : {}) })
     for (const p of cluster.peers.values()) await p.session.syncWithHost()
@@ -89,7 +89,7 @@ describe('a sequenced domain over a faulty network', () => {
         const s = cluster.peers.get(writer)!.session
         // Some writes are dated back, a few behind a window that may have closed
         const authorTimeMs = cluster.virtualTimeMs - (rng.chance(0.3) ? rng.int(0, 3_000) : 0)
-        const { factId } = await s.authorCommand({ domain: 'app', topic: 'list', command: 'add', input: `${step}`, authorTimeMs: Math.max(authorTimeMs, genesis.createdAtMs) })
+        const { factId } = await s.authorCommand({ topic: 'list', command: 'add', input: `${step}`, authorTimeMs: Math.max(authorTimeMs, genesis.createdAtMs) })
         times.set(factId, Math.max(authorTimeMs, genesis.createdAtMs))
         if (writer === 'w1') removed.ids.add(factId)
       }
@@ -121,13 +121,13 @@ describe('a sequenced domain over a faulty network', () => {
     cluster.assertPartitionParity()
 
     const { session } = cluster.peers.get('owner')!
-    const expected = oracle(genesis.logId, session.sequenceCertificates('app'), times, removed)
+    const expected = oracle(genesis.logId, session.sequenceCertificates(), times, removed)
     expect(expected.order.length).toBeGreaterThan(3)
     for (const p of cluster.peers.values()) {
       expect(settled(p.session)).toEqual(expected.order)
       expect(counted(p.session)).toEqual(expected.counts)
-      expect(p.session.finality('app').sequence).toMatchObject({ head: expected.head, conflicts: [] })
-      for (const [id, t] of times) if (!expected.order.includes(id) && t < expected.floor) expect(p.session.factStatus('app', id)).toBe('refused')
+      expect(p.session.finality().sequence).toMatchObject({ head: expected.head, conflicts: [] })
+      for (const [id, t] of times) if (!expected.order.includes(id) && t < expected.floor) expect(p.session.factStatus('/', id)).toBe('refused')
     }
   }, 180_000)
 })

@@ -56,20 +56,19 @@ describe('Post-quantum key policy — ciphertext integrity and ML-KEM-768', () =
 
   it('refuses a classical creator key when the log is created, a genesis that names the creator by anything but an id, and admits a post-quantum one', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const domains = [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }]
     const real = createLogIdentity()
     const classical = { ...real, publicKey: new Uint8Array(32), publicKeyHex: 'ab'.repeat(32) as KeyHex }
     // Refused while building the genesis, before anything reaches a service
-    await expect(createLog(host, { creator: classical, domains })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
+    await expect(createLog(host, { creator: classical })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
     // A genesis built by hand around the check is refused by the service that would open it
-    const built = buildLogGenesis({ creator: real, domains })
+    const built = buildLogGenesis({ creator: real })
     const forged = { ...built.genesis, creator: real.publicKeyHex as string as PrincipalId }
     expect(() => genesisLogId(forged)).toThrow('the creator is named by the id of their key')
     await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_INVALID')
     // The nearest accepted case: a post-quantum creator creates and boots its log
-    const genesis = await createLog(host, { creator: real, domains })
+    const genesis = await createLog(host, { creator: real })
     const sandbox = new QuickJsSandbox()
-    const session = await LogSession.open({ logId: genesis.logId, identity: real, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox } })
+    const session = await LogSession.open({ logId: genesis.logId, identity: real, host, genesis, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox } })
     try {
       await session.bootFromHost()
       expect(session.authority).not.toBeNull()

@@ -75,6 +75,7 @@ version = "0.1.0"
 dependencies = [
  "chronolog-tree",
  "ml-dsa",
+ "serde_json",
  "sha2",
 ]
 

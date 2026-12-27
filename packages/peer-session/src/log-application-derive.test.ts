@@ -42,9 +42,7 @@ export default {
 async function setup(context: TestContext, publish: false | 'own' | 'all' = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner', domains: [
-    { domain: 'os', isDefaultDomain: true, topics: ['process', 'publication'] },
-  ] })
+  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner' })
   const store = new MemoryBytesStore()
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: publish } })
   context.onTestFinished(() => app.close())
@@ -59,7 +57,7 @@ async function setup(context: TestContext, publish: false | 'own' | 'all' = fals
     files: { 'index.mjs': REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'],
   }, 'public')
   for (const topic of ['process', 'publication']) {
-    expect((await app.session.bindTopic({ domain: 'os', topic, module: module.ref, imports: {},
+    expect((await app.session.bindTopic({ topic, module: module.ref, imports: {},
       config: { clockBehindMs: 60_000, derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   }
   await app.sync()
@@ -139,7 +137,7 @@ describe('application submissions whose runs are claimed', () => {
     const own = await app.submit({ operationId: 'own', updates: updates('local') })
     const plain = await app.submit({ operationId: 'plain', updates: updates('plain'), attest: false })
     await app.sync()
-    const claims = (id: string) => claimsAbout(app.session, 'os', id)
+    const claims = (id: string) => claimsAbout(app.session, '/', id)
     expect(claims(other.id)).toEqual([])
     expect(claims(own.id)).toMatchObject([{ runtime: 'wasi-proc-v3' }])
     expect(claims(plain.id)).toEqual([])
@@ -160,7 +158,7 @@ describe('application submissions whose runs are claimed', () => {
     expect(await write.finalized()).toMatchObject({ outcome: 'accepted' })
     expect(await app.query('process', null)).toEqual(simulation.states['process'])
     await app.sync()
-    expect(claimsAbout(app.session, 'os', write.id)).toHaveLength(1)
+    expect(claimsAbout(app.session, '/', write.id)).toHaveLength(1)
     expect(run).toHaveBeenCalledTimes(1)
 
     // Each write gets a fresh author time: one dated before a closed window is refused as late
@@ -203,7 +201,7 @@ describe('application submissions whose runs are claimed', () => {
   it('keeps same-domain simulation answers out of a write stalled on a cold program', async context => {
     const fixture = await setup(context)
     const app = await coldWriter(context, fixture)
-    const candidate = await app.session.openCandidate('os')
+    const candidate = await app.session.openCandidate()
     const { host, programHash } = fixture
     const getContent = host.getContent.bind(host)
     let simulated: Promise<unknown> | undefined
@@ -222,7 +220,7 @@ describe('application submissions whose runs are claimed', () => {
     expect(await simulated).toMatchObject({ text: 'echo\0simulation' })
     expect(programFetches).toBe(1)
     await app.sync()
-    expect(claimsAbout(app.session, 'os', operation.id)).toHaveLength(1)
+    expect(claimsAbout(app.session, '/', operation.id)).toHaveLength(1)
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0author' })
   })
 
@@ -240,7 +238,7 @@ describe('application submissions whose runs are claimed', () => {
     const submission = { operationId: 'waiting-author', updates: updates('after recovery'), attest: true }
     const operation = await app.submit(submission)
     expect((await operation.inspect()).materialized).toBeNull()
-    expect(app.session.interruptedFolds.get('os')).toMatchObject({ reason: 'missing-content' })
+    expect(app.session.interruptedFolds.get('/')).toMatchObject({ reason: 'missing-content' })
     expect(await app.query('process', null)).toBeNull()
     // Others can run it meanwhile
     await vi.waitFor(async () => {
@@ -262,7 +260,7 @@ describe('application submissions whose runs are claimed', () => {
     const run = vi.spyOn(wasi, 'executeWasiProcV3').mockImplementation(async (...args) => { started.resolve(); await gate.promise; return execute(...args) })
     const sent = vi.spyOn(host, 'submitEntries')
     context.onTestFinished(() => { gate.resolve(); run.mockRestore(); sent.mockRestore() })
-    context.onTestFinished(app.session.onPeerFacts(event => { if (event.source === 'author' && event.domain === 'os') given.push(...event.copies) }))
+    context.onTestFinished(app.session.onPeerFacts(event => { if (event.source === 'author' && event.domain === '/') given.push(...event.copies) }))
     // A sync is going on, as in a page that is open
     const pull = host.pullAfter.bind(host), pulling = deferred<void>(), pulled = deferred<void>()
     vi.spyOn(host, 'pullAfter').mockImplementationOnce(async (...args) => { pulling.resolve(); await pulled.promise; return pull(...args) })
@@ -272,7 +270,7 @@ describe('application submissions whose runs are claimed', () => {
     await started.promise
     await vi.waitFor(() => { expect(sent).toHaveBeenCalledTimes(1) })
     expect(given).toHaveLength(1)
-    const stored = await pull(app.logId, 'os', '')
+    const stored = await pull(app.logId, '/', '')
     expect(stored.entries.map(e => said(e.entry!)).filter(e => e.commands.some(c => c.topic === 'process'))).toMatchObject([{ request: { id: 'at-once' }, notes: attest ? [{ relation: 'runs' }] : [] }])
     gate.resolve()
     const op = await submitting
@@ -281,7 +279,7 @@ describe('application submissions whose runs are claimed', () => {
     pulled.resolve()
     await syncing
     await app.sync()
-    expect(claimsAbout(app.session, 'os', op.id)).toHaveLength(attest ? 1 : 0)
+    expect(claimsAbout(app.session, '/', op.id)).toHaveLength(attest ? 1 : 0)
     expect(run).toHaveBeenCalledTimes(1)
   })
 
@@ -302,11 +300,11 @@ describe('application submissions whose runs are claimed', () => {
     await app.sync()
     expect(await first.finalized()).toMatchObject({ opId: first.id, outcome: 'accepted', rejectionCode: null })
     expect(await concurrent.finalized()).toMatchObject({ opId: first.id, outcome: 'accepted', rejectionCode: null })
-    expect(app.session.finalCommand('os', first.id)?.parts.map(part => part.outcome)).toEqual(['accepted', 'accepted'])
+    expect(app.session.finalCommand('/', first.id)?.parts.map(part => part.outcome)).toEqual(['accepted', 'accepted'])
     const original = said((await app.exportHistory({ factIds: [first.id] })).facts[0]!.entry)
     expect(original.commands).toHaveLength(2)
     expect(claimsIn(original)).toEqual([])
-    expect(claimsAbout(app.session, 'os', first.id)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
+    expect(claimsAbout(app.session, '/', first.id)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v3' }])
     const expected = await app.query('process', null)
 
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host,
@@ -343,7 +341,7 @@ describe('application submissions whose runs are claimed', () => {
     expect(await refused.finalized()).toMatchObject({
       opId: refused.id, outcome: 'rejected', rejectionCode: 'test:publication_refused',
     })
-    expect(app.session.finalCommand('os', refused.id)?.parts).toMatchObject([
+    expect(app.session.finalCommand('/', refused.id)?.parts).toMatchObject([
       { outcome: 'rejected', reason: 'ATOMIC_FACT_ROLLED_BACK' },
       { outcome: 'rejected', reason: 'test:publication_refused' },
     ])
@@ -449,7 +447,7 @@ describe('who decides derivations: the decide capability', () => {
     context.onTestFinished(() => reader.close())
     await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
     await reader.sync()
-    expect(reader.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+    expect(reader.session.interruptedFolds.get('/')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
 
     // A key that has not joined, writing on the open page, is refused an execution claim at ingress.
     // (The visitor above has joined: a member's fact is taken, and replicas ignore a claim it may not
@@ -457,13 +455,13 @@ describe('who decides derivations: the decide capability', () => {
     const forger = createLogIdentity()
     const { claimNote } = await import('@chronolog/derivations')
     const forgedFact = written(forger, {
-      logId: genesis.logId, domain: 'os', at: Date.now(), commands: [{ topic: 'process', command: 'run', input: { stdin: 'forged' } }],
+      logId: genesis.logId, domain: '/', at: Date.now(), commands: [{ topic: 'process', command: 'run', input: { stdin: 'forged' } }],
       notes: [claimNote({
         kind: 'execution', derivationHash: 'a'.repeat(64), outputRoot: casRef(programHash), runtime: 'wasi-proc-v3',
         context: { reads: casRef(programHash) },
       })],
     })
-    const ingress = await handIn(host, genesis.logId, { domain: 'os', ...forgedFact })
+    const ingress = await handIn(host, genesis.logId, { domain: '/', ...forgedFact })
     expect(ingress).toMatchObject({ ok: false, code: 'UNAUTHORIZED' })
 
     // Once an authorized writer/owner attests, the claims-only reader converges with zero execution.
@@ -516,7 +514,7 @@ describe('who decides derivations: the decide capability', () => {
     await app.defineRole('poster-decider', { label: 'Can post', caps: ['read', 'write'] })
     await app.sync()
     const after = await claimsReader()
-    expect(after.session.interruptedFolds.get('os')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
+    expect(after.session.interruptedFolds.get('/')?.message).toContain('DERIVATION_AWAITING_ATTESTATION')
   }, 30_000)
 
   it('a write for the family carries its execution claims itself', async context => {
@@ -537,7 +535,7 @@ describe('who decides derivations: the decide capability', () => {
     await familyApp.sync()
     const observed: number[][] = []
     const stop = familyApp.session.onPeerFacts(event => {
-      if (event.source === 'author' && event.domain === 'os') observed.push([event.copies.length, familyApp.session.pendingCount])
+      if (event.source === 'author' && event.domain === '/') observed.push([event.copies.length, familyApp.session.pendingCount])
     })
 
     let op: Awaited<ReturnType<typeof familyApp.submit>> | undefined
@@ -559,7 +557,7 @@ describe('who decides derivations: the decide capability', () => {
     expect((await op!.finalized()).outcome).toBe('accepted')
     expect(await familyApp.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })
 
-    const pulled = await host.pullAfter(genesis.logId, 'os', '')
+    const pulled = await host.pullAfter(genesis.logId, '/', '')
     // Other logs may take the write over, and what it computed counts in this one: its claims are an entry of their own
     const all = pulled.entries.map(e => said(e.entry!)), [cmdFact] = all.filter(e => e.commands.some(c => c.topic === 'process'))
     expect([cmdFact!.family, claimsIn(cmdFact!)]).toEqual([genesis.logId, []])

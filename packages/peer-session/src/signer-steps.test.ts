@@ -24,7 +24,7 @@ async function page(options: { readonly code?: boolean; readonly passkey?: boole
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }), creator: laptop, creatorAccountId: ADA, createdAtMs: now, trustedIssuers: [service.publicKeyHex],
     grants: [{ subject: `acct:${ADA}`, role: 'owner', target: 'page' }, { subject: 'acct:acct:ben', role: options.ben ?? 'writer', target: 'page' }], signers: { proofs },
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'], ...(options.sealed === true ? { privacy: { content: { group } } } : {}) }], ...(options.sealed === true ? { initialGroups: [groupEpoch(group, key)] } : {}),
+    settings: { '/': { ...(options.sealed === true ? { readers: { group } } : {}) } }, ...(options.sealed === true ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
   const all: LogApplicationSession[] = []
   const open = async (identity: LogPrincipalIdentity, store = new MemoryBytesStore()) => {

@@ -155,7 +155,7 @@ async function programSetup() {
   })
   const stdin = `cas:sha256-${(await putBlobDag(cas, utf8('process input'), 'public')).hash}`
   const bind = (topic: string, module: string, config?: JsonValue): BindRegister => {
-    const b = { topics: [topic], domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...(config === undefined ? {} : { config }) }
+    const b = { topics: [topic], domain: '/', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...(config === undefined ? {} : { config }) }
     return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
   }
   return {
@@ -206,7 +206,7 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
   const meter = new SovereignFuelMeter({ budget: 200_000_000, schedule: DEFAULT_COST_SCHEDULE })
   const topics = readable(c)
   const ctx = {
-    label: 'public', domain: 'app', topic: c.binding(s).topics[0]!, settled: true, meter,
+    label: 'public', domain: '/', topic: c.binding(s).topics[0]!, settled: true, meter,
     expects: c.expects ?? [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => topics,
     topicPrograms: () => new Map<string, string>(),
     authorityGrants: () => undefined, declaredCapabilities: () => undefined,
@@ -628,7 +628,7 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
   it('a write, a derivation and a read of another topic alike, to the same state root', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['kv', 'files', 'calc', 'reader'] }] })
+    const genesis = await createLog(service, { creator: owner })
     const s = await programSetup()
     const KV = `export default { reduce(state, tx) { return { ok: true, state: { b: tx.payload.b } }; }, query(state) { return state; } };`
     const kv = (await putPackageDag(s.cas, { name: 'test/kv', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': KV }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
@@ -636,30 +636,30 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
     const files = `cas:sha256-${await s.cas.put(utf8(keep), [], 'public')}`
     const writerSandbox = new QuickJsSandbox()
     sandboxes.push(writerSandbox)
-    const writer = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas: s.cas, sandbox: writerSandbox, derive: { policy: { mode: 'execute' }, attest: false } } })
+    const writer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas: s.cas, sandbox: writerSandbox, derive: { policy: { mode: 'execute' }, attest: false } } })
     await writer.bootFromHost()
     for (const [topic, module, config] of [['kv', kv, {}], ['files', files, {}], ['calc', s.deriver.module, { derive: { descriptors: [s.descriptor] } }], ['reader', s.reader.module, {}]] as const) {
-      expect((await writer.bindTopic({ domain: 'app', topic, module, imports: {}, config })).ok, topic).toBe(true)
+      expect((await writer.bindTopic({ topic, module, imports: {}, config })).ok, topic).toBe(true)
     }
     const ids: string[] = []
     const base = Date.now()
-    ids.push((await writer.authorCommand({ domain: 'app', topic: 'kv', command: 'set', input: { b: 10 }, authorTimeMs: base + 1 })).factId)
-    ids.push((await writer.authorCommand({ domain: 'app', topic: 'files', command: 'set', input: FILES, authorTimeMs: base + 1 })).factId)
-    ids.push((await writer.authorCommand({ domain: 'app', topic: 'calc', command: 'calc', input: { a: 5, spin: 10 }, authorTimeMs: base + 2 })).factId)
-    ids.push((await writer.authorCommand({ domain: 'app', topic: 'reader', command: 'read', input: { path: '/etc/motd' }, authorTimeMs: base + 3 })).factId)
+    ids.push((await writer.authorCommand({ topic: 'kv', command: 'set', input: { b: 10 }, authorTimeMs: base + 1 })).factId)
+    ids.push((await writer.authorCommand({ topic: 'files', command: 'set', input: FILES, authorTimeMs: base + 1 })).factId)
+    ids.push((await writer.authorCommand({ topic: 'calc', command: 'calc', input: { a: 5, spin: 10 }, authorTimeMs: base + 2 })).factId)
+    ids.push((await writer.authorCommand({ topic: 'reader', command: 'read', input: { path: '/etc/motd' }, authorTimeMs: base + 3 })).factId)
     await writer.syncWithHost()
-    const engine = writer.getEngine('app')
+    const engine = writer.getEngine()
     expect(engine.getTopicState('calc')).toMatchObject({ out: { sum: 15 } })
     expect(engine.getTopicState('reader')).toEqual({ entry: FILES['/etc/motd'] })
 
     const host = await readyWorkerHost()
     const sandbox = host.sandbox({})
     sandboxes.push(sandbox)
-    const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host: service, domains: genesis.domains,
+    const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host: service, genesis,
       modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox, derive: { policy: { mode: 'execute' }, attest: false } } })
     await reader.bootFromHost()
     await reader.syncWithHost()
-    const onWorker = reader.getEngine('app')
+    const onWorker = reader.getEngine()
     for (const id of ids) expect(onWorker.getOutcome(id, 0)).toEqual(engine.getOutcome(id, 0))
     for (const topic of ['kv', 'files', 'calc', 'reader']) expect([topic, onWorker.getTopicState(topic)]).toEqual([topic, engine.getTopicState(topic)])
     expect(stateRootOf(onWorker)).toBe(stateRootOf(engine))
@@ -811,9 +811,7 @@ describe('closed imports: a worker-hosted fold and an in-process fold of the sam
   it('direct, transitive package dependencies and nested ctx.query; an import outside the closed set is refused alike', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [
-      { domain: 'app', isDefaultDomain: true, topics: ['openLeak', 'closedLeak', 'closedOk', 'caller'] },
-    ] })
+    const genesis = await createLog(host, { creator: owner })
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const std = await seedStandardModules(cas)
@@ -863,7 +861,7 @@ describe('closed imports: a worker-hosted fold and an in-process fold of the sam
 
     const writerSandbox = new QuickJsSandbox()
     sandboxes.push(writerSandbox)
-    const writer = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: writerSandbox } })
+    const writer = await LogSession.open({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: writerSandbox } })
     await writer.bootFromHost()
     // The binding's import map is the whole world of its program: the open binding names
     // `@app/ambient`, the closed one does not; the closed package brings its own dependencies
@@ -873,7 +871,7 @@ describe('closed imports: a worker-hosted fold and an in-process fold of the sam
       ['closedOk', closed.ref, {}],
       ['caller', caller, {}],
     ] as const) {
-      expect((await writer.bindTopic({ domain: 'app', topic, module, imports, initialState: topic === 'closedOk' ? { count: 0, log: [] } : null })).ok, topic).toBe(true)
+      expect((await writer.bindTopic({ topic, module, imports, initialState: topic === 'closedOk' ? { count: 0, log: [] } : null })).ok, topic).toBe(true)
     }
     const base = Date.now()
     const steps = [
@@ -887,7 +885,7 @@ describe('closed imports: a worker-hosted fold and an in-process fold of the sam
     ]
     const ids: string[] = []
     for (const [i, step] of steps.entries()) {
-      const res = await writer.authorCommand({ domain: 'app', topic: step.topic, command: 'do', input: step.input, authorTimeMs: base + i })
+      const res = await writer.authorCommand({ topic: step.topic, command: 'do', input: step.input, authorTimeMs: base + i })
       ids.push(res.factId)
     }
     await writer.syncWithHost()
@@ -895,12 +893,12 @@ describe('closed imports: a worker-hosted fold and an in-process fold of the sam
     const workerHost = await readyWorkerHost()
     const workerSandbox = workerHost.sandbox({})
     sandboxes.push(workerSandbox)
-    const onWorker = await LogSession.open({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+    const onWorker = await LogSession.open({ logId: genesis.logId, identity: createLogIdentity(), host, genesis,
       modules: { cas: new ContentAddressedStore({ store }), sandbox: workerSandbox } })
     await onWorker.bootFromHost()
     await onWorker.syncWithHost()
 
-    const engines = [writer.getEngine('app'), onWorker.getEngine('app')]
+    const engines = [writer.getEngine(), onWorker.getEngine()]
     for (const [i, step] of steps.entries()) {
       const [inProc, worker] = engines.map(e => e.getOutcome(ids[i]!, 0))
       expect(worker, `${step.topic} ${JSON.stringify(step.input)}`).toEqual(inProc)
@@ -915,7 +913,7 @@ describe('closed imports: a worker-hosted fold and an in-process fold of the sam
     }
     expect(engines[0]!.getTopicState('openLeak')).toEqual({ v: 'AMBIENT_OK:hi' })
     expect(engines[0]!.getTopicState('caller')).toEqual({ res: 7 })
-    expect(await onWorker.query('app', 'closedOk', { kind: 'sum' })).toBe(7)
+    expect(await onWorker.query('closedOk', { kind: 'sum' })).toBe(7)
     expect(stateRootOf(engines[1]!)).toBe(stateRootOf(engines[0]!))
     expect([workerHost.workersReady, workerHost.degraded, workerHost.poolStats().inProcessCalls]).toEqual([true, false, 0])
   }, 120_000)

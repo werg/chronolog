@@ -40,7 +40,7 @@ type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '
 async function page(context: TestContext, pin?: Uint8Array) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'd', isDefaultDomain: true, topics: ['proc'] }] })
+  const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner' }), { logId } = genesis
   const sandboxes: QuickJsSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device with its own content store and local store (reopened when `stores` are given). */
@@ -49,7 +49,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
     const sandbox = new QuickJsSandbox()
     sandboxes.push(sandbox)
     const cas = new ContentAddressedStore({ store: stores.content })
-    const session = await LogSession.open({ logId, domains, identity, host, store: stores.bytes, modules: { cas, sandbox, derive } })
+    const session = await LogSession.open({ logId, genesis, identity, host, store: stores.bytes, modules: { cas, sandbox, derive } })
     await session.bootFromHost()
     await session.syncWithHost()
     const kept = async () => {
@@ -77,7 +77,7 @@ async function page(context: TestContext, pin?: Uint8Array) {
   }, 'public')
   const reducer = await putPackageDag(a.cas, { name: 'test/oneshot-builds', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' },
     files: { 'index.mjs': REDUCER }, builtins: ['chronolog:derive'] }, 'public')
-  expect((await a.session.bindTopic({ domain: 'd', topic: 'proc', module: reducer.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'proc', module: reducer.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   await a.session.syncWithHost()
   let runs = 0
   /** Run the program on `s` (a step of its own) as a fresh worker would: no build in memory, no result memo; how many builds it took. */
@@ -85,16 +85,16 @@ async function page(context: TestContext, pin?: Uint8Array) {
     if (!warm) clearCompiledWasiProcV3Modules()
     clearPureWasiProcV3Memo()
     resetPerfCounters()
-    await s.authorCommand({ domain: 'd', topic: 'proc', command: 'run', input: { stdin, run: String(++runs) } })
+    await s.authorCommand({ topic: 'proc', command: 'run', input: { stdin, run: String(++runs) } })
     await s.syncWithHost()
-    return { out: (await s.query('d', 'proc', null) as string[]).at(-1), taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
+    return { out: (await s.query('proc', null) as string[]).at(-1), taken: perfCounters()['wasi-proc-v3.build-taken'] ?? 0 }
   }
   /** `identity` claims `bytes` as the one-shot build of the program. */
   const claim = async (identity: ReturnType<typeof createLogIdentity>, bytes: Uint8Array) => {
     const ref = casRef((await putBlobDag(a.cas, bytes, 'public')).hash)
     await a.session.publishContent([ref.slice('cas:sha256-'.length)])
-    const fact = written(identity, { logId, domain: 'd', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })] })
-    expect(await handIn(host, logId, { domain: 'd', ...fact })).toMatchObject({ ok: true })
+    const fact = written(identity, { logId, domain: '/', at: Date.now(), notes: [claimNote({ kind: 'execution', derivationHash: KEY, outputRoot: ref, runtime: WASI_PROC_V3_BUILD_FORMAT })] })
+    expect(await handIn(host, logId, { domain: '/', ...fact })).toMatchObject({ ok: true })
     return ref
   }
   return { owner, a, device, writer, run, claim, pinned }
@@ -130,7 +130,7 @@ describe('one-shot program builds', () => {
     expect(await c.kept()).toEqual([KEY])
     const right = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), built(MEMORY), 'public')).hash)
     expect(c.session.derivationEvidence).toEqual([{
-      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.id],
+      kind: 'overturn', domain: '/', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.id],
     }])
   }, 120_000)
 
@@ -172,7 +172,7 @@ describe('one-shot program builds', () => {
     expect(await c.kept()).toEqual([KEY])
     const made = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), right, 'public')).hash)
     expect(c.session.derivationEvidence).toEqual([{
-      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: liar.pinned, executedOutputRoot: made, claimers: [], pinned: true,
+      kind: 'overturn', domain: '/', topic: 'proc', drvHash: KEY, claimedOutputRoot: liar.pinned, executedOutputRoot: made, claimers: [], pinned: true,
     }])
   }, 120_000)
 
@@ -186,15 +186,15 @@ describe('one-shot program builds', () => {
     }
     const pinned = await page(context, built(MEMORY))
     const b = await pinned.device(await pinned.writer(), { policy: { mode: 'execute' } })
-    const first = await apply(await b.session.openBranch('d', { isolateCas: true }), 'ab')
+    const first = await apply(await b.session.openBranch('/', { isolateCas: true }), 'ab')
     expect(first).toEqual({ out: expect.stringMatching(/cleanup:/u), taken: 1 })
     // A device that verifies builds makes its own in a branch too
     const c = await pinned.device(await pinned.writer(), { policy: { mode: 'execute' }, verify: 'always' })
-    expect(await apply(await c.session.openBranch('d', { isolateCas: true }), 'ab')).toEqual({ out: first.out, taken: 0 })
+    expect(await apply(await c.session.openBranch('/', { isolateCas: true }), 'ab')).toEqual({ out: first.out, taken: 0 })
 
     const plain = await page(context)
     const d = await plain.device(await plain.writer(), { policy: { mode: 'execute' }, attest: 'all' })
-    const branch = await d.session.openBranch('d', { isolateCas: true })
+    const branch = await d.session.openBranch('/', { isolateCas: true })
     expect(await apply(branch, 'ab')).toEqual({ out: first.out, taken: 0 })
     expect((await apply(branch, 'abc')).taken).toBe(1)
     expect(await d.kept()).toEqual([])

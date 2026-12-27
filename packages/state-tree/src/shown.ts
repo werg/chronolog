@@ -691,9 +691,6 @@ export function takeShown(
     const [, domain] = of
     const ctx = may.selfSigners
     if (ctx == null || selfWord === undefined) throw new ShownError('shown:source', 'sibling domain shown requires same-log signer context')
-    if (ctx.allowedDomains !== undefined && !ctx.allowedDomains.includes(domain)) {
-      throw new ShownError('shown:source', `sibling domain ${domain} is not permitted by domainRefs`)
-    }
     const held = selfWord(ctx.signers as LogSigners, domain, root, shown.word)
     if (at !== null && held.throughMs > at + MAX_AHEAD_MS) throw new ShownError('shown:early', 'this root is of a time to come')
     if (isZkShownProof(shown.proof)) {

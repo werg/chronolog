@@ -28,11 +28,11 @@ People can be in a page because of what they are somewhere else: in their Home, 
 
 ```js
 // A team's log, its Home, where Ann may write
-const home = await openLog(await newLog(olga, ['chat']), olga)
+const home = await openLog(await newLog(olga), olga)
 await home.admitMember({ principalHex: ann.id, role: 'writer' })
 
 // A page. Whoever may write in the Home may write here
-const pageGenesis = await newLog(olga, ['notes']), page = await openLog(pageGenesis, olga)
+const pageGenesis = await newLog(olga), page = await openLog(pageGenesis, olga)
 await page.setSource('home', { logId: home.logId })
 await page.grant({ subject: 'from:home/writer', role: 'writer' })
 
@@ -137,14 +137,14 @@ whose signers were replaced against their will.)
 
 ```js
 // A log that keeps payments, each under a key of its own
-const payments = await openLog(await newLog(bank, ['payments']), bank)
+const payments = await openLog(await newLog(bank), bank)
 await bind(payments, 'payments', `export default {
   reduce(state, tx) { return { ok: true, state: { ...state, [tx.payload.id]: tx.payload } } },
 }`)
 await payments.write('payments', 'pay', { id: 'p-7f3a', order: 41, amount: 20 })
 
 // A shop. Its owner says once whose word counts, and calls that log "bank"
-const orders = await openLog(await newLog(shop, ['orders']), shop)
+const orders = await openLog(await newLog(shop), shop)
 await bind(orders, 'orders', `export default {
   reduce(state, tx) {
     const same = (a, b) => JSON.stringify(a) === JSON.stringify(b), { rows } = (tx.shown || []).find(s => s.of === 'bank') || { rows: [] }
@@ -156,12 +156,12 @@ await bind(orders, 'orders', `export default {
   },
   query(state) { return state },
 }`)
-await orders.setSource('bank', { logId: payments.logId, domain: 'app', topics: ['payments'] }, { for: 'app' })
+await orders.setSource('bank', { logId: payments.logId, domain: '/', topics: ['payments'] }, { for: '/' })
 
 // Anybody who may read the payment shows it: these rows, one short proof, and the signatures under it
 const payment = ['topic', 'payments', 'p-7f3a']
 const rows = [{ path: payment, taker: ['topic', 'orders'] }, { path: [...payment, 'order'], taker: null }, { path: [...payment, 'amount'], taker: null }]
-const shown = await soon(() => payments.show('app', rows, { as: 'bank' }), 'the payment is final and signed')
+const shown = await soon(() => payments.show('/', rows, { as: 'bank' }), 'the payment is final and signed')
 const paid = async () => (await (await orders.submit({ updates: [{ topic: 'orders', command: 'paid', input: null }], shown })).materialized())
 assert.equal((await paid()).outcome, 'accepted')
 assert.deepEqual(await orders.query('orders', null), { 41: { paid: 20 } })
@@ -172,7 +172,7 @@ assert.equal((await paid()).rejectionCode, 'shown:taken')
 console.log('and no other with the same payment')
 ```
 
-- `for: 'app'` names the domain of the shop whose programs are shown the rows. The log's authority says it, like which programs run there, and the domain keeps the record of what it
+- `for: '/'` names the domain of the shop whose programs are shown the rows. The log's authority says it, like which programs run there, and the domain keeps the record of what it
   has seen. Without `for` a source is for people and releases.
 - A payment is a map, and a map is shown as how many members it has. So the two members that the shop needs are rows of their own. All three share one proof.
 - `taker` says that the row is taken here: by the state of the topic `orders`, once and for all. A row that is only read, like a price, has `taker: null`.
@@ -219,7 +219,7 @@ A receipt: this payment went through, that one was refused and why. A log's sign
 nothing of it ([STATE_TREE](STATE_TREE.md) §1). A row with an `entry` is about that one, and its `path` begins there:
 
 ```
-const receipt = await bank.show('app', [
+const receipt = await bank.show('/', [
   { entry: operation.id, path: ['id'], taker: null },
   { entry: operation.id, path: ['parts', 0, 'answer', 'amount'], taker: null },
 ])
@@ -254,8 +254,8 @@ const release = async (version: string, code: string) => {
 await release('1.0.0', notes(''))
 
 // A page that follows it, from the release that is out now
-const page = await openLog(await newLog(owner, ['notes']), owner), first = (await channel.streamEntries(stream))[0]![1]
-await page.setSource('desk', { logId: releases.logId, domain: 'release', topics: ['releases'] })
+const page = await openLog(await newLog(owner), owner), first = (await channel.streamEntries(stream))[0]![1]
+await page.setSource('desk', { logId: releases.logId, domain: '/', topics: ['releases'] })
 await bind(page, 'notes', notes(''), {
   follows: { source: 'desk', path: ['topic', 'releases', 'streams', stream, 'pkg/notes'], seq: first.seq, stateSchemaVersion: first.stateSchemaVersion ?? null },
 })

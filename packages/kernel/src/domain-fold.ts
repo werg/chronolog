@@ -3,7 +3,7 @@ import { namesAbove, SET_REDUCER, type OwnTopic, type TopicIntroducer } from './
 import { guestLeft, spendGuest, type GuestLimits, type Spent } from './allowance.js'
 import { TopicState, TopicPage, TopicPageMiss, residentValue } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TreeState } from './topic-tree.js'
-import { topicView } from './topic-view.js'
+import { topicView, withEntry } from './topic-view.js'
 import { blake3Sync, bytesToHex, CanonicalError, equalBytes, hexToBytes, setOwn, templateOf, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
@@ -198,6 +198,11 @@ const timeOf = (row: FoldRow): number => row.entry.head.at ?? 0
 const clockOf = (row: FoldRow): number => row.atMs ?? timeOf(row)
 /** The time up to which the authority counts for it. */
 const placeOf = (row: FoldRow): number => row.placeMs ?? timeOf(row)
+type FuelBudget = ReturnType<AuthorityOracle['fuelBudget']>
+/** Most fuel one command may spend: what the rules give a fact, or the schedule's own bound where they give none. */
+const partFuel = (budget: FuelBudget, schedule: CostSchedule): number => (budget.mode === 'metered' ? budget.max : schedule.perPartMaxFuel)
+/** Most fuel all commands of a fact may spend together. */
+const factFuel = (budget: FuelBudget, schedule: CostSchedule): number => Math.max(schedule.perFactMaxFuel, partFuel(budget, schedule))
 
 const NOTHING: ReadonlySet<string> = new Set()
 
@@ -582,7 +587,7 @@ export interface ShownMay {
   /** Signers of the source whose word counts here no more. */
   readonly barred: readonly string[]
   /** Same-log signer context for sibling-domain `shown` (`of: ['self', domain]`), avoiding `source/<name>` mutations. */
-  readonly selfSigners?: { readonly log: Uint8Array; readonly signers: unknown; readonly allowedDomains?: readonly string[] } | null
+  readonly selfSigners?: { readonly log: Uint8Array; readonly signers: unknown } | null
   /** Pinned ZK proof verifier callback (`proof: ['zk', verifier, statement, stark, ...]`). */
   readonly verifyZk?: (verifier: string, statement: Uint8Array, stark: Uint8Array) => boolean | 'unlisted' | 'not-loaded'
 }
@@ -642,7 +647,11 @@ export interface Ballot {
 }
 
 export interface AuthorityOracle {
-  /** Whether a binding or the genesis names it exactly, in any domain: then no template makes it. */
+  /** This device hasn't read the log's rules yet: a name that nothing is bound to here may be a topic. */
+  readonly unread?: true
+  /** The domain that a name is in at `position`. What another domain has nothing here writes: it began since, or hadn't begun yet (docs/ONE_TREE.md). */
+  domainOf?(name: string, position: number): string
+  /** Whether a binding or the genesis's settings name it exactly: then no template makes it, and nobody introduces it. */
   reservedTopic?(name: string, position: number): boolean
   /**
    * What `author` may do with the reducer of `topic` in `domain` at `position`: whether they hold `introduce` there, whether the log leaves that name
@@ -656,7 +665,7 @@ export interface AuthorityOracle {
   /** The rule by which `domain` goes by another log under this name, as the log's authority says it. Null: it doesn't. Undefined where nothing of the authority is known yet. */
   source?(domain: string, name: string, position: number): unknown
   /** This log's own signer context at `position`, for sibling-domain `shown` (`of: ['self', domain]`). */
-  selfSigners?(position: number, readingDomain?: string): { readonly log: Uint8Array; readonly signers: unknown; readonly allowedDomains?: readonly string[] } | null
+  selfSigners?(position: number): { readonly log: Uint8Array; readonly signers: unknown } | null
   /** Verify a pinned ZK STARK proof named in `domain`'s `proof` registry at `position`. */
   verifyZk?(domain: string, verifier: string, statement: Uint8Array, stark: Uint8Array, position: number): boolean | 'unlisted' | 'not-loaded'
   fuelBudget(
@@ -1125,7 +1134,6 @@ export class DomainFoldEngine {
   constructor(options: {
     readonly domain: string
     readonly label: FactLabel
-    readonly topics: Iterable<string>
     readonly logId: string
     readonly familyRootLogId?: string
     readonly costSchedule?: CostSchedule
@@ -1138,7 +1146,6 @@ export class DomainFoldEngine {
   }) {
     this.domain = options.domain
     this.label = options.label
-    this.#at = { ...this.#at, topics: new SharedSet(options.topics) }
     this.logId = options.logId
     this.familyRootLogId = options.familyRootLogId
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
@@ -1171,7 +1178,7 @@ export class DomainFoldEngine {
 
   /** Whether commands to `topic` count only with their author's approval, as far as this engine's bindings say. */
   approves(topic: string): boolean {
-    const hash = this.programAt(topic) ?? this.programAt(templateOf(topic) ?? '') ?? ''
+    const hash = this.programAt(topic) ?? this.programAt(templateOf(topic, this.domain) ?? '') ?? ''
     return (this.#batches.get(hash) ?? this.#programs.get(hash))?.approves === true
   }
 
@@ -1228,7 +1235,7 @@ export class DomainFoldEngine {
 
   /** The program of `topic`, whether it is there or could be made. */
   programAt(topic: string): string | undefined {
-    const own = this.#at.programs.get(topic), template = own === undefined ? templateOf(topic) : undefined
+    const own = this.#at.programs.get(topic), template = own === undefined ? templateOf(topic, this.domain) : undefined
     return template === undefined ? own : this.#at.programs.get(template)
   }
 
@@ -1258,12 +1265,12 @@ export class DomainFoldEngine {
 
   /** The topics whose names fit `template`, in order, whatever bound them. */
   * topicsOf(template: string): Generator<string, undefined> {
-    for (const topic of this.#at.topics.with(template.slice(0, template.indexOf('*')))) if (templateOf(topic) === template) yield topic
+    for (const topic of this.#at.topics.with(template.slice(0, template.indexOf('*')))) if (templateOf(topic, this.domain) === template) yield topic
   }
 
   /** The bound template that makes `topic`, which isn't there yet. */
   instanceTemplate(topic: string): string | undefined {
-    const template = this.hasTopic(topic) ? undefined : templateOf(topic), hash = template === undefined ? undefined : this.#at.programs.get(template)
+    const template = this.hasTopic(topic) ? undefined : templateOf(topic, this.domain), hash = template === undefined ? undefined : this.#at.programs.get(template)
     return hash !== undefined && this.#programs.get(hash)?.instanceCommands?.length ? template : undefined
   }
 
@@ -1422,11 +1429,8 @@ export class DomainFoldEngine {
 
   /** Go on from `rows` (its programs must be registered by the caller). */
   start(rows: DomainRows): void {
-    // What the domain names and nothing is bound to stands in no state
-    const named = this.#at.topics
     this.#clear()
     this.#at = copyRows(rows)
-    for (const topic of named) this.#at.topics.add(topic)
     this.broughtTo = undefined
     this.followed = new Map()
   }
@@ -1758,7 +1762,7 @@ export class DomainFoldEngine {
       const may = needsMay ? {
         early: false,
         barred: [],
-        ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition, this.domain) ?? null } : {}),
+        ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition) ?? null } : {}),
         ...(isZkShownProof(shown.proof) && row.authority.verifyZk !== undefined ? { verifyZk: (v: string, st: Uint8Array, sk: Uint8Array) => row.authority.verifyZk!(this.domain, v, st, sk, row.authorityPosition) } : {}),
       } : undefined
       const taken = this.#shown!.take(shown, this.#sourceFor(row, shown, held), clockOf(row), may)
@@ -1786,9 +1790,19 @@ export class DomainFoldEngine {
     return assumed ?? this.#refusedBatch(row, batch)
   }
 
+  /** Why nothing writes `topic` here at the place of `row`, or null: it is in another domain there, which began since or hadn't begun yet (docs/ONE_TREE.md). */
+  #elsewhere(row: FoldRow, topic: string): string | null {
+    const domain = row.authority.domainOf?.(topic, row.authorityPosition) ?? this.domain
+    return domain === this.domain ? null : `TOPIC_IN_DOMAIN:${topic}:${domain}`
+  }
+
   /** Why it refuses the command itself, or null. */
   #refusedBatch(row: FoldRow, batch: BatchPlan): string | null {
     const { entry } = row
+    for (const { name, how } of batch.bound.uses) {
+      const elsewhere = how === 'read' ? null : this.#elsewhere(row, name)
+      if (elsewhere !== null) return elsewhere
+    }
     if (batch.refused !== undefined) return batch.refused
     if (batch.program.approves === true && !entry.approved) return `ENTRY_NEEDS_APPROVAL:${batch.topic}`
     const { by: authorHex } = entry
@@ -1797,11 +1811,11 @@ export class DomainFoldEngine {
       const named = new Set([authorHex, ...entry.signers.map(bytesToHex)])
       if (batch.bound.signers.some(id => !named.has(bytesToHex(id)))) return `ENTRY_NEEDS_KEY:${batch.topic}`
     }
-    const since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic) ?? '')
+    const since = this.#boundSince.get(this.#at.programs.has(batch.topic) ? batch.topic : templateOf(batch.topic, this.domain) ?? '')
     if (since !== undefined && placeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${batch.topic}`
     // Who may do what is the program's to say, so nobody can freeze through the page what somebody has in it
     const budget = row.authority.fuelBudget(authorHex, batch.topic, row.authorityPosition)
-    return batch.bound.fuel > Math.min(budget.mode === 'unmetered' ? Infinity : budget.max, this.#costSchedule.perPartMaxFuel) ? 'FACT_FUEL_EXCEEDED' : null
+    return batch.bound.fuel > partFuel(budget, this.#costSchedule) ? 'FACT_FUEL_EXCEEDED' : null
   }
 
   /** Load what `job` is judged by, and look at it again. */
@@ -2092,7 +2106,7 @@ export class DomainFoldEngine {
     }
     for (const { topic, command } of entry.commands) {
       if (this.#batches.has(this.programAt(topic) ?? '')) continue
-      const made = !this.hasTopic(topic), name = made ? templateOf(topic) : topic, hash = name === undefined ? undefined : this.#at.programs.get(name)
+      const made = !this.hasTopic(topic), name = made ? templateOf(topic, this.domain) : topic, hash = name === undefined ? undefined : this.#at.programs.get(name)
       // No topic, and none that this command could make: it is refused, or an earlier fact makes it
       if (made && hash === undefined) { own.push({ topic, command: '' }); continue }
       const program = this.#programs.get(hash ?? '')
@@ -2118,7 +2132,7 @@ export class DomainFoldEngine {
       note(headKey(e.topic))
       note(programKey(e.topic))
       // One that a command could still make has no last write
-      const known = this.hasTopic(e.topic) ? e.topic : templateOf(e.topic)
+      const known = this.hasTopic(e.topic) ? e.topic : templateOf(e.topic, this.domain)
       if (known !== undefined && known !== e.topic) note(programKey(known))
       if (known === undefined || !(this.hasTopic(known) || this.#at.programs.has(known)) || (this.#at.writes.get(e.topic) ?? null) !== e.entry) return `ASSUMPTION_FAILED:${e.topic}`
     }
@@ -2135,7 +2149,7 @@ export class DomainFoldEngine {
   #refusedClock(written: LogEntry, note: (key: string) => void): string | null {
     if (written.clock === null) return null
     for (const { topic } of written.commands) {
-      const name = this.#at.programs.has(topic) ? topic : templateOf(topic) ?? topic, hash = this.#at.programs.get(name)
+      const name = this.#at.programs.has(topic) ? topic : templateOf(topic, this.domain) ?? topic, hash = this.#at.programs.get(name)
       note(programKey(name))
       // It is refused for that, or this device lacks the program and can't decide
       if (hash === undefined || !(this.#programs.has(hash) || this.#batches.has(hash))) continue
@@ -2294,7 +2308,7 @@ export class DomainFoldEngine {
             const may = needsMay ? {
               early: false,
               barred: [],
-              ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition, this.domain) ?? null } : {}),
+              ...(isSelfSource(shown.of) ? { selfSigners: row.authority.selfSigners?.(row.authorityPosition) ?? null } : {}),
               ...(isZkShownProof(shown.proof) && row.authority.verifyZk !== undefined ? { verifyZk: (v: string, st: Uint8Array, sk: Uint8Array) => row.authority.verifyZk!(this.domain, v, st, sk, row.authorityPosition) } : {}),
             } : undefined
             const taken = this.#shown.take(shown, this.#sourceFor(row, shown, held), clockOf(row), may)
@@ -2318,16 +2332,20 @@ export class DomainFoldEngine {
         const there = (topic: string): boolean => this.hasTopic(topic) || stagedDynamicTopics.has(topic)
         /** Why `command` can't write `topic`, or null. Its first use makes a topic of a template, empty, which stays only if the fact is accepted. */
         const openTopic = (topic: string, command: string): string | null => {
-          if (there(topic)) return null
-          const template = templateOf(topic), hash = template === undefined ? undefined : this.#at.programs.get(template)
+          const here = there(topic), template = here || this.#boundSince.has(topic) ? undefined : templateOf(topic, this.domain), since = stagedBindings.has(topic) ? undefined : this.#boundSince.get(template ?? topic)
+          // Whether this device knows of a later binding or of none, it says the same
+          if (since !== undefined && placeOf(row) < since) return `TOPIC_UNBOUND_AT_TIME:${topic}`
+          if (here) return null
           if (template !== undefined) note(programKey(template))
-          if (hash === undefined) return `UNKNOWN_TOPIC_IN_DOMAIN:${topic}`
+          const hash = template === undefined ? undefined : this.#at.programs.get(template)
+          if (hash === undefined && since === undefined && row.authority.unread !== true) return `TOPIC_UNBOUND_AT_TIME:${topic}`
+          // The log bound it, or may have, and this device has no program for it
+          if (hash === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@unbound` })
           const program = this.#programs.get(hash)
-          if (this.#batches.has(hash)) return `UNKNOWN_TOPIC_IN_DOMAIN:${topic}`
+          if (this.#batches.has(hash)) return `TOPIC_UNBOUND_AT_TIME:${topic}`
           // The log bound it: a device that does not have the program cannot decide
           if (program === undefined) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${template!}@${hash}` })
-          if (program.instanceCommands?.includes(command) !== true || row.authority.reservedTopic?.(topic, row.authorityPosition) === true ||
-            placeOf(row) < (this.#boundSince.get(template!) ?? 0)) return `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${topic}`
+          if (program.instanceCommands?.includes(command) !== true || row.authority.reservedTopic?.(topic, row.authorityPosition) === true) return `UNAUTHORIZED_DYNAMIC_TOPIC_BIND:${topic}`
           stagedDynamicTopics.add(topic)
           stagedBindings.set(topic, hash)
           stagedState.set(topic, {})
@@ -2374,7 +2392,7 @@ export class DomainFoldEngine {
             factFailed = true
             continue
           }
-          const closed = command === APPLY ? `APPLY_ONLY_BY_FOLD:${topic}` : command === SET_REDUCER ? null : openTopic(topic, command)
+          const closed = command === APPLY ? `APPLY_ONLY_BY_FOLD:${topic}` : this.#elsewhere(row, topic) ?? (command === SET_REDUCER ? null : openTopic(topic, command))
           if (closed !== null) {
             stagedOutcomes.push({ factId, index, topic, status: 'rejected', reason: closed, usage: ZERO_USAGE, totalFuel: 0 })
             factFailed = true
@@ -2416,13 +2434,10 @@ export class DomainFoldEngine {
 
           // Resolve fuel budget from Datalog authority (§6.5)
           const resolvedBudget = row.authority.fuelBudget(authorHex, topic, row.authorityPosition)
-          let rawBudget =
-            resolvedBudget.mode === 'unmetered'
-              ? this.#costSchedule.perPartMaxFuel
-              : Math.min(resolvedBudget.max, this.#costSchedule.perPartMaxFuel)
+          let rawBudget = partFuel(resolvedBudget, this.#costSchedule)
           if (fuel !== undefined) rawBudget = Math.min(rawBudget, fuel)
 
-          if (fuelUsed + rawBudget > this.#costSchedule.perFactMaxFuel) {
+          if (fuelUsed + rawBudget > factFuel(resolvedBudget, this.#costSchedule)) {
             stagedOutcomes.push({
               factId,
               index,
@@ -2464,7 +2479,7 @@ export class DomainFoldEngine {
             authorityGrants: () => {
               const table = row.authority.grants?.(row.authorityPosition)
               // A key whose write joins an open page holds its role's words from this write on
-              return joins === undefined || joins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: joins.words }
+              return joins === undefined || joins.words.length === 0 ? table : withEntry(table, authorHex, joins.words)
             },
             // Each of these is of the moment it is asked for, whatever commits while the program runs
             foldHeads: () => {
@@ -2514,8 +2529,6 @@ export class DomainFoldEngine {
             // The log binds the topic only after the command's place: every replica answers
             // the same (the live fold holding the binding, the settled fold not yet), so the
             // command is refused and the fold goes on
-            const since = stagedBindings.has(topic) ? undefined : this.#boundSince.get(topic)
-            if (since !== undefined && placeOf(row) < since) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${topic}`)
             const prog = progHash ? await this.#programOf(progHash, getOwn(topic)) : undefined
             // The log bound the topic to this program: a device that does not have it cannot decide
             if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${topic}@${progHash ?? 'unbound'}` })
@@ -2658,7 +2671,7 @@ export class DomainFoldEngine {
             for (const [target, commands] of applies) {
               note(programKey(target))
               note(target)
-              const closedTarget = openTopic(target, APPLY)
+              const closedTarget = this.#elsewhere(row, target) ?? openTopic(target, APPLY)
               if (closedTarget !== null) throw new ProgramRejectedError(closedTarget)
               const targetStanding = row.authority.guest?.(writing, target, row.authorityPosition, timeOf(row))
               const targetJoins = targetStanding?.joins
@@ -2674,7 +2687,7 @@ export class DomainFoldEngine {
               if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
               if (targetProg.approves === true && !row.entry.approved) throw new ProgramRejectedError(`ENTRY_NEEDS_APPROVAL:${target}`)
               // A topic says whose writes it takes: the author's rights alone would let any program they run write anywhere
-              const taken = targetProg.takesFrom, sender = templateOf(topic)
+              const taken = targetProg.takesFrom, sender = templateOf(topic, this.domain)
               // The program of a family is known. One that somebody introduced writes elsewhere only for its owner, or where it is named itself
               const ownSender = getOwn(topic), ofFamily = ownSender === undefined || row.authority.introduces?.(authorHex, account ?? null, topic, this.domain, row.authorityPosition).owner === ownSender.owner
               if (taken?.includes(topic) !== true && (!ofFamily || sender === undefined || taken?.includes(sender) !== true)) throw new ProgramRejectedError(`APPLY_NOT_TAKEN:${target}`, `from ${topic}`)
@@ -2704,7 +2717,7 @@ export class DomainFoldEngine {
                 declaredCapabilities: () => row.authority.declaredCapabilities?.(row.authorityPosition),
                 authorityGrants: () => {
                   const table = row.authority.grants?.(row.authorityPosition)
-                  return targetJoins === undefined || targetJoins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: targetJoins.words }
+                  return targetJoins === undefined || targetJoins.words.length === 0 ? table : withEntry(table, authorHex, targetJoins.words)
                 },
                 foldHeads: () => ctx.foldHeads(),
                 topicPrograms: () => ctx.topicPrograms(),
@@ -2772,10 +2785,10 @@ export class DomainFoldEngine {
         if (batch !== null) {
           const { topic, index, bound: { fuel, uses } } = batch
           note(programKey(topic))
-          for (const { name } of uses) note(programKey(templateOf(name) ?? name))
+          for (const { name } of uses) note(programKey(templateOf(name, this.domain) ?? name))
           if (factFailed) skipped(index, topic)
           else {
-            const refused = taken !== null ? `UNAUTHORIZED_IMPORT:${topic}` : this.#refusedBatch(row, batch) ?? (fuelUsed + fuel > this.#costSchedule.perFactMaxFuel ? 'FACT_FUEL_EXCEEDED' : null)
+            const refused = taken !== null ? `UNAUTHORIZED_IMPORT:${topic}` : this.#refusedBatch(row, batch) ?? (fuelUsed + fuel > factFuel(row.authority.fuelBudget(authorHex, topic, row.authorityPosition), this.#costSchedule) ? 'FACT_FUEL_EXCEEDED' : null)
             let done: BatchCommandDone | undefined
             if (refused === null) {
               const trees = new Map<string, TopicTree>(), states = new Map<string, TreeState | null>()
@@ -2864,7 +2877,6 @@ export class DomainFoldEngine {
     const copy = new DomainFoldEngine({
       domain: this.domain,
       label: this.label,
-      topics: [],
       logId: this.logId,
       ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,

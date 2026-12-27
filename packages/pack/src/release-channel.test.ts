@@ -182,9 +182,9 @@ describe('Chronolog-as-Git release channels', () => {
           const { action, ...args } = forged[topic]
           const write = { topic, command: action, input: forged[topic] }, hand = { topic, command: 'applyFrom', input: { action: 'applyFrom', topic: 'releases', commands: [{ command: action, arguments: args }] } }
           for (const [updates, reason] of [[[write], code], [[again, write], code], [[hand], `APPLY_ONLY_BY_FOLD:${topic}`], [[again, hand], `APPLY_ONLY_BY_FOLD:${topic}`]] as const) {
-            const { provisionalOutcome } = await s.session.authorCommand({ domain: 'release', ...updates[0], more: updates.slice(1), request: { id: 'decides' } })
+            const { provisionalOutcome } = await s.session.authorCommand({ ...updates[0], more: updates.slice(1), request: { id: 'decides' } })
             expect(provisionalOutcome).toMatchObject({ status: 'rejected' })
-            expect(s.session.getEngine('release').getOutcome(provisionalOutcome!.factId, updates.length - 1)).toMatchObject({ reason })
+            expect(s.session.getEngine().getOutcome(provisionalOutcome!.factId, updates.length - 1)).toMatchObject({ reason })
           }
         }
       }
@@ -208,14 +208,12 @@ describe('Chronolog-as-Git release channels', () => {
       const dstGenesis = await createLog(host, {
         creator: dstOwner,
         finality,
-        domains: [{ domain: 'app', isDefaultDomain: true, topics: ['planner'] }],
       })
       const dstApp = await LogApplicationSession.open({ genesis: dstGenesis, identity: dstOwner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       try {
         const { seedStandardModules } = await import('@chronolog/peer-session/kernel')
         const imports = await seedStandardModules(dstApp.cas)
         await dstApp.session.bindTopic({
-          domain: 'app',
           topic: 'planner',
           module: imports['chronolog/upgrade-planner']!,
           exportName: 'upgradePlanner',

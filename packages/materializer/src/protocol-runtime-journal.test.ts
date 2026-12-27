@@ -194,7 +194,7 @@ describe('what a key signs, place by place', () => {
 
   it('refuses a place, a name or a signature that is none, and stays usable', async () => {
     const { journal } = await openJournal()
-    for (const place of [batch(-1), batch(1.5), batch(1, ''), batch(1, 'x'.repeat(257)), batch(1, 'main', { number: 1, hash: 'x' })]) await expect(journal.sign(place, never)).rejects.toThrow('CONSENSUS_PLACE_INVALID')
+    for (const place of [batch(-1), batch(1.5), batch(1, ''), batch(1, 'x'.repeat(263)), batch(1, 'main', { number: 1, hash: 'x' })]) await expect(journal.sign(place, never)).rejects.toThrow('CONSENSUS_PLACE_INVALID')
     await expect(journal.sign(batch(1), () => ({ id: 'x', bytes: new Uint8Array() }))).rejects.toThrow('CONSENSUS_PLACE_ID')
     await expect(journal.sign(batch(1), never)).rejects.toThrow('test:signed-again')
     expect(await journal.sign(batch(1), () => signed(71))).toEqual(signed(71))

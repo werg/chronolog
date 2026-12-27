@@ -64,7 +64,7 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
       creator: owner,
       finality: notaryPolicy(host.info().voterId, { quietMs: 200, intervalMs: 0 }),
       trustedIssuers: [service.publicKeyHex],
-      domains: [{ domain: 'app', privacy: { content: { group: TEAM } }, isDefaultDomain: true, topics: ['invoices', 'other', 'still', 'counts'] }],
+      settings: { '/': { readers: { group: TEAM } } },
       initialGroups: [groupEpoch(TEAM, key)],
     })
     const bank = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -76,7 +76,6 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
     const postsMod = 'cas:sha256-' + await bank.cas.put(utf8(POSTS_PROGRAM), [], 'public')
 
     expect(await bank.session.bindTopic({
-      domain: 'app',
       topic: 'invoices',
       module: sqlMod,
       initialState: {},
@@ -87,7 +86,6 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
       },
     })).toMatchObject({ ok: true })
     expect(await bank.session.bindTopic({
-      domain: 'app',
       topic: 'other',
       module: postsMod,
       initialState: {},
@@ -99,14 +97,12 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
       },
     })).toMatchObject({ ok: true })
     expect(await bank.session.bindTopic({
-      domain: 'app',
       topic: 'still',
       module: postsMod,
       initialState: { posts: [{ title: 'unchanged', atMs: 1 }] },
       config: { exports: { recent: { from: 'posts', order: 'atMs', last: 2, fields: ['title'] } } },
     })).toMatchObject({ ok: true })
     expect(await bank.session.bindTopic({
-      domain: 'app',
       topic: 'counts',
       module: 'cas:sha256-' + await bank.cas.put(utf8(COUNTS_PROGRAM), [], 'public'),
       initialState: {},
@@ -122,10 +118,10 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
     rec64.fill(0x5a)
     await bank.write('other', 'add', { kind: 'record', hex: bytesToHex(rec64) })
 
-    await expect.poll(async () => { await bank.sync(); return bank.session.finality('app').finalCount }, { timeout: 30_000, interval: 100 }).toBe(5)
+    await expect.poll(async () => { await bank.sync(); return bank.session.finality().finalCount }, { timeout: 30_000, interval: 100 }).toBe(5)
 
     // Prove an exported SQLite row, an ordered list element, and a 64-byte record leaf
-    const shown = await bank.show('app', [
+    const shown = await bank.show('/', [
       { path: ['export', 'invoices', 'byId', 'inv-1', 'amount'], taker: null },
       { path: ['export', 'other', 'recent', 0, 'title'], taker: null },
       { path: ['export', 'other', 'recent', 1, 'title'], taker: null },
@@ -134,7 +130,7 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
     expect(shown).not.toBeNull()
 
     // Verify unexported secret_note does not exist in export/invoices/byId/inv-1
-    const secretShown = await bank.show('app', [
+    const secretShown = await bank.show('/', [
       { path: ['export', 'invoices', 'byId', 'inv-1', 'secret_note'], taker: null },
     ], { neighbours: true })
     expect(secretShown).not.toBeNull()
@@ -144,13 +140,12 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
       creator: owner,
       finality: notaryPolicy(host.info().voterId, { quietMs: 200, intervalMs: 0 }),
       trustedIssuers: [service.publicKeyHex],
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['orders'] }],
     })
     const shop = await LogApplicationSession.open({ genesis: shopGen, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     open.push(shop)
     await shop.sync()
     const consumerMod = 'cas:sha256-' + await shop.cas.put(utf8(CONSUMER_PROGRAM), [], 'public')
-    expect(await shop.session.bindTopic({ domain: 'app', topic: 'orders', module: consumerMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await shop.session.bindTopic({ topic: 'orders', module: consumerMod, initialState: {} })).toMatchObject({ ok: true })
     await shop.sync()
 
     const op = await shop.submit({ updates: [{ topic: 'orders', command: 'record', input: { key: 'a' } }], shown: shown! })
@@ -171,13 +166,13 @@ describe('Phase 2: state-tree exports (from/by/order/query, fields, record64, ca
 
     // A write to `other` leaves the state of `still` as it was, so its export comes from the cache. That of
     // `counts` is a query over `other`: it is asked again though its own topic has not changed.
-    expect(await bank.show('app', [{ path: ['export', 'counts', 'of', 'posts', 'n'], taker: null }])).not.toBeNull()
-    expect(await bank.session.readExport('app', 'counts', 'of')).toMatchObject({ posts: { n: 3 } })
+    expect(await bank.show('/', [{ path: ['export', 'counts', 'of', 'posts', 'n'], taker: null }])).not.toBeNull()
+    expect(await bank.session.readExport('counts', 'of')).toMatchObject({ posts: { n: 3 } })
     const before = bank.session.exportCacheStats()
     await bank.write('other', 'add', { title: 'fourth', atMs: 40, secret: 'w' })
-    await expect.poll(async () => { await bank.sync(); return bank.session.finality('app').finalCount }, { timeout: 30_000, interval: 100 }).toBe(6)
-    expect(await bank.show('app', [{ path: ['export', 'still', 'recent', 0, 'title'], taker: null }])).not.toBeNull()
+    await expect.poll(async () => { await bank.sync(); return bank.session.finality().finalCount }, { timeout: 30_000, interval: 100 }).toBe(6)
+    expect(await bank.show('/', [{ path: ['export', 'still', 'recent', 0, 'title'], taker: null }])).not.toBeNull()
     expect(bank.session.exportCacheStats().hits).toBeGreaterThan(before.hits)
-    expect(await bank.session.readExport('app', 'counts', 'of')).toMatchObject({ posts: { n: 4 } })
+    expect(await bank.session.readExport('counts', 'of')).toMatchObject({ posts: { n: 4 } })
   }, 60_000)
 })

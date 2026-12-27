@@ -122,8 +122,8 @@ export function readSessionEffects(session: LogSession, options: SessionEffectsO
   type Read = { readonly kind: 'final'; readonly value: unknown; readonly config: EffectProgramConfig; readonly settlement: EffectSettlement } |
     { readonly kind: 'pending' | 'unsupported'; readonly reason: string }
   const readFinal = async (input: JsonValue): Promise<Read> => {
-    const domain = session.domainOfTopic(topic)
-    if (domain === undefined) return { kind: 'unsupported', reason: 'effect-topic-unknown' }
+    const domain = session.domainOf(topic)
+    if (!session.hasTopic(topic)) return { kind: 'unsupported', reason: 'effect-topic-unknown' }
     // The final prefix of a domain with signers is stable (no fact enters at or before its cut); one with none is never final
     if (!canBeFinal(session.finality(domain))) {
       return { kind: 'unsupported', reason: 'effect-domain-never-final' }
@@ -138,10 +138,10 @@ export function readSessionEffects(session: LogSession, options: SessionEffectsO
       if (error instanceof EffectReleaseError) return { kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' }
       throw error
     }
-    if (session.domainOfTopic(config.source.topic) !== domain) return { kind: 'unsupported', reason: 'effect-partition-mismatch' }
+    if (session.domainOf(config.source.topic) !== domain) return { kind: 'unsupported', reason: 'effect-partition-mismatch' }
     // Whoever releases an effect waits for the last decision about one: not for what else is written in the domain
-    session.askTopicClosing(domain, topic)
-    const read = await session.queryFinal(domain, topic, input)
+    session.askTopicClosing(topic)
+    const read = await session.queryFinal(topic, input)
     if (read.kind !== 'final') return { kind: 'pending', reason: `final-${read.reason}` }
     if (read.binding.programHash !== bound.programHash) return { kind: 'pending', reason: 'effect-program-not-final' }
     return { kind: 'final', value: read.value, config,

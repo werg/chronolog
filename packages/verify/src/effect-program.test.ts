@@ -32,12 +32,12 @@ describe('ordinary pinned effect decisions', () => {
   it('uses the pinned source query, reviewed digest and immutable release row', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payments'] }] })
+    const genesis = await createLog(host, { creator: owner })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     try {
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(utf8(PAYMENTS), [], 'public')}`
-      expect((await app.session.bindTopic({ domain: 'app', topic: 'payments', module, initialState: { intentions: {} } })).ok).toBe(true)
+      expect((await app.session.bindTopic({ topic: 'payments', module, initialState: { intentions: {} } })).ok).toBe(true)
       await bindLogEffects(app, CONFIG)
       await app.sync()
       const pay = await app.write('payments', 'pay', { amount: 5, to: 'bob' })
@@ -72,7 +72,7 @@ describe('ordinary pinned effect decisions', () => {
       expect(await read()).toEqual(retained)
 
       // The effects topic's binding is sealed: it cannot be rebound to another program
-      const rebound = await app.session.bindTopic({ domain: 'app', topic: 'effects', module, initialState: {} })
+      const rebound = await app.session.bindTopic({ topic: 'effects', module, initialState: {} })
       expect(rebound.ok).toBe(false)
       expect(await read()).toEqual(retained)
     } finally { await app.close() }

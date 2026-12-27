@@ -14,7 +14,7 @@ import { LogApplicationSession } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
-import { domainOptionsOf } from './domain-records.js'
+import { settingsOptionsOf } from './domain-records.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -61,7 +61,6 @@ async function setupCounter(context: TestContext, options: { readonly finality?:
   const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().voterId, { quietMs: 300_000 }) : quickFinality(host)
   const genesis = await createLog(host, { finality,
     creator: owner, creatorAccountId: 'owner',
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   const store = new MemoryBytesStore()
   const app = await LogApplicationSession.open({
@@ -80,7 +79,7 @@ async function setupCounter(context: TestContext, options: { readonly finality?:
     files: { 'index.mjs': COUNTER_MODULE },
     exports: { '.': 'index.mjs' },
   }, 'public')
-  expect((await app.session.bindTopic({ domain: 'app', topic: 'counter', module: pkg.ref, imports: {} })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'counter', module: pkg.ref, imports: {} })).ok).toBe(true)
   await app.sync()
   return { host, owner, genesis, app }
 }
@@ -124,8 +123,7 @@ describe('LogBranch with an AbortSignal', () => {
     clearPureWasiProcV3Memo()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner' })
     let started = 0
     const code = runLaneWorkerCode()
     const lane = createWasiRunLane(() => nodeReducerEndpoint(new Worker(code, { eval: true, workerData: { lane: 'run' } })))
@@ -143,7 +141,7 @@ describe('LogBranch with an AbortSignal', () => {
     // optimized code spends 20e9 fuel in under a second, so a smaller one could end before the abort.
     const descriptors = [await descriptor(Number.MAX_SAFE_INTEGER), await descriptor(1_000_000)]
     const module = casRef(await app.cas.put(utf8(RUN_MODULE), [], 'public'))
-    expect((await app.session.bindTopic({ domain: 'os', topic: 'tool', module, config: { derive: { descriptors } } })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'tool', module, config: { derive: { descriptors } } })).ok).toBe(true)
     await app.sync()
     const ch = new MessageChannel()
     const stop = serveLogApplication(app, ch.port1, { access: 'write' })
@@ -166,7 +164,7 @@ describe('LogBranch with an AbortSignal', () => {
       await expect(running).rejects.toMatchObject({ name: 'AbortError' })
       expect(Date.now() - aborted).toBeLessThan(2_000)
     }
-    for (const branch of [await app.branch({ domain: 'os', scratchpad: true }), await client.branch({ domain: 'os', scratchpad: true })]) {
+    for (const branch of [await app.branch({ scratchpad: true }), await client.branch({ scratchpad: true })]) {
       context.onTestFinished(() => branch.close())
       // An entry before the aborted batch: a run that ends (out of fuel), on the session's thread.
       expect(await branch.submit(run('short', 1))).toMatchObject({ accepted: true })
@@ -212,15 +210,15 @@ export default {
 async function stepScratchpad(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'app', isDefaultDomain: true, topics: ['steps'] }] })
+  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner' })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   context.onTestFinished(() => app.close())
   await app.sync()
   const pkg = await putPackageDag(app.cas, { name: 'test/branch-steps', version: '1.0.0', runtime: 'esm-quickjs',
     files: { 'index.mjs': STEP_MODULE }, exports: { '.': 'index.mjs' } }, 'public')
-  expect((await app.session.bindTopic({ domain: 'app', topic: 'steps', module: pkg.ref, imports: {} })).ok).toBe(true)
+  expect((await app.session.bindTopic({ topic: 'steps', module: pkg.ref, imports: {} })).ok).toBe(true)
   await app.sync()
-  const branch = await app.branch({ domain: 'app', follow: false, scratchpad: true })
+  const branch = await app.branch({ follow: false, scratchpad: true })
   context.onTestFinished(() => branch.close())
   const at = Date.now()
   const command = (data: string, offset: number, extra: Record<string, unknown> = {}) =>
@@ -272,7 +270,6 @@ describe('LogApplicationSession.branch', () => {
 
     const rebases: { rebased: number; conflicts: number }[] = []
     const branch = await app.branch({
-      domain: 'app',
       follow: true,
       onRebase: r => rebases.push({ rebased: r.rebased, conflicts: r.conflicts.length }),
     })
@@ -321,7 +318,6 @@ describe('LogApplicationSession.branch', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner, creatorAccountId: 'owner',
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc'] }],
     })
     const app = await LogApplicationSession.open({
       genesis,
@@ -350,7 +346,6 @@ describe('LogApplicationSession.branch', () => {
       builtins: ['chronolog:derive', 'chronolog:cas'],
     }, 'public')
     expect((await app.session.bindTopic({
-      domain: 'os',
       topic: 'proc',
       module: pkg.ref,
       imports: {},
@@ -358,7 +353,7 @@ describe('LogApplicationSession.branch', () => {
     })).ok).toBe(true)
     await app.sync()
 
-    const branch = await app.branch({ domain: 'os' })
+    const branch = await app.branch()
     context.onTestFinished(() => branch.close())
     const run = await branch.write('proc', 'run', { stdin: 'from-local-branch' })
     expect(run.accepted).toBe(true)
@@ -392,7 +387,7 @@ describe('LogApplicationSession.branch', () => {
     await alice.sync()
     expect((await baseOp.finalized()).outcome).toBe('accepted')
 
-    const shared = await alice.branch({ domain: 'app', shared: true })
+    const shared = await alice.branch({ shared: true })
     context.onTestFinished(() => shared.close())
     expect(shared.shared).toBe(true)
     expect(shared.genesis).toBeDefined()
@@ -429,7 +424,7 @@ describe('LogApplicationSession.branch', () => {
     // Finality is opt-in: a shared branch inherits the parent's settlement, and with no signers
     // (or a notary's minutes-long window) a submit that waited for it would never return
     const { app } = await setupCounter(context, { finality: 'none' })
-    const shared = await app.branch({ domain: 'app', shared: true })
+    const shared = await app.branch({ shared: true })
     context.onTestFinished(() => shared.close())
     // Resolves from the fold, well inside the deadline; a submit that waits for finality is still pending
     const answered = await Promise.race([
@@ -474,10 +469,10 @@ describe('LogApplicationSession.branch', () => {
     expect(alice.factStatus(recent.id)).not.toBe('final')
     expect(await bob.query('counter', null)).toBe(0)
 
-    const shared = await alice.branch({ domain: 'app', shared: true })
+    const shared = await alice.branch({ shared: true })
     context.onTestFinished(() => shared.close())
     expect(await shared.query('counter', null)).toBe(5)
-    expect(shared.genesis!.origin!.base).toMatchObject({ domain: 'app', tailCount: 1, tailThrough: { factId: recent.id } })
+    expect(shared.genesis!.origin!.base).toMatchObject({ domain: '/', tailCount: 1, tailThrough: { factId: recent.id } })
 
     // Bob lacks the base's write: joining fetches it, then forks from the same base
     await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.id, role: 'writer' })
@@ -490,7 +485,7 @@ describe('LogApplicationSession.branch', () => {
 
   it('creates a shared branch under the account the page knows its device by, and under none when it knows none', async context => {
     const { host, owner, genesis, app } = await setupCounter(context, { finality: 'none' })
-    const owned = await app.branch({ domain: 'app', shared: true })
+    const owned = await app.branch({ shared: true })
     context.onTestFinished(() => owned.close())
     expect(owned.genesis!.creatorAccountId).toBe('owner')
     const carol = createLogIdentity(), dave = createLogIdentity()
@@ -500,7 +495,7 @@ describe('LogApplicationSession.branch', () => {
       const member = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       context.onTestFinished(() => member.close())
       await member.sync()
-      const branch = await member.branch({ domain: 'app', shared: true })
+      const branch = await member.branch({ shared: true })
       context.onTestFinished(() => branch.close())
       expect(branch.genesis!.creatorAccountId).toBe(account)
     }
@@ -509,10 +504,10 @@ describe('LogApplicationSession.branch', () => {
   it('never joins a branch from a base it cannot replay: a forged tail, another log\'s child or a child bound at another state is refused', async context => {
     const { host, owner, genesis, app } = await setupCounter(context, { finality: 'none' })
     await app.write('counter', 'add', { delta: 4, tag: 'base' })
-    const shared = await app.branch({ domain: 'app', shared: true })
+    const shared = await app.branch({ shared: true })
     context.onTestFinished(() => shared.close())
     const origin = shared.genesis!.origin!
-    const child = (o: typeof origin) => createLog(host, { creator: owner, creatorAccountId: 'owner', finality: 'none', domains: genesis.domains.map(domainOptionsOf), origin: o })
+    const child = (o: typeof origin) => createLog(host, { creator: owner, creatorAccountId: 'owner', finality: 'none', settings: settingsOptionsOf(genesis.settings), origin: o })
 
     await expect(app.joinBranch(await child({ ...origin, base: { ...origin.base!, tailDigest: 'f'.repeat(64) } }))).rejects.toThrow('BRANCH_BASE_UNAVAILABLE')
     await expect(app.joinBranch(await child({ ...origin, parentLogId: 'a'.repeat(64) }))).rejects.toThrow('BRANCH_BASE_MISSING')
@@ -525,7 +520,7 @@ describe('LogApplicationSession.branch', () => {
     const skewer = await LogApplicationSession.open({ genesis: skewed, identity: owner, host, store: new MemoryBytesStore(), cas: app.cas, syncIntervalMs: 0 })
     context.onTestFinished(() => skewer.close())
     await skewer.sync()
-    expect((await skewer.session.bindTopic({ domain: 'app', topic: 'counter', module: binding.module, imports: binding.imports, initialState: { count: 99, log: [] } })).ok).toBe(true)
+    expect((await skewer.session.bindTopic({ topic: 'counter', module: binding.module, imports: binding.imports, initialState: { count: 99, log: [] } })).ok).toBe(true)
     await skewer.sync()
     await expect(app.joinBranch(skewed)).rejects.toThrow('BRANCH_BASE_MISMATCH:counter')
     // ...or binds it nowhere
@@ -559,7 +554,7 @@ describe('LogApplicationSession.branch', () => {
     const client = await connectLogApplication(ch.port2)
     context.onTestFinished(() => client.close())
     const updates = [{ topic: 'counter', command: 'add', input: { delta: 1, tag: 't' } }], approved = { updates, approved: true }
-    const branch = await client.branch({ domain: 'app' }), preview = await branch.openPreview!()
+    const branch = await client.branch(), preview = await branch.openPreview!()
     context.onTestFinished(async () => { await preview.close(); await branch.close() })
     for (const ask of [() => client.submit(approved), () => branch.submit(approved), () => branch.simulate(approved), () => preview.submit(approved)]) {
       await expect(ask()).rejects.toMatchObject({ code: 'APPROVAL_NOT_FROM_A_CLIENT' })
@@ -567,13 +562,13 @@ describe('LogApplicationSession.branch', () => {
     expect([branch.pending.length, app.topic('counter')]).toEqual([0, null])
     // The app itself can say it, and the entry shows it
     const { id } = await app.submit(approved)
-    expect(app.session.heldEntries('app')!.find(({ said }) => said.id === id)?.said.approved).toBe(true)
+    expect(app.session.heldEntries('/')!.find(({ said }) => said.id === id)?.said.approved).toBe(true)
   })
 
   it('retains the unpublished suffix after a failed publication', async context => {
     const { app } = await setupCounter(context)
     const branch = await app.branch({
-      domain: 'app', follow: false, persist: 'partial',
+      follow: false, persist: 'partial',
     })
     context.onTestFinished(() => branch.destroy())
     await branch.write('counter', 'add', { tag: 'first' })
@@ -601,7 +596,7 @@ describe('LogApplicationSession.branch', () => {
     const expected = await app.simulate(intent)
     expect(expected.outcomes[0]?.command).toBe('update')
     for (const options of [{ scratchpad: true }, { persist: 'default-command' }]) {
-      const branch = await app.branch({ domain: 'app', ...options })
+      const branch = await app.branch({ ...options })
       const simulation = await branch.simulate(intent)
       expect(simulation.states.counter).toEqual(expected.states.counter)
       expect(simulation.outcomes).toEqual(expected.outcomes)
@@ -609,7 +604,7 @@ describe('LogApplicationSession.branch', () => {
       expect(await branch.query('counter', 'log')).toEqual(['update'])
       if (branch.persisted) {
         await branch.close()
-        const reopened = await app.branch({ domain: 'app', ...options })
+        const reopened = await app.branch({ ...options })
         await reopened.rebase()
         expect(await reopened.query('counter', 'log')).toEqual(['update'])
         await reopened.destroy()
@@ -623,7 +618,7 @@ describe('LogApplicationSession.branch', () => {
 
   it('serializes concurrent private edits, refuses stale writers and reopens the committed head', async context => {
     const { app } = await setupCounter(context)
-    const open = () => app.branch({ domain: 'app', persist: 'ordered' })
+    const open = () => app.branch({ persist: 'ordered' })
     const first = await open()
     const stale = await open()
     await Promise.all(['one', 'two'].map(tag => first.write('counter', 'add', { delta: 1, tag })))
@@ -647,7 +642,7 @@ describe('LogApplicationSession.branch', () => {
     await a1.sync()
 
     // Open a private persisted branch and write two local operations.
-    const b1 = await a1.branch({ domain: 'app', persist: 'private-os' })
+    const b1 = await a1.branch({ persist: 'private-os' })
     expect(b1.persisted).toBe(true)
     expect(b1.persistId).toBe('private-os')
     expect(b1.shared).toBe(false)
@@ -655,7 +650,7 @@ describe('LogApplicationSession.branch', () => {
     expect((await b1.write('counter', 'add', { delta: 5, tag: 'p2' })).accepted).toBe(true)
     expect(await b1.query('counter', null)).toBe(12)
     expect(await a1.listPersistedBranches()).toEqual([
-      expect.objectContaining({ id: 'private-os', domain: 'app', entryCount: 2 }),
+      expect.objectContaining({ id: 'private-os', domain: '/', entryCount: 2 }),
     ])
 
     // Syncing parent NEVER publishes or leaks private persisted writes to host or other peers!
@@ -670,7 +665,7 @@ describe('LogApplicationSession.branch', () => {
     const a2 = await LogApplicationSession.open({ genesis, identity: owner, host, store, cas: new ContentAddressedStore({ store }), syncIntervalMs: 0 })
     context.onTestFinished(() => a2.close())
     await a2.sync()
-    const b2 = await a2.branch({ domain: 'app', persist: 'private-os' })
+    const b2 = await a2.branch({ persist: 'private-os' })
     context.onTestFinished(() => b2.close())
     expect(await b2.query('counter', null)).toBe(12)
     expect(await b2.query('counter', 'log')).toEqual(['p1', 'p2'])
@@ -682,7 +677,7 @@ describe('LogApplicationSession.branch', () => {
     expect(b2.pending).toHaveLength(1)
     await b2.close()
 
-    const b3 = await a2.branch({ domain: 'app', persist: 'private-os' })
+    const b3 = await a2.branch({ persist: 'private-os' })
     context.onTestFinished(() => b3.close())
     expect(await b3.query('counter', null)).toBe(7)
     expect(b3.pending).toHaveLength(1)
@@ -720,7 +715,7 @@ describe('LogApplicationSession.branch', () => {
     const client = await connectLogApplication(ch.port2)
     context.onTestFinished(() => client.close())
 
-    const branch = await client.branch({ domain: 'app', persist: 'tab-private' })
+    const branch = await client.branch({ persist: 'tab-private' })
     expect(branch.persisted).toBe(true)
     expect(branch.persistId).toBe('tab-private')
     let changes = 0
@@ -729,7 +724,7 @@ describe('LogApplicationSession.branch', () => {
     expect((await branch.write('counter', 'add', { delta: 4, tag: 'b' })).accepted).toBe(true)
     expect(await branch.query('counter', null)).toBe(7)
     expect(await client.listPersistedBranches()).toEqual([
-      expect.objectContaining({ id: 'tab-private', domain: 'app', entryCount: 2 }),
+      expect.objectContaining({ id: 'tab-private', domain: '/', entryCount: 2 }),
     ])
 
     const preview = await branch.openPreview!()
@@ -741,7 +736,7 @@ describe('LogApplicationSession.branch', () => {
     expect(await branch.query('counter', null)).toBe(7)
     expect(branch.pending).toHaveLength(2)
 
-    const stale = await client.branch({ domain: 'app', persist: 'tab-private' })
+    const stale = await client.branch({ persist: 'tab-private' })
     await branch.rollback(1)
     await expect(stale.destroy()).rejects.toMatchObject({ code: 'BRANCH_PERSIST_CONFLICT' })
     expect(await branch.query('counter', null)).toBe(3)
@@ -776,7 +771,6 @@ describe('LogApplicationSession.branch', () => {
       exports: { '.': 'index.mjs' },
     }, 'public')
     const bound = await ownerApp.session.bindTopic({
-      domain: 'app',
       topic: 'jobs/*',
       module: mod.ref,
       config: { instanceCommands: ['spawn'] },
@@ -792,28 +786,29 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => guestApp.close())
     await guestApp.sync()
 
-    const branch = await guestApp.branch({ domain: 'app', persist: 'guest-inst' })
+    const branch = await guestApp.branch({ persist: 'guest-inst' })
     context.onTestFinished(() => branch.close())
     const ok = await branch.submit({ updates: [{ topic: 'jobs/job-1', command: 'spawn', input: { id: 'job-1' } }] })
     expect(ok.accepted, JSON.stringify(ok.outcomes)).toBe(true)
     expect(await branch.query('jobs/job-1', null)).toEqual({ items: ['job-1'] })
 
     // Unbound prefix is rejected and disallowed commands on the template prefix are still refused.
-    await expect(branch.submit({ updates: [{ topic: 'unbound/job-1', command: 'spawn', input: { id: 'bad' } }] })).rejects.toThrow(/CROSS_DOMAIN_WRITE/u)
+    const unbound = await branch.submit({ updates: [{ topic: 'unbound/job-1', command: 'spawn', input: { id: 'bad' } }] })
+    expect([unbound.accepted, unbound.outcomes[0]?.reason]).toEqual([false, 'TOPIC_UNBOUND_AT_TIME:unbound/job-1'])
     const badCmd = await branch.submit({ updates: [{ topic: 'jobs/job-2', command: 'forbidden', input: { id: 'job-2' } }] })
     expect(badCmd.accepted).toBe(false)
     expect(badCmd.outcomes[0]?.reason).toBe('UNAUTHORIZED_DYNAMIC_TOPIC_BIND:jobs/job-2')
 
     // Survives reopening the persisted private branch.
     await branch.close()
-    const reopened = await guestApp.branch({ domain: 'app', persist: 'guest-inst' })
+    const reopened = await guestApp.branch({ persist: 'guest-inst' })
     context.onTestFinished(() => reopened.close())
     expect(await reopened.query('jobs/job-1', null)).toEqual({ items: ['job-1'] })
   }, 30_000)
 
   it('local branch simulate returns authorTimeMs and immediately following submit reuses the previewed fold without re-executing', async context => {
     const { app } = await setupCounter(context)
-    const branch = await app.branch({ domain: 'app', persist: 'sim-reuse' })
+    const branch = await app.branch({ persist: 'sim-reuse' })
     context.onTestFinished(() => branch.close())
 
     // 1. Simulate without explicit authorTimeMs -> stamps and returns authorTimeMs.
@@ -871,7 +866,6 @@ describe('a branch write declares content as a log write does', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
       creator: owner, creatorAccountId: 'owner',
-      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['reader'] }],
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
@@ -884,12 +878,12 @@ describe('a branch write declares content as a log write does', () => {
       exports: { '.': 'index.mjs' },
       builtins: ['chronolog:cas'],
     }, 'public')
-    expect((await app.session.bindTopic({ domain: 'app', topic: 'reader', module: pkg.ref, imports: {} })).ok).toBe(true)
+    expect((await app.session.bindTopic({ topic: 'reader', module: pkg.ref, imports: {} })).ok).toBe(true)
     await app.sync()
     const { hash } = await putBlobDag(app.cas, utf8('staged-bytes'), 'public')
     const updates = [{ topic: 'reader', command: 'read', input: { hash } }]
 
-    const branch = await app.branch({ domain: 'app' })
+    const branch = await app.branch()
     context.onTestFinished(() => branch.close())
 
     // Undeclared: refused on the branch, exactly as the log refuses it

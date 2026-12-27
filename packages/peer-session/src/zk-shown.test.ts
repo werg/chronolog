@@ -45,10 +45,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
       creator: owner,
       finality: pol,
       trustedIssuers: [service.publicKeyHex],
-      domains: [
-        { domain: 'roster', finality: pol, topics: ['seats_export'] },
-        { domain: 'ballots', finality: pol, isDefaultDomain: true, topics: ['ballots'] },
-      ],
+      settings: { '/': { order: pol }, seats_export: { order: pol } },
     })
 
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -59,13 +56,12 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     const rosterMod = 'cas:sha256-' + await app.cas.put(utf8(`export default { reduce(s, tx) { return { ok: true, state: { items: [...(s.items || []), tx.payload.rec] } } }, query(s) { return s } }`), [], 'public')
     const ballotMod = 'cas:sha256-' + await app.cas.put(utf8(BALLOT_PROGRAM), [], 'public')
     expect(await app.session.bindTopic({
-      domain: 'roster',
       topic: 'seats_export',
       module: rosterMod,
       initialState: {},
       config: { exports: { seats: { from: 'items', layout: 'record64' } } },
     })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'ballots', topic: 'ballots', module: ballotMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'ballots', module: ballotMod, initialState: {} })).toMatchObject({ ok: true })
     await app.sync()
 
     // Build two real 64-byte seat records (seat 0 = Alice, seat 1 = Bob) and commit them via record64 export!
@@ -122,12 +118,12 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
 
     await app.write('seats_export', 'add', { rec: bytesToHex(aliceRec64) })
     await app.write('seats_export', 'add', { rec: bytesToHex(bobRec64) })
-    await expect.poll(async () => { await app.sync(); return app.session.finality('roster').finalCount }, { timeout: 30_000, interval: 100 }).toBe(2)
+    await expect.poll(async () => { await app.sync(); return app.session.finality('seats_export').finalCount }, { timeout: 30_000, interval: 100 }).toBe(2)
 
     // Extract anchor witness for `['export', 'seats_export', 'seats']` + seat 0 witness from the signed `roster` domain!
     const anchorPath = ['export', 'seats_export', 'seats'] as const
-    const openShown = (await app.show('roster', [{ path: [...anchorPath], taker: null }], { self: true }))!
-    const seat0Shown = (await app.show('roster', [{ path: [...anchorPath, 0], taker: null }], { self: true }))!
+    const openShown = (await app.show('seats_export', [{ path: [...anchorPath], taker: null }], { self: true }))!
+    const seat0Shown = (await app.show('seats_export', [{ path: [...anchorPath, 0], taker: null }], { self: true }))!
     expect(openShown).not.toBeNull()
     expect(seat0Shown).not.toBeNull()
 
@@ -185,7 +181,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
         null,
       ]
       const part: ShownRows = {
-        of: ['self', 'roster'],
+        of: ['self', 'seats_export'],
         root: overrides.root ?? openShown.rows[0]!.root,
         word: openShown.rows[0]!.word,
         rows: [{ path: [...anchorPath], taker: ['topic', 'ballots'] }],
@@ -250,10 +246,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
       creator: owner,
       finality: pol,
       trustedIssuers: [service.publicKeyHex],
-      domains: [
-        { domain: 'vault', finality: pol, privacy: { content: { group: 'default' } }, topics: ['issuer', 'balances'] },
-        { domain: 'market', finality: pol, isDefaultDomain: true, topics: ['claims', 'tier'] },
-      ],
+      settings: { vault: { readers: { group: 'default' } } },
       initialGroups: [groupEpoch('default', vaultKey)],
     })
 
@@ -276,7 +269,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
             ok: true,
             state: { count: (state.count || 0) + 1 },
             outbox: [{
-              to: { domain: 'market', topic: 'claims' },
+              to: { domain: '/', topic: 'claims' },
               slot: tx.payload.slot,
               payload: tx.payload.body,
               amount: tx.payload.amount,
@@ -342,34 +335,32 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
       query(s) { return s },
     }`), [], 'public')
 
-    expect(await app.session.bindTopic({ domain: 'vault', topic: 'issuer', module: issuerMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'vault/issuer', module: issuerMod, initialState: {} })).toMatchObject({ ok: true })
     expect(await app.session.bindTopic({
-      domain: 'vault',
-      topic: 'balances',
+      topic: 'vault/balances',
       module: balancesMod,
       initialState: {},
       config: { exports: { byAccount: { from: 'byAccount', layout: 'balance16' } } },
     })).toMatchObject({ ok: true })
     expect(await app.session.bindTopic({
-      domain: 'market',
       topic: 'claims',
       module: claimsMod,
       initialState: {},
-      config: { takesOutboxFrom: ['self:vault/issuer'] },
+      config: { takesOutboxFrom: ['self:vault/vault/issuer'] },
     })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'market', topic: 'tier', module: tierMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'tier', module: tierMod, initialState: {} })).toMatchObject({ ok: true })
     await app.sync()
 
     // 1. Private domain `vault` emits TWO outbox rows (`rowA` with no expiry, `rowB` with future `ends`)
     //    and commits two 16-byte fixed-width balances via `layout: 'balance16'` export.
     const futureEnds = Date.now() + 3_600_000
-    await app.write('issuer', 'emit', { slot: 'v1', body: { voucher: 'A' }, amount: 500, kind: 7, receiver: 55, ends: null })
-    await app.write('issuer', 'emit', { slot: 'v2', body: { voucher: 'B' }, amount: 900, kind: 7, receiver: 55, ends: futureEnds })
-    await app.write('balances', 'set', { account: 'alice', amount: 250_000 })
-    await app.write('balances', 'set', { account: 'bob', amount: 5_000 })
+    await app.write('vault/issuer', 'emit', { slot: 'v1', body: { voucher: 'A' }, amount: 500, kind: 7, receiver: 55, ends: null })
+    await app.write('vault/issuer', 'emit', { slot: 'v2', body: { voucher: 'B' }, amount: 900, kind: 7, receiver: 55, ends: futureEnds })
+    await app.write('vault/balances', 'set', { account: 'alice', amount: 250_000 })
+    await app.write('vault/balances', 'set', { account: 'bob', amount: 5_000 })
     await expect.poll(async () => { await app.sync(); return app.session.finality('vault').finalCount }, { timeout: 30_000, interval: 100 }).toBe(4)
 
-    const recvKey = outboxReceiverKey({ domain: 'market', topic: 'claims' })
+    const recvKey = outboxReceiverKey({ domain: '/', topic: 'claims' })
     const outRows = [...app.session.settledEngine('vault')!.outboxRows().get(recvKey)!.values()]
     expect(outRows).toHaveLength(2)
     const rowA = outRows.find(r => (r.payload as { voucher: string }).voucher === 'A')!
@@ -408,7 +399,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     // 2b. Valid `Shape::MapMessage` claim via 1-call high-level `app.proveOutboxRef` + `app.write(..., { refs })`!
     const refA = (await app.proveOutboxRef({
       domain: 'vault',
-      receiver: { domain: 'market', topic: 'claims' },
+      receiver: { domain: '/', topic: 'claims' },
       rowId: rowA.id,
       taker: 'claims',
       leastAmount: 400n,
@@ -470,7 +461,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     expect((await collideZkB.materialized()).rejectionCode).toBe('shown:taken')
 
     // 4. Real Plonky3 STARK `Shape::Balance` (`kind=5`) via 1-call `app.proveBalanceRef` + `app.write(..., { refs })`!
-    const balPath = ['export', 'balances', 'byAccount'] as const
+    const balPath = ['export', 'vault/balances', 'byAccount'] as const
     const balRef = (await app.proveBalanceRef({
       domain: 'vault',
       path: [...balPath],
@@ -496,7 +487,7 @@ describe('Phase 4: ZK shown proofs (Plonky3 BLAKE3 STARK via proof registry)', (
     expect((await badBal.materialized()).rejectionCode).toBe('shown:proof')
 
     // 5. Outbox status telemetry + `app.drainOutbox()` GC-prunes BOTH ZK-claimed `rowA` and open-delivered `rowB`!
-    await expect.poll(async () => { await app.sync(); return app.session.finality('market').finalCount }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(3)
+    await expect.poll(async () => { await app.sync(); return app.session.finality().finalCount }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(3)
     expect(app.status.outbox).toEqual({ pending: 0, ackDue: 2, lastError: null })
     const drained = await app.drainOutbox({ ack: true })
     expect(drained.acked).toBe(2)
@@ -524,22 +515,22 @@ it('gives a private row of the outbox once, also when what is shown beside it le
   const finality = notaryPolicy(host.info().voterId, { quietMs: 150, intervalMs: 0 })
   const genesis = await createLog(host, {
     creator: owner, finality, trustedIssuers: [service.publicKeyHex], initialGroups: [groupEpoch('default', vaultKey)],
-    domains: [{ domain: 'vault', finality, privacy: { content: { group: 'default' } }, topics: ['issuer'] }, { domain: 'market', finality, isDefaultDomain: true, topics: ['claims'] }],
+    settings: { vault: { readers: { group: 'default' } } },
   })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, outboxCourier: false })
   open.push(app)
   app.session.setGroupKey('default', vaultKey)
   await app.sync()
   const put = async (code: string) => `cas:sha256-${await app.cas.put(utf8(code), [], 'public')}`
-  const issuer = await put(`export default { reduce(state, tx) { return { ok: true, state: {}, outbox: [{ to: { domain: 'market', topic: 'claims' }, slot: tx.payload.slot, payload: tx.payload.slot, amount: 5, kind: 7, receiver: 55, ends: null }] } }, query(s) { return s } }`)
+  const issuer = await put(`export default { reduce(state, tx) { return { ok: true, state: {}, outbox: [{ to: { domain: '/', topic: 'claims' }, slot: tx.payload.slot, payload: tx.payload.slot, amount: 5, kind: 7, receiver: 55, ends: null }] } }, query(s) { return s } }`)
   const claims = await put(`export default { reduce(state, tx) { return { ok: true, state: { got: [...(state.got || []), ...tx.payload.items.map(i => i.payload)] } } }, query(s) { return s } }`)
-  expect(await app.session.bindTopic({ domain: 'vault', topic: 'issuer', module: issuer, initialState: {} })).toMatchObject({ ok: true })
-  expect(await app.session.bindTopic({ domain: 'market', topic: 'claims', module: claims, initialState: {}, config: { takesOutboxFrom: ['self:vault/issuer'] } })).toMatchObject({ ok: true })
+  expect(await app.session.bindTopic({ topic: 'vault/issuer', module: issuer, initialState: {} })).toMatchObject({ ok: true })
+  expect(await app.session.bindTopic({ topic: 'claims', module: claims, initialState: {}, config: { takesOutboxFrom: ['self:vault/vault/issuer'] } })).toMatchObject({ ok: true })
   await app.sync()
-  for (const slot of ['a', 'b']) await app.write('issuer', 'emit', { slot })
+  for (const slot of ['a', 'b']) await app.write('vault/issuer', 'emit', { slot })
   await expect.poll(async () => { await app.sync(); return app.session.finality('vault').finalCount }, { timeout: 30_000, interval: 100 }).toBe(2)
 
-  const to = outboxReceiverKey({ domain: 'market', topic: 'claims' }), rows = [...app.session.settledEngine('vault')!.outboxRows().get(to)!.values()]
+  const to = outboxReceiverKey({ domain: '/', topic: 'claims' }), rows = [...app.session.settledEngine('vault')!.outboxRows().get(to)!.values()]
   const claim = async (slot: string, beside: ShownRows['rows'] = [], instead?: ShownRows['rows'][number]) => {
     const { id, payload } = rows.find(r => r.payload === slot)!, path = ['out', to, id]
     const honest = (await app.show('vault', [{ path, taker: ['topic', 'claims'] }, { path: [...path, 'source'], taker: null }, { path: [...path, 'head'], taker: null }, ...beside], { self: true }))!

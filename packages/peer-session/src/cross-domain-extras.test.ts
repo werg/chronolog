@@ -1,6 +1,6 @@
 /**
  * End-to-end coverage for cross-domain ergonomics, automatic couriers, SQL joins,
- * `domainRefs` allowlist, and full ZK `Message` / `Total` / `showZk` helpers (`docs/CROSS_DOMAIN.md`).
+ * and full ZK `Message` / `Total` / `showZk` helpers (`docs/CROSS_DOMAIN.md`).
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import { blake3Sync, bytesToHex, utf8 } from '@chronolog/canonical'
@@ -44,32 +44,27 @@ afterEach(async () => {
 
 const TEAM = '11'.repeat(32)
 
-describe('cross-domain extras: auto-courier, LogService public outbox, cross-log hearFrom, sqlJoin, domainRefs, shownRow & ZK Message/Total', () => {
+describe('cross-domain extras: auto-courier, LogService public outbox, cross-log hearFrom, sqlJoin, shownRow & ZK Message/Total', () => {
   it('auto-delivers intra-log outbox, delivers public->public via LogService, and drains cross-log outbox via hearFrom', async () => {
     const owner = createLogIdentity()
     const svcId = createLogIdentity()
     const host = new LogService({ identity: svcId, store: new MemoryBytesStore() })
     const pol = notaryPolicy(host.info().voterId, { quietMs: 120, intervalMs: 0 })
 
-    // Log A has two public domains (`alpha` -> `beta`) plus sends cross-log outbox to Log B!
+    // Log A has two public domains (the root -> `recv`) plus sends cross-log outbox to Log B!
     const genesisA = await createLog(host, {
       creator: owner,
       finality: pol,
       trustedIssuers: [svcId.publicKeyHex],
-      domains: [
-        { domain: 'alpha', finality: pol, isDefaultDomain: true, topics: ['emit'] },
-        { domain: 'beta', finality: pol, topics: ['recv'] },
-      ],
+      settings: { '/': { order: pol }, recv: { order: pol } },
     })
     const genesisB = await createLog(host, {
       creator: owner,
       finality: pol,
       trustedIssuers: [svcId.publicKeyHex],
-      domains: [
-        { domain: 'dest', finality: pol, isDefaultDomain: true, topics: ['inbox'] },
-      ],
+      settings: { '/': { order: pol } },
     })
-    // Grant service identity write on beta so `LogService.deliverPublicOutbox` can deliver public->public
+    // Grant service identity write so `LogService.deliverPublicOutbox` can deliver public->public
     await admitPrincipal(host, genesisA.logId, { admitter: owner, principalHex: svcId.id, role: 'writer' })
 
     const senderSrc = `export default {
@@ -115,37 +110,37 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     const recvModA = 'cas:sha256-' + await appA.cas.put(utf8(recvSrc), [], 'public')
     const recvModB = 'cas:sha256-' + await appB.cas.put(utf8(recvSrc), [], 'public')
 
-    expect(await appA.session.bindTopic({ domain: 'alpha', topic: 'emit', module: sendModA, initialState: { sent: 0 } })).toMatchObject({ ok: true })
-    expect(await appA.session.bindTopic({ domain: 'beta', topic: 'recv', module: recvModA, initialState: { got: [] }, config: { takesOutboxFrom: ['self:alpha/emit'] } })).toMatchObject({ ok: true })
-    expect(await appB.session.bindTopic({ domain: 'dest', topic: 'inbox', module: recvModB, initialState: { got: [] }, config: { takesOutboxFrom: [`${genesisA.logId}:alpha/emit`] } })).toMatchObject({ ok: true })
+    expect(await appA.session.bindTopic({ topic: 'emit', module: sendModA, initialState: { sent: 0 } })).toMatchObject({ ok: true })
+    expect(await appA.session.bindTopic({ topic: 'recv', module: recvModA, initialState: { got: [] }, config: { takesOutboxFrom: ['self://emit'] } })).toMatchObject({ ok: true })
+    expect(await appB.session.bindTopic({ topic: 'inbox', module: recvModB, initialState: { got: [] }, config: { takesOutboxFrom: [`${genesisA.logId}://emit`] } })).toMatchObject({ ok: true })
     await Promise.all([appA.sync(), appB.sync()])
 
     // Link Log B to hear from Log A (enables cross-log outbox delivery + GC ack!)
     const stopHear = appB.hearFrom(appA)
     try {
-      // Emit BOTH an intra-log message (alpha -> beta) AND a cross-log message (Log A alpha -> Log B dest/inbox)
+      // Emit BOTH an intra-log message (root -> recv) AND a cross-log message (Log A -> Log B's inbox)
       await appA.write('emit', 'go', {
         messages: [
-          { to: { domain: 'beta', topic: 'recv' }, slot: 'intra-1', body: { kind: 'intra', n: 1 } },
-          { to: { logId: genesisB.logId, domain: 'dest', topic: 'inbox' }, slot: 'xlog-1', body: { kind: 'xlog', n: 2 } },
+          { to: { domain: 'recv', topic: 'recv' }, slot: 'intra-1', body: { kind: 'intra', n: 1 } },
+          { to: { logId: genesisB.logId, domain: '/', topic: 'inbox' }, slot: 'xlog-1', body: { kind: 'xlog', n: 2 } },
         ],
       })
 
-      // 1) Automatic background courier delivers intra-log message to `beta/recv` AND prunes via `ackOutbox`!
+      // 1) Automatic background courier delivers intra-log message to `recv` AND prunes via `ackOutbox`!
       await expect.poll(async () => appA.query<{ got: unknown[] }>('recv', null), { timeout: 20_000, interval: 100 }).toEqual({
         got: [{ kind: 'intra', n: 1 }],
       })
-      const intraKey = outboxReceiverKey({ domain: 'beta', topic: 'recv' })
-      await expect.poll(() => appA.session.getEngine('alpha').outboxRows().has(intraKey), { timeout: 20_000, interval: 100 }).toBe(false)
+      const intraKey = outboxReceiverKey({ domain: 'recv', topic: 'recv' })
+      await expect.poll(() => appA.session.getEngine().outboxRows().has(intraKey), { timeout: 20_000, interval: 100 }).toBe(false)
 
-      // 2) `hearFrom` automatically delivers cross-log outbox message to Log B `dest/inbox` AND prunes it on Log A!
+      // 2) `hearFrom` automatically delivers cross-log outbox message to Log B's `inbox` AND prunes it on Log A!
       await expect.poll(async () => appB.query<{ got: unknown[] }>('inbox', null), { timeout: 20_000, interval: 100 }).toEqual({
         got: [{ kind: 'xlog', n: 2 }],
       })
-      const xlogKey = outboxReceiverKey({ logId: genesisB.logId, domain: 'dest', topic: 'inbox' })
+      const xlogKey = outboxReceiverKey({ logId: genesisB.logId, domain: '/', topic: 'inbox' })
       await expect.poll(async () => {
         await appA.sync()
-        return appA.session.getEngine('alpha').outboxRows().has(xlogKey)
+        return appA.session.getEngine().outboxRows().has(xlogKey)
       }, { timeout: 20_000, interval: 100 }).toBe(false)
     } finally {
       stopHear()
@@ -166,17 +161,17 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     await appNoCourier.sync()
 
     await appNoCourier.write('emit', 'go', {
-      messages: [{ to: { domain: 'beta', topic: 'recv' }, slot: 'svc-1', body: { kind: 'service', n: 3 } }],
+      messages: [{ to: { domain: 'recv', topic: 'recv' }, slot: 'svc-1', body: { kind: 'service', n: 3 } }],
     })
     await expect.poll(async () => {
       await appNoCourier.sync()
-      const rows = appNoCourier.session.settledEngine('alpha')?.outboxRows().get(outboxReceiverKey({ domain: 'beta', topic: 'recv' }))
+      const rows = appNoCourier.session.settledEngine()?.outboxRows().get(outboxReceiverKey({ domain: 'recv', topic: 'recv' }))
       return [...rows?.values() ?? []].some(r => (r.payload as { readonly kind?: string })?.kind === 'service')
     }, { timeout: 20_000, interval: 100 }).toBe(true)
 
     await expect.poll(async () => {
       await appNoCourier.sync()
-      const cps = await appNoCourier.publishCheckpoint('alpha')
+      const cps = await appNoCourier.publishCheckpoint('/')
       return cps.length
     }, { timeout: 20_000, interval: 100 }).toBeGreaterThan(0)
     // Publishing the public checkpoint triggers LogService's automatic public->public outbox courier!
@@ -189,7 +184,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     })
   }, 60_000)
 
-  it('supports ctx.shownRow, ctx.shownZk, app.showZk / submit({ refs: [{ zk }] }), and enforces domainRefs allowlist', async () => {
+  it('supports ctx.shownRow, ctx.shownZk, and app.showZk / submit({ refs: [{ zk }] })', async () => {
     const owner = createLogIdentity()
     const svcId = createLogIdentity()
     const host = new LogService({ identity: svcId, store: new MemoryBytesStore() })
@@ -199,13 +194,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       creator: owner,
       finality: pol,
       trustedIssuers: [svcId.publicKeyHex],
-      domains: [
-        { domain: 'ledger', finality: pol, topics: ['payments'] },
-        { domain: 'other', finality: pol, topics: ['notes'] },
-        { domain: 'roster', finality: pol, topics: ['members'] },
-        // `orders` restricts sibling shown proofs to ONLY `ledger` and `roster` (not `other`!)
-        { domain: 'orders', finality: pol, isDefaultDomain: true, topics: ['orders', 'ballots'], uses: [...new Set([...STANDARD_USES, 'zk-shown'])].sort(), domainRefs: ['ledger', 'roster'] },
-      ],
+      settings: { '/': { order: pol, allows: [...new Set([...STANDARD_USES, 'zk-shown'])].sort() }, payments: { order: pol }, members: { order: pol } },
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     open.push(app)
@@ -222,7 +211,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     }`), [], 'public')
     const ordersMod = 'cas:sha256-' + await app.cas.put(utf8(`export default {
       reduce(s, tx, ctx) {
-        const pay = ctx.shownRow({ domain: 'ledger', prefix: ['topic', 'payments', tx.payload.payId], taken: true })
+        const pay = ctx.shownRow({ domain: 'payments', prefix: ['topic', 'payments', tx.payload.payId], taken: true })
         if (!pay) ctx.reject('MISSING_PAYMENT')
         return { ok: true, state: { ...(s || {}), [tx.payload.orderId]: pay } }
       },
@@ -230,21 +219,20 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     }`), [], 'public')
     const ballotMod = 'cas:sha256-' + await app.cas.put(utf8(`export default {
       reduce(s, tx, ctx) {
-        const zk = ctx.shownZk({ domain: 'roster', shape: 'seat', verifier: 'zk-shown' })
+        const zk = ctx.shownZk({ domain: 'members', shape: 'seat', verifier: 'zk-shown' })
         if (!zk || !zk.taken) ctx.reject('MISSING_ZK')
         return { ok: true, state: { count: ((s && s.count) || 0) + 1, lastMark: zk.mark } }
       },
       query(s) { return s },
     }`), [], 'public')
 
-    expect(await app.session.bindTopic({ domain: 'ledger', topic: 'payments', module: kvMod, initialState: {} })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'other', topic: 'notes', module: kvMod, initialState: {} })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'roster', topic: 'members', module: rosterMod, initialState: { records: [] }, config: { exports: { seats: { from: 'records', layout: 'record64' } } } })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'orders', topic: 'orders', module: ordersMod, initialState: {} })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'orders', topic: 'ballots', module: ballotMod, initialState: { count: 0 } })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'payments', module: kvMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'members', module: rosterMod, initialState: { records: [] }, config: { exports: { seats: { from: 'records', layout: 'record64' } } } })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'orders', module: ordersMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'ballots', module: ballotMod, initialState: { count: 0 } })).toMatchObject({ ok: true })
     await app.sync()
 
-    // Seed ledger payment, disallowed `other/notes` row, and 2-seat roster record64 export
+    // Seed payments, and 2-seat roster record64 export
     const aliceChanging = blake3Sync(utf8('extras-alice-c'))
     const aliceLasting = blake3Sync(utf8('extras-alice-l'))
     const bobChanging = blake3Sync(utf8('extras-bob-c'))
@@ -265,29 +253,27 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
 
     await app.write('payments', 'put', { id: 'p1', val: { order: 'o1', amount: 99 } })
     await app.write('payments', 'put', { id: 'p2', val: { order: 'o2', amount: 145, currency: 'EUR' } })
-    await app.write('notes', 'put', { id: 'n1', val: { text: 'disallowed' } })
     await app.write('members', 'set', { records: [bytesToHex(aliceRec), bytesToHex(bobRec)] })
 
     await expect.poll(async () => {
       await app.sync()
       return Math.min(
-        app.session.finality('ledger').finalCount,
-        app.session.finality('other').finalCount,
-        app.session.finality('roster').finalCount,
+        app.session.finality('payments').finalCount,
+        app.session.finality('members').finalCount,
       )
     }, { timeout: 30_000, interval: 100 }).toBeGreaterThanOrEqual(1)
-    await expect.poll(async () => { await app.sync(); return app.session.finality('ledger').finalCount }, { timeout: 30_000, interval: 100 }).toBe(2)
+    await expect.poll(async () => { await app.sync(); return app.session.finality('payments').finalCount }, { timeout: 30_000, interval: 100 }).toBe(2)
 
     // 1) `ctx.shownRow` reconstructs `{ order: 'o1', amount: 99 }` from `submit({ refs })`!
     const okOrder = await app.submit({
       updates: [{ topic: 'orders', command: 'confirm', input: { orderId: 'o1', payId: 'p1' } }],
-      refs: [{ domain: 'ledger', path: ['topic', 'payments', 'p1'], fields: ['order', 'amount'], once: ['topic', 'orders'] }],
+      refs: [{ domain: 'payments', path: ['topic', 'payments', 'p1'], fields: ['order', 'amount'], once: ['topic', 'orders'] }],
     })
     expect((await okOrder.materialized()).outcome).toBe('accepted')
 
     // 1b) `app.write(..., { refs })` + `fields: '*'` auto-expands every scalar field of `p2` in one witness!
     const okWild = await app.write('orders', 'confirm', { orderId: 'o2', payId: 'p2' }, {
-      refs: [{ domain: 'ledger', path: ['topic', 'payments', 'p2'], fields: '*', once: ['topic', 'orders'] }],
+      refs: [{ domain: 'payments', path: ['topic', 'payments', 'p2'], fields: '*', once: ['topic', 'orders'] }],
     })
     expect((await okWild.materialized()).outcome).toBe('accepted')
     expect(await app.query('orders', null)).toEqual({
@@ -295,14 +281,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       o2: { order: 'o2', amount: 145, currency: 'EUR' },
     })
 
-    // 2) `domainRefs` allowlist refuses `of: ['self', 'other']` with `shown:source`!
-    const blocked = await app.submit({
-      updates: [{ topic: 'orders', command: 'confirm', input: { orderId: 'o2', payId: 'n1' } }],
-      refs: [{ domain: 'other', path: ['topic', 'notes', 'n1'], fields: ['text'] }],
-    })
-    expect((await blocked.materialized()).rejectionCode).toBe('shown:source')
-
-    // 3) `submit({ refs: [{ zk }] })` (powered by `app.showZk`) + `ctx.shownZk`!
+    // 2) `submit({ refs: [{ zk }] })` (powered by `app.showZk`) + `ctx.shownZk`!
     const bare = Tree.of({ seats: [] })
     const withSeats = bare.with([
       { path: ['seats', 0], record: aliceRec },
@@ -341,7 +320,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
 
     const voteOp = await app.submit({
       updates: [{ topic: 'ballots', command: 'cast', input: { choice: 'yes' } }],
-      refs: [{ domain: 'roster', path: ['export', 'members', 'seats'], zk: { statement, stark: seatBundle.proof }, once: ['topic', 'ballots'] }],
+      refs: [{ domain: 'members', path: ['export', 'members', 'seats'], zk: { statement, stark: seatBundle.proof }, once: ['topic', 'ballots'] }],
     })
     expect((await voteOp.materialized()).outcome).toBe('accepted')
     const ballotState = await app.query<{ count: number; lastMark: string }>('ballots', null)
@@ -361,10 +340,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
       creator: owner,
       finality: pol,
       trustedIssuers: [svcId.publicKeyHex],
-      domains: [
-        { domain: 'pub', finality: pol, isDefaultDomain: true, topics: ['orders'] },
-        { domain: 'team', finality: pol, privacy: { content: { group: TEAM } }, topics: ['billing'] },
-      ],
+      settings: { '/': { order: pol }, billing: { order: pol, readers: { group: TEAM } } },
       initialGroups: [groupEpoch(TEAM, teamKey)],
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -397,8 +373,8 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
         query(s) { return s },
       }`), [], 'public')
 
-    expect(await app.session.bindTopic({ domain: 'pub', topic: 'orders', module: ordersSqlMod, initialState: {} })).toMatchObject({ ok: true })
-    expect(await app.session.bindTopic({ domain: 'team', topic: 'billing', module: billingSqlMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'orders', module: ordersSqlMod, initialState: {} })).toMatchObject({ ok: true })
+    expect(await app.session.bindTopic({ topic: 'billing', module: billingSqlMod, initialState: {} })).toMatchObject({ ok: true })
     await app.sync()
 
     await app.write('orders', 'add', { id: 'o-1', sku: 'widget' })
@@ -409,7 +385,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     const view = await app.readView()
     try {
       const joined = await view.sqlJoin<{ id: string; sku: string; cents: number }>(
-        { ord: ['pub', 'orders'], bill: ['team', 'billing'] },
+        { ord: 'orders', bill: 'billing' },
         'SELECT o.id, o.sku, b.cents FROM ord.items o JOIN bill.invoices b ON o.id = b.order_id WHERE b.cents >= ? ORDER BY o.id',
         [1500],
       )
@@ -420,7 +396,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
 
       // Read-only enforcement: mutations MUST be rejected
       await expect(view.sqlJoin(
-        { ord: ['pub', 'orders'] },
+        { ord: 'orders' },
         "INSERT INTO ord.items (id, sku) VALUES ('bad', 'x')",
       )).rejects.toThrow()
     } finally {
@@ -430,7 +406,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     // `app.sqlJoin()` shorthand hits `SqlJoinCache` when snapshots haven't changed!
     const beforeCache = app.sqlJoinCacheStats()
     const cachedJoin = await app.sqlJoin<{ id: string; sku: string; cents: number }>(
-      { ord: ['pub', 'orders'], bill: ['team', 'billing'] },
+      { ord: 'orders', bill: 'billing' },
       'SELECT o.id, o.sku, b.cents FROM ord.items o JOIN bill.invoices b ON o.id = b.order_id WHERE o.id = ?',
       ['o-2'],
     )
@@ -440,7 +416,7 @@ describe('cross-domain extras: auto-courier, LogService public outbox, cross-log
     // Mutating a source invalidates its `dbRoot` cache key automatically!
     await app.write('billing', 'bill', { orderId: 'o-2', cents: 3100 })
     const refreshedJoin = await app.sqlJoin<{ id: string; cents: number }>(
-      { ord: ['pub', 'orders'], bill: ['team', 'billing'] },
+      { ord: 'orders', bill: 'billing' },
       'SELECT o.id, b.cents FROM ord.items o JOIN bill.invoices b ON o.id = b.order_id WHERE o.id = ?',
       ['o-2'],
     )

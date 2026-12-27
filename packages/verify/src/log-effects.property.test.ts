@@ -51,13 +51,13 @@ describe('page-log effects and binding configs (Layer 3)', () => {
       const now = () => ms
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
       const owner = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 60_000, intervalMs: 0 }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['payments'] }] })
+      const genesis = await createLog(host, { creator: owner, finality: { signers: { roles: ['owner'] }, quietMs: 60_000, intervalMs: 0 } })
       const device = new MemoryBytesStore()
       const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: device, now, syncIntervalMs: 0 })
       let app = await open()
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(utf8(PAYMENTS), [], 'public')}`
-      expect((await app.session.bindTopic({ domain: 'app', topic: 'payments', module, initialState: { intentions: {} } })).ok).toBe(true)
+      expect((await app.session.bindTopic({ topic: 'payments', module, initialState: { intentions: {} } })).ok).toBe(true)
       await bindLogEffects(app, { format: 'chronolog-effect-program/v1', source: { topic: 'payments', query: 'intention' }, capability: 'administrator', destinations: ['ledger'] })
       await app.sync()
 
@@ -78,7 +78,7 @@ describe('page-log effects and binding configs (Layer 3)', () => {
         if (s.kind === 'pay') {
           if (s.resign && paid.has(s.request)) {
             // Signed again: a new write of the same request, which the domain counts once
-            await app.session.authorCommand({ domain: 'app', topic: 'payments', command: 'pay', input: { amount: s.request + 1, request: `pay-${s.request}` }, request: app.session.requestNamed(`pay-${s.request}`, null), authorTimeMs: app.session.nowMs() + ++at })
+            await app.session.authorCommand({ topic: 'payments', command: 'pay', input: { amount: s.request + 1, request: `pay-${s.request}` }, request: app.session.requestNamed(`pay-${s.request}`, null), authorTimeMs: app.session.nowMs() + ++at })
           } else {
             await app.write('payments', 'pay', { amount: s.request + 1, request: `pay-${s.request}` }, { once: { name: `pay-${s.request}`, ends: null } })
           }
@@ -153,22 +153,22 @@ describe('page-log effects and binding configs (Layer 3)', () => {
     await fc.assert(fc.asyncProperty(fc.array(json, { minLength: 1, maxLength: 3 }), fc.array(fc.integer({ min: 0, max: 9 }), { minLength: 1, maxLength: 4 }), async (configs, writes) => {
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
       const owner = createLogIdentity(), reader = createLogIdentity()
-      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
+      const genesis = await createLog(host, { creator: owner })
       await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
       const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(utf8(PROGRAM), [], 'public')}`
       for (const [i, config] of configs.entries()) {
-        expect((await app.session.bindTopic({ domain: 'app', topic: 't', module, initialState: [], config })).ok).toBe(true)
+        expect((await app.session.bindTopic({ topic: 't', module, initialState: [], config })).ok).toBe(true)
         for (const n of writes) await app.write('t', 'add', { n: n + i * 10 })
         expect(await app.query('t', null)).toEqual(normalize(config))
       }
       await app.sync()
       const replica = await LogApplicationSession.open({ genesis, identity: reader, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       await replica.sync()
-      expect(replica.session.programOf('app', 't')!.hash).toBe(app.session.programOf('app', 't')!.hash)
+      expect(replica.session.programOf('t')!.hash).toBe(app.session.programOf('t')!.hash)
       expect(replica.topic('t')).toEqual(app.topic('t'))
-      expect(stateRootOf(replica.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
+      expect(stateRootOf(replica.session.getEngine())).toBe(stateRootOf(app.session.getEngine()))
       await replica.close()
       await app.close()
     }), { numRuns: 5 })

@@ -126,7 +126,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       creator: owner!, creatorAccountId: 'acct:sp1-chain-owner',
       createdAtMs: cluster.virtualTimeMs,
       initialGroups: [groupEpoch(group, key)],
-      domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vk-registry'] }],
+      settings: { '/': { readers: { group } } },
     })
     for (const id of [proverPeer!, verifierPeer!]) {
       await admitPrincipal(host, genesis.logId, { admitter: owner!, principalHex: id.id, role: 'writer' })
@@ -135,7 +135,7 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
       host,
       genesis,
       programs: [PROOF_REGISTRY],
-      initialBindings: [{ domain: 'app', topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: EMPTY_REGISTRY }],
+      initialBindings: [{ topic: 'vk-registry', programHash: PROOF_REGISTRY.hash, initialState: EMPTY_REGISTRY }],
     }
     const keys = [[group, key]] as const
     await cluster.addPeer({ ...base, id: 'owner', identity: owner!, groupKeys: keys })
@@ -158,17 +158,17 @@ describe('SP1 WASI process proofs: replication, words on builds, batch adoption 
     // Partition prover from verifier while publishing the 3-step quantum chain certificate.
     cluster.network.partition('prover', 'verifier')
     await cluster.peers.get('prover')!.session.authorCommand({
-      domain: 'app', topic: 'vk-registry', command: 'publish_chain', input: { cert: chainCert as unknown as JsonValue },
+      topic: 'vk-registry', command: 'publish_chain', input: { cert: chainCert as unknown as JsonValue },
     })
     await cluster.gossip('prover', 'owner')
     await cluster.stepNetwork()
     await cluster.healAndConverge(6)
     cluster.assertPartitionParity()
 
-    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
+    const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === '/')
     expect(blindHeld?.entries.length ?? 0).toBe(0)
 
-    const verifierState = cluster.peers.get('verifier')!.session.getEngine('app').getTopicState('vk-registry') as ProofRegistryState
+    const verifierState = cluster.peers.get('verifier')!.session.getEngine().getTopicState('vk-registry') as ProofRegistryState
     expect(verifierState.chainProofs).toHaveLength(1)
     const replicatedChain = verifierState.chainProofs[0]!
 

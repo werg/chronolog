@@ -55,7 +55,7 @@ function ledger(entries: readonly Entry[]) {
 
 function engine(): DomainFoldEngine {
   const topics = [...ACCOUNTS, ...ASSETS, ...OBJECTS]
-  const e = new DomainFoldEngine({ domain: 'd', label: 'public', topics, logId: LOG_ID })
+  const e = new DomainFoldEngine({ domain: 'd', label: 'public', logId: LOG_ID })
   const program: DomainProgram = {
     hash: LEDGER, parallel: true,
     reduce(state, command, input, ctx) {
@@ -150,7 +150,7 @@ describe('an older entry', () => {
     const add = fact(1, 'n', 'add'), late = fact(2, 'n', 'add'), round = fact(3, 'tens', 'round'), look = fact(4, 'eye', 'look')
     const kept = new Map<AuthoredEntry, FoldedFact>()
     const fold = async (...facts: AuthoredEntry[]) => {
-      const e = new DomainFoldEngine({ domain: 'd', label: 'public', topics: ['n', 'tens', 'eye'], logId: LOG_ID }), ran: AuthoredEntry[] = []
+      const e = new DomainFoldEngine({ domain: 'd', label: 'public', logId: LOG_ID }), ran: AuthoredEntry[] = []
       e.registerProgram(sum)
       for (const t of ['n', 'tens', 'eye']) e.bindInitial(t, sum.hash, first)
       await e.fold(facts.map((f): FoldRow => ({ entry: f.said, authority: oracle, authorityPosition: f.said.head.at!, ...(kept.has(f) ? { folded: kept.get(f)! } : {}), begin: () => { ran.push(f) }, committed: x => { kept.set(f, x) } })))

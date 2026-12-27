@@ -111,7 +111,7 @@ it.each([['the writes', false], ['a signed state', true]])('comes sealed to a ne
   await p.rotate(2, p.a)
   await p.say(p.a, { write: 'later', parts: 40, say: 'under the new key' })
   await p.settle(p.a)
-  if (signed) expect(await p.a.publishCheckpoint('os')).not.toBeNull()
+  if (signed) expect(await p.a.publishCheckpoint('/')).not.toBeNull()
   const app = await p.fresh()
   app.session.setGroupKey(GROUP, KEYS[1]!)
   await app.sync()
@@ -136,7 +136,7 @@ it('is not asked for in the clear by a query that is told its name', async () =>
 
 it('is asked of linked devices that read the domain, and of nobody else', async () => {
   const p = await notes(), { hash } = await putBlobDag(p.a.cas, utf8('nobody named this'), 'private')
-  const session = new LogSession({ logId: p.genesis.logId, identity: p.member, host: p.own, domains: p.genesis.domains, now: () => p.clock.t, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
+  const session = new LogSession({ logId: p.genesis.logId, identity: p.member, host: p.own, genesis: p.genesis, now: () => p.clock.t, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() } })
   onTestFinished(() => session.close())
   session.setGroupKey(GROUP, KEYS[0]!)
   await session.bootFromHost()
@@ -209,7 +209,7 @@ it('is asked for by name where the log itself says that it is public: a program,
 
 it('of a public domain beside a private one is asked for by name', async () => {
   const p = await notes(EXECUTE, ['wall']), module = casRef(await p.a.cas.put(utf8(NOTES), [], 'public'))
-  expect(await p.a.session.bindTopic({ domain: 'open', topic: 'wall', module })).toMatchObject({ ok: true })
+  expect(await p.a.session.bindTopic({ topic: 'wall', module })).toMatchObject({ ok: true })
   await p.a.sync()
   p.clock.t += 1_000
   await (await p.a.submit({ updates: [{ topic: 'wall', command: 'do', input: { write: 'big', parts: 40, say: 'for everybody' } }] })).materialized()
@@ -224,7 +224,7 @@ it('of a public domain beside a private one is asked for by name', async () => {
 
 it('is refused to a read in a public domain that is told its name, and public content is not', async () => {
   const p = await notes(EXECUTE, ['wall']), module = casRef(await p.a.cas.put(utf8(NOTES), [], 'public'))
-  expect(await p.a.session.bindTopic({ domain: 'open', topic: 'wall', module })).toMatchObject({ ok: true })
+  expect(await p.a.session.bindTopic({ topic: 'wall', module })).toMatchObject({ ok: true })
   await p.a.sync()
   // One stands in both domains, one in the private one alone
   await p.say(p.a, { write: 'both', parts: 2, say: 'here and there' })
@@ -232,7 +232,7 @@ it('is refused to a read in a public domain that is told its name, and public co
   p.clock.t += 1_000
   await (await p.a.submit({ updates: [{ topic: 'wall', command: 'do', input: { write: 'both', parts: 2, say: 'here and there' } }] })).materialized()
   await p.settle(p.a)
-  for (const domain of ['os', 'open']) await p.a.publishCheckpoint(domain)
+  for (const domain of ['/', 'wall']) await p.a.publishCheckpoint(domain)
   const { ours, both } = (await p.state(p.a)).notes, app = await p.fresh(), at = p.clock.t
   await app.sync()
   await caught(app)
@@ -258,7 +258,7 @@ it('that a program made can be named by a later write, and the copy that its sta
   await p.settle(p.a)
   const ref = (await p.state(p.a)).notes['big']!, names = [...await p.a.cas.reachable([hashOf(ref)])]
   // The state is sealed for whoever reads it, and nobody has it yet but this device
-  await p.a.session.exportCheckpoint('os')
+  await p.a.session.exportCheckpoint('/')
   expect(await p.say(p.a, { ref }, [hashOf(ref)])).toMatchObject({ outcome: 'accepted' })
   await p.settle(p.a)
   expect(p.a.session.pendingCount).toBe(0)
@@ -307,7 +307,7 @@ it.each([['what the log says', EXECUTE, false], ['a place that nobody gives it',
   p.clock.t += 1_000
   await (await p.a.submit({ updates: [{ topic: 'notes', command: 'do', input: { write: 'big', parts: 40, say: 'only for us' } }] })).materialized()
   await p.settle(p.a)
-  expect(await p.a.publishCheckpoint('os')).not.toBeNull()
+  expect(await p.a.publishCheckpoint('/')).not.toBeNull()
   const big = hashOf((await p.a.query<Notes>('notes', null)).notes['big']!), { head } = await p.a.query<{ head: string }>('source', { kind: 'summary' })
   const { commits: [last] } = await p.a.query<{ commits: { treeRef: string }[] }>('source', { kind: 'commits', shas: [head] })
   const mine = new Set(await p.a.cas.reachable([big, hashOf(last!.treeRef)]))

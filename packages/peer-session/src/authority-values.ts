@@ -4,15 +4,29 @@
  */
 import { REGISTRY_NAME } from './program-registry.js'
 import { areSignerChanges, capabilityProblem, isUnboundedSubject, PAGE, readRules, subjectKind, targetKind } from '@chronolog/authority'
-import { isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, isPrincipalId, principalOf, utf8, type PrincipalId } from '@chronolog/canonical'
 import type { AuthorityAssertion, BranchPolicy, HistoryRetention, QuorumConfig } from './datalog-authority.js'
 import { MAX_WINDOW_MS, type GuestLimits } from '@chronolog/kernel'
 
-export const AUTHORITY_DOMAIN = 'authority' as const
 /** The most topics one binding names. */
 export const MAX_BIND_TOPICS = 64
 
-const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'finality', 'privacy', 'uses'])
+/**
+ * The parts of a topic's settings that can be sealed, take other voices and wait (`QuorumConfig.kinds`), by name. How old the rules can be belongs to who
+ * orders, and whether times are shown to who reads.
+ */
+export const SETTING_NAMES = ['settings.order', 'settings.readers', 'settings.limits', 'settings.allows'] as const
+export type SettingName = typeof SETTING_NAMES[number]
+export const isSetting = (name: string): name is SettingName => (SETTING_NAMES as readonly string[]).includes(name)
+const PART_OF: Readonly<Record<string, SettingName>> = { order: 'settings.order', rulesMs: 'settings.order', readers: 'settings.readers', authorTime: 'settings.readers', limits: 'settings.limits', allows: 'settings.allows' }
+/** What kinds of change a statement of the rules makes: its relation, or each part of the settings that it names. A topic with nothing of its own to say begins to have an order. */
+export function kindsOf(a: { readonly relation: string }): readonly string[] {
+  if (a.relation !== 'settings') return [a.relation]
+  const parts = new Set(Object.entries(a).flatMap(([name, value]) => (value !== undefined && Object.hasOwn(PART_OF, name) ? [PART_OF[name]!] : [])))
+  return parts.size === 0 ? ['settings.order'] : [...parts].sort()
+}
+
+const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', ...SETTING_NAMES])
 /** Whether `action` on `resource` is a seal a log may state. */
 export function validSeal(action: string, resource: string): boolean {
   if (action.startsWith('registry:')) return REGISTRY_NAME.test(action.slice('registry:'.length)) && resource === AUTHORITY_DOMAIN

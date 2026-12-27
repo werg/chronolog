@@ -254,14 +254,14 @@ it('a file whose content contradicts itself cannot be changed either, and is ren
 
 it('a process that meets such a file ends with its errno, and its page goes on', async () => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'disk', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }] })
+  const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: 2_500, intervalMs: 0 }), creator: identity, creatorAccountId: 'disk' })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })
   try {
     await app.sync()
     const std = await seedStandardModules(app.cas)
     const descriptor = await putWasiProcV3Descriptor(app.cas, { ...LIMITS, program: await resident(app.cas, change(CHANGES['written to at its end'])) })
-    await app.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })
-    await app.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })
+    await app.session.bindTopic({ topic: 'vfs', module: std['chronolog/vfs']!, imports: std, config: { takesFrom: ['procs'] } })
+    await app.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std, config: { derive: { descriptors: [descriptor] } } })
     await app.sync()
     const send = async (topic: string, command: string, args: JsonValue) => {
       const op = await app.submit({ attest: true, updates: [{ topic, input: { command, arguments: args } }] })

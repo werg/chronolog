@@ -42,13 +42,12 @@ async function bound(module: Uint8Array): Promise<{ readonly log: string; readon
   const owner = createLogIdentity(), service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore() })
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 100, intervalMs: 0 }), creator: owner, trustedIssuers: [service.publicKeyHex],
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
   })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   open.push(app)
   await app.sync()
   const ref = casRef((await putBlobDag(app.cas, module, 'public')).hash)
-  expect(await app.session.bindTopic({ domain: 'app', topic: 'notes', module: ref, initialState: {}, config: { secret: 7 } })).toMatchObject({ ok: true })
+  expect(await app.session.bindTopic({ topic: 'notes', module: ref, initialState: {}, config: { secret: 7 } })).toMatchObject({ ok: true })
   for (let i = 0; i < 100; i++) {
     await app.sync()
     const binding = await app.showBinding('notes')

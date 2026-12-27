@@ -10,7 +10,6 @@ import {
   LogSession,
   sealGroupLockbox,
   type CreateDomainLogOptions,
-  type DomainOptions,
   type DomainLogGenesis,
   type GroupLockbox,
   type LogPrincipalIdentity,
@@ -55,7 +54,6 @@ export async function keptLockbox(host: Pick<LogServiceApi, 'fetchLockbox' | 'ad
 }
 
 export interface LogSessionTestBinding {
-  readonly domain: string
   readonly topic: string
   readonly programHash: string
   readonly initialState?: unknown
@@ -66,10 +64,10 @@ export interface CreateLogSessionTestOptions {
   readonly peers?: number | readonly string[]
   /** Domain programs registered on every peer's `LogSession`. */
   readonly programs: readonly DomainProgram[]
-  /** Topic bindings across `'public'` and/or `'private'` domains. */
+  /** The topics, each with the program it runs. */
   readonly bindings: readonly LogSessionTestBinding[]
-  /** Include an encrypted `'private'` domain with ML-KEM-768 lockboxes (auto-enabled if any binding targets `'private'`). */
-  readonly privateDomain?: boolean
+  /** What only the test's key group reads: each of these names, and what is below it, is a domain with ML-KEM-768 lockboxes. */
+  readonly privateTopics?: readonly string[]
   /** The genesis grants (absent: the standard ones, `@signed-in` writes the page). */
   readonly grants?: CreateDomainLogOptions['grants']
   readonly createdAtMs?: number
@@ -90,7 +88,6 @@ export interface LogSessionTestHandle {
   readonly peers: readonly LogSessionTestPeer[]
   peer(nameOrIndex?: string | number): LogSessionTestPeer
   command(options: {
-    readonly domain: string
     readonly topic: string
     readonly command: string
     readonly input?: unknown
@@ -99,8 +96,8 @@ export interface LogSessionTestHandle {
   }): Promise<void>
   sync(as?: string | number): Promise<void>
   syncAll(): Promise<void>
-  state<T = unknown>(domain: string, topic: string, as?: string | number): T
-  assertConverged<T = unknown>(domain: string, topic: string): T
+  state<T = unknown>(topic: string, as?: string | number): T
+  assertConverged<T = unknown>(topic: string): T
 }
 
 /**
@@ -125,20 +122,9 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
 
   const host = new LogService({ now })
   const identities = peerNames.map(() => createLogIdentity())
-  const hasPrivate = options.privateDomain === true || options.bindings.some(b => b.domain === 'private')
+  const { privateTopics = [] } = options, hasPrivate = privateTopics.length > 0
   const privateGroupId = hasPrivate ? bytesToHex(sha256Sync(utf8('group:test-private'))) : null
   const epoch1Key = hasPrivate ? generateEpochKey() : null
-
-  const publicTopics = [...new Set(options.bindings.filter(b => b.domain === 'public').map(b => b.topic))]
-  const privateTopics = [...new Set(options.bindings.filter(b => b.domain === 'private').map(b => b.topic))]
-
-  const domains: DomainOptions[] = []
-  if (publicTopics.length > 0 || !hasPrivate) {
-    domains.push({ domain: 'public', isDefaultDomain: true, topics: publicTopics.length > 0 ? publicTopics : ['default'] })
-  }
-  if (hasPrivate && privateGroupId !== null) {
-    domains.push({ domain: 'private', isDefaultDomain: domains.length === 0, topics: privateTopics.length > 0 ? privateTopics : ['private'], privacy: { content: { group: privateGroupId } } })
-  }
 
   const genesis = await createLog(host, {
     creator: identities[0]!,
@@ -146,7 +132,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
     createdAtMs,
     ...(options.grants !== undefined ? { grants: options.grants } : {}),
     trustedIssuers: [host.identity.publicKeyHex],
-    domains,
+    ...(privateGroupId !== null ? { settings: Object.fromEntries(privateTopics.map(topic => [topic, { readers: { group: privateGroupId } }])) } : {}),
     ...(hasPrivate && privateGroupId !== null && epoch1Key !== null ? { initialGroups: [groupEpoch(privateGroupId, epoch1Key)] } : {}),
   })
 
@@ -181,7 +167,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
       logId: genesis.logId,
       identity: id,
       host,
-      domains: genesis.domains,
+      genesis,
       programs: options.programs,
       initialBindings: options.bindings,
       now,
@@ -228,18 +214,16 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
     for (const p of peers) await p.session.syncWithHost()
   }
 
-  const state = <T = unknown>(domain: string, topic: string, as?: string | number): T => {
-    return resolvePeer(as).session.getEngine(domain).getTopicState(topic) as T
-  }
+  const state = <T = unknown>(topic: string, as?: string | number): T => resolvePeer(as).session.getEngine(topic).getTopicState(topic) as T
 
-  const assertConverged = <T = unknown>(domain: string, topic: string): T => {
-    const first = state<T>(domain, topic, 0)
+  const assertConverged = <T = unknown>(topic: string): T => {
+    const first = state<T>(topic, 0)
     const expectedJson = JSON.stringify(first)
     for (let i = 1; i < peers.length; i++) {
-      const cur = state<T>(domain, topic, i)
+      const cur = state<T>(topic, i)
       if (JSON.stringify(cur) !== expectedJson) {
         throw new Error(
-          `LOG_SESSION_TEST_CONVERGENCE_MISMATCH: ${domain}/${topic} diverged between ${peers[0]!.name} (${expectedJson}) and ${peers[i]!.name} (${JSON.stringify(cur)})`,
+          `LOG_SESSION_TEST_CONVERGENCE_MISMATCH: ${topic} diverged between ${peers[0]!.name} (${expectedJson}) and ${peers[i]!.name} (${JSON.stringify(cur)})`,
         )
       }
     }
@@ -255,7 +239,6 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
     peer: resolvePeer,
     async command(cmd) {
       await resolvePeer(cmd.as).session.authorCommand({
-        domain: cmd.domain,
         topic: cmd.topic,
         command: cmd.command,
         input: cmd.input ?? {},

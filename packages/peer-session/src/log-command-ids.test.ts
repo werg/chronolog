@@ -13,7 +13,7 @@ const TOPICS = { list: ['crdt', 'orderedListComponent'], set: ['crdt', 'orSetCom
 
 async function opened(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), ada = createLogIdentity(), ben = createLogIdentity()
-  const genesis = await createLog(host, { creator: ada, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', ...Object.keys(TOPICS)] }] })
+  const genesis = await createLog(host, { creator: ada })
   await admitPrincipal(host, genesis.logId, { admitter: ada, principalHex: ben.id, role: 'admin' })
   const open = async (identity: typeof ada) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -22,9 +22,9 @@ async function opened(context: TestContext) {
     return app
   }
   const a = await open(ada), imports = await seedStandardModules(a.cas)
-  expect((await a.session.bindTopic({ domain: 'app', topic: 'counter', module: `cas:sha256-${await a.cas.put(utf8(COUNTER), [], 'public')}`, imports: {} })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'counter', module: `cas:sha256-${await a.cas.put(utf8(COUNTER), [], 'public')}`, imports: {} })).ok).toBe(true)
   for (const [topic, [name, exportName]] of Object.entries(TOPICS)) {
-    expect((await a.session.bindTopic({ domain: 'app', topic, module: imports[`chronolog/${name}`]!, exportName, imports })).ok).toBe(true)
+    expect((await a.session.bindTopic({ topic, module: imports[`chronolog/${name}`]!, exportName, imports })).ok).toBe(true)
   }
   await a.sync()
   return { a, b: await open(ben) }
@@ -35,7 +35,7 @@ it('two people with one name for their requests, and one person with two writes 
   const { a, b } = await opened(context)
   // A session gives back the write it has under a name, so these come from below it, as another device of theirs or a client of its own sends them
   const write = async (app: LogApplicationSession, [first, ...more]: { topic: string; command: string; input: unknown }[]) => {
-    const { entry, provisionalOutcome } = await app.session.authorCommand({ domain: 'app', ...first!, more, request: { id: 'same' } })
+    const { entry, provisionalOutcome } = await app.session.authorCommand({ ...first!, more, request: { id: 'same' } })
     expect(provisionalOutcome).toMatchObject({ status: 'accepted' })
     for (const each of [a, b, a]) await each.sync()
     return entry
@@ -49,7 +49,7 @@ it('two people with one name for their requests, and one person with two writes 
   ] as const).map(u => ({ ...u, command: u.input.action }))
   const ops = [await write(a, make('one')), await write(b, make('one')), await write(b, make('two')), await write(a, [...make('three'), ...make('three')])]
   for (const app of [a, b]) {
-    const state = (topic: string) => app.session.getEngine('app').getTopicState(topic) as Record<string, Record<string, unknown>>
+    const state = (topic: string) => app.session.getEngine().getTopicState(topic) as Record<string, Record<string, unknown>>
     expect(Object.keys((state('list'))['nodes']!)).toHaveLength(5)
     expect((state('set'))['tags']!['x']).toHaveLength(5)
     expect(Object.keys((state('text'))['nodes']!)).toHaveLength(3 + 3 + 3 + 5 + 5)
@@ -58,7 +58,7 @@ it('two people with one name for their requests, and one person with two writes 
     expect(Object.keys((state('books'))['holds']!)).toHaveLength(5)
   }
   // The app knows them by the same names
-  const made = Object.keys(((a.session.getEngine('app').getTopicState('list') as { nodes: object }).nodes))
+  const made = Object.keys(((a.session.getEngine().getTopicState('list') as { nodes: object }).nodes))
   expect(new Set(made)).toEqual(new Set([...ops.map(entry => commandIdOf(entry, 0)), commandIdOf(ops[3]!, 6)]))
 })
 
@@ -68,7 +68,7 @@ it('a write asked for twice counts twice, its preview has its ids, and the app f
   const preview = (await a.simulate(submission)).states['counter'] as Seen[]
   const op = await a.submit(submission)
   // This session would give back the write it has, so the second comes from below it, as from another device
-  await a.session.authorCommand({ domain: 'app', topic: 'counter', command: 'update', input: 1, more: [{ topic: 'counter', command: 'update', input: 1 }], request: { id: 'plus' } })
+  await a.session.authorCommand({ topic: 'counter', command: 'update', input: 1, more: [{ topic: 'counter', command: 'update', input: 1 }], request: { id: 'plus' } })
   await a.sync()
   const seen = await a.query<Seen[]>('counter', null)
   expect(seen).toHaveLength(4)
@@ -95,7 +95,7 @@ const SENDER = `export default {
 
 it('what a write sent to other topics is applied with it and never again: not by somebody else under its name, nor by its author, nor behind something harmless', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), ada = createLogIdentity(), ben = createLogIdentity()
-  const genesis = await createLog(host, { creator: ada, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sender', 'other', 'drive', 'db', 'repo', 'packages'] }] })
+  const genesis = await createLog(host, { creator: ada })
   await admitPrincipal(host, genesis.logId, { admitter: ada, principalHex: ben.id, role: 'admin' })
   const open = async (identity: typeof ada) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -104,12 +104,12 @@ it('what a write sent to other topics is applied with it and never again: not by
     return app
   }
   const a = await open(ada), imports = await seedStandardModules(a.cas), sender = `cas:sha256-${await a.cas.put(utf8(SENDER), [], 'public')}`
-  for (const topic of ['sender', 'other']) expect((await a.session.bindTopic({ domain: 'app', topic, module: sender, imports: {} })).ok).toBe(true)
+  for (const topic of ['sender', 'other']) expect((await a.session.bindTopic({ topic, module: sender, imports: {} })).ok).toBe(true)
   const config = { takesFrom: ['sender'] }
-  expect((await a.session.bindTopic({ domain: 'app', topic: 'drive', module: imports['chronolog/vfs']!, imports, config })).ok).toBe(true)
-  expect((await a.session.bindTopic({ domain: 'app', topic: 'db', module: imports['chronolog/sql']!, imports, config })).ok).toBe(true)
-  expect((await a.session.bindTopic({ domain: 'app', topic: 'repo', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports, config })).ok).toBe(true)
-  expect((await a.session.bindTopic({ domain: 'app', topic: 'packages', module: imports['chronolog/registry']!, exportName: 'packageRegistry', imports, config: { ...config, releaseTopic: 'sender' } })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'drive', module: imports['chronolog/vfs']!, imports, config })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'db', module: imports['chronolog/sql']!, imports, config })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'repo', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports, config })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'packages', module: imports['chronolog/registry']!, exportName: 'packageRegistry', imports, config: { ...config, releaseTopic: 'sender' } })).ok).toBe(true)
   await a.sync()
   const b = await open(ben)
   const migrated = await a.submit({ updates: [{ topic: 'db', input: { command: 'migrate', arguments: { statements: ['CREATE TABLE t (v INTEGER)'] } } }] })
@@ -123,7 +123,7 @@ it('what a write sent to other topics is applied with it and never again: not by
   const targets = Object.keys(sent), all = targets.map(topic => ({ topic, commands: sent[topic]! }))
   interface Part { readonly topic: string; readonly command: string; readonly input: unknown }
   const write = async (app: LogApplicationSession, [first, ...more]: Part[], id: string) => {
-    const { provisionalOutcome } = await app.session.authorCommand({ domain: 'app', ...first!, more, request: { id } }), engine = app.session.getEngine('app')
+    const { provisionalOutcome } = await app.session.authorCommand({ ...first!, more, request: { id } }), engine = app.session.getEngine()
     await app.sync()
     const parts = [first!, ...more].map((_, i) => engine.getOutcome(provisionalOutcome!.factId, i)?.reason)
     return { status: provisionalOutcome!.status, reason: parts.find(r => r !== undefined && r !== 'ATOMIC_FACT_ROLLED_BACK') }
@@ -168,14 +168,14 @@ const RELAY = `export default {
 
 it('what a write made leads back to the command that sent it, and only a trial says what was sent', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), ada = createLogIdentity()
-  const genesis = await createLog(host, { creator: ada, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['run', 'heard', 'drive'] }] })
+  const genesis = await createLog(host, { creator: ada })
   const a = await LogApplicationSession.open({ genesis, identity: ada, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   context.onTestFinished(() => a.close())
   await a.sync()
   const imports = await seedStandardModules(a.cas), relay = `cas:sha256-${await a.cas.put(utf8(RELAY), [], 'public')}`, config = { takesFrom: ['run'] }
-  expect((await a.session.bindTopic({ domain: 'app', topic: 'run', module: relay, imports: {} })).ok).toBe(true)
-  expect((await a.session.bindTopic({ domain: 'app', topic: 'heard', module: relay, imports: {}, config })).ok).toBe(true)
-  expect((await a.session.bindTopic({ domain: 'app', topic: 'drive', module: imports['chronolog/vfs']!, imports, config })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'run', module: relay, imports: {} })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'heard', module: relay, imports: {}, config })).ok).toBe(true)
+  expect((await a.session.bindTopic({ topic: 'drive', module: imports['chronolog/vfs']!, imports, config })).ok).toBe(true)
   await a.sync()
   const write = (path: string, text: string) => ({ command: 'writeFile', arguments: { path, text } })
   const heard = { topic: 'heard', commands: [{ command: 'note', arguments: {} }] }, files = { topic: 'drive', commands: [write('/a', '1'), write('/b', '2')] }
@@ -190,7 +190,7 @@ it('what a write made leads back to the command that sent it, and only a trial s
   const op = await a.submit({ operationId: 'one', updates }), done = await op.materialized(), id = op.commandIds[1]!
   expect(done).toMatchObject({ outcome: 'accepted' })
   expect(JSON.stringify(done)).not.toContain('applies')
-  const engine = a.session.getEngine('app')
+  const engine = a.session.getEngine()
   for (const outcome of engine.listOutcomes()) expect(outcome).not.toHaveProperty('applies')
   expect(engine.getOutcome(op.id, 1)).toMatchObject({ status: 'accepted', result: id })
 

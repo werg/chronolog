@@ -21,15 +21,14 @@ const BETA = '/model beta\r'
 async function roomPage() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
-    domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs'] }] })
+  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner })
   const ownerStore = new MemoryBytesStore()
   const ada = await LogApplicationSession.open({ genesis, identity: owner, host, store: ownerStore, syncIntervalMs: 0 })
   await ada.sync()
   const std = await seedStandardModules(ada.cas)
   // Spawning without the first quantum needs a pinned descriptor name but never opens it
   const descriptor = `cas:sha256-${await ada.cas.put(new TextEncoder().encode('{}'), [], 'public')}`
-  expect(await ada.session.bindTopic({ domain: 'os', topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
+  expect(await ada.session.bindTopic({ topic: 'procs', module: std['chronolog/proc-tree']!, imports: std,
     config: { derive: { descriptors: [descriptor] } } })).toMatchObject({ ok: true })
   await ada.defineRole('guest', { label: 'Guest', caps: ['read', 'write'] })
   await ada.grant({ subject: SIGNED_IN, role: 'guest', target: 'topic:procs' })
@@ -106,7 +105,7 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     tabB.session.setOnline(false)
     const beta = await write(tabB, 'deliver', { pid: 'bob-fork', kind: 'stdin', data: BETA })
     const opId = (await beta.inspect()).opId
-    const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '')).entries.some(entry => entry.id === opId)
+    const atHost = async () => (await host.pullAfter(genesis.logId, '/', '')).entries.some(entry => entry.id === opId)
     expect(await atHost()).toBe(false)
     // The tab reloads: its session is abandoned, neither synced nor closed
     const reloaded = await open(genesis, page.bob, host, page.bobStore)

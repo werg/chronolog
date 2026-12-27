@@ -35,7 +35,7 @@ describe('authority pages on write replies', () => {
     } })
     const store = new MemoryBytesStore()
     const open = (storage: MemoryBytesStore, connection: LogServiceApi) => LogSession.open({
-      logId: page.logId, identity: owner, host: connection, domains: page.domains, store: storage, now,
+      logId: page.logId, identity: owner, host: connection, genesis: page, store: storage, now,
     })
     const session = await open(store, host)
     await session.bootFromHost()

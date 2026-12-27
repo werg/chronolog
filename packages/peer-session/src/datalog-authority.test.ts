@@ -1,5 +1,5 @@
 import { handIn, said, written, sealed } from './entries.fixture.js'
-import { principalIdHexSync, principalOf, type PrincipalId, KEY_SCHEME } from '@chronolog/canonical'
+import { AUTHORITY_DOMAIN, principalIdHexSync, principalOf, type PrincipalId, KEY_SCHEME } from '@chronolog/canonical'
 import { createHash } from 'node:crypto'
 import { evaluateLogAuthority } from './log-entries.js'
 import { describe, expect, it } from 'vitest'
@@ -47,8 +47,7 @@ import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, groupAdmits, MAX_JOIN_R
 import { writeStatement } from './authority-relations.js'
 import type { AuthorityAssertion, AuthorityGenesis, HostRequestAction, QuorumConfig } from './datalog-authority.js'
 import { programRef } from './program-bodies.js'
-import { domainRecordOf } from './domain-records.js'
-import { authorityRecordOf } from './log-session-genesis.js'
+import { anchorBinding } from './domain-records.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, type LogEntry } from '@chronolog/kernel'
 import {
@@ -412,16 +411,17 @@ describe('authority as signed facts', () => {
     expectReplayAgrees(s)
   })
 
-  it('puts a topic no record lists in the default application domain, never the authority domain', () => {
-    const a = domainRecordOf({ domain: 'a', topics: ['x'], isDefaultDomain: true })
-    const b = domainRecordOf({ domain: 'b', topics: ['y'] })
-    // A log's authority genesis lists the authority record first, marked default
-    const s = setup({ domains: [authorityRecordOf({ authorityFinality: a.finality }), a, b] })
+  it('has each topic in the domain of the nearest name above it that begins one, else in the root', () => {
+    const order = anchorBinding(), s = setup({ settings: { [AUTHORITY_DOMAIN]: { order }, '/': { order }, b: { order }, 'b/c': { order } } })
     const writer = createLogIdentity()
     expect(s.submit(s.owner, admitAs(writer.id, 'writer')).ok).toBe(true)
-    expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'domain:a', inherit: false }]).ok).toBe(true)
-    // `misc` is the session's: written to `a`, so `a`'s cut holds the page grant back from it
-    expect([s.can(writer, 'write', 'topic:misc'), s.can(writer, 'write', 'topic:x'), s.can(writer, 'write', 'topic:y')]).toEqual([false, false, true])
+    const may = () => ['misc', 'bee', 'b', 'b/x', 'b/c', 'b/c/x'].filter(topic => s.can(writer, 'write', `topic:${topic}`))
+    expect(may()).toEqual(['misc', 'bee', 'b', 'b/x', 'b/c', 'b/c/x'])
+    // A cut holds the page's grant back from what is in that domain, and from nothing else
+    expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'topic:b', inherit: false }]).ok).toBe(true)
+    expect(may()).toEqual(['misc', 'bee', 'b/c', 'b/c/x'])
+    expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'topic:/', inherit: false }]).ok).toBe(true)
+    expect(may()).toEqual(['b/c', 'b/c/x'])
   })
 
   it('self-admits with a fresh trusted attestation; the page\'s grants, not the device, decide what it holds', () => {
@@ -667,13 +667,13 @@ describe('host intake of encrypted envelopes', () => {
     const writerPseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'acct:owner',
-      domains: [{ domain: 'private', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
+      settings: { '/': { readers: { group } } },
       initialGroups: [groupEpoch(group, groupKey, [ownerPseudonym.publicKey, writerPseudonym.publicKey])],
       ...extra,
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const factBy = (author: LogPrincipalIdentity) =>
-      written(author, { logId: genesis.logId, domain: 'private', at: Date.now(), commands: [{ topic: 'notes', command: 'add', input: { text: 'x' } }] })
+      written(author, { logId: genesis.logId, domain: '/', at: Date.now(), commands: [{ topic: 'notes', command: 'add', input: { text: 'x' } }] })
     return { host, owner, writer, group, genesis, groupKey, factBy, ownerPseudonym, writerPseudonym }
   }
 
@@ -682,34 +682,34 @@ describe('host intake of encrypted envelopes', () => {
     const intruder = createLogIdentity()
     const seal = { group, key: groupKey }, own = await sealed(factBy(intruder), intruder, seal)
     // Signed honestly as itself: a non-member may not write
-    const asSelf = await handIn(host, genesis.logId, { domain: 'private', ...own })
+    const asSelf = await handIn(host, genesis.logId, { domain: '/', ...own })
     expect(asSelf.ok).toBe(false)
     // In the writer's name: the signature isn't the writer's
     const spoofed = await handIn(host, genesis.logId, {
-      domain: 'private',
+      domain: '/',
       ...await sealed(factBy(writer), intruder, seal),
     })
     expect(spoofed.ok).toBe(false)
     if (!spoofed.ok) expect(spoofed).toMatchObject({ code: 'UNAUTHORIZED', reason: 'not on this log' })
 
     const honest = await sealed(factBy(writer), writer, seal)
-    expect((await handIn(host, genesis.logId, { domain: 'private', ...honest })).ok).toBe(true)
+    expect((await handIn(host, genesis.logId, { domain: '/', ...honest })).ok).toBe(true)
   })
 
   it('accepts hidden authors only under pseudonyms the log lists for the epoch', async () => {
     const { host, owner, writer, group, genesis, groupKey, factBy, writerPseudonym } = await privateLog()
     const hiddenAs = (seed: Uint8Array) =>
       sealed(factBy(writer), writer, { group, key: groupKey, hidden: seed })
-    expect((await handIn(host, genesis.logId, { domain: 'private', ...await hiddenAs(writerPseudonym.seed) })).ok).toBe(true)
+    expect((await handIn(host, genesis.logId, { domain: '/', ...await hiddenAs(writerPseudonym.seed) })).ok).toBe(true)
     // A pseudonym the log never listed is refused, whoever holds the epoch key
     const stranger = createPseudonym()
-    const unlisted = await handIn(host, genesis.logId, { domain: 'private', ...await hiddenAs(stranger.seed) })
+    const unlisted = await handIn(host, genesis.logId, { domain: '/', ...await hiddenAs(stranger.seed) })
     expect(unlisted.ok).toBe(false)
     if (!unlisted.ok) expect(unlisted).toMatchObject({ code: 'UNAUTHORIZED', reason: 'not on this log' })
     // Claiming a listed pseudonym without its seed holds no signature
     const own = await hiddenAs(stranger.seed)
     const claimed = await handIn(host, genesis.logId, {
-      domain: 'private',
+      domain: '/',
       entry: own.entry, keys: [[KEY_SCHEME, writerPseudonym.publicKey]],
     })
     expect(claimed.ok).toBe(false)
@@ -718,7 +718,7 @@ describe('host intake of encrypted envelopes', () => {
       addGroupPseudonyms(host, genesis.logId, { admitter: writer, group, epoch: epochKeyCommitment(groupKey), pseudonyms: [stranger.publicKey] }),
     ).rejects.toThrow(/AUTHORITY_UNAUTHORIZED/u)
     await addGroupPseudonyms(host, genesis.logId, { admitter: owner, group, epoch: epochKeyCommitment(groupKey), pseudonyms: [stranger.publicKey] })
-    expect((await handIn(host, genesis.logId, { domain: 'private', ...await hiddenAs(stranger.seed) })).ok).toBe(true)
+    expect((await handIn(host, genesis.logId, { domain: '/', ...await hiddenAs(stranger.seed) })).ok).toBe(true)
   })
 
   it('rate-limits each hidden sender as its pseudonym, at the per-member limit', async () => {
@@ -727,7 +727,7 @@ describe('host intake of encrypted envelopes', () => {
     })
     const hiddenAs = async (seed: Uint8Array) =>
       handIn(host, genesis.logId, {
-        domain: 'private',
+        domain: '/',
         ...await sealed(factBy(writer), writer, { group, key: groupKey, hidden: seed }),
       })
     expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
@@ -745,13 +745,12 @@ describe('host intake of encrypted envelopes', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'acct:owner',
-      domains: [{ domain: 'pub', isDefaultDomain: true, topics: ['notes'] }],
       ingressRateLimit: { maxPerWindow: 2, windowMs: 10_000 },
     })
     const post = () =>
       handIn(host, genesis.logId, {
-        domain: 'pub',
-        ...written(owner, { logId: genesis.logId, domain: 'pub', at: clock.ms, commands: [{ topic: 'notes', command: 'add', input: { text: 'x' } }] }),
+        domain: '/',
+        ...written(owner, { logId: genesis.logId, domain: '/', at: clock.ms, commands: [{ topic: 'notes', command: 'add', input: { text: 'x' } }] }),
       })
     expect((await post()).ok).toBe(true)
     expect((await post()).ok).toBe(true)
@@ -767,8 +766,8 @@ describe('host intake of encrypted envelopes', () => {
 
   it('refuses an entry in clear for a private domain', async () => {
     const { host, writer, genesis } = await privateLog()
-    const entry = written(writer, { logId: genesis.logId, domain: 'private', at: 5, commands: [{ topic: 'notes', command: 'add', input: {} }] })
-    expect(await handIn(host, genesis.logId, { domain: 'private', ...entry })).toMatchObject({ ok: false, code: 'ENTRY_INVALID' })
+    const entry = written(writer, { logId: genesis.logId, domain: '/', at: 5, commands: [{ topic: 'notes', command: 'add', input: {} }] })
+    expect(await handIn(host, genesis.logId, { domain: '/', ...entry })).toMatchObject({ ok: false, code: 'ENTRY_INVALID' })
   })
 })
 
@@ -783,7 +782,7 @@ describe('host actions need signed facts or signed requests', () => {
     const key1 = generateEpochKey()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'acct:owner',
-      domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
+      settings: { '/': { readers: { group } } },
       initialGroups: [groupEpoch(group, key1)],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
@@ -861,7 +860,7 @@ describe('host actions need signed facts or signed requests', () => {
     const pseudonym = createPseudonym()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'acct:owner',
-      domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
+      settings: { '/': { readers: { group }, authorTime: 'sealed' } },
       initialGroups: [groupEpoch(group, key1, [pseudonym.publicKey])],
     })
     const seal = (epochKey: Uint8Array, pseudonymSeed: Uint8Array) =>
@@ -888,9 +887,9 @@ describe('host actions need signed facts or signed requests', () => {
         logId: genesis.logId,
         identity: member,
         host,
-        domains: genesis.domains,
+        genesis,
         programs: [notes],
-        initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
+        initialBindings: [{ topic: 'notes', programHash: notes.hash, initialState: [] }],
       })
 
     for (const lie of [await seal(generateEpochKey(), pseudonym.seed), await seal(key1, createPseudonym().seed)]) {
@@ -904,7 +903,7 @@ describe('host actions need signed facts or signed requests', () => {
     const honest = session()
     expect((await honest.bootFromHost()).unwrappedLockboxCount).toBe(1)
     expect(keyNo(honest, group, 1)?.key).toEqual(key1)
-    await honest.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'quiet' } })
+    await honest.authorCommand({ topic: 'notes', command: 'add', input: { text: 'quiet' } })
     const synced = await honest.syncWithHost()
     expect(synced.rejected).toEqual([])
     expect(synced.pushedCount).toBe(1)
@@ -1924,7 +1923,7 @@ describe('grants, cuts and seals', () => {
     const s = setup()
     expect(s.submit(s.owner, [grant(SIGNED_IN, 'admin')])).toMatchObject({ ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED' })
     expect(s.submit(s.owner, [grant(ANYONE, 'owner')])).toMatchObject({ ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED' })
-    expect(s.submit(s.owner, [grant('org:github-org:acme', 'admin', 'domain:social')])).toMatchObject({ ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED' })
+    expect(s.submit(s.owner, [grant('org:github-org:acme', 'admin', 'topic:social')])).toMatchObject({ ok: false, code: 'AUTHORITY_ANCHOR_UNBOUNDED' })
     expect(s.submit(s.owner, [grant(account('acct:ally'), 'admin'), grant('grp:finality', 'admin')]).ok).toBe(true)
     // A role without anchor goes to anyone
     expect(s.submit(s.owner, [grant(ANYONE, 'courier')]).ok).toBe(true)
@@ -1935,14 +1934,14 @@ describe('grants, cuts and seals', () => {
     const reader = createLogIdentity()
     expect(s.submit(s.owner, [
       ...admitAs(reader.publicKeyHex, 'reader'),
-      { relation: 'target_policy', target: 'domain:social', inherit: false },
+      { relation: 'target_policy', target: 'topic:social', inherit: false },
       { relation: 'target_policy', target: KEYS, inherit: false },
     ]).ok).toBe(true)
-    expect(s.submit(s.owner, [grant(account('acct:ally'), 'reader', 'domain:social')])).toMatchObject({ ok: false, code: 'AUTHORITY_READ_NOT_PRIVATE' })
+    expect(s.submit(s.owner, [grant(account('acct:ally'), 'reader', 'topic:social')])).toMatchObject({ ok: false, code: 'AUTHORITY_READ_NOT_PRIVATE' })
     // In a public domain the cut limits everything but read: the page's readers still read there
-    expect([s.can(reader, 'read', 'domain:social'), s.can(reader, 'read', KEYS)]).toEqual([true, false])
+    expect([s.can(reader, 'read', 'topic:social'), s.can(reader, 'read', KEYS)]).toEqual([true, false])
     // A role with more than read is what a public cut is for; below a key group's cut, read is limited
-    expect(s.submit(s.owner, [grant(account('acct:ally'), 'writer', 'domain:social')]).ok).toBe(true)
+    expect(s.submit(s.owner, [grant(account('acct:ally'), 'writer', 'topic:social')]).ok).toBe(true)
     expect(s.submit(s.owner, [grant(account('acct:ally'), 'reader', KEYS)]).ok).toBe(true)
   })
 
@@ -2037,7 +2036,7 @@ describe('evaluation work', () => {
       return {
         evaluations: authorityEvaluationCounters.evaluations,
         lookups: authorityCounters.lookups,
-        fuel: res.evaluation.totalFuel,
+        fuel: res.evaluation.work,
       }
     }
     const [small, large] = [measure(1_000), measure(10_000)]

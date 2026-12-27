@@ -32,7 +32,7 @@ const JOIN_PROGRAM = `export default {
       return d.topic(input.topic)
     }
     if (input && input.join) {
-      const prices = ctx.domain('catalog').topic('items')
+      const prices = ctx.domain('/').topic('items')
       const out = {}
       for (const [order, item] of Object.entries(state)) {
         out[order] = { item, price: prices[item] ?? null }
@@ -79,13 +79,7 @@ async function createMultiDomainApp() {
     creator: owner,
     finality: notaryPolicy(host.info().voterId, { quietMs: 200, intervalMs: 0 }),
     trustedIssuers: [service.publicKeyHex],
-    domains: [
-      { domain: 'catalog', isDefaultDomain: true, topics: ['items', 'sqldb'] },
-      { domain: 'public_orders', topics: ['pub_orders'] },
-      { domain: 'team_orders', privacy: { content: { group: TEAM } }, topics: ['orders'] },
-      { domain: 'team_notes', privacy: { content: { group: TEAM } }, topics: ['notes'] },
-      { domain: 'exec_vault', privacy: { content: { group: EXEC } }, topics: ['secrets'] },
-    ],
+    settings: { pub_orders: { readers: 'public' }, orders: { readers: { group: TEAM } }, notes: { readers: { group: TEAM } }, secrets: { readers: { group: EXEC } } },
     initialGroups: [groupEpoch(TEAM, teamKey), groupEpoch(EXEC, execKey)],
   })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -98,15 +92,15 @@ async function createMultiDomainApp() {
   const joinMod = 'cas:sha256-' + await app.cas.put(utf8(JOIN_PROGRAM), [], 'public')
   const sqlMod = 'cas:sha256-' + await app.cas.put(utf8(SQL_CATALOG_PROGRAM), [], 'public')
 
-  for (const [domain, topic, module] of [
-    ['catalog', 'items', catalogMod],
-    ['catalog', 'sqldb', sqlMod],
-    ['public_orders', 'pub_orders', joinMod],
-    ['team_orders', 'orders', joinMod],
-    ['team_notes', 'notes', catalogMod],
-    ['exec_vault', 'secrets', joinMod],
+  for (const [topic, module] of [
+    ['items', catalogMod],
+    ['sqldb', sqlMod],
+    ['pub_orders', joinMod],
+    ['orders', joinMod],
+    ['notes', catalogMod],
+    ['secrets', joinMod],
   ] as const) {
-    const res = await app.session.bindTopic({ domain, topic, module, initialState: {} })
+    const res = await app.session.bindTopic({ topic, module, initialState: {} })
     expect(res).toMatchObject({ ok: true })
   }
   await app.sync()
@@ -124,20 +118,20 @@ describe('Phase 1: cross-domain read-only query()', () => {
 
     // public -> public (topic & nested query)
     expect(await app.query('pub_orders', { join: true })).toEqual({ p1: { item: 'tea', price: 5 } })
-    expect(await app.query('pub_orders', { readDomain: 'catalog', topic: 'items', useQuery: true, args: { id: 'tea' } })).toEqual({ id: 'tea', price: 5, viaQuery: true })
+    expect(await app.query('pub_orders', { readDomain: '/', topic: 'items', useQuery: true, args: { id: 'tea' } })).toEqual({ id: 'tea', price: 5, viaQuery: true })
 
     // private(TEAM) -> public (topic, nested query, and SQLite sibling query)
     expect(await app.query('orders', { join: true })).toEqual({ t1: { item: 'tea', price: 5 } })
-    expect(await app.query('orders', { readDomain: 'catalog', topic: 'sqldb', useQuery: true, args: { id: 'coffee' } })).toEqual({ columns: ['id', 'price'], rows: [['coffee', 9]] })
+    expect(await app.query('orders', { readDomain: '/', topic: 'sqldb', useQuery: true, args: { id: 'coffee' } })).toEqual({ columns: ['id', 'price'], rows: [['coffee', 9]] })
 
     // private(TEAM) -> private(TEAM) (same key group)
-    expect(await app.query('orders', { readDomain: 'team_notes', topic: 'notes' })).toEqual({ memo: 42 })
+    expect(await app.query('orders', { readDomain: 'notes', topic: 'notes' })).toEqual({ memo: 42 })
 
     // Through LogReadView (queryAtSnapshot)
     const view = await app.readView()
     try {
       expect(await view.query('orders', { join: true })).toEqual({ t1: { item: 'tea', price: 5 } })
-      expect(await view.query('orders', { readDomain: 'catalog', topic: 'sqldb', useQuery: true, args: { id: 'coffee' } })).toEqual({ columns: ['id', 'price'], rows: [['coffee', 9]] })
+      expect(await view.query('orders', { readDomain: '/', topic: 'sqldb', useQuery: true, args: { id: 'coffee' } })).toEqual({ columns: ['id', 'price'], rows: [['coffee', 9]] })
     } finally {
       view.release()
     }
@@ -149,13 +143,13 @@ describe('Phase 1: cross-domain read-only query()', () => {
     await app.write('secrets', 'add', { order: 'e1', item: 'gold' })
 
     // public -> private(TEAM): MUST FAIL
-    await expect(app.query('pub_orders', { readDomain: 'team_orders', topic: 'orders' })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:team_orders/u)
-    await expect(app.query('pub_orders', { readDomain: 'team_orders', topic: 'orders', useQuery: true })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:team_orders/u)
+    await expect(app.query('pub_orders', { readDomain: 'orders', topic: 'orders' })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:orders/u)
+    await expect(app.query('pub_orders', { readDomain: 'orders', topic: 'orders', useQuery: true })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:orders/u)
 
     // private(TEAM) -> private(EXEC): MUST FAIL
-    await expect(app.query('orders', { readDomain: 'exec_vault', topic: 'secrets' })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:exec_vault/u)
+    await expect(app.query('orders', { readDomain: 'secrets', topic: 'secrets' })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:secrets/u)
     // private(EXEC) -> private(TEAM): MUST FAIL
-    await expect(app.query('secrets', { readDomain: 'team_orders', topic: 'orders' })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:team_orders/u)
+    await expect(app.query('secrets', { readDomain: 'orders', topic: 'orders' })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:orders/u)
 
     // Unknown domain: MUST FAIL
     await expect(app.query('orders', { readDomain: 'nonexistent', topic: 'x' })).rejects.toThrow(/UNKNOWN_DOMAIN:nonexistent/u)
@@ -181,6 +175,6 @@ describe('Phase 1: cross-domain read-only query()', () => {
     open.push(pubReader)
     await pubReader.sync()
     expect(await pubReader.query('pub_orders', { join: true })).toEqual({ p1: { item: 'tea', price: 5 } })
-    await expect(pubReader.query('pub_orders', { readDomain: 'team_orders', topic: 'orders' })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:team_orders/u)
+    await expect(pubReader.query('pub_orders', { readDomain: 'orders', topic: 'orders' })).rejects.toThrow(/DOMAIN_READ_FORBIDDEN:orders/u)
   }, 60_000)
 })

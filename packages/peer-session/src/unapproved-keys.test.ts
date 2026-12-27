@@ -28,13 +28,13 @@ async function page(options: { readonly private?: boolean; readonly grants?: { s
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().voterId, { quietMs: 60_000, intervalMs: 0 }),
     creator: owner, creatorAccountId: OWNER, grants: options.grants ?? [], trustedIssuers: [host.identity.publicKeyHex],
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'], ...(options.private === true ? { privacy: { content: { group: GROUP } } } : {}) }],
+    settings: { '/': { ...(options.private === true ? { readers: { group: GROUP } } : {}) } },
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(BOOK), [], 'public')}`
-  expect((await setup.bindTopic({ domain: 'app', topic: 'book', module, initialState: { n: 0 } })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'book', module, initialState: { n: 0 } })).ok).toBe(true)
   const open = async (identity: LogPrincipalIdentity) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
@@ -50,7 +50,7 @@ async function page(options: { readonly private?: boolean; readonly grants?: { s
   const attest = (id: LogPrincipalIdentity) => host.issueJoinAttestation(genesis.logId, { deviceHex: id.publicKeyHex, accountId: OWNER, issuedAtMs: Date.now() })
   /** A write of `id` that carries its sign-in, as it would go out beside any join. */
   const write = (id: LogPrincipalIdentity) => written(id, {
-    logId: genesis.logId, domain: 'app', at: Date.now(), commands: [{ topic: 'book', command: 'sign', input: 1 }], notes: [credentialNote(OWNER, attest(id))],
+    logId: genesis.logId, domain: '/', at: Date.now(), commands: [{ topic: 'book', command: 'sign', input: 1 }], notes: [credentialNote(OWNER, attest(id))],
   })
   const book = (app: LogApplicationSession) => app.query<Book>('book', null)
   return { host, genesis, owner, open, a, b, attest, write, book, close: async () => { for (const s of [a, b]) await s.close() } }
@@ -62,7 +62,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const fresh = createLogIdentity()
     const fact = p.write(fresh)
     for (const app of [p.a, p.b]) {
-      await give(app.session, 'app', [fact])
+      await give(app.session, '/', [fact])
       expect(await p.book(app)).toEqual({ n: 1, last: 'member' })
     }
     // The same person's device, once it is let in
@@ -89,7 +89,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const fresh = createLogIdentity()
     const envelope = await sealed(p.write(fresh), fresh, { group: GROUP, key: held.key })
     for (const app of [p.a, p.b]) {
-      await give(app.session, 'app', [envelope])
+      await give(app.session, '/', [envelope])
       expect(await p.book(app)).toEqual({ n: 1, last: 'member' })
     }
     await p.close()
@@ -121,7 +121,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     const fresh = createLogIdentity()
     await p.b.sync()
     for (const app of [p.a, p.b]) {
-      await give(app.session, 'app', [p.write(fresh)])
+      await give(app.session, '/', [p.write(fresh)])
       expect((await p.book(app)).last).toBe('member')
       expect((await p.book(app)).n).toBe(1)
     }
@@ -129,7 +129,7 @@ describe('a key nobody approved, on a page that holds every join for approval', 
     await p.b.sync()
     const open = p.write(fresh)
     for (const app of [p.a, p.b]) {
-      await give(app.session, 'app', [open])
+      await give(app.session, '/', [open])
       expect(await p.book(app)).toEqual({ n: 2, last: 'guest' })
     }
     await p.close()

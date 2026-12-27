@@ -11,7 +11,7 @@ import { loadCommitteeEngine } from '../../peer-session/src/native.js'
 import { steppedClock } from '../../peer-session/src/stepped-clock.fixture.js'
 import { giveVotes } from '../../peer-session/src/votes.fixture.js'
 
-const DOMAIN = 'bank', TOPICS = ['t0', 't1', 't2', 't3', 't4', 't5'], START = 1_766_400_000_000, HOUR = 3_600_000
+const DOMAIN = '/', TOPICS = ['t0', 't1', 't2', 't3', 't4', 't5'], START = 1_766_400_000_000, HOUR = 3_600_000
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
 const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
 afterAll(() => { sandbox.dispose() })
@@ -20,21 +20,21 @@ const amount = (n: number): Uint8Array => { const out = new Uint8Array(8); new D
 const own = config({ split: BigInt(TOPICS.length) })
 
 /** Four voters, and somebody who may only read the log. The program is bound before anything else. */
-async function world(others: readonly string[] = []) {
+async function world() {
   const clock = steppedClock(START + 10 * 60_000), owner = createLogIdentity(), k = Array.from({ length: 4 }, () => createLogIdentity()), guest = createLogIdentity(), ids = k.map(x => x.publicKeyHex)
   const { genesis, entries } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: committeePolicy(ids, 'majority', { quietMs: 100, intervalMs: 0 }),
-    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: [...TOPICS, ...others], factFuel: 10_000_000, finality: committeePolicy(ids, 'majority', { settles: 'topics' }) }],
+    settings: { '/': { limits: { fuel: 10_000_000 }, order: committeePolicy(ids, 'majority', { settles: 'topics' }) } },
     initialAuthority: [...k.flatMap((x, i) => admitAs(x.publicKeyHex, 'writer', `voter-${i}`)), ...admitAs(guest.publicKeyHex, 'reader')],
   })
   const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
   const open = (identity: typeof owner) => LogSession.open({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, modules: { cas, sandbox }, now: clock.now, after: clock.after, store: new MemoryBytesStore(), engine: loadCommitteeEngine,
+    logId: genesis.logId, genesis, identity, modules: { cas, sandbox }, now: clock.now, after: clock.after, store: new MemoryBytesStore(), engine: loadCommitteeEngine,
   })
   const [writer, reader, ...voters] = await Promise.all([owner, guest, ...k].map(open)) as [LogSession, LogSession, ...LogSession[]], all = [writer, reader, ...voters]
   for (const s of all) await give(s, 'authority', entries)
   clock.t += 1
-  expect(await writer.bindTopic({ domain: DOMAIN, topic: TOPICS, module, interpreter: 'batch', config: batchConfig(own), initialState: await putGenesis(cas, rows(PEOPLE.map(p => [utf8(p), amount(1_000)] as const))) })).toMatchObject({ ok: true })
+  expect(await writer.bindTopic({ topic: TOPICS, module, interpreter: 'batch', config: batchConfig(own), initialState: await putGenesis(cas, rows(PEOPLE.map(p => [utf8(p), amount(1_000)] as const))) })).toMatchObject({ ok: true })
   await gossip(all)
   return { clock, open, writer, reader, voters, all, module }
 }
@@ -44,12 +44,12 @@ async function gossip(sessions: readonly LogSession[]): Promise<void> {
   for (let i = 0; i < sessions.length; i++) for (let j = i + 1; j < sessions.length; j++) await reconcilePeerSessions(sessions[i]!, sessions[j]!)
 }
 async function send(s: LogSession, input: Uint8Array): Promise<string> {
-  const bound = await s.boundOf(DOMAIN, 't0', input)
-  return (await s.authorCommand({ domain: DOMAIN, topic: bound!.topics[0]!.name, command: 'entry', input })).factId
+  const bound = await s.boundOf('t0', input)
+  return (await s.authorCommand({ topic: bound!.topics[0]!.name, command: 'entry', input })).factId
 }
-const topicOf = async (s: LogSession, name: string) => (await s.boundOf(DOMAIN, 't0', chase(utf8(name))))!.topics[0]!.name
+const topicOf = async (s: LogSession, name: string) => (await s.boundOf('t0', chase(utf8(name))))!.topics[0]!.name
 const balances = async (s: LogSession) => Object.fromEntries(await Promise.all(PEOPLE.map(async p => {
-  const bytes = await s.query(DOMAIN, 't0', { name: 'fixture/read/1', ask: utf8(p) }) as Uint8Array
+  const bytes = await s.query('t0', { name: 'fixture/read/1', ask: utf8(p) }) as Uint8Array
   return [p, bytes.length === 0 ? 0 : Number(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true))] as const
 })))
 async function until({ clock }: World, sessions: readonly LogSession[], done: () => boolean, ms = 100, turns = 400): Promise<number> {
@@ -86,7 +86,7 @@ describe('a batch program in a domain that settles each topic by itself', () => 
   }, 60_000)
 
   it('a payment and what it is for go in one write: both are in after the same exchange, or neither, on every device', async () => {
-    const w = await world(['shop']), { writer, reader } = w
+    const w = await world(), { writer, reader } = w
     const shop = `cas:sha256-${await cas.put(utf8(`export default {
       reduce(state, tx) {
         const paid = tx.updates.find(u => u.topic !== 'shop')
@@ -95,24 +95,24 @@ describe('a batch program in a domain that settles each topic by itself', () => 
       },
       query(state) { return state },
     }`), [], 'public')}`
-    expect(await writer.bindTopic({ domain: DOMAIN, topic: 'shop', module: shop, initialState: {} })).toMatchObject({ ok: true })
+    expect(await writer.bindTopic({ topic: 'shop', module: shop, initialState: {} })).toMatchObject({ ok: true })
     await gossip(w.all)
     await nextPeriod(w)
     const buy = async (s: LogSession, item: string, input: Uint8Array) => {
-      const { topics: [first] } = (await s.boundOf(DOMAIN, 't0', input))!
-      return (await s.authorCommand({ domain: DOMAIN, topic: 'shop', command: 'order', input: { item }, more: [{ topic: first!.name, command: 'entry', input }] })).factId
+      const { topics: [first] } = (await s.boundOf('t0', input))!
+      return (await s.authorCommand({ topic: 'shop', command: 'order', input: { item }, more: [{ topic: first!.name, command: 'entry', input }] })).factId
     }
     const payment = pays('ada', 'ben', 600), first = await buy(writer, 'lamp', payment)
     await gossip(w.all)
     await until(w, w.all, is(w.all, 'accepted', first))
     // There is not enough left for a second one, which costs the program's unit for that and orders nothing; and nobody orders without paying or without a right to write here
-    const second = await buy(writer, 'chair', pays('ada', 'ben', 600)), { factId: unpaid } = await writer.authorCommand({ domain: DOMAIN, topic: 'shop', command: 'order', input: { item: 'table' } })
+    const second = await buy(writer, 'chair', pays('ada', 'ben', 600)), { factId: unpaid } = await writer.authorCommand({ topic: 'shop', command: 'order', input: { item: 'table' } })
     const stranger = await buy(reader, 'desk', pays('cleo', 'ben', 1)).catch((error: unknown) => String(error))
     await gossip(w.all)
     await until(w, w.all, is(w.all, 'final', first), 1_000)
     for (const s of w.all) {
       expect(await balances(s)).toMatchObject({ ada: 399, ben: 1_600, cleo: 1_000 })
-      expect(await s.query(DOMAIN, 'shop', null)).toEqual({ lamp: Buffer.from(payment).toString('hex') })
+      expect(await s.query('shop', null)).toEqual({ lamp: Buffer.from(payment).toString('hex') })
       expect([second, unpaid].map(id => s.getEngine(DOMAIN).getOutcome(id, 0)?.status)).toEqual(['rejected', 'rejected'])
     }
     expect(stranger).toMatch(/UNAUTHORIZED|^[0-9a-f]{64}$/u)

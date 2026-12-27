@@ -41,18 +41,16 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     const now = () => ms
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const identity = createLogIdentity()
-    const { logId, domains } = await createLog(host, { creator: identity, creatorAccountId: 'writer', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }), domains: [
-      { domain: 'd', isDefaultDomain: true, topics: ['calc'] },
-    ] })
+    const genesis = await createLog(host, { creator: identity, creatorAccountId: 'writer', finality: notaryPolicy(host.identity.publicKeyHex, { quietMs: SLACK_MS, intervalMs: 0 }) }), { logId } = genesis
     const run = writer.invoke.bind(writer)
     let written = 0
     vi.spyOn(writer, 'invoke').mockImplementation(async input =>
       input.method === 'derive' && ++written === 1 ? { ok: true, value: { output: 99, reads: {} } } : run(input))
-    const author = new LogSession({ logId, domains, identity, host, now, modules: { cas, sandbox: writer } })
+    const author = new LogSession({ logId, genesis, identity, host, now, modules: { cas, sandbox: writer } })
     await author.bootFromHost()
-    expect((await author.bindTopic({ domain: 'd', topic: 'calc', module: reducer.ref, imports: {},
+    expect((await author.bindTopic({ topic: 'calc', module: reducer.ref, imports: {},
       config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
-    await author.authorCommand({ domain: 'd', topic: 'calc', command: 'run', input: {}, attest: true })
+    await author.authorCommand({ topic: 'calc', command: 'run', input: {}, attest: true })
     await author.syncWithHost()
     // The service lists the write, then closes its window: the reader finds it final
     await host.vote(logId)
@@ -64,16 +62,16 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
       if (input.method === 'derive' && ++attempts === 2) throw new Error('test:device_unavailable')
       return verify(input)
     })
-    const reader = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
+    const reader = new LogSession({ logId, genesis, identity: createLogIdentity(), host, now,
       modules: { cas, sandbox: verifier, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 }, verify: 'always' } } })
     await reader.bootFromHost()
-    expect(await reader.query('d', 'calc', null)).toEqual([99, 2])
+    expect(await reader.query('calc', null)).toEqual([99, 2])
     expect(attempts).toBe(0)
-    const read = () => reader.queryFinal('d', 'calc', null)
-    await expect(gate === 'read' ? read() : reader.exportCheckpoint('d')).rejects.toThrow('test:device_unavailable')
+    const read = () => reader.queryFinal('calc', null)
+    await expect(gate === 'read' ? read() : reader.exportCheckpoint('/')).rejects.toThrow('test:device_unavailable')
     expect(reader.derivationEvidence).toMatchObject([{ kind: 'overturn' }])
     if (gate === 'checkpoint') {
-      const cp = await reader.exportCheckpoint('d')
+      const cp = await reader.exportCheckpoint('/')
       expect((await rowsIn(cp!)).states.get('calc')).toEqual([1, 2])
     }
     expect(await read()).toMatchObject({ kind: 'final', value: [1, 2] })

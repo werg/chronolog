@@ -5,7 +5,6 @@ import { describe, expect, it } from 'vitest'
 import type { SettlementPolicy } from './log-anchors.js'
 import { verifierProgramsSettled } from './finality-runtime.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
-import type { DomainOptions } from './log-session-types.js'
 
 /**
  * The finality budget (docs/SOVEREIGN_DOMAINS.md §9): what verifier calls a reference workload
@@ -31,19 +30,19 @@ function delta<T>(fn: () => Promise<T>): Promise<{ value: T; counts: Record<(typ
   })
 }
 
-async function openLog(domains: readonly DomainOptions[]) {
+async function openLog() {
   const clock = { t: 1_000_000 }
   const owner = createLogIdentity()
-  const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: AUTHORITY_POLICY, domains: domains.map(d => ({ finality: POLICY, ...d })) })
+  const { genesis, entries: facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: AUTHORITY_POLICY, settings: { '/': { order: POLICY } } })
   const session = new LogSession({
-    logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [LIST],
-    initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),
+    logId: genesis.logId, genesis, identity: owner, programs: [LIST],
+    initialBindings: [{ topic: 'notes', programHash: LIST.hash, initialState: [] }],
     now: () => clock.t,
   })
   await give(session, 'authority', facts)
   // The authority domain's genesis facts final first (a vote listing them, one past their window)
   clock.t += 1
-  await session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: 'first' })
+  await session.authorCommand({ topic: 'notes', command: 'add', input: 'first' })
   await session.publishVotes()
   clock.t += AUTHORITY_POLICY.intervalMs + 1
   await session.publishVotes()
@@ -55,7 +54,7 @@ async function openLog(domains: readonly DomainOptions[]) {
 
 describe('the finality budget', () => {
   it('1,000 writes and 20 votes: no call on write, one call per vote, at most one evaluation each', async () => {
-    const opened = await delta(() => openLog([{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]))
+    const opened = await delta(() => openLog())
     const { clock, session } = opened.value
     // The program compiled once, in the background, while the jet answered
     expect(opened.counts['programs.loads']).toBe(1)
@@ -63,7 +62,7 @@ describe('the finality budget', () => {
     const writes = await delta(async () => {
       for (let i = 0; i < 1_000; i++) {
         clock.t += 1
-        await session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: i })
+        await session.authorCommand({ topic: 'notes', command: 'add', input: i })
       }
     })
     expect(writes.counts).toMatchObject({ 'finality.verifierCalls': 0, 'finality.evaluations': 0, 'finality.violations': 0, 'programs.loads': 0 })
@@ -74,7 +73,7 @@ describe('the finality budget', () => {
       for (let i = 0; i < 20; i++) {
         clock.t += i === 19 ? SLACK : 10
         for (const s of await session.publishVotes()) {
-          if (s.domain === 'notes') notes++
+          if (s.domain === '/') notes++
           else other++
         }
       }
@@ -90,10 +89,10 @@ describe('the finality budget', () => {
     expect(votes.counts['finality.fuel']).toBe(0)
     // The notes signers (roles) are known only through the authority domain's cut (§7): the writes
     // are decided, and final, once its next vote passes them
-    expect(session.finality('notes').finalCount).toBe(1)
+    expect(session.finality().finalCount).toBe(1)
     clock.t += AUTHORITY_POLICY.intervalMs
     await session.publishVotes()
-    expect(session.finality('notes').finalCount).toBe(1_001)
-    expect([...session.finalityRecord('notes').decisions.values()].filter(d => d === 'accepted')).toHaveLength(1_001)
+    expect(session.finality().finalCount).toBe(1_001)
+    expect([...session.finalityRecord().decisions.values()].filter(d => d === 'accepted')).toHaveLength(1_001)
   }, 120_000)
 })

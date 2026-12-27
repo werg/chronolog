@@ -45,16 +45,16 @@ describe('chronolog/source on the page log', () => {
     const owner = createLogIdentity()
     const admin = createLogIdentity()
     const writer = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
+    const genesis = await createLog(host, { creator: owner, finality })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const setupStore = new MemoryBytesStore()
     const setupCas = new ContentAddressedStore({ store: setupStore })
-    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
       modules: { cas: setupCas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
     const imports = await seedStandardModules(new ContentAddressedStore({ store: setupStore }))
-    expect((await setup.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
+    expect((await setup.bindTopic({ topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).ok).toBe(true)
 
     const open = async (identity: typeof owner) => {
       const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -125,7 +125,6 @@ describe('chronolog/source on the page log', () => {
     const genesis = await createLog(host, {
       creator: owner,
       finality,
-      domains: [{ domain: 'os', isDefaultDomain: true, topics: ['stage', 'source'] }],
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await app.sync()
@@ -139,8 +138,8 @@ describe('chronolog/source on the page log', () => {
           query(state) { return state; },
         };
       `), [], 'public')
-      expect((await app.session.bindTopic({ domain: 'os', topic: 'stage', module: `cas:sha256-${stager}`, imports: {} })).ok).toBe(true)
-      expect((await app.session.bindTopic({ domain: 'os', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports, config: { takesFrom: ['stage'] } })).ok).toBe(true)
+      expect((await app.session.bindTopic({ topic: 'stage', module: `cas:sha256-${stager}`, imports: {} })).ok).toBe(true)
+      expect((await app.session.bindTopic({ topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports, config: { takesFrom: ['stage'] } })).ok).toBe(true)
       await app.sync()
 
       const c0 = await commit(app.cas, [], 1_700_000_000, 'Staged base\n')
@@ -203,15 +202,15 @@ describe('chronolog/source on the page log', () => {
 it('a guarded main takes only what was approved, for the revision it was approved on, once', async () => {
   const { host, finality } = anchoringService()
   const owner = createLogIdentity(), passkey = createLogIdentity(), origin = 'https://home.example'
-  const genesis = await createLog(host, { creator: owner, finality, signers: { proofs: { [passkey.id]: 'passkey' } }, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
+  const genesis = await createLog(host, { creator: owner, finality, signers: { proofs: { [passkey.id]: 'passkey' } } })
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, genesis,
     modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
   const imports = await seedStandardModules(cas)
   const program = { topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports }
-  expect((await setup.bindTopic({ domain: 'app', ...program })).ok).toBe(true)
+  expect((await setup.bindTopic({ ...program })).ok).toBe(true)
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   try {
     const first = await commit(cas, [], 1700000000, 'First'), next = await commit(cas, [first.sha], 1700000001, 'Next')

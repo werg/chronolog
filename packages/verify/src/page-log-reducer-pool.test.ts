@@ -77,11 +77,9 @@ async function waitFor(check: () => boolean, what: string, timeoutMs = 60_000, d
 async function logSetup() {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', domains: [
-    { domain: 'fast', isDefaultDomain: true, topics: ['counter'] },
-    { domain: 'slow', topics: ['calc', 'wasi'] },
+  const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', settings: { slow: { readers: 'public' } },
   // The writes of the device go out as it makes them: with the usual half second, what the peer wrote while the pool started would be too late
-  ], finality: sharedPolicy(owner.id, { quietMs: 3_600_000, intervalMs: 3_600_000 }) })
+  finality: sharedPolicy(owner.id, { quietMs: 3_600_000, intervalMs: 3_600_000 }) })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const pkg = async (name: string, source: string, builtins: readonly ChronologBuiltinName[]) =>
     (await putPackageDag(cas, { name, version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': source }, exports: { '.': 'index.mjs' }, builtins }, 'public')).ref
@@ -91,10 +89,10 @@ async function logSetup() {
     host: { module: await pkg('test/spin-host', HOST, ['chronolog:machine']), imports: {} }, maxRamBytes: 1 << 20, maxFuel: 4_000_000_000,
   })
   const setupSandbox = new QuickJsSandbox()
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: setupSandbox } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: setupSandbox } })
   await setup.bootFromHost()
-  expect((await setup.bindTopic({ domain: 'fast', topic: 'counter', module: await pkg('test/counter', COUNTER, []), imports: {}, initialState: { n: 0 } })).ok).toBe(true)
-  expect((await setup.bindTopic({ domain: 'slow', topic: 'calc', module: await pkg('test/deriver', DERIVER, ['chronolog:derive']), imports: {},
+  expect((await setup.bindTopic({ topic: 'counter', module: await pkg('test/counter', COUNTER, []), imports: {}, initialState: { n: 0 } })).ok).toBe(true)
+  expect((await setup.bindTopic({ topic: 'slow/calc', module: await pkg('test/deriver', DERIVER, ['chronolog:derive']), imports: {},
     config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
   const wasi: string[] = []
   for (const loops of WASI_LOOPS) {
@@ -104,15 +102,15 @@ async function logSetup() {
       maxMemoryBytes: 2 * 1024 * 1024, maxFuel: 1_000_000_000_000,
     }))
   }
-  expect((await setup.bindTopic({ domain: 'slow', topic: 'wasi', module: await pkg('test/wasi', WASI_DERIVER, ['chronolog:derive']), imports: {},
+  expect((await setup.bindTopic({ topic: 'slow/wasi', module: await pkg('test/wasi', WASI_DERIVER, ['chronolog:derive']), imports: {},
     config: { derive: { descriptors: wasi } } })).ok).toBe(true)
   await setup.syncWithHost()
   // A peer device of the owner, offline: what it writes reaches the session only by `ingestPeerEntries`
-  const peer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, domains: genesis.domains, modules: { cas, sandbox: setupSandbox } })
+  const peer = new LogSession({ logId: genesis.logId, identity: owner, host: service, genesis, modules: { cas, sandbox: setupSandbox } })
   await peer.bootFromHost()
   await peer.syncWithHost()
   peer.setOnline(false)
-  const { factId: peers } = await peer.authorCommand({ domain: 'fast', topic: 'counter', command: 'add', input: { by: 100 } }), peerFact = held(peer, 'fast', peers)!
+  const { factId: peers } = await peer.authorCommand({ topic: 'counter', command: 'add', input: { by: 100 } }), peerFact = held(peer, '/', peers)!
   return { service, owner, genesis, cas, peerFact, close: () => { setupSandbox.dispose() } }
 }
 
@@ -126,11 +124,11 @@ interface LongCall {
   readonly expected: Record<string, unknown>
 }
 
-const machineCall = (spin: number): LongCall => ({ topic: 'calc', warm: { a: 0, spin: 10 }, long: { a: 7, spin }, expected: { out: { sum: 7 } } })
+const machineCall = (spin: number): LongCall => ({ topic: 'slow/calc', warm: { a: 0, spin: 10 }, long: { a: 7, spin }, expected: { out: { sum: 7 } } })
 const wasiCall = (which: 1 | 2): LongCall => ({
   // The in-process control must exercise the synchronous spin after async Wasm compilation.
   // Warm that binary with a separate intent so the measured call executes it again.
-  topic: 'wasi', warm: { which: which === 1 ? 1 : 0, intentId: '0'.repeat(64) }, long: { which, intentId: String(which).repeat(64) },
+  topic: 'slow/wasi', warm: { which: which === 1 ? 1 : 0, intentId: '0'.repeat(64) }, long: { which, intentId: String(which).repeat(64) },
   expected: { out: { exitCode: 0, stdout: `spun ${WASI_LOOPS[which]}` } },
 })
 
@@ -146,7 +144,7 @@ const poolGrew = (pool: WorkerReducerHost, workers: number, longDone: () => bool
   return grown
 }
 
-/** A long derivation in `slow`; meanwhile a peer fact, a query and a write in `fast`. Returns when each finished, against the long call. */
+/** A long derivation in `slow`; meanwhile a peer fact, a query and a write in the root. Returns when each finished, against the long call. */
 async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, call: LongCall, ready: (longDone: () => boolean) => Promise<void>) {
   const app = await LogApplicationSession.open({
     genesis: fixture.genesis, identity: fixture.owner, host: fixture.service, store: new MemoryBytesStore(), cas: fixture.cas,
@@ -155,16 +153,16 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
   try {
     await app.sync()
     // An app opened before may have sent some of its writes with its votes
-    const count = async () => Number(await app.session.query('fast', 'counter', { kind: 'n' }) ?? 0), before = await count()
+    const count = async () => Number(await app.session.query('counter', { kind: 'n' }) ?? 0), before = await count()
     const write = async (by: number) => {
       const t0 = performance.now()
-      const res = await app.session.authorCommand({ domain: 'fast', topic: 'counter', command: 'add', input: { by } })
+      const res = await app.session.authorCommand({ topic: 'counter', command: 'add', input: { by } })
       expect(res.provisionalOutcome?.status).toBe('accepted')
       return ms(t0)
     }
     // Warm: the programs loaded where they run, and a short derivation done
     await write(1)
-    await app.session.authorCommand({ domain: 'slow', topic: call.topic, command: 'run', input: call.warm })
+    await app.session.authorCommand({ topic: call.topic, command: 'run', input: call.warm })
     // On the host the session was given, not some other
     const warmed = reducerHost.poolStats()
     expect(warmed.workerCalls + warmed.inProcessCalls, 'calls the session ran on its reducer host').toBeGreaterThan(0)
@@ -173,11 +171,11 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
 
     let slowDone = -1
     const t0 = performance.now()
-    const slow = app.session.authorCommand({ domain: 'slow', topic: call.topic, command: 'run', input: call.long })
+    const slow = app.session.authorCommand({ topic: call.topic, command: 'run', input: call.long })
       .then(res => { slowDone = ms(t0); return res })
     await ready(() => slowDone >= 0)
     const startedAt = ms(t0)
-    const ingested = await give(app.session, 'fast', [fixture.peerFact])
+    const ingested = await give(app.session, '/', [fixture.peerFact])
     const ingestAt = ms(t0)
     expect(ingested.added).toHaveLength(1)
     const n = await count() - before
@@ -187,7 +185,7 @@ async function duringLongCall(fixture: Fixture, reducerHost: WorkerReducerHost, 
     const writeAt = ms(t0)
     const res = await slow
     expect(res.provisionalOutcome?.status).toBe('accepted')
-    expect(await app.session.query('slow', call.topic, null)).toMatchObject(call.expected)
+    expect(await app.session.query(call.topic, null)).toMatchObject(call.expected)
     return { startedAt, ingestAt, queryAt, writeAt, slowDone, n, idle, during, finalN: await count() - before }
   } finally {
     await app.close()
@@ -211,7 +209,7 @@ describe('a long reducer call never stalls the page-log session', () => {
         expect(pool.poolStats().workers).toBeGreaterThanOrEqual(3)
       })
       console.log('[reducer-pool] worker pool', JSON.stringify({ ...onPool, stats: pool.poolStats() }))
-      // Everything in `fast` finished before the long call did
+      // Everything in the root finished before the long call did
       expect(onPool.slowDone, JSON.stringify(onPool)).toBeGreaterThan(onPool.writeAt)
       expect(onPool.n).toBe(106)
       expect(onPool.finalN).toBe(111)
