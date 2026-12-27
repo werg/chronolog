@@ -660,13 +660,14 @@ impl Form {
     }
 }
 
-/// Outer proofs of one kind, for whoever only checks them.
+/// Outer proofs of one kind, for whoever only checks them. The root has to be one that the checker made or that comes with its program: a circuit that accepts everything has a root as well. So there is
+/// one only by [`Fold::checker`], and by the list in `folded`.
 pub struct Checker {
-    form: Form,
-    system: System,
+    pub(crate) form: Form,
+    pub(crate) system: System,
 }
 impl Checker {
-    pub fn new(form: Form, root: Root, log_inverse_rate: usize, hiding: bool) -> Self {
+    pub(crate) fn new(form: Form, root: Root, log_inverse_rate: usize, hiding: bool) -> Self {
         let system = form.system(log_inverse_rate, hiding).with_root(root);
         Self { form, system }
     }
@@ -726,9 +727,10 @@ impl Fold {
     /// The same of whatever `tape` has, so that tests can see what a check of the proof says of it.
     pub fn prove_unchecked(&self, tape: &Tape, rng: impl CryptoRng) -> Vec<u8> {
         let numbers: Vec<B128> = tape.public.iter().map(|c| tape.values[*c as usize]).collect();
-        let columns = self.program.columns(tape);
+        let columns = std::cell::Cell::new(self.program.columns(tape));
         let boundary = self.program.boundary(&numbers);
-        let columns = |_| columns.clone();
+        // There is one shard
+        let columns = |_| columns.take();
         let mut proof = (self.system).prove_pinned(Some(&self.pinned), &[], &boundary, columns, rng);
         proof.remove(0)
     }
@@ -778,37 +780,72 @@ pub struct Part<'a> {
     pub proof: Option<(&'a [B128], &'a [u8])>,
 }
 
+impl Part<'_> {
+    /// What only this part says: the roots of its shards, two numbers each, and the product of their ratios.
+    fn own(&self) -> Result<Vec<B128>, Error> {
+        let n = 2 * self.shards + 1;
+        match self.proof {
+            None => Ok(vec![B128::new(0); n]),
+            Some((numbers, _)) if numbers.len() == self.fold.form.n_public => {
+                Ok(numbers[numbers.len() - n..].to_vec())
+            }
+            Some(_) => Err("another number of numbers".into()),
+        }
+    }
+    /// That there is a proof which says this, for the shards from `place` on.
+    fn check(&self, common: &[Num], place: Num, own: &[Num]) -> Result<(), Error> {
+        let numbers = [common, &[place], own].concat();
+        let boundary = self.fold.form.boundary_of(&numbers);
+        let proof = self.proof.map(|(_, proof)| [proof.to_vec()]);
+        self.fold.system.record(&[], &boundary, proof.as_ref().map(|p| &p[..]))
+    }
+}
+/// The shard that each of some parts begins with, if the first one begins with shard 0.
+fn begins<'a>(parts: &'a [Part]) -> impl Iterator<Item = usize> + 'a {
+    parts.iter().scan(0usize, |at, part| {
+        let first = *at;
+        assert!(first.is_multiple_of(part.shards.next_power_of_two()));
+        *at += part.shards;
+        Some(first)
+    })
+}
+
+/// Some parts, one after the other from shard `first` on, as one part: says what [`part`] would say of all their shards.
+pub fn join(in_common: &[B128], first: usize, parts: &[Part]) -> Result<(), Error> {
+    let shards: usize = parts.iter().map(|p| p.shards).sum();
+    assert!(first.is_multiple_of(shards.next_power_of_two()), "shards that begin elsewhere");
+    let common: Vec<Num> = in_common.iter().map(|x| Num::public(*x)).collect();
+    let place = Num::public(system::place(first));
+    let own = parts.iter().map(Part::own).collect::<Result<Vec<_>, _>>()?;
+    let roots: Vec<Vec<Num>> = own
+        .iter()
+        .map(|own| own[..own.len() - 1].iter().map(|x| Num::public(*x)).collect())
+        .collect();
+    let mut all = Num::from(B128::new(1));
+    for (i, (part, at)) in parts.iter().zip(begins(parts)).enumerate() {
+        let ratio = Num::said(own[i][own[i].len() - 1]);
+        part.check(&common, place + Num::from(system::place(at)), &[&roots[i][..], &[ratio]].concat())?;
+        all *= ratio;
+    }
+    Num::public(all.value()).equals(&all);
+    Ok(())
+}
+
 /// The whole check of a proof whose shards are checked in folds of their own: `parts` in the order of the shards. Everything that a part takes for granted is made here, from the statement and the roots.
 pub fn whole(of: &System, boundary: &[Tuples<Num>; 2], parts: &[Part]) -> Result<(), Error> {
     let about = of.record_about(&[], boundary, of.known());
-    // The last numbers of a part: its roots, and the ratio
-    let own = parts.iter().map(|part| {
-        let n = 2 * part.shards + 1;
-        let numbers = part.proof.map(|(numbers, _)| numbers);
-        if numbers.is_some_and(|all| all.len() != part.fold.form.n_public) {
-            return Err("another number of numbers");
-        }
-        let of = |i: usize| numbers.map_or(B128::new(0), |all| all[all.len() - n + i]);
-        Ok((0..n).map(|i| Num::said(of(i))).collect::<Vec<_>>())
-    });
-    let own: Vec<Vec<Num>> = own.collect::<Result<_, _>>()?;
+    let own = parts.iter().map(|part| Ok(part.own()?.into_iter().map(Num::said).collect()));
+    let own = own.collect::<Result<Vec<Vec<Num>>, Error>>()?;
     let roots: Vec<[Num; 2]> = own
         .iter()
         .flat_map(|own| own[..own.len() - 1].as_chunks::<2>().0)
         .copied()
         .collect();
     let shared = of.record_shared(about, &roots);
-    let mut first = 0usize;
+    let common = [&about[..], &shared.by_roots, &shared.numbers].concat();
     let mut ratios = vec![];
-    for (part, own) in parts.iter().zip(&own) {
-        assert!(first.is_multiple_of(part.shards.next_power_of_two()));
-        let place = [Num::from(system::place(first))];
-        let numbers = [&about[..], &shared.by_roots, &shared.numbers, &place, own].concat();
-        let boundary = part.fold.form.boundary_of(&numbers);
-        let proof = part.proof.map(|(_, proof)| [proof.to_vec()]);
-        let proof = proof.as_ref().map(|p| &p[..]);
-        part.fold.system.record(&[], &boundary, proof)?;
-        first += part.shards;
+    for ((part, at), own) in parts.iter().zip(begins(parts)).zip(&own) {
+        part.check(&common, Num::from(system::place(at)), own)?;
         ratios.push(own[own.len() - 1]);
     }
     of.record_balance(boundary, &shared.numbers, &ratios);

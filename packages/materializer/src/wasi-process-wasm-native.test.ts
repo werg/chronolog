@@ -35,7 +35,7 @@ const module = (run: WasiProcessRun) => run.module.slice('cas:sha256-'.length)
 /** A run's proof as a certificate, in a store that has the program. */
 async function certified(name: string, run: WasiProcessRun, o: { readonly cas?: ContentAddressedStore; readonly open?: readonly RunField[]; readonly receipt?: Uint8Array } = {}): Promise<{ cas: ContentAddressedStore; proof: WasiProcessProof }> {
   const cas = o.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() }), { program, receipt } = fixture(name)
-  await putBlobDag(cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name.replace(/-(?:public|hidden).*/u, '')).module}`)), 'public')
+  await putBlobDag(cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name.replace(/-(?:folded|public|hidden).*/u, '')).module}`)), 'public')
   const by = program === undefined ? { engine: 'program', image: module(run) } as const : { engine: 'hidden-program', image: program } as const
   // The native prover takes no proofs into a run, so its journal is the run's name alone
   const proof = await putWasiProcessProof(cas, { profile: 'wasm-native/v1', ...by, receipt: o.receipt ?? receipt, run: { ...run, journal: run.stated.run }, ...(o.open === undefined ? {} : { open: o.open }) })
@@ -66,6 +66,26 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
       expect(derivations.known(request)).toMatchObject({ basis: 'proven', output: run.output })
     }, 120_000)
   }
+
+  it('are taken in their folded form as well, by the same rules', async () => {
+    const name = 'private-balance-folded-public', st = await scenarioStore(asked('private-balance')), run = await runScenario(asked('private-balance'))
+    const { proof } = await certified(name, run, { cas: st.cas })
+    expect((await adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof)).output).toEqual(run.output)
+    const { receipt } = fixture(name)
+    // What it is, its size, and the proof
+    for (const i of [15, 16, 17, receipt.length >> 1, receipt.length - 1]) {
+      await expect(adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, (await certified(name, run, { cas: st.cas, receipt: changed(receipt, i) })).proof), `byte ${i}`).rejects.toThrow('WASI_PROCESS_PROOF')
+    }
+    // Inside, a known program is a hidden one that everybody can name. That is no way around the images that a device trusts
+    const image = bytesToHex(new Uint8Array(readFileSync(at(name, 'known-by.bin')))), hidden = { ...proof, proof: { ...proof.proof, engine: 'hidden-program', image } } as WasiProcessProof
+    await expect(verifyWasiProcessProof(st.cas, hidden)).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+
+    // Of a hidden program
+    const of = 'private-balance-folded-hidden-program', secret = await runScenario(scenario('private-balance')), place = secret.fields.place, commitment = fixture(of).program!
+    const folded = (await certified(of, secret, { cas: st.cas, open: ['outcome'] })).proof
+    expect((await verifyWasiProcessProof(st.cas, folded, { place, trustedJetImages: new Set([commitment]) })).hiding).toBe('own-claim')
+    await expect(verifyWasiProcessProof(st.cas, folded, { place })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+  }, 240_000)
 
   it('answer no other question, and no device takes a wrong one', async () => {
     const name = 'private-balance', st = await scenarioStore(asked(name)), run = await runScenario(asked(name)), { receipt } = fixture(`${name}-public`)

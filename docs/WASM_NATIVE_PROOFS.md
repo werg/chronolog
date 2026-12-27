@@ -33,8 +33,10 @@ through the same functions and options as for the other profiles. A Worker gives
   the runtime lowers first (threads, exceptions), it is not in the program's package, and whoever proved it has to publish it.
 - **A hidden program** (`engine: 'hidden-program'`). `image` is its commitment. The proof of the run doesn't show that the commitment is of a real module, nor that this is the module that the run names: a prover could commit to other code beside the name of a known program. The translation shows that. No
   certificate carries one yet, because it has 18 to 26 MB. So such a proof is refused (`WASI_PROCESS_JET_UNTRUSTED`) unless the device names the commitment in `trustedJetImages`, having checked its translation (`stated::verify_translation`).
-- **Nothing in a proof or its certificate chooses what is trusted.** The closing module, the chips, the classes of sizes, the rate and the number of queries are in the checker. A proof says only how large its tables are.
-- **The verdict** says `hiding: 'own-claim'`: we say why it hides, and nobody else has checked that.
+- **Folded, both of these have one proof whatever number of shards they take** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)), and it is smaller than one that isn't folded. A certificate looks the same. Inside, a known program is a hidden one with a salt that everybody has, and the checker
+  makes its commitment from the module. That is no way around `trustedJetImages`: as a hidden program's image, this commitment is as unknown to a device as any other. A folded translation has one proof, too, and `chronolog_zk_verify_translation` checks it; certificates don't have it yet.
+- **Nothing in a proof or its certificate chooses what is trusted.** The closing module, the chips, the classes of sizes, the rate and the number of queries are in the checker, and so are the circuits of folded proofs (`folded.pins`). A proof says only how large its tables are.
+- **The verdict** says `hiding: 'own-claim'`: we say why it hides, and nobody else has checked that. Of a run with secrets a proof shows its class and its number of shards. A folded one shows one of seven sizes, which are such pairs in steps of two, so never more. The proofs inside of it don't hide, and never leave the prover.
 
 The bytes of a proof are written and read in one place, `checker/src/wire.rs`. They begin with the profile's name, whose number goes up with whatever changes a proof, and with whether the system is a part of it. A proof of another version is refused.
 
@@ -55,7 +57,7 @@ What programs with private state need and don't have yet:
 1. **Translations of hidden programs in a certificate**, folded to the size of one proof. Until then a hidden program is taken only by who checked its translation elsewhere. Programs that all may know, with hidden runs, don't need it.
 2. **Proofs inside of runs** (`given`). `private-history` checks another proof, and has no proof here. It needs folding, and a proof of a run that asks `zk_verify_module`.
 3. **Checks of runs with files**, and proofs of runs that start other programs.
-4. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it.
+4. **A stable form.** Folding and started programs change the proof. Each change is a new version, and old proofs aren't taken after it. The list of circuits, too, is of one source, and changes with the chips, the classes and the modules inside.
 
 ## How it works
 
@@ -113,8 +115,9 @@ An independent reading of the code (2026-12-27) and our own found seven ways to 
 
 The checker has its own tests:
 
-- `checker/tests/refusals.rs`: four proofs hold (`fixtures/`: a public run, a hidden one and a hidden program of `private-balance`, and a public run of `private-notes`). Refused are: each with another run's name or another's proof; another program, also one that differs only in a section that does
-  nothing; a known program shown as a hidden one and the reverse; another commitment; every byte before the proof itself and 136 places in the proofs changed, by two bits each; cut, longer, and with another number of shards; each table larger, smaller, missing or added; every other class; another version.
+- `checker/tests/refusals.rs`: these proofs hold (`fixtures/`): a public run, a hidden one and a hidden program of `private-balance`, a public run of `private-notes`, two folded runs of `private-balance` with a folded translation, and one proof for a list of folded ones. Refused are: each with another run's name or another's proof; another program, also one that differs only in a section that does
+  nothing; a known program shown as a hidden one and the reverse; another commitment; every byte before the proof itself and 136 places in the proofs changed, by two bits each; cut, longer, and with another number of shards; each table larger, smaller, missing or added; every other class; another version. Of
+  folded ones: each with another name, program or commitment, of another size, with a byte changed, cut or longer; a known program's commitment as a hidden one; a proof for a list with another list, another order, or one entry less.
 - `packages/materializer/src/wasi-process-wasm-native.test.ts`: the same as certificates, and as answers to derivations by a device without any option.
 - `node tools/test-receipt-verifier.ts`: the same verdict and fuel in Node, Chromium and workerd.
 - `node tools/make-wasm-native-proofs.ts` makes the fixtures again. A proof has random numbers in it, so its bytes differ each time.

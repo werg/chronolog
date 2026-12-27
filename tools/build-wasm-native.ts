@@ -15,6 +15,7 @@ const run = (what: string, command: string, args: readonly string[], cwd = root)
 })
 
 await run('seal.wasm, translate.wasm and system.wasm', 'bash', ['proofs/wasm-native/seal/build.sh'])
+await run('the list of circuits that check folded proofs', cargo, ['run', '--locked', '--release', '--example', 'folded'], `${root}proofs/wasm-native`)
 await run('the checker and its pins', process.execPath, ['tools/build-wasm-native-checker.ts'])
 await run('the prover of a session', process.execPath, ['tools/build-wasm-native-prover.ts'])
 await run('the example proofs', process.execPath, ['tools/make-wasm-native-proofs.ts'])

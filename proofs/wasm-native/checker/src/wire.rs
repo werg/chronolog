@@ -1,6 +1,11 @@
 //! A proof as bytes. This is the one place that knows the form, and [`FORMAT`] changes with whatever changes a proof: chips, sizes, the closing module, rates, hashes.
 
-use chronolog_wasm_native::{sizes::Sizes, stated::Shards};
+use chronolog_wasm_native::{
+    batch::Entry,
+    folded::{Folded, What},
+    sizes::Sizes,
+    stated::Shards,
+};
 
 /// What a proof begins with. The profile in `packages/materializer/src/wasi-process-verifier.ts` has the same name.
 pub const FORMAT: &[u8] = b"wasm-native/v1\0";
@@ -37,12 +42,50 @@ pub fn write(with: With, shards: &Shards) -> Vec<u8> {
     out
 }
 
-/// None unless these are all the bytes of a proof, written as [`write`] does.
-pub fn read(bytes: &[u8]) -> Option<(With, Shards)> {
+/// Stand where another proof says [`With`] what it is. 3 is for something else.
+const FOLDED_RUN: u8 = 2;
+const FOLDED_TRANSLATION: u8 = 4;
+const BATCH: u8 = 5;
+
+/// One proof for all shards. Which circuit checks it is found by its size in the checker's own list, so there is nothing about that here.
+pub fn write_folded(what: What, of: &Folded) -> Vec<u8> {
+    let what = match what {
+        What::Run => FOLDED_RUN,
+        What::Translation => FOLDED_TRANSLATION,
+    };
+    [FORMAT, &[what, of.size], &of.proof].concat()
+}
+
+/// One proof of a list of folded ones (`batch`). The list isn't in it.
+pub fn write_batch(proof: &[u8]) -> Vec<u8> {
+    [FORMAT, &[BATCH], proof].concat()
+}
+
+/// What the bytes of a proof can be.
+#[derive(Clone, Debug)]
+pub enum Read {
+    Shards(With, Shards),
+    Folded(What, Folded),
+    Batch(Vec<u8>),
+}
+
+/// None unless these are all the bytes of a proof, written as [`write`] or [`write_folded`] does.
+pub fn read(bytes: &[u8]) -> Option<Read> {
     if bytes.len() > MAX_BYTES {
         return None;
     }
     let mut rest = bytes.strip_prefix(FORMAT)?;
+    if let [what @ (FOLDED_RUN | FOLDED_TRANSLATION), size, proof @ ..] = rest {
+        let what = match *what {
+            FOLDED_RUN => What::Run,
+            _ => What::Translation,
+        };
+        let (size, proof) = (*size, proof.to_vec());
+        return Some(Read::Folded(what, Folded { size, proof }));
+    }
+    if let [BATCH, proof @ ..] = rest {
+        return Some(Read::Batch(proof.to_vec()));
+    }
     let [with, kind, n] = *take(&mut rest, 3)? else {
         return None;
     };
@@ -70,8 +113,39 @@ pub fn read(bytes: &[u8]) -> Option<(With, Shards)> {
         let len = number(&mut rest)?;
         proofs.push(take(&mut rest, len)?.to_vec());
     }
-    rest.is_empty().then_some((with, Shards { sizes, proofs }))
+    rest.is_empty()
+        .then_some(Read::Shards(with, Shards { sizes, proofs }))
 }
+
+/// The bytes of a list, as [`read_list`] reads them.
+pub fn write_list(of: &[Entry]) -> Vec<u8> {
+    let one = |entry: &Entry| match entry {
+        Entry::Run { name, program } => [&[RUN][..], name, program].concat(),
+        Entry::Translation { program } => [&[TRANSLATION][..], program].concat(),
+    };
+    of.iter().flat_map(one).collect()
+}
+/// A list for a batch: for each entry [`RUN`] and 64 bytes, the run's name and what its program is known by, or [`TRANSLATION`] and 32, what the program is known by. None if there is anything else.
+pub fn read_list(mut rest: &[u8]) -> Option<Vec<Entry>> {
+    let mut all = vec![];
+    let digest = |rest: &mut &[u8]| <[u8; 32]>::try_from(take(rest, 32)?).ok();
+    while let Some((kind, after)) = rest.split_first() {
+        rest = after;
+        all.push(match *kind {
+            RUN => Entry::Run {
+                name: digest(&mut rest)?,
+                program: digest(&mut rest)?,
+            },
+            TRANSLATION => Entry::Translation {
+                program: digest(&mut rest)?,
+            },
+            _ => return None,
+        });
+    }
+    Some(all)
+}
+const RUN: u8 = 1;
+const TRANSLATION: u8 = 2;
 
 fn take<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     let (head, tail) = rest.split_at_checked(n)?;

@@ -68,8 +68,12 @@ const sp1Proofs = await Promise.all((await readdir(sp1Fixtures)).sort().map(asyn
 assert(risc0Proofs.some(p => p.image === undefined) && risc0Proofs.some(p => p.image !== undefined), 'a proof on the reference image and one on a jet')
 assert(sp1Proofs.length > 0, 'at least one SP1 Mode B receipt')
 /** By name, the program of each: one that is hidden has a commitment beside it. */
-const WASM_NATIVE = { 'private-balance-hidden-program': 'private-balance', 'private-balance-hidden-run': 'private-balance', 'private-balance-public': 'private-balance', 'private-notes-public': 'private-notes' }
-assert.deepEqual((await readdir(wasmNativeFixtures)).sort(), Object.keys(WASM_NATIVE), 'the Wasm-native proofs are those that there have to be')
+const WASM_NATIVE = {
+  'private-balance-folded-hidden-program': 'private-balance', 'private-balance-folded-public': 'private-balance',
+  'private-balance-hidden-program': 'private-balance', 'private-balance-hidden-run': 'private-balance', 'private-balance-public': 'private-balance', 'private-notes-public': 'private-notes',
+}
+// A proof for a list of runs says no single one, so no certificate has it: checker/tests/refusals.rs has its tests
+assert.deepEqual((await readdir(wasmNativeFixtures)).sort(), [...Object.keys(WASM_NATIVE), 'private-balance-folded-batch'].sort(), 'the Wasm-native proofs are those that there have to be')
 const wasmNativeProofs = await Promise.all(Object.entries(WASM_NATIVE).map(async ([name, program]) => {
   const base64 = async (file: string) => (await readFile(file)).toString('base64'), dir = `${wasmNativeFixtures}/${name}`
   return {

@@ -7,12 +7,19 @@ use chronolog_wasm_native::{
     record::{Num, Step, Tape, record},
 };
 use binius_verifier::config::B128;
-use steps::run;
+use steps::run_as;
 
 #[test]
 fn a_check_is_the_same_for_all_and_holds_for_a_proof() {
-    for (products, shards) in [(false, 1), (true, 1), (true, 3)] {
-        let (system, boundary, proof) = run(products, shards);
+    // The last ones hide, so that the check has another proof around it
+    for (products, shards, pinned, hiding) in [
+        (false, 1, None, false),
+        (true, 1, None, false),
+        (true, 3, None, false),
+        (false, 1, None, true),
+        (true, 2, Some(9), true),
+    ] {
+        let (system, boundary, proof) = run_as(&[7], products, pinned, shards, 1, hiding);
         let tape = |b: &Boundary, proof: Option<&[Vec<u8>]>| -> (bool, Tape) {
             let (out, tape) = record(|| system.record(&[B128::new(7).into()], &b.numbers(Num::public), proof));
             (out.is_ok(), tape)

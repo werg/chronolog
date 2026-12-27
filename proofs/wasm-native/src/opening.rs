@@ -556,7 +556,7 @@ pub struct Known<E> {
 }
 impl<E> Known<E> {
     /// With every value in the open.
-    pub fn open(self, value: impl Fn(&E) -> Option<B128>) -> Option<Known<B128>> {
+    pub fn open<T>(self, value: impl Fn(&E) -> Option<T>) -> Option<Known<T>> {
         let all = |v: Vec<E>| v.iter().map(&value).collect::<Option<Vec<_>>>();
         let maybe = |v: Option<E>| match v {
             None => Some(None),

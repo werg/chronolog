@@ -59,12 +59,23 @@ pub fn run_of(
     shards: usize,
     seed: u64,
 ) -> (System, Boundary, Vec<Vec<u8>>) {
+    run_as(statement, products, pinned, shards, seed, false)
+}
+#[allow(dead_code)]
+pub fn run_as(
+    statement: &[u64],
+    products: bool,
+    pinned: Option<u64>,
+    shards: usize,
+    seed: u64,
+    hiding: bool,
+) -> (System, Boundary, Vec<Vec<u8>>) {
     let log = 7;
     let mut chips = vec![(step(products), log)];
     if pinned.is_some() {
         chips.push((note(), 4));
     }
-    let mut system = System::new(chips, 2, false, shards);
+    let mut system = System::new(chips, 2, hiding, shards);
     let pins = pinned.map(|word| {
         let pins = [1, 5, 1, word];
         (system.pin(&[vec![], pins.to_vec()]), pins)

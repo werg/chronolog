@@ -541,6 +541,9 @@ pub mod blake {
 /// What a hidden program is known by: the SHA-256 of this, a salt, its module's hash, and the BLAKE3 of its file.
 pub const COMMITMENT: &[u8; 32] = b"chronolog-wasm-native/program/v1";
 
+/// The salt of programs that nobody hides, so that everybody makes the same commitment from a module. Only their runs can be without a salt of their own: the answer to a derivation is.
+pub const OPEN: &[u8; 32] = b"a program that everybody may see";
+
 /// Whose runs are proved.
 #[derive(Clone, Debug, Default)]
 pub struct Program {

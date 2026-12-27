@@ -21,7 +21,7 @@ use crate::{
     chip::Chip,
     record::Num,
     lower::{self, At, Role},
-    machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
+    machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, OPEN, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, has_places, log_committed, time},
     wide::{Pinned, Root},
@@ -320,12 +320,24 @@ pub fn hide(module: &[u8], salt: [u8; 32]) -> Result<(Program, Secret), Error> {
     if salt == [0; 32] {
         return Err("a salt of zeros hides nothing".into());
     }
+    if salt == *OPEN {
+        return Err("a salt that all may know hides nothing".into());
+    }
+    with_salt(module, salt)
+}
+
+fn with_salt(module: &[u8], salt: [u8; 32]) -> Result<(Program, Secret), Error> {
     let program = Program {
         guest: Some(unit(module, Role::Guest)?),
         ..hidden()
     };
     let module = blob_dag_hash(module);
     Ok((program, Secret { salt, module }))
+}
+
+/// A program that all may know, as a hidden one: for proofs whose circuits are the same for all programs. A verifier makes the commitment from the module itself ([`commitment`]).
+pub fn in_the_open(module: &[u8]) -> Result<(Program, Secret), Error> {
+    with_salt(module, *OPEN)
 }
 
 /// What the program is known by.
@@ -466,6 +478,47 @@ impl<'a> Setup<'a> {
             pinned(lines, &self.system, self.log_inverse_rate).expect("it can't fail")
         });
         self.system.prove_pinned(pinned.as_deref(), &[], boundary, columns, rng)
+    }
+}
+
+/// Proofs of one class at one rate that a fold hides, so that they don't hide themselves.
+pub(crate) struct Class {
+    program: Program,
+    lines: Option<KnownLines>,
+    class: usize,
+    pub(crate) shards: usize,
+    log_inverse_rate: usize,
+    pub(crate) system: Arc<System>,
+}
+impl Class {
+    pub(crate) fn new(
+        program: Program,
+        class: usize,
+        shards: usize,
+        log_inverse_rate: usize,
+    ) -> Result<Self, Error> {
+        let lines = lines(&program);
+        let sizes = Sizes::Class(class);
+        let system = Setup::new(&program, lines.as_ref(), &sizes, shards, log_inverse_rate, false)?.system;
+        Ok(Self {
+            program,
+            lines,
+            class,
+            shards,
+            log_inverse_rate,
+            system,
+        })
+    }
+
+    pub(crate) fn prove(&self, run: &Run, mut rng: impl CryptoRng) -> Vec<Vec<u8>> {
+        let sizes = of_class(kind(&self.program), self.class, self.shards);
+        let shards = run.split_into(self.shards, sizes, &mut rng);
+        let setup = Setup {
+            system: self.system.clone(),
+            lines: self.lines.as_ref(),
+            log_inverse_rate: self.log_inverse_rate,
+        };
+        setup.prove(&self.program.boundary(&run.shown), run, &shards, rng)
     }
 }
 

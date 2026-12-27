@@ -8,11 +8,14 @@ use std::path::Path;
 use chronolog_run_statement as statement;
 use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_native::{
+    batch::{Batch, Entry},
+    folded::{SetUp, What},
+    machine::Run,
     slices::{self, FULL, Kept, Slice},
     stated::{self, Question},
 };
 use chronolog_wasm_native_checker::{
-    By, holds, program, unpinned,
+    By, all_hold, holds, program, translated, unpinned,
     wire::{self, With},
 };
 use rand::rng;
@@ -30,6 +33,68 @@ const MOST_STEPS: u64 = 1 << 24;
 const MOST_WORDS: usize = 1 << 27;
 /// What a program is hidden by. It is a test's, so everybody may know it.
 const PROGRAM_SALT: [u8; 32] = [0x77; 32];
+
+/// Of which each kind of folded proof is made, too: a run of the program that is known, one of it as a hidden one, and its translation. And one proof for these three.
+const FOLDED: &str = "private-balance";
+
+/// `of`: what is asked in the open, and what a hidden program is asked.
+fn folded(out: &str, name: &str, module: &[u8], [public, secret]: [Question; 2]) {
+    let write = |kind: &str, file: &str, what: What, run: &Run, says: &[u8], keep: &[(&str, &[u8])]| {
+        let start = std::time::Instant::now();
+        let size = what.size_for(run).expect("a size that is large enough");
+        let with = SetUp::new(what, size).expect("a circuit that is in the list");
+        let proof = with.prove(run, says, rng()).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
+        let bytes = wire::write_folded(what, &proof);
+        let dir = Path::new(out).join(format!("{name}-folded-{kind}"));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        for (file, bytes) in keep.iter().chain([&(file, &bytes[..])]) {
+            std::fs::write(dir.join(file), bytes).expect("written");
+        }
+        println!("{name} folded {kind} {file}: {} bytes, {:?}", bytes.len(), start.elapsed());
+        (bytes, proof)
+    };
+    let mut all = vec![];
+    let open = stated::in_the_open(module).expect("a program");
+    let hidden = stated::hide(module, PROGRAM_SALT).expect("a program");
+    for (kind, (program, secret), of) in [
+        ("public", &open, public),
+        ("hidden-program", &hidden, secret),
+    ] {
+        let (run, id, known_by) =
+            stated::run(program, Some(secret), &of, MOST_STEPS).expect("a run");
+        let known_by = known_by.expect("a commitment");
+        let mut keep = vec![("run.bin", &id[..])];
+        let by = if kind == "public" {
+            keep.push(("known-by.bin", &known_by));
+            By::Module(module)
+        } else {
+            keep.push(("program.bin", &known_by));
+            By::Hidden(known_by)
+        };
+        let (bytes, proof) = write(kind, "proof.bin", What::Run, &run, &[id, known_by].concat(), &keep);
+        assert!(holds(&bytes, &id, by), "{name} folded {kind}");
+        let program = known_by;
+        all.push((Entry::Run { name: id, program }, proof));
+    }
+    let (_, run, known_by) =
+        stated::run_translation(module, &hidden.1, 1 << 28).expect("a translation");
+    let file = "translation.bin";
+    let (bytes, proof) = write("hidden-program", file, What::Translation, &run, &known_by, &[]);
+    assert!(translated(&bytes, &known_by), "{name} folded translation");
+    all.push((Entry::Translation { program: known_by }, proof));
+
+    let start = std::time::Instant::now();
+    let given: Vec<_> = all.iter().map(|(entry, proof)| (*entry, proof)).collect();
+    let proof = Batch::new().and_then(|with| with.prove(&given, rng()));
+    let proof = wire::write_batch(&proof.expect("a batch"));
+    let list = wire::write_list(&given.iter().map(|(entry, _)| *entry).collect::<Vec<_>>());
+    assert!(all_hold(&proof, &list), "{name} batch");
+    let dir = Path::new(out).join(format!("{name}-folded-batch"));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    std::fs::write(dir.join("proof.bin"), &proof).expect("written");
+    std::fs::write(dir.join("list.bin"), &list).expect("written");
+    println!("{name} folded batch: {} bytes, {:?}", proof.len(), start.elapsed());
+}
 
 fn main() {
     let out = std::env::args().nth(1).expect("a directory");
@@ -90,6 +155,11 @@ fn main() {
             let took = start.elapsed();
             println!("{name} {kind}: {} bytes, {took:?}", bytes.len());
         };
+        if name == FOLDED {
+            let public = of([0; 32], vec![]);
+            let secret = of(asked.salt, asked.place.clone());
+            folded(&out, name, &module, [public, secret]);
+        }
         for (kind, program, secret, of) in runs.into_iter().filter(|r| kinds.contains(&r.0)) {
             let start = std::time::Instant::now();
             let proof = stated::prove(program, secret, &of, MOST_STEPS, MOST_WORDS, rng())

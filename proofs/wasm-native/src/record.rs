@@ -458,7 +458,7 @@ const NODE: How = How {
     flags: CHUNK_START | CHUNK_END | HASH_ROOT,
 };
 /// BLAKE3.
-fn hash_of(all: &[Num]) -> [Num; 2] {
+pub(crate) fn hash_of(all: &[Num]) -> [Num; 2] {
     /// `root`: the flag that the last compression of all has.
     fn part(all: &[Num], first: u32, root: u32) -> [Num; 2] {
         if all.len() > 64 {

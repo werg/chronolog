@@ -3,7 +3,7 @@
 //! A hiding proof is the same argument inside of another: every number that the prover says is hidden under a random one, and a proof in the wrapper of Binius64 (Iron Spartan) shows that the verifier
 //! would have been content with what is hidden. The tables themselves are masked. What it doesn't hide is how large they are.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use binius_alloc::BufferPool;
 use binius_core::{Word, constraint_system::InoutSegment};
@@ -25,12 +25,8 @@ use binius_math::{
     ntt::{NeighborsLastMultiThread, domain_context::GaoMateerPreExpanded},
 };
 use binius_prover::protocols::shift::KeyCollection;
-use binius_spartan_frontend::{compiler::compile, constraint_system::WitnessLayout};
 use binius_spartan_prover::wrapper::{ReplayChannel, ZKWrappedProverChannel};
-use binius_spartan_verifier::{
-    constraint_system::ConstraintSystemPadded,
-    wrapper::{IronSpartanBuilderChannel, ZKWrappedVerifierChannel},
-};
+use binius_spartan_verifier::wrapper::IronSpartanBuilderChannel;
 use binius_transcript::{ProverTranscript, VerifierTranscript, fiat_shamir::Challenger};
 use binius_verifier::{
     config::B128,
@@ -41,6 +37,7 @@ use rayon::prelude::*;
 
 use crate::{
     Error, arith,
+    around::{Around, Hidden, Number, known},
     bus::{self, Boundary, Known, Tuples},
     chip::{Chip, Columns, field, halves},
     drawn::{Drawn, Suite, TARGET, n_queries},
@@ -134,12 +131,7 @@ pub struct System {
     shards: usize,
     compiler: BaseFoldVerifierCompiler<B128>,
     /// For hiding: the proof around the proof.
-    outer: Option<Outer>,
-}
-
-struct Outer {
-    verifier: binius_spartan_verifier::IOPVerifier<B128>,
-    layout: Arc<WitnessLayout<B128>>,
+    outer: Option<Around>,
 }
 
 type Checked<C, E> = Result<(C, Vec<E>, E), Error>;
@@ -149,6 +141,22 @@ struct Open<'a, E> {
     chips: Vec<arith::Known<'a, E>>,
     bus: Known<E>,
     tables: opening::Known<E>,
+}
+impl<'a, E> Open<'a, E> {
+    /// With every value in the open.
+    fn open<T>(self, value: impl Fn(&E) -> Option<T>) -> Option<Open<'a, T>> {
+        let all = |of: Vec<E>| of.iter().map(&value).collect::<Option<Vec<_>>>();
+        let chips = self.chips.into_iter().map(|c| c.open(&value));
+        Some(Open {
+            chips: chips.collect::<Option<_>>()?,
+            bus: Known {
+                ratio: value(&self.bus.ratio)?,
+                drawn: all(self.bus.drawn)?,
+                claimed: all(self.bus.claimed)?,
+            },
+            tables: self.tables.open(&value)?,
+        })
+    }
 }
 
 impl System {
@@ -180,22 +188,7 @@ impl System {
                 verify_iop(&chips, &setups, &wide, about, &mut builder)
                     .expect("a dry run accepts everything"),
             );
-            let (cs, layout) = compile(builder.finish());
-            if std::env::var_os("WASM_NATIVE_TIMES").is_some() {
-                eprintln!(
-                    "around it: {} public, {} random, {} private, {} products",
-                    cs.n_public(),
-                    cs.n_precommit(),
-                    cs.n_private(),
-                    cs.mul_constraints().len()
-                );
-            }
-            Outer {
-                verifier: binius_spartan_verifier::IOPVerifier::new(ConstraintSystemPadded::new(
-                    cs,
-                )),
-                layout: Arc::new(layout.with_blinding()),
-            }
+            Around::new(builder)
         });
         // In the order in which they are committed: the random numbers that hide, then all of the inner proof, then the rest of the outer one
         if let Some(o) = &outer {
@@ -469,6 +462,11 @@ impl System {
         1 + bus::n_gammas(&self.chips())
     }
 
+    /// How many numbers `in_common` has.
+    pub(crate) fn n_in_common(&self) -> usize {
+        4 + self.n_shared()
+    }
+
     /// The checks of some shards of several, and the product of their ratios. Their places are `first` with 0, 1, … added into the upper word, so `first` is a multiple of a power of two that isn't less
     /// than their number (`place`).
     pub(crate) fn record_shards(
@@ -513,7 +511,7 @@ impl System {
         // Only said to the channel, which has them in cells
         let about = About {
             all: words(own),
-            hiding: false,
+            hiding: self.outer.is_some(),
             roots: by_roots.map(words),
         };
         let (channel, first, ratio) = self.check(about, channel)?;
@@ -537,61 +535,35 @@ impl System {
     /// That one shard's rows are right. Returns `beta` and the `gammas`, and the ratio of its products.
     fn verify_one(&self, about: About, proof: &[u8]) -> Result<(Vec<B128>, B128), Error> {
         let mut transcript = VerifierTranscript::new(Drawn::default(), proof.to_vec());
-        let shown = match &self.outer {
-            None => {
-                let (_, first, ratio) = self.check(about, hashes(&mut transcript))?;
-                (first, ratio)
-            }
-            Some(outer) => {
-                let commitment = self.wide.receive(&mut hashes(&mut transcript))?;
-                let channel = self
-                    .compiler
-                    .create_channel_from_transcript::<Suite, _, _>(&mut transcript);
-                let mut channel =
-                    ZKWrappedVerifierChannel::new(channel, &outer.verifier, outer.layout.clone())?;
-                let open = time("inner", || {
-                    verify_iop(&self.chips, &self.setups, &self.wide, about, &mut channel)
-                })?;
-                let value = |e: &_| channel.public_value(e);
-                let values = |all: &[_]| all.iter().map(value).collect::<Option<Vec<_>>>();
-                let bus = (|| {
-                    Some(Known {
-                        ratio: value(&open.bus.ratio)?,
-                        drawn: values(&open.bus.drawn)?,
-                        claimed: values(&open.bus.claimed)?,
-                    })
-                })();
-                let chips = open
-                    .chips
-                    .into_iter()
-                    .map(|c| c.open(value))
-                    .collect::<Option<_>>();
-                let tables = open.tables.open(value);
-                time("wrapped", || channel.finish())?;
-                let open = chips
-                    .zip(bus)
-                    .zip(tables)
-                    .map(|((chips, bus), tables)| Open { chips, bus, tables })
-                    .ok_or("a value that should be in the open is hidden")?;
-                self.check_open(open, commitment, &mut hashes(&mut transcript))?
-            }
-        };
+        let (_, first, ratio) = self.check(about, hashes(&mut transcript))?;
         transcript.finalize()?;
-        Ok(shown)
+        Ok((first, ratio))
     }
 
-    /// All of the check of one shard that doesn't hide, but for whether the bus is balanced: returns `beta` and the `gammas`, and the ratio of the shard's products. The channel can be a proof's bytes,
-    /// or whatever writes down what a check does.
+    /// All of the check of one shard, but for whether the bus is balanced: returns `beta` and the `gammas`, and the ratio of the shard's products. The channel can be a proof's bytes, or whatever writes
+    /// down what a check does.
     pub(crate) fn check<C>(&self, about: About, mut channel: C) -> Checked<C, C::Elem>
     where
         C: KnownRoots + GrindingVerifierChannel,
-        C::Elem: FieldOps<Scalar = B128> + From<B128> + 'static,
+        C::Elem: Number,
     {
-        assert!(self.outer.is_none(), "a proof that hides");
         let commitment = self.wide.receive(&mut channel)?;
         let mut channel = self.compiler.create_channel(channel);
-        let open = verify_iop(&self.chips, &self.setups, &self.wide, about, &mut channel)?;
-        let mut channel = time("own oracles", || channel.finish())?;
+        let (mut channel, open) = match &self.outer {
+            None => {
+                let open = verify_iop(&self.chips, &self.setups, &self.wide, about, &mut channel)?;
+                (time("own oracles", || channel.finish())?, open)
+            }
+            Some(around) => {
+                let mut channel = Hidden::new(channel, around)?;
+                let open = time("inner", || {
+                    verify_iop(&self.chips, &self.setups, &self.wide, about, &mut channel)
+                })?;
+                let open = open.open(known);
+                let open = open.ok_or("a value that should be in the open is hidden")?;
+                (time("wrapped", || channel.finish())?, open)
+            }
+        };
         let (first, ratio) = self.check_open(open, commitment, &mut channel)?;
         Ok((channel, first, ratio))
     }

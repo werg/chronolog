@@ -130,7 +130,12 @@ fn a_hidden_program_has_proofs() {
         ..of
     };
     assert!(stated::run(&program, Some(&secret), &public, 1 << 24).is_err());
-    assert!(stated::run(&known, None, &public, 1 << 24).is_ok());
+    let (_, name, _) = stated::run(&known, None, &public, 1 << 24).unwrap();
+    // But for one that nobody hides, whose run has the same name as if it were known
+    let (open, by_all) = stated::in_the_open(&module).unwrap();
+    let (_, same, known_by) = stated::run(&open, Some(&by_all), &public, 1 << 24).unwrap();
+    assert_eq!((same, known_by), (name, stated::commitment(&open, &by_all)));
+    assert!(stated::hide(&module, *b"a program that everybody may see").is_err());
 }
 
 /// Rows of a hidden program that its file doesn't have, or that say something else.

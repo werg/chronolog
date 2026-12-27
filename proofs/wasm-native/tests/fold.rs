@@ -258,6 +258,86 @@ fn a_fold_holds_for_a_proof_that_holds() {
     }
 }
 
+/// Two shards, each checked in a fold of its own, and a fold that joins these.
+#[test]
+fn joined_parts_say_what_one_part_would() {
+    let (system, boundary, proof) = steps::run_of(&[], false, None, 4, 1);
+    let common = system.in_common(&[], &boundary, &proof).unwrap();
+    let zeros = vec![B128::ZERO; common.len()];
+    let tape = |f: &dyn Fn() -> Result<(), chronolog_wasm_native::Error>| {
+        let (out, tape) = record(f);
+        out.ok().map(|()| tape)
+    };
+    let one = Fold::new(&tape(&|| fold::part(&system, &zeros, 0, 1, None)).unwrap(), 1, false);
+    let proofs: Vec<_> = (0..4)
+        .map(|at| {
+            let tape = tape(&|| fold::part(&system, &common, at, 1, Some(&proof[at..][..1]))).unwrap();
+            (numbers(&tape), one.prove(&tape, StdRng::seed_from_u64(1)).unwrap())
+        })
+        .collect();
+    let checker = one.checker();
+    let join = |common: &[B128], first: usize, of: Option<[&(Vec<B128>, Vec<u8>); 2]>| {
+        let parts = [0, 1].map(|i| Part {
+            fold: &checker,
+            shards: 1,
+            proof: of.map(|of| (&of[i].0[..], &of[i].1[..])),
+        });
+        tape(&|| fold::join(common, first, &parts))
+    };
+    let dry = join(&zeros, 0, None).unwrap();
+    for first in [0, 2] {
+        let real = join(&common, first, Some([&proofs[first], &proofs[first + 1]])).unwrap();
+        assert_eq!(real.wrong(), None);
+        assert_eq!(dry.steps, real.steps);
+        let same = tape(&|| fold::part(&system, &common, first, 2, Some(&proof[first..][..2]))).unwrap();
+        assert_eq!(numbers(&real), numbers(&same));
+    }
+    let refused = |common: &[B128], first, of: [&(Vec<B128>, Vec<u8>); 2]| {
+        assert!(join(common, first, Some(of)).is_none_or(|t| t.wrong().is_some()));
+    };
+    let [a, b, c, d] = &proofs[..] else { unreachable!() };
+    // Out of their places, in another order, or one twice
+    refused(&common, 2, [a, b]);
+    refused(&common, 0, [c, d]);
+    refused(&common, 0, [b, a]);
+    refused(&common, 0, [a, a]);
+    // Anything else that a part says: a root, the ratio, or what all have in common
+    for at in 0..a.0.len() {
+        let mut other = a.clone();
+        other.0[at] += B128::ONE;
+        // What is before its place isn't taken from a part, but from what the join says itself
+        if at > common.len() {
+            refused(&common, 0, [&other, b]);
+        } else if at < common.len() {
+            refused(&other.0[..common.len()], 0, [a, b]);
+        }
+    }
+
+    // The whole takes joined parts like any others
+    let fold = Fold::new(&dry, 1, false);
+    let halves = [0, 2].map(|first| {
+        let tape = join(&common, first, Some([&proofs[first], &proofs[first + 1]])).unwrap();
+        (numbers(&tape), fold.prove(&tape, StdRng::seed_from_u64(2)).unwrap())
+    });
+    let checker = fold.checker();
+    let whole = |boundary: &chronolog_wasm_native::bus::Boundary, of: [&(Vec<B128>, Vec<u8>); 2]| {
+        let parts = of.map(|of| Part {
+            fold: &checker,
+            shards: 2,
+            proof: Some((&of.0, &of.1)),
+        });
+        tape(&|| fold::whole(&system, &boundary.numbers(Num::public), &parts))
+    };
+    let [a, b] = &halves;
+    assert_eq!(whole(&boundary, [a, b]).unwrap().wrong(), None);
+    let wrong = |t: Option<Tape>| t.is_none_or(|t| t.wrong().is_some());
+    assert!(wrong(whole(&boundary, [b, a])));
+    assert!(wrong(whole(&boundary, [a, a])));
+    let mut other = boundary.clone();
+    other.pull[0].1[1] ^= 1;
+    assert!(wrong(whole(&other, [a, b])));
+}
+
 /// Three shards checked in two folds, and a fold of these that says what a fold of all three would.
 #[test]
 fn folds_of_parts_come_to_the_whole() {

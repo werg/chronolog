@@ -15,9 +15,6 @@ use crate::{
     system::System,
 };
 
-/// A family has at most two to the power of this many members.
-const LOG_MEMBERS: usize = 3;
-
 /// A proof of some member, for one that takes it.
 #[derive(Clone, Debug)]
 pub struct Taken {
@@ -31,6 +28,8 @@ pub struct Taken {
 pub struct Kin<'a> {
     form: &'a Form,
     system: &'a System,
+    /// The levels of the tree of the members' roots.
+    levels: usize,
     /// In cells: the first of the numbers that a member says.
     family: [Num; 2],
 }
@@ -40,10 +39,10 @@ impl Kin<'_> {
     }
     /// That there is a proof by a member which says `says`. The numbers are words of 64 bits, or whatever else the members say: nothing here makes sure of that. Without a proof, the same steps over zeros.
     pub fn take(&self, says: &[Num], proof: Option<&Taken>) -> Result<(), Error> {
-        let zeros = vec![[B128::ZERO; 2]; LOG_MEMBERS];
+        let zeros = vec![[B128::ZERO; 2]; self.levels];
         let (root, member, others) = match proof {
             None => ([B128::ZERO; 2], 0, &zeros),
-            Some(p) if p.others.len() == LOG_MEMBERS => (p.root, p.member, &p.others),
+            Some(p) if p.others.len() == self.levels => (p.root, p.member, &p.others),
             Some(_) => return Err("a proof of another family".into()),
         };
         let numbers = [&self.family, says].concat();
@@ -71,7 +70,8 @@ pub struct Family {
 impl Family {
     /// `n_says`: how many numbers each member says besides the family.
     pub fn new(log_inverse_rate: usize, n_says: usize, members: &[Dry]) -> Result<Self, Error> {
-        assert!((1..=1 << LOG_MEMBERS).contains(&members.len()));
+        assert!(!members.is_empty());
+        let levels = levels(members.len());
         let mut form = Form {
             tables: vec![],
             n_public: 2 + n_says,
@@ -84,7 +84,7 @@ impl Family {
             let system = form.system(log_inverse_rate, false).with_root([0; 32]);
             let mut tapes = vec![];
             for member in members {
-                tapes.push(Self::tape(&form, &system, [B128::ZERO; 2], member)?);
+                tapes.push(Self::tape(&form, &system, levels, [B128::ZERO; 2], member)?);
             }
             let before = rows;
             for (kind, n) in tapes.iter().flat_map(|t| Program::new(t).n_lines()) {
@@ -114,6 +114,7 @@ impl Family {
     fn tape(
         form: &Form,
         system: &System,
+        levels: usize,
         name: [B128; 2],
         check: impl FnOnce(&Kin) -> Result<(), Error>,
     ) -> Result<Tape, Error> {
@@ -126,6 +127,7 @@ impl Family {
             check(&Kin {
                 form,
                 system,
+                levels,
                 family,
             })
         });
@@ -152,7 +154,7 @@ impl Family {
         check: impl FnOnce(&Kin) -> Result<(), Error>,
         rng: impl CryptoRng,
     ) -> Result<Taken, Error> {
-        let tape = Self::tape(&self.form, &self.system, self.name, check)?;
+        let tape = self.own_tape(self.name, check)?;
         let proof = self.members[member].prove(&tape, rng)?;
         Ok(self.taken(member, proof))
     }
@@ -164,9 +166,16 @@ impl Family {
         check: impl FnOnce(&Kin) -> Result<(), Error>,
         rng: impl CryptoRng,
     ) -> Result<Taken, Error> {
-        let tape = Self::tape(&self.form, &self.system, name, check)?;
+        let tape = self.own_tape(name, check)?;
         let proof = self.members[member].prove_unchecked(&tape, rng);
         Ok(self.taken(member, proof))
+    }
+    fn own_tape(
+        &self,
+        name: [B128; 2],
+        check: impl FnOnce(&Kin) -> Result<(), Error>,
+    ) -> Result<Tape, Error> {
+        Self::tape(&self.form, &self.system, levels(self.members.len()), name, check)
     }
     fn taken(&self, member: usize, proof: Vec<u8>) -> Taken {
         let (others, _) = record::path(&padded(&self.roots), member);
@@ -184,6 +193,7 @@ impl Family {
             let kin = Kin {
                 form: &self.form,
                 system: &self.system,
+                levels: levels(self.members.len()),
                 family: self.name.map(Num::from),
             };
             kin.take(&says.iter().map(|x| Num::public(*x)).collect::<Vec<_>>(), proof)
@@ -194,9 +204,13 @@ impl Family {
 fn cells(root: [u8; 32]) -> [B128; 2] {
     [0, 1].map(|i| B128::new(u128::from_le_bytes(root.as_chunks::<16>().0[i])))
 }
+/// Of the tree over so many members.
+fn levels(members: usize) -> usize {
+    members.next_power_of_two().ilog2() as usize
+}
 /// Places that no member has are zero, and nobody knows columns with that root.
 fn padded(roots: &[[B128; 2]]) -> Vec<[B128; 2]> {
     let mut all = roots.to_vec();
-    all.resize(1 << LOG_MEMBERS, [B128::ZERO; 2]);
+    all.resize(1 << levels(roots.len()), [B128::ZERO; 2]);
     all
 }
