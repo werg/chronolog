@@ -42,6 +42,7 @@ export function captureLogDeriveOptions(options: Options): Options {
         ...(vkWords === undefined ? {} : { vkWords: vkWords.map(c => structuredClone(c)) }),
         ...(compileProofs === undefined ? {} : { compileProofs: compileProofs.map(c => structuredClone(c)) }),
         ...(trustedVkBindings === undefined ? {} : { trustedVkBindings: new Map(trustedVkBindings) }),
+        ...(processProofs.moduleRoots === undefined ? {} : { moduleRoots: new Map(processProofs.moduleRoots) }),
       },
     }),
   }

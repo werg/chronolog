@@ -160,6 +160,12 @@ export function showWasiProcessRun(run: Pick<WasiProcessRun, 'fields' | 'stated'
   for (const field of new Set<RunField>(['place', 'rules', ...open])) shown[field] = { key: runKey(run.invocation.salt, field), bytes: run.fields[field] }
   return handOverRun(run.stated.leaves, shown)
 }
+/**
+ * What a device spends on one certificate at most, some 20 seconds. The check itself takes under a million. The rest is for the roots of modules that the device sees for the first time: up to 10 million for the largest that
+ * it makes itself, one million for 100 KB. Those on its list cost nothing.
+ */
+const CHECK_FUEL = 40_000_000
+
 /** The run that a certificate shows. */
 async function shownRun(cas: ContentAddressedStore, runRef: string, fuel: FuelMeter): Promise<{ readonly run: HandedRun; readonly open: OpenFields }> {
   const run = takeRun(await readProofBlob(cas, runRef, MAX_RUN_BYTES, fuel))
@@ -317,7 +323,7 @@ export interface WasiProcessVerdict {
 export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: WasiProcessProof, options: VerifyWasiProcessProofOptions = {}): Promise<WasiProcessVerdict> {
   assertKnownOptions(options, VERIFY_WASI_PROCESS_PROOF_OPTIONS, 'verifyWasiProcessProof')
   if (proof.format !== WASI_PROCESS_PROOF_FORMAT || !isRecord(proof.proof) || !Object.hasOwn(VERIFIERS, proof.proof.profile) || proof.proof.verifierRef !== VERIFIERS[proof.proof.profile]) throw new Error('WASI_PROCESS_PROOF_FORMAT')
-  const { profile } = proof.proof, fuel = options.fuel ?? new FuelMeter(8_000_000)
+  const { profile } = proof.proof, fuel = options.fuel ?? new FuelMeter(CHECK_FUEL)
   const { run, open } = await shownRun(cas, proof.runRef, fuel)
   if (open.place === undefined || !equal(open.place, options.place ?? new Uint8Array())) throw new Error('WASI_PROCESS_PLACE_MISMATCH')
   // By other rules the same program does something else, and a prover of those has pinned guests, too
@@ -1267,7 +1273,7 @@ export async function adoptWasiProcessProof(
   proof: WasiProcessProof,
   options: WasiProcessProofOptions = {},
 ): Promise<AdoptedWasiProcess> {
-  const { verifiedBatches: _batches, ...verifier } = options, fuel = options.fuel ?? new FuelMeter(8_000_000)
+  const { verifiedBatches: _batches, ...verifier } = options, fuel = options.fuel ?? new FuelMeter(CHECK_FUEL)
   const { run, open } = await shownRun(cas, proof.runRef, fuel), programs = (await question(cas, partition, descriptor, inputs))(run, open)
   // Bound first, then verified: the verifier is loaded only for a proof that names this run
   if (programs === undefined) throw new Error('WASI_PROCESS_INVOCATION_MISMATCH')
