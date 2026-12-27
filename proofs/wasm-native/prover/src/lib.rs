@@ -97,14 +97,10 @@ pub fn prove(
         program: known_by,
         shards: stated::prove_run(&program, &run, open, most_words, rng)?,
     };
-    let bytes = wire::write(wire::With::Names, &proof.shards);
-    if bytes.len() > wire::MAX_BYTES {
-        return Err(format!("{TOO_LARGE}: a proof of {} bytes", bytes.len()).into());
-    }
     Ok([
         &proof.run[..],
         &proof.program.unwrap_or_default(),
-        &bytes,
+        &wire::hand_out(wire::With::Names, &proof.shards)?,
     ]
     .concat())
 }

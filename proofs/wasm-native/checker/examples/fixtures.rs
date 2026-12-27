@@ -140,7 +140,7 @@ fn main() {
             ),
         ];
         let write = |kind: &str, with, proof: stated::Proof, start: std::time::Instant| {
-            let bytes = wire::write(with, &proof.shards);
+            let bytes = wire::hand_out(with, &proof.shards).expect("a proof that a device takes");
             let by = match proof.program {
                 Some(program) => By::Hidden(program),
                 None => By::Module(&module),
@@ -191,7 +191,7 @@ fn with_system(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     let program = stated::process(module, &[]).expect("a program");
     let (run, name) = stated::run_process(&program, module, asked(), MOST_STEPS).expect("a run");
     let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
-    let bytes = wire::write(With::System, &shards);
+    let bytes = wire::hand_out(With::System, &shards).expect("a proof that a device takes");
     let roots = by(Beside::System, module);
     assert!(holds(&bytes, &name, By::Roots(&roots)));
     std::fs::create_dir_all(dir).expect("a directory");
@@ -213,18 +213,20 @@ fn many_modules(asked: impl Fn() -> Invocation, module: &[u8], n: usize, out: &P
     let program = stated::process(module, &others).expect("a program");
     let (run, name) = stated::run_process(&program, module, asked(), MOST_STEPS).expect("a run");
     let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
-    let bytes = wire::write(With::System, &shards);
     let known = stated::checked(&program).expect("a program");
     let each = known.outline.modules.iter().zip(&known.roots).skip(1);
     let roots: Vec<Listed> = each.map(|(log_rows, root)| Listed { beside: Beside::System, root: modules::Rooted { log_rows: *log_rows, root: *root } }).collect();
-    let size = bytes.len();
-    println!("private-balance and {n} modules: {} steps, {size} bytes, {:?}", run.steps, start.elapsed());
+    let bytes = match wire::hand_out(With::System, &shards) {
+        Ok(bytes) => bytes,
+        Err(why) => return println!("private-balance and {n} modules: {why}"),
+    };
+    println!("private-balance and {n} modules: {} steps, {} bytes, {:?}", run.steps, bytes.len(), start.elapsed());
     let dir = out.join(format!("private-balance-modules-{n}"));
     std::fs::create_dir_all(&dir).expect("a directory");
     std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
     std::fs::write(dir.join("run.bin"), name).expect("written");
     std::fs::write(dir.join("roots.bin"), roots.iter().map(wire::write_root).collect::<Vec<_>>().concat()).expect("written");
-    assert_eq!(holds(&bytes, &name, By::Roots(&roots)), size <= wire::MAX_BYTES);
+    assert!(holds(&bytes, &name, By::Roots(&roots)));
 }
 
 /// What each slice of the job may use, so that there are three.
@@ -240,7 +242,7 @@ fn job(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
         let slice = Slice { from: from.as_ref(), quantum: QUANTUM, salt: [0; 32] };
         let (run, name, came, next) = slices::run(&program, module, asked(), &slice, MOST_STEPS).expect("a slice");
         let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
-        let bytes = wire::write(With::Slice, &shards);
+        let bytes = wire::hand_out(With::Slice, &shards).expect("a proof that a device takes");
         assert!(holds(&bytes, &name, By::Roots(&roots)) && holds(&bytes, &name, By::Module(module)));
         std::fs::write(dir.join(format!("proof-{}.bin", told.len())), &bytes).expect("written");
         println!("private-balance slice {}: {} steps, {} bytes, {:?}", told.len(), run.steps, bytes.len(), start.elapsed());
@@ -318,7 +320,7 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
         shards,
     };
     stated::verify(&program, &proof).expect("as a slice it holds");
-    let bytes = wire::write(With::Names, &proof.shards);
+    let bytes = wire::hand_out(With::Names, &proof.shards).expect("a proof that a device takes");
     assert!(
         !holds(&bytes, &proof.run, By::Module(module)),
         "a slice as a run"

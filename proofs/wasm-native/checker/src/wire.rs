@@ -1,6 +1,7 @@
 //! A proof as bytes. This is the one place that knows the form, and [`FORMAT`] changes with whatever changes a proof: chips, sizes, the closing module, rates, hashes.
 
 use chronolog_wasm_native::{
+    Error,
     batch::Entry,
     folded::{Folded, What},
     known::LINE_BITS,
@@ -8,7 +9,7 @@ use chronolog_wasm_native::{
     machine::LEAST,
     modules::Rooted,
     sizes::Sizes,
-    stated::Shards,
+    stated::{Shards, TOO_LARGE},
 };
 
 use crate::Listed;
@@ -30,6 +31,14 @@ pub enum With {
     Slice = 6,
 }
 
+/// The bytes of a proof that is handed out: one of more than [`MAX_BYTES`] is refused here, since no device takes it. It has several shards, or its run knows many modules, each of which adds what opens its tables.
+pub fn hand_out(with: With, shards: &Shards) -> Result<Vec<u8>, Error> {
+    let bytes = write(with, shards);
+    match bytes.len() > MAX_BYTES {
+        true => Err(format!("{TOO_LARGE}: a proof of {} bytes, and a device takes {MAX_BYTES}", bytes.len()).into()),
+        false => Ok(bytes),
+    }
+}
 pub fn write(with: With, shards: &Shards) -> Vec<u8> {
     let mut out = FORMAT.to_vec();
     out.push(with as u8);
