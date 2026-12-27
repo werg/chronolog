@@ -284,8 +284,9 @@ In a proc-tree quantum the rate is the same, and what a process waits for is the
 
 A session may reuse a completed `wasi-proc-v3` quantum from its own derivation table
 when a later request differs only in values the guest never observed. The table
-matches the descriptor, context, checkpoint, packages, fuel limits, terminal mode
-and delivery bytes. Only string stdin deliveries discard their operation ID and
+matches the descriptor, checkpoint, packages, fuel limits, terminal mode
+and delivery bytes. In another context, such as a drive with a file saved since, the
+answer holds if everything the run read there is the same. Only string stdin deliveries discard their operation ID and
 timestamp in this local comparison. Other inbox records can persist in a checkpoint.
 A clock read or stored monotonic clock requires the same operation time. Random
 bytes and generated HTTP request IDs require the same intent. A topic query or

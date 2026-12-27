@@ -83,7 +83,8 @@ function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
     return stdin
   }) : undefined
   const hash = deriveInputsRef({ ...rest, quantum: deliveries === undefined ? q : { ...q, deliveries } })
-  return { key: request.fn + ':' + keys.contextHash + ':' + hash, timeMs, intentId }
+  // The same context first; in another one the answer holds if what it read is the same there
+  return { keys: [request.fn + ':' + keys.contextHash + ':' + hash, request.fn + ':' + hash], timeMs, intentId }
 }
 
 /**
@@ -810,12 +811,14 @@ export class DerivationTable implements DeriveHost {
     const candidate = d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs) &&
       (this.#options.sandbox as { auditMode?: boolean }).auditMode !== true ? quantumCandidate(request, keys) : null
     if (candidate !== null) {
-      const match = this.#quanta.get(candidate.key)
-      if (match !== undefined && this.#answers.get(match.answer.keys.execKey) === match.answer) {
+      for (const key of candidate.keys) {
+        const match = this.#quanta.get(key)
+        if (match === undefined || this.#answers.get(match.answer.keys.execKey) !== match.answer) continue
         const { answer, observed } = match
         const original = answer.request.inputs as Record<string, JsonValue>
         if ((observed.time === false || original.timeMs === candidate.timeMs) &&
-            (observed.intent === false || original.intentId === candidate.intentId)) {
+            (observed.intent === false || original.intentId === candidate.intentId) &&
+            (answer.keys.contextHash === keys.contextHash || await this.#valid(d, request, answer.reads, view, run))) {
           signal?.throwIfAborted()
           this.#learn({ ...answer, request, keys, ...(doesQueryLog(d) ? { view } : {}) })
           return
@@ -826,7 +829,7 @@ export class DerivationTable implements DeriveHost {
     const answer = await this.#executed(d, request, keys, view, signal, run)
     this.#learn(answer)
     const observed = this.#observed.get(answer)
-    if (candidate !== null && observed !== undefined) remember(this.#quanta, candidate.key, { answer, observed })
+    if (candidate !== null && observed !== undefined) for (const key of candidate.keys) remember(this.#quanta, key, { answer, observed })
   }
 
   /** Whether this replica folded a step it left unexecuted and nobody has claimed (`defer`). */

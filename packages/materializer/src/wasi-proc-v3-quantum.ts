@@ -2563,7 +2563,7 @@ function buildQuantumWasiHost(init: {
     charge: bytes => { if (me.fuel !== restoring) chargeCall(bytes) },
     // Like its pending writes: a fork without the right to the topic does not take them over
     ...(init.state.src !== undefined && init.topicWrites.includes(init.state.src.base.topic) ? { work: init.state.src, forked: init.forked, forks: init.forks } : {}),
-    timeMs: init.timeMs,
+    get timeMs() { return init.timeMs }, // looked at only for a program that asks: see `observed`
     queriesLog: true,
     askTopic,
     canWrite: topic => init.topicWrites.includes(topic),
