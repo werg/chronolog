@@ -940,21 +940,23 @@ impl Shared {
         self.all_maps.get(&pid).map_or(FutexWord::Local(at), |pm| pm.word(at))
     }
 
-    fn target_len(&self, target: SharedTarget) -> usize {
-        match target {
-            SharedTarget::File { desc, .. } => self.descs[desc].size() as usize,
-            SharedTarget::Anon(idx) => self.anon_buffers[idx].len(),
-        }
+    /// How many of the `len` bytes at `from` a mapped file or buffer has. A place may lie past 4 GiB, where a `usize` of a guest ends.
+    fn target_has(&self, target: SharedTarget, from: u64, len: u64) -> usize {
+        let size = match target {
+            SharedTarget::File { desc, .. } => self.descs[desc].size(),
+            SharedTarget::Anon(idx) => self.anon_buffers[idx].len() as u64,
+        };
+        crate::fit(len.min(size.saturating_sub(from)))
     }
     /// What a mapped file or buffer has at `from`, all of which must be there.
-    fn target_part(&self, target: SharedTarget, from: usize, len: usize) -> Result<Vec<u8>, Stop> {
+    fn target_part(&self, target: SharedTarget, from: u64, len: usize) -> Result<Vec<u8>, Stop> {
         match target {
             SharedTarget::File { desc, .. } => {
                 let mut out = alloc::vec![0; len];
-                self.descs[desc].data.read(from as u64, &mut out)?;
+                self.descs[desc].data.read(from, &mut out)?;
                 Ok(out)
             }
-            SharedTarget::Anon(idx) => Ok(self.anon_buffers[idx][from..from + len].to_vec()),
+            SharedTarget::Anon(idx) => Ok(self.anon_buffers[idx][crate::fit(from)..][..len].to_vec()),
         }
     }
 
@@ -983,10 +985,10 @@ impl Shared {
         let mut taken = Vec::new();
         for (addr, offset, target, from, to) in todo {
             self.charge_host(inst, to - from)?;
-            let at = (u64::from(addr) + (from - offset)) as usize;
-            let len = (to - from) as usize;
-            let there = len.min(self.target_len(target).saturating_sub(from as usize));
-            let slice = if there > 0 { self.target_part(target, from as usize, there)? } else { Vec::new() };
+            let at = crate::fit(u64::from(addr) + (from - offset));
+            let len = crate::fit(to - from);
+            let there = self.target_has(target, from, to - from);
+            let slice = if there > 0 { self.target_part(target, from, there)? } else { Vec::new() };
             let mem = inst.memory();
             if there > 0 {
                 mem[at..at + there].copy_from_slice(&slice);
@@ -1013,8 +1015,7 @@ impl Shared {
                         continue;
                     }
                 }
-                let content_len = self.target_len(m.target);
-                let shown = (m.len as usize).min(content_len.saturating_sub(m.offset as usize));
+                let shown = self.target_has(m.target, m.offset, u64::from(m.len));
                 if shown > 0 {
                     out.push((m.clone(), shown));
                 }
@@ -1032,7 +1033,7 @@ impl Shared {
             for (m, shown) in &written {
                 let start = m.addr as usize;
                 let slice = &mem[start..start + *shown];
-                let content = self.target_part(m.target, m.offset as usize, *shown)?;
+                let content = self.target_part(m.target, m.offset, *shown)?;
                 for (from, to) in shared_maps::diff_blocks(&content, slice) {
                     changes.push((m.clone(), from, to, slice[from..to].to_vec()));
                 }
@@ -1047,21 +1048,21 @@ impl Shared {
                 SharedTarget::Anon(idx) => {
                     self.charge_host(inst, len)?;
                     let buf = &mut self.anon_buffers[idx];
-                    let end = (off + len) as usize;
+                    let end = crate::fit(off + len);
                     if end > buf.len() {
                         buf.resize(end, 0);
                     }
-                    buf[off as usize..end].copy_from_slice(&bytes);
+                    buf[crate::fit(off)..end].copy_from_slice(&bytes);
                     ERRNO_SUCCESS
                 }
                 SharedTarget::File { desc, .. } => {
                     let old = self.descs[desc].size();
                     let end = off + len;
                     Process::change_file(self, inst, desc, old.max(end), len, |_, data| {
-                        if end as usize > data.len() {
-                            data.resize(end as usize, 0);
+                        if crate::fit(end) > data.len() {
+                            data.resize(crate::fit(end), 0);
                         }
-                        data[off as usize..end as usize].copy_from_slice(&bytes);
+                        data[crate::fit(off)..crate::fit(end)].copy_from_slice(&bytes);
                     })?
                 }
             };
@@ -1357,7 +1358,7 @@ fn pieces(sh: &mut Shared, inst: &mut dyn Instance, ptr: u32, count: u32, most: 
         if base + take > mem.len() as u64 {
             return outside();
         }
-        parts.push(base as usize..(base + take) as usize);
+        parts.push(crate::fit(base)..crate::fit(base + take));
         total += take;
     }
     Ok((parts, total))
@@ -1381,7 +1382,7 @@ fn get_u32(mem: &[u8], ptr: u64) -> Result<u32, Stop> {
         return outside();
     }
     let mut b = [0u8; 4];
-    b.copy_from_slice(&mem[ptr as usize..ptr as usize + 4]);
+    b.copy_from_slice(&mem[crate::fit(ptr)..crate::fit(ptr) + 4]);
     Ok(u32::from_le_bytes(b))
 }
 fn get_i32(mem: &[u8], ptr: u64) -> Result<i32, Stop> {
@@ -1391,7 +1392,7 @@ fn set_bytes(mem: &mut [u8], src: &[u8], ptr: u64) -> Result<(), Stop> {
     if src.len() as u64 + ptr > mem.len() as u64 {
         return outside();
     }
-    mem[ptr as usize..ptr as usize + src.len()].copy_from_slice(src);
+    mem[crate::fit(ptr)..crate::fit(ptr) + src.len()].copy_from_slice(src);
     Ok(())
 }
 /// `GuestMemory.range(ptr, len)`.
@@ -1509,11 +1510,11 @@ const PAGE: u64 = 65536;
 
 /// `length` bytes of the vectors in a row, from the one at `from`.
 fn gather(mem: &[u8], vectors: &[(u64, u64)], from: u64, length: u64) -> Vec<u8> {
-    let (mut skip, mut bytes) = (from, Vec::with_capacity(length as usize));
+    let (mut skip, mut bytes) = (from, Vec::with_capacity(crate::fit(length)));
     for &(base, len) in vectors {
         let part = len.saturating_sub(skip).min(length - bytes.len() as u64);
         let at = base + skip.min(len);
-        bytes.extend_from_slice(&mem[at as usize..(at + part) as usize]);
+        bytes.extend_from_slice(&mem[crate::fit(at)..crate::fit(at + part)]);
         skip = skip.saturating_sub(len);
     }
     bytes
@@ -1539,9 +1540,14 @@ fn merge_env(base: &[(String, String)], over: &[(String, String)]) -> Vec<(Strin
     out
 }
 
-/// `Object.entries({ PWD: cwd, ...env }).sort().map(([k, v]) => `${k}=${v}`)`.
+/// `{ PWD: cwd, ...env }`: a program that is given no `PWD` has its folder there, and hands it on like one that it was given.
+pub fn env_in(cwd: &str, env: &[(String, String)]) -> Vec<(String, String)> {
+    merge_env(&[(String::from("PWD"), String::from(cwd))], env)
+}
+
+/// `Object.entries(env_in(cwd, env)).sort().map(([k, v]) => `${k}=${v}`)`.
 pub fn env_list(cwd: &str, env: &[(String, String)]) -> Vec<String> {
-    let mut entries = merge_env(&[(String::from("PWD"), String::from(cwd))], env);
+    let mut entries = env_in(cwd, env);
     entries.sort_by(|a, b| js_cmp(&a.0, &b.0));
     entries.into_iter().map(|(k, v)| alloc::format!("{k}={v}")).collect()
 }
@@ -1550,7 +1556,7 @@ pub fn env_list(cwd: &str, env: &[(String, String)]) -> Vec<String> {
 pub struct Process {
     args: Vec<Vec<u8>>,
     env_bytes: Vec<Vec<u8>>,
-    /// `invocation.env` (without `PWD`) for children that inherit it.
+    /// The variables, `PWD` among them, for children that inherit them.
     env: Vec<(String, String)>,
     cwd: String,
     rng_counter: u64,
@@ -1577,7 +1583,7 @@ impl Process {
         Process {
             args: launch.args.iter().map(|a| a.as_bytes().to_vec()).collect(),
             env_bytes: env_list(&launch.cwd, &launch.env).into_iter().map(String::into_bytes).collect(),
-            env: launch.env,
+            env: env_in(&launch.cwd, &launch.env),
             cwd: launch.cwd,
             rng_counter: 0,
             last_out: Vec::new(),
@@ -1776,7 +1782,7 @@ impl Process {
         if rc != ERRNO_SUCCESS {
             return Ok(rc);
         }
-        let rc = Self::change_file(sh, inst, index, size, gained, |_, data| data.resize(size as usize, 0))?;
+        let rc = Self::change_file(sh, inst, index, size, gained, |_, data| data.resize(crate::fit(size), 0))?;
         if rc == ERRNO_SUCCESS {
             let after = sh.descs[index].size();
             sh.on_file_changed(self.table.pid, index, inst, before, after, size, 0)?;
@@ -1850,7 +1856,7 @@ impl Process {
                     set_bytes(mem, item, ptr)?;
                     let nul = ptr + item.len() as u64;
                     if nul < mem.len() as u64 {
-                        mem[nul as usize] = 0;
+                        mem[crate::fit(nul)] = 0;
                     }
                     ptr += item.len() as u64 + 1;
                 }
@@ -2811,7 +2817,7 @@ impl Process {
                 let (none, draws) = (d.path == "/dev/null", d.path.ends_with("random"));
                 let (parts, total) = pieces(sh, inst, iovs, iovs_len, if none { 0 } else { u64::MAX })?;
                 sh.charge_call(inst, total, if draws { total.div_ceil(32) } else { 0 })?;
-                let bytes = if draws { self.random(sh, total as usize) } else { Vec::new() };
+                let bytes = if draws { self.random(sh, crate::fit(total)) } else { Vec::new() };
                 let (mem, mut at) = (inst.memory(), 0);
                 for part in parts {
                     if draws {
@@ -2874,8 +2880,8 @@ impl Process {
                 let end = start + total;
                 sh.holds_pages(start, total);
                 let rc = Self::change_file(sh, inst, i, old.max(end), total, |mem, data| {
-                    data.resize(old.max(end) as usize, 0);
-                    let mut at = start as usize;
+                    data.resize(crate::fit(old.max(end)), 0);
+                    let mut at = crate::fit(start);
                     for part in parts {
                         data[at..at + part.len()].copy_from_slice(&mem[part.clone()]);
                         at += part.len();
@@ -2936,7 +2942,7 @@ impl Process {
             let mem = inst.memory();
             let mut k = cookie as u64;
             while k < items.len() as u64 && off < cap {
-                let it = &items[k as usize];
+                let it = &items[crate::fit(k)];
                 let name = it.name.as_bytes();
                 let mut header = [0u8; 24];
                 header[0..8].copy_from_slice(&(k + 1).to_le_bytes());
@@ -2945,14 +2951,14 @@ impl Process {
                 header[20..24].copy_from_slice(&u32::from(filetype(it.kind, it.fifo)).to_le_bytes());
                 if cap - off < 24 {
                     // A truncated final dirent, even inside its header.
-                    set_bytes(mem, &header[..(cap - off) as usize], u64::from(buf) + off)?;
+                    set_bytes(mem, &header[..crate::fit(cap - off)], u64::from(buf) + off)?;
                     off = cap;
                     break;
                 }
                 set_bytes(mem, &header, u64::from(buf) + off)?;
                 off += 24;
                 let copy = (name.len() as u64).min(cap - off);
-                set_bytes(mem, &name[..copy as usize], u64::from(buf) + off)?;
+                set_bytes(mem, &name[..crate::fit(copy)], u64::from(buf) + off)?;
                 off += copy;
                 if copy < name.len() as u64 {
                     break;
@@ -3114,7 +3120,7 @@ impl Process {
         }
         let p = u64::from(ptr as u32);
         let mem = inst.memory();
-        mem[p as usize..p as usize + 24].fill(0);
+        mem[crate::fit(p)..crate::fit(p) + 24].fill(0);
         let ft = if kind != EndpointKind::Socket {
             sockets::FILETYPE_UNKNOWN
         } else if sock_type == sockets::DGRAM {
@@ -3158,7 +3164,7 @@ impl Process {
         }
         let p = u64::from(ptr as u32);
         let mem = inst.memory();
-        mem[p as usize..p as usize + 64].fill(0);
+        mem[crate::fit(p)..crate::fit(p) + 64].fill(0);
         set_u64(mem, p + 8, u64::from(id))?;
         let ft = if kind != EndpointKind::Socket {
             sockets::FILETYPE_UNKNOWN
@@ -3449,7 +3455,8 @@ impl Process {
         }
         if kind == EndpointKind::Socket && sock_type == sockets::DGRAM {
             if write {
-                let bytes = gather(inst.memory(), &vectors, 0, total);
+                // A longer one than a pipe holds is refused, however long it is
+                let bytes = gather(inst.memory(), &vectors, 0, total.min(PROCESS_PIPE_CAPACITY as u64 + 1));
                 return self.send_dgram(sh, inst, id, fd, &bytes, out, None, 0, &[]);
             }
             return self.recv_dgram(sh, inst, id, fd, &vectors, out, 0, None, None);
@@ -3673,7 +3680,7 @@ impl Process {
                     }
                 };
                 if let (0, 1.., Some((to, fds))) = (size, room, passes) {
-                    sh.pass(self.table.net, to, fds, room as usize);
+                    sh.pass(self.table.net, to, fds, crate::fit(room));
                 }
                 sh.schedule.put(pipe, &gather(inst.memory(), vectors, size, room));
                 size += room;
@@ -3688,7 +3695,7 @@ impl Process {
             let mem = inst.memory();
             for &(base, len) in vectors {
                 let part = len.min(bytes.len() as u64 - size);
-                mem[base as usize..(base + part) as usize].copy_from_slice(&bytes[size as usize..(size + part) as usize]);
+                mem[crate::fit(base)..crate::fit(base + part)].copy_from_slice(&bytes[crate::fit(size)..crate::fit(size + part)]);
                 size += part;
             }
         }
@@ -3779,9 +3786,9 @@ impl Process {
         let mem = inst.memory();
         let mut size = 0usize;
         for &(base, len) in vectors {
-            let take = (len as usize).min(length.saturating_sub(size));
+            let take = crate::fit(len.min(length.saturating_sub(size) as u64));
             let src_start = 8 + addr_len + size;
-            mem[base as usize..base as usize + take].copy_from_slice(&frame[src_start..src_start + take]);
+            mem[crate::fit(base)..crate::fit(base) + take].copy_from_slice(&frame[src_start..src_start + take]);
             size += take;
         }
         set_u32(mem, u64::from(out as u32), size as u32)?;

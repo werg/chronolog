@@ -1043,7 +1043,7 @@ impl KnownLines {
         for line in lines {
             let mut before = 0;
             for (first, n) in &self.units {
-                let at = line.wrapping_sub(*first) as usize;
+                let at = usize::try_from(line.wrapping_sub(*first)).unwrap_or(usize::MAX);
                 if at < *n {
                     let at = before + at;
                     read[at / PER_ROW] |= 1 << (at % PER_ROW);
@@ -1512,13 +1512,17 @@ struct Machine {
 }
 const BLOCK: usize = 64;
 const NEAR: usize = 1024;
+#[inline]
+fn within<const N: usize>(at: u64) -> usize {
+    usize::try_from(at % N as u64).expect("less than N")
+}
 
 impl Machine {
     fn new(plan: Plan, lie: Option<Lie>) -> Self {
         let mut planned: std::collections::HashMap<u64, Vec<(usize, u32)>> = Default::default();
         for (n, (cell, _)) in (1..).zip(plan.iter()) {
             let of = planned.entry(cell / BLOCK as u64).or_default();
-            of.push((*cell as usize % BLOCK, n));
+            of.push((within::<BLOCK>(*cell), n));
         }
         Self {
             near: vec![(u64::MAX, 0); NEAR],
@@ -1531,9 +1535,9 @@ impl Machine {
     }
     #[inline]
     fn cell(&mut self, at: u64) -> &mut Cell {
-        let (n, i) = (at / BLOCK as u64, at as usize % BLOCK);
+        let (n, i) = (at / BLOCK as u64, within::<BLOCK>(at));
         // The spaces differ in the upper bits
-        let near = (n ^ n >> 24 ^ n >> 47) as usize % NEAR;
+        let near = within::<NEAR>(n ^ n >> 24 ^ n >> 47);
         if self.near[near].0 != n {
             let place = self.block(n);
             if self.epochs[place] != self.epoch {

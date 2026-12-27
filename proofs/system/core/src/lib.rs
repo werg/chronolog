@@ -47,6 +47,13 @@ use alloc::vec::Vec;
 use host::{Instance, Launch, Process, Shared, Stop};
 use statement::{Header, Invocation, ModuleIdentity, Outcome, RunResult, Stated};
 
+/// A size or a place in memory. In a guest these have 32 bits, and a cast would cut a larger number off: the run would go on with
+/// another number than the runtime's, and its proof would say so. Here such a run ends without a proof (`tools/check-proof-casts.ts`
+/// finds each cast that doesn't come by here).
+pub fn fit(n: u64) -> usize {
+    usize::try_from(n).expect("a size that this machine has")
+}
+
 /// How execution of one instance's `_start` ended, as seen by the engine.
 pub enum End {
     /// `_start` returned.
@@ -86,6 +93,8 @@ pub fn setup(inv: Invocation) -> Result<(Header, Shared, Launch, Vec<u8>), Strin
 /// The same for a guest that holds its programs in another form (`Invocation::header_by`).
 pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result<(Header, Shared, Launch, Vec<u8>), String> {
     let header = inv.header_by(root)?;
+    // What the statement says of the variables is all that the run goes by
+    inv.env = host::env_in(&inv.cwd, &inv.env);
     let mut sh = Shared {
         time_ms: inv.time_ms,
         intent_id: core::mem::take(&mut inv.intent_id),

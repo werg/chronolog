@@ -8,7 +8,7 @@ import {
 } from './wasi-ext.js'
 import { JobSignals, SIGBUS, SIGILL, SIGKILL, SIGNALS_NOT_ENDING, SIGSEGV, SIGWINCH, SIGXCPU } from './process-signals.js'
 import {
-  DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_PIPE_CAPACITY, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
+  DEFAULT_MAX_JOB_MEMORY_BYTES, isStop, MAX_JOB_PROCS, PROCESS_START_FUEL, PROCESS_TURN_FUEL, ProcessSchedule, SIGCONT, SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU, workNs,
   type OutsideWait, type PipeBytes, type PipeEnd, type ProcessEnd, type ProcessScheduleState, type StoredBytes,
 } from './process-schedule.js'
 import { IN_CLOSE_WRITE, watchedCalls, type StoredWatches } from './wasi-watch.js'
@@ -147,7 +147,7 @@ const MAX_STDIO_BYTES = 4 * 1024 * 1024
  * What a checkpoint keeps of a stream: as much as an output holds (`WASI_PROC_V3_OUTPUT_LIMITS`),
  * less where that would begin inside a character.
  */
-const KEPT_STDIO_BYTES = 65_536
+export const KEPT_STDIO_BYTES = 65_536
 /** The longest part of a text that an output too large for its limits keeps (`fitStepOutput`), in UTF-16 units. */
 const STEP_TEXT_TAIL = 32_768
 
@@ -189,6 +189,7 @@ interface StoredOpenFd {
   readonly fd: number
   readonly path: string
   readonly name?: string
+  readonly readOnly?: true
   readonly offset: number
   readonly writable: boolean
   readonly writeOnly?: true
@@ -539,7 +540,7 @@ const isPackagedProgram = (of: unknown): of is PackagedProgram => of !== null &&
   HEX64_RE.test(String((of as { source?: unknown }).source)) && ['command', 'file'].filter(k => typeof (of as Record<string, unknown>)[k] === 'string').length === 1
 
 /** A checkpoint: of one process with its image here, or of a job (`StoredWasiHostState.job`) with an image for each process. */
-interface StoredMerkleCheckpoint extends Partial<StoredImage> {
+export interface StoredMerkleCheckpoint extends Partial<StoredImage> {
   readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT
   readonly index: string
   /** What the first process used, and in `childFuel` all others that there were. */
@@ -1716,6 +1717,8 @@ interface QuantumFd {
   path: string
   /** The name it was opened by, where its process has a view and calls it otherwise. */
   readonly name?: string
+  /** It was opened where a mount is read-only: its mode and times can't be changed by it, whatever other names the file has (as Linux has it). */
+  readonly readOnly?: true
   /** The answer of `/dev/chronolog`; what `content` holds comes after it. */
   data: Uint8Array
   /** A file's content, or the stored body of an answer. */
@@ -2600,6 +2603,7 @@ function buildQuantumWasiHost(init: {
           kind: saved.builtin ?? (saved.directory ? 'dir' : 'file'),
           path: saved.path,
           ...(saved.name === undefined ? {} : { name: saved.name }),
+          ...(saved.readOnly && { readOnly: true }),
           data: base64ToBytes(saved.answerBase64 ?? ''),
           ...(content !== undefined ? { content } : {}),
           ...(place !== undefined ? { inPlace: true } : {}),
@@ -2835,9 +2839,26 @@ function buildQuantumWasiHost(init: {
     const place = placeOf(name)
     return typeof place === 'number' ? undefined : kindOf(place)
   }
-  /** The name by which the process sees an open directory, and its place; undefined where it does not see it. */
-  const nameOf = (entry: { readonly path: string; readonly name?: string; readonly kind?: string }): string | undefined =>
-    me.view === undefined ? entry.path : entry.kind === 'preopen' ? '/' : me.view.nameOf(entry.path, entry.name ?? entry.path)
+  /** The name by which the process sees an open directory, and its place; undefined where it does not see it. Looking for another than it was opened by goes through the whole view, and is paid by that. */
+  const nameOf = (entry: { readonly path: string; readonly name?: string; readonly kind?: string }): string | undefined => {
+    const { view } = me
+    if (view === undefined) return entry.path
+    if (entry.kind === 'preopen') return '/'
+    const name = entry.name ?? entry.path, at = view.at(name)
+    if (typeof at === 'object' && at.path === entry.path) return name
+    pay(listFuel(view.rows()))
+    return view.nameOf(entry.path, name)
+  }
+  /** The place that the mount at `name` lies on: that of the directory it is in, and its last part. Null: nothing can be there. */
+  const mountPoint = (view: FileView, name: string): string | null => {
+    const above = view.at(parentOf(name))
+    return typeof above === 'number' ? null : name === '/' ? above.path : `${above.path === '/' ? '' : above.path}${name.slice(name.lastIndexOf('/'))}`
+  }
+  /** The errno of mounting at `name` in `view`: as on Linux something has to be there. To look for it is a read of its place like any other. */
+  const mountsAt = (view: FileView, name: string): number => {
+    const point = mountPoint(view, name)
+    return point === null || kindOf(point) === null ? 44 : 0
+  }
   const directoryOf = (entry: QuantumFd): string => entry.kind === 'preopen' ? placeOf('/') as string : entry.path
   /** Where the symbolic link `name` leads, which is one. */
   const targetOf = (name: string): string => {
@@ -2981,8 +3002,12 @@ function buildQuantumWasiHost(init: {
     pathChanged(sub)
     return 0
   }
-  /** The errno of changing what is open there, of which the process sees nothing that it may write. */
-  const changes = ({ path }: { readonly path: string }): number | undefined => me.view?.writable(path) === false ? 69 : undefined
+  /** Whether nothing may be changed by this descriptor: that is decided where it was opened. The root is there from the start. */
+  const isReadOnly = (entry: QuantumFd): boolean => {
+    if (entry.kind !== 'preopen') return entry.readOnly === true
+    const root = me.view?.at('/')
+    return typeof root === 'object' && root.readOnly
+  }
   const setTime = (full: string, time: bigint, flags: number): number => {
     if ((flags & ~15) || (flags & 3) === 3 || (flags & 12) === 12) return 28
     if ((flags & 12) === 0) return kindOf(full) === null ? 44 : 0
@@ -3034,10 +3059,10 @@ function buildQuantumWasiHost(init: {
     return setMode(full, mode, MODE_FIFO)
   }
   /** `path_open` of the FIFO at `full`. */
-  const openFifo = (full: string, rights: bigint, fdflags: number, outFdPtr: number): number => {
+  const openFifo = (full: string, rights: bigint, fdflags: number, outFdPtr: number, readOnly: boolean): number => {
     const fd = me.ext.table.openSlot(me.nextFd)
     if (fd < 0) return 33
-    const rc = me.ext.openFifo(full, fd, opensToRead(rights), opensToWrite(rights), (fdflags & 4) !== 0)
+    const rc = me.ext.openFifo(full, fd, opensToRead(rights), opensToWrite(rights), (fdflags & 4) !== 0, readOnly)
     if (rc !== 0) return rc
     me.nextFd = fd + 1
     dv().setUint32(outFdPtr >>> 0, fd, true)
@@ -3117,7 +3142,7 @@ function buildQuantumWasiHost(init: {
         return { kind: 'file', path: SHARED_MEMORY_PATH, data: new Uint8Array(0), content, offset: 0, writable: true, append: false, dirty: false, detached: true }
       },
       scheduler: {
-        schedule, capacity: PROCESS_PIPE_CAPACITY, stop, outside: true,
+        schedule, stop, outside: true,
         catches: (signals: bigint) => { me.caught = signals },
         signalled: () => me.asksSignals && signalled(),
         signals,
@@ -3171,7 +3196,8 @@ function buildQuantumWasiHost(init: {
             }
           }
           pay(PROCESS_START_FUEL)
-          const launch = { args, env: options.env ?? me.launch.env, cwd: options.cwd ?? me.launch.cwd }
+          // As in a run that ends: `PWD` is handed on like every other variable
+          const launch = { args, env: options.env ?? { PWD: me.launch.cwd, ...me.launch.env }, cwd: options.cwd ?? me.launch.cwd }
           const most = options.maxFuel === undefined ? {} : { maxFuel: options.maxFuel }
           if (replaces) {
             me.starts = { pid: me.pid, program, ...most, replaces: { launch, table: child } }
@@ -3244,7 +3270,7 @@ function buildQuantumWasiHost(init: {
   function invalidView(): never { throw new InvalidCheckpointError() }
   /** The private file systems that `views` have. */
   function privateRoots(views: Iterable<FileView>): string[] {
-    return [...new Set([...views].flatMap(view => [...view.text().matchAll(/\0(tmpfs[0-9]+)(?=[/\0])/gu)].map(([, root]) => root!)))]
+    return [...new Set([...new Set(views)].flatMap(view => view.privateRoots()))]
   }
   /** The view that `mounts` make of all there is, with the directories to mount in where they lie in a private file system. */
   function mounted(mounts: readonly RunMount[]): FileView {
@@ -3260,6 +3286,8 @@ function buildQuantumWasiHost(init: {
         const above = made.at(at.slice(0, end)), sub = typeof above === 'number' ? null : tmpSub(above.path)
         if (sub !== null && tmpStat(sub) === null) tmp.dirs.set(sub, { ino: tmp.nextIno++, mode: DIR_MODE, mtimeNs: nextTime() })
       }
+      const point = mountPoint(made, at), sub = point === null ? null : tmpSub(point)
+      if (sub !== null && tmpStat(sub) === null) tmp.dirs.set(sub, { ino: tmp.nextIno++, mode: DIR_MODE, mtimeNs: nextTime() })
     }
     return made.own()
   }
@@ -3313,6 +3341,7 @@ function buildQuantumWasiHost(init: {
     const terminal = deviceAt(path)
     return terminal?.kind === 'device' ? terminal.ino : undefined
   }
+  for (const { at } of init.mounts ?? []) if (mountsAt(views[0]!, at) !== 0) throw new Error('WASI_RUN_MOUNTS: errno 44')
   const deviceStat = (outPtr: number, ino: number, extended: boolean): number => {
     const p = outPtr >>> 0
     u8().fill(0, p, p + 64)
@@ -3353,7 +3382,7 @@ function buildQuantumWasiHost(init: {
     const sub = stripMnt(path)
     const stored = entry.detached ? null : inTmp !== null ? tmpStat(inTmp) : sub !== null && allowed(path) ? stat(sub) : null
     if (extended) {
-      writePosixMode(dv(), outPtr, stored !== null ? withMode(path, stored, changes(entry) !== undefined) : {
+      writePosixMode(dv(), outPtr, stored !== null ? withMode(path, stored, isReadOnly(entry)) : {
         kind: entry.kind === 'file' ? 'file' : 'dir', readOnly: pkg !== null || path === '/',
         ...(node?.kind === 'file' && node.executable && { mode: 0o555 }),
       })
@@ -3707,7 +3736,7 @@ function buildQuantumWasiHost(init: {
     fd_filestat_set_times: (fd: number, _atime: bigint, mtime: bigint, flags: number) => {
       charge()
       const entry = me.ext.table.files.get(fd)
-      return entry === undefined ? 8 : entry.detached ? 0 : changes(entry) ?? setTime(entry.path, mtime, flags)
+      return entry === undefined ? 8 : isReadOnly(entry) ? 69 : entry.detached ? 0 : setTime(entry.path, mtime, flags)
     },
     path_filestat_set_times: (dirFd: number, lookup: number, ptr: number, len: number, _atime: bigint, mtime: bigint, flags: number) => {
       const full = placeOf(resolveName(dirFd, ptr, len, (lookup & 1) !== 0), 'change')
@@ -3729,7 +3758,7 @@ function buildQuantumWasiHost(init: {
       if (typeof name === 'number') return name
       const at = me.view?.at(name) ?? { path: name, readOnly: false }
       if (typeof at === 'number') return at
-      const { path: full, readOnly } = at, seen = full === name ? {} : { name }
+      const { path: full, readOnly } = at, seen = { ...(full === name ? {} : { name }), ...(readOnly && { readOnly }) }
       const terminal = deviceAt(full)
       if (terminal === undefined && full === '/dev/tty') return 60 // ENXIO
       if (terminal?.kind === 'device') {
@@ -3803,7 +3832,7 @@ function buildQuantumWasiHost(init: {
         if (existing === null && tmpPlace(inTmp) !== 0) return tmpPlace(inTmp)
         const sealed = keptBy(existing)
         if (sealed !== 0 && (trunc || (rights & 64n) !== 0n)) return sealed
-        if (isFifo(existing)) return openFifo(full, rights, fdflags, outFdPtr)
+        if (isFifo(existing)) return openFifo(full, rights, fdflags, outFdPtr, readOnly)
         const fd = me.ext.table.openSlot(me.nextFd)
         if (fd < 0) return 33
         const kind = existing?.kind === 'dir' ? 'dir' : 'file'
@@ -3864,7 +3893,7 @@ function buildQuantumWasiHost(init: {
       const kind = existing?.kind === 'dir' ? 'dir' : 'file'
       const sealed = keptBy(existing)
       if (sealed !== 0 && (trunc || (rights & 64n) !== 0n)) return sealed
-      if (isFifo(existing)) return openFifo(full, rights, fdflags, outFdPtr)
+      if (isFifo(existing)) return openFifo(full, rights, fdflags, outFdPtr, readOnly)
       if (existing !== null && !trunc && opensToRead(rights)) readFiles.add(sub)
       const dirty = existing === null || trunc, now = () => dirty ? emptyFile() : driveFile(sub, existing)
       const content = kind === 'dir' ? undefined : openContent(full, trunc ? undefined : now) ?? now()
@@ -4173,7 +4202,8 @@ function buildQuantumWasiHost(init: {
           used += take
         }
       }
-      chargeCall(used)
+      // Each call looks at all that is mounted here, however little of it the program takes
+      chargeCall(used, mounts.length)
       dv().setUint32(outUsedPtr >>> 0, used, true)
       return 0
     },
@@ -4437,8 +4467,8 @@ function buildQuantumWasiHost(init: {
       fd_chmod: (fd: number, mode: number) => {
         charge()
         const entry = me.ext.table.files.get(fd), fifo = me.ext.fifoPath(fd)
-        if (fifo !== undefined) return changes({ path: fifo }) ?? setMode(fifo, mode >>> 0)
-        return entry === undefined ? 8 : mode >>> 0 > 0o777 ? 28 : entry.detached ? 0 : changes(entry) ?? setMode(entry.path, mode)
+        if (fifo !== undefined) return me.ext.fifoReadOnly(fd) ? 69 : setMode(fifo, mode >>> 0)
+        return entry === undefined ? 8 : mode >>> 0 > 0o777 ? 28 : isReadOnly(entry) ? 69 : entry.detached ? 0 : setMode(entry.path, mode)
       },
     }, watched)
     const files = refusingCalls(answering({ ...ext.imports, ...posixStat, fork }), refused)
@@ -4467,13 +4497,14 @@ function buildQuantumWasiHost(init: {
   }
 
   /** A private file system goes with the last process whose view has it. What is open there stays open. */
-  const dropPrivate = (): void => {
-    const kept = privateRoots([...processes.values()].flatMap(({ view }) => view ?? []))
-    for (const root of [...tmp.dirs.keys()].filter(sub => PRIVATE_ROOT.test(sub) && isPrivateRoot(sub) && !kept.includes(sub))) {
-      const below = (sub: string): boolean => sub === root || sub.startsWith(`${root}/`)
-      for (const sub of [...tmp.files.keys(), ...tmp.symlinks.keys()].filter(below)) tmpRemove(sub, sub)
-      for (const sub of [...tmp.dirs.keys()].filter(below)) tmp.dirs.delete(sub)
-    }
+  const dropPrivate = (view: FileView): void => {
+    const others = [...processes.values()].flatMap(({ view }) => view ?? [])
+    if (others.includes(view)) return
+    const kept = new Set(privateRoots(others)), gone = new Set(view.privateRoots().filter(root => !kept.has(root)))
+    if (gone.size === 0) return
+    const goes = (sub: string): boolean => gone.has(PRIVATE_ROOT.exec(sub)?.[0] ?? '')
+    for (const sub of [...tmp.files.keys(), ...tmp.symlinks.keys()].filter(goes)) tmpRemove(sub, sub)
+    for (const sub of [...tmp.dirs.keys()].filter(goes)) tmp.dirs.delete(sub)
   }
   /** `pid` ended: what it wrote is on the drive, and its descriptors are closed. */
   const end = (pid: number, how: ProcessEnd): void => {
@@ -4483,7 +4514,7 @@ function buildQuantumWasiHost(init: {
     signals.child(pid, parent)
     me.ext.table.closeHandles()
     processes.delete(pid)
-    if (me.view !== undefined) dropPrivate()
+    if (me.view !== undefined) dropPrivate(me.view)
     for (const file of new Set(me.ext.table.files.values())) net.dropped(file)
     // As a later step has it
     for (const { ext: { table } } of processes.values()) if (table.ppid === pid) table.ppid = 0
@@ -4690,7 +4721,7 @@ function buildQuantumWasiHost(init: {
         const first = entry.content && contents.get(entry.content)
         if (entry.content !== undefined && first === undefined) contents.set(entry.content, fd)
         openFds.push({
-          fd, path: entry.path, ...(entry.name === undefined ? {} : { name: entry.name }), offset: entry.offset, writable: entry.writable, ...(entry.writeOnly && { writeOnly: true }), append: entry.append,
+          fd, path: entry.path, ...(entry.name === undefined ? {} : { name: entry.name }), ...(entry.readOnly && { readOnly: true }), offset: entry.offset, writable: entry.writable, ...(entry.writeOnly && { writeOnly: true }), append: entry.append,
           dirty: entry.dirty,
           ...(first !== undefined ? { contentOf: first } : entry.content !== undefined && !entry.inPlace ? { content: saveContent(entry.content) } : {}),
           ...(entry.control !== undefined ? { control: entry.control } : {}),
@@ -6548,7 +6579,7 @@ export async function putLiveCheckpoint(
   return { ref: (await putPlainCheckpoint(cas, partition, { ...at, image, links: [...new Set([parseCasRef(memoryRoot), hash])] }, contentLinks, [])).ref, memoryRoot }
 }
 
-async function putCheckpoint(cas: ContentAddressedStore, partition: CasPartition, header: StoredMerkleCheckpoint, links: string[], blobs: readonly StagedContent[]): Promise<string> {
+export async function putCheckpoint(cas: ContentAddressedStore, partition: CasPartition, header: StoredMerkleCheckpoint, links: string[], blobs: readonly StagedContent[]): Promise<string> {
   for (const blob of blobs) await putStagedContent(cas, blob, partition)
   let encoded = utf8(stoppedText(header))
   if (encoded.byteLength > 65_536) {

@@ -136,6 +136,8 @@ interface Endpoint<F = unknown> {
   master?: true
   /** The path of the FIFO it is of, empty once that is removed. */
   fifo?: string
+  /** It was opened where a mount is read-only: its mode and times can't be changed by it. */
+  readOnly?: true
   /**
    * Nobody has had the FIFO's other side open since this one is, and so its end of the pipe is kept: what is read waits for a
    * writer. The number of a pipe that is written to by nobody once somebody has, for which `fifo_opened` waits.
@@ -538,8 +540,6 @@ export interface ExtSpawnOptions {
 /** How the processes of a job share one host (`runJob`): each stops where it has to wait, and the schedule says who goes on. */
 export interface ExtScheduler<F extends FileDescription> {
   readonly schedule: ProcessSchedule
-  /** What a pipe takes from this process before it waits: more from one that cannot be stopped there. */
-  readonly capacity: number
   /**
    * Starts the child, whose PID is the schedule's next, with the table it is to have, and stops for it if it runs first. An errno
    * when it cannot. `replaces`: the program takes the place of this process (`proc_exec`) and no child is made.
@@ -695,7 +695,8 @@ export class WasiExt<F extends FileDescription> {
       vectors.push(memory.subarray(base, base + len))
       total += len
     }
-    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, total), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0, () => undefined)
+    // A longer one than a pipe holds is refused, however long it is
+    if (ep.kind === 'socket' && ep.type === DGRAM) return write ? this.sendDatagram(ep, fd, gather(vectors, 0, Math.min(total, PROCESS_PIPE_CAPACITY + 1)), out, undefined, 0) : this.receiveDatagram(ep, fd, vectors, out, 0, () => undefined)
     return this.stream(ep, fd, vectors, total, out, write, 0)
   }
 
@@ -880,14 +881,14 @@ export class WasiExt<F extends FileDescription> {
    * Opens the FIFO at `path` as `fd`, or answers an errno. It does not wait: a C library calls `fifo_opened` then, and for any
    * other program the first read or write waits. All that are open at one time have one pipe.
    */
-  openFifo(path: string, fd: number, reads: boolean, writes: boolean, nonblock: boolean): number {
+  openFifo(path: string, fd: number, reads: boolean, writes: boolean, nonblock: boolean, readOnly = false): number {
     const { schedule } = this.host.scheduler, { pid } = this.table, there = this.net.fifo(path)
     const kind = !writes ? 'read' : reads ? 'both' : 'write'
     const others = there.filter(ep => ep.kind === 'both' || ep.kind !== kind)
     if (kind === 'write' && nonblock && others.length === 0) return NXIO
     if (this.endpoints.size >= MAX_JOB_ENDPOINTS) return MFILE
     const known = there[0]?.reads ?? there[0]?.writes, pipe = known ?? schedule.pipe(pid)
-    const ep = this.net.create(kind, { fifo: path, ...(kind === 'write' ? {} : { reads: pipe }), ...(kind === 'read' ? {} : { writes: pipe }) })
+    const ep = this.net.create(kind, { fifo: path, ...(readOnly && { readOnly }), ...(kind === 'write' ? {} : { reads: pipe }), ...(kind === 'read' ? {} : { writes: pipe }) })
     this.table.handles.set(fd, ep.id)
     if (nonblock) this.table.nonblock.add(fd)
     if (known !== undefined) for (const end of endsOf(ep)) schedule.open(pid, end)
@@ -925,7 +926,7 @@ export class WasiExt<F extends FileDescription> {
    * Puts a datagram in: 4 bytes with its length and 4 with that of the sender's address, and then both. It goes in whole or waits.
    */
   private sendDatagram(ep: Endpoint, fd: number, bytes: Uint8Array, out: number, to: string | undefined, flags: number, fds: readonly Passed<unknown>[] = []): number {
-    const { schedule, capacity, stop } = this.host.scheduler, { pid } = this.table
+    const { schedule, stop } = this.host.scheduler, { pid } = this.table
     const target = to === undefined ? this.connected(ep) : this.net.at(ep.domain, DGRAM, to)
     if (target === undefined) return to !== undefined || ep.peerAddress !== undefined ? CONNREFUSED : DESTADDRREQ
     if (ep.address === undefined && ep.domain === INET && !this.net.bind(ep, '0.0.0.0:0')) return ADDRINUSE
@@ -934,7 +935,7 @@ export class WasiExt<F extends FileDescription> {
     if (target.peerAddress !== undefined && this.connected(target) !== ep) return ep.domain === INET ? CONNREFUSED : PERM
     const frame = new Uint8Array(8 + from.byteLength + bytes.byteLength), view = new DataView(frame.buffer)
     if (frame.byteLength > PROCESS_PIPE_CAPACITY) return MSGSIZE
-    if (Math.max(capacity, PROCESS_PIPE_CAPACITY) - schedule.state(target.reads!).length < frame.byteLength) {
+    if (PROCESS_PIPE_CAPACITY - schedule.state(target.reads!).length < frame.byteLength) {
       if ((flags & DONT_WAIT) !== 0 || this.table.nonblock.has(fd) || schedule.interrupted(pid) || this.signalled()) return AGAIN
       schedule.waitForRoom(pid, target.reads!, frame.byteLength)
       return stop('again')
@@ -1138,6 +1139,8 @@ export class WasiExt<F extends FileDescription> {
 
   /** The path of the FIFO that `fd` is of, while it is there. */
   fifoPath(fd: number): string | undefined { return this.endpoint(fd)?.fifo || undefined }
+  /** Whether `fd` is of a FIFO that was opened where a mount is read-only. */
+  fifoReadOnly(fd: number): boolean { return this.endpoint(fd)?.readOnly === true }
 
   /** Preview 1 `fd_fdstat_set_flags` for a pipe or socket: only whether it blocks can change. */
   setFlags(fd: number, flags: number): number {
@@ -1228,7 +1231,7 @@ export class WasiExt<F extends FileDescription> {
    */
   private pipeTransfer(pipe: number, vectors: readonly Uint8Array[], total: number, out: number, write: boolean, wait: boolean, keep = false, begins?: (size: number) => void,
     through?: { readonly grows: number; readonly put: (bytes: Uint8Array) => void }): number {
-    const { schedule, capacity, stop } = this.host.scheduler, { pid, sent } = this.table, thread = schedule.thread ?? pid
+    const { schedule, stop } = this.host.scheduler, { pid, sent } = this.table, thread = schedule.thread ?? pid
     let size = 0
     if (wait && schedule.interrupted(pid)) {
       // A write that had put something in answers with that; anything else only says that there is a signal
@@ -1245,7 +1248,7 @@ export class WasiExt<F extends FileDescription> {
       // A write that waits goes in as room comes, and answers with all of it, as on Linux
       const grows = through?.grows ?? 1
       for (size = sent.get(thread) ?? 0; ;) {
-        const free = schedule.mayWrite(pid, pipe, (total - size) * grows, waits, capacity), room = free === 'EPIPE' ? free : Math.floor(free / grows)
+        const free = schedule.mayWrite(pid, pipe, (total - size) * grows, waits), room = free === 'EPIPE' ? free : Math.floor(free / grows)
         if (room === 'EPIPE') { if (size === 0) return PIPE; else break }
         if (room < Math.min(total - size, 1)) {
           // One that a signal ends has written what has gone in

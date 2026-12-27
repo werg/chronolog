@@ -1650,8 +1650,10 @@ impl Fun {
             place[*r as usize] = i as u32;
         }
         let size = among.len().div_ceil(64);
+        // Came out small in 32 bits, live registers would be taken for dead ones
+        let room = size.checked_mul(n).expect("a function too large");
         let bits = |all: &[Reg], ends: &mut dyn Iterator<Item = usize>| {
-            let mut bits = vec![0u64; size * n];
+            let mut bits = vec![0u64; room];
             let mut from = 0;
             for (b, to) in ends.enumerate() {
                 for r in &all[from..to] {
@@ -3101,6 +3103,6 @@ pub fn output(shown: &Shown, which: usize) -> Vec<u8> {
     let mut out: Vec<u8> = (0..n.div_ceil(8))
         .flat_map(|i| find(SHOWN_OUTPUT[which] + i).to_le_bytes())
         .collect();
-    out.truncate(n as usize);
+    out.truncate(usize::try_from(n).expect("what is shown fits into memory"));
     out
 }

@@ -7,6 +7,8 @@ What a `wasi-proc-v3` run does and how it is stated, in Rust. The Wasm-native sy
 - `compiler`: Wasm to the register code that the Wasm-native machine takes its lines from, and an executor of it.
 - `cases.json`: the cases that the runtime and the reference share. Their programs are in `../wasi/fixtures`.
 
+Sizes have 32 bits in a guest and 64 here. Each number that becomes one goes through `fit`, which ends the run without a proof if it is too large; `tools/check-proof-casts.ts` finds the casts that don't. What the runtime answers for a large number is compared in 64 bits first.
+
 ## Files of packages and of the drive
 
 A run reads the files of the packages that its statement names: `/pkg`, and with `processes` also `/bin` and `/usr` (`packages.rs`, the runtime's `PackageMounts`). A prover hands over the nodes of the store that the run opened, each with the hash it claims (`content.rs`). A node is hashed when it is first looked at, and never twice. So of a package only its own node counts, a library's list once a path below `lib` is asked for, and of a long file the 64 KiB parts that were read. Files of the drive are read the same way, in pages or as a blob (`ref`), and an entry's digest binds the time that a program gave it (`mtimeNs`).

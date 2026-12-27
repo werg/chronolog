@@ -69,7 +69,7 @@ impl Soundness {
         Self {
             queries: queries * ((1.0 + rate) / 2.0).log2(),
             code: 3.0 + log_domain as f64 - 128.0,
-            bus: 1.0 + ((bus::tuples(chips) * shards) as f64).log2() - 128.0,
+            bus: 1.0 + (bus::tuples(chips) as f64 * shards as f64).log2() - 128.0,
         }
     }
     pub fn worst(&self) -> f64 {
@@ -92,6 +92,15 @@ impl Soundness {
         let wide = shape(chips, log_inverse_rate);
         Self::of(&of, shards, log_inverse_rate, wide.log_domain())
     }
+}
+
+/// Whether places in the tables of a shard, and in the tuples of its rows, are numbers of 32 bits: the checker runs as WebAssembly, where larger ones would come out as small ones.
+pub fn has_places(chips: &[(Chip, usize)]) -> bool {
+    let sum = |of: &dyn Fn(&Chip) -> usize| -> u64 { chips.iter().map(|(c, n)| (of(c) as u64) << n).sum() };
+    let tuples = |push| sum(&|c| c.flushes.iter().filter(|f| f.push == push).count());
+    // The code allows for no more committed words than this either. What is pinned comes on top
+    let within = [sum(&Chip::n_words), tuples(true), tuples(false)].iter().all(|n| *n <= 1 << 30);
+    within && sum(&Chip::n_committed) <= 1 << 29
 }
 
 /// How the tables of these chips are committed to.

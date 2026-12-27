@@ -726,7 +726,7 @@ impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator> MerkleIPProverCh
         let mut advice = self.transcript.decommitment();
         advice.write_slice(hasher.layer(&tables.tree, layer));
         for index in indices {
-            let index = index.as_u64() as usize;
+            let index = usize::try_from(index.as_u64()).expect("a place in the tables");
             let leaf = self.lanes.chunk(LOG_LANES, index);
             let (mask, salt) = (tables.mask_code.get(index), tables.salts[index]);
             advice.write_scalar_iter(leaf.iter_scalars().chain([mask, salt]));
@@ -736,7 +736,7 @@ impl<P: PackedField<Scalar = B128>, A: Allocator, B: Allocator> MerkleIPProverCh
         let hasher = Hasher::with_allocator(GlobalAllocator);
         advice.write_slice(hasher.layer(&p.tree, layer));
         for index in indices {
-            let index = index.as_u64() as usize;
+            let index = usize::try_from(index.as_u64()).expect("a place in the tables");
             let leaf = (0..1 << p.log_lanes).map(|lane| p.lanes.get(index << p.log_lanes | lane));
             advice.write_scalar_iter(leaf);
             hasher.prove_opening(&p.tree, layer, index, &mut advice);

@@ -22,7 +22,7 @@ A run is stated by 16 fields, and a proof shows one hash over them: the run's na
 | `program` | Blob DAG root of the root module's bytes, also when the descriptor names a package |
 | `rules` | `wasi-proc-v3.1 chronolog-wasm-rules/v3`: what is refused, its fuel, its call depth, its NaNs, its outcomes ([WASM_RULES.md](WASM_RULES.md)). No receipt names the bytes that an engine makes of a module |
 | `args`, `input` | the arguments, and standard input as it is |
-| `environment` | the time, the intent id, the working directory, and the variables that the program sees, `PWD` included, after the root package's tool defaults |
+| `environment` | the time, the intent id, the working directory, and the variables that the program sees, each once and `PWD` included, after the root package's tool defaults |
 | `grants` | JSON of what it may do besides: `packages`, `executables`, `packageInodes`, `processes`, `programLimits`, `queriesLog`, `writes`. Empty: nothing |
 | `limits` | the most fuel and memory |
 | `place` | what the run is for. Empty for a derivation |

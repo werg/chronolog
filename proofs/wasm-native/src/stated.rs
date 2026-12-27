@@ -23,7 +23,7 @@ use crate::{
     lower::{self, At, Role},
     machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
-    system::{Packed, Soundness, System, log_committed, time},
+    system::{Packed, Soundness, System, has_places, log_committed, time},
     wide::{Pinned, Root},
 };
 
@@ -491,6 +491,9 @@ fn system_at(
     }
     let known = lines.map(|l| (l.chip.clone(), l.log_rows));
     let chips: Vec<_> = with_rows(&sizes, seconds).into_iter().chain(known).collect();
+    if chips.iter().any(|(_, n)| *n > 30) || !has_places(&chips) {
+        return Err("tables too large to be checked".into());
+    }
     let room = match given {
         Sizes::Class(class) => *class,
         Sizes::Each(..) => log_committed(&chips, log_inverse_rate),
@@ -768,6 +771,22 @@ mod tests {
                     assert_eq!(system.unwrap().committed_words(), 1 << class);
                 }
             }
+        }
+    }
+
+    /// Each of these tables has a size that a proof may have, and their rows more tuples than a number of 32 bits counts.
+    #[test]
+    fn a_shard_has_places_for_all_of_its_rows() {
+        let of = |large: &[usize]| {
+            let mut each = vec![Some(3); chips().len()];
+            each[HIDDEN].fill(None);
+            large.iter().for_each(|k| each[*k] = Some(30));
+            system_at(&translation(), None, &Sizes::Each(each, vec![]), 1, 1, false).err().map(|e| e.to_string())
+        };
+        assert_eq!(of(&[]), None);
+        for k in (0..chips().len()).filter(|k| !HIDDEN.contains(k)) {
+            let why = of(&[k]).unwrap();
+            assert!(["tables too large to be checked", "more steps than the time has room for"].contains(&&why[..]), "{k}: {why}");
         }
     }
 

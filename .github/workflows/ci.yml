@@ -11,7 +11,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true # a newer push replaces the run of an older one
+  # On main a run that has begun ends, or none ever would where many push; of those that wait only the newest stays
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   fast-js:
@@ -79,7 +80,7 @@ jobs:
       - run: node tools/build-sealed-programs.ts --check
       - run: node tools/build-zk-seat.ts --check
       - run: node tools/build-tree-wasm.ts && git diff --exit-code -- packages/state-tree
-      - run: node tools/protocol-cargo.ts test --locked --manifest-path rust/file-view/Cargo.toml && node tools/build-file-view.ts && git diff --exit-code -- packages/materializer/src/file-view-wasm.ts
+      - run: node tools/protocol-cargo.ts test --locked --manifest-path rust/file-view/Cargo.toml && node tools/build-file-view.ts --check
       - run: npx tsx tools/compare-rust.ts signers 1000 && npx tsx tools/compare-rust.ts shown 600
       - run: pnpm test:protocols
 
