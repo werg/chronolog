@@ -27,9 +27,11 @@ A page whose session lives in a worker has the same `draft` and `drafts` (`conne
 
 ## When it goes out and when it ends
 
-Chronolog decides both, and there is nothing to set. The first version goes out at once. Later ones go out at most every 40 ms, and only the newest. If nobody else is there, nothing is sent. Whoever comes later is shown what is open.
+Chronolog decides both. The first version goes out at once. Later ones go out at most every 40 ms, and only the newest. If nobody else is there, nothing is sent. Whoever comes later is shown what is open.
 
 A draft ends by itself 1.5 s after its last change, and at the latest 5 s after its first. So a burst of keystrokes is one entry, and a long text is one every few seconds. An application calls `end()` only to be earlier.
+
+Half of some things means nothing, such as a shape that is being dragged. `app.draft({ updates, untilEnd: true })` is written by `end()` and by nothing else, however long it is open. If its tab or session goes before, it is dropped.
 
 `submit` stays what it is: a write that is finished goes out as an entry at once. A draft is for what goes on changing. Anything with an effect elsewhere, such as a run that takes long, isn't one.
 

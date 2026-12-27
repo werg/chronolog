@@ -9,6 +9,10 @@
 import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, type EntryExpectation, type EntryStatement } from '@chronolog/kernel'
 import type { BytesStore } from '@chronolog/records'
+import { domainLabel } from './domain-records.js'
+import type { LogApplicationSession, LogOperation } from './log-application.js'
+import { commandOfUpdate } from './log-branch.js'
+import { LOG_DRAFTS_TOPIC, type LogSignals } from './log-signals.js'
 
 /** It is signed once nobody has changed it for this long... */
 export const DRAFT_QUIET_MS = 1_500
@@ -28,6 +32,13 @@ export interface LogDraftText {
   readonly updates: readonly { readonly topic: string; readonly command?: string; readonly input: unknown }[]
   readonly expects?: readonly EntryExpectation[]
   readonly content?: readonly string[]
+}
+
+/** What `app.draft` is given. */
+export interface LogDraftOptions extends LogDraftText {
+  readonly operationId?: string
+  /** Half of it means nothing, like a shape that is being dragged: only `end` writes it. Without that it is dropped when its session goes, however long it is open. */
+  readonly untilEnd?: boolean
 }
 
 /** What a draft says of the entry that it becomes. */
@@ -177,10 +188,10 @@ export class LogDrafts<Operation> implements LogDraftsApi {
   /** The log went on. */
   moved(): void { this.#view = null }
 
-  open(text: LogDraftText, operationId: string = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32)))): LogDraft<Operation> {
+  open({ operationId = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), untilEnd = false, ...text }: LogDraftOptions): LogDraft<Operation> {
     if (this.#closing) throw new Error('SESSION_CLOSED')
     const host = this.#host, key = `${host.prefix}${operationId}`, began = host.now()
-    let says = host.says(text, operationId), version = 0, over = false
+    let said: LogDraftText = text, says = host.says(said, operationId), version = 0, over = false
     let quiet: ReturnType<typeof setTimeout> | undefined, pause: ReturnType<typeof setTimeout> | undefined, due = false
     let settle!: (made: Promise<Operation | null>) => void
     const ended = new Promise<Operation | null>(resolve => { settle = resolve })
@@ -193,8 +204,10 @@ export class LogDrafts<Operation> implements LogDraftsApi {
     const out = () => {
       if (pause !== undefined) { due = true; return }
       show()
-      const bytes = encode(version, says, operationId)
-      this.#storing = this.#storing.then(() => over ? undefined : host.store.put(key, bytes, { durability: 'relaxed' })).catch(() => undefined)
+      if (!untilEnd) {
+        const bytes = encode(version, says, operationId)
+        this.#storing = this.#storing.then(() => over ? undefined : host.store.put(key, bytes, { durability: 'relaxed' })).catch(() => undefined)
+      }
       pause = setTimeout(() => { pause = undefined; if (due && !over) { due = false; out() } }, DRAFT_EVERY_MS)
     }
     const changed = () => {
@@ -202,7 +215,10 @@ export class LogDrafts<Operation> implements LogDraftsApi {
       this.#take(host.id, operationId, version, says, false)
       out()
       clearTimeout(quiet)
-      quiet = setTimeout(() => { void end().catch(() => undefined) }, Math.max(0, Math.min(DRAFT_QUIET_MS, began + DRAFT_LONGEST_MS - host.now())))
+      quiet = untilEnd
+        // Said again before the others think that its author is gone, and with the time of now: the entry's must not be old
+        ? setTimeout(() => { says = host.says(said, operationId); changed() }, DRAFT_GONE_MS / 2)
+        : setTimeout(() => { void end().catch(() => undefined) }, Math.max(0, Math.min(DRAFT_QUIET_MS, began + DRAFT_LONGEST_MS - host.now())))
     }
     const close = () => {
       over = true
@@ -225,7 +241,16 @@ export class LogDrafts<Operation> implements LogDraftsApi {
     // What is still open when a session is cut off is in the store, and the next one writes it
     const leave = () => { close(); settle(Promise.reject(new Error('SESSION_CLOSED'))) }
     host.lifetime.addEventListener('abort', leave, { once: true })
-    this.#own.set(operationId, { show, end })
+    const drop = () => {
+      if (over) return
+      close()
+      version += 1
+      show()
+      kept()
+      this.#close(host.id, operationId)
+      settle(Promise.resolve(null))
+    }
+    this.#own.set(operationId, { show, end: untilEnd ? async () => { drop() } : end })
     changed()
     return {
       operationId,
@@ -234,26 +259,19 @@ export class LogDrafts<Operation> implements LogDraftsApi {
       amend: async next => {
         if (over) return false
         says = host.says(next, operationId)
+        said = next
         changed()
         return true
       },
       end,
-      drop: () => {
-        if (over) return
-        close()
-        version += 1
-        show()
-        kept()
-        this.#close(host.id, operationId)
-        settle(Promise.resolve(null))
-      },
+      drop,
     }
   }
 
   /** Somebody came who hasn't seen the drafts that are open here. */
   showAgain(): void { for (const { show } of this.#own.values()) show() }
 
-  /** Signs all that is open here: the session closes. */
+  /** Signs all that is open here, and drops what only its author could finish: the session closes. */
   endAll(): Promise<void> | undefined {
     this.#closing = true
     return this.#own.size === 0 ? undefined : Promise.allSettled([...this.#own.values()].map(({ end }) => end())).then(() => undefined)
@@ -361,4 +379,51 @@ export class LogDrafts<Operation> implements LogDraftsApi {
       topic: async <T>(name: string) => (domains.get(host.domainOf(name)) ?? host).topicState(name) as T | undefined,
     }
   }
+}
+
+/** What a session's drafts need that it shows nobody else. */
+interface DraftsAccess extends Pick<LogDraftsHost<LogOperation>, 'store' | 'prefix'> {
+  readonly now: () => number
+  readonly signals: LogSignals
+  /** It writes what is public to its person's other logs as well. */
+  readonly family: boolean
+  readonly domainOfWrite: (updates: LogDraftText['updates']) => string
+  readonly ranAt: (request: string, atMs: number) => void
+}
+
+export function draftsOf(app: LogApplicationSession, { store, prefix, now, signals, family, domainOfWrite, ranAt }: DraftsAccess): LogDrafts<LogOperation> {
+  const { session } = app
+  const groupOf = (domain: string): string | null => {
+    const label = domainLabel(session.peerDomain(domain))
+    if (label === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
+    return label === 'public' ? null : label
+  }
+  return new LogDrafts<LogOperation>({
+    id: app.id, store, prefix, lifetime: app.signal, now, groupOf,
+    says: ({ updates, expects = [], content = [] }, request) => {
+      if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
+      const domain = domainOfWrite(updates)
+      return {
+        domain, request, atMs: session.nextAuthorTime(domain), commands: updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })),
+        notes: session.guestNotes(domain), expects, content, family: family && groupOf(domain) === null,
+      }
+    },
+    watched: () => {
+      if (!signals.canSend) return false
+      if (!signals.presence.active) signals.presence.start()
+      return signals.presence.online().length > 0
+    },
+    show: async (domain, message, ttlMs) => {
+      const group = groupOf(domain)
+      await signals.sendReserved(LOG_DRAFTS_TOPIC, message, ttlMs, group === null ? {} : { group })
+    },
+    write: says => {
+      ranAt(says.request, says.atMs)
+      return app.submit({ updates: says.commands, operationId: says.request, ...(says.expects.length > 0 ? { expects: says.expects } : {}), ...(says.content.length > 0 ? { content: says.content } : {}) })
+    },
+    withDrafts: (domain, drafts) => session.withDrafts(domain, drafts),
+    domainOf: topic => session.domainOf(topic),
+    query: (topic, input) => app.query(topic, input),
+    topicState: topic => app.topic(topic),
+  })
 }

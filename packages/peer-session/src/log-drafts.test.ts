@@ -90,6 +90,27 @@ describe('drafts', () => {
     expect(await a.query('feed', null)).toEqual(['left alone', n - 1])
   }, 60_000)
 
+  it('one that means nothing before its end stays open until then, and is dropped with the tab or session that opened it', async () => {
+    const { apps: [a, b] } = await two(), { port1, port2 } = new MessageChannel(), stop = serveLogApplication(a, port1, { access: 'write' }), tab = await connectLogApplication(port2)
+    const shape = tab.draft({ ...add('half'), untilEnd: true }), other = tab.draft({ ...add('other'), untilEnd: true })
+    // Longer than others show one that says nothing, and than any other is open
+    await new Promise(resolve => setTimeout(resolve, 9_000))
+    expect((await says(b)).map(([, what]) => what).toSorted()).toEqual(['half', 'other'])
+    expect(await a.query('feed', null)).toEqual([])
+    await shape.amend(add('whole'))
+    const op = await shape.end()
+    expect((await op.materialized()).outcome).toBe('accepted')
+    tab.close()
+    stop()
+    await expect.poll(() => says(b), { timeout: 5_000 }).toEqual([])
+    a.draft({ ...add('mine'), untilEnd: true }).ended.catch(() => undefined)
+    await expect.poll(() => says(b), { timeout: 5_000 }).toEqual([[a.id, 'mine']])
+    await a.close()
+    await expect.poll(() => says(b), { timeout: 5_000 }).toEqual([])
+    await expect.poll(() => b.query('feed', null), { timeout: 5_000 }).toEqual(['whole'])
+    void other
+  }, 60_000)
+
   it('one that is dropped is gone for everybody and never written', async () => {
     const { apps: [a, b] } = await two()
     const draft = a.draft(add('no'))
@@ -182,7 +203,7 @@ describe('drafts', () => {
   it('what is no write, or said so that others than its readers hear it, is refused', async () => {
     const { apps: [a] } = await two()
     await expect(a.signals.send('chronolog:drafts', 'x')).rejects.toThrow()
-    expect(() => a.draft({ updates: [] })).toThrow('SUBMIT_EMPTY')
+    await expect(a.draft({ updates: [] }).ended).rejects.toThrow('SUBMIT_EMPTY')
     expect(() => a.draft({ ...add('x'), operationId: '' })).toThrow('OPERATION_ID_INVALID')
   }, 60_000)
 
@@ -195,7 +216,7 @@ describe('drafts', () => {
       withDrafts: (_domain, drafts) => Promise.resolve({ refused: drafts.map(() => null), query: () => Promise.resolve(null), topicState: () => null }), domainOf: topic => topic, groupOf: () => 'writers', query: () => Promise.resolve(null), topicState: () => null,
     })
     const from = new LogDrafts(host('a')), to = new LogDrafts(host('b')), a = 'a' as PrincipalId, seen = async () => (await to.list()).map(d => d.updates[0]!.input)
-    const draft = from.open(add('x', 'notes'), 'r')
+    const draft = from.open({ ...add('x', 'notes'), operationId: 'r' })
     to.receive(a, heard[0], null)
     to.receive(a, heard[0], 'others')
     to.receive(a, new Uint8Array([1, 2, 3]), 'writers')
@@ -218,7 +239,7 @@ describe('drafts', () => {
     to.receive(a, heard[1], 'writers')
     expect(await seen()).toEqual([])
     to.written(a, 'r2', 1_000)
-    from.open(add('z', 'notes'), 'r2')
+    from.open({ ...add('z', 'notes'), operationId: 'r2' })
     to.receive(a, heard[3], 'writers')
     expect(await seen()).toEqual([])
     ends.abort()
