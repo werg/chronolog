@@ -45,9 +45,9 @@ it('gives its votes of one moment on several domains one signature, that everybo
 }, 60_000)
 
 it('signs later what it had said when it stopped before the signature', async () => {
-  const { owner, writer, open, final } = await page()
-  // It stops when it comes to the signature
+  // It stops when it comes to the signature. The page closes by itself, so this has to stand before there is anything to close
   const stops = vi.spyOn(SessionVotes.prototype, 'unsigned').mockRejectedValue(new Error('stopped')), signs = vi.spyOn(OwnVotes.prototype, 'show').mockResolvedValue()
+  const { owner, writer, open, final } = await page()
   await owner.sync().catch(() => undefined)
   await owner.session.publishVotes().catch(() => undefined)
   // Nobody is offered what only this device could tell

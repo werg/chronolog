@@ -116,7 +116,8 @@ export const BUDGET = {
   /**
    * Code a page starts with, gzip bytes (`page-size.check.ts`), and with what its worker loads until a
    * session is open. Set 2026-12-24 from the measured size plus 3%. Room for something new comes from
-   * loading it when it is used, not from a higher limit.
+   * loading it when it is used, not from a higher limit. The one exception, 2026-12-28: the module that
+   * judges rights (74 KB) is asked before the first entry is read, so `worker` and `open` are the size with it plus 1%.
    */
-  pageSize: { tab: 37_500, worker: 668_500, open: 728_500 },
+  pageSize: { tab: 37_500, worker: 734_000, open: 789_500 },
 } as const
