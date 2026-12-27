@@ -2295,9 +2295,30 @@ export class LogService {
       const roots = [...(request.pictures === true ? offered.flatMap(({ picture }) => picture === undefined ? [] : [contentRootOf(picture)]) : []), ...offered.flatMap(({ bundle }) => bundle?.roots ?? [])]
       // Who comes back has the programs from when it was here
       const has = new Set(Array.isArray(request.has) ? request.has : []), parts = domainResults.flatMap(({ best, known, back }) => (known === undefined && best?.bundle !== undefined ? [...best.bundle.first ?? [], ...back ? [] : best.bundle.programs ?? []] : [])).filter(hash => !has.has(hash))
+      // On a cold boot of an uncheckpointed domain (e.g. a fresh small page before its first
+      // checkpoint), bring its bound public reducer modules along in the boot answer so the new
+      // device does not pay an extra serial `getContent` round trip before it can fold.
+      const coldDomains = new Set(domainResults.filter(({ best, known, back }) => known === undefined && !back && best === null).map(({ domain }) => domain))
+      const coldPrograms: string[] = []
+      if (coldDomains.size > 0) {
+        const seen = new Set<string>([...has, ...parts])
+        const addRef = (ref: string | undefined): void => {
+          if (typeof ref !== 'string' || !ref.startsWith('cas:sha256-')) return
+          try {
+            const hash = parseCasRef(ref)
+            if (!seen.has(hash)) { seen.add(hash); coldPrograms.push(hash) }
+          } catch { /* ignore malformed ref */ }
+        }
+        for (const binding of log.authority.bindings.values()) {
+          if (!coldDomains.has(binding.domain)) continue
+          addRef(binding.module)
+          for (const ref of Object.values(binding.imports)) addRef(ref)
+        }
+      }
       // Without it the device asks for the same, one round later
-      const give = async (hashes: readonly string[], closure: boolean) => (hashes.length === 0 ? [] : (await this.#contentOf(logId, hashes, { encodings: ['deflate-raw'], closure }).catch(() => ({ nodes: [] }))).nodes)
-      const content = (await Promise.all([give(roots, true), give([...new Set(parts)], false)])).flat()
+      const give = async (hashes: readonly string[], closure: boolean, maxBytes?: number) =>
+        (hashes.length === 0 ? [] : (await this.#contentOf(logId, hashes, { encodings: ['deflate-raw'], closure, ...(maxBytes !== undefined ? { maxBytes } : {}) }).catch(() => ({ nodes: [] }))).nodes)
+      const content = (await Promise.all([give(roots, true), give([...new Set(parts)], false), give(coldPrograms, true, 262_144)])).flat()
       const signed: Record<string, readonly StoredLogEntry[]> = {}
       const told = new Map(domainResults.flatMap(({ domain, known, voted }) => (known === undefined ? [[domain, votesTogether(voted.entries)] as const] : []))), ofAuthority = told.get(AUTHORITY_DOMAIN)
       // A vote that one on the authority is signed for comes with that one, also where the authority starts later
