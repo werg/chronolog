@@ -5,7 +5,7 @@ import { bytesToBase64, bytesToHex, compileAsyncFirst, decodeUtf8, hexToBytes, i
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { getProllyEntrySync } from '@chronolog/prolly/sync'
-import { casRef, computeBlobDagHash, parseCasRef, readBlobDag, type CasNode, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, computeBlobDagHash, contentResourceHashes, parseCasRef, readBlobDag, type CasNode, type CasPartition, type ChronologProgramLimits, type ContentAddressedStore } from '@chronolog/records'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
 import {
@@ -17,7 +17,7 @@ import { getCommittedVfsChildren, INVALID_READ, wasiDriveRoot, type VfsEntry } f
 import { hasWasmExceptions, lowerWasmExceptions, WASM_EXCEPTION_LOWERING } from './wasm-exception-lowering.js'
 import { hasWasmThreads, lowerWasmThreads, WASM_THREADS_LOWERING } from './wasm-threads-lowering.js'
 import { WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
-import { HEX64, isRecord, jsCompare, limitsDoc, normalizeWasiProcessInvocation, wasiProcessFields, type WasiProcessExecutable, type WasiProcessInvocation, type WasiProcessStreams } from './wasi-process-statement.js'
+import { HEX64, isRecord, jsCompare, limitsDoc, normalizeWasiProcessInvocation, wasiProcessContent, wasiProcessFields, type WasiProcessExecutable, type WasiProcessInvocation, type WasiProcessStreams } from './wasi-process-statement.js'
 
 /** Runs a process as a proof of it has to: the statement of the run, and the witness for the guest. */
 
@@ -48,7 +48,7 @@ export function wasiProcessProofModule(bytes: Uint8Array): { readonly bytes: Uin
 
 /** Imports the `posix/v1` host refuses; any call makes a run unprovable. `zk_verify` has rules of its own (`proofChecked`). */
 const UNPROVABLE_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
-  chronolog_proc: new Set(['deflate_raw', 'inflate_raw', 'cas_get', 'cas_put']),
+  chronolog_proc: new Set(['deflate_raw', 'inflate_raw']),
 }
 
 interface ImportWatch {
@@ -135,6 +135,8 @@ export interface WasiProcessRun {
   readonly output: JsonValue
   /** What stdout and stderr hold where the output names them by reference. */
   readonly streams: WasiProcessStreams
+  /** The content that the run made and its output names, but for stdout and stderr. The run doesn't show it: whoever takes the output needs it too. */
+  readonly made: readonly string[]
   /** The read set the runtime reports (empty for a rejection). */
   readonly reads: WasiProcV3Reads
   /** The read set the run observed, for every outcome: what is stated. */
@@ -195,8 +197,8 @@ function proofModule(bytes: Uint8Array, wasmHash: string): WebAssembly.Module {
   return PROOF_MODULES.compileSync(wasmHash, () => own)
 }
 
-/** `cas` as the run's files are read from it, which notes in `seen` each node that it gives. */
-function noting(cas: ContentAddressedStore, seen: Map<string, CasNode>): ContentAddressedStore {
+/** `cas` as a run reads from it, which notes in `seen` each node that it gives, and in `made` the hash of each that the run puts there. */
+function noting(cas: ContentAddressedStore, seen: Map<string, CasNode>, made?: Set<string>): ContentAddressedStore {
   const calls = new Map<PropertyKey, unknown>()
   return new Proxy(cas, {
     get(target, key) {
@@ -205,7 +207,8 @@ function noting(cas: ContentAddressedStore, seen: Map<string, CasNode>): Content
       let call = calls.get(key)
       if (call === undefined) {
         const own = (...args: unknown[]): unknown => Reflect.apply(value, target, args)
-        call = key !== 'getSync' && key !== 'getSyncView' ? own : (hash: string, ...rest: unknown[]) => {
+        call = key === 'putSync' ? (...args: unknown[]) => { const hash = own(...args) as string; made?.add(hash); return hash }
+          : key !== 'getSync' && key !== 'getSyncView' ? own : (hash: string, ...rest: unknown[]) => {
           const node = own(hash, ...rest) as CasNode | null
           if (node !== null) seen.set(hash, node)
           return node
@@ -248,8 +251,12 @@ export async function runWasiProcessForProof(
   const programs = new Map<string, {
     ref: string; bin: string; wasmHash: string; bytes: Uint8Array; toolEnv: Readonly<Record<string, string>>; limits?: ChronologProgramLimits
   }>()
+  const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
+  const rootKey = `${descriptor.program}\0${args0}`
+  /** What the run started or wanted to start after its own program. */
+  const started = new Set<string>()
   let observed: WasiProcV3Reads = EMPTY_READS
-  const opened = new Map<string, CasNode>()
+  const opened = new Map<string, CasNode>(), got = new Map<string, CasNode>(), made = new Set<string>()
   const answers = new Map<string, JsonValue>()
   const queryTopic: ProcTopicQueryFn | undefined = options.queryTopic === undefined ? undefined : async (topic, query) => {
     const ans = await options.queryTopic!(topic, query)
@@ -287,16 +294,20 @@ export async function runWasiProcessForProof(
     captured.violations.length = 0
     captured.proofs.clear()
     opened.clear()
+    got.clear()
+    made.clear()
     return executeWasiProcV3({
       ...options, ...(queryTopic === undefined ? {} : { queryTopic }), jetRegistry: registry,
       observer: {
         reads: reads => { observed = reads },
         filesFrom: files => noting(files, opened),
+        contentFrom: content => noting(content, got, made),
         noProgram: ref => {
+          started.add(ref)
           const hash = parseCasRef(ref), node = cas.getSyncView(hash, partition)
           if (node !== null) opened.set(hash, node)
         },
-        program: p => { programs.set(`${p.ref}\0${p.bin}`, p) },
+        program: p => { const key = `${p.ref}\0${p.bin}`; if (key !== rootKey) started.add(p.ref); programs.set(key, p) },
         wrapImports: (imports, isRoot) => {
           if (isRoot) captured.violations.length = 0
           return guardImports(imports, captured)
@@ -346,11 +357,12 @@ export async function runWasiProcessForProof(
       ...(p.limits === undefined ? {} : { limits: p.limits }),
     }
   })
-  const args0 = isRecord(inputs) && Array.isArray(inputs.args) && inputs.args.length > 0 ? String(inputs.args[0]) : ''
-  const rootKey = `${descriptor.program}\0${args0}`
   const root = programs.get(rootKey)
   // The packages the run mounted: an image's under the descriptor's own (`wasiProcV3Packages`)
   const mounted = { ...descriptor, packages: await wasiProcV3Packages(cas, descriptor, partition) }
+  // A statement says what the programs of the run's packages are. One that the run knows by its reference alone would be started without a word
+  const refs = new Set(Object.values(isRecord(inputs) && isRecord(inputs.packages) ? { ...mounted.packages, ...inputs.packages } : mounted.packages ?? {}))
+  if ([...started].some(ref => !refs.has(ref))) throw new Error('WASI_PROCESS_NOT_PROVABLE:program_by_reference')
   const invocation = normalizeWasiProcessInvocation(mounted, inputs, await wasiProcV3Stdin(cas, isRecord(inputs) ? inputs : {}, partition), {
     executables, ...(root === undefined ? {} : { toolEnv: root.toolEnv }), ...(options.salt === undefined ? {} : { salt: options.salt }),
     ...(root?.limits === undefined ? {} : { programLimits: root.limits }),
@@ -391,10 +403,12 @@ export async function runWasiProcessForProof(
     }
     for (const dir of Object.keys(observed.dirs).sort(jsCompare)) dirs[dir] = getCommittedVfsChildren(cas, treeRoot, dir, partition, onMissing)
   }
-  const nodes = new Map<string, { bytesBase64: string; links: readonly string[] }>()
+  const nodes = new Map([...got].map(([hash, node]) => [hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links }] as const))
+  const seen = new Set<string>()
   for (const from = contents.map(ref => parseCasRef(ref)); from.length > 0;) {
-    const hash = from.pop()!, node = nodes.has(hash) ? undefined : opened.get(hash)
+    const hash = from.pop()!, node = seen.has(hash) ? undefined : opened.get(hash)
     if (node === undefined) continue
+    seen.add(hash)
     nodes.set(hash, { bytesBase64: bytesToBase64(node.bytes), links: node.links })
     from.push(...node.links)
   }
@@ -420,7 +434,8 @@ export async function runWasiProcessForProof(
     // An SP1 prover gets them with their verifying keys, not from here
     ...(proofs.length === 0 || options.allowSp1HostImports === true ? {} : { proofs }),
   }
-  return { output: result.output, streams, reads: result.reads, observed, fuelUsed, module: moduleRef, fields, stated, journal: runJournal(stated.run, by), invocation, input }
+  const named = contentResourceHashes(isRecord(result.output) ? [result.output.writes] : []).filter(hash => made.has(hash)).map(hash => casRef(hash))
+  return { output: result.output, streams, made: [...new Set([...wasiProcessContent(result.output), ...named])], reads: result.reads, observed, fuelUsed, module: moduleRef, fields, stated, journal: runJournal(stated.run, by), invocation, input }
 }
 
 export const wasiProcessSaltFromHex = (hex: string): Uint8Array => {

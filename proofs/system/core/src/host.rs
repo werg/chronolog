@@ -15,7 +15,7 @@
 //! sockets, `map_shared`, `poll_oneoff`, spawning a CAS program by reference, and JSON numbers that are
 //! not safe integers.
 
-use crate::content::Content;
+use crate::content::{Content, Hash};
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
 use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule, PROCESS_TURN_FUEL};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
@@ -393,6 +393,8 @@ pub struct Shared {
     pub(crate) proven: Option<(crate::statement::Proven, [u8; 32])>,
     /// The proofs that the run took, each once: the image and the SHA-256 of the journal.
     pub(crate) given: Vec<([u8; 32], [u8; 32])>,
+    /// The content that the run has heard of (`admittedCas`): what its question names, then what answers and the content it reads name, and what it makes.
+    pub(crate) heard: BTreeSet<Hash>,
 }
 
 impl Shared {
@@ -1121,6 +1123,10 @@ impl Shared {
                 (String::from("query"), query),
                 (String::from("answer"), Json::Str(digest)),
             ]));
+            // The same answer names nothing new another time
+            if let Some(value) = ans.get("value") {
+                content_named(value, &mut self.heard);
+            }
         }
         Ok(ans)
     }
@@ -2382,7 +2388,41 @@ impl Process {
                 sh.take_proof(image, journal);
                 Ok(1)
             }
-            ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") | ("chronolog_proc", "cas_get") | ("chronolog_proc", "cas_put") => {
+            ("chronolog_proc", "cas_get") => {
+                let name = read_str(inst.memory(), u(0), u(1))?;
+                let Some(hash) = vfs::parse_cas_ref(&name).or_else(|| vfs::parse_hex32(&name)) else { return Ok(-2i32 as u32) };
+                if !sh.heard.contains(&hash) {
+                    return Ok(-3i32 as u32);
+                }
+                // The runtime has it or gives no answer, and so it is with the witness
+                let node = sh.vfs.packages.nodes.get(&hash)?.clone();
+                sh.heard.extend(&node.links);
+                sh.charge_host(inst, node.bytes.len() as u64)?;
+                self.write_out(inst, node.bytes.clone(), u(2), u(3))
+            }
+            ("chronolog_proc", "cas_put") => {
+                let bytes = read_mem(inst.memory(), u(0), u(1))?.to_vec();
+                let links = if s(3) > 0 { parse_json(&read_str(inst.memory(), u(2), u(3))?)? } else { Json::Array(Vec::new()) };
+                let links = match &links {
+                    Json::Array(links) => links.iter().map(|link| link.as_str().and_then(vfs::parse_hex32)).collect::<Option<Vec<Hash>>>(),
+                    _ => None,
+                };
+                let Some(mut links) = links else { return Ok(-2i32 as u32) };
+                if links.iter().any(|link| !sh.heard.contains(link)) {
+                    return Ok(-3i32 as u32);
+                }
+                if bytes.len() > MAX_NODE_BYTES {
+                    return Ok(-2i32 as u32);
+                }
+                sh.charge_host(inst, bytes.len() as u64)?;
+                links.sort_unstable();
+                links.dedup();
+                let hash = crate::cas::cas_node_hash(&bytes, &links);
+                sh.heard.insert(hash);
+                set_bytes(inst.memory(), crate::cas::hex(&hash).as_bytes(), u64::from(u(4)))?;
+                Ok(64)
+            }
+            ("chronolog_proc", "deflate_raw") | ("chronolog_proc", "inflate_raw") => {
                 Err(Stop::Unsupported(alloc::format!("chronolog_proc.{field}")))
             }
             ("wasi_ext", "pipe") => {
@@ -4508,12 +4548,17 @@ impl Process {
         let package = req.get("package").and_then(Json::as_str).map(String::from);
         let target = match &package {
             Some(p) => sh.package_ref(p).map(String::from),
-            None => {
-                if req.get("program").is_some_and(|p| p.as_str().is_some()) {
-                    return unsupported("chronolog_proc.spawn of a CAS program by reference");
+            None => match req.get("program").and_then(Json::as_str).and_then(|named| vfs::parse_cas_ref(named).or_else(|| vfs::parse_hex32(named))) {
+                Some(hash) if sh.heard.contains(&hash) => {
+                    let named = crate::cas::cas_ref(&hash);
+                    // The statement says of the programs of packages what they are, and of no others
+                    if !sh.packages.iter().any(|(_, package)| *package == named) {
+                        return unsupported("program_by_reference: chronolog_proc.spawn of a program that is no package of the run");
+                    }
+                    Some(named)
                 }
-                None
-            }
+                _ => None,
+            },
         };
         let Some(target) = target else {
             return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:unknown_package\"}".to_vec(), out_ptr, out_cap);
@@ -4524,7 +4569,13 @@ impl Process {
             _ => alloc::vec![package.clone().unwrap_or_else(|| String::from("child"))],
         };
         let bin = package.clone().unwrap_or_else(|| args.first().cloned().unwrap_or_default());
-        let exe = sh.resolve(&target, &bin)?;
+        let mounted = sh.packages.iter().find(|(name, at)| package.as_ref().map_or(*at == target, |package| package == name)).map(|(name, _)| name.clone());
+        let exe = match (sh.resolve(&target, &bin), mounted) {
+            (Err(_), Some(name)) if sh.vfs.packages.only_files(&name)? => {
+                return self.write_out(inst, b"{\"ok\":false,\"code\":\"proc:not_executable\"}".to_vec(), out_ptr, out_cap);
+            }
+            (exe, _) => exe?,
+        };
         let stdin = match (req.get("stdinBase64"), req.get("stdin")) {
             (Some(Json::Str(b)), _) => base64_decode(b).ok_or(Stop::Refused { errno: ERRNO_ILSEQ, read: 0 })?,
             (_, Some(Json::Str(t))) => t.as_bytes().to_vec(),
@@ -4621,6 +4672,35 @@ fn write_entry(command: &str, arguments: Json) -> Json {
 }
 
 /// `JSON.stringify(ans.error !== undefined ? {ok: false, error} : {ok: true, value: value ?? null})`.
+/// `DEFAULT_CAS_MAX_CHUNK_BYTES`.
+const MAX_NODE_BYTES: usize = 4 * 1024 * 1024;
+
+/// `contentResourceHashes`: the content that a value names, in references and in descriptors.
+pub(crate) fn content_named(value: &Json, names: &mut BTreeSet<Hash>) {
+    match value {
+        Json::Str(text) => names.extend(vfs::parse_cas_ref(text)),
+        Json::Array(items) => items.iter().for_each(|item| content_named(item, names)),
+        Json::Object(fields) => {
+            names.extend(described(value, fields));
+            fields.iter().for_each(|(_, field)| content_named(field, names));
+        }
+        _ => {}
+    }
+}
+/// `contentHash` of an object: a small one with one of three profiles.
+fn described(value: &Json, fields: &[(String, Json)]) -> Option<Hash> {
+    let hash = |name| value.get(name).and_then(Json::as_str).and_then(vfs::parse_hex32);
+    let named = match value.get("profile")?.as_str()? {
+        "authored-content-v1" => hash("applicationId").and(hash("id")),
+        "chronolog-blob-v2" | "chronolog-content-map/v1" => hash("hash"),
+        _ => None,
+    }?;
+    let len16 = |text: &str| text.encode_utf16().count();
+    let characters: usize = fields.iter().map(|(name, field)| len16(name) + field.as_str().map_or(0, len16)).sum();
+    let plain = fields.iter().all(|(_, field)| !matches!(field, Json::Array(_) | Json::Object(_)));
+    (plain && fields.len() <= 16 && characters <= 1024).then_some(named)
+}
+
 fn answer_bytes(ans: &Json) -> Vec<u8> {
     let mut out = String::new();
     match ans.get("error") {

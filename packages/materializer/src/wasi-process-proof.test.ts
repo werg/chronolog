@@ -272,6 +272,13 @@ describe('wasi-proc-v3 process proof statements', () => {
     }
   }, 120_000)
 
+  it('says what the run made and its output names, and not what it only names or only made', async () => {
+    const { output, made } = await runScenario(cases.find(c => c.name === 'content-own-written')!.scenario)
+    const { mine, other } = (output as { writes: { t: [{ arguments: Record<string, string> }] } }).writes.t[0].arguments
+    expect(made).toEqual([mine])
+    expect(other).not.toBe(mine)
+  })
+
   it('commits drive metadata, listings and delete lookups in the read set', async () => {
     const base = scenario('drive-ls-stat')
     const run = await runScenario(base)

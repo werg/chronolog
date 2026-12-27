@@ -18,6 +18,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   which have new refs. The guests of RISC Zero and SP1 go by the rules before and stay as they are, so they prove nothing that is taken. **Until there are Wasm-native proofs of such runs these have none:** a program that reads files or starts others, a proof inside of a proof, and with it private histories,
   `run-axioms`, `kept-code` and private topics that go by such proofs. `zk verify` checks the receipts of the earlier guests only, and says by which rules a run went (`--json`: `opened.rules`).
 - **Fixed: RISC Zero's reference guest of 0.9.0 can prove a run that the runtime doesn't do.** If a process forks after another process has written into memory that they share, the interpreter gave the child the memory from before. The runtime was right all along. From this version on, proofs by that guest are refused, since they are of runs by the rules before.
+- **Breaking: a one-shot run gets by hash only content that it was told of** ([WASI_PROCESSES.md](docs/WASI_PROCESSES.md#content-by-hash)): by its arguments, its environment, its packages, an answer of the log, or content that it got, and what it kept itself. For `cas_get`, `cas_put`, `/sys/cas` and `spawn { program }`
+  the drive's root, `stdinRef` and other inputs don't count any more: such a call answers -3, or `proc:unknown_package`. Whoever needs that content gives its hash as an argument. The Wasm-native system proves such runs. `spawn` also takes the bare hash of a program; before, the run ended without an answer.
 
 ### On-log modules
 

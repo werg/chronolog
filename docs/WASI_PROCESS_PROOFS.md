@@ -283,7 +283,7 @@ has that question:
 - output, effects and read set must be open.
 
 What the output names by reference, the device must have or get before it takes the answer: stdout and stderr stand in the run itself, a file or a list of files
-comes from whoever proved the run (`wasiProcessContent` names what to publish). Without it the proof is passed over (`WASI_PROCESS_CONTENT_MISSING`).
+comes from whoever proved the run (`WasiProcessRun.made` names what to publish, with the content that the run made and its topic writes name). Without it the proof is passed over (`WASI_PROCESS_CONTENT_MISSING`).
 
 The table then validates the observed read set against the request's context, as it validates a
 claimed one. The answer's read set is what executing it reports (the observed set, for a rejection
@@ -500,9 +500,10 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 
 - **Files of packages.** The guests of RISC Zero and SP1 prove no run that reads one under `/pkg`, `/bin` or `/usr`. The Wasm-native
   system does ([proofs/system](../proofs/system/README.md)), but for packages in an unusual form (`package_form`, `package_both`).
-- **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
-  `inflate_raw`, `zk_verify` of a proof that doesn't hold, spawning a program by CAS reference, and non-integer JSON numbers in topic answers. A program may import
-  them: the guest refuses the run once one is called.
+- **Imports outside the profile:** `deflate_raw` and `inflate_raw`, `zk_verify` of a proof that doesn't hold, and non-integer JSON numbers in topic answers. A program
+  may import them: the guest refuses the run once one is called.
+- **Content by hash.** The guests of RISC Zero and SP1 prove no run that calls `cas_get` or `cas_put`, or that starts a program by reference. The Wasm-native system does
+  ([proofs/system](../proofs/system/README.md#content-by-hash)), but for the start of a program that is no package of the run (`program_by_reference`).
 - **Long turns.** The guests of RISC Zero and SP1 prove no run in which a process uses 100,000,000 fuel in one turn while others are ready.
   The Wasm-native system cuts it where the runtime does ([proofs/system](../proofs/system/README.md#turns)), unless the runtime may be unable to stop that program.
 - **Jobs whose order the guest does not know.** One in which a program starts another or waits that the runtime may be unable to stop

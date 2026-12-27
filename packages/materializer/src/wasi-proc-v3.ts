@@ -2217,6 +2217,8 @@ export interface WasiProcV3Observer {
   readonly proofChecked?: (proof: { readonly receipt: Uint8Array; readonly journal: Uint8Array; readonly image?: Uint8Array }, told: number) => void
   /** The store that the run's files are read from, those of its packages and of the drive, in place of the run's own. */
   readonly filesFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
+  /** The same for the content that it asks for by hash (`cas_get`). */
+  readonly contentFrom?: (cas: ContentAddressedStore) => ContentAddressedStore
   /** Remaining fuel of the run right before conclusion (used by process-proof capture). */
   readonly fuelRemaining?: (remaining: number) => void
 }
@@ -2380,6 +2382,11 @@ interface SharedProcState {
   charge: (bytes: number) => void
   /** The distinct log queries the run asked, and the work they repeat. */
   readonly queries: RepeatedQueries
+  /**
+   * The content the run has heard of, which it may read and link: what its arguments, its environment and its packages name, then what answers of the log and
+   * the content it reads name, and what it makes. Nothing else that a device knows, such as the drive's root: whether a run gets something then rests on
+   * what a statement of the run says.
+   */
   readonly admittedCas: Set<string>
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition
@@ -3313,11 +3320,10 @@ function buildProcessHost(
       }
       const text = readStr(reqPtr, reqLen), req = guestObject(text), maxFuel = guestFuelLimit(req, text)
       chargeHost(reqLen >>> 0)
+      const program = typeof req.program === 'string' ? tryParseCasRef(req.program) ?? req.program : ''
       const targetRef = typeof req.package === 'string'
         ? Object.hasOwn(shared.packages, req.package) ? shared.packages[req.package] : undefined
-        : typeof req.program === 'string' && shared.admittedCas.has(tryParseCasRef(req.program) ?? req.program)
-          ? req.program
-          : undefined
+        : shared.admittedCas.has(program) ? casRef(program) : undefined
       if (targetRef === undefined) {
         return writeOut(utf8(JSON.stringify({ ok: false, code: 'proc:unknown_package' })), outPtr, outCap)
       }
@@ -4463,9 +4469,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (queryTopic === undefined) throw new Error('PROC_TOPIC_QUERY_UNAVAILABLE:$content')
           return queryTopic('$content', query)
         })
-        const admittedCas = new Set<string>([
-          ...contentResourceHashes([inputs, context, descriptor]),
-        ])
+        const admittedCas = new Set<string>()
         const time = new RunTime(() => fuel.used)
         const vfs = new DemandVfs({
           cas: options.observer?.filesFrom?.(cas) ?? cas,
@@ -4499,7 +4503,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           charge: () => {},
           queries: repeated,
           admittedCas,
-          cas,
+          cas: options.observer?.contentFrom?.(cas) ?? cas,
           partition,
           descriptor,
           packages: effectivePackages,
@@ -4566,11 +4570,13 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         }
         try {
           const exec = resolveProgram(descriptor.program, args[0], 'root')
-          shared.superuser = { ...exec.defaults, ...env }.UID === '0'
+          const variables = { ...exec.defaults, ...env }
+          shared.superuser = variables.UID === '0'
+          for (const hash of contentResourceHashes([args, Object.values(variables), Object.values(effectivePackages)])) admittedCas.add(hash)
           let res: JobEnd
           try {
             // The root program and those the top of the job starts are compiled before they run, not by stopping the run
-            const job = runJob(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, RUN_BUDGET, exec.maxFuel)
+            const job = runJob(shared, exec, { args, env: variables, cwd, stdin }, 0, RUN_BUDGET, exec.maxFuel)
             let step = job.next()
             for (; step.done !== true; step = job.next()) await (step.value instanceof Promise ? step.value : compileV3Async(step.value))
             res = step.value

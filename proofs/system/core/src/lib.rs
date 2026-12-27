@@ -104,6 +104,9 @@ pub fn setup_by(mut inv: Invocation, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Result
     if sh.posix_processes {
         sh.vfs.enable_posix();
     }
+    for text in inv.args.iter().chain(inv.env.iter().map(|(_, value)| value)).chain(sh.packages.iter().map(|(_, package)| package)) {
+        sh.heard.extend(vfs::parse_cas_ref(text));
+    }
     sh.superuser = inv.env.iter().any(|(name, value)| name == "UID" && value == "0");
     sh.set_limit(inv.max_fuel);
     // The run's first program runs within its package's fuel budget.
