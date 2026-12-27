@@ -64,6 +64,7 @@ struct Header {
     start_func: Option<u32>,
     whole: bool,
     has_memory_export: bool,
+    linker_table: Option<u32>,
 }
 /// The same with the memory that it may have.
 struct CompiledModule {
@@ -94,6 +95,7 @@ impl Facts {
         let flag = |i: u32| flags >> i & 1 != 0;
         let pages = [self.word(), self.word()];
         let begins = [self.word(), self.word()];
+        let table = self.word();
         let imports = (0..self.word())
             .map(|_| Import { module: self.text(), field: self.text(), params: self.word() as usize })
             .collect();
@@ -105,6 +107,7 @@ impl Facts {
                 start_func: flag(2).then_some(0),
                 whole: flag(3),
                 has_memory_export: flag(5),
+                linker_table: (table != 0).then(|| table as u32 - 1),
             },
             whole_as_child: flag(4),
             has_memory: flag(6),

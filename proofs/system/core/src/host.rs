@@ -593,6 +593,18 @@ impl Shared {
         self.charge_call(inst, bytes, 0)
     }
 
+    /// `dl_param_counts` of a program without libraries: how many entries its table has from one on, and for each that fits that nothing is known of it, since it is the program's own (`dylink.rs`).
+    pub fn param_counts_of_none(&mut self, inst: &mut dyn Instance, table: u32, args: &[u64]) -> HostResult {
+        let [from, count, out] = [0, 1, 2].map(|i| args.get(i).map_or(0, |&v| v as u32));
+        let there = table.saturating_sub(from);
+        let length = count.min(there);
+        self.charge_host(inst, u64::from(length))?;
+        let to = out as usize..out as usize + length as usize;
+        let Some(counts) = inst.memory().get_mut(to) else { return Ok(0) };
+        counts.fill(255);
+        Ok(there)
+    }
+
     /// Read a file from the VFS for `dlopen` (`DynamicLinkHost.readFile`), recording VFS reads and
     /// charging `HOST_CALL_FUEL + hostBytesFuel(st.size)` exactly as `wasi-proc-v3.ts` does.
     #[cfg(feature = "reference")]

@@ -171,7 +171,7 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     let (root, child) = match (compiled(false), compiled(true)) {
         (Ok(root), Ok(child)) => (root, child),
         (Err(host::Stop::ModuleRejected), _) => {
-            facts.0.extend([0; 6]);
+            facts.0.extend([0; 7]);
             return Ok(None);
         }
         (Err(e), _) | (_, Err(e)) => return Err(format!("not a module by the rules: {e:?}").into()),
@@ -199,6 +199,8 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     let begins = unit.as_ref();
     let begins = begins.map_or([0; 2], |u| [u.first_line as u64, u.first_frame()]);
     facts.0.extend(begins);
+    // What libraries would share of it: nothing, or a table and how long it is
+    facts.word(header.linker_table.map_or(0, |n| 1 + n as u64));
     facts.word(root.imports.len() as u64);
     for (i, kind) in root.imports.iter().zip(&root.func_type_indices) {
         for text in [&i.module, &i.name] {

@@ -1303,18 +1303,55 @@ pub fn parse_hex32(s: &str) -> Option<[u8; 32]> {
     if s.len() != 64 {
         return None;
     }
+    const ONES: u64 = u64::MAX / 255;
     let mut out = [0u8; 32];
-    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-        let hi = (chunk[0] as char).to_digit(16)?;
-        let lo = (chunk[1] as char).to_digit(16)?;
-        if chunk.iter().any(|c| c.is_ascii_uppercase()) {
+    // Eight digits at a time, each in a byte: there are hundreds of such names in a run of the shell, and in a proof every step counts
+    for (digits, out) in s.as_bytes().chunks_exact(8).zip(out.chunks_exact_mut(4)) {
+        let digits = u64::from_le_bytes(digits.try_into().unwrap());
+        let values = (digits & (ONES * 15)) + (digits >> 6 & ONES) * 9;
+        let letters = (values + ONES * 6) >> 4 & ONES;
+        // They are what would be written for these values, which are all less than 16
+        if values + ONES * b'0' as u64 + letters * (b'a' - b'0' - 10) as u64 != digits || values & (ONES * 0xf0) != 0 {
             return None;
         }
-        out[i] = (hi * 16 + lo) as u8;
+        let pairs = (values << 4 | values >> 8) & 0x00ff_00ff_00ff_00ff;
+        let fours = (pairs | pairs >> 8) & 0x0000_ffff_0000_ffff;
+        out.copy_from_slice(&((fours | fours >> 16) as u32).to_le_bytes());
     }
     Some(out)
 }
 
 pub fn parse_cas_ref(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 75 {
+        return None;
+    }
     parse_hex32(s.strip_prefix("cas:sha256-")?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hash_is_64_small_digits() {
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        let text = *b"0123456789abcdef0f1e2d3c4b5a69788796a5b4c3d2e1f00000000000000000";
+        for at in 0..64 {
+            for c in 0..128 {
+                let mut text = text;
+                text[at] = c;
+                let wanted: Option<Vec<u8>> = text.chunks(2).map(|c| Some(digit(c[0])? << 4 | digit(c[1])?)).collect();
+                let text = core::str::from_utf8(&text).unwrap();
+                assert_eq!(parse_hex32(text).map(Vec::from), wanted, "{text}");
+                assert_eq!(parse_cas_ref(&(String::from("cas:sha256-") + text)).map(Vec::from), wanted);
+            }
+        }
+        // Two bytes for one sign, and other lengths
+        assert_eq!(parse_hex32(&"\u{e9}".repeat(32)), None);
+        assert!([63, 65, 128].iter().all(|n| parse_hex32(&"0".repeat(*n)).is_none()));
+    }
 }

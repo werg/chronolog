@@ -137,30 +137,43 @@ impl Invocation {
 
     /// `grants`: what the run may do besides running. `root`: the blob DAG root of what stands for a program.
     fn grants(&self, root: &dyn Fn(&[u8]) -> [u8; 32]) -> Vec<u8> {
+        enum Grant<'a> {
+            /// A run of the shell has hundreds of them
+            Packages(&'a [(String, String)]),
+            Other(Json),
+        }
         let mut entries = Vec::new();
         if !self.packages.is_empty() {
-            entries.push(("packages", Json::Object(self.packages.iter().map(|(k, v)| (k.clone(), Json::Str(v.clone()))).collect())));
+            entries.push(("packages", Grant::Packages(&self.packages)));
             match self.executables_json(root) {
                 Json::Array(l) if l.is_empty() => {}
-                executables => entries.push(("executables", executables)),
+                executables => entries.push(("executables", Grant::Other(executables))),
             }
         }
         if self.package_inodes {
-            entries.push(("packageInodes", Json::Bool(true)));
+            entries.push(("packageInodes", Grant::Other(Json::Bool(true))));
         }
         if let Some(p) = &self.processes {
-            entries.push(("processes", Json::Str(p.clone())));
+            entries.push(("processes", Grant::Other(Json::Str(p.clone()))));
         }
         if let Some(l) = limits_json(&self.program_limits) {
-            entries.push(("programLimits", l));
+            entries.push(("programLimits", Grant::Other(l)));
         }
         if self.queries_log {
-            entries.push(("queriesLog", Json::Bool(true)));
+            entries.push(("queriesLog", Grant::Other(Json::Bool(true))));
         }
         if !self.writes.is_empty() {
-            entries.push(("writes", str_list(&self.sorted_writes())));
+            entries.push(("writes", Grant::Other(str_list(&self.sorted_writes()))));
         }
-        if entries.is_empty() { Vec::new() } else { obj(entries).canonical_string().into_bytes() }
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let mut out = String::new();
+        crate::json::object(&mut out, entries.into_iter(), |k| k, |grant, out| match grant {
+            Grant::Packages(all) => crate::json::object(out, all.iter().map(|(k, v)| (k, v)), |k| k, |v, out| crate::json::string(out, v)),
+            Grant::Other(value) => value.canonical(out),
+        });
+        out.into_bytes()
     }
 
     /// Wire encoding of the private guest input: `CWPI6`, then length-prefixed fields.

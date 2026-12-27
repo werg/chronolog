@@ -56,7 +56,29 @@ pub fn string(out: &mut String, s: &str) {
 
 /// JavaScript's `a < b` on strings: UTF-16 code unit order.
 pub fn js_cmp(a: &str, b: &str) -> Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
+    // Bytes have the order of code points, which is another one only where one of them needs two units
+    let at = a.bytes().zip(b.bytes()).position(|(a, b)| a != b);
+    match at.map(|at| (a.as_bytes()[at], b.as_bytes()[at])) {
+        None => a.len().cmp(&b.len()),
+        Some((a, b)) if a < 0xee && b < 0xee => a.cmp(&b),
+        _ => a.encode_utf16().cmp(b.encode_utf16()),
+    }
+}
+
+/// Members of an object, by the order of their names and each written by whoever has it: for what would be a large tree only to be written once.
+pub fn object<K, V>(out: &mut String, members: impl Iterator<Item = (K, V)>, name: impl Fn(&K) -> &str, value: impl Fn(&V, &mut String)) {
+    let mut members: Vec<(K, V)> = members.collect();
+    members.sort_by(|a, b| js_cmp(name(&a.0), name(&b.0)));
+    out.push('{');
+    for (i, (k, v)) in members.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        string(out, name(k));
+        out.push(':');
+        value(v, out);
+    }
+    out.push('}');
 }
 
 /// A small JSON value tree for the statement objects.
@@ -504,6 +526,20 @@ mod tests {
             }
         }
         out + "\""
+    }
+
+    #[test]
+    fn names_have_the_order_of_their_units() {
+        let texts = ["", "a", "ab", "b", "\u{7f}", "\u{80}", "\u{d7ff}", "\u{e000}", "\u{ffff}", "\u{10000}", "\u{10ffff}", "a\u{ffff}", "a\u{10000}", "\u{10000}b", "\u{10001}"];
+        for a in texts {
+            for b in texts {
+                assert_eq!(js_cmp(a, b), a.encode_utf16().cmp(b.encode_utf16()), "{a:?} {b:?}");
+            }
+        }
+        let members = || texts.iter().rev().enumerate().map(|(i, name)| (String::from(*name), i as i64));
+        let mut out = String::new();
+        object(&mut out, members(), |k| k, |v, out| Json::Int(*v).canonical(out));
+        assert_eq!(out, Json::Object(members().map(|(k, v)| (k, Json::Int(v))).collect()).canonical_string());
     }
 
     #[test]

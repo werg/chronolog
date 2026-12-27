@@ -973,10 +973,17 @@ struct CoreHost<'a> {
     sh: &'a mut Shared,
     proc: &'a mut Process,
     ctx: Rc<CoreCtx>,
+    /// How long the table is that a library would share, and whether the program has asked the linker for anything.
+    linker: (Option<u32>, &'a mut bool),
 }
 
 impl HostDispatch for CoreHost<'_> {
     fn call(&mut self, inst: &mut dyn Instance, module: &str, field: &str, args: &[u64]) -> Result<u32, Stop> {
+        if let (Some(table), "env", "dl_param_counts") = (self.linker.0, module, field) {
+            // No library is there: this is all of the linker that a program needs which loads none
+            *self.linker.1 = true;
+            return self.sh.param_counts_of_none(inst, table, args);
+        }
         let mut sp = CoreSpawner { ctx: self.ctx.clone() };
         self.proc.call(self.sh, &mut sp, inst, module, field, args)
     }
@@ -990,11 +997,12 @@ struct JobProcess {
     budget: Option<usize>,
     process: Process,
     live: Option<LiveInstance>,
+    asked_linker: bool,
 }
 
 impl JobProcess {
     fn new(program: Rc<CompiledModule>, budget: Option<usize>, process: Process) -> Self {
-        Self { program, budget, process, live: None }
+        Self { program, budget, process, live: None, asked_linker: false }
     }
 }
 
@@ -1126,7 +1134,12 @@ impl Job {
         self.sh.begin_turn(live);
         let mut counters = core::mem::take(&mut *self.ctx.counters.borrow_mut());
         let ran = loop {
-            let mut host = CoreHost { sh: &mut self.sh, proc: &mut proc.process, ctx: self.ctx.clone() };
+            let mut host = CoreHost {
+                sh: &mut self.sh,
+                proc: &mut proc.process,
+                ctx: self.ctx.clone(),
+                linker: (proc.program.header.linker_table, &mut proc.asked_linker),
+            };
             let ran = live.step(&mut host, &mut counters);
             self.drain_killed();
             if !matches!(ran, Ok(Some(Turn::Killed))) {
@@ -1225,6 +1238,10 @@ impl Job {
                 proc.process.keep(&was);
             }
             Turn::Fork { pid_out } => {
+                // The reference with libraries repeats a parent's steps for its copy, and what the linker did is not among them
+                if proc.asked_linker {
+                    return Err(Stop::Unsupported(alloc::string::String::from("fork of a program with loaded libraries")));
+                }
                 if self.measure(pid, live.memory().len() as u64) {
                     self.fork(pid, proc, pid_out as usize)?;
                     let live = proc.live.as_mut().expect("an instance");
@@ -1265,6 +1282,7 @@ impl Job {
                 budget: parent.budget,
                 process: child_process,
                 live: Some(child_live),
+                asked_linker: false,
             },
         );
         self.ctx.counters.borrow_mut().forks += 1;
