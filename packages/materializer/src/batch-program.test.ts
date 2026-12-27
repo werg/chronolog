@@ -8,7 +8,7 @@ import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/protoc
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import binaryen from 'binaryen'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
-import { ABOUT, boundMessage, judgeMessage, readAnswer } from './batch-messages.js'
+import { ABOUT, factMessages, judgeMessage, readAnswer } from './batch-messages.js'
 import {
   batchCounters, BatchFaultError, BatchInterruptedError, MAX_ADOPT_STEPS, PROGRAM_FAILED, resetBatchCounters, WORK_LIMIT, WrongNodeError,
   type BatchAdopted, type BatchFact, type BatchProgram, type BatchRefused, type BatchRow, type BatchRun, type BatchState, type BatchStep,
@@ -1386,7 +1386,7 @@ describe('a judge', () => {
 
   describe('a program that comes with the question', () => {
     // The program of these tests knows the same way to be called, and misbehaves as it is told. What it says is nothing but bytes here
-    const say = (payload: Uint8Array): Uint8Array => boundMessage(MODULE, PUBLIC, { payload, seal: new Uint8Array(0) })
+    const say = (payload: Uint8Array): Uint8Array => factMessages(MODULE, PUBLIC).bound({ payload, seal: new Uint8Array(0) })
     const MUCH = 50_000_000
     const codeOf = (home: BatchProgram, payload: Uint8Array): string => {
       const { world, store } = begin(home, people(5))

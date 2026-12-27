@@ -2,7 +2,7 @@
 import { decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, type CborValue } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import {
-  BatchMessageError, judgeMessage, MAX_BATCH_ANSWER_BYTES, readAnswer, readJudge, runMessage,
+  BatchMessageError, judgeMessage, factMessages, MAX_BATCH_ANSWER_BYTES, readAnswer, readJudge,
 } from './batch-messages.js'
 import { fact, PUBLIC } from './batch-program.test-support.js'
 import { MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES } from './batch-types.js'
@@ -150,16 +150,33 @@ describe('a judge that one module asks for', () => {
     expect(hexToBytes(HEX)).toEqual(H)
   })
 
+  it('writes what is the same for each fact once, and every message in the one form there is', () => {
+    const limits = { maxBytes: 200_000, maxDepth: 16, maxArrayItems: 1024, maxMapItems: 1024, maxTextBytes: 1024, maxBlobBytes: 200_000 }, messages = factMessages(HEX, PUBLIC)
+    for (const size of [0, 1, 23, 24, 255, 256, 65_535, 65_536]) {
+      const payload = new Uint8Array(size).fill(7), one = fact(size, payload, size, B), { author: _, ...unsigned } = one
+      for (const [bytes, kind] of [[messages.bound({ payload, seal: B }), 'bound'], [messages.run(one), 'run'], [messages.run(unsigned), 'run']] as const) {
+        const value = decodeCanonicalCbor(bytes, limits) as Map<string, CborValue>
+        expect(encodeCanonicalCbor(value)).toEqual(bytes)
+        expect([value.get('kind'), value.get('config')]).toEqual([kind, PUBLIC.config])
+        const told = kind === 'bound' ? value : value.get('fact') as Map<string, CborValue>
+        expect(told.get('payload')).toEqual(payload)
+        if (kind === 'bound') expect(told.get('seal')).toEqual(B)
+        else expect([told.get('id'), told.get('atMs'), told.get('seal')]).toEqual([one.id, BigInt(one.atMs), one.seal])
+      }
+      expect((decodeCanonicalCbor(messages.run(one), limits) as Map<string, Map<string, CborValue>>).get('fact')!.get('author')).toEqual(one.author)
+    }
+  })
+
   it('omits shown on facts when empty and encodes checked shown parts in canonical CBOR when present', () => {
     const limits = { maxBytes: 65_536, maxDepth: 16, maxArrayItems: 1024, maxMapItems: 1024, maxTextBytes: 1024, maxBlobBytes: 65_536 }
     const base = fact(1, B, 5, Uint8Array.of(3))
-    const plain = decodeCanonicalCbor(runMessage(HEX, PUBLIC, base), limits) as Map<string, CborValue>
+    const plain = decodeCanonicalCbor(factMessages(HEX, PUBLIC).run(base), limits) as Map<string, CborValue>
     const plainFact = plain.get('fact') as Map<string, CborValue>
     expect(plainFact.has('shown')).toBe(false)
-    const empty = decodeCanonicalCbor(runMessage(HEX, PUBLIC, { ...base, shown: [] }), limits) as Map<string, CborValue>
+    const empty = decodeCanonicalCbor(factMessages(HEX, PUBLIC).run({ ...base, shown: [] }), limits) as Map<string, CborValue>
     expect((empty.get('fact') as Map<string, CborValue>).has('shown')).toBe(false)
 
-    const withShown = decodeCanonicalCbor(runMessage(HEX, PUBLIC, {
+    const withShown = decodeCanonicalCbor(factMessages(HEX, PUBLIC).run({
       ...base,
       shown: [
         {

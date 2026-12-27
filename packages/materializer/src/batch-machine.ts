@@ -31,6 +31,10 @@ export class BatchMachine implements Speaker {
   /** What a word threw: the engine hands it through the program's frames as it is. */
   #thrown: { readonly error: unknown } | null = null
   readonly #memory: WebAssembly.Memory
+  /** All of its memory. Once that has grown this has no bytes any more. */
+  #view: Uint8Array = NOTHING
+  /** What is left to spend, while the program doesn't run: the meter in the module is a `bigint`, and slow to get at. */
+  #left = 0
   readonly #fuel: WebAssembly.Global
   readonly #depth: WebAssembly.Global
   readonly #refused: WebAssembly.Global
@@ -55,11 +59,14 @@ export class BatchMachine implements Speaker {
     this.#call = x['call'] as Export
   }
 
-  get memoryBytes(): number { return this.#memory.buffer.byteLength }
+  get #bytes(): Uint8Array { return this.#view.length === 0 ? this.#view = new Uint8Array(this.#memory.buffer) : this.#view }
+  get memoryBytes(): number { return this.#bytes.length }
   /** What it holds now: for one that nobody has called, what each call is to begin with. */
-  image(): Image { return { memory: new Uint8Array(this.#memory.buffer).slice(), globals: this.#globals.map(global => global.value as unknown) } }
-  begin({ memory, globals }: Image): void {
-    new Uint8Array(this.#memory.buffer).set(memory)
+  image(): Image { return { size: this.memoryBytes, parts: partsOf(this.#bytes), globals: this.#globals.map(global => global.value as unknown) } }
+  begin({ parts, globals }: Image): void {
+    const memory = this.#bytes
+    memory.fill(0)
+    for (const { at, bytes } of parts) memory.set(bytes, at)
     // Also before the first call: an engine may hand out another NaN than the module says
     this.#globals.forEach((global, i) => { global.value = globals[i] })
     this.#refused.value = 0
@@ -70,24 +77,25 @@ export class BatchMachine implements Speaker {
   // ---- as a word asks it ----
 
   #guard<T>(word: () => T): T {
+    this.#left = Number(this.#fuel.value as bigint)
     try { return word() } catch (error) {
       this.#thrown = { error }
       throw error
-    }
+    } finally { this.#fuel.value = BigInt(this.#left) }
   }
   bytes(at: number, size: number): Uint8Array {
     if ((at >>> 0) + (size >>> 0) > this.memoryBytes) throw new Stopped('trap', 'a word about bytes outside the memory')
-    return new Uint8Array(this.#memory.buffer, at >>> 0, size >>> 0).slice()
+    return this.#bytes.slice(at >>> 0, (at >>> 0) + (size >>> 0))
   }
   put(at: number, bytes: Uint8Array): void {
     if ((at >>> 0) + bytes.length > this.memoryBytes) throw new Stopped('trap', 'an answer that lies outside the memory')
-    new Uint8Array(this.#memory.buffer, at >>> 0, bytes.length).set(bytes)
+    this.#bytes.set(bytes, at >>> 0)
   }
   pay(instructions: number): void {
-    const held = this.#fuel.value as bigint, left = held - BigInt(Math.ceil(instructions))
-    batchCounters.charged += Number(left < 0n ? held : held - left)
-    this.#fuel.value = left < 0n ? -1n : left
-    if (left < 0n) throw new Stopped('work', 'its fuel ran out')
+    const price = Math.ceil(instructions), held = this.#left
+    batchCounters.charged += Math.min(price, held)
+    this.#left = price > held ? -1 : held - price
+    if (price > held) throw new Stopped('work', 'its fuel ran out')
   }
 
   // ---- calls ----
@@ -108,8 +116,8 @@ export class BatchMachine implements Speaker {
 
   /** The same for bytes that mean something only to whoever asks. They still lie in the module's memory. */
   say(message: Uint8Array, maxInstructions: number, maxBytes: number, byte = 0): { readonly said: Uint8Array; readonly instructions: number } {
-    const most = BigInt(Math.max(0, Math.floor(maxInstructions)))
-    this.#fuel.value = most
+    const most = Math.max(0, Math.floor(maxInstructions))
+    this.#left = most
     batchCounters.calls++
     let raw: unknown
     try {
@@ -117,7 +125,7 @@ export class BatchMachine implements Speaker {
       this.#depth.value = 0
       const at = this.#run(() => this.#alloc(message.length))
       if (typeof at !== 'number' || (at >>> 0) + message.length > this.memoryBytes) throw new Stopped('message', 'alloc gave no room')
-      new Uint8Array(this.#memory.buffer, at >>> 0, message.length).set(message)
+      this.#bytes.set(message, at >>> 0)
       this.#depth.value = 0
       raw = this.#run(() => this.#call(at, message.length))
       if (typeof raw !== 'bigint') throw new Stopped('message', 'call gave no place')
@@ -125,15 +133,15 @@ export class BatchMachine implements Speaker {
       if (length > maxBytes) throw new Stopped('size', `an answer of ${length} bytes`)
       if (from + length > this.memoryBytes) throw new Stopped('message', 'an answer outside the memory')
       this.pay(byte * length)
-      return { said: new Uint8Array(this.#memory.buffer, from, length), instructions: Number(most - (this.#fuel.value as bigint)) }
+      return { said: this.#bytes.subarray(from, from + length), instructions: most - this.#left }
     } finally {
-      const left = this.#fuel.value as bigint
-      batchCounters.instructions += Number(most - (left < 0n ? 0n : left))
+      batchCounters.instructions += most - Math.max(0, this.#left)
       batchCounters.memoryBytes = Math.max(batchCounters.memoryBytes, this.memoryBytes)
     }
   }
 
   #run(call: () => unknown): unknown {
+    this.#fuel.value = BigInt(this.#left)
     try {
       return call()
     } catch (error) {
@@ -142,12 +150,32 @@ export class BatchMachine implements Speaker {
       if (!(error instanceof WebAssembly.RuntimeError)) throw new HostFaultError(`batch program: ${String(error)}`, { cause: error })
       if ((this.#fuel.value as bigint) < 0n) throw new Stopped('work', 'its fuel ran out')
       throw new Stopped('trap', error.message)
-    }
+    } finally { this.#left = Number(this.#fuel.value as bigint) }
   }
 }
 
 /** What a call begins with. */
-interface Image { readonly memory: Uint8Array; readonly globals: readonly unknown[] }
+interface Image {
+  readonly size: number
+  /** All of the memory that isn't zero. */
+  readonly parts: readonly { readonly at: number; readonly bytes: Uint8Array }[]
+  readonly globals: readonly unknown[]
+}
+/** So many zeros between two parts cost less as a part of one. */
+const GAP = 256
+function partsOf(memory: Uint8Array): Image['parts'] {
+  const parts: { at: number; bytes: Uint8Array }[] = []
+  for (let at = 0, from = -1, to = 0; at <= memory.length; at++) {
+    if (at < memory.length && memory[at] !== 0) {
+      if (from < 0) from = at
+      to = at + 1
+    } else if (from >= 0 && (at === memory.length || at - to >= GAP)) {
+      parts.push({ at: from, bytes: memory.slice(from, to) })
+      from = -1
+    }
+  }
+  return parts
+}
 
 /** The instances of one module that wait for the next call. More than one there is only while a call makes another, such as a verdict of the same module. */
 export class BatchMachines {
@@ -161,7 +189,7 @@ export class BatchMachines {
     const image = this.#image ??= machine.image()
     machine.begin(image)
     try { return call(machine) } finally {
-      if (machine.memoryBytes === image.memory.length) this.#idle.push(machine)
+      if (machine.memoryBytes === image.size) this.#idle.push(machine)
     }
   }
   /** Gives them back, and any key in them. */

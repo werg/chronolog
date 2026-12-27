@@ -303,8 +303,15 @@ export function showRight(tree: Tree, audience: string, person: Seated, device: 
 }
 
 export { type Answer, changes, type Edit, type NotShown, pathLimits, type SeatBinding, TreeKeyError, WitnessError, type WitnessLimits }
+/** Whether these bytes are a whole number, a byte string, a boolean or null, as most values are, in canonical form. If not they may still be a value, which the module knows. */
+function isSmall(value: Uint8Array): boolean {
+  const { length } = value, major = value[0]! >> 5, short = value[0]! & 31
+  if (major < 2) return short < 24 ? length === 1 : short === 24 ? length === 2 && value[1]! >= 24 : short === 25 ? length === 3 && value[1]! > 0 : short === 26 && length === 5 && (value[1]! | value[2]!) > 0
+  if (major === 2) return short < 24 ? length === 1 + short : short === 24 && value[1]! >= 24 && length === 2 + value[1]!
+  return major === 7 && short >= 20 && short <= 22 && length === 1
+}
 /** Whether these bytes are one value that a state can have so many steps from its root. */
-export const isTreeValue = (value: Uint8Array, depth: number): boolean => host.load().callOn([value], (e, size) => e.whole_value(depth, size)) === 1
+export const isTreeValue = (value: Uint8Array, depth: number): boolean => isSmall(value) || host.load().callOn([value], (e, size) => e.whole_value(depth, size)) === 1
 /** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
 export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }, states?: boolean): StateParts => new StateParts(host.load(), keys, states)
 

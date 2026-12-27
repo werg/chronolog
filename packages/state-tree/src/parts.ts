@@ -41,12 +41,8 @@ export class StateParts {
    */
   constructor(module: TreeModule<TreeExports>, keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }, states = false) {
     this.#module = module
-    const args = new Bytes()
-    if (keys !== undefined) {
-      args.u32(keys.write)
-      for (const [number, key] of keys.all) args.u32(number).put(key.secret).put(key.inside)
-    }
-    this.#id = module.call(args, (e, size) => e.nodes_new(states ? 1 : 0, size)) as number
+    const parts = keys === undefined ? [] : [u32(keys.write), ...[...keys.all].flatMap(([number, key]) => [u32(number), key.secret, key.inside])]
+    this.#id = module.callOn(parts, (e, size) => e.nodes_new(states ? 1 : 0, size)) as number
   }
 
   get #at(): number {
@@ -62,7 +58,7 @@ export class StateParts {
   /** The state with this root, of which nothing is loaded. */
   open(root: Uint8Array): PartsTree {
     const at = this.#at
-    return this.#tree(this.#module.call(new Bytes().put(root), (e, size) => e.nodes_open(at, size))) as PartsTree
+    return { root, id: this.#module.callOn([root], (e, size) => e.nodes_open(at, size)) as number }
   }
 
   /** The state with this value. */
@@ -124,7 +120,7 @@ export class StateParts {
   /** Where the part with this digest is found, or null for the top one. */
   placeOf(digest: Uint8Array): PartPlace | null {
     const at = this.#at
-    if (this.#module.call(new Bytes().put(digest), (e, size) => e.nodes_place(at, size)) === 0) return null
+    if (this.#module.callOn([digest], (e, size) => e.nodes_place(at, size)) === 0) return null
     const out = this.#module.output()
     return { node: out.slice(0, 32), at: new DataView(out.buffer, out.byteOffset).getUint32(32, true) }
   }
@@ -132,7 +128,7 @@ export class StateParts {
   /** Takes a part that was asked for. Throws a `WitnessError` if these are not its bytes, and then waits for the right ones. */
   load(digest: Uint8Array, bytes: Uint8Array): void {
     const at = this.#at
-    this.#module.call(new Bytes().put(digest).put(bytes), (e, size) => e.nodes_load(at, size))
+    this.#module.callOn([digest, bytes], (e, size) => e.nodes_load(at, size))
   }
 
   /** The parts of `tree` that nobody has yet: those not given since the last `keep`, and not kept at that. */
@@ -278,14 +274,14 @@ function readParts(out: Uint8Array, count: number): NewPart[] {
   const view = new DataView(out.buffer, out.byteOffset, out.length)
   let at = 0
   const take = (size: number): Uint8Array => out.slice(at, at += size)
-  const u32 = (): number => { at += 4; return view.getUint32(at - 4, true) }
+  const number = (): number => { at += 4; return view.getUint32(at - 4, true) }
   return Array.from({ length: count }, () => {
     const digest = take(32), level = out[at++]!, near = view.getUint16(at, true)
     at += 2
-    const names = u32(), size = u32()
+    const names = number(), size = number()
     const links = Array.from({ length: names }, (): PartLink => {
       const digest = take(32), kind = out[at++]
-      return kind === 0 ? { digest, made: u32() } : kind === 1 ? { digest, node: take(32), at: u32() } : { digest, own: true }
+      return kind === 0 ? { digest, made: number() } : kind === 1 ? { digest, node: take(32), at: number() } : { digest, own: true }
     })
     return { digest, bytes: take(size), links, level, near }
   })

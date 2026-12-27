@@ -9,7 +9,7 @@
  * Each is one call with one answer. All that a program wants to know of a state, or changes in it, it says in between by words (batch-words.ts), so no message has
  * a root, a node or a key. Two more messages are only for `verdict`: a program writes a `judge`, and is told a `verdict`.
  */
-import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits, type Step } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, joinBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits, type Step } from '@chronolog/canonical'
 import type { Given } from '@chronolog/kernel'
 import {
   MAX_ADOPT_STEPS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, type BatchAbout, type BatchAdoptStep, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason,
@@ -88,14 +88,64 @@ const shownOf = (shown: readonly Given[] | undefined): CborValue | undefined => 
 const factOf = (fact: BatchFact): CborValue =>
   record({ id: fact.id, author: fact.author, atMs: BigInt(fact.atMs), ...bytesOf(fact), shown: shownOf(fact.shown) })
 
+// Each fact is two calls, whose messages differ in little from the last ones. So what stays is encoded once.
+
+/** A map with places for the values of some fields: its bytes in pieces, and after each but the last the place `open` with that number. */
+interface Form { readonly pieces: readonly Uint8Array[]; readonly order: readonly number[] }
+/** `fixed` with their values, and `open` without. All names are short and ASCII. */
+function formOf(fixed: Fields, open: readonly string[]): Form {
+  const fields = [...Object.entries(fixed).filter(([, value]) => value !== undefined), ...open.map((name, i) => [name, i] as const)]
+    .sort(([a], [b]) => a.length - b.length || (a < b ? -1 : 1)), pieces: Uint8Array[] = [], order: number[] = []
+  if (fields.length > 23) throw new Error('BATCH_FORM: too many fields')
+  let piece: Uint8Array[] = [Uint8Array.of(0xa0 | fields.length)]
+  for (const [name, value] of fields) {
+    piece.push(encodeCanonicalCbor(name))
+    if (typeof value !== 'number') { piece.push(encodeCanonicalCbor(value!)); continue }
+    pieces.push(joinBytes(piece))
+    order.push(value)
+    piece = []
+  }
+  return { pieces: [...pieces, joinBytes(piece)], order }
+}
+/** The map with these values, each as canonical CBOR in one or more pieces. */
+function filled({ pieces, order }: Form, values: readonly (readonly Uint8Array[])[]): Uint8Array {
+  const all: Uint8Array[] = []
+  order.forEach((value, i) => { all.push(pieces[i]!, ...values[value]!) })
+  all.push(pieces.at(-1)!)
+  return joinBytes(all)
+}
+/** Bytes as a value: their head, and themselves. */
+const bytesIn = (bytes: Uint8Array): readonly Uint8Array[] => {
+  const n = bytes.length
+  return [n < 24 ? Uint8Array.of(0x40 | n) : n < 256 ? Uint8Array.of(0x58, n) : n < 65_536 ? Uint8Array.of(0x59, n >> 8, n & 255) : Uint8Array.of(0x5a, n >>> 24, n >>> 16 & 255, n >>> 8 & 255, n & 255), bytes]
+}
+const PAYLOAD = ['payload', 'seal'], FACT = [...PAYLOAD, 'id', 'atMs']
+const FACTS = [false, true].map(author => [false, true].map(shown => formOf({}, [...FACT, ...author ? ['author'] : [], ...shown ? ['shown'] : []])))
+function factBytes(fact: BatchFact): Uint8Array {
+  const shown = shownOf(fact.shown)
+  return filled(FACTS[Number(fact.author !== undefined)]![Number(shown !== undefined)]!, [
+    bytesIn(fact.payload), bytesIn(fact.seal), bytesIn(fact.id), [encodeCanonicalCbor(BigInt(fact.atMs))], ...fact.author === undefined ? [] : [bytesIn(fact.author)], ...shown === undefined ? [] : [[encodeCanonicalCbor(shown)]],
+  ])
+}
+/** The two messages about facts, to one module under one config and place. */
+export interface FactMessages {
+  bound(fact: BatchBytes): Uint8Array
+  /** `as`: the fact as another program's message had it. */
+  run(fact: BatchFact, as?: CborValue): Uint8Array
+}
+export function factMessages(module: string, context: Pick<BatchContext, 'config' | 'place'>): FactMessages {
+  const head = placed(module, context), bound = formOf({ kind: 'bound', ...head }, PAYLOAD), run = formOf({ kind: 'run', ...head }, ['fact'])
+  return {
+    bound: ({ payload, seal }) => filled(bound, [bytesIn(payload), bytesIn(seal)]),
+    run: (fact, as) => filled(run, [[as === undefined ? factBytes(fact) : encodeCanonicalCbor(as)]]),
+  }
+}
+
 const beforeOf = (before: BatchBefore): Fields => ({ from: hexToBytes(before.module), was: before.config })
 const placeToGoOn = (next: BatchPlaceToGoOn): CborValue => record({ at: next.at, left: BigInt(next.left) })
 
 export const ABOUT = message('about')
-export const boundMessage = (module: string, context: Pick<BatchContext, 'config' | 'place'>, fact: BatchBytes): Uint8Array =>
-  message('bound', { ...placed(module, context), ...bytesOf(fact) })
 export const startMessage = (module: string, context: BatchContext, genesis: Uint8Array): Uint8Array => message('start', { ...placed(module, context), genesis })
-export const runMessage = (module: string, context: Pick<BatchContext, 'config' | 'place'>, fact: BatchFact, as: CborValue = factOf(fact)): Uint8Array => message('run', { ...placed(module, context), fact: as })
 export const queryMessage = (module: string, context: BatchContext, name: string, ask: Uint8Array): Uint8Array =>
   message('query', { ...placed(module, context), interface: name, ask })
 export const changesMessage = (module: string, context: BatchContext, topic: string, name: string, at?: Uint8Array): Uint8Array =>

@@ -24,7 +24,7 @@ import { computeCasHash } from '@chronolog/records'
 import { stateParts, WitnessError, type NotShown, type PartsTree, type StateParts, type TreeWords, type WordEdits } from '@chronolog/state-tree'
 import { batchCounters } from './batch-counters.js'
 import { BatchMachine, BatchMachines } from './batch-machine.js'
-import { ABOUT, adoptMessage, boundMessage, changesMessage, MESSAGE_LIMITS, queryMessage, readJudge, runMessage, startMessage, verdictMessage, type BatchAnswer, type SaidOutcome } from './batch-messages.js'
+import { ABOUT, adoptMessage, changesMessage, factMessages, MESSAGE_LIMITS, queryMessage, readJudge, startMessage, verdictMessage, type BatchAnswer, type FactMessages, type SaidOutcome } from './batch-messages.js'
 import { Lacks, readPath, ROOT_PATH, tableOf, TopicMemory, TopicNow, type TreeSource, type WordPath } from './batch-state.js'
 import { Stopped } from './batch-stopped.js'
 import {
@@ -411,6 +411,8 @@ class Program implements BatchProgram {
   readonly #machines: BatchMachines
   readonly #memories = new Memories()
   readonly #verdicts = new Map<string, Verdict>()
+  /** For the config and place that it was called with last. */
+  #messages: { readonly config: Uint8Array; readonly place: BatchContext['place']; readonly of: FactMessages } | null = null
 
   constructor(readonly module: string, wasm: PinnedWasm, readonly limits: BatchLimits) {
     this.#machines = new BatchMachines(wasm)
@@ -450,13 +452,19 @@ class Program implements BatchProgram {
     return result
   }
 
+  #messagesFor({ config, place }: Pick<BatchContext, 'config' | 'place'>): FactMessages {
+    if (this.#messages?.config !== config || this.#messages.place !== place) this.#messages = { config, place, of: factMessages(this.module, { config, place }) }
+    return this.#messages.of
+  }
+
   // ---- from the bytes of a fact ----
 
   bound(context: Pick<BatchContext, 'config' | 'place'>, facts: readonly BatchBytes[], stopped?: (reason: string, detail: string) => void): readonly (BatchBound | null)[] {
+    const messages = this.#messagesFor(context)
     return facts.map(fact => {
       try {
         batchCounters.bounds++
-        const { answer } = this.#ask(boundMessage(this.module, context, fact), READING, null)
+        const { answer } = this.#ask(messages.bound(fact), READING, null)
         if (answer.kind === 'fault' && answer.reason === 'config') throw new BatchFaultError('config')
         if (answer.kind !== 'bound') throw unexpected(answer)
         return answer.bound
@@ -508,7 +516,7 @@ class Program implements BatchProgram {
   run(context: BatchContext, run: BatchRun, host: BatchHost): BatchResult {
     const { facts, bounds } = run
     if (facts.some((f, at) => f.atMs < (at === 0 ? run.sinceMs : facts[at - 1]!.atMs))) throw new BatchFaultError('time')
-    const { uses } = this.#plan(run)
+    const { uses } = this.#plan(run), messages = this.#messagesFor(context)
     return this.#on(context, host, open => {
       const nows = run.topics.map(topic => topic.state === 'unseen' ? null : open.add(topic))
       open.follow()
@@ -519,8 +527,8 @@ class Program implements BatchProgram {
       })
       const usedBy = (at: number): Map<string, Used> => new Map([...uses[at]!].map(([name, use]) => [name, { ...use, now: nows[use.number]! }]))
       const decide = (at: number, used: ReadonlyMap<string, Used>, now: boolean): Decided => {
-        const fact = facts[at]!, bound = bounds[at]!
-        return this.#decide(runMessage(this.module, context, fact), this.#budget(bound), new Deciding(this.#tables, used, behind(bound, fact), host, this.#judges(behind(bound, fact), host)), [...used.values()].map(u => u.now), now)
+        const fact = facts[at]!, bound = bounds[at]!, by = behind(bound, fact)
+        return this.#decide(messages.run(fact), this.#budget(bound), new Deciding(this.#tables, used, by, host, this.#judges(by, host)), [...used.values()].map(u => u.now), now)
       }
       const inTree = run.each === true || run.trace !== undefined
       const one = (at: number): void => {
@@ -763,7 +771,7 @@ class Program implements BatchProgram {
       const used = new Map(bound.uses.map(({ name, how }, number): [string, Used] => [name, { number, how, now: nows[number]! }]))
       try {
         const words = new Deciding(this.#tables, used, who, host, other === null ? this.#judges(who, host) : { price: 0, verdict: null }, other?.asked)
-        const { said, instructions } = this.#decide(runMessage(this.module, context, fact, other?.as), most, words, nows, true)
+        const { said, instructions } = this.#decide(this.#messagesFor(context).run(fact, other?.as), most, words, nows, true)
         for (const now of nows) now.commit()
         return { says: 'outcome', ...said, fuel: wasmFuel(instructions), roots: nows.map(now => now.tree()?.root ?? null) }
       } catch (error) {

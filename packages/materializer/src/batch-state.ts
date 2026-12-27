@@ -31,25 +31,29 @@ export interface WordPath {
 }
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 const isText = (bytes: Uint8Array): boolean => {
-  if (bytes.every(byte => byte < 128)) return true
+  let at = 0
+  while (at < bytes.length && bytes[at]! < 128) at++
+  if (at === bytes.length) return true
   try { utf8.decode(bytes); return true } catch { return false }
 }
 const u32 = (n: number): number[] => [n & 255, n >>> 8 & 255, n >>> 16 & 255, n >>> 24]
+const CHARS = Array.from({ length: 256 }, (_, byte) => String.fromCharCode(byte))
 function keyOf(bytes: Uint8Array): string {
   let key = ''
-  for (let at = 4; at < bytes.length; at += 8_192) key += String.fromCharCode(...bytes.subarray(at, at + 8_192))
+  if (bytes.length <= 128) for (let at = 4; at < bytes.length; at++) key += CHARS[bytes[at]!]!
+  else for (let at = 4; at < bytes.length; at += 8_192) key += String.fromCharCode(...bytes.subarray(at, at + 8_192))
   return key
 }
+const sizeAt = (bytes: Uint8Array, at: number): number => (bytes[at]! | bytes[at + 1]! << 8 | bytes[at + 2]! << 16 | bytes[at + 3]! << 24) >>> 0
 /** Null for bytes that are no path. They are kept as they are. */
 export function readPath(bytes: Uint8Array): WordPath | null {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
   if (bytes.length < 4) return null
-  const steps = view.getUint32(0, true), ends: number[] = []
+  const steps = sizeAt(bytes, 0), ends: number[] = []
   if (steps > MAX_PATH_STEPS) return null
   let at = 4, is: WordPath['is'] = 'row'
   for (let i = 0; i < steps; i++) {
     if (at + 4 > bytes.length) return null
-    const from = at + 4, end = from + view.getUint32(at, true), kind = bytes[from]
+    const from = at + 4, end = from + sizeAt(bytes, at), kind = bytes[from]
     if (end > bytes.length || !isKey(bytes.subarray(from, end))) return null
     // In a topic amounts stand in tables of their own from the top, so nothing that is written or dropped beside them has any below it
     if (is === 'amount' || i > 0 && (is === 'amounts') !== (kind === AMOUNT || kind === AMOUNTS) || i === 0 && kind === AMOUNT) return null
@@ -94,6 +98,8 @@ export function placeOf(value: Uint8Array): Place {
   if (major === 4) return { kind: 'list', size: head(value)[0] }
   return { kind: 'value', size: major === 2 || major === 3 ? head(value)[0] : 1, value }
 }
+const NOWHERE: Place = { kind: 'nothing', size: 0 }
+const placeFrom = ({ kind, count, value }: { readonly kind: PlaceKind; readonly count: number; readonly value?: Uint8Array }): Place => value === undefined ? { kind, size: count } : placeOf(value)
 /** `size`: the bytes of a text or byte string, the members of a map or list, 1 for any other value. `value`: a plain one. */
 export interface Place { readonly kind: PlaceKind; readonly size: number; readonly value?: Uint8Array }
 
@@ -218,8 +224,8 @@ export class TopicMemory implements TreeSource {
   }
   /** Null, or the part that is not in memory. */
   #load(digest: Uint8Array): StatePart | null {
-    const name = bytesToHex(digest), at = this.#parts.placeOf(digest), above = at === null ? undefined : this.#links.get(bytesToHex(at.node))
-    const part = at === null ? this.#tops.get(name)?.part : above?.links[at.at]
+    const name = bytesToHex(digest), top = this.#tops.get(name)?.part, at = top === undefined ? this.#parts.placeOf(digest) : null
+    const above = at === null ? undefined : this.#links.get(bytesToHex(at.node)), part = at === null ? top : above?.links[at.at]
     if (part === undefined) throw new HostFaultError('batch program: a part of a state that nobody named')
     const node = this.host!.node(part, this.name)
     if (node === null) return part
@@ -326,6 +332,8 @@ class Writes {
     if (here !== undefined) return here
     return this.#above.has(path.key) || path.ends.slice(0, -1).some(end => this.all.has(path.key.slice(0, end))) || path.ends.length > 0 && this.all.has('') ? 'across' : null
   }
+  /** Whether one of them lies below. */
+  below(path: WordPath): boolean { return this.#above.has(path.key) }
   put(written: Written): void {
     const { key, ends } = written.path
     this.all.set(key, written)
@@ -373,12 +381,14 @@ export class TopicNow {
   readonly #own = new Writes()
   /** Trees made in this call, to be given back. */
   readonly #made = new Set<PartsTree>()
-  /** What the fact said that it will ask for, as far as it isn't in memory. */
+  /** What the fact said that it will ask for. Nobody looks whether it is in memory before the call lacks something. */
   readonly #soon = new Map<string, WordPath>()
   /** Amounts that the fact knows to the last unit: it read them, or wrote them, and nothing was added since. Only these may be written over or dropped. */
   readonly #known = new Set<string>()
   /** Ways that are known to be maps in all that counts. */
   readonly #maps = new Set<string>()
+  /** What was found in `#tree`, by path. While evidence is taken down each question is put to the tree again, since that is what notes it. */
+  readonly #seen = new Map<string, Place>()
   /** Names and long values that were told, for a judge. */
   told: Uint8Array[] | null = null
   /** The keys of each edit, for a judge of a private state. */
@@ -427,7 +437,11 @@ export class TopicNow {
     const at = this.#at(path)
     if (at === null) return null
     if ('path' in at) return at.value
+    const seen = this.#seenIn(at)?.get(path.key)
+    if (seen !== undefined && (seen.kind === 'nothing' || seen.value !== undefined)) return seen.value ?? null
     const { words } = this.source, value = this.#full('get', path, () => words.value(at, path.bytes), (tree, words) => words.value(tree, path.bytes))
+    if (value === null) this.#seenIn(at)?.set(path.key, NOWHERE)
+    else if (value.length <= LONG && value[0]! >> 5 !== 4 && value[0]! >> 5 !== 5) this.#seenIn(at)?.set(path.key, placeOf(value))
     if (value !== null && this.told !== null && (value.length > LONG || value[0]! >> 5 === 4 || value[0]! >> 5 === 5)) this.told.push(value)
     return value
   }
@@ -435,8 +449,15 @@ export class TopicNow {
     const at = this.#at(path)
     if (at === null) return { kind: 'nothing', size: 0 }
     if ('path' in at) return at.value === null ? { kind: 'nothing', size: 0 } : placeOf(at.value)
-    const { words } = this.source, { kind, count, value } = this.#full('place', path, () => words.place(at, path.bytes), (tree, words) => words.place(tree, path.bytes))
-    return value === undefined ? { kind, size: count } : placeOf(value)
+    return this.#placeIn(at, path)
+  }
+  #seenIn(tree: PartsTree): Map<string, Place> | null { return tree === this.#tree && this.told === null ? this.#seen : null }
+  #placeIn(tree: PartsTree, path: WordPath): Place {
+    const seen = this.#seenIn(tree)?.get(path.key)
+    if (seen !== undefined) return seen
+    const { words } = this.source, place = placeFrom(this.#full('place', path, () => words.place(tree, path.bytes), (tree, words) => words.place(tree, path.bytes)))
+    this.#seenIn(tree)?.set(path.key, place)
+    return place
   }
   /** Keys of the map at `path`, each with its length before it; null where there is none. */
   list(path: WordPath, most: number, after: Uint8Array): Uint8Array | null {
@@ -457,7 +478,7 @@ export class TopicNow {
    * no longer than one. No answer depends on it. Evidence holds only what was asked for, so while that is taken down this does nothing.
    */
   soon(path: WordPath): void {
-    if (this.wants !== undefined && this.#tree !== null && this.told === null && 'lacking' in this.source.words.place(this.#tree, path.bytes)) this.#soon.set(path.key, path)
+    if (this.wants !== undefined && this.#tree !== null && this.told === null) this.#soon.set(path.key, path)
   }
   /** The call ended for want of a part. */
   lacked(): void { for (const { key, bytes } of this.#soon.values()) this.wants!.set(`place ${key}`, (tree, words) => words.place(tree, bytes)) }
@@ -535,19 +556,28 @@ export class TopicNow {
       this.#own.clear()
       return
     }
-    this.#tree = this.#tried
+    this.#becomes(this.#tried)
     this.#tried = undefined
     this.#maps.clear()
   }
-  /** Whether all that leads to `path` are maps that stand there already. */
+  /** Whether all that leads to `path` are maps that stand there already, without what the fact wrote: that lies below them, and is no reason to put it into a tree of its own. */
   #way(path: WordPath): boolean {
     for (let steps = path.ends.length - 1; steps > 0; steps--) {
       const key = path.key.slice(0, path.ends[steps - 1])
       if (this.#maps.has(key)) return true
-      if (this.place(upTo(path, steps)).kind !== 'map') return false
+      if (this.#counted(upTo(path, steps)) !== 'map') return false
       this.#maps.add(key)
     }
     return true
+  }
+  /** What stands at `path` in all that counts. */
+  #counted(path: WordPath): PlaceKind {
+    const done = this.#done.at(path)
+    if (done !== null && done !== 'across') return done.value === null ? 'nothing' : placeOf(done.value).kind
+    // What counts was written below maps, or it would be in the tree
+    if (done === 'across' && this.#done.below(path)) return 'map'
+    if (done === 'across') this.#flush()
+    return this.#tree === null ? 'nothing' : this.#kindIn(this.#tree, path)
   }
   #forgetMaps({ path: { key } }: Written): void { if (this.#maps.has(key)) for (const way of this.#maps) if (way.startsWith(key)) this.#maps.delete(way) }
   /** Nothing that the fact wrote counts. */
@@ -561,8 +591,12 @@ export class TopicNow {
 
   #flush(): void {
     if (this.#done.size === 0) return
-    this.#tree = this.#edit(this.#tree, this.#done)
+    this.#becomes(this.#edit(this.#tree, this.#done))
     this.#done.clear()
+  }
+  #becomes(tree: PartsTree | null): void {
+    if (tree !== this.#tree) this.#seen.clear()
+    this.#tree = tree
   }
   #settle(): void {
     if (this.#tried === undefined) this.#flush()
@@ -596,10 +630,7 @@ export class TopicNow {
     // A topic with nothing in it is as one that never was
     return emptied && this.#countOf(tree) === 0 ? null : tree
   }
-  #kindIn(tree: PartsTree, path: WordPath): PlaceKind {
-    const { words } = this.source
-    return this.#full('place', path, () => words.place(tree, path.bytes), (tree, words) => words.place(tree, path.bytes)).kind
-  }
+  #kindIn(tree: PartsTree, path: WordPath): PlaceKind { return this.#placeIn(tree, path).kind }
   #countOf(tree: PartsTree): number {
     const root = this.source.words.place(tree, NO_STEPS)
     return 'kind' in root ? root.count : 1
