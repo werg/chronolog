@@ -97,7 +97,11 @@ async function stepOf(d: Device, paths: readonly string[], context: JsonValue, m
   }
 }
 const stored = (store: BytesStore, get: (key: string, one: boolean) => Promise<Uint8Array | null>): BytesStore =>
-  Object.assign(Object.create(store) as BytesStore, { get: (key: string) => get(key, true), getMany: (keys: readonly string[]) => Promise.all(keys.map(key => get(key, false))) })
+  Object.assign(Object.create(store) as BytesStore, {
+    get: (key: string) => get(key, true), getMany: (keys: readonly string[]) => Promise.all(keys.map(key => get(key, false))),
+    // What a run makes is written by the store itself: only that has its private fields
+    conditionalBatch: (...asked: Parameters<NonNullable<BytesStore['conditionalBatch']>>) => store.conditionalBatch!(...asked),
+  })
 const text = (i: number) => utf8(`${String.fromCharCode(65 + i % 26)}${i}`.padEnd(1_500, `${i} `))
 const paths = (count: number) => Array.from({ length: count }, (_, i) => `/mnt/d${i % 7}/f${i}`)
 const files = (count: number) => Object.fromEntries([...Array.from({ length: 7 }, (_, i) => [`/d${i}`, null] as const), ...Array.from({ length: count }, (_, i) => [`/d${i % 7}/f${i}`, text(i)] as const)])
