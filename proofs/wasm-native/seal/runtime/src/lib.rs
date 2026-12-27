@@ -108,6 +108,11 @@ pub fn claim(image: &[u8; 32], name: &[u8; 32]) {
 pub fn no() -> ! {
     core::arch::wasm32::unreachable()
 }
+/// The same, and says why to whoever wanted a proof.
+pub fn refuse(why: &str) -> ! {
+    give(Border::Refused, &[why.as_ptr() as u64, why.len() as u64]);
+    no()
+}
 pub fn must(holds: bool) {
     if !holds {
         no()

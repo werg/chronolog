@@ -37,14 +37,14 @@ pub const MEMORY_MASK: u64 = (NUMBERS - 1) << MEMORY;
 pub const SLOT_MASK: u64 = (1 << MEMORY) - 1;
 /// A frame of a program. Without this bit it is one of the module that closes runs.
 pub const PROGRAM: u64 = 1 << 58;
-/// Where a line's module stands beside the frame's word, for whom a mask picks from both ([`Class::Put`], [`Class::Get`]), and where among an owner's globals those of a module begin that isn't its program.
+/// Where a line's module stands beside the frame's word, for whom a mask picks from both ([`Class::Put`], [`Class::Get`]), and where among a memory's globals those of a module begin that isn't its program. All threads of a process share them.
 pub const MODULE: u32 = 59;
 pub const MODULE_GLOBALS: u32 = 20;
 /// Numbers of libraries are smaller.
 pub const MODULES: u64 = 32;
 pub const MODULE_MASK: u64 = (MODULES - 1) << MODULE;
-/// Globals that an owner can have: those of the program, and those of its libraries.
-pub const OWNER_ROOM: u64 = (MODULES << MODULE_GLOBALS) - GUEST_GLOBALS as u64;
+/// Globals that a memory can have: its own, and those of its libraries.
+pub const MEMORY_ROOM: u64 = (MODULES << MODULE_GLOBALS) - GUEST_GLOBALS as u64;
 /// The entry of a table for a function: its line, and from this bit on how far its frame is, which is a multiple of [`FRAME`]. So its module's number has room in the lowest bits of that.
 pub const ENTRY_MODULE: u32 = 40;
 /// Owner and memory of a program that has a machine with nobody but the closing module.
@@ -176,6 +176,8 @@ pub enum Border {
     Second = 34,
     /// Where whoever called the linker goes on.
     Back = 35,
+    /// Where in its own memory the system has what it says as it refuses a run, and how many bytes. Only for whoever wanted a proof: there is none.
+    Refused = 62,
     /// What a library is set up with.
     Values = 64,
 }

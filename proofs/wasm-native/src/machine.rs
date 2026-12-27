@@ -1564,6 +1564,12 @@ impl Machine {
         }
         &mut self.blocks[self.near[near].1][i]
     }
+    /// What the system says of a run that it has just refused. Nothing hangs on it.
+    fn refusal(&mut self, memory: u64) -> Option<String> {
+        let [at, len] = [0, 1].map(|i| self.cell(Border::Refused.cell() + i).value);
+        let bytes = (at..at + len.min(1000)).map(|at| self.cell(memory + at / 8).value.to_le_bytes()[at as usize % 8]).collect::<Vec<_>>();
+        (len > 0).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    }
     /// From now on what a block has is saved before it's used.
     fn go_from_here(&mut self) {
         self.epoch += 1;
@@ -1937,7 +1943,8 @@ impl Pieces for Program {
                     .iter()
                     .find(|(at, _)| *at as usize == line)
                     .map_or("a trap", |(_, why)| why);
-                return Err(Stop::Trap(why.into()));
+                let said = if unit == 0 { m.refusal(self.first.first_cell()) } else { None };
+                return Err(Stop::Trap(said.unwrap_or_else(|| why.into())));
             };
             steps += 1;
             let seen = reads[unit][line];
@@ -2562,7 +2569,7 @@ impl Spaces for Program {
             let (from, _) = GUEST_STACK;
             let owner = ALONE & OWNER_MASK;
             span(SLOTS + owner + from, (1 << PLACE) - from, false);
-            for (whose, room) in [(0, GUEST_ROOM as u64), (owner, OWNER_ROOM), (ALONE & MEMORY_MASK, GUEST_ROOM as u64)] {
+            for (whose, room) in [(0, GUEST_ROOM as u64), (owner, GUEST_ROOM as u64), (ALONE & MEMORY_MASK, MEMORY_ROOM)] {
                 span(GLOBALS + whose + GUEST_GLOBALS as u64, room, false);
             }
         }
@@ -2584,7 +2591,7 @@ impl Spaces for Program {
             }
             for u in &self.others {
                 span(SLOTS + (u.who & OWNER_MASK) + GUEST_STACK.0, (1 << PLACE) - GUEST_STACK.0, false);
-                for (whose, room) in [(OWNER_MASK, OWNER_ROOM), (MEMORY_MASK, GUEST_ROOM as u64)] {
+                for (whose, room) in [(OWNER_MASK, GUEST_ROOM as u64), (MEMORY_MASK, MEMORY_ROOM)] {
                     span(GLOBALS + (u.who & whose) + GUEST_GLOBALS as u64, room, false);
                 }
                 span(memory_of(u.who), u.memory_pages as u64 * 8192, false);

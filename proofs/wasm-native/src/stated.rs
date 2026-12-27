@@ -5,7 +5,7 @@
 //! the other is shown by a [`Translation`], which is proved once for each program and holds for all of its runs.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -118,11 +118,11 @@ fn is_library(module: &[u8]) -> bool {
     size.is_some_and(|last| section[last + 1..].starts_with(b"\x08dylink.0"))
 }
 
-/// Whether a program has the global that the rules give one with exceptions.
-fn says_exceptions(module: &[u8]) -> bool {
-    let name = dylink::WASM_EXCEPTION_GLOBAL.as_bytes();
-    let exports = dylink::read_sections(module).ok().and_then(|all| all.into_iter().find(|s| s.id == 7));
-    exports.is_some_and(|s| s.body.windows(name.len()).any(|w| w == name))
+/// Whether a program loads libraries, if it does, and has the global that the rules give one with exceptions.
+fn loads(module: &[u8]) -> Option<bool> {
+    let all = dylink::read_sections(module).ok()?;
+    let has = |id: u8, name: &[u8]| all.iter().any(|s| s.id == id && s.body.windows(name.len()).any(|w| w == name));
+    has(2, b"dlopen").then(|| has(7, dylink::WASM_EXCEPTION_GLOBAL.as_bytes()))
 }
 
 /// The modules that a run may start or load: what it can execute, and the libraries among the files that it is given.
@@ -151,22 +151,33 @@ pub fn modules(of: &Invocation) -> Vec<Vec<u8>> {
     all
 }
 
+/// The modules of a run in the order of their numbers, after its first program: which they are hangs on the modules alone. With each library stands whether its lines are for programs with exceptions.
+///
+/// Libraries come first, because there are fewer numbers for them, and those of a kind by their hash. A library's lines hang on how a program says that it threw, so it is there once for every kind of program that may
+/// load it, without exceptions first, and not at all if no program loads any.
+pub fn in_order<'a>(module: &'a [u8], others: &[&'a [u8]]) -> Vec<(&'a [u8], bool)> {
+    let others = others.iter().copied().filter(|m| *m != module);
+    let (libraries, programs): (Vec<&[u8]>, Vec<&[u8]>) = others.partition(|m| is_library(m));
+    let kinds: BTreeSet<bool> = programs.iter().chain([&module]).filter_map(|m| loads(m)).collect();
+    let mut all: Vec<(&[u8], bool)> = kinds.iter().flat_map(|kind| libraries.iter().map(|m| (*m, *kind))).collect();
+    all.extend(programs.iter().map(|m| (*m, false)));
+    all.sort_by_cached_key(|(m, kind)| (!is_library(m), blob_dag_hash(m), *kind));
+    all.dedup();
+    all
+}
+
 /// A program that all may know, with the system: its runs may use whatever the reference has for them. `others`: the modules that the run may start, or load as libraries.
 pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     static ONCE: OnceLock<Unit> = OnceLock::new();
     let first = ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"));
-    let mut all: Vec<&[u8]> = others.iter().copied().filter(|m| *m != module).collect();
-    // Libraries first: there are fewer numbers for them. Their lines hang on how the programs of the run say that they threw
-    all.sort_by_cached_key(|m| (!is_library(m), blob_dag_hash(m)));
-    all.dedup();
+    let all = in_order(module, others);
     if all.len() >= MOST_MODULES {
         return Err("too many programs".into());
     }
-    let exceptions = all.iter().chain([&module]).any(|m| !is_library(m) && says_exceptions(m));
     let mut facts = Facts::of(all.len() + 1);
     let guest = facts.say(module, Some(Place::Beside(1)), false)?;
     let mut units: Vec<Unit> = vec![];
-    for (n, one) in all.into_iter().enumerate() {
+    for (n, (one, exceptions)) in all.into_iter().enumerate() {
         // Its number is its place, whether or not it has lines
         let at = guest.as_ref().map(|_| Place::Beside(n as u64 + 2));
         units.extend(facts.say(one, at, exceptions)?);
@@ -368,17 +379,19 @@ fn library(module: &[u8], runs: Option<Place>, exceptions: bool, facts: &mut Wor
         Place::InSlices(_) => None,
     });
     let mut about = Words::default();
+    // Whichever of the three it is, there may be one for each kind of program
+    let form = (exceptions as u64) << 2;
     let mut unit = None;
     match compile_library(module, ALL_MEMORY, exceptions, TargetArch::PortableIr) {
         Err(NoLibrary::Refused(why)) => {
-            about.word(0);
+            about.word(form);
             about.text(&why);
         }
         // Runs that load it have no proof, and others do
-        Err(NoLibrary::Unlike(_)) => about.word(LIBRARY << 1),
+        Err(NoLibrary::Unlike(_)) => about.word(LIBRARY << 1 | form),
         Err(NoLibrary::Unbuilt(side, why)) => about.library(&side, &lower::of_refused(&side, exceptions), &why),
         Ok(lib) => match number.map(|number| lower::library(&lib, number)) {
-            None | Some(Err(_)) => about.word(LIBRARY << 1),
+            None | Some(Err(_)) => about.word(LIBRARY << 1 | form),
             Some(Ok(of)) => {
                 about.library(&lib.side, of.links.as_ref().expect("a library is there to be linked"), "");
                 unit = Some(of);

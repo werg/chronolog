@@ -16,22 +16,21 @@ use chronolog_wasi_proof_core::host::Stop;
 use chronolog_wasi_proof_core::meter::DL_FUNCTIONS;
 use chronolog_wasi_proof_core::{fit, End};
 use chronolog_wasm_lower::program::{Border, Space, ENTRY_MODULE, FRAME};
-use runtime::{give, must, no, number, see, share, shared};
+use runtime::{give, must, no, number, refuse, see, share, shared};
 
 use super::{CoreHost, Digest, Facts, Instance, LiveInstance, Why, SEEN, WINDOW};
 
 /// Whether a file is a library, and why not.
-enum File {
+pub enum File {
     Library(Library),
     Refused(String),
 }
-struct Library {
+pub struct Library {
     /// Of the module among those of the run, and the line that sets it up.
     number: u64,
     setup: u64,
     /// Why the runtime refuses it after it has found all that it wants, or nothing.
     refused: String,
-    exceptions: bool,
     exports: Exports,
     memory: [u32; 2],
     table: [u32; 2],
@@ -122,7 +121,11 @@ impl Linkable {
         let mut facts = Facts(self.at);
         (facts.word(), facts)
     }
-    fn file(self) -> File {
+    /// Whether a library's lines are for programs with exceptions.
+    pub fn form(self) -> bool {
+        self.read().0 >> 2 & 1 != 0
+    }
+    pub fn file(self) -> File {
         let (flags, mut facts) = self.read();
         match flags >> 8 {
             0 => File::Refused(facts.text()),
@@ -134,7 +137,7 @@ impl Linkable {
                 let data = (0..facts.word()).map(|_| [facts.word() as u32, facts.word() as u32]).collect();
                 let wanted = (0..facts.word()).map(|_| Want { from: facts.word(), what: facts.word(), name: facts.text() }).collect();
                 let (memory, table) = ([mem_size as u32, mem_align as u32], [table_size as u32, table_align as u32]);
-                File::Library(Library { number: self.number as u64, setup, refused, exceptions: flags >> 2 & 1 != 0, exports, memory, table, needed, data, wanted })
+                File::Library(Library { number: self.number as u64, setup, refused, exports, memory, table, needed, data, wanted })
             }
             // The runtime may have it, and nothing here says how
             _ => no(),
@@ -157,11 +160,6 @@ struct Linked {
     base: u32,
     needed: Vec<usize>,
     of: Rc<Library>,
-}
-impl Linker {
-    pub fn has_loaded(&self) -> bool {
-        !self.modules.is_empty()
-    }
 }
 /// What the linker of a program has done.
 pub struct Linker {
@@ -409,8 +407,6 @@ impl LiveInstance {
         if flags & RTLD_NOLOAD != 0 {
             return Ok(0);
         }
-        // Threads share a library's globals in the reference, and here each has its own
-        must(self.threads.is_empty());
         let Some((path, Some(hash))) = found else { return link(format!("{path}: cannot open shared object file")) };
         let mut plan = Vec::new();
         let root = self.visit(host, &mut plan, &mut BTreeSet::new(), path.clone(), hash)?;
@@ -441,7 +437,9 @@ impl LiveInstance {
                 return link(format!("{}: refused ({})", p.path, p.of.refused));
             }
             let others = self.dl().modules.iter().map(|m| m.of.number).chain(plan[..i].iter().map(|p| p.of.number));
-            must(others.into_iter().all(|n| n != p.of.number));
+            if others.into_iter().any(|n| n == p.of.number) {
+                refuse("one library under two paths in a process");
+            }
         }
         if self.dl().main.find("aligned_alloc").is_none_or(|f| !f.is_function()) {
             return link("the main does not export aligned_alloc".into());
@@ -523,12 +521,11 @@ impl LiveInstance {
         if !visiting.insert(path.clone()) {
             return link(format!("{path}: circular dependency"));
         }
-        let of = match host.ctx.known(&hash).linkable.file() {
+        let exceptions = self.dl().exceptions;
+        let of = match host.ctx.library(&hash, exceptions) {
             File::Refused(why) => return link(format!("{path}: {why}")),
             File::Library(of) => of,
         };
-        // It has other lines for programs with exceptions than for those without. Whoever makes the proof may have brought the wrong ones, and nothing that they say counts
-        must(of.exceptions == self.dl().exceptions);
         let from = match path.rfind('/') {
             Some(0) | None => "/",
             Some(i) => &path[..i],

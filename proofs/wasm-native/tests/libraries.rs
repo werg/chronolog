@@ -5,6 +5,7 @@ use std::path::Path;
 use chronolog_wasi_proof_core::{
     cas::{blob_dag_hash, cas_node_hash, cas_ref},
     content::CasNode,
+    host::Executable,
     reference, request,
     statement::{Invocation, Outcome},
     vfs::VfsEntry,
@@ -87,7 +88,7 @@ fn case(name: &str) -> (Vec<u8>, Invocation, String) {
 #[test]
 fn a_library_is_called_as_by_the_reference() {
     let mut wrong = vec![];
-    for name in ["libraries-called", "libraries-missing", "libraries-trapping", "libraries-atomics", "libraries-atomics-all", "libraries-waits"] {
+    for name in ["libraries-called", "libraries-missing", "libraries-trapping", "libraries-atomics", "libraries-atomics-all", "libraries-waits", "libraries-threads"] {
         let (module, of, theirs) = case(name);
         let program = program(&module, &of);
         match stated::run_process(&program, &module, of, MOST) {
@@ -112,9 +113,9 @@ fn a_library_is_called_as_by_the_reference() {
 
 /// A program for libraries that want something of it, which says with its exit code what the body makes of them.
 fn main(body: &str) -> Vec<u8> {
-    main_with("", body)
+    main_with("", "", body)
 }
-fn main_with(items: &str, body: &str) -> Vec<u8> {
+fn main_with(imports: &str, items: &str, body: &str) -> Vec<u8> {
     wat::parse_str(format!(
         r#"(module
           (import "env" "dlopen" (func $dlopen (param i32 i32) (result i32)))
@@ -123,6 +124,7 @@ fn main_with(items: &str, body: &str) -> Vec<u8> {
           (import "env" "dlerror" (func $dlerror (result i32)))
           (import "env" "dl_param_counts" (func $counts (param i32 i32 i32) (result i32)))
           (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+          {imports}
           (type $none (func)) (type $get (func (result i32))) (type $one (func (param i32) (result i32))) (type $two (func (param i32 i32) (result i32)))
           (memory (export "memory") 1 8)
           (table (export "__indirect_function_table") 3 funcref) (elem (i32.const 1) $twice $other)
@@ -262,7 +264,7 @@ fn a_library_has_the_form_that_its_program_wants() {
     let fails = format!("{loads} (call $exit (i32.load8_u offset=13 (call $dlerror)))");
     for (what, one, body) in [("a call", &one(), &calls), ("a name is missing", &missing, &fails)] {
         let all = [EXCEPTIONS, ""].map(|items| {
-            let module = main_with(items, body);
+            let module = main_with("", items, body);
             let of = || asked(&[("one.so", one)]);
             let program = program(&module, &of());
             let (_, name) = stated::run_process(&program, &module, of(), MOST).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -280,8 +282,113 @@ fn a_library_has_the_form_that_its_program_wants() {
             wrong.facts.extend(theirs.facts.iter().filter(|f| of_library(f)));
             assert!(wrong.facts != program.facts, "{what}");
             let request = lower::request(&of.encode(&blob_dag_hash(module)));
-            assert!(wrong.run(&request, MOST).is_err(), "{what} {n}");
+            let why = format!("{:?}", wrong.run(&request, MOST).err());
+            assert!(why.contains("with exceptions and without"), "{what} {n}: {why}");
         }
+    }
+}
+
+/// All threads of a process have a library's cells together, whichever thread loaded it and when.
+#[test]
+fn threads_share_a_library() {
+    let imports = r#"(import "wasi_ext" "thread_start" (func $start (param i32) (result i32))) (import "wasi_snapshot_preview1" "sched_yield" (func $yield (result i32)))"#;
+    // A thread waits until it knows the function, calls it and says that it's through
+    let items = r#"
+        (func $wait (param $at i32) (loop $on (if (i32.eqz (i32.load (local.get $at))) (then (drop (call $yield)) (br $on)))))
+        (func (export "wasi_thread_start") (param $id i32) (param $with i32)
+          (call $wait (i32.const 300))
+          (drop (call_indirect (type $one) (local.get $with) (i32.load (i32.const 300))))
+          (i32.store (i32.const 304) (i32.const 1)))"#;
+    let one = library(16, 0, "", r#"
+        (global $sum (mut i32) (i32.const 100))
+        (func (export "f") (param i32) (result i32) (global.set $sum (i32.add (global.get $sum) (local.get 0))) (global.get $sum))"#);
+    let load = "(i32.store (i32.const 300) (call $dlsym (call $dlopen (i32.const 64) (i32.const 2)) (i32.const 128)))";
+    let start = "(drop (call $start (i32.const 20)))";
+    let call = |with: u32| format!("(call_indirect (type $one) (i32.const {with}) (i32.load (i32.const 300)))");
+    for (what, before) in [("loaded first", [load, start]), ("loaded while there are two", [start, load])] {
+        let module = main_with(imports, items, &format!("{} (drop {}) (call $wait (i32.const 304)) (call $exit {})", before.join(" "), call(3), call(4)));
+        let of = || asked(&[("one.so", &one)]);
+        let theirs = reference::run(of(), &module).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(matches!(theirs.result.outcome, Outcome::Exit(127)), "{what}: {}", theirs.result.outcome.name());
+        let program = program(&module, &of());
+        let (run, name) = stated::run_process(&program, &module, of(), MOST).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(name, theirs.stated.names.run, "{what}");
+        assert!(sound(&program, &run), "{what}");
+    }
+}
+
+/// Programs with exceptions and without them load the same library in one run, each in its own form.
+#[test]
+fn a_run_has_both_forms_of_a_library() {
+    let one = one();
+    let body = "(local.set $a (call $dlopen (i32.const 64) (i32.const 2))) (call $exit (call_indirect (type $one) (i32.const 1) (call $dlsym (local.get $a) (i32.const 128))))";
+    let both = [main(body), main_with("", r#"(global (export "__chronolog_exn") (mut i64) (i64.const 0))"#, body)];
+    for (n, first) in both.iter().enumerate() {
+        let of = || {
+            let mut of = asked(&[("one.so", &one)]);
+            of.executables.push(Executable { module: both[1 - n].clone(), ..Default::default() });
+            of
+        };
+        let program = program(first, &of());
+        assert_eq!(program.others.len(), 3);
+        let (run, name) = stated::run_process(&program, first, of(), MOST).unwrap();
+        assert_eq!(name, reference::run(of(), first).unwrap().stated.names.run);
+        assert!(sound(&program, &run));
+    }
+}
+
+/// Whoever folds a proof picks its modules in secret. One that is missing or there twice, and a library whose form was changed, never gives a run another name than the reference's.
+#[test]
+fn modules_that_should_not_be_there_change_nothing() {
+    const ROOM: u64 = lower::program::FACTS_CELLS;
+    let base = Space::Facts.first_cell();
+    let one = one();
+    let body = "(local.set $a (call $dlopen (i32.const 64) (i32.const 2))) (call $exit (call_indirect (type $one) (i32.const 1) (call $dlsym (local.get $a) (i32.const 128))))";
+    let [plain, other] = [main(body), main_with("", r#"(global (export "__chronolog_exn") (mut i64) (i64.const 0))"#, body)];
+    let of = || asked(&[("one.so", &one)]);
+    let name = reference::run(of(), &plain).unwrap().stated.names.run;
+    let request = lower::request(&of().encode(&blob_dag_hash(&plain)));
+    let honest = program(&plain, &of());
+    // Place 0 is the program's, and 1 the library's
+    let copy = |p: &mut Program, from: u64, to: u64| {
+        let of = |(cell, v): &(u64, u64)| (cell.wrapping_sub(base) / ROOM == from + 1).then(|| (cell + (to - from) * ROOM, *v));
+        let copied: Vec<_> = p.facts.iter().filter_map(of).collect();
+        p.facts.extend(copied);
+        p.facts.iter_mut().find(|(cell, _)| *cell == base).unwrap().1 += 1;
+    };
+    let refused = |what: &str, p: &Program, why: &str| {
+        let said = format!("{:?}", p.run(&request, MOST).err());
+        assert!(said.contains(why), "{what}: {said}");
+    };
+    let mut twice = honest.clone();
+    copy(&mut twice, 1, 2);
+    refused("a library twice in one form", &twice, "there twice");
+    let mut twice = honest.clone();
+    copy(&mut twice, 0, 2);
+    refused("a program twice", &twice, "there twice");
+    let mut without = honest.clone();
+    without.facts.iter_mut().find(|(cell, _)| *cell == base).unwrap().1 = 1;
+    refused("a library that is missing", &without, "isn't among");
+
+    // Both forms, though only one kind of program is there to load it
+    let mut with = of();
+    with.executables.push(Executable { module: other, ..Default::default() });
+    let both = program(&plain, &with);
+    assert_eq!(both.others.len(), 3);
+    let run = both.run(&request, MOST).unwrap();
+    assert_eq!(lower::output(&run.shown, 0)[..], name[..]);
+    assert!(sound(&both, &run));
+    // Each says that it is the other one
+    let word = |p: &Program, at: u64| p.facts.iter().find(|(cell, _)| *cell == at).map(|(_, v)| *v);
+    let same = |at: &u64| word(&both, base + 2 * ROOM + at) == Some(256) && word(&both, base + 3 * ROOM + at) == Some(256 | 4);
+    let form = (0..ROOM).find(same).unwrap();
+    let mut wrong = both.clone();
+    for place in [2, 3] {
+        wrong.facts.iter_mut().find(|(cell, _)| *cell == base + place * ROOM + form).unwrap().1 ^= 4;
+    }
+    match wrong.run(&request, MOST) {
+        Ok(run) => assert!(!sound(&both, &run)),
+        Err(e) => println!("no run: {e:?}"),
     }
 }
 

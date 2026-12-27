@@ -77,7 +77,7 @@ A library is one more module of the run, with lines and globals of its own. It h
 
 **Atomic instructions of a library** become ordinary ones by the core's own pass (`proofs/system/core/src/side_atomics.rs`), with the bytes that the runtime makes.
 
-**A library has two forms**, one for programs with the global for exceptions and one for those without, and both go by one hash. Whoever makes a proof picks one, and in a hidden or folded proof nobody sees which. So the system compares: the library's facts say which form it is, the program's say whether it has the global, and as soon as a library is read, before anything else counts, a run with the wrong form ends without a proof (`linker.rs`, `visit`; the test is `a_library_has_the_form_that_its_program_wants`).
+**A library has two forms**, one for programs with the global for exceptions and one for those without, and both go by one hash. A run has each that a program in it may need: a program that loads libraries counts, whichever kind it is, and no other. The facts of a library say which form it is and those of a program whether it has the global. The system takes the form that fits, before it reads anything else of the library, and where there is none the run ends without a proof. So it doesn't matter that nobody sees which form a hidden or folded proof brought (`CoreCtx::library`; the tests are `a_library_has_the_form_that_its_program_wants` and `a_run_has_both_forms_of_a_library`).
 
 **A module has one number in a run.** So a run in which two processes load the same library works, since their cells differ by the process, and one that loads one file twice under two paths in one process has no proof.
 
@@ -89,7 +89,7 @@ A library is one more module of the run, with lines and globals of its own. It h
 
 **Atomic instructions** don't come here: the rules know none, and the runtime's `lowerWasmThreads` makes ordinary ones of them before the rules see a module.
 
-**Threads and libraries together** have no proof yet: threads share a library's globals in the reference, and here each thread would have its own.
+**Threads and libraries together.** Threads share a library's globals in the reference, while each has the program's for itself. So a library's globals belong to the memory and to the module's number, and a program's to the owner. Libraries can be loaded before and after threads begin.
 
 ## The drive
 
@@ -162,8 +162,7 @@ Everything that the reference refuses, and besides:
 
 - `zk_verify`, until such a proof can be folded in.
 - Libraries that write to a table with an instruction or have passive data, that want a global which isn't a 32-bit number, or whose functions have more than 20 parameters and results where another module calls them. The same goes for programs that write to their own table and then load a library.
-- A run in which one program with exceptions and one without both load the same library. A library has other lines for each, and a module has one number in a run.
-- One library under two paths in one process, and threads and loaded libraries in one process.
+- One library under two paths in one process.
 - A process with 2 GiB of memory or more, a run that uses 2^31 fuel or more, calls of the system from the deepest frame, and a program that has more lines than there are numbers for (about 15 million).
 
 These shared cases have a name by the reference's interpreter, and its compiled form, which this follows, refuses them:
@@ -180,6 +179,8 @@ These shared cases have a name by the reference's interpreter, and its compiled 
 | `package-both`, `package-form`, `package-inodes` | packages in an unusual form, and listings by their order |
 | `drive-blob-size` | a file whose size isn't what its entry says |
 | `libraries-forked`, `libraries-other-type` | a fork after a library was loaded, and a library that wants a function of another type than there is |
+
+Whoever wants a proof is told why there is none: the system says it at the border before it stops (`Border::Refused`), in the reference's words where that refuses a run too. Nothing hangs on that text.
 
 A proof tells the difference between "refused" and "false" as little as before: there is none in either case.
 

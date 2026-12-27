@@ -11,7 +11,7 @@ use chronolog_wasi_proof_core::slices::{conclude, is_plain, Asked, How, NOTHING}
 use chronolog_wasi_proof_core::statement::sha256;
 use chronolog_wasm_lower::program::{GUEST_LINES, NOWHERE};
 use chronolog_wasm_lower::slices::{at_border, sites, FULL};
-use runtime::Message;
+use runtime::{refuse, Message};
 use state::{follow, is_zero, put_page, Children, Digest, Nodes, Page, Pages, State, HOLE, PAGE, PAGE_AT, PAGE_END, PAGE_HEAD, PAGE_WORDS};
 
 use super::*;
@@ -228,7 +228,7 @@ pub fn main() {
     if begins {
         asked.arrived = inv.stdin.clone();
     }
-    let Ok((header, mut sh, launch, stdin)) = setup_by(inv, &root) else { no() };
+    let (header, mut sh, launch, stdin) = setup_by(inv, &root).unwrap_or_else(|why| refuse(&why));
     let program = ctx.compile(&module, most_memory, false).unwrap_or_else(|_| no());
     let mut process: Process = root_process(&mut sh, launch, stdin);
     let sink = process.sink;
@@ -327,7 +327,7 @@ pub fn main() {
         };
         break How::Ended(classify(&mut sh, &mut it.live, end));
     };
-    let Ok((stated, came)) = conclude(&header, &id, &mut sh, sink, &asked, before.1, how) else { no() };
+    let (stated, came) = conclude(&header, &id, &mut sh, sink, &asked, before.1, how).unwrap_or_else(|why| refuse(&why));
     let mut outcome = [0; 8];
     outcome[..6].copy_from_slice(&came.outcome);
     let [out, err] = [&came.stdout, &came.stderr].map(|v| [v.as_ptr() as u64, v.len() as u64]);
