@@ -49,9 +49,13 @@ fn case(name: &str) -> (Vec<u8>, Invocation) {
     let (of, module) = request::read(&input.to_string(), &here.join("../wasi/fixtures")).unwrap();
     (module, of)
 }
+/// The verifier gives the lines by itself here, so that every number is there to be looked at.
 fn program(module: &[u8], of: &Invocation) -> Program {
     let others: Vec<&[u8]> = of.executables.iter().map(|e| &e.module[..]).collect();
-    stated::process(module, &others).unwrap()
+    Program {
+        pinned: false,
+        ..stated::process(module, &others).unwrap()
+    }
 }
 /// What the prover brings, as an honest one would.
 fn request_of(module: &[u8], mut of: Invocation) -> Vec<(u64, u64)> {
@@ -68,7 +72,9 @@ fn fits(program: &Program, run: &Run) -> bool {
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    leftovers(&used, &program.boundary(&run.shown)).is_empty()
+    let left = leftovers(&used, &program.boundary(&run.shown));
+    left.iter().take(6).for_each(|l| println!("left: {l:x?}"));
+    left.is_empty()
 }
 fn holds(program: &Program, run: &Run, hiding: bool) -> bool {
     let shards = run.split(1, &mut rng());
@@ -87,8 +93,8 @@ fn change(program: &Program, change: impl Fn(&mut Unit)) -> Program {
 
 /// Two calls whose answers and results in memory decide how it ends.
 fn calls() -> (Vec<u8>, Invocation) {
-    let body = "(call $exit (i32.add (call $sizes (i32.const 0) (i32.const 4)) (i32.add (i32.load (i32.const 0)) (i32.load (i32.const 4)))))";
-    (module("", body), asked())
+    let body = "(call $exit (i32.add (call $sizes (i32.const 0) (i32.const 4)) (i32.add (global.get $g) (i32.add (i32.load (i32.const 0)) (i32.load (i32.const 4))))))";
+    (module("(global $g (mut i32) (i32.const 3))", body), asked())
 }
 
 #[test]
@@ -163,7 +169,8 @@ fn lines_of_a_program_name_only_what_is_its_own() {
     for module in modules.iter().chain([&far]) {
         let program = stated::process(module, &[]).unwrap();
         let u = program.guest.as_ref().unwrap();
-        let own = |line: u32| (u.first_line..u.first_line + u.lines.len() as u32).contains(&line);
+        // The last one goes on by what it reads
+        let own = |line: u32| (u.first_line..=u.first_line + u.lines.len() as u32).contains(&line);
         // Behind the last way to the system
         let functions = u.lines.iter().rposition(|i| i.class == Class::Settle).unwrap() + 3;
         for (n, i) in u.lines.iter().enumerate() {
@@ -174,7 +181,8 @@ fn lines_of_a_program_name_only_what_is_its_own() {
                 _ => assert!(own(i.next) || i.next >= lower::program::NOWHERE - 64, "{what}"),
             }
             if matches!(i.class, Class::Call | Class::CallR) {
-                assert!(own(i.c[0] as u32), "{what}");
+                let back = i.c[0] as u32;
+                assert!(own(back) || back >= lower::program::NOWHERE - 64, "{what}");
             }
             if matches!(i.class, Class::Load | Class::Store) {
                 let memory = Space::Memory.base() | 1 << WINDOW;

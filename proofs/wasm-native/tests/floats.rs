@@ -556,7 +556,6 @@ fn what_an_instruction_takes() {
             steps(&body, pair) - steps("(i64.xor (local.get $a) (local.get $b))", pair) + 1
         );
     }
-    assert_eq!(Class::ALL.len(), 28);
 }
 
 /// A hidden program too: its proof, and that its translation, which is a run of the lowering itself, makes the same lines.

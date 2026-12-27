@@ -10,7 +10,7 @@ use chronolog_wasm_native::{
     bus::leftovers,
     lower,
     machine::{
-        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, FUEL_BIT, GLOBALS, GUEST_CALLS, GUEST_PAGES, GUEST_STACK, Inst, LOAD_TRAPS, MEMORY, Program, Run, Runs, STORE_TRAPS, Space, WINDOW, chips,
+        CALLS_DEEPER, Class, DEEPER, Ended, FRAME, FUEL_BIT, GUEST_CALLS, GUEST_STACK, Inst, LOAD_TRAPS, Program, Run, Runs, STORE_TRAPS, Space, WINDOW, chips,
     },
     sizes::Sizes,
     stated::{self, Question},
@@ -493,7 +493,9 @@ fn fits(program: &Program, run: &Run) -> bool {
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    leftovers(&used, &program.boundary(&run.shown)).is_empty()
+    let left = leftovers(&used, &program.boundary(&run.shown));
+    left.iter().take(6).for_each(|l| println!("left: {l:x?}"));
+    left.is_empty()
 }
 fn holds(program: &Program, run: &Run) -> bool {
     let shards = run.split(1, &mut rng());
@@ -609,16 +611,19 @@ fn a_run_ends_only_as_the_program_does() {
         u.globals[0] += 1;
     });
     assert!(!holds(&beyond, &run_of(&larger)));
-    // The row of a trap with as many pages as there are, and all others as they fit to it: only its own condition isn't met
-    let mut run = run_of(&change(&within, &|u| u.globals[0] = 0));
+    // The row of a trap for an access that lies within the memory, in a run where all else is as if it had trapped: only that row's own condition isn't met
+    let further = change(&within, &|u| {
+        let loads = u.lines.iter_mut().filter(|i| i.class == Class::Load);
+        loads.for_each(|i| i.c[0] += 1)
+    });
+    let mut run = run_of(&further);
     assert_eq!(run.rows_of("fault").len(), 14);
-    let pages = GLOBALS | 1 << MEMORY | GUEST_PAGES as u64;
-    run.rows_of("fault")[12] = 1;
-    let cells = run.rows_of("cells");
-    let at = 9 * cells.chunks(9).position(|r| r[3] == pages).unwrap();
-    // It comes from the program, and nothing changes it
-    cells[at + 2] = 1;
-    cells[at + 5..at + 7].fill(1);
+    // Its address and the line that it is
+    run.rows_of("fault")[6] -= 1;
+    let line = run.rows_of("fault")[1];
+    let lines = run.rows_of("lines");
+    let at = lines.chunks(8).position(|r| r[1] == line).unwrap();
+    lines[8 * at + 4] -= 1;
     assert!(fits(&within, &run));
     assert!(!holds(&within, &run));
 }
@@ -630,7 +635,7 @@ fn a_run_is_not_stopped_early() {
         "",
         "(local $n i32) (loop $l (local.set $n (i32.add (local.get $n) (i32.const 1))) (br_if $l (i32.lt_u (local.get $n) (i32.const 100))))",
     );
-    let program = stated::program(&module).unwrap();
+    let program = open(&module);
     let (_, _, fuel) = by_reference(&module, &asked(1 << 20));
     let run = |most: u64, stop_at: u64| {
         let mut request = [[0; 32]; 3].concat();
