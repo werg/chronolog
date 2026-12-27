@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict'
 import console from 'node:console'
 import { bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { readEntry, signDrafts, type AuthorityOracle } from '@chronolog/kernel'
+import { readEntry, signDrafts, type LogRules } from '@chronolog/kernel'
 import {
   createLogIdentity,
   DEFAULT_COST_SCHEDULE,
@@ -168,11 +168,7 @@ const engine = new DomainFoldEngine({
 engine.registerProgram(counter)
 engine.bindInitial('counter', counter.hash, { count: 4 })
 
-const allowAllOracle: AuthorityOracle = {
-  can: () => true,
-  isSealed: () => false,
-  fuelBudget: () => ({ mode: 'metered', max: 1_000 }),
-}
+const everybody: LogRules = { admit: () => ({}), person: () => null, can: () => true, fuel: () => 1_000 }
 
 // A command that runs out of fuel leaves the state as it was, and is still charged
 const [signed] = signDrafts(alice, [{
@@ -182,7 +178,7 @@ const [signed] = signDrafts(alice, [{
   commands: [{ topic: 'counter', command: 'burn_gas', input: { by: 1 }, fuel: 500 }],
 }])
 assert(signed)
-const [burnt] = await engine.fold([{ entry: readEntry(signed), authority: allowAllOracle, authorityPosition: 1 }])
+const [burnt] = await engine.fold([{ entry: readEntry(signed), rules: everybody }])
 assert(burnt)
 assert.equal(burnt.status, 'fuel_exhausted')
 assert.equal(burnt.totalFuel, 500)

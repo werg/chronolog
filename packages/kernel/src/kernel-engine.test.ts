@@ -1,11 +1,9 @@
+import { openRules } from './log-rules.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { entryBy } from './entry.fixture.js'
-import {
-  DomainFoldEngine,
-  type AuthorityOracle,
-  type DomainProgram,
-} from './domain-fold.js'
+import { DomainFoldEngine, type DomainProgram } from './domain-fold.js'
+import type { LogRules } from './log-rules.js'
 import { DEFAULT_COST_SCHEDULE } from './fuel.js'
 
 function makeId(tag: string): { seed: Uint8Array } {
@@ -44,15 +42,11 @@ describe('@chronolog/kernel fold, fuel, Negentropy', () => {
     engine.registerProgram(progV1)
     engine.bindInitial('notes', v1Hash, { items: ['a'], version: 1 })
 
-    const oracle: AuthorityOracle = {
-      can: () => true,
-      isSealed: () => false,
-      fuelBudget: () => ({ mode: 'metered', max: 1000 }),
-    }
+    const oracle: LogRules = openRules({}, 1000)
 
     // 1. Out-of-gas command -> state rolls back, deterministic UsageVector recorded
     const oomFact = entryBy(alice.seed, 300, { commands: [{ topic: 'notes', command: 'burn_gas', input: {}, fuel: 500 }] })
-    const oomRes = await engine.fold([{ entry: oomFact, authority: oracle, authorityPosition: 3 }])
+    const oomRes = await engine.fold([{ entry: oomFact, rules: oracle }])
     expect(oomRes[0]?.status).toBe('fuel_exhausted')
     expect(oomRes[0]?.totalFuel).toBe(500)
     expect(engine.getOutcome(oomFact.id, 0)?.usage.pageWrites).toBe(100)
@@ -61,7 +55,7 @@ describe('@chronolog/kernel fold, fuel, Negentropy', () => {
     // 2. Cross-domain write rejected deterministically
     const crossFact = entryBy(alice.seed, 500, { commands: [{ topic: 'notes', command: 'add', input: { v: 'x' } }, { topic: 'ledger', command: 'pay', input: { amt: 1 } }] })
     const before = engine.exportState()
-    const crossed = await engine.fold([{ entry: crossFact, authority: oracle, authorityPosition: 3 }])
+    const crossed = await engine.fold([{ entry: crossFact, rules: oracle }])
     expect(crossed.map(o => o.reason)).toEqual(['ATOMIC_FACT_ROLLED_BACK', 'TOPIC_UNBOUND_AT_TIME:ledger'])
     expect(engine.exportState()).toEqual(before)
   })

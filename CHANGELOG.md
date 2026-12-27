@@ -8,6 +8,15 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Breaking: one module says who may do what** ([AUTHORITY_MODEL.md](docs/AUTHORITY_MODEL.md#5-one-module)). `rust/core/rights`, built to `@chronolog/peer-session/rights.wasm`, judges every change of a log's rights and answers every question about them. The Datalog rules
+  are gone, and a log's genesis has `rights` in place of `authorityRules`: logs of before don't open. A Worker that can't compile Wasm at run time gives the module with `installRights`, as it does the one for signatures; elsewhere it loads by itself (`preloadRights` does that ahead).
+  - What an entry costs no longer grows with the number of people in a log.
+  - Several statements in one entry are judged by what they come to together. A change that would give somebody rights through a detour is refused: taking a person out of a role above one's own, or lifting a cut that an open invitation would profit from.
+- **Breaking: a fold asks `LogRules`** instead of an `AuthorityOracle`. A row has `rules`, already bound to the entry's place, and `admit(entry, topic)` says at once with what standing its author writes there: member, guest, by joining, with an approval, as a voice in a vote. Null: not at all.
+- **A program has a say in what is written below its topic** ([TOPIC_TREE.md](docs/TOPIC_TREE.md#what-stands-above-has-a-say)): with `config.phases`, it is asked before a write (`admit`) and after it (`settle`), can refuse it, and can tell the programs below something (`tx.above`).
+- **Breaking: nobody introduces a topic above others that are there** (`REDUCER_ABOVE_OTHERS`), but who holds `bind`.
+- A page's tab starts with 5 KB less code (gzip): that of WebRTC connections comes right after its first script.
+
 - **Breaking: removed, with no replacement.** The machine emulator (`chronolog:machine`, `riscv-linux-v1`, `machineProvider`); a host descriptor (`chronolog-host-descriptor/v1`, profile `esm-quickjs`) is what remains of its descriptor, and working sets are `chronolog-hot-pages/v1`. Native engines for whole processes (`jetRegistry`, `auditMode`, `jetDiagnostics`, `runWithEngine`, jets on reducer workers, `runWithJets`, jet manifests). `finality-sovereign`.
 - **Breaking: `JetRegistry` is `VerifierJetRegistry`**, for finality verifier jets alone. A jet's `invoke` returns its answer (no `JetOutcome`), and the application option is `finalityJets`.
 

@@ -1,9 +1,8 @@
 import { frameRtcDataChannel, frameRtcPeerChannels, WEBRTC_LIMITS, type DataChannelConnection } from './channel.js'
 import { guarded } from './types.js'
 import type { PeerDataChannelConnection } from './channel.js'
-import {
-  createPeerMediaAndStreams, serializeIceCandidate, validatePeerDescription, validatePeerIceCandidate,
-} from './renegotiation.js'
+import { createPeerMediaAndStreams } from './renegotiation.js'
+import { serializeIceCandidate, validatePeerDescription, validatePeerIceCandidate } from './signal-messages.js'
 import { observeWebRtcRoute } from './route.js'
 import type {
   PeerDescription, PeerIceCandidate, PeerSignalingMessage, RtcPeerConnection,

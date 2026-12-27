@@ -119,7 +119,7 @@ export function boundReduce(programOf: () => ModuleProgram, at: { readonly domai
     const meter = new SovereignFuelMeter({ budget: maxFuel })
     const ctx: DomainFoldContext = {
       authorHex: '0'.repeat(64) as DomainFoldContext['authorHex'], factId: '0'.repeat(64), request: { id: 'live' }, opId: '0'.repeat(64),
-      updates: [{ topic, command, input }], updateIndex: 0, expects: [], content: [], shown: [], resultOf: () => undefined,
+      updates: [{ topic, command, input }], updateIndex: 0, expects: [], content: [], above: [], shown: [], resultOf: () => undefined,
       effectiveTimeMs: 0, clockMs: 0, domain, label, topic, meter,
       readableTopics: () => ({}), authorityGrants: () => undefined, declaredCapabilities: () => undefined, topicPrograms: () => none,
       foldHeads: () => heads, can: () => false, readTopic: () => undefined, beforeWork: () => { /* nothing before it can still change */ },

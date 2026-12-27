@@ -310,7 +310,9 @@ describe('signals on the mesh and the relay', () => {
     await writer.write('notes', 'add', { text: 'private 1' })
     await writer.write('notes', 'add', { text: 'private 2' })
     await writer.sync()
-    await expect.poll(() => heard.member.flatMap(n => n.sealed ?? []).flatMap(([, tags]) => tags).length, { timeout: 10_000 }).toBe(2)
+    // A notice may come twice, where its stream was opened again
+    const sealedTags = () => new Set(heard.member.flatMap(n => n.sealed ?? []).flatMap(([, tags]) => tags))
+    await expect.poll(() => sealedTags().size, { timeout: 10_000 }).toBe(2)
     stop.abort()
     const pushed = await Promise.all(reported.map(s => page.service.signalFor(logId, guest.id, s)))
     const guestViews = [...heard.guest, ...pushed.map(s => s!.payload as LogChangeNotice)]
@@ -324,13 +326,13 @@ describe('signals on the mesh and the relay', () => {
       expect(text).not.toContain('notes')
     }
     // Two private writes and one public: the guest hears of the public one alone
-    const guestTags = heard.guest.flatMap(n => n.entries ?? [])
+    const guestTags = [...new Set(heard.guest.flatMap(n => n.entries ?? []))]
     expect(guestTags).toEqual([noticeTag(logId, '/', published.id)])
     expect(pushed.flatMap(s => (s!.payload as LogChangeNotice).entries ?? [])).toEqual(guestTags)
     // A member hears the private ones as tags of their domain, and the writer holds every tag
     const sealed = heard.member.flatMap(n => n.sealed ?? [])
     expect(new Set(sealed.map(([domain]) => domain))).toEqual(new Set(['notes']))
-    const memberTags = [...heard.member.flatMap(n => n.entries ?? []), ...sealed.flatMap(([, tags]) => tags)]
+    const memberTags = [...new Set([...heard.member.flatMap(n => n.entries ?? []), ...sealedTags()])]
     expect(JSON.stringify(heard.member)).not.toMatch(/[0-9a-f]{64}/u)
     expect(memberTags).toHaveLength(3)
     expect(memberTags.every(tag => writer.session.holdsTag(tag))).toBe(true)
