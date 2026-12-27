@@ -59,7 +59,7 @@ jobs:
         shell: bash
         run: |
           channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
+          rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --target wasm32-wasip1 --no-self-update
       - name: Cache Rust protocol builds
         uses: actions/cache@v4
         with:

@@ -1197,7 +1197,7 @@ describe('a program that misbehaves', () => {
   })
 
   it('a short fact that changes thousands of rows has the work it needs, as long as its bound says so', async () => {
-    const roomy = await load(WASM, { memoryBytes: 128 * 1024 * 1024 })
+    const roomy = await load(WASM, { memoryBytes: 128 * 1024 * 1024, maxGuard: 2 ** 34 })
     const { store, world } = begin(roomy, people(10_000))
     const all = facts([pay('p1', 'p2', 1), many('p', 8_000), pay('p3', 'p4', 1)])
     const whole = run(roomy, world, all, store)

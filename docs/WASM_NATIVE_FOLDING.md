@@ -252,7 +252,11 @@ memory and its tables go.
 A size shows how many places it has, and those that there are have one. That doesn't matter for an open run. One that hides its modules may only be told by a way that shows no number of them (below).
 
 Tests (`tests/known.rs`), over the proofs and over the rows of a fold: modules in each other's places or another one; counts that don't fit to what was read; a commitment, or everything after it, that is another
-run's; no modules' proof, a second one in a shard's place, a shard in its place; a shard with a table that gives lines, whose proofs hold by their own system; and a part of another run of the same modules.
+run's; no modules' proof, a second one in a shard's place, a shard in its place; a shard with a table that gives lines, whose proofs hold by their own system; and a part of another run of the same modules. Rows
+that a module leaves empty give nothing, switched on or off, and a line of them can't be read.
+
+With the real machine and the smallest size (`a_run_is_folded_with_its_own_modules_alone` in `src/folded.rs`), two runs of the same two modules: each proof, each commitment and all but each commitment of the other run; the
+modules' proof in a shard's place; the roots of another run, of two places turned around, and of nothing for a module that was started; and proofs that hold by themselves, whose modules say a line less or a line more.
 
 Proofs that aren't folded go by the same roots, which are open there: `src/modules.rs` has what a check knows besides, the *outline*. That is how the run begins, how many modules there are, and the size of each one's tables. The spaces that go by a module's place alone are the same for all programs, and those whose ends only a module knows are under its root.
 
@@ -275,7 +279,7 @@ Proofs that aren't folded go by the same roots, which are open there: `src/modul
   its own size that is free, in the order of the certificate: the program, then libraries, then other programs. So whoever checks finds the same places. A place that is left has the root of an empty module, which is a constant
   (`own.roots`). A run with more modules is refused, and the message says which places there are.
 - **More places are one more set**, that is one more circuit for the modules' proof and nine for the last fold. A library has to be in one of the first 31 places, and the order takes care of that.
-- **Sizes:** two shards of 2^23 words, or 1 to 128 shards of 2^25, for each set. In the first fold a shard's check costs as much as a shard of 2^24 words, whatever its class, so a few large shards cost less than many small
+- **Sizes:** two shards of 2^23 words, or 1 to 256 shards of 2^25, for each set (some 200 million steps of a program such as Python; `print(1+1)` has 88 million and takes 128). In the first fold a shard's check costs as much as a shard of 2^24 words, whatever its class, so a few large shards cost less than many small
   ones. Each table lies at a place of its own size, so tables that fit by the sum of their words can still take twice the room: a test asks the layout itself.
 - **What shows** is the size, and with it which set a run has: that it has CPython in it, for one. An open run names its modules anyway. A run that hides them has to be told by a way that always takes the same set.
 

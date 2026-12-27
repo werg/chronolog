@@ -1,0 +1,53 @@
+# Everything that is generated from proofs/wasm-native, made anew: the trusted modules, the checker with its pins, the prover of a session and
+# the example proofs, with all tests that take these (tools/build-wasm-native.ts). Push what they are to be made of to the branch
+# `build/wasm-native`, or to one whose name begins like that. The artifact `wasm-native` holds a patch to apply and commit, also if a test failed:
+#
+#   gh run download <run> -n wasm-native && git apply --index wasm-native.patch
+name: Build of Wasm-native proofs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["build/wasm-native*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wasm-native-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04 # x86-64: another host makes other bytes
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: npx playwright install --with-deps chromium
+      - name: Install the pinned Rust toolchains
+        run: |
+          for pin in rust-toolchain.toml proofs/wasm-native/rust-toolchain.toml; do
+            channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$pin")
+            rustup toolchain install "$channel" --profile minimal --component clippy --target wasm32-unknown-unknown --target wasm32-wasip1 --no-self-update
+          done
+      - run: node tools/build-wasm-native.ts
+      - name: What it changed
+        if: always()
+        run: |
+          git add --all
+          git diff --cached --stat
+          git diff --cached --binary > "$RUNNER_TEMP/wasm-native.patch"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: wasm-native
+          path: ${{ runner.temp }}/wasm-native.patch
+          retention-days: 7

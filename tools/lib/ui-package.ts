@@ -67,7 +67,7 @@ export const UI_PACKAGE: StandalonePackageSpec = {
       assert.deepEqual(Buffer.from(await check(await checkers(), release, spec)), program)
       defaultProvedGuardWasm()
       const files = await buildTry({ program: program.toString(), module: 'Stars', title: 'Stars', release: { spec, release } })
-      assert(files['worker.mjs'].length > 1e6 && files['page.mjs'].length > 1e4 && Object.keys(files).some(name => name.startsWith('tab-')))
+      assert(files['worker.mjs'].length > 1e6 && files['page.mjs'].length > 1e4 && Object.keys(files).some(name => name.startsWith('tab-')) && files['wasm/quickjs.wasm'].length > 1e5)
       const page = await buildForTendriller()
       for (const name of ['worker.js', 'owner.js', 'tab.js', 'worker.d.ts', 'guard.wasm', 'lean-program.wasm', 'lean-second.wasm']) assert(page[name], name)
       console.log('ui: a release is checked and a page is built from the packed files')

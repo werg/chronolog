@@ -1,7 +1,9 @@
 // After any change to proofs/wasm-native, or to what its modules are made of in proofs/system: builds the modules inside of proofs, the checker with its pins, the prover of a session and the example proofs, in the order in which
 // they depend on each other, then runs the tests that take these proofs. Commit all that it changed together with the change itself.
 //
-//   node tools/build-wasm-native.ts     x86-64, up to 9 GB, ten to fifteen minutes with nothing built
+//   node tools/build-wasm-native.ts     x86-64, up to 10 GB, some 20 minutes on 16 cores with nothing built
+//
+// GitHub does the same for whatever is pushed to the branch `build/wasm-native` (.github/workflows/wasm-native-build.yml).
 //
 // `CHRONOLOG_PROOF_CARGO` names another cargo.
 import { spawn } from 'node:child_process'

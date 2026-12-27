@@ -21,7 +21,7 @@ import { createBuiltinRuntime } from './builtin-providers.js'
 import type { LogBuiltinHints } from './log-builtin-hints.js'
 import type { TagRelay } from './log-session-tags.js'
 import type { TagMailer } from './tag-mail.js'
-import { LogDrafts, type LogDraft, type LogDraftsApi, type LogDraftText } from './log-drafts.js'
+import type { LogDraft, LogDrafts, LogDraftOptions, LogDraftsApi } from './log-drafts.js'
 import { LOG_CLAIMS_TOPIC, LOG_DRAFTS_TOPIC, LOG_VOTES_TOPIC, LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import type { LogPeerInfo, LogPeerLinkConnection, LogPeerMesh, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
@@ -1850,7 +1850,7 @@ export class LogApplicationSession {
           // A listener's failure is its own
         }
       }
-      this.#drafts?.moved()
+      this.#drafts?.then(drafts => { drafts.moved() }, () => undefined)
       for (const w of [...this.#settleWaiters.keys()]) w()
       for (const w of [...this.#foldWaiters.keys()]) w()
       // A write of this device the change refused (or accepted after all) is rebased or reported
@@ -1978,7 +1978,7 @@ export class LogApplicationSession {
     await hints.open()
     // Writes earlier sessions left unsettled are followed again: a refusal while closed is reported now
     await Promise.all([app.#own.load(), app.#loadPending()])
-    app.#draftsOpen.takeUp().catch(() => undefined)
+    void app.#takeUpDrafts().catch(() => undefined)
     // Before any pull or link: an empty domain starts from its checkpoint
     app.#holdEmptyDomains()
     app.#watchPeerCheckpoints()
@@ -2787,64 +2787,62 @@ export class LogApplicationSession {
 
   // --- drafts ---
 
-  #drafts: LogDrafts<LogOperation> | null = null
-  get #draftsOpen(): LogDrafts<LogOperation> {
+  /** Loaded with the first draft, whoever opens it. */
+  #drafts: Promise<LogDrafts<LogOperation>> | null = null
+  get #draftsPrefix(): string { return `la/${this.logId}/draft/` }
+  get #draftsOpen(): Promise<LogDrafts<LogOperation>> {
     if (this.#drafts !== null) return this.#drafts
-    const { session } = this, label = (domain: string): string => {
-      const of = domainLabel(session.peerDomain(domain))
-      if (of === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-      return of
-    }
-    const drafts = new LogDrafts<LogOperation>({
-      id: this.id,
+    const drafts = import(/*! @chronolog-lazy */ './log-drafts.js').then(({ draftsOf }) => draftsOf(this, {
       store: this.#store,
-      prefix: `la/${this.logId}/draft/`,
-      lifetime: this.signal,
+      prefix: this.#draftsPrefix,
       now: this.#openOptions.now ?? Date.now,
-      says: ({ updates, expects = [], content = [] }, request) => {
-        if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
-        const domain = this.#domainOfWrite(updates)
-        return {
-          domain, request, atMs: session.nextAuthorTime(domain), commands: updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u), input: u.input })),
-          notes: session.guestNotes(domain), expects, content, family: this.#writeTarget === 'family' && label(domain) === 'public',
-        }
-      },
-      watched: () => {
-        const { canSend, presence } = this.#signalsEngine
-        if (!canSend) return false
-        if (!presence.active) presence.start()
-        return presence.online().length > 0
-      },
-      show: async (domain, message, ttlMs) => {
-        const group = label(domain)
-        await this.#signalsEngine.sendReserved(LOG_DRAFTS_TOPIC, message, ttlMs, group === 'public' ? {} : { group })
-      },
-      write: says => {
-        this.#ranAt(says.request, says.atMs)
-        return this.submit({ updates: says.commands, operationId: says.request, ...(says.expects.length > 0 ? { expects: says.expects } : {}), ...(says.content.length > 0 ? { content: says.content } : {}) })
-      },
-      withDrafts: (domain, drafts) => session.withDrafts(domain, drafts),
-      domainOf: topic => session.domainOf(topic),
-      groupOf: domain => { const group = label(domain); return group === 'public' ? null : group },
-      query: (topic, input) => this.query(topic, input),
-      topicState: topic => this.topic(topic),
-    })
-    session.onWritten((author, request, atMs) => { drafts.written(author, request, atMs) })
+      signals: this.#signalsEngine,
+      family: this.#writeTarget === 'family',
+      domainOfWrite: updates => this.#domainOfWrite(updates),
+      ranAt: (request, atMs) => { this.#ranAt(request, atMs) },
+    }))
+    drafts.catch(() => { if (this.#drafts === drafts) this.#drafts = null })
+    this.session.onWritten((author, request, atMs) => { drafts.then(all => { all.written(author, request, atMs) }, () => undefined) })
     return this.#drafts = drafts
+  }
+
+  /** Writes what an earlier session of this device left open. */
+  async #takeUpDrafts(): Promise<void> {
+    if ((await this.#store.keys?.(this.#draftsPrefix) ?? []).length > 0) await (await this.#draftsOpen).takeUp()
   }
 
   /**
    * A write that is still open (docs/DRAFTS.md): what somebody types, drags or draws, before it is finished. The others see at once what it will come to, and see
    * each change (`amend`). It becomes one entry when it ends: with `end()`, or by itself soon after nobody changes it any more.
    */
-  draft({ operationId, ...text }: LogDraftText & { readonly operationId?: string }): LogDraft<LogOperation> {
+  draft({ operationId = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32))), ...draftText }: LogDraftOptions): LogDraft<LogOperation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
-    if (operationId !== undefined && !OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
-    return this.#draftsOpen.open(text, operationId)
+    if (!OPERATION_ID.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
+    const draft = this.#draftsOpen.then(drafts => drafts.open({ ...draftText, operationId })), ended = draft.then(open => open.ended)
+    ended.catch(() => undefined)
+    return {
+      operationId,
+      ended,
+      amend: async next => (await draft).amend(next),
+      end: async () => (await draft).end(),
+      drop: () => { draft.then(open => { open.drop() }, () => undefined) },
+    }
   }
 
   /** Everybody's writes that are still open, and the state as it will be once they are written. */
-  get drafts(): LogDraftsApi { return this.#draftsOpen }
+  get drafts(): LogDraftsApi {
+    const all = () => this.#draftsOpen
+    return {
+      list: async () => (await all()).list(),
+      query: async (topic, input) => (await all()).query(topic, input),
+      topic: async name => (await all()).topic(name),
+      onChange: listener => {
+        let stop: (() => void) | null = null, over = false
+        all().then(drafts => { if (!over) stop = drafts.onChange(listener) }, () => undefined)
+        return () => { over = true; stop?.() }
+      },
+    }
+  }
 
   /** Programs that ran for `operationId` saw this time: `submit` makes that write (`ranAlready`). */
   #ranAt(operationId: string, authorTimeMs: number): void {
@@ -7057,7 +7055,7 @@ export class LogApplicationSession {
         const ask = readClaimAsk(payload)
         if (ask !== null) app.session.claimsAsked(by, ask)
       },
-      drafted: (by, payload, group) => { app.#draftsOpen.receive(by, payload, group) },
+      drafted: (by, payload, group) => { app.#draftsOpen.then(drafts => { drafts.receive(by, payload, group) }, () => undefined) },
       affinityTopics: () => app.session.interests.joined(),
     }, {
       ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
@@ -7070,7 +7068,7 @@ export class LogApplicationSession {
       this.session.claimPeersChanged()
       const now = new Set(entries.filter(e => e.online).map(e => e.device)), came = [...now].some(device => !there.has(device))
       there = now
-      if (came) this.#drafts?.showAgain()
+      if (came) this.#drafts?.then(drafts => { drafts.showAgain() }, () => undefined)
     })
     if (this.#paused) engine.setPaused(true)
     return engine
@@ -7547,7 +7545,7 @@ export class LogApplicationSession {
   async close(): Promise<void> {
     if (this.#closed) return
     // What is still open is a write like any other. One that can't be made so soon stays in the store for the next session
-    const drafts = this.#drafts?.endAll()
+    const drafts = this.#drafts?.then(all => all.endAll()).catch(() => undefined)
     if (drafts !== undefined) {
       await Promise.race([drafts, new Promise(resolve => setTimeout(resolve, CLOSE_WAIT_MS))])
       if (this.#closed) return
