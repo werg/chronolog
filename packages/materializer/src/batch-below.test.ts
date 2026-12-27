@@ -3,9 +3,10 @@ import { bytesToHex, decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonical
 import { beforeAll, describe, expect, it } from 'vitest'
 import { apart, placeIn } from './batch-below.js'
 import { judgeMessage, verdictMessage } from './batch-messages.js'
+import { PRICE, WAY_BYTES } from './batch-words.js'
 import { BatchInterruptedError, MissingContentNodesError, type BatchAsk, type BatchContext, type BatchFact, type BatchOutcome, type BatchProgram, type BatchStep, type BatchJudged, type BatchVerdict } from './batch-program.js'
 import {
-  aboveOf, all, calls, cbor, config, declaring, fact, get, inCuts, judged, key, load, MODULE, NOW, onto, patched, privately, PUBLIC, random, recorded, rootsOf, run, set, settle, spin, Store, topicOf, topsOf, type Says, type Setting, type World,
+  aboveOf, all, calls, cbor, config, declaring, fact, get, inCuts, judged, key, load, look, MODULE, NOW, onto, patched, privately, PUBLIC, put, random, recorded, rootsOf, run, set, settle, spin, Store, topicOf, topsOf, type Says, type Setting, type World,
 } from './batch-program.test-support.js'
 
 const WASM = new Uint8Array(readFileSync(new URL('./fixtures/batch-program/program.wasm', import.meta.url)))
@@ -19,6 +20,9 @@ beforeAll(async () => {
   above = await load(aboveOf(WASM), {}, ABOVE)
   programs = new Map([[ABOVE, above], [PLAIN, plain], [BEFORE, before]])
 })
+
+/** The top of one topic in the evidence, with its row and the salts and keys of these. */
+const TOP_BYTES = 9_300
 
 interface More { begins?: { notice?: number; config?: Uint8Array }; fuel?: number; uses?: unknown[] | null; config?: Uint8Array }
 /** An ask as whoever writes the entry makes it: the program asked says what it needs. */
@@ -46,6 +50,8 @@ class Here {
     // Whoever judges it from its evidence comes to the same
     const [bound] = ran.bounds, { witness, keys, editKeys } = ran.traces![0]!
     if (bound != null) {
+      // Its fuel paid for all that evidence can take below the tops of the topics
+      expect(witness!.length + (keys?.length ?? 0)).toBeLessThanOrEqual(bound.uses.length * TOP_BYTES + ran.outcomes[0]!.fuel * 10_000 / PRICE.evidence)
       const step = { topics: bound.uses.map(({ name }) => { const root = before.get(name)?.root; return { name, ...(root === undefined ? {} : { root }) } }), fact: one, evidence: witness!, ...(keys === undefined ? {} : { editKeys: keys, committed: editKeys! }) }
       this.last = step
       const verdict = above.judge(this.setting, step, this.store)
@@ -419,4 +425,50 @@ it('knows whose a topic is by its name', () => {
   expect(['book', 'book/x', 'books', 'deal', 'deal/1', 'deal/1/x', 'deal/', 'top'].map(name => placeIn(below, name))).toEqual(['is', 'inside', null, null, 'is', 'inside', null, null])
   expect([below, ['a/*', 'b/*'], []].map(apart)).toEqual([true, true, true])
   expect([['book', 'book/*'], ['a/*', 'a/b'], ['a', 'a'], ['*/a'], ['a*'], ['a//b'], ['*', 'a']].map(apart)).toEqual([false, false, false, false, false, false, false])
+})
+
+describe('what a fact pays for evidence', () => {
+  const costs = (payload: Uint8Array, before: readonly Uint8Array[] = []): number => {
+    const here = new Here()
+    for (const p of before) here.do(p)
+    const { code, fuel } = here.do(payload)
+    expect(code).toBe('accepted')
+    return fuel * 10_000
+  }
+
+  it('covers the longest way there is to a place, whatever stands around it', () => {
+    // docs/STATE_TREE.md §8.7 for one key of a map and one path, and 122 for the key of that place in a private state
+    expect(WAY_BYTES).toBe(1 * (41 + 256 * 34 + 66) + 97 + 122)
+    const [one, other] = [set(key('a'), key('v')), set(key('b'), key('v'))]
+    // The same for the first row and for one beside a hundred others
+    const crowd = Array.from({ length: 100 }, (_, i) => set(key(`n${i}`), key('v')))
+    expect(costs(other, crowd)).toBe(costs(one))
+    expect(costs(one)).toBeGreaterThan(PRICE.evidence * WAY_BYTES)
+  })
+
+  const LONG = 4_000, a = key('a'), short = [set(a, key('v'))], long = [set(a, new Uint8Array(LONG).fill(7))]
+  it.each([['is read', get(a)], ['is only measured', look(900, 'size', a)]])('covers a value that %s', (_, ask) => {
+    expect(costs(ask, short)).toBeGreaterThan(PRICE.evidence * WAY_BYTES)
+    expect(costs(ask, long) - costs(ask, short)).toBeGreaterThan(PRICE.evidence * (LONG - 100))
+  })
+
+  it('covers a whole table and a list of its names, whose evidence has each of them', () => {
+    // `do` compares the evidence with what was paid
+    const notes = Array.from({ length: 1_000 }, (_, i) => put(`n${i}`, 'x')), here = new Here(), topic = key('a')
+    here.world = settle(above, here.world, declaring(notes.map((p, i) => fact(1_000_000 + i, p)), ABOVE, PLAIN, BEFORE), here.store).world
+    const [, all, one] = [look(60_000, 'whole', topic), look(60_000, 'list', topic, 1_000), look(60_000, 'list', topic, 1)].map(ask => {
+      const { code, fuel } = here.do(ask)
+      expect(code).toBe('accepted')
+      return fuel * 10_000
+    })
+    // One name: the way to the table, and both ends of what was looked through. For each more 256 levels, whose other sides are open
+    expect(one!).toBeGreaterThan(3 * PRICE.evidence * WAY_BYTES)
+    expect(all! - one!).toBeGreaterThan(999 * PRICE.evidence * 2 * 256)
+  })
+
+  it('is the same for a long value that was just written and for one that the tree has', () => {
+    const facts = [set(a, new Uint8Array(100_000)), look(900, 'size', a), get(a)].map(p => entry(p)), { store, world } = fresh()
+    const fuel = (cuts: readonly number[]): readonly number[] => inCuts(above, store.copy(), world, facts, cuts).outcomes.map(o => o.fuel)
+    expect(fuel([1, 1, 1])).toEqual(fuel([3]))
+  })
 })

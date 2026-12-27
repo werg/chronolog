@@ -11,6 +11,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Runs whose libraries share C++ exceptions or `longjmp` with other modules have proofs** ([WASI_DYNAMIC_LINKING.md](docs/WASI_DYNAMIC_LINKING.md#exceptions-across-modules)), as most of numpy, SciPy and matplotlib need it.
 - A folded run has up to 256 parts, for some 200 million steps. `print(1+1)` in Python has 88 million and takes 128.
 - **What a library's constructor does is proved as the runtime does it**: its fuel counts when nobody catches what it throws, it starts no threads, and where it asks for children while others could run, or calls deeper than 504 units, there is no proof.
+- **Breaking for batch programs: a fact pays for the evidence that its step may need** ([The words](docs/BATCH_PROGRAMS.md#the-words)), at the most that others can make of it: 113 units of fuel for each new step of a path, and
+  0.0125 for each byte that stands there. So the fuel of a fact bounds what a judge elsewhere has to be shown, at 80 bytes a unit, and nobody can cheaply make a step that is too large for it. A program has to give more fuel in its `bound`.
 - `buildTry` of `@chronolog/ui` also returns `wasm/quickjs.wasm`, which the page fetches for its new log. A server that had only the other files answered 404. A file can now be bytes (`string | Buffer`).
 - **A draft that only its author can finish** ([DRAFTS.md](docs/DRAFTS.md#when-it-goes-out-and-when-it-ends)): `app.draft({ updates, untilEnd: true })`, for what means nothing before its end, like a shape that is being dragged. A page loads the code of drafts with its first draft.
 

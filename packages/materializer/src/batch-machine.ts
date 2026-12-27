@@ -28,6 +28,7 @@ const NOTHING = new Uint8Array(0)
 export class BatchMachine implements Speaker {
   host: WordHost | null = null
   said: Uint8Array = NOTHING
+  readonly shown = new Set<string>()
   /** What a word threw: the engine hands it through the program's frames as it is. */
   #thrown: { readonly error: unknown } | null = null
   readonly #memory: WebAssembly.Memory
@@ -103,6 +104,7 @@ export class BatchMachine implements Speaker {
   /** Send a message and read the answer, for at most so many instructions, those of its words and of the message itself among them. */
   call(message: Uint8Array, most: number, host: WordHost | null): { readonly answer: BatchAnswer; readonly instructions: number } {
     this.host = host
+    this.shown.clear()
     try {
       const { said, instructions } = this.say(message, most, MAX_BATCH_MESSAGE_BYTES, PRICE.byte)
       // The decoder copies what it hands out, so nothing of the answer lies in the module's memory

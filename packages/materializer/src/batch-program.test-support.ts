@@ -24,6 +24,8 @@ export const get = (name: Uint8Array): Uint8Array => of('get', name)
 /** Add to the table `notes`, or take everything out of it at once. */
 export const put = (name: string, value: string): Uint8Array => of('put', key(name), key(value))
 export const empty = of('empty')
+/** How long the row is; or of the table `notes` so many names, or all of it. It may take `says` units of fuel. */
+export const look = (says: number, what: 'size' | 'list' | 'whole', row: Uint8Array, n = 0): Uint8Array => of('look', row, what, BigInt(n), BigInt(says))
 /** Read the row that this row names. */
 export const chase = (name: Uint8Array): Uint8Array => of('chase', name)
 /** `by`: the id of a key. `row`: one it names, for a log that takes only facts with a topic. */

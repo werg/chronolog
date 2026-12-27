@@ -107,6 +107,7 @@ type Tables = Pick<WordHost, 'tables' | 'leaving'>
 
 /** The words of a call without a fact, about topics by number. */
 class Asking implements WordHost {
+  readonly shows = false
   readonly verdictPrice: number = 0
   readonly tables: ReadonlySet<string>
   readonly leaving: ReadonlySet<string> | null
@@ -145,6 +146,7 @@ interface Added { readonly used: Used; readonly path: WordPath; readonly value: 
 
 /** The words of one fact. */
 class Deciding implements WordHost {
+  readonly shows = true
   readonly #uses: ReadonlyMap<string, Used>
   readonly #list: readonly Used[]
   readonly #names: readonly string[]
