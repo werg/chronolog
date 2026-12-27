@@ -8,6 +8,6 @@
     "rust/batch-fixture/src/room.rs",
     "rust/batch-fixture/src/words.rs"
   ],
-  "sourceSha256": "d4f04f079d6140bb5e23deecaf346d9b5f965df752a1aae07f350b6a5cf281d3",
-  "wasmSha256": "7e47cfa125fe75181f765f5c8c72b47d81bf261cf375e7a13ae40a48d9bb5e5b"
+  "sourceSha256": "571e1ad7d9461ea43cf3bd64a875aed8b81f6ebc81ef57850698aa9a010aa151",
+  "wasmSha256": "eceeacf32cdbf04e4c35ae4f9d88cafe2adc66e0844975c60bbd9bede759df44"
 }

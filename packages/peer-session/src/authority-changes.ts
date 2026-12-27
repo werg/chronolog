@@ -107,6 +107,10 @@ export const CHANGES: { readonly [K in ChangeKind]: ChangeRow } = {
   group_epoch: { atOnce: 'an entry counts whatever epoch it is sealed under' },
   group_pseudonyms: { atOnce: 'it decides how authors are shown' },
   circle: { atOnce: 'it decides who can open a cell, and gives no say' },
+  law_policy: { waits: 'who may vouch for or convict a program under a law' },
+  law_commit: { atOnce: 'a checker commits to its own run and lets nothing in by itself' },
+  law_show: { atOnce: 'it records a shown program under a law; binding or beginning a topic decides when it runs' },
+  law_convict: { atOnce: 'it permanently convicts a false claim so a convicted program stops at once' },
 }
 
 /** The rows of what a statement does. */
@@ -141,6 +145,7 @@ export interface DomainRules {
   readonly approval: { readonly rule: ApprovalRule; readonly by: readonly string[] } | null
   readonly seals: readonly string[]
   readonly quorum: AuthorityRegisters['quorum']
+  readonly lawPolicy: AuthorityRegisters['lawPolicy']
   readonly guardians: AuthorityRegisters['guardians']
   /** Who confirms accounts, where that isn't as the genesis has it. */
   readonly issuers: AuthorityRegisters['issuers']
@@ -215,6 +220,7 @@ export function domainRules(regs: AuthorityRegisters, domain: string): DomainRul
     approval: regs.approval?.on.some(t => t.startsWith('topic:') && names(topics, t.slice(6), domain)) ? { rule: regs.approval, by: approvalKeys(regs, regs.approval) } : null,
     seals: [...regs.seals, ...[...regs.cuts].filter(cutHere).map(t => `cut:${t}`)].filter(s => !s.startsWith('release:')).sort(),
     quorum: regs.quorum,
+    lawPolicy: regs.lawPolicy,
     guardians: regs.guardians,
     issuers: regs.issuers,
     governors: governors.map(g => ({ ...g, caps: sayOf(regs, g.role) })),

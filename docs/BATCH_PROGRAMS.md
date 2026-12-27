@@ -136,7 +136,7 @@ again, for a node that is missing or for a fact that is run ahead.
 **Which program a topic has stands in its own state,** under the empty text, a key that no word of a program takes and no list names: `{ program, config, notice, next? }`. So one witness shows the program with the state, and nowhere is there
 a second table. No row means that nothing began there. Who wants to know what stands below a topic asks the runner of this device, which looks at the rows.
 
-- *A topic begins* by an ask with `begins: { config, notice }`, and only where nothing stands: its row is written if the fact counts. Else the fact is refused (`program:begun`). Without `begins` there has to be a row with this program (`program:other`).
+- *A topic begins* by an ask with `begins: { config, notice }`, and only where nothing stands: its row is written if the fact counts. Else the fact is refused (`program:begun`). Without `begins` there has to be a row with this program (`program:other`). A program's genesis `start` may also return `begins: [{ topic, program, config, notice, genesis }]` in its `done` answer; the runner writes each child's row and runs its `start` recursively up to 4 layers, aborting the whole start if any child refuses.
 - *Another program, another config, a shorter notice and the end* are for the one above to say, in `settle`: `changes: [{ topic, from, program?, config?, notice?, end? }]`. It names the topic in its `uses` as `write`, which gives it the row and nothing of the state.
   Each is announced first, as `next`. The runner takes none whose `from` is earlier than the fact's time and the notice in force (`program:early`). From `from` on it holds without anybody doing anything: whoever asks names the new program. What counts is the
   time of the fact that asks, never a clock. Another announcement takes the place of the one before and begins the time anew; `{ topic, stays: true }` takes it back; `{ topic, notice }` makes the notice longer at once.
@@ -179,11 +179,12 @@ await session.query('bank/account/*', { name: 'ledger/read/1', ask })        // 
 | `openCandidate` with `after` | What a change would do before anybody carries it out: a copy of the domain that goes on as if these `bind`s and `rebind`s had just been carried out, such as those of a proposal that waits. `simulate` tries commands on it and `query` reads it. `CANDIDATE_BIND_REFUSED` if the program can't take over |
 | `boundOf` | The topics a payload uses, its fuel, and `signers`: whose signatures it holds. `null`: it would be refused with `program:work_limit`. `BATCH_PROGRAM_FAULT`: the module broke the interface, and says how |
 | `boundBelow` | What a program says of an `input` if it stands below the bound one: `fuel`, `uses` and `signers` for the ask |
-| `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers |
+| `query`, `queryFinal`, `queryAtSnapshot` | The program's answer in bytes. `BATCH_INTERFACE_UNKNOWN` if it doesn't offer that interface, with those that it offers. Naming a topic held by a sub-program routes to that sub-program directly (or pass `at` explicitly) |
+| `held` | The program, config, effective minimum notice and `ended` state holding at a sub-program topic at `atMs`, walking ancestor prefixes |
 | `batchTopics` | The names of the topics that have something in them |
-| `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
+| `changes` | What differs between two snapshots or two states that `finalState` gave, topic by topic. From `null` it is everything. Naming a sub-program topic (or passing `at`) streams only that sub-program's own topics. `BATCH_CHANGES_OTHER_PROGRAM`: begin again from `null` |
 | `finalState` | Where the final state lies, the root over all topics, the cut and the binding |
-| `prove` | A witness for what a final state has at a path, or that it has nothing there. The path begins with the topic. It leads to the root over all topics |
+| `prove`, `proveBranch` | A witness for what a final state has at a path, or that it has nothing there. `proveBranch(prefix, path, at)` proves a branch root inside the domain root (`path: null`) or a row directly against that branch root |
 
 - **The program says who may write.** Neither the log's `write` nor the domain's guest limits judge an entry whose commands are all for batch programs, so nobody
   can freeze through the page what somebody has in a ledger ([AUTHORITY_MODEL.md](AUTHORITY_MODEL.md) §2.9). Anybody's entry reaches it, from a key that
@@ -292,8 +293,11 @@ A session does all of this by itself, and a program knows nothing of it: its pat
 
 ## A fact that is its own entry
 
-A payload may bear its author's own signature. Then `bound` also says whose it is, its id, its dates and which signature is to be checked. What proves the
-payload and is not in its id stands beside it as `seal`. With a wrong seal there is no `entry`, and `run` refuses the fact.
+A public batch entry may bear its author's own signature inside its `seal` part (`ownSeal`) and carry `null` for the outer `EntrySeal`, so a plain payment carries one signature instead of two. Then `bound([{ payload, seal }])` returns `entry: { id, request, by, datedMs, fromMs?, untilMs?, chain?, signatures }`. Because no outer signature covers the envelope, both `LogService` (at ingress) and every syncing peer (`EntryLog` / `BatchBinding`) enforce a strict deterministic wire binding:
+
+- `seed` equals `meta.id`, `head.at` equals `meta.datedMs` (within `[fromMs, untilMs]` if set), `head.by` equals `meta.by`, `request` equals `meta.request`, and the single `do/0` command targets the canonical first topic `bound.uses[0].name` with command `'entry'`.
+- `signers` and `content` match `bound` exactly; no `note/*`, `say/*`, `expects`, `shown`, `approved`, `with`, `family`, `entry`, `clock`, or extra commands are permitted.
+- Every signature in `meta.signatures` must verify under ML-DSA-65. Any mutated envelope or invalid seal is rejected at ingress and never enters the log.
 
 ## Signatures
 

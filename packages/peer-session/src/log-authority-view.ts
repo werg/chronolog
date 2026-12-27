@@ -11,6 +11,7 @@ import type { ReferenceResult } from '@chronolog/datalog'
 import { lazyRecord, type Ballot, type GuestStanding, type LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
+import { isLawShown, shownId } from './laws.js'
 import type { Circles } from './circles.js'
 import { can as canOn, capsOf, holdsWithin, NOT_HELD, PAGE, targetKind, topicTarget, withinUntil, type AuthorityState } from '@chronolog/authority'
 import { domainFactKey, factsNamedIn, signedInAs, trusting,
@@ -619,6 +620,14 @@ export class LogAuthorityView {
   can(principalHex: string, cap: string, resource: string, cutTimeMs: number, placeMs?: number): boolean {
     const at = this.atTime(cutTimeMs, placeMs)
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
+  }
+
+  /** Whether `program` is currently shown (and unconvicted) to keep `law` at `cutTimeMs`. */
+  lawShown(program: string, law: string, cutTimeMs: number, placeMs?: number): { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null {
+    const regs = this.atTime(cutTimeMs, placeMs).registers
+    if (!isLawShown(regs.shown, program, law)) return null
+    const rec = regs.shown.get(shownId(program, law))!
+    return { by: rec.by, from: rec.from, output: rec.output, atMs: rec.atMs }
   }
 
   /** By which rule `domain` goes by another log under this name (`AuthorityOracle.source`). */

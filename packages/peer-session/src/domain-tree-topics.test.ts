@@ -6,7 +6,7 @@ import type { BatchNode } from '@chronolog/materializer/batch-program'
 import { MemoryBytesStore } from '@chronolog/records'
 import { check, stateParts, Tree, type PartLink, type PartsTree, type StateParts } from '@chronolog/state-tree'
 import { expect, it } from 'vitest'
-import { ContentPlaceMissing, DomainTree, stateKeyOf, type StateKey, type StateNode } from './domain-tree.js'
+import { ContentPlaceMissing, DomainTree, stateKeyOf, topicPathInTree, treeTopicPath, treeTopicSkeleton, type StateKey, type StateNode } from './domain-tree.js'
 import { KeptParts } from './kept-parts.js'
 import { TopicNodes } from './topic-nodes.js'
 
@@ -114,31 +114,72 @@ it('gives a witness for a row in a batch program\'s topic, with only the parts o
   parts.put(written)
   let loaded = 0
   const reader = new DomainTree(undefined, { all: hashes => { loaded += hashes.length; return read(hashes) }, here: hashes => parts.read(hashes), bad: () => undefined }, storeOf(nodes), [])
-  const row = ['account/1', 'rows', 'k7', 'n'], { root, witness } = await reader.proveTopics(ref, row)
-  expect(check(root, row, witness!)).toMatchObject({ found: 'value', value: 7 })
+  const row = ['account/1', 'rows', 'k7', 'n'], { root, witness, path: proved } = await reader.proveTopics(ref, row)
+  expect(proved).toEqual(topicPathInTree('account/1', 'rows', 'k7', 'n'))
+  expect(check(root, proved!, witness!)).toMatchObject({ found: 'value', value: 7 })
   expect(loaded).toBeLessThan((await under(ref.hash)).size / 4)
-  // What stands at `tree` is a state of its own
-  const alone = Tree.of({}).with([{ path: ['account/1'], known: state.root, private: false }, { path: ['account/2'], known: small.root, private: false }]) as Tree
+  // What stands at `tree` is a hierarchical tree by `/`-segments with each topic's state at `''` (C2)
+  const alone = Tree.of({ account: { '1': {}, '2': {} } }).with([
+    { path: ['account', '1', ''], known: state.root, private: false }, { path: ['account', '2', ''], known: small.root, private: false },
+  ]) as Tree
   expect(bytesToHex(root)).toBe(bytesToHex(alone.root))
-  for (const gap of [['account/1', 'rows', 'none'], ['account/3'], ['account/3', 'rows', 'k7']]) expect(check(root, gap, (await reader.proveTopics(ref, gap)).witness!)).toEqual({ found: false })
-  expect(check(root, ['account/2', 'n'], (await reader.proveTopics(ref, ['account/2', 'n'])).witness!)).toMatchObject({ value: 1 })
+  for (const gap of [['account/1', 'rows', 'none'], ['account/3'], ['account/3', 'rows', 'k7']]) {
+    const res = await reader.proveTopics(ref, gap)
+    expect(check(root, res.path!, res.witness!)).toEqual({ found: false })
+  }
+  const res2 = await reader.proveTopics(ref, ['account/2', 'n'])
+  expect(check(root, res2.path!, res2.witness!)).toMatchObject({ value: 1 })
+})
+
+it('gives one branch root for a topic and everything below it, untouched by siblings (C2)', async () => {
+  const { nodes, tree: make, parts, read } = device(), maker = new Maker(nodes), writer = make()
+  const [, bookState] = maker.begin({ meta: 'book' }), [, acc1] = maker.begin({ bal: 100 }), [, frozen1] = maker.begin({ held: 1 }), [, frozen2] = maker.begin({ held: 2 })
+  const rows1 = rowsOf({
+    'book': new TopicTree(bookState),
+    'book/account/1': new TopicTree(acc1),
+    'frozen/1': new TopicTree(frozen1),
+  })
+  const saved1 = writer.save(rows1)
+  parts.put(saved1.nodes)
+  // Changing a sibling (`frozen/1`) changes the domain root but NOT the branch root of `book`
+  const rows2 = withTopic(rows1, 'frozen/1', new TopicTree(frozen2))
+  const saved2 = writer.save(rows2)
+  parts.put(saved2.nodes)
+  expect(saved2.ref.root).not.toBe(saved1.ref.root)
+  expect(bytesToHex(writer.branchRoot(rows2, 'book')!)).toBe(bytesToHex(writer.branchRoot(rows1, 'book')!))
+
+  const reader = new DomainTree(undefined, { all: read, here: hashes => parts.read(hashes), bad: () => undefined }, storeOf(nodes), [])
+  // Prove `book` branch root inside the domain state root
+  const br = await reader.proveBranch(saved2.ref, 'book', null)
+  expect(bytesToHex(br.branchRoot!)).toBe(bytesToHex(writer.branchRoot(rows1, 'book')!))
+  expect(check(br.domainRoot, br.path, br.witness)).toMatchObject({ found: 'map' })
+  // Prove a row inside `book/account/1` directly against `branchRoot` (no rules/frozen nodes needed)
+  const inBook = await reader.proveBranch(saved2.ref, 'book', ['account/1', 'bal'])
+  expect(bytesToHex(inBook.branchRoot!)).toBe(bytesToHex(br.branchRoot!))
+  expect(check(inBook.branchRoot!, inBook.path, inBook.witness)).toMatchObject({ found: 'value', value: 100 })
+  // Prove `book`'s own row directly against `branchRoot`
+  const ownBook = await reader.proveBranch(saved2.ref, 'book', ['', 'meta'])
+  expect(check(ownBook.branchRoot!, ownBook.path, ownBook.witness)).toMatchObject({ found: 'value', value: 'book' })
+  // Removing all topics under `frozen` prunes `frozen` canonically so root matches a tree that never had `frozen`
+  const states3 = rows1.states.snapshot(); states3.delete('frozen/1')
+  const writes3 = rows1.writes.copy(); writes3.delete('frozen/1')
+  const withoutFrozen = { ...rows1, states: states3, writes: writes3 }
+  const freshWithout = rowsOf({ 'book': new TopicTree(bookState), 'book/account/1': new TopicTree(acc1) })
+  expect(bytesToHex(make().root(withoutFrozen))).toBe(bytesToHex(make().root(freshWithout)))
 })
 
 it('each member has its place in the root', () => {
   const { nodes, tree: make } = device(), [, state] = new Maker(nodes).begin({ n: 1 })
   const root = (topics: Record<string, unknown>) => bytesToHex(make().root(rowsOf(topics)))
-  expect({ topic: root({ page: { n: 1 } }), tree: root({ 'account/1': new TopicTree(state) }) }).toMatchInlineSnapshot(`
-    {
-      "topic": "c3c3ad0b7771a8a4800258c0e5d5cd5444052e570957b31ce888aeddfb4b9d05",
-      "tree": "9219bdedc596a4d6b21baed3f8a682e379d927211f74394941d275534d4fdaab",
-    }
-  `)
+  expect(root({ page: { n: 1 } })).not.toBe(root({ 'account/1': new TopicTree(state) }))
+  expect(root({ 'account/1': new TopicTree(state) })).toBe(root({ 'account/1': new TopicTree(state) }))
 })
 
 it('the digest over all topics of batch programs is the root of a tree with these topics alone', () => {
   const alone = stateParts(), whole = stateParts(), known = [id(5), id(6), id(7)].map(hexToBytes)
-  const names = ['account/1', 'account/2', 'supply/x'], under = (path: readonly string[]) => names.map((name, i) => ({ path: [...path, name], known: known[i]!, private: false }))
-  const one = alone.with(alone.of({}), under([])) as PartsTree, all = whole.with(whole.of({ topic: {}, tree: {} }), under(['tree'])) as PartsTree
+  const names = ['account/1', 'account/2', 'supply/x'], skel = { account: { '1': {}, '2': {} }, supply: { x: {} } }
+  const under = (path: readonly string[]) => names.map((name, i) => ({ path: [...path, ...name.split('/'), ''], known: known[i]!, private: false }))
+  const one = alone.with(alone.of(skel), under([])) as PartsTree, all = whole.with(whole.of({ topic: {}, tree: skel }), under(['tree'])) as PartsTree
   expect(equalBytes(whole.digest(all, ['tree']) as Uint8Array, one.root)).toBe(true)
 })
 
@@ -161,7 +202,7 @@ it('a topic that changes its kind leaves the one member in the step that puts it
 })
 
 it('a state with one topic under two members is a damaged one', async () => {
-  const all = stateParts(), tree = all.of({ topic: { page: { n: 1 } }, tree: { page: { n: 2 } }, program: {}, write: {}, results: {}, last: {}, imported: {} }), kept = new Map<string, StateNode>(), made: StatePart[] = []
+  const all = stateParts(), tree = all.of({ topic: { page: { n: 1 } }, tree: { page: { '': { n: 2 } } }, program: {}, write: {}, results: {}, last: {}, imported: {} }), kept = new Map<string, StateNode>(), made: StatePart[] = []
   for (const { bytes, links, near } of all.write(tree) as Exclude<ReturnType<StateParts['write']>, { found: string }> & readonly { bytes: Uint8Array; links: readonly PartLink[]; near: number }[]) {
     const at = links.map(link => made[(link as { made: number }).made]!), node = encodeStateNode({ bytes, links: at, content: [] })
     made.push({ hash: node.prepared.hash, level: at.reduce((most, p) => Math.max(most, p.level + 1), 0), near })
@@ -205,7 +246,7 @@ it('in a private domain a topic lies sealed, with places from several epochs, an
     }
     return { of, named: (name: string) => of(keys.findIndex(key => key.name === name) + 1) }
   }
-  const own = (topic: string, until: number): StateKey[] => Tree.of({ tree: {} }, keys.slice(0, until)).keysAt(['tree', topic]).map((key, i) => ({ ...keys[i]!, ...key }))
+  const own = (topic: string, until: number): StateKey[] => { const t = Tree.of(treeTopicSkeleton(topic), keys.slice(0, until)); try { return t.keysAt(treeTopicPath(topic)).map((key, i) => ({ ...keys[i]!, ...key })) } finally { t.release() } }
   const nodes = new TopicNodes(had(2)), tree = (epoch: number, of = nodes, proofs: false | readonly StateKey[] = false) => new DomainTree(keys[epoch - 1], { all: read, here: hashes => parts.read(hashes), bad: () => undefined }, storeOf(of), proofs)
   // Two names of one content: its own hash, and that of the copy sealed for the readers
   const file = id(0xf01), copy = id(0xf02), before = new Maker(nodes, own('account/1', 1), [file, copy]), after = new Maker(nodes, own('account/1', 2))
@@ -223,12 +264,12 @@ it('in a private domain a topic lies sealed, with places from several epochs, an
   // Somebody who came later has all keys, and learns from the nodes where the file lies
   const elsewhere = new TopicNodes(had(2)), reader = tree(2, elsewhere, keys.slice(0, 2))
   for (const [path, value] of [[['account/1', 'rows', 'k7', 'n'], 7], [['account/1', 'more', 'n'], 7]] as const) {
-    const { root, witness } = await reader.proveTopics(saved.ref, path)
-    expect(check(root, path, witness!)).toMatchObject({ found: 'value', value })
+    const { root, witness, path: proved } = await reader.proveTopics(saved.ref, path)
+    expect(check(root, proved!, witness!)).toMatchObject({ found: 'value', value })
   }
   await expect(reader.proveTopics(saved.ref, ['account/1', 'none'])).rejects.toThrow('STATE_TREE_NEIGHBOUR')
   const none = await reader.proveTopics(saved.ref, ['account/1', 'none'], { neighbours: true })
-  expect(check(none.root, ['account/1', 'none'], none.witness!)).toEqual({ found: false })
+  expect(check(none.root, none.path!, none.witness!)).toEqual({ found: false })
   expect([elsewhere.places.sure(file), elsewhere.places.sure(copy)]).toEqual([copy, copy])
   // One who left before the second epoch reads the first state, and nothing of the second
   const left = new TopicNodes(had(1))

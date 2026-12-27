@@ -560,6 +560,8 @@ export interface DomainFoldContext {
   /** The domain's topic and author heads before this write (the whole fact: its parts commit together). */
   foldHeads(): DomainFoldHeads
   can(action: string, resource: string, principalHex?: string): boolean
+  /** Whether `program` is currently shown (and unconvicted) to keep `law` at this authority position. */
+  lawShown?(program: string, law: string): { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null
   /** Present when the author wrote as a guest: a key that has not joined the log. */
   readonly guest?: GuestStanding
   /**
@@ -667,6 +669,8 @@ export interface AuthorityOracle {
   /** The interpreter that `domain` lists under this name at `position`. */
   interpreter?(name: string, domain: string, position: number): string | null
   can(principalHex: string, action: string, resource: string, position: number): boolean
+  /** Whether `program` is shown (and unconvicted) to keep `law` at `position` (`AuthorityRegisters.shown`). */
+  lawShown?(program: string, law: string, position: number): { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null
   isSealed(capability: string, resource: string, position: number): boolean
   /** The rule by which `domain` goes by another log under this name, as the log's authority says it. Null: it doesn't. Undefined where nothing of the authority is known yet. */
   source?(domain: string, name: string, position: number): unknown
@@ -1173,7 +1177,7 @@ export class DomainFoldEngine {
   /** Whose signatures `entry` holds beside its author's, as this engine's batch programs say: it has to name them (`LogEntry.signers`). */
   signersOf(entry: LogEntry): readonly Uint8Array[] {
     const command = this.#batchCommand(entry)
-    return command?.input instanceof Uint8Array ? command.program.bound([command.input])[0]?.signers ?? [] : []
+    return command?.input instanceof Uint8Array ? command.program.bound([{ payload: command.input, ...(entry.ownSeal === null ? {} : { seal: entry.ownSeal }) }])[0]?.signers ?? [] : []
   }
 
   /** The topics of batch programs, in order, each with its state. Merges what was added first (`mergeAdds`). */
@@ -1539,10 +1543,10 @@ export class DomainFoldEngine {
 
   /** The work that batch programs say these entries may cost at most, in fuel: 0 for one that is refused before it runs, no end where the program finds none. */
   announced(entries: readonly LogEntry[]): number[] {
-    const commands = entries.map(entry => this.#batchCommand(entry)), asked = new Map<BatchDomainProgram, Uint8Array[]>()
-    for (const c of commands) if (c?.input instanceof Uint8Array) asked.set(c.program, [...asked.get(c.program) ?? [], c.input])
+    const commands = entries.map(entry => ({ command: this.#batchCommand(entry), seal: entry.ownSeal })), asked = new Map<BatchDomainProgram, { readonly payload: Uint8Array; readonly seal?: Uint8Array }[]>()
+    for (const { command: c, seal } of commands) if (c?.input instanceof Uint8Array) asked.set(c.program, [...asked.get(c.program) ?? [], { payload: c.input, ...(seal === null ? {} : { seal }) }])
     const answers = new Map([...asked].map(([program, inputs]) => [program, program.bound(inputs)[Symbol.iterator]()]))
-    return commands.map(c => {
+    return commands.map(({ command: c }) => {
       if (!(c?.input instanceof Uint8Array)) return 0
       const bound = answers.get(c.program)!.next().value as BatchCommandBound | null
       return bound === null ? Number.POSITIVE_INFINITY : bound.fuel
@@ -2025,7 +2029,7 @@ export class DomainFoldEngine {
   #batchOf(entry: LogEntry, known: BatchCommandBound | null | undefined): FactPlan | null {
     const command = this.#batchCommand(entry)
     if (command === null || entry.commands.length !== 1) return null
-    const batch = this.#boundOf(command, known), once = askedOnce(entry), used = batch.refused === undefined ? batch.bound.uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
+    const batch = this.#boundOf(command, known, entry.ownSeal), once = askedOnce(entry), used = batch.refused === undefined ? batch.bound.uses : [], changed = used.filter(u => u.how !== 'read').map(u => u.name)
     const shownNeeds: string[] = [], shownClaims: string[] = []
     let shownAlone = false
     for (const { of, word, rows } of entry.shown) {
@@ -2046,8 +2050,8 @@ export class DomainFoldEngine {
   }
 
   /** What a command of a batch program says of itself: it names everything it uses. */
-  #boundOf({ program, index, topic, input: given }: BatchAsked, known?: BatchCommandBound | null): BatchPlan {
-    const input = given instanceof Uint8Array ? given : new Uint8Array(), bound = known !== undefined ? known : given instanceof Uint8Array ? program.bound([input])[0] : null, uses = bound?.uses ?? []
+  #boundOf({ program, index, topic, input: given }: BatchAsked, known?: BatchCommandBound | null, seal?: Uint8Array | null): BatchPlan {
+    const input = given instanceof Uint8Array ? given : new Uint8Array(), bound = known !== undefined ? known : given instanceof Uint8Array ? program.bound([{ payload: input, ...(seal == null ? {} : { seal }) }])[0] : null, uses = bound?.uses ?? []
     const refused = bound == null ? 'program:work_limit' : !uses.some(u => u.name === topic) ? 'topic:not_named' : uses.some(u => this.programAt(u.name) !== program.hash) ? 'topic:other_program' : undefined
     return { program, index, topic, input, bound: bound ?? { fuel: 0, uses: [], signers: [] }, ...(refused !== undefined ? { refused } : {}) }
   }
@@ -2058,7 +2062,7 @@ export class DomainFoldEngine {
     if (command !== null && this.#jobs[at]!.bound === undefined) {
       const asked = this.#jobs.slice(at, FOLD_AHEAD).flatMap(job => {
         const c = job.plan !== undefined || job.bound !== undefined ? null : this.#batchCommand(job.row.entry)
-        return c?.program === command.program && c.input instanceof Uint8Array ? [{ job, input: c.input }] : []
+        return c?.program === command.program && c.input instanceof Uint8Array ? [{ job, input: { payload: c.input, ...(job.row.entry.ownSeal === null ? {} : { seal: job.row.entry.ownSeal }) } }] : []
       })
       if (asked.length > 1) for (const [i, bound] of command.program.bound(asked.map(a => a.input)).entries()) asked[i]!.job.bound = bound
     }
@@ -2083,7 +2087,7 @@ export class DomainFoldEngine {
     const needs = new Set<string>(once), claims = new Set<string>([authorKey(entry.by), HEADS, ...once])
     const beside = this.#batchCommand(entry)
     if (beside !== null) {
-      const { refused, bound: { uses } } = this.#boundOf(beside)
+      const { refused, bound: { uses } } = this.#boundOf(beside, undefined, entry.ownSeal)
       for (const { name, how } of refused === undefined ? uses : []) {
         if (how !== 'add') needs.add(name)
         if (how !== 'read') claims.add(name)
@@ -2361,7 +2365,7 @@ export class DomainFoldEngine {
         }
 
         /** The command of a batch program among them. It runs last, so that a refusal of another costs that program no work. */
-        const beside = this.#batchCommand(writing), batch = beside === null ? null : this.#boundOf(beside)
+        const beside = this.#batchCommand(writing), batch = beside === null ? null : this.#boundOf(beside, undefined, writing.ownSeal)
         /** What it made of its topics. Of a refused one that is all that stays of the entry. */
         let batchLeft: Pick<FactChange, 'states' | 'adds' | 'written'> | undefined
         const skipped = (index: number, topic: string): void => {
@@ -2493,6 +2497,8 @@ export class DomainFoldEngine {
             },
             can: (action, resource, pHex) =>
               row.authority.can(pHex ?? authorHex, action, resource, row.authorityPosition),
+            lawShown: (program, law) =>
+              row.authority.lawShown?.(program, law, row.authorityPosition) ?? null,
             ...(guest !== undefined ? { guest } : {}),
             ...(account !== undefined ? { account } : {}),
             ...(approved !== undefined ? { approved } : {}),
@@ -2709,6 +2715,7 @@ export class DomainFoldEngine {
                 topicPrograms: () => ctx.topicPrograms(),
                 readableTopics: () => ctx.readableTopics(),
                 can: (action, resource, pHex) => ctx.can(action, resource, pHex),
+                lawShown: (program, law) => ctx.lawShown?.(program, law) ?? null,
                 ...(targetGuest !== undefined ? { guest: targetGuest } : {}),
                 ...(targetAccount !== undefined ? { account: targetAccount } : {}),
                 ...(targetApproved !== undefined ? { approved: targetApproved } : {}),

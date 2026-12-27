@@ -118,8 +118,8 @@ export interface BatchDomainProgram {
   readonly hash: string
   /** Its commands count only where their author was asked about them (`LogEntry.approved`). */
   readonly approves?: boolean
-  /** Null for a command to which the program doesn't come to an end. */
-  bound(inputs: readonly Uint8Array[]): readonly (BatchCommandBound | null)[]
+  /** Null for a command to which the program doesn't come to an end. Accepts raw payload bytes or `{ payload, seal }` (C4). */
+  bound(inputs: readonly (Uint8Array | { readonly payload: Uint8Array; readonly seal?: Uint8Array })[]): readonly (BatchCommandBound | null)[]
   /**
    * Run `commands`, in log order. `topics`: the state of every topic that one of them reads or writes; those that
    * they only add to are missing. `done` is called for each in turn, and the nodes of its states are stored by then.

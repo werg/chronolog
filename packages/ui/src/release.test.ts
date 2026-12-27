@@ -5,7 +5,8 @@ import { createLog, LogApplicationSession, LogService } from '@chronolog/peer-se
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { makeApp, type AppModule } from './app.js'
 import { checkers } from './lean.js'
-import { bindReleases, release, released, type Checkers } from './release.js'
+import { appLaw, bindReleases, release, released, type Asks, type Checkers } from './release.js'
+import { lawId } from '@chronolog/peer-session/log-service'
 import { made, madeText } from './made.fixture.js'
 
 // `packages/ui/scripts/ui.ts` makes them: `spec Board`, then `release Board` and `take Board`
@@ -60,6 +61,14 @@ describe('a log that asks for a proof', () => {
     await ann.sync(); await ben.sync()
     expect(await ben.query('app', null)).toEqual(done)
     expect(new TextDecoder().decode((await ben.content.get(parseCasRef(done.program)))!)).toBe(program)
+    // App release was let in via Chronolog's unified `showLaw` and verified on every syncing device
+    const asks = ann.session.bindings().find(b => b.topics.includes('app'))!.config as Asks
+    expect(ben.session.isLawShown(parseCasRef(done.release), lawId(appLaw(asks)))).toBe(true)
+    expect(ben.session.shownLaw(parseCasRef(done.release), lawId(appLaw(asks)))?.output).toBe(parseCasRef(done.program))
+    // Submitting a raw `{ release }` command for an unshown hash is REFUSED by RELEASE_REDUCER (`ctx.lawShown`)
+    const fakeRef = `cas:sha256-${'1'.repeat(64)}`
+    const direct = await (await ann.submit({ updates: [{ topic: 'app', command: 'release', input: { release: fakeRef } }], operationId: id() })).materialized()
+    expect(direct).toMatchObject({ outcome: 'rejected', rejectionCode: expect.stringContaining('app:not_proved') })
     // Whoever may write in the app may not say what the app is
     await expect(release(ben, 'app', id(), good)).rejects.toThrow('app:not_yours_to_release')
   }, 60_000)

@@ -12,7 +12,7 @@
 import { bytesToHex, CanonicalError, compareBytes, decodeCanonicalCbor, encodeCanonicalCbor, hexToBytes, joinBytes, utf8, type CborMapKey, type CborValue, type DecodeLimits, type Step } from '@chronolog/canonical'
 import type { Given } from '@chronolog/kernel'
 import {
-  MAX_ADOPT_STEPS, MAX_BATCH_ASKS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, MAX_BELOW_CONFIG_BYTES, type BatchAbout, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBegins, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason, type BatchFunction, type BatchNext, type GivenBelow,
+  MAX_ADOPT_STEPS, MAX_BATCH_ASKS, MAX_BATCH_NAME_BYTES, MAX_BATCH_SIGNERS, MAX_BATCH_USES, MAX_BELOW_CONFIG_BYTES, type BatchAbout, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBegins, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchEntry, type BatchFact, type BatchFaultReason, type BatchFunction, type BatchNext, type BatchStartBelow, type GivenBelow,
   type BatchOutcome, type BatchPlaceToGoOn, type BatchSignature, type BatchStep, type BatchUse, type BatchVerdict,
 } from './batch-types.js'
 
@@ -202,7 +202,7 @@ export interface Admitted { readonly all?: Uint8Array; readonly each: ReadonlyMa
 export type BatchAnswer =
   | { readonly kind: 'about'; readonly about: BatchAbout }
   | { readonly kind: 'bound'; readonly bound: BatchBound }
-  | { readonly kind: 'done' }
+  | { readonly kind: 'done'; readonly begins?: readonly BatchStartBelow[] }
   | { readonly kind: 'admitted'; readonly admitted: Admitted }
   | { readonly kind: 'judged'; readonly outcome: SaidOutcome }
   | { readonly kind: 'answer'; readonly bytes: Uint8Array }
@@ -417,7 +417,17 @@ function body(r: Reader): BatchAnswer {
       approves: r.has('approves') && r.only('approves', true),
     } }
     case 'bound': return { kind, bound: boundOf(r) }
-    case 'done': return { kind }
+    case 'done': {
+      const begins = r.maps('begins', b => ({
+        topic: nameOf(b.text('topic'), b.what),
+        program: b.hex('program'),
+        config: b.bytes('config', MAX_BELOW_CONFIG_BYTES),
+        notice: b.whole('notice'),
+        genesis: b.bytes('genesis'),
+      }), { max: MAX_BATCH_USES, optional: true })
+      inOrder(begins.map(b => b.topic), `${r.what}.begins`)
+      return { kind, ...(begins.length > 0 ? { begins } : {}) }
+    }
     case 'admitted': return { kind, admitted: admittedOf(r) }
     case 'judged': return { kind, outcome: {
       ...outcomeOf(r), ...(r.has('lasts') ? { lasts: r.only('lasts', true) } : {}), ...(r.has('up') ? { up: r.bytes('up', MAX_SAID_BYTES) } : {}),

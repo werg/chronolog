@@ -316,6 +316,8 @@ export interface ReducerInvocationInput {
   readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
   /** The capabilities the log declares (`capability` facts), sorted: programs may ask for these besides the standard words. */
   readonly declaredCapabilities?: readonly string[] | undefined
+  /** Live lookup into `AuthorityRegisters.shown` (`ctx.lawShown(program, law)`). */
+  readonly lawShown?: ((program: string, law: string) => { readonly by: string; readonly from: string | null; readonly output: string | null; readonly atMs: number } | null) | undefined
   /**
    * The domain fold's last writes as data (`DomainFoldHeads` of `@chronolog/kernel`):
    * `ctx.topicLastOpId` / SQL `chronolog_topic_last_op` and `ctx.authorLastOpId` /
@@ -612,7 +614,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'lawShown', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'results', 'resultOf', 'before', 'deadline', 'domainTopic', 'domainQuery'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -2800,6 +2802,13 @@ export class QuickJsSandbox {
               }
               fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
               return held ? ctx.true : ctx.false
+            }
+            case 'lawShown': {
+              const program = vmString(args[0])
+              const law = vmString(args[1])
+              fuel.charge(hostBytesFuel(utf8(program).length + utf8(law).length + 64))
+              const rec = input.lawShown?.(program, law) ?? null
+              return rec === null ? ctx.null : vmView(rec)
             }
             case 'before': case 'deadline': {
               const timeH = args[0], t = timeH !== undefined && ctx.typeof(timeH) === 'number' ? ctx.getNumber(timeH) : NaN, date = input.tx?.authorTimestampMs

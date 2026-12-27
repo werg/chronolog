@@ -67,7 +67,7 @@ export interface BatchState {
 }
 
 /** The longest name of a topic, in bytes of UTF-8. */
-export const MAX_BATCH_NAME_BYTES = 160
+export const MAX_BATCH_NAME_BYTES = 512
 /** The most memory of a program that a batch program keeps in its state and asks (whole pages), and the longest answer of one. */
 export const ASKED_MEMORY_BYTES = 16 * 1024 * 1024
 export const MAX_ASKED_ANSWER_BYTES = 128 * 1024
@@ -171,6 +171,13 @@ export interface BatchBegins {
   readonly config: Uint8Array
   /** So long before it holds has a change to be announced (ms). */
   readonly notice: number
+}
+/** A topic below another program that begins during `start` (C1). */
+export interface BatchStartBelow extends BatchBegins {
+  /** As the one above names it. */
+  readonly topic: string
+  readonly program: string
+  readonly genesis: Uint8Array
 }
 /** The most programs that one asks for one fact, how many layers there can be with the topmost, and the longest config of one below. */
 export const MAX_BATCH_ASKS = 16, MAX_BATCH_LAYERS = 4, MAX_BELOW_CONFIG_BYTES = 64 * 1024

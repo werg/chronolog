@@ -41,8 +41,8 @@ const fold = async (e: DomainFoldEngine, ...facts: LogEntry[]) => (await e.fold(
 
 describe('topics made by their first command', () => {
   it('fit the binding that has as many parts, all but the first `*`', () => {
-    expect(['account/7f', 'totals/7f/2a', 'a/b/c/d'].map(topic => templateOf(topic, '/'))).toEqual(['account/*', 'totals/*/*', 'a/*/*/*'])
-    expect(['account', 'account/', '/x', 'account//x', 'account/*', 'account/..', 'account/a b', `account/${'x'.repeat(65)}`, `a/${'x'.repeat(64)}/${'x'.repeat(64)}/${'x'.repeat(64)}`].map(topic => templateOf(topic, '/'))).toEqual(Array(9).fill(undefined))
+    expect(['account/7f', 'totals/7f/2a', 'a/b/c/d', `a/${'x'.repeat(64)}/${'x'.repeat(64)}/${'x'.repeat(64)}`].map(topic => templateOf(topic, '/'))).toEqual(['account/*', 'totals/*/*', 'a/*/*/*', 'a/*/*/*'])
+    expect(['account', 'account/', '/x', 'account//x', 'account/*', 'account/..', 'account/a b', `account/${'x'.repeat(65)}`, `a/${Array(8).fill('x'.repeat(64)).join('/')}`].map(topic => templateOf(topic, '/'))).toEqual(Array(9).fill(undefined))
   })
 
   it('are there from the first accepted command on, at any depth, and only by a command that may make them', async () => {

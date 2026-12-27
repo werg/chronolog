@@ -61,10 +61,10 @@ ones would have two roots.
 - A path stays good under later closed roots only in a domain without `withdraw`. A path from an early root is good for that root alone, because an entry with an earlier date
   moves all items behind it.
 
-**The topics of a [batch program](BATCH_PROGRAMS.md)** stand under a member of their own, `tree`, each by the root of its own tree. The others stand under `topic`, and no topic
-under both.
+**The topics of a [batch program](BATCH_PROGRAMS.md)** stand under a member of their own, `tree`, nested hierarchically by `/`-separated topic segments, with each leaf topic's own tree stored under the empty-string key `""` (alongside any sub-topic children) and empty intermediate directories pruned canonically. The others stand under `topic`, and no topic under both.
 
-- The digest of the member `tree` is the root of a tree that has these topics and nothing else. So a path through all topics of a program needs nothing of the rest of the domain.
+- The digest of the member `tree` is the root of a tree that has these topics and nothing else, and any prefix `tree / seg_1 / ... / seg_k` (such as `book`) has a single **branch root** covering that topic and everything below it, independent of sibling topics outside the branch (`proveBranch`). Modelled in `specs/tla/BranchRoots.tla`.
+- Topic names may be up to 512 UTF-8 bytes so multi-layer sub-program paths fit cleanly.
 - Nobody but the program's module looks into such a topic. Only the module knows which content its rows name; a value that looks like the name of content is none by itself.
 - When a topic goes over from one kind of program to the other, one step takes it out of the one member and puts it into the other.
 

@@ -545,6 +545,23 @@ goes through every row with an act of each kind.
 | `group_epoch` | at once | an entry counts whatever epoch it is sealed under |
 | `group_pseudonyms` | at once | it decides how authors are shown |
 | `circle` | at once | it decides who can open a cell, and gives no say |
+| `law_policy` | waits | who may vouch for or convict a program under a law |
+| `law_commit` | at once | a checker commits to its own run and lets nothing in by itself |
+| `law_show` | at once | it records a shown program under a law; binding or beginning a topic decides when it runs |
+| `law_convict` | at once | it permanently convicts a false claim so a convicted program stops at once |
+
+#### Laws and letting-in
+
+A `Law` (`{ checker, asks: [before, after], shell: null | Id, of: "answer" | "whole" }`) is the single descriptor for what code is held to, for apps and contracts alike. Its canonical id is `lawId(law)` and each `{ program, law }` row in `AuthorityRegisters.shown` is keyed by `shownId(program, law)`.
+
+- **`law_policy`** (govern): sets enrolled proof checkers (sorted ML-DSA-65 public keys) and liar bound `L` (`L + 1 <= checkers.length`).
+- **`law_commit`** (enrolled checker): phase-1 anti-copying commitment `H("chronolog/law-commit/v1", law, program, proof, checker, marks)`.
+- **`law_show`**: records `{ program, law }` in `shown` in one of three ways:
+  - `by: "proof"`: carries `from` (proof CAS hash) and the exact `lawSpec` (`lawId(lawSpec) === law`). `lawSpec.checker` is the CAS hash of a canonical `LawChecker` (`{ format: "chronolog/law-checker/1", binding: "self" | "output" | "program", steps: [{ descriptor, args }] }`) pinning every WASI checker descriptor, its exact fixed `args` (never supplied by the submitter), and how `from` is bound to `program` (`"self"`: `program === from`; `"output"`: step 0 stdout equals `program`; `"program"`: `program` mounted read-only at `/pkg/program/module` with `/pkg/law/{before,after,id}`). Every device (and public services) deterministically runs `runLawProofCheck` keyed by `lawProofKey(program, law, proof)` and rejects with `AUTHORITY_LAW_PROOF_INVALID` on any mismatch or non-zero exit.
+  - `by: "claims"`: carries `L + 1` strictly sorted enrolled checkers' ML-DSA-65 signed reveals matching their prior `law_commit` commitments and identical run `marks`.
+  - `by: "lemma"`: derives `(program, law)` from shown `(program, from)` and shown lemma `(lemmaProgramId(from, law), law)`.
+- **`law_convict`**: `L + 1` enrolled checkers co-sign a refutation permanently convicting `{ program, law }`; conviction of a source law or lemma transitively invalidates any `by: "lemma"` record resting on it unless shown directly.
+- **Enforcement**: `bind` and `rebind` accept `laws?: Id[]` (kept across rebinds) and refuse any program not shown under all declared laws (`AUTHORITY_LAW_NOT_SHOWN`); reducers read `ctx.lawShown(program, law)` (used by `@chronolog/ui`'s `RELEASE_REDUCER`).
 
 #### How a proposal is decided
 

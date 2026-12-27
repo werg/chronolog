@@ -31,7 +31,7 @@ import { ABOUT, adoptMessage, changesMessage, factMessages, MESSAGE_LIMITS, part
 import { Lacks, readPath, ROOT_PATH, tableOf, TopicMemory, TopicNow, type TreeSource, type WordPath } from './batch-state.js'
 import { Stopped } from './batch-stopped.js'
 import {
-  ASKED_MEMORY_BYTES, MAX_BATCH_LAYERS, BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ASKED_ANSWER_BYTES, MAX_ADOPT_STEPS, MissingPartsError, PROGRAM_FAILED, WORK_LIMIT, WORK_LIMIT_STAGE,
+  ASKED_MEMORY_BYTES, MAX_BATCH_LAYERS, MAX_BATCH_NAME_BYTES, BatchFaultError, BatchInterruptedError, BatchProgramError, MAX_ASKED_ANSWER_BYTES, MAX_ADOPT_STEPS, MissingPartsError, PROGRAM_FAILED, WORK_LIMIT, WORK_LIMIT_STAGE,
   type BatchAbout, type BatchAdd, type BatchAdopted, type BatchAdoptStep, type BatchAsk, type BatchBefore, type BatchBound, type BatchBytes, type BatchChanges, type BatchContext, type BatchFact, type BatchFunction, type BatchHeld, type BatchHost, type BatchHow, type BatchKey, type BatchLimits, type BatchMerged, type BatchNode, type BatchOutcome,
   type BatchPlaceToGoOn, type BatchProgram, type BatchRefused, type BatchResult, type BatchRun, type BatchStarted, type BatchState, type BatchStep, type BatchTopic, type BatchTrace, type BatchTraceKind, type BatchVerdict, type GivenBelow,
 } from './batch-types.js'
@@ -334,12 +334,12 @@ class Open {
   /** `below`: where topics have programs of their own. */
   constructor(program: Memories, context: BatchContext, host: BatchHost, below: readonly string[]) { this.#program = program; this.#context = context; this.#host = host; this.#below = below }
 
-  add(topic: BatchTopic): TopicNow {
+  add(topic: BatchTopic, held = false): TopicNow {
     const memory = this.#program.take(topic, topic.keys === undefined ? undefined : this.#context.stateKey)
     this.#held.push({ memory, before: memory.host, nodes: memory.nodes })
     memory.uses++
     memory.host = this.#host
-    return this.#now(memory, topic.state)
+    return this.#now(memory, topic.state, held)
   }
   /** Another state of the topic that was added last, one that came with it or was made from it. */
   besides(state: BatchState | null): TopicNow {
@@ -347,8 +347,8 @@ class Open {
     if (state !== null && !memory.serves(state, memory.keys, memory.stateKey)) memory.begin(state)
     return this.#now(memory, state)
   }
-  #now(memory: TopicMemory, state: BatchState | null): TopicNow {
-    const tree = state === null ? null : memory.tree(state), now = new TopicNow(memory.name, memory, tree, this.#context.at !== undefined || placeIn(this.#below, memory.name) !== null, memory.wanted)
+  #now(memory: TopicMemory, state: BatchState | null, held = false): TopicNow {
+    const tree = state === null ? null : memory.tree(state), now = new TopicNow(memory.name, memory, tree, held || this.#context.at !== undefined || placeIn(this.#below, memory.name) !== null, memory.wanted)
     this.#nows.set(now, { memory, last: { tree, state } })
     return now
   }
@@ -862,18 +862,8 @@ class Program implements BatchProgram {
   start(context: BatchContext, genesis: Uint8Array, host: BatchHost, keysOf?: (name: string) => readonly BatchKey[]): BatchStarted | BatchRefused {
     return this.#sure(() => this.#on(context, host, open => {
       const nows: TopicNow[] = [], numbers = new Map<string, number>()
-      const { answer } = this.#ask(startMessage(this.module, context, genesis), ASKING + STARTING_FOR_BYTE * genesis.length, new Asking(this.#tables, nows, name => {
-        if (name === '' || placeIn(this.about.below, name) !== null) throw new Stopped('message', 'it begins a topic that is none of its own')
-        let at = numbers.get(name)
-        if (at === undefined) {
-          numbers.set(name, at = nows.length)
-          nows.push(open.add({ name, state: null, ...(keysOf === undefined ? {} : { keys: keysOf(name) }) }))
-        }
-        return at
-      }, true))
-      if (answer.kind === 'refused') return { refused: answer.code }
-      if (answer.kind === 'fault') throw new BatchFaultError(answer.reason)
-      if (answer.kind !== 'done') throw unexpected(answer)
+      const refused = this.#startAt(context, genesis, host, keysOf, open, nows, numbers, 1)
+      if (refused !== null) return refused
       const topics = nows.flatMap(now => {
         now.prepare(true)
         now.commit()
@@ -882,6 +872,49 @@ class Program implements BatchProgram {
       })
       return { topics, nodes: [...open.made.values()] }
     }))
+  }
+
+  /** Runs `start` for this program at `context.at` (undefined for the topmost), and recursively for any programs it begins below itself (C1). */
+  #startAt(
+    context: BatchContext, genesis: Uint8Array, host: BatchHost, keysOf: ((name: string) => readonly BatchKey[]) | undefined,
+    open: Open, nows: TopicNow[], numbers: Map<string, number>, layer: number,
+  ): BatchRefused | null {
+    const { at } = context
+    const { answer } = this.#ask(startMessage(this.module, context, genesis), ASKING + STARTING_FOR_BYTE * genesis.length, new Asking(this.#tables, nows, own => {
+      if (own === '' && at === undefined) throw new Stopped('message', 'it begins a topic that is none of its own')
+      if (own !== '' && placeIn(this.about.below, own) !== null) throw new Stopped('message', 'it begins a topic that is none of its own')
+      const full = nameAt(at, own)
+      if (utf8(full).length > MAX_BATCH_NAME_BYTES) throw new Stopped('message', 'a name of a topic that is none')
+      let idx = numbers.get(full)
+      if (idx === undefined) {
+        numbers.set(full, idx = nows.length)
+        nows.push(open.add({ name: full, state: null, ...(keysOf === undefined ? {} : { keys: keysOf(full) }) }, at !== undefined))
+      }
+      return idx
+    }, true))
+    if (answer.kind === 'refused') return { refused: answer.code }
+    if (answer.kind === 'fault') throw new BatchFaultError(answer.reason)
+    if (answer.kind !== 'done') throw unexpected(answer)
+    for (const child of answer.begins ?? []) {
+      if (placeIn(this.about.below, child.topic) !== 'is') throw new Stopped('message', `it begins ${child.topic}, where it does not say that it keeps programs`)
+      if (layer >= MAX_BATCH_LAYERS) throw new Stopped('message', 'too many programs one below another')
+      const full = nameAt(at, child.topic)
+      if (utf8(full).length > MAX_BATCH_NAME_BYTES) throw new Stopped('message', 'a name of a topic that is none')
+      if (numbers.has(full)) throw new Stopped('message', `it begins ${full} twice`)
+      if (host.program === undefined) throw new HostFaultError('batch program: no other module can be asked here')
+      const program = host.program(child.program)
+      if (program === null) return { refused: 'program:none' }
+      if (!(program instanceof Program)) throw new HostFaultError('batch program: another module of another host')
+      const childNow = open.add({ name: full, state: null, ...(keysOf === undefined ? {} : { keys: keysOf(full) }) }, true)
+      numbers.set(full, nows.length)
+      nows.push(childNow)
+      childNow.setRow(rowBytes({ program: child.program, config: child.config, notice: child.notice }))
+      childNow.prepare(true)
+      childNow.commit()
+      const failed = program.#startAt({ ...context, config: child.config, at: full }, child.genesis, host, keysOf, open, nows, numbers, layer + 1)
+      if (failed !== null) return failed
+    }
+    return null
   }
 
   query(context: BatchContext, topics: readonly BatchTopic[], name: string, ask: Uint8Array, host: BatchHost): Uint8Array {

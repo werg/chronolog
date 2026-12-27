@@ -17,7 +17,7 @@ import { familyListing, authorityGenesisOf, metadataHiddenAt } from './log-sessi
 import { domainLabel, domainsOf, domainWith, foldEngineOptionsOf, fuelOf, GENESIS_POSITION, hasOrder, settlesTopics } from './domain-records.js'
 import { AtHost, type HostWatch } from './at-host.js'
 import type { LiveKept } from './live-topic-run.js'
-import { EntryLogs, idBefore, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict, namedIn, type MadeHere, openSealing, readOpened, requestOf } from './entry-log.js'
+import { EntryLogs, idBefore, type OuterEntry, type SealedCopy, entryRow, keptEntry, sealFor, shownOpenly, signerKeys, type WholeEntry, votedOn, votesDomain, votesRecord, type EntryLogHost, type EntrySource, type IncomingEntry, type KeptEntry, type TakenEntries, type TakeOptions, type Verdict, namedIn, type MadeHere, openSealing, readOpened, requestOf } from './entry-log.js'
 import { idOfKey, type KeyOf, LogKeys, MAX_KEYS_ASKED, type WholeKey, wholeKeys } from './log-keys.js'
 import { checkPullProgress, compareAuthored } from './log-entries.js'
 import type { LogReadViewQueryResult } from './log-application.js'
@@ -110,7 +110,7 @@ import { BatchSource, bindingDerivations, contentOf, declaredContent, queryTopic
 import type { BatchCalls } from './batch-calls.js'
 import type { OwnContent } from './own-content.js'
 import { isBatch, type BatchQuery, type PlaceBelow } from './batch-config.js'
-import type { BatchChanges } from '@chronolog/materializer/batch-program'
+import type { BatchChanges, BatchHeld } from '@chronolog/materializer/batch-program'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
 import type { OwnReadingAccess } from './own-reading.js'
 import { isSeatGroup } from './authority-seats.js'
@@ -236,7 +236,10 @@ import type { FamilyEntry, FamilyImportResult, LogSessionFamilyAccess } from './
 import { type GivenRoot, LISTED_AT_ONCE, MAX_ROOTS, VoteBook } from './vote-book.js'
 import { laterSigners, type LogSigners, rootNamed, rootsList, showRoot, type ShownStep, signersOf, type WrongRoot } from './signed-root.js'
 import { type RootAnswer, checkRoot } from '@chronolog/state-tree/signers'
-import { needsSources, logOf, seatOver, type AuthorityCheck } from './authority-sources.js'
+import { needsLawProof, needsSources, logOf, seatOver, type AuthorityCheck } from './authority-sources.js'
+import { readStatement } from './authority-relations.js'
+import { isLawShown as lawShownIn, lawCommit, lawProofKey, shownId, type Law, type LawClaim, type LawPolicy, type LawProofCheckResult, type ShownRecord } from './laws.js'
+import { runLawProofCheck } from './law-proof-runner.js'
 import type { ShowRow, ShowRowsAccess, ShowRowsOptions, SignedState } from './show-rows.js'
 import type { EarlyAccess, RemovalStands } from './early-word.js'
 import type { BranchBase, PastReads } from './past-reads.js'
@@ -742,6 +745,8 @@ export interface BindTopicParams {
    * with another one the binding follows none any more.
    */
   readonly follows?: Omit<FollowedLine, 'withdrawn'> | null
+  /** Laws that the bound program must be shown to keep (`AuthorityRegisters.shown`). */
+  readonly laws?: readonly string[]
   /** Who is asked about it and signs it, where the log guards the topic (docs/APPROVALS.md). */
   readonly approved?: Approver
 }
@@ -799,6 +804,7 @@ function bindAssertion(params: BindTopicParams): Extract<AuthorityAssertion, { r
     ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
     interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
     ...(params.follows ? { follows: params.follows } : {}),
+    ...(params.laws && params.laws.length > 0 ? { laws: [...new Set(params.laws)].sort() } : {}),
   }
 }
 
@@ -2444,7 +2450,7 @@ export class LogSession {
   /** What the program of `topic` answers to the state in `engine`, as of `position`; null where none runs it. */
   async #answer(engine: DomainFoldEngine, domain: string, topic: string, input: unknown, position: number): Promise<{ readonly value: unknown; readonly program: LogProgram } | null> {
     const hash = engine.programAt(topic), batch = hash === undefined ? undefined : this.#modulePrograms?.get(hash, domain)
-    if (isBatch(batch)) return { value: await batch.ask(input, name => engine.batchTopic(name)), program: batch }
+    if (isBatch(batch)) return { value: await batch.ask(input, name => engine.batchTopic(name), topic, position), program: batch }
     return this.#answerOfModule(engine, domain, topic, input, position)
   }
 
@@ -3087,6 +3093,9 @@ export class LogSession {
       }
     }
     if (!restoring) engine.broughtTo = { bindings: bindingsAtCut, since, programs, ran: engine.topicPrograms() } satisfies BroughtTo
+    if (!restoring && pending.some(b => b.interpreterRef === BATCH_INTERPRETER_REF)) {
+      void this.#entries.takeWaiting(domain)
+    }
   }
 
   /** Whether something was bound in `domain` by `atMs` that `engine` doesn't run yet: a fold does that at the next fact only. */
@@ -3568,7 +3577,7 @@ export class LogSession {
     const domain = domainWith(topic, d => snapshot.domains.get(d)?.states.has(topic) === true) ?? this.domainOf(topic), captured = snapshot.domains.get(domain)
     if (!captured) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const program = captured.programOf(topic)
-    if (isBatch(program)) return (await this.#batchCalls()).ask(program, input as BatchQuery, captured.states)
+    if (isBatch(program)) return (await this.#batchCalls()).ask(program, input as BatchQuery, captured.states, topic, this.#now())
     if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
     const read = new Set([topic])
     // Retry a cold read against the pinned cut. Even read-ahead must use
@@ -3623,7 +3632,7 @@ export class LogSession {
    */
   async changes(topic: string, name: string, from: LogSessionSnapshot | StateRef | null, to: LogSessionSnapshot | StateRef, take: (topic: string, part: BatchChanges) => void, at?: PlaceBelow): Promise<void> {
     this.#assertOpen()
-    return (await this.#batchCalls()).changes(this.domainOf(topic), topic, name, from, to, take, at)
+    return (await this.#batchCalls()).changes(this.domainOf(topic), topic, name, from, to, take, at, this.#now())
   }
 
   /**
@@ -3641,10 +3650,171 @@ export class LogSession {
    * the root over all topics of batch programs, and `check` of `@chronolog/state-tree` reads it. `at` is the final state now, or one that `finalState` gave:
    * it throws when the parts of that one are gone. `neighbours`: in a private domain, a witness that nothing is there shows the places of others.
    */
-  async prove(name: string, path: Path, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly cut?: FinalCut; readonly witness: Uint8Array }> {
+  async prove(name: string, path: Path, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly root: Uint8Array; readonly cut?: FinalCut; readonly witness: Uint8Array; readonly path?: Path }> {
     const domain = this.domainOf(name)
     this.#assertOpen()
     return (await this.#batchCalls()).prove(domain, path, at, options)
+  }
+
+  /** Branch hash and Merkle proof for `prefix` and everything below it (C2). */
+  async proveBranch(prefix: string, path: Path | null, at: 'final' | StateRef, options?: { readonly neighbours?: boolean }): Promise<{ readonly domainRoot: Uint8Array; readonly branchRoot: Uint8Array | null; readonly cut?: FinalCut; readonly path: Path; readonly witness: Uint8Array }> {
+    const domain = this.domainOf(prefix || ROOT_TOPIC)
+    this.#assertOpen()
+    return (await this.#batchCalls()).proveBranch(domain, prefix, path, at, options)
+  }
+
+  /** What program, config and notice hold at `topic` below a batch program at `atMs`, walking ancestors (C7). */
+  async held(topic: string, atMs = this.#now(), at: 'live' | 'final' = 'live'): Promise<BatchHeld | null> {
+    this.#assertOpen()
+    return (await this.#batchCalls()).held(this.domainOf(topic), topic, atMs, at)
+  }
+
+  /** Enrolled proof checkers and liar bound `L` (`law_policy`), or null if none. */
+  lawPolicy(): LawPolicy | null {
+    this.#assertOpen()
+    return this.#authorityView?.latest().registers.lawPolicy ?? null
+  }
+
+  /** The `ShownRecord` for `(program, law)`, or null if never shown. */
+  shownLaw(program: string, law: string): ShownRecord | null {
+    this.#assertOpen()
+    return this.#authorityView?.latest().registers.shown.get(shownId(program, law)) ?? null
+  }
+
+  /** Whether `program` is currently shown to keep `law`, accounting for convictions and transitive lemmas. */
+  isLawShown(program: string, law: string): boolean {
+    this.#assertOpen()
+    const shown = this.#authorityView?.latest().registers.shown
+    return shown !== undefined && lawShownIn(shown, program, law)
+  }
+
+  /** Set or clear enrolled law checkers and liar bound `L` (`law_policy`). */
+  async setLawPolicy(policy: LawPolicy | null, options?: SubmitAuthorityOptions): Promise<AuthorityFactResult | BatchBindRefused> {
+    return this.submitAuthority([{ relation: 'law_policy', policy }], options)
+  }
+
+  /** Phase-1 anti-copying commitment by an enrolled checker for `(program, law)` (`law_commit`). */
+  async commitLawCheck(
+    params: { readonly program: string; readonly law: string; readonly proof: string; readonly marks: string },
+    options?: SubmitAuthorityOptions,
+  ): Promise<AuthorityFactResult | BatchBindRefused> {
+    const commitment = lawCommit(params.law, params.program, params.proof, this.identity.id, params.marks)
+    return this.submitAuthority([{ relation: 'law_commit', program: params.program, law: params.law, commitment }], options)
+  }
+
+  /**
+   * Unified letting-in call for apps, contracts, and lemmas (`law_show`, Spec 28 §4.2 part 1).
+   * - `by: 'proof'`: deterministically loads `LawChecker` from `lawSpec.checker` in CAS and executes
+   *   every law-pinned WASI step against `(program, law, from)` on this device first (and on every
+   *   syncing device during authority fold); checker arguments come strictly from the law, never
+   *   from the submitter.
+   * - `by: 'claims'`: submits `L + 1` enrolled checkers' committed + ML-DSA-65 signed reveals.
+   * - `by: 'lemma'`: derives `(program, law)` from shown `(program, from)` and shown lemma `(from -> law)`.
+   */
+  async showLaw(
+    params:
+      | {
+          readonly program: string
+          readonly law: string
+          readonly lawSpec: Law
+          readonly by: 'proof'
+          readonly from: string
+          readonly output?: string
+          readonly partition?: 'public' | 'private'
+        }
+      | {
+          readonly program: string
+          readonly law: string
+          readonly by: 'claims'
+          readonly from: string
+          readonly marks: string
+          readonly output?: string
+          readonly claims: readonly LawClaim[]
+        }
+      | {
+          readonly program: string
+          readonly law: string
+          readonly by: 'lemma'
+          readonly from: string
+        },
+    options?: SubmitAuthorityOptions,
+  ): Promise<ShownRecord> {
+    this.#assertOpen()
+    let output = params.by === 'lemma' ? undefined : params.output
+    if (params.by === 'proof') {
+      const cas = this.#modulePrograms?.options.cas
+      if (cas === undefined) throw Object.assign(new Error('AUTHORITY_LAW_PROOF_INVALID: CAS not available on session'), { code: 'AUTHORITY_LAW_PROOF_INVALID' })
+      if (params.from === undefined || params.lawSpec === undefined) {
+        throw Object.assign(new Error('AUTHORITY_MALFORMED: by: "proof" requires from and lawSpec'), { code: 'AUTHORITY_MALFORMED' })
+      }
+      const verdict = await runLawProofCheck(
+        {
+          program: params.program,
+          law: params.law,
+          lawSpec: params.lawSpec,
+          proof: params.from,
+          output: output ?? null,
+        },
+        {
+          cas,
+          ...(params.partition === undefined ? {} : { partition: params.partition }),
+          fetchMissing: (hashes, isPublic) => this.fetchContent(hashes, undefined, { isPublic }).then(() => undefined),
+        },
+      )
+      if (!verdict.ok) {
+        throw Object.assign(new Error(`AUTHORITY_LAW_PROOF_INVALID: ${verdict.reason}`), { code: 'AUTHORITY_LAW_PROOF_INVALID', detail: verdict.reason })
+      }
+      if (verdict.output !== null) output = verdict.output
+      this.#lawProofCache.set(lawProofKey(params.program, params.law, params.from), verdict)
+      await this.#ensureLawProofCheck()
+      if (params.partition !== 'private' && this.host !== null) {
+        const toPublish = [params.from, params.lawSpec.checker, ...(params.program === params.from ? [] : [params.program])]
+        await this.publishContent(toPublish).catch(() => undefined)
+      }
+    }
+    const assertion: AuthorityAssertion = params.by === 'claims'
+      ? {
+          relation: 'law_show',
+          program: params.program,
+          law: params.law,
+          by: 'claims',
+          from: params.from,
+          marks: params.marks,
+          claims: [...params.claims].sort((a, b) => (a.checker < b.checker ? -1 : a.checker > b.checker ? 1 : 0)),
+          ...(output === undefined ? {} : { output }),
+        }
+      : params.by === 'lemma'
+        ? { relation: 'law_show', program: params.program, law: params.law, by: 'lemma', from: params.from }
+        : {
+            relation: 'law_show',
+            program: params.program,
+            law: params.law,
+            by: 'proof',
+            from: params.from,
+            lawSpec: params.lawSpec,
+            ...(output === undefined ? {} : { output }),
+          }
+    const res = await this.submitAuthority([assertion], options)
+    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? res.reason : ''}`), { code: res.code })
+    return this.shownLaw(params.program, params.law)!
+  }
+
+  /** Permanently convict a false `shown` record by `L + 1` enrolled checkers (`law_convict`). */
+  async convictLaw(
+    params: {
+      readonly program: string
+      readonly law: string
+      readonly proof: string
+      readonly reason: string
+      readonly refuters: readonly PrincipalId[]
+      readonly signatures: readonly string[]
+    },
+    options?: SubmitAuthorityOptions,
+  ): Promise<ShownRecord> {
+    this.#assertOpen()
+    const res = await this.submitAuthority([{ relation: 'law_convict', ...params }], options)
+    if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? res.reason : ''}`), { code: res.code })
+    return this.shownLaw(params.program, params.law)!
   }
 
   /** What answers these calls, loaded with the first one. */
@@ -5216,6 +5386,7 @@ export class LogSession {
       relation: 'rebind', topics, ...program, ...initialState,
       from: { programHash: bound.programHash, revision: bound.revision },
       ...(follows === undefined ? {} : { follows }),
+      ...(params.laws && params.laws.length > 0 ? { laws: [...new Set(params.laws)].sort() } : {}),
     } satisfies AuthorityAssertion
     return { assertion, hashes: bindContent(assertion), programHash }
   }
@@ -6727,6 +6898,10 @@ export class LogSession {
         if (this.#authorityView === null) return true
         return this.#authorityView.can(principalHex, action, resource, position, placeMs)
       },
+      lawShown: (program, law, position) => {
+        if (this.#authorityView === null) return null
+        return this.#authorityView.lawShown(program, law, position, placeMs)
+      },
       isSealed: (capability, resource, position) =>
         this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position, placeMs),
       ...(this.#authorityView !== null ? {
@@ -6888,7 +7063,7 @@ export class LogSession {
   async #queryEngine(engine: DomainFoldEngine, topic: string, input: unknown, programs = this.#modulePrograms): Promise<unknown> {
     const hash = engine.programAt(topic)
     const program = hash === undefined ? undefined : programs?.get(hash, engine.domain)
-    if (isBatch(program)) return program.ask(input, name => engine.batchTopic(name))
+    if (isBatch(program)) return program.ask(input, name => engine.batchTopic(name), topic, this.#now())
     if (program === undefined || engine.getBinding(topic) === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
     const read = this.#programReadContext(engine, topic)
     return this.#faultingIn(read.source, () => program.query(engine.getTopicState(topic), input, read), read.read)
@@ -8273,13 +8448,46 @@ export class LogSession {
   /** Before these are folded, onto such registers: the code that judges them is here, and their hooks are compiled, which a fold can't wait for. */
   /** Lazily loaded Plonky3 BLAKE3 STARK verifier (`zk-seat.wasm`), null until an entry carries a `proof: ['zk', ...]` part. */
   #zkRuntime: ZkSeatRuntime | null = null
+  /** Deterministic verification cache for `law_show` (`by: 'proof'`), keyed by `lawProofKey(...)`. */
+  readonly #lawProofCache = new Map<string, Exclude<LawProofCheckResult, 'pending'>>()
+
+  async #ensureLawProofCheck(): Promise<void> {
+    if (this.#shownCheck === null) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
+    if (this.#shownCheck.lawProof === undefined) {
+      this.#shownCheck = {
+        ...this.#shownCheck,
+        lawProof: input => this.#lawProofCache.get(lawProofKey(input.program, input.law, input.proof)) ?? 'pending',
+      }
+    }
+  }
 
   async #readyFor(entries: readonly Pick<LogEntry, 'shown' | 'says'>[], registers?: FoldsOnto): Promise<void> {
     if (this.#laneRuntime === null && (this.#ordersCode !== null || entries.some(setsOrder) || (registers !== undefined && holdsOrder(registers)))) await this.#readyOrders()
     await prepareAuthorityHooks({ entries, ...(registers === undefined ? {} : { registers }) })
     const decides = this.#shownCheck?.decides === undefined && ((registers !== undefined && needsMore(registers)) || entries.some(setsMore))
-    if (this.#shownCheck === null && (decides || entries.some(needsSources))) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
+    const provingLaw = entries.some(needsLawProof)
+    if (this.#shownCheck === null && (decides || provingLaw || entries.some(needsSources))) this.#shownCheck = (await import('./shown-check.js')).shownCheck(this.keyOf)
     if (decides) this.#shownCheck = { ...this.#shownCheck!, decides: await import('./authority-decides.js') }
+    if (provingLaw) {
+      await this.#ensureLawProofCheck()
+      const cas = this.#modulePrograms?.options.cas
+      if (cas !== undefined) {
+        for (const e of entries) {
+          for (const s of e.says) {
+            if (s.relation !== 'law_show') continue
+            const a = readStatement(s.relation, s.value)
+            if (a === null || a.relation !== 'law_show' || a.by !== 'proof' || a.from === undefined || a.lawSpec === undefined) continue
+            const cacheKey = lawProofKey(a.program, a.law, a.from)
+            if (this.#lawProofCache.has(cacheKey)) continue
+            const verdict = await runLawProofCheck(
+              { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, output: a.output ?? null },
+              { cas, fetchMissing: (hashes, isPublic) => this.fetchContent(hashes, undefined, { isPublic }).then(() => undefined) },
+            )
+            this.#lawProofCache.set(cacheKey, verdict)
+          }
+        }
+      }
+    }
     if (this.#zkRuntime === null && entries.some(e => e.shown.some(s => isZkShownProof(s.proof)))) {
       this.#zkRuntime = await (await import('@chronolog/zk-seat')).loadZkSeat()
     }
@@ -13586,6 +13794,7 @@ export class LogSession {
         await this.#prewarm(checks, 'ingest')
       },
       judge: (domain, entry, epoch, source) => this.#judge(domain, entry, epoch, source),
+      ownChecks: (domain, outer, entry, keyOf) => this.#ownChecks(domain, outer, entry, keyOf),
       ready: entries => this.#readyFor(entries),
       tried: async (domain, entries, from) => (await this.#trials()).tried(domain, entries, from),
       settled: (domain, copy, atMs) => this.#namedBy(domain, copy) !== null || this.#pastCut(domain, atMs),
@@ -14631,7 +14840,32 @@ export class LogSession {
       modulePrograms: this.#modulePrograms,
       get hostHolds() { return session.#at.holds },
       publishContent: (...args) => this.publishContent(...args),
+      ownMeta: (domain, topic, input, ownSeal) => this.#ownMeta(domain, topic, input, ownSeal),
+      ownChecks: (domain, outer, entry, keyOf) => this.#ownChecks(domain, outer, entry, keyOf),
     }
+  }
+
+  #ownMeta(domain: string, topic: string, input: Uint8Array, ownSeal: Uint8Array) {
+    if (this.#modulePrograms === null) return null
+    const hash = this.#engines.get(domain)?.ahead.programAt(topic)
+    if (hash === undefined) return null
+    const prog = this.#modulePrograms.get(hash, domain)
+    return isBatch(prog) ? prog.ownMeta(input, ownSeal) : null
+  }
+
+  #ownChecks(domain: string, outer: OuterEntry, entry: LogEntry, keyOf: (id: string | Uint8Array) => Uint8Array | null) {
+    const topic = entry.commands[0]?.topic
+    if (topic === undefined || this.#modulePrograms === null) return null
+    const engine = this.#engines.get(domain)?.ahead
+    const hash = engine?.programAt(topic)
+    if (hash === undefined) {
+      // Wait only if the authority has a batch binding for this topic that hasn't loaded into the engine yet
+      const b = this.#authorityView?.bindings(Number.MAX_SAFE_INTEGER)
+      const hasBatch = b !== undefined && [...b.values()].some(r => r.domain === domain && r.interpreterRef === BATCH_INTERPRETER_REF && (r.topics.includes(topic) || r.topics.includes(templateOf(topic, domain) ?? '')))
+      return hasBatch ? { missing: entry.head.by } : null
+    }
+    const prog = this.#modulePrograms.get(hash, domain)
+    return isBatch(prog) ? prog.ownChecks(outer, entry, keyOf) : null
   }
 
   #reconcileAccessView?: LogSessionReconcileAccess

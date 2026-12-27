@@ -7,7 +7,10 @@ import { settlingTimes } from './periods.js'
 import { openEnds } from './authority-ends.js'
 import { AskBudget, askedPause, CLOCK_NOISE_MS, closesThrough, DEADLINES_EACH, deadlineDates, keepDeadlines, type OpenDate, type Rush, rushed, type ToldDeadlines, voteDueAt } from './vote-due.js'
 import { keysBeside, type KeyOf, MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
-import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName, concatBytes, nameInKey, ROOT_TOPIC } from '@chronolog/canonical'
+import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, templateOf, throwHostFault, utf8, isPrincipalId, principalOf, type PrincipalId, sameStep, NO_STEP, type StepName, concatBytes, nameInKey, ROOT_TOPIC } from '@chronolog/canonical'
+import { verifyMLDSA65Sync } from '@chronolog/crypto'
+import type { BatchBound, BatchLimits, BatchProgram } from '@chronolog/materializer/batch-program'
+import { ownSealedChecks, parseBatchBindConfig } from './own-seal.js'
 import { LOG_PRESENCE_TOPIC, LOG_VOTES_TOPIC } from './log-signals.js'
 import type { ReferenceResult } from '@chronolog/datalog'
 import { APPLY_OUTBOX, MAX_OUTBOX_DELIVER_BATCH, decodeAnyEntry, decodeEntry, encodeEntry, flowRulePermitsRead, markName, markPath, MAX_ENTRY_CONTENT, onceMark, parseOutboxReceiverKey, readEntry, signDrafts, signsOf, voteParts, writingOf, type EntryHead, type EntryPart, type FactLabel, type LogEntry, spendGuest, encodeKernelCbor, readVoteRoot, readVote, type ShownRows } from '@chronolog/kernel'
@@ -46,7 +49,10 @@ import { hkdfSha256 } from '@chronolog/crypto'
 import { LISTED_AT_ONCE, voteOf, type Vote } from './vote-book.js'
 import { shownCheck } from './shown-check.js'
 import * as Decides from './authority-decides.js'
-import { needsSources, logOf, type AuthorityCheck } from './authority-sources.js'
+import { needsLawProof, needsSources, logOf, type AuthorityCheck } from './authority-sources.js'
+import { readStatement } from './authority-relations.js'
+import { lawProofKey, readLawChecker, type LawProofCheckResult } from './laws.js'
+import { runLawProofCheck } from './law-proof-runner.js'
 import { AuthorityRoots } from './authority-roots.js'
 import { earlyBetween, newsBetween, type EarlyAuthority, type SignedAuthority } from './seats-between-logs.js'
 import type { ShowRowsAccess } from './show-rows.js'
@@ -602,6 +608,10 @@ export class LogService {
   readonly #voteStore: BytesStore
   /** By log, its next voting pass (`#wakeVote`). */
   readonly #voteDue = new DueWork()
+  /** Compiled batch programs cached for C4 self-sealed ingress verification, keyed by `${moduleHash}:${limits}`. */
+  readonly #ownSealPrograms = new Map<string, Promise<BatchProgram | null>>()
+  /** Verified `law_show` (`by: 'proof'`) results cached on the service, keyed by `lawProofKey(...)`. */
+  readonly #lawProofCache = new Map<string, Exclude<LawProofCheckResult, 'pending'>>()
 
   constructor(options?: LogServiceOptions) {
     assertKnownOptions(options, LOG_SERVICE_OPTIONS, 'LogService')
@@ -1880,11 +1890,51 @@ export class LogService {
 
   /** What checks what these entries of the authority show of other logs: with `keys` and those that came with earlier ones (`#storeEntry`). */
   async #checkOfShown(logId: string, entries: readonly LogEntry[], keys: readonly WholeKey[] = [], registers?: AuthorityRegisters): Promise<AuthorityCheck | undefined> {
-    const showing = entries.filter(needsSources)
-    if (showing.length === 0 && (registers === undefined || !needsMore(registers)) && !entries.some(setsMore)) return undefined
-    const known = await this.#keysOf(logId, [...new Set(showing.flatMap(e => signersIn(e).map(id => bytesToHex(id) as PrincipalId)))])
+    const showing = entries.filter(needsSources), proving = entries.some(needsLawProof)
+    if (showing.length === 0 && !proving && (registers === undefined || !needsMore(registers)) && !entries.some(setsMore)) return undefined
+    const known = showing.length === 0 ? new Map<PrincipalId, { readonly key: Uint8Array }>() : await this.#keysOf(logId, [...new Set(showing.flatMap(e => signersIn(e).map(id => bytesToHex(id) as PrincipalId)))])
     const beside = keysBeside(keys)
-    return { ...shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null), decides: Decides }
+    const hasPrivate = (this.#logs.get(logId)?.authority.groups.size ?? 0) > 0
+    if (proving) {
+      for (const e of entries) {
+        for (const s of e.says) {
+          if (s.relation !== 'law_show') continue
+          const a = readStatement(s.relation, s.value)
+          if (a === null || a.relation !== 'law_show' || a.by !== 'proof' || a.from === undefined || a.lawSpec === undefined) continue
+          const cacheKey = lawProofKey(a.program, a.law, a.from)
+          if (this.#lawProofCache.has(cacheKey)) continue
+          const hasPublicProof = await this.#cas.getRaw(a.from, 'public') !== null
+          if (hasPublicProof) {
+            const verdict = await runLawProofCheck(
+              { program: a.program, law: a.law, lawSpec: a.lawSpec, proof: a.from, output: a.output ?? null },
+              { cas: this.#cas, partition: 'public' },
+            )
+            this.#lawProofCache.set(cacheKey, verdict)
+          } else if (!hasPrivate) {
+            // Public log with missing proof blob: fail closed at ingress
+            this.#lawProofCache.set(cacheKey, { ok: false, reason: `proof blob missing on service: ${a.from}` })
+          } else {
+            // Private log: still reject obvious law-binding mismatches at ingress when the public LawChecker is present
+            const checker = await readLawChecker(this.#cas, a.lawSpec.checker)
+            if (checker !== null && checker.binding === 'self' && a.program !== a.from) {
+              this.#lawProofCache.set(cacheKey, { ok: false, reason: 'proof does not match program (self binding requires program === from)' })
+            }
+          }
+        }
+      }
+    }
+    return {
+      ...shownCheck(id => beside(id) ?? known.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null),
+      decides: Decides,
+      ...(proving ? {
+        lawProof: input => {
+          const cached = this.#lawProofCache.get(lawProofKey(input.program, input.law, input.proof))
+          if (cached !== undefined) return cached
+          // Private log whose sealed proof blob the service cannot decrypt: group members verify in LogSession.#readyFor
+          return hasPrivate ? { ok: true, output: input.output } : { ok: false, reason: `proof blob missing on service: ${input.proof}` }
+        },
+      } : {}),
+    }
   }
 
   /** The fold of a log's authority facts in the order they count, with `more` that aren't stored yet. `rules`: what folds it where somebody orders them. */
@@ -2086,7 +2136,7 @@ export class LogService {
   }
 
   async #submitAuthorityEntry(logId: string, given: SubmittedEntry, now = false): Promise<SubmitEntryResult> {
-    const log = await this.#getLog(logId), signers = await this.#signersOf(logId, given)
+    const log = await this.#getLog(logId), signers = await this.#signersOf(log, given)
     if (signers?.needsKey() === true) return KEY_NEEDED
     const read = this.#readGiven(logId, domainRecordOf(log.authority.began, AUTHORITY_DOMAIN)!, given, signers)
     const result = 'ok' in read ? read : await this.#judgeAuthorityEntry(log, read, signers!.holds, given.lockboxes ?? [], now)
@@ -2487,15 +2537,109 @@ export class LogService {
     })
   }
 
+  /** Load & cache a batch program from this service's CAS for C4 self-sealed entry verification. */
+  #loadOwnSealProgram(moduleHash: string, limits: BatchLimits): Promise<BatchProgram | null> {
+    const key = `${moduleHash}:${limits.maxGuard}:${limits.memoryBytes}:${limits.judgeFuel}`
+    let pending = this.#ownSealPrograms.get(key)
+    if (pending === undefined) {
+      pending = (async () => {
+        const [{ loadBatchProgram, BatchProgramError }, bytes] = await Promise.all([
+          import('@chronolog/materializer/batch-program'),
+          readBlobDag(this.#cas, moduleHash, 'public', { canonical: true, maxBytes: 64 * 1024 * 1024 }).catch(() => null),
+        ])
+        if (bytes === null) return null
+        return await loadBatchProgram(moduleHash, bytes, limits).catch((err: unknown) => {
+          if (err instanceof BatchProgramError) return null
+          throw err
+        })
+      })()
+      this.#ownSealPrograms.set(key, pending)
+      pending.then(p => { if (p === null) this.#ownSealPrograms.delete(key) }, () => { this.#ownSealPrograms.delete(key) })
+    }
+    return pending
+  }
+
+  /**
+   * Cryptographically verify a C4 self-sealed entry (`seal === null && ownSeal !== null`) at ingress.
+   * Rejects malformed wire envelopes, mutated dates/seeds/parts, unknown bindings, or bad signatures.
+   */
+  async #verifyOwnSealed(
+    log: HostLogState,
+    outer: OuterEntry,
+    keyOf: KeyOf,
+  ): Promise<{ readonly status: 'verified' | 'invalid' | 'missing_key'; readonly keyOf: KeyOf }> {
+    if ('sealing' in outer.entry || outer.entry.seal !== null || outer.entry.head.at === null) {
+      return { status: 'invalid', keyOf }
+    }
+    const domain = outer.entry.head.domain
+    if (votedOn(domain) !== null) return { status: 'invalid', keyOf }
+    const parsed = readEntry(outer.entry, outer)
+    if (parsed.ownSeal === null || parsed.commands.length !== 1) return { status: 'invalid', keyOf }
+    const topic = parsed.commands[0]!.topic, input = parsed.commands[0]!.input
+    if (!(input instanceof Uint8Array)) return { status: 'invalid', keyOf }
+
+    // Look up the active batch binding covering `topic` in `domain`
+    const tmpl = templateOf(topic, domain)
+    let binding = log.authority.bindings.get(topic) ?? (tmpl === undefined ? undefined : log.authority.bindings.get(tmpl))
+    if (binding === undefined || binding.domain !== domain || binding.interpreter !== 'batch') {
+      binding = [...log.authority.bindings.values()].find(b =>
+        b.domain === domain && b.interpreter === 'batch' && (b.topics.includes(topic) || (tmpl !== undefined && b.topics.includes(tmpl))),
+      )
+    }
+    if (binding === undefined) return { status: 'invalid', keyOf }
+    const cfg = parseBatchBindConfig(binding)
+    if (cfg === null) return { status: 'invalid', keyOf }
+    const program = await this.#loadOwnSealProgram(cfg.moduleHash, cfg.limits)
+    if (program === null) return { status: 'invalid', keyOf }
+
+    let own: BatchBound | null
+    try {
+      const place = { log: hexToBytes(log.genesis.logId), domain, creator: hexToBytes(log.genesis.creator) }
+      own = program.bound({ config: cfg.program, place }, [{ payload: input, seal: parsed.ownSeal }])[0] ?? null
+    } catch {
+      return { status: 'invalid', keyOf }
+    }
+    const named: BatchBound | null = own === null || cfg.below === ''
+      ? own
+      : { ...own, uses: own.uses.map(u => ({ ...u, name: cfg.below + u.name })) }
+
+    // Resolve any extra signer keys referenced in `meta.signatures` that weren't in outer `entrySigners`
+    let resolvedKeyOf = keyOf
+    const extraNeeded = own?.entry === undefined ? [] : [...new Set(own.entry.signatures.map(s => bytesToHex(s.by) as PrincipalId))].filter(id => keyOf(id) === null)
+    if (extraNeeded.length > 0) {
+      const extraKnown = await this.#keysOf(log.genesis.logId, extraNeeded)
+      resolvedKeyOf = id => keyOf(id) ?? extraKnown.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null
+    }
+
+    const checks = ownSealedChecks(outer, parsed, { own, named }, resolvedKeyOf)
+    if (checks === null) return { status: 'invalid', keyOf: resolvedKeyOf }
+    if ('missing' in checks) return { status: 'missing_key', keyOf: resolvedKeyOf }
+    if (checks.length === 0) return { status: 'invalid', keyOf: resolvedKeyOf }
+    const ok = checks.every(c => verifyMLDSA65Sync(c.publicKey, c.message, c.signature))
+    return { status: ok ? 'verified' : 'invalid', keyOf: resolvedKeyOf }
+  }
+
   /** The signers of what somebody gave. Null where it is no entry at all. */
-  async #signersOf(logId: string, { entry, keys }: GivenEntry, batch: ReadonlyMap<string, PendingEntry> = new Map()): Promise<GivenSigners | null> {
+  async #signersOf(log: HostLogState, { entry, keys }: GivenEntry, batch: ReadonlyMap<string, PendingEntry> = new Map()): Promise<GivenSigners | null> {
+    const logId = log.genesis.logId
     let outer: OuterEntry, ids: PrincipalId[]
     try { outer = outerEntry(entry); ids = entrySigners([entry]).map(id => bytesToHex(id) as PrincipalId) } catch (err) { throwHostFault(err); return null }
     const beside = keysBeside(keys), left = ids.filter(id => beside(id) === null), known = left.length === 0 ? null : await this.#keysOf(logId, left)
-    const keyOf: KeyOf = id => beside(id) ?? known?.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null
-    let held: boolean | undefined = outer.entry.seal !== null ? undefined : [...batch.values()].some(({ said }) => said !== null && votesBehind(said).some(name => votesNames(outer).includes(name))) || await this.#followed(logId, outer)
+    let keyOf: KeyOf = id => beside(id) ?? known?.get((typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId)?.key ?? null
+    let ownMissingKey = false
+    let held: boolean | undefined
+    if (outer.entry.seal === null) {
+      if (!('sealing' in outer.entry) && votedOn(outer.entry.head.domain) === null && readEntry(outer.entry, outer).ownSeal !== null) {
+        const res = await this.#verifyOwnSealed(log, outer, keyOf)
+        keyOf = res.keyOf
+        held = res.status === 'verified'
+        ownMissingKey = res.status === 'missing_key'
+      } else {
+        held = [...batch.values()].some(({ said }) => said !== null && votesBehind(said).some(name => votesNames(outer).includes(name))) || await this.#followed(logId, outer)
+      }
+    }
     const holds = () => held ??= entryHolds(outer, keyOf)
-    return { outer, keyOf, holds, needsKey: () => left.length > 0 && !holds() }
+    return { outer, keyOf, holds, needsKey: () => (left.length > 0 || ownMissingKey) && !holds() }
   }
 
   /** Whether a vote here names this one, which came without its signature: whoever gave that one signed for both (docs/ENTRY_FORMAT.md §11). */
@@ -2640,7 +2784,7 @@ export class LogService {
    */
   async #admitEntry(log: HostLogState, spec: DomainRecord | undefined, on: string | null, given: GivenEntry, caller: string | undefined, batch: Map<string, PendingEntry>, evaluations: Map<number, AuthorityRegisters>): Promise<SubmitEntryResult | PendingEntry> {
     const refuse = (code: 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'UNAUTHORIZED' | 'BEFORE_GENESIS' | FamilyRefusal, reason: string): SubmitEntryResult => ({ ok: false, code, reason })
-    const signers = await this.#signersOf(log.genesis.logId, given, batch)
+    const signers = await this.#signersOf(log, given, batch)
     const read = spec === undefined ? { ok: false, code: 'UNKNOWN_DOMAIN', reason: `Domain ${on === null ? '' : 'of the votes on '}${on ?? ''} not found` } as const : this.#readGiven(log.genesis.logId, spec, given, signers)
     if ('ok' in read) return signers?.needsKey() === true ? KEY_NEEDED : await this.#tells(log, on, signers) ? read : STRANGER
     const { row, outer, said, keys } = read, { genesis } = log, { logId, createdAtMs } = genesis, { domain, label } = row
