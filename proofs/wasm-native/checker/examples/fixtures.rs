@@ -12,7 +12,7 @@ use chronolog_wasm_native::{
     stated::{self, Question},
 };
 use chronolog_wasm_native_checker::{
-    By, holds, program,
+    By, holds, program, unpinned,
     wire::{self, With},
 };
 use rand::rng;
@@ -56,6 +56,7 @@ fn main() {
         };
         let known = program(&module).expect("a program");
         let (hidden, secret) = stated::hide(&module, PROGRAM_SALT).expect("a program");
+        let hidden = unpinned(hidden);
         let runs = [
             // The answer to a derivation: for no place, and nobody hides anything
             ("public", &known, None, of([0; 32], vec![])),
@@ -128,23 +129,24 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     };
     let said = |out: &[u8]| serde_json::from_slice(out).unwrap_or(Value::Null);
     let honest = said(&go(None, FULL).expect("a run").0.stdout);
-    let mut kept = go(None, 400).expect("a slice").1;
-    let from = loop {
-        let now = kept.expect("a stop where the balance lies in memory");
-        let lies = |changed: &Kept| {
-            let Some((came, None)) = go(Some(changed), FULL) else {
-                return false;
-            };
-            let lie = said(&came.stdout);
-            lie["was"] == honest["was"]
-                && lie["says"] == honest["says"]
-                && lie["is"] != honest["is"]
+    let lies = |changed: &Kept| {
+        let Some((came, None)) = go(Some(changed), FULL) else {
+            return false;
         };
-        if let Some(changed) = enlarged(&now).into_iter().find(lies) {
-            break changed;
+        let lie = said(&came.stdout);
+        lie["was"] == honest["was"] && lie["says"] == honest["says"] && lie["is"] != honest["is"]
+    };
+    // As late as it can be: then the slice is small, and its proof isn't refused for its length
+    let (mut kept, mut from) = (go(None, 400).expect("a slice").1, None);
+    while let Some(now) = kept {
+        match enlarged(&now).into_iter().find(lies) {
+            Some(changed) => from = Some(changed),
+            None if from.is_some() => break,
+            None => {}
         }
         kept = go(Some(&now), 400).expect("a slice").1;
-    };
+    }
+    let from = from.expect("a stop where the balance lies in memory");
     println!(
         "a balance of {MORE} after {} slices and {} fuel",
         from.slices, from.fuel
@@ -178,6 +180,11 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
         "from": hex(&from.name()), "quantum": told.quantum, "outcome": hex(&came.outcome),
         "stdout": text(&came.stdout), "stderr": text(&came.stderr), "fuel": came.fuel, "instructions": came.instructions,
     });
+    assert!(
+        wire::read(&bytes).is_some(),
+        "refused for its length: {} shards",
+        told.proof.shards.proofs.len()
+    );
     std::fs::create_dir_all(dir).expect("a directory");
     std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
     std::fs::write(dir.join("run.bin"), told.proof.run).expect("written");

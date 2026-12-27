@@ -103,8 +103,8 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     // As another prover's, and as another engine's
     await refuse({ engine: 'reference' }, 'WASI_PROCESS_PROOF_FORMAT')
     await refuse({ engine: 'jet' }, 'WASI_PROCESS_PROOF_FORMAT')
-    // RISC Zero's receipts have at most 1 MiB, and this has more
-    await refuse({ profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, verifierRef: RECEIPT_VERIFIER_CAS_REF }, 'PROOF_DAG_INVALID')
+    // As RISC Zero's it is none
+    await refuse({ profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, verifierRef: RECEIPT_VERIFIER_CAS_REF }, 'WASI_PROCESS_PROOF_INVALID')
     await expect(verifyWasiProcessProof(cas, { ...proof, by: WASI_PROCESS_REFERENCE_IMAGE_ID })).rejects.toThrow('WASI_PROCESS_REFERENCE_MISMATCH')
     // Without the program there is nothing to check a proof against
     const bare = new ContentAddressedStore({ store: new MemoryBytesStore() })

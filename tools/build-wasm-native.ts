@@ -1,0 +1,26 @@
+// After any change to proofs/wasm-native, or to what its modules are made of in proofs/system: builds the modules inside of proofs, the checker with its pins, and the example proofs, in the order in which
+// they depend on each other, then runs the tests that take these proofs. Commit all that it changed together with the change itself.
+//
+//   node tools/build-wasm-native.ts     x86-64, up to 9 GB, ten to fifteen minutes with nothing built
+//
+// `CHRONOLOG_PROOF_CARGO` names another cargo.
+import { spawn } from 'node:child_process'
+import { fileURLToPath, URL } from 'node:url'
+import process from 'node:process'
+
+const root = fileURLToPath(new URL('../', import.meta.url)), cargo = process.env.CHRONOLOG_PROOF_CARGO ?? 'cargo'
+const run = (what: string, command: string, args: readonly string[], cwd = root) => new Promise<void>((done, fail) => {
+  console.log(`== ${what}`)
+  spawn(command, args, { cwd, stdio: 'inherit' }).on('error', fail).on('close', code => { if (code === 0) done(); else fail(new Error(`${what}: failed`)) })
+})
+
+await run('seal.wasm, translate.wasm and system.wasm', 'bash', ['proofs/wasm-native/seal/build.sh'])
+await run('the checker and its pins', process.execPath, ['tools/build-wasm-native-checker.ts'])
+await run('the example proofs', process.execPath, ['tools/make-wasm-native-proofs.ts'])
+await run('nothing near these proofs is taken', cargo, ['test', '--locked', '--release', '--test', 'refusals'], `${root}proofs/wasm-native/checker`)
+await run('certificates, logs and pins', 'npx', [
+  'vitest', 'run', 'packages/materializer/src/wasi-process-wasm-native.test.ts', 'packages/peer-session/src/log-wasm-native-proofs.test.ts', 'packages/peer-session/src/proofs.test.ts',
+  'packages/verify/src/receipt-verifier-pins.test.ts',
+])
+await run('the checker in Node, Chromium and workerd', process.execPath, ['tools/test-receipt-verifier.ts'])
+console.log('all built, and all tests passed')

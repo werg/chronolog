@@ -25,8 +25,12 @@ pub enum By<'a> {
 ///
 /// The lines aren't pinned. A commitment to them takes as much room as the run's own tables, and a checker, which keeps nothing from one check to the next, would make it each time.
 pub fn program(module: &[u8]) -> Result<Program, Error> {
+    stated::program(module).map(unpinned)
+}
+/// Of a hidden program, too, the lines that all may know are only those that close a run.
+pub fn unpinned(program: Program) -> Program {
     let pinned = false;
-    stated::program(module).map(|p| Program { pinned, ..p })
+    Program { pinned, ..program }
 }
 
 pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
@@ -54,7 +58,7 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
                 program: Some(program),
                 shards,
             };
-            stated::verify_hidden(&program, &proof).is_ok()
+            stated::verify_hidden_by(&unpinned(stated::hidden()), &program, &proof).is_ok()
         }
     }
 }
