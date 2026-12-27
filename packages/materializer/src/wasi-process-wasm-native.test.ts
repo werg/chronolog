@@ -4,8 +4,8 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { bytesToBase64, bytesToHex, hexToBytes, PROCESS_RULES, type RunField, stateRun, utf8 } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
+import { bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, PROCESS_RULES, type RunField, stateRun, utf8 } from '@chronolog/canonical'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MERKLE_FANOUT, putBlobDag } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
 import { FuelMeter } from './fuel.js'
 import { RECEIPT_VERIFIER_CAS_REF } from './receipt-verifier-artifact.js'
@@ -17,7 +17,16 @@ import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE
 import { runWasiProcessForProof } from './wasi-process-run.js'
 import { proveWasmNative, wasmNativeAsk } from './wasm-native-prover.js'
 import { WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
-import { ZK_VERIFY_BUDGET } from './wasi-process-verifier.js'
+import { ZK_VERIFY_BUDGET, wasiProcessReceiptVerifier } from './wasi-process-verifier.js'
+import { followJobSlices, type SlicedJob, slicesHold, type ToldSlice } from './job-slices.js'
+import { type ModuleRoots, parseModuleRoots, type RunModule } from './module-roots.js'
+import type { RunBeside } from './receipt-runtime.js'
+
+/** As `proofs/wasm-native/checker/examples/fixtures.rs` writes them. */
+interface ProvedSlice {
+  readonly run: string; readonly outcome: string; readonly fuel: number; readonly instructions: number; readonly stdout: string; readonly stderr: string
+  readonly state: { readonly bytes: number; readonly root: string; readonly frames: string; readonly globals: string; readonly unread: number } | null
+}
 
 const cases = JSON.parse(readFileSync(`${FIXTURES}/../../system/cases.json`, 'utf8')) as Case[]
 const scenario = (name: string): Scenario => cases.find(c => c.name === name)!.scenario
@@ -35,7 +44,7 @@ const module = (run: WasiProcessRun) => run.module.slice('cas:sha256-'.length)
 /** A run's proof as a certificate, in a store that has the program. */
 async function certified(name: string, run: WasiProcessRun, o: { readonly cas?: ContentAddressedStore; readonly open?: readonly RunField[]; readonly receipt?: Uint8Array } = {}): Promise<{ cas: ContentAddressedStore; proof: WasiProcessProof }> {
   const cas = o.cas ?? new ContentAddressedStore({ store: new MemoryBytesStore() }), { program, receipt } = fixture(name)
-  await putBlobDag(cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name.replace(/-(?:public|hidden).*/u, '')).module}`)), 'public')
+  await putBlobDag(cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario(name.replace(/-(?:folded|public|hidden|system).*/u, '')).module}`)), 'public')
   const by = program === undefined ? { engine: 'program', image: module(run) } as const : { engine: 'hidden-program', image: program } as const
   const proof = await putWasiProcessProof(cas, { profile: 'wasm-native/v1', ...by, receipt: o.receipt ?? receipt, run, ...(o.open === undefined ? {} : { open: o.open }) })
   return { cas, proof }
@@ -46,6 +55,16 @@ const table = (st: Awaited<ReturnType<typeof scenarioStore>>, proof: WasiProcess
 })
 
 describe('Wasm-native process proofs (wasm-native/v1)', () => {
+  // The first one here: a device keeps the roots that it made
+  it('need the program once: whoever made its root has what a check goes by', async () => {
+    const run = await runScenario(asked('private-balance')), bare = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const lone = await putWasiProcessProof(bare, { profile: 'wasm-native/v1', engine: 'program', image: module(run), receipt: fixture('private-balance-public').receipt, run })
+    await expect(verifyWasiProcessProof(bare, lone)).rejects.toThrow('MISSING_DEPENDENCY')
+    const { cas, proof } = await certified('private-balance-public', run)
+    await verifyWasiProcessProof(cas, proof)
+    await verifyWasiProcessProof(bare, lone)
+  }, 120_000)
+
   for (const name of ['private-balance', 'private-notes']) {
     it(`of ${name} are the answer to a derivation, for a device that was told nothing`, async () => {
       const st = await scenarioStore(asked(name)), run = await runScenario(asked(name))
@@ -65,6 +84,71 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
       expect(derivations.known(request)).toMatchObject({ basis: 'proven', output: run.output })
     }, 120_000)
   }
+
+  it('are taken in their folded form as well, by the same rules', async () => {
+    const name = 'private-balance-folded-public', st = await scenarioStore(asked('private-balance')), run = await runScenario(asked('private-balance'))
+    const { proof } = await certified(name, run, { cas: st.cas })
+    expect((await adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof)).output).toEqual(run.output)
+    const { receipt } = fixture(name)
+    // What it is, its size, and the proof
+    for (const i of [15, 16, 17, receipt.length >> 1, receipt.length - 1]) {
+      await expect(adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, (await certified(name, run, { cas: st.cas, receipt: changed(receipt, i) })).proof), `byte ${i}`).rejects.toThrow('WASI_PROCESS_PROOF')
+    }
+    // Inside, a known program is a hidden one that everybody can name. That is no way around the images that a device trusts
+    const image = bytesToHex(new Uint8Array(readFileSync(at(name, 'known-by.bin')))), hidden = { ...proof, proof: { ...proof.proof, engine: 'hidden-program', image } } as WasiProcessProof
+    await expect(verifyWasiProcessProof(st.cas, hidden)).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+
+    // Of a hidden program
+    const of = 'private-balance-folded-hidden-program', secret = await runScenario(scenario('private-balance')), place = secret.fields.place, commitment = fixture(of).program!
+    const folded = (await certified(of, secret, { cas: st.cas, open: ['outcome'] })).proof
+    expect((await verifyWasiProcessProof(st.cas, folded, { place, trustedJetImages: new Set([commitment]) })).hiding).toBe('own-claim')
+    await expect(verifyWasiProcessProof(st.cas, folded, { place })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+  }, 240_000)
+
+  it('are taken of a run beside the system, by the roots of the modules that it knows', async () => {
+    const name = 'private-balance-system', st = await scenarioStore(asked('private-balance')), run = await runScenario(asked('private-balance')), adopt = (proof: WasiProcessProof, o: { readonly moduleRoots?: ModuleRoots } = {}) => adoptWasiProcessProof(st.cas, 'public', st.descriptor, st.inputs, proof, o)
+    expect(bytesToHex(fixture(name).run)).toBe(bytesToHex(run.stated.run))
+    const { proof } = await certified(name, run, { cas: st.cas }), beside = (modules: readonly RunModule[]) => ({ ...proof, proof: { ...proof.proof, modules } }) as WasiProcessProof
+    expect((await adopt(proof)).output).toEqual(run.output)
+    // The proof is of a run that knew the program alone, and says so
+    await expect(adopt(beside([{ module: run.module }]))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    await expect(adopt(beside([{ module: 'nothing' }]))).rejects.toThrow('WASI_PROCESS_PROOF_FORMAT')
+    // A list goes before the module, and is believed: with the root of another one the right proof isn't taken
+    const checker = await wasiProcessReceiptVerifier('wasm-native/v1'), of = (file: string, beside: RunBeside) => bytesToHex(checker.root({ module: new Uint8Array(readFileSync(`${FIXTURES}/${file}`)), beside }))
+    const list = (root: string) => ({ moduleRoots: parseModuleRoots(`${module(run)} 0 ${root}\n`) }), { module: file } = scenario('private-balance')
+    expect((await adopt(proof, list(of(file, 2)))).output).toEqual(run.output)
+    await expect(adopt(proof, list(of(scenario('private-notes').module, 2)))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    // One that is for something else is no root of it beside the system
+    expect((await adopt(proof, list(of(file, 1)))).output).toEqual(run.output)
+    for (const text of ['x', `${module(run)} 2 ${of(file, 2)}`, `${module(run)} 0 ${of(file, 2)}00`, `${module(run)} 0 ${of(file, 2)}\n${module(run)} 0 ${of(file, 2)}`]) expect(() => parseModuleRoots(text), text).toThrow('MODULE_ROOTS_INVALID')
+  }, 240_000)
+
+  it('are taken of the slices of a job, one after the other', async () => {
+    const run = await runScenario(asked('private-balance')), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    await putBlobDag(cas, new Uint8Array(readFileSync(`${FIXTURES}/${scenario('private-balance').module}`)), 'public')
+    const job: SlicedJob = { module: run.module, commitment: '', of: run.invocation }, name = 'private-balance-job'
+    const { quantum, slices } = JSON.parse(readFileSync(at(name, 'slices.json'), 'utf8')) as { readonly quantum: number; readonly slices: readonly ProvedSlice[] }
+    const proofs = slices.map((_, i) => new Uint8Array(readFileSync(at(name, `proof-${i}.bin`))))
+    const told = slices.map(({ outcome, fuel, instructions, stdout, stderr, state }): ToldSlice => ({
+      quantumFuel: quantum, fuel, instructions, stdout: hexToBytes(stdout), stderr: hexToBytes(stderr), ...(state === null ? { end: 'exit', code: Number.parseInt(outcome.slice(2, 4), 16) } : {
+        end: 'suspended', state: { memory: utf8(JSON.stringify({ v: 1, pageSize: 4096, byteLength: state.bytes, depth: Math.ceil(Math.log(state.bytes / 4096) / Math.log(MERKLE_FANOUT)), treeRoot: state.root })), frames: hexToBytes(state.frames), globals: hexToBytes(state.globals), unread: state.unread },
+      }),
+    }))
+    const names: string[] = [], hold = slicesHold(cas, job, proofs), follow = (all: readonly ToldSlice[], by = hold) => followJobSlices(job, null, all, by)
+    expect(await follow(told, async (name, i) => { names.push(bytesToHex(name)); await hold(name, i) }), 'the job ended').toBeNull()
+    expect(names).toEqual(slices.map(s => s.run))
+    // All of them together wrote what the whole run did
+    expect(told.map(t => decodeUtf8(t.stdout)).join('')).toBe(decodeUtf8(run.fields.stdout))
+    const [first, second, last] = told as [ToldSlice, ToldSlice, ToldSlice]
+    for (const [what, all] of Object.entries({
+      'one is missing': [first, last], 'more fuel': [{ ...first, fuel: first.fuel + 1 }], 'another output': [first, second, { ...last, stdout: utf8('a lie') }],
+      'another state': [{ ...first, state: { ...first.state!, globals: changed(first.state!.globals, 0) } }],
+    })) await expect(follow(all), what).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    await expect(follow(told, slicesHold(cas, job, [proofs[0]!, proofs[2]!, proofs[1]!]))).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+    // A proof of the whole run is none of a slice, nor one of a slice of a run
+    await expect(follow(told, slicesHold(cas, job, [fixture('private-balance-public').receipt]))).rejects.toThrow('JOB_SLICE_PROOF')
+    await expect(verifyWasiProcessProof(cas, (await certified('private-balance-public', run, { cas, receipt: proofs[2]! })).proof)).rejects.toThrow('WASI_PROCESS_PROOF')
+  }, 240_000)
 
   it('answer no other question, and no device takes a wrong one', async () => {
     const name = 'private-balance', st = await scenarioStore(asked(name)), run = await runScenario(asked(name)), { receipt } = fixture(`${name}-public`)
@@ -88,7 +172,7 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: fixture('private-notes-public').receipt })).proof, 'WASI_PROCESS_PROOF')
     // Its bytes: the form's version, the kind of sizes, a table's size, the length, the commitment, the middle, the end
     for (const i of [0, 13, 16, 18, 59, 70, receipt.length >> 1, receipt.length - 1]) await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: changed(receipt, i) })).proof, 'WASI_PROCESS_PROOF')
-    await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: changed(receipt, 15) })).proof, 'WASI_PROCESS_PROOF_WITH_FILES')
+    await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: changed(receipt, 15) })).proof, 'WASI_PROCESS_PROOF')
     for (const cut of [receipt.slice(0, 40), receipt.slice(0, -1), new Uint8Array([...receipt, 0])]) await refused((await certified(`${name}-public`, run, { cas: st.cas, receipt: cut })).proof, 'WASI_PROCESS_PROOF')
     // An answer to other inputs
     await expect(adoptWasiProcessProof(st.cas, 'public', st.descriptor, { ...st.inputs, args: ['private-state', 'b'.repeat(64), 'null'] }, proof)).rejects.toThrow('WASI_PROCESS_INVOCATION_MISMATCH')
@@ -105,13 +189,9 @@ describe('Wasm-native process proofs (wasm-native/v1)', () => {
     // As another prover's, and as another engine's
     await refuse({ engine: 'reference' }, 'WASI_PROCESS_PROOF_FORMAT')
     await refuse({ engine: 'jet' }, 'WASI_PROCESS_PROOF_FORMAT')
-    // As RISC Zero's it is none
-    await refuse({ profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, verifierRef: RECEIPT_VERIFIER_CAS_REF }, 'WASI_PROCESS_PROOF_INVALID')
+    // As RISC Zero's it is larger than any
+    await refuse({ profile: 'risc0-wasi/v1', engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, verifierRef: RECEIPT_VERIFIER_CAS_REF }, 'PROOF_DAG_INVALID')
     await expect(verifyWasiProcessProof(cas, { ...proof, by: WASI_PROCESS_REFERENCE_IMAGE_ID })).rejects.toThrow('WASI_PROCESS_REFERENCE_MISMATCH')
-    // Without the program there is nothing to check a proof against
-    const bare = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const lone = await putWasiProcessProof(bare, { profile: 'wasm-native/v1', engine: 'program', image: module(run), receipt: fixture('private-balance-public').receipt, run })
-    await expect(verifyWasiProcessProof(bare, lone)).rejects.toThrow('MISSING_DEPENDENCY')
     // A bundle has all that a check needs
     expect(Object.keys((await wasiProcessProofBundle(cas, proof)).blobs).sort()).toEqual([proof.proof.receiptRef, proof.runRef, run.module].sort())
   }, 120_000)

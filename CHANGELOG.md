@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Wasm-native proofs of runs with files** ([WASM_NATIVE_PROCESSES.md](docs/WASM_NATIVE_PROCESSES.md)): with files, environment, clocks and descriptors, that start other programs, load libraries (up to 30) or have threads. The certificate names the other `modules` that the run knows, and the checker goes by the *root* of each
+  module, which it makes itself. Modules too large for that need the new option `moduleRoots`, a list that is trusted like the checker. **A device takes such a proof up to 2 MiB**, which is enough for small runs only. Commands like `cp` or `python3` have proofs of 4 MB and more until runs with files can be folded, too.
+- **Folded proofs** ([WASM_NATIVE_FOLDING.md](docs/WASM_NATIVE_FOLDING.md)): a run of a program that uses only its arguments, input and output, or a translation, becomes one proof of 0.75 MB, whatever its length. A device checks it in the same memory and time as a small one.
+- **The checker takes slices of long jobs** by the root of the job's module (`slicesHold`).
+- **Breaking: Wasm-native proofs made with 0.10.0 aren't taken any more**, since the form changed. Make them again.
+
 ### On-log modules
 
 ## [0.10.0] - 2026-12-27
@@ -85,7 +91,6 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A package can name the library files that its programs read when they start** (`start-files`, [WASI processes](docs/WASI_PROCESSES.md#packages)). A device that lacks them brings those together, and the whole library only for another file.
 - **A live run in a worker gets what the device lacks from the log's host and peers**, all it asks for at once in one question. Whoever joins needs only the running state, not all files of the program.
 - A run waits for the worker that is starting instead of taking the session's thread, where it held up the sending of its own entry.
-- **Fixed: a prover could give a program an answer of the log with its fields in another order than the log's.** The statement names an answer by its canonical text, so it named the same one. The Wasm-native system now refuses such an answer.
 - **Fixed: a prover could give a program an answer of the log with its fields in another order than the log's.** The statement names an answer by its canonical text, so it named the same one. The Wasm-native system now refuses such an answer. Names that are numbers count too: a program sees `9` before `10`, and the canonical text has them the other way. Topics with such names can be proved now.
 - **Fixed: a proof could show sealed content to a program that asked the log for `$content`.** In a private domain the runtime says `content:unavailable`, and the statement doesn't say where a run is. The Wasm-native system proves no run that asks for it.
 - **Fixed: a proof of a run without `chronologFs` was taken as the answer to a question with it.** That input chooses which topics `/src`, `/db` and `/www` show, and a statement doesn't name it. No proof answers such a question now.

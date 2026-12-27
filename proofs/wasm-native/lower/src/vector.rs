@@ -46,7 +46,8 @@ pub(super) fn upper_globals(m: &CompiledModule) -> Vec<u64> {
     for g in &m.globals {
         all.push(match &g.init {
             ConstExpr::V128(b) => u64::from_le_bytes(b[8..].try_into().unwrap()),
-            ConstExpr::GlobalGet(g) => all[*g as usize],
+            // An imported one names itself, and is no vector
+            ConstExpr::GlobalGet(g) => all.get(*g as usize).copied().unwrap_or(0),
             _ => 0,
         });
     }

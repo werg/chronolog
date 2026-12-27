@@ -77,15 +77,12 @@ fn module(items: &str, body: &str) -> Vec<u8> {
 const MOST: u64 = 1 << 24;
 /// A program whose lines the verifier gives, so that proofs can be made of chosen rows.
 fn open(module: &[u8]) -> Program {
-    Program {
-        pinned: false,
-        ..stated::program(module).unwrap()
-    }
+    stated::program(module).unwrap()
 }
 fn mine(module: &[u8], of: &Question) -> Result<(Run, Digest), String> {
     let program = stated::program(module).unwrap();
     let (run, name, _) = stated::run(&program, None, of, MOST).map_err(|e| e.to_string())?;
-    let shards = run.split(1, &mut rng()).of(&program);
+    let shards = run.split(&program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     for ((c, _), table) in used.iter().zip(shards.columns(0)) {
@@ -490,20 +487,20 @@ fn every_end_has_a_proof() {
 
 /// Whether all that rows say to each other comes out even.
 fn fits(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut rng()).of(program);
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter(|(_, log)| log.is_some()).collect();
     let columns = shards.columns(0);
     let used: Vec<_> = used.iter().map(|(c, _)| c).zip(&columns).collect();
-    let left = leftovers(&used, &program.boundary(&run.shown));
+    let left = leftovers(&used, &program.boundary(run, &run.shown));
     left.iter().take(6).for_each(|l| println!("left: {l:x?}"));
     left.is_empty()
 }
 fn holds(program: &Program, run: &Run) -> bool {
-    let shards = run.split(1, &mut rng()).of(program);
+    let shards = run.split(program, 1, &mut rng());
     let used = chips().into_iter().zip(&shards.sizes);
     let used: Vec<_> = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
-    let boundary = program.boundary(&run.shown);
+    let boundary = program.boundary(run, &run.shown);
     let system = chronolog_wasm_native::system::System::new(used, 1, false, 1);
     let proof = system.prove(&[], &boundary, |i| shards.columns(i), rng());
     system.verify(&[], &boundary, &proof).is_ok()

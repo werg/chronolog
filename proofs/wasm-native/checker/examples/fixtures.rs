@@ -8,11 +8,16 @@ use std::path::Path;
 use chronolog_run_statement as statement;
 use chronolog_wasi_proof_core::{request, statement::Invocation};
 use chronolog_wasm_native::{
+    batch::{Batch, Entry},
+    folded::{SetUp, What},
+    listed::Beside,
+    machine::{Program, Run},
+    modules,
     slices::{self, FULL, Kept, Slice},
     stated::{self, Question},
 };
 use chronolog_wasm_native_checker::{
-    By, holds, program, unpinned,
+    By, Listed, all_hold, holds, translated,
     wire::{self, With},
 };
 use rand::rng;
@@ -30,6 +35,68 @@ const MOST_STEPS: u64 = 1 << 24;
 const MOST_WORDS: usize = 1 << 27;
 /// What a program is hidden by. It is a test's, so everybody may know it.
 const PROGRAM_SALT: [u8; 32] = [0x77; 32];
+
+/// Of which each kind of folded proof is made, too: a run of the program that is known, one of it as a hidden one, and its translation. And one proof for these three.
+const FOLDED: &str = "private-balance";
+
+/// `of`: what is asked in the open, and what a hidden program is asked.
+fn folded(out: &str, name: &str, module: &[u8], [public, secret]: [Question; 2]) {
+    let write = |kind: &str, file: &str, what: What, program: &Program, run: &Run, says: &[u8], keep: &[(&str, &[u8])]| {
+        let start = std::time::Instant::now();
+        let size = what.size_for(run).expect("a size that is large enough");
+        let with = SetUp::new(what, size).expect("a circuit that is in the list");
+        let proof = with.prove(program, run, says, rng()).unwrap_or_else(|e| panic!("{name} {kind}: {e}"));
+        let bytes = wire::write_folded(what, &proof);
+        let dir = Path::new(out).join(format!("{name}-folded-{kind}"));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        for (file, bytes) in keep.iter().chain([&(file, &bytes[..])]) {
+            std::fs::write(dir.join(file), bytes).expect("written");
+        }
+        println!("{name} folded {kind} {file}: {} bytes, {:?}", bytes.len(), start.elapsed());
+        (bytes, proof)
+    };
+    let mut all = vec![];
+    let open = stated::in_the_open(module).expect("a program");
+    let hidden = stated::hide(module, PROGRAM_SALT).expect("a program");
+    for (kind, (program, secret), of) in [
+        ("public", &open, public),
+        ("hidden-program", &hidden, secret),
+    ] {
+        let (run, id, known_by) =
+            stated::run(program, Some(secret), &of, MOST_STEPS).expect("a run");
+        let known_by = known_by.expect("a commitment");
+        let mut keep = vec![("run.bin", &id[..])];
+        let by = if kind == "public" {
+            keep.push(("known-by.bin", &known_by));
+            By::Module(module)
+        } else {
+            keep.push(("program.bin", &known_by));
+            By::Hidden(known_by)
+        };
+        let (bytes, proof) = write(kind, "proof.bin", What::Run, program, &run, &[id, known_by].concat(), &keep);
+        assert!(holds(&bytes, &id, by), "{name} folded {kind}");
+        let program = known_by;
+        all.push((Entry::Run { name: id, program }, proof));
+    }
+    let (translates, run, known_by) =
+        stated::run_translation(module, &hidden.1, 1 << 28).expect("a translation");
+    let file = "translation.bin";
+    let (bytes, proof) = write("hidden-program", file, What::Translation, &translates, &run, &known_by, &[]);
+    assert!(translated(&bytes, &known_by), "{name} folded translation");
+    all.push((Entry::Translation { program: known_by }, proof));
+
+    let start = std::time::Instant::now();
+    let given: Vec<_> = all.iter().map(|(entry, proof)| (*entry, proof)).collect();
+    let proof = Batch::new().and_then(|with| with.prove(&given, rng()));
+    let proof = wire::write_batch(&proof.expect("a batch"));
+    let list = wire::write_list(&given.iter().map(|(entry, _)| *entry).collect::<Vec<_>>());
+    assert!(all_hold(&proof, &list), "{name} batch");
+    let dir = Path::new(out).join(format!("{name}-folded-batch"));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    std::fs::write(dir.join("proof.bin"), &proof).expect("written");
+    std::fs::write(dir.join("list.bin"), &list).expect("written");
+    println!("{name} folded batch: {} bytes, {:?}", proof.len(), start.elapsed());
+}
 
 fn main() {
     let out = std::env::args().nth(1).expect("a directory");
@@ -54,9 +121,8 @@ fn main() {
             max_fuel: asked.max_fuel,
             max_memory: asked.max_memory_bytes,
         };
-        let known = program(&module).expect("a program");
+        let known = stated::program(&module).expect("a program");
         let (hidden, secret) = stated::hide(&module, PROGRAM_SALT).expect("a program");
-        let hidden = unpinned(hidden);
         let runs = [
             // The answer to a derivation: for no place, and nobody hides anything
             ("public", &known, None, of([0; 32], vec![])),
@@ -74,7 +140,7 @@ fn main() {
             ),
         ];
         let write = |kind: &str, with, proof: stated::Proof, start: std::time::Instant| {
-            let bytes = wire::write(with, &proof.shards);
+            let bytes = wire::hand_out(with, &proof.shards).expect("a proof that a device takes");
             let by = match proof.program {
                 Some(program) => By::Hidden(program),
                 None => By::Module(&module),
@@ -90,6 +156,11 @@ fn main() {
             let took = start.elapsed();
             println!("{name} {kind}: {} bytes, {took:?}", bytes.len());
         };
+        if name == FOLDED && std::env::var_os("UNFOLDED").is_none() {
+            let public = of([0; 32], vec![]);
+            let secret = of(asked.salt, asked.place.clone());
+            folded(&out, name, &module, [public, secret]);
+        }
         for (kind, program, secret, of) in runs.into_iter().filter(|r| kinds.contains(&r.0)) {
             let start = std::time::Instant::now();
             let proof = stated::prove(program, secret, &of, MOST_STEPS, MOST_WORDS, rng())
@@ -97,17 +168,99 @@ fn main() {
             write(kind, With::Names, proof, start);
         }
         if name == "private-balance" {
-            last_slice(
-                || {
-                    request::read(&input.to_string(), &fixtures)
-                        .expect("a request")
-                        .0
-                },
-                &module,
-                &Path::new(&out).join("private-balance-last-slice"),
-            );
+            let read = || request::read(&input.to_string(), &fixtures).expect("a request").0;
+            last_slice(read, &module, &Path::new(&out).join("private-balance-last-slice"));
+            // Nobody hides anything
+            let public = || Invocation { salt: [0; 32], place: vec![], ..read() };
+            with_system(public, &module, &Path::new(&out).join("private-balance-system"));
+            for n in std::env::var("MODULES").iter().flat_map(|all| all.split(' ')) {
+                many_modules(public, &module, n.parse().expect("a number"), Path::new(&out));
+            }
+            job(public, &module, &Path::new(&out).join("private-balance-job"));
         }
     }
+}
+
+fn by(beside: Beside, module: &[u8]) -> [Listed; 1] {
+    [Listed { beside, root: stated::rooted(beside, module, false).expect("a root") }]
+}
+
+/// The same run beside the system, as those have it that use files or other programs.
+fn with_system(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
+    let start = std::time::Instant::now();
+    let program = stated::process(module, &[]).expect("a program");
+    let (run, name) = stated::run_process(&program, module, asked(), MOST_STEPS).expect("a run");
+    let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
+    let bytes = wire::hand_out(With::System, &shards).expect("a proof that a device takes");
+    let roots = by(Beside::System, module);
+    assert!(holds(&bytes, &name, By::Roots(&roots)));
+    std::fs::create_dir_all(dir).expect("a directory");
+    std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
+    std::fs::write(dir.join("run.bin"), name).expect("written");
+    println!("private-balance system: {} steps, {} bytes, {:?}", run.steps, bytes.len(), start.elapsed());
+}
+
+/// The same again with so many modules besides, real programs that the run never starts: what a check takes with each. Not among the examples that are kept (`MODULES`: how many, several numbers).
+fn many_modules(asked: impl Fn() -> Invocation, module: &[u8], n: usize, out: &Path) {
+    let start = std::time::Instant::now();
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../wasi/fixtures");
+    let files = ["", "posix-v1", "wat"].into_iter().flat_map(|dir| std::fs::read_dir(here.join(dir)).into_iter().flatten());
+    let mut paths: Vec<_> = files.map(|f| f.expect("a file").path()).filter(|p| p.extension().is_some_and(|e| e == "wasm")).collect();
+    paths.sort_by_key(|p| std::cmp::Reverse(std::fs::metadata(p).map_or(0, |m| m.len())));
+    let others: Vec<Vec<u8>> = paths.iter().map(|p| std::fs::read(p).expect("a program")).filter(|m| m != module && stated::rooted(Beside::System, m, false).is_ok()).take(n).collect();
+    assert_eq!(others.len(), n, "as many programs");
+    let others: Vec<&[u8]> = others.iter().map(|m| &m[..]).collect();
+    let program = stated::process(module, &others).expect("a program");
+    let (run, name) = stated::run_process(&program, module, asked(), MOST_STEPS).expect("a run");
+    let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
+    let known = stated::checked(&program).expect("a program");
+    let each = known.outline.modules.iter().zip(&known.roots).skip(1);
+    let roots: Vec<Listed> = each.map(|(log_rows, root)| Listed { beside: Beside::System, root: modules::Rooted { log_rows: *log_rows, root: *root } }).collect();
+    let bytes = match wire::hand_out(With::System, &shards) {
+        Ok(bytes) => bytes,
+        Err(why) => return println!("private-balance and {n} modules: {why}"),
+    };
+    println!("private-balance and {n} modules: {} steps, {} bytes, {:?}", run.steps, bytes.len(), start.elapsed());
+    let dir = out.join(format!("private-balance-modules-{n}"));
+    std::fs::create_dir_all(&dir).expect("a directory");
+    std::fs::write(dir.join("proof.bin"), &bytes).expect("written");
+    std::fs::write(dir.join("run.bin"), name).expect("written");
+    std::fs::write(dir.join("roots.bin"), roots.iter().map(wire::write_root).collect::<Vec<_>>().concat()).expect("written");
+    assert!(holds(&bytes, &name, By::Roots(&roots)));
+}
+
+/// What each slice of the job may use, so that there are three.
+const QUANTUM: u64 = 10_000;
+/// A whole job, slice by slice: `slices.json` has what somebody tells of each (`ToldSlice` in packages/materializer/src/job-slices.ts), and `proof-<n>.bin` its proof.
+fn job(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
+    let program = slices::program(module).expect("a program that can stop");
+    let roots = by(Beside::Slices, module);
+    std::fs::create_dir_all(dir).expect("a directory");
+    let (mut from, mut told): (Option<Kept>, _) = (None, vec![]);
+    loop {
+        let start = std::time::Instant::now();
+        let slice = Slice { from: from.as_ref(), quantum: QUANTUM, salt: [0; 32] };
+        let (run, name, came, next) = slices::run(&program, module, asked(), &slice, MOST_STEPS).expect("a slice");
+        let shards = stated::prove_run(&program, &run, true, 1 << 25, rng()).expect("a proof");
+        let bytes = wire::hand_out(With::Slice, &shards).expect("a proof that a device takes");
+        assert!(holds(&bytes, &name, By::Roots(&roots)) && holds(&bytes, &name, By::Module(module)));
+        std::fs::write(dir.join(format!("proof-{}.bin", told.len())), &bytes).expect("written");
+        println!("private-balance slice {}: {} steps, {} bytes, {:?}", told.len(), run.steps, bytes.len(), start.elapsed());
+        told.push(json!({
+            "run": hex(&name), "outcome": hex(&came.outcome), "fuel": came.fuel, "instructions": came.instructions, "stdout": hex(&came.stdout), "stderr": hex(&came.stderr),
+            "state": next.as_ref().map(|n| json!({
+                "bytes": n.pages().bytes, "root": hex(&n.pages().root),
+                "frames": hex(&n.frames), "globals": hex(&n.globals), "unread": n.unread.len(),
+            })),
+        }));
+        match next {
+            Some(next) => from = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(told.len(), 3, "another quantum");
+    let all = json!({ "quantum": QUANTUM, "slices": told });
+    std::fs::write(dir.join("slices.json"), format!("{all:#}\n")).expect("written");
 }
 
 /// What the balance is to become. The case takes 30 from 100.
@@ -167,7 +320,7 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
         shards,
     };
     stated::verify(&program, &proof).expect("as a slice it holds");
-    let bytes = wire::write(With::Names, &proof.shards);
+    let bytes = wire::hand_out(With::Names, &proof.shards).expect("a proof that a device takes");
     assert!(
         !holds(&bytes, &proof.run, By::Module(module)),
         "a slice as a run"
@@ -180,7 +333,7 @@ fn last_slice(asked: impl Fn() -> Invocation, module: &[u8], dir: &Path) {
     assert!(
         wire::read(&bytes).is_some(),
         "refused for its length: {} shards",
-        proof.shards.proofs.len()
+        proof.shards.count()
     );
     std::fs::create_dir_all(dir).expect("a directory");
     std::fs::write(dir.join("proof.bin"), &bytes).expect("written");

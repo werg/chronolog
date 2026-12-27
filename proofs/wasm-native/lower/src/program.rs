@@ -37,6 +37,16 @@ pub const MEMORY_MASK: u64 = (NUMBERS - 1) << MEMORY;
 pub const SLOT_MASK: u64 = (1 << MEMORY) - 1;
 /// A frame of a program. Without this bit it is one of the module that closes runs.
 pub const PROGRAM: u64 = 1 << 58;
+/// Where a line's module stands beside the frame's word, for whom a mask picks from both ([`Class::Put`], [`Class::Get`]), and where among a memory's globals those of a module begin that isn't its program. All threads of a process share them.
+pub const MODULE: u32 = 59;
+pub const MODULE_GLOBALS: u32 = 20;
+/// Numbers of libraries that a run loads are smaller. Whoever proves gives the places and a module's root says nothing of them, so the linker sees to it (`Linkable::file` in `seal/system`).
+pub const MODULES: u64 = 32;
+pub const MODULE_MASK: u64 = (MODULES - 1) << MODULE;
+/// Globals that a memory can have: its own, and those of its libraries.
+pub const MEMORY_ROOM: u64 = (MODULES << MODULE_GLOBALS) - GUEST_GLOBALS as u64;
+/// The entry of a table for a function: its line, and from this bit on how far its frame is, which is a multiple of [`FRAME`]. So its module's number has room in the lowest bits of that.
+pub const ENTRY_MODULE: u32 = 40;
 /// Owner and memory of a program that has a machine with nobody but the closing module.
 pub const ALONE: u64 = PROGRAM | 1 << OWNER | 1 << MEMORY;
 /// An address of 8 bits has this bit if it is in the memory of whoever the frame says. That one's number comes in from here on, one bit further.
@@ -85,7 +95,6 @@ pub enum Space {
     Stdin = 4,
     Args = 5,
     Request = 6,
-    Table = 8,
     /// Of the module that closes a run: its memory, its table, and what it is told of the run.
     OwnMemory = 9,
     OwnTable = 10,
@@ -101,12 +110,14 @@ pub enum Space {
 
 /// Cells that one owner or one memory has lie in regions of so many bits, each at a multiple of its size: a [`Class::Bear`] says of a whole region that it begins as another one was.
 pub const REGION: u32 = 30;
-/// The regions of what has this number as an owner and as a memory: slots, globals of the owner, those of the memory, and the memory itself. As the first one's place, and the bit where the number begins.
-pub const REGIONS: [(u64, u32); 4] = [
+/// The regions of what has this number as an owner and as a memory: slots, globals of the owner, those of the memory, the memory itself, and its tables. As the first one's place, and the bit where the number
+/// begins. Those of one kind all lie on one side of those of another.
+pub const REGIONS: [(u64, u32); 5] = [
     (SLOTS, OWNER),
     (GLOBALS, OWNER),
     (GLOBALS, MEMORY),
     (memory_of(0), WINDOW + 1 - 3),
+    (tables_of(0), WINDOW + 1 - 3),
 ];
 
 /// Nobody has the last two numbers. The very last one is the end of the line of births, and the one before is what it begins as.
@@ -117,6 +128,28 @@ pub const fn memory_of(who: u64) -> u64 {
     let number = (who & MEMORY_MASK) >> MEMORY;
     Space::Memory.first_cell() | (1 << WINDOW | number << (WINDOW + 1)) >> 3
 }
+
+/// An address in the window with this bit is in the tables that go with the memory. No address that a program computes has it.
+pub const TABLES: u32 = 51;
+/// An entry of a table has two words: which type its function has, and so many cells further where that is, as [`Class::CallR`] wants it.
+pub const WHERE_CELLS: u64 = 1 << (REGION - 1);
+
+/// Where in both halves the table begins that a program shares with the libraries that it loads, and how much room there is.
+pub const LINKED: u64 = 1 << 24;
+pub const LINKED_ROOM: u64 = 1 << 24;
+
+/// The first cell of the tables that go with the memory which a frame's word names.
+pub const fn tables_of(who: u64) -> u64 {
+    memory_of(who) | 1 << (TABLES - 3)
+}
+
+/// What a program exports for its threads: a function of the thread's number and one that whoever starts it gives.
+pub const THREAD_START: &str = "wasi_thread_start";
+
+/// [`Space::Facts`] has so many cells for each module that the system may be asked for, the first four with its hash. As many before those say how many modules there are.
+pub const FACTS_CELLS: u64 = 1 << 20;
+/// How many modules a run can know: this module's addresses there have 32 bits.
+pub const MOST_MODULES: usize = 510;
 
 /// Words of [`Space::Border`]. Rust code of the system reads and writes them like the others, but for what is said here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +170,16 @@ pub enum Border {
     /// The time from which on the program's turn is over.
     Due = 8,
     Arguments = 9,
+    /// What the linker has the program do: call the function with this entry, with two arguments, or nothing if it is 0. The answer and what a function threw come back as arguments.
+    Entry = 32,
+    First = 33,
+    Second = 34,
+    /// Where whoever called the linker goes on.
+    Back = 35,
+    /// Where in its own memory the system has what it says as it refuses a run, and how many bytes. Only for whoever wanted a proof: there is none.
+    Refused = 62,
+    /// What a library is set up with.
+    Values = 64,
 }
 impl Border {
     pub const fn cell(self) -> u64 {
@@ -145,6 +188,10 @@ impl Border {
 }
 /// The program has asked whether others go on, as [`Border::Why`] has it.
 pub const ASKED: u64 = 4;
+/// A function is through that the linker had called.
+pub const DONE: u64 = 5;
+/// The first of the linker's functions, in the order of `DL_FUNCTIONS`. They have the same numbers in all modules.
+pub const LINKER: u64 = 8;
 /// The first import of a program, as [`Border::Why`] has it.
 pub const CALL: u64 = 16;
 /// Calls of the system have fewer arguments.
@@ -326,7 +373,12 @@ pub struct Unit {
     pub system: Option<u32>,
     pub memory_pages: u32,
     pub max_pages: u32,
+    /// Cells of its tables, in both halves of their region.
     pub table_len: u64,
+    /// Whether it has a table that it shares with libraries, or shares another one's.
+    pub links: Option<super::Links>,
+    /// Where the threads that it starts begin.
+    pub thread: Option<u32>,
     /// Whole cells of its memory and its table that aren't zero at first.
     pub image: Vec<(u64, u64)>,
     /// Why a line that isn't there can't be proved.
@@ -541,6 +593,9 @@ pub mod blake {
 /// What a hidden program is known by: the SHA-256 of this, a salt, its module's hash, and the BLAKE3 of its file.
 pub const COMMITMENT: &[u8; 32] = b"chronolog-wasm-native/program/v1";
 
+/// The salt of programs that nobody hides, so that everybody makes the same commitment from a module. Only their runs can be without a salt of their own: the answer to a derivation is.
+pub const OPEN: &[u8; 32] = b"a program that everybody may see";
+
 /// Whose runs are proved.
 #[derive(Clone, Debug, Default)]
 pub struct Program {
@@ -553,8 +608,6 @@ pub struct Program {
     pub hidden: bool,
     /// What the verifier tells whoever closes the run: cells of [`Space::Facts`].
     pub facts: Vec<(u64, u64)>,
-    /// Whether its known lines come from a pinned table and not from the verifier itself.
-    pub pinned: bool,
 }
 impl Program {
     /// What a verifier has of it.

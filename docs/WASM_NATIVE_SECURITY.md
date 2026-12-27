@@ -17,7 +17,7 @@ extracted from the prover. A proof with a secret shows only the statement, its s
 
 | Step | Code | Why it holds |
 | --- | --- | --- |
-| The statement is bound before any challenge: shown words, boundary, hiding flag, chips and sizes, pinned root, number of shards. Several shards draw from all roots. | `system.rs` `about`, `shared`; `observe_words` first | Every item is hashed with a length. Rate and queries are fixed by the verifier. |
+| The statement is bound before any challenge: shown words, boundary, hiding flag, chips and sizes, the pinned root of each module, number of shards. Several shards draw from all roots. | `system.rs` `about`, `shared`; `observe_words` first | Every item is hashed with a length. Rate and queries are fixed by the verifier. |
 | The proof bytes are canonical. | `finalize`; the root is the first 32 bytes | `tests/attacks.rs` `every_byte_of_a_proof_counts`; `cheats.rs` `shards_belong_together` |
 | The commitment opens to tables. | `wide.rs` `verify` | Merkle binding and proximity. The lane weights are drawn after the lane values. |
 | Claims on bits become one point. | `opening.rs` | Sumchecks and ring switching. A table's weight is cut at its true length. |
@@ -82,7 +82,8 @@ Everything else is below 2^-115. A forger gets the worst step per hash tried. Th
 2. **Cap the sizes.** Classes stop at 29: class 30's code term is 2^-99. Every `System` computes its terms and refuses to exist above 2^-100 a step, and `stated` refuses such sizes before
    building anything. This allows 64 shards up to class 23, 20 for classes 24 and 25, 4 for 26 and 27, 2 for 28 and 1 for 29. Before this, a forger could pay once for huge tables (accepted
    down to 2^-73.5) and then try cheap hashes.
-3. **For longer translations:** two independent sets of β, γ for the bus. That squares its term, for about twice the bus's share of proving.
+3. **For more shards in a fold:** work before β, γ are drawn, at most 8 bits, after the commitments of all shards ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md#work-before-the-common-numbers)). The bus's error stays above 2^-100 there, and a
+   try costs more hashes for it. `Soundness` keeps both numbers, and no other step has work. Two independent sets of β, γ would square the term instead, for about twice the bus's share of proving.
 
 Items 1 and 2 are in `ab86c0fb2`: every step is now at 2^-100 or less (queries 2^-100.03), and one proof sums to 2^-99 to 2^-98.2. `tests/limits.rs` checks every class with up to 65,536 shards, and the refusals. A fold of folds adds no worse step. WASM_NATIVE_FOLDING.md agrees, now with the zero-fingerprint half of the bus term.
 

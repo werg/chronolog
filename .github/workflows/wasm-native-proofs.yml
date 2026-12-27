@@ -1,5 +1,6 @@
 # The trusted modules of the Wasm-native prover (seal, translate, system) are what their sources give. A verifier takes them in as they lie in
-# the repository, so a module that isn't its sources' would be trusted without anybody having read it. The prover's own tests need more memory
+# the repository, so a module that isn't its sources' would be trusted without anybody having read it. The same holds for the circuits that
+# check folded proofs (folded.pins). The prover's own tests need more memory
 # and time than this and run on our machines.
 name: Wasm-native proofs
 
@@ -24,7 +25,7 @@ concurrency:
 jobs:
   modules:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,5 +39,10 @@ jobs:
           done
       - name: Build the trusted modules and compare them with those in the repository
         run: proofs/wasm-native/seal/build.sh --check
+      - name: Make the list of circuits for folded proofs and compare it with the one in the repository
+        working-directory: proofs/wasm-native
+        run: |
+          cargo run --locked --release --example folded
+          git diff --exit-code -- folded.pins
       - name: No number is cut off where sizes have 32 bits
         run: node tools/check-proof-casts.ts

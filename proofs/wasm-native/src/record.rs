@@ -90,6 +90,8 @@ pub struct Tape {
     tables: HashMap<Vec<Cell>, u32>,
     n_tables: u32,
     bits: HashMap<(Cell, u32, u32), Cell>,
+    /// See [`record_lie`].
+    lie: bool,
 }
 
 thread_local! {
@@ -100,9 +102,18 @@ fn tape<T>(f: impl FnOnce(&mut Tape) -> T) -> T {
 }
 /// All that `f` does with numbers of this module.
 pub fn record<T>(f: impl FnOnce() -> T) -> (T, Tape) {
+    record_on(Tape::default(), f)
+}
+#[doc(hidden)]
+/// The same of a proof with too little work, where a check ends otherwise: so a test can see what the rows say of it.
+pub fn record_lie<T>(f: impl FnOnce() -> T) -> (T, Tape) {
+    let lie = Tape { lie: true, ..Default::default() };
+    record_on(lie, f)
+}
+fn record_on<T>(empty: Tape, f: impl FnOnce() -> T) -> (T, Tape) {
     TAPE.with(|t| {
         assert!(
-            t.replace(Some(Tape::default())).is_none(),
+            t.replace(Some(empty)).is_none(),
             "a recording inside of another"
         )
     });
@@ -458,7 +469,7 @@ const NODE: How = How {
     flags: CHUNK_START | CHUNK_END | HASH_ROOT,
 };
 /// BLAKE3.
-fn hash_of(all: &[Num]) -> [Num; 2] {
+pub(crate) fn hash_of(all: &[Num]) -> [Num; 2] {
     /// `root`: the flag that the last compression of all has.
     fn part(all: &[Num], first: u32, root: u32) -> [Num; 2] {
         if all.len() > 64 {
@@ -592,6 +603,8 @@ fn look(of: &[Num], at: Num) -> Num {
 pub struct Said {
     cv: [Num; 2],
     block: Vec<Num>,
+    /// Whether only the lower word of the last one was said.
+    half: bool,
     /// How many bytes of `cv` are drawn already, if any.
     drawn: Option<u32>,
 }
@@ -600,6 +613,7 @@ impl Default for Said {
         Self {
             cv: begin(),
             block: vec![],
+            half: false,
             drawn: None,
         }
     }
@@ -608,7 +622,8 @@ impl Said {
     fn step(&mut self, flags: u32) {
         let mut block = [Num::zero(); 4];
         block[..self.block.len()].copy_from_slice(&self.block);
-        let len = 16 * self.block.len() as u32;
+        let len = 16 * self.block.len() as u32 - if self.half { 8 } else { 0 };
+        self.half = false;
         self.cv = hash(
             self.cv,
             block,
@@ -620,7 +635,13 @@ impl Said {
         );
         self.block.clear();
     }
+    /// One word, before a draw.
+    fn say_word(&mut self, n: Num) {
+        self.say(bits_of(n, 0, 64));
+        self.half = true;
+    }
     pub fn say(&mut self, n: Num) {
+        assert!(!self.half, "a cell across two");
         self.drawn = None;
         if self.block.len() == 4 {
             self.step(drawn::SAID);
@@ -653,7 +674,7 @@ impl Said {
 
 /// A proof's bytes, or zeros if there is none yet.
 pub struct Channel {
-    known: Option<[Num; 2]>,
+    known: Vec<[Num; 2]>,
     proof: Option<VerifierTranscript<Drawn>>,
     said: Said,
     /// What the next words are that a check gives to the transcript, call by call: a check has them as they are, and not where they come from.
@@ -670,8 +691,8 @@ pub struct Tree {
 
 impl Channel {
     /// `words`: for each time that the check says some, two in a cell.
-    /// `known`: the root of the pinned columns, if there are any.
-    pub fn new(proof: Option<Vec<u8>>, words: Vec<Vec<Num>>, known: Option<[Num; 2]>) -> Self {
+    /// `known`: the roots of the pinned columns, if there are any.
+    pub fn new(proof: Option<Vec<u8>>, words: Vec<Vec<Num>>, known: Vec<[Num; 2]>) -> Self {
         Self {
             known,
             proof: proof.map(|p| VerifierTranscript::new(Drawn::default(), p)),
@@ -818,7 +839,21 @@ impl WordIPVerifierChannel<B128> for Channel {
 }
 impl GrindingVerifierChannel for Channel {
     fn verify_grind(&mut self, bits: usize) -> Result<(), binius_transcript::Error> {
-        assert_eq!(bits, 0, "no proof of ours has work in it");
+        if bits == 0 {
+            return Ok(());
+        }
+        // As `VerifierTranscript::verify_grind` reads and draws
+        let nonce: u64 = self.proof.as_mut().map_or(Ok(0), |p| p.message().read())?;
+        self.said.say_word(Num::said(B128::new(nonce.into())));
+        let Index::Of { cell, from, bits } = WordIPVerifierChannel::<B128>::sample_bits(self, bits) else {
+            unreachable!("what is drawn is in a cell");
+        };
+        let drawn = bits_of(cell, from, bits);
+        drawn.equals(&Num::zero());
+        let sampled = u32::try_from(u128::from(drawn.value)).expect("at most 32 bits");
+        if self.proof.is_some() && sampled != 0 && !tape(|t| t.lie) {
+            return Err(binius_transcript::Error::InsufficientWork { bits: bits as usize, sampled });
+        }
         Ok(())
     }
 }
@@ -872,9 +907,9 @@ impl MerkleIPVerifierChannel<B128> for Channel {
     }
 }
 impl KnownRoots for Channel {
-    fn known_root(&mut self, _: Root, leaf_size: usize, depth: usize) -> Tree {
+    fn known_root(&mut self, which: usize, _: Root, leaf_size: usize, depth: usize) -> Tree {
         Tree {
-            root: self.known.expect("a root of pinned columns"),
+            root: self.known[which],
             leaf_size,
             depth,
         }

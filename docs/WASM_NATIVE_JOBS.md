@@ -204,6 +204,6 @@ It took up to 2.8 GB, and checking a slice about 0.3 s. A unit of fuel is about 
 
 1. **The canonical stops in the lowering.** Built.
 2. **The state.** Built.
-3. **One process without files.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. A slice looks only at the pages that it uses: built. Missing: slices in the pinned checker.
+3. **One process without files.** Each slice proved and a chain checked by names: built. A device makes the next checkpoint of it: built. A slice looks only at the pages that it uses: built. The pinned checker takes a slice by the root of the job's module, and `slicesHold` gives `ContinuationChain.advanceFromSlices` that check: built.
 4. **Files and processes**, with the trusted system.
 5. **One proof for many slices** ([WASM_NATIVE_FOLDING.md](WASM_NATIVE_FOLDING.md)): the names of the first state, the last one and the number of slices, whose check is the chain's.

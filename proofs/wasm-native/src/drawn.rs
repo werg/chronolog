@@ -16,6 +16,12 @@ pub const TARGET: f64 = -(SECURITY_BITS as f64);
 /// Bits of soundness that the queries give. The other steps of a proof are about as good, and many proofs in one add up (docs/WASM_NATIVE_FOLDING.md), hence more than the 96 of upstream.
 pub const SECURITY_BITS: usize = 100;
 
+/// Work that whoever makes a proof of many shards does before the numbers are drawn that all of them have in common, as a power of two of hashes. A forger has to do it for each try. It is only for the one
+/// step that gets worse with the number of shards, and there is no more of it than this.
+pub const MOST_WORK: usize = 8;
+/// What shows it: a number of 8 bytes.
+pub const WORK_BYTES: usize = 8;
+
 pub fn n_queries(log_inverse_rate: usize) -> usize {
     calculate_n_test_queries(SECURITY_BITS, log_inverse_rate)
 }

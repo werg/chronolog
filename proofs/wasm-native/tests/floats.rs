@@ -30,7 +30,7 @@ fn reference(wasm: &[u8], stdin: &[u8]) -> (String, u64) {
 fn holds(program: &Program, run: &Run) -> [bool; 2] {
     let used = chips().into_iter().zip(&run.logs);
     let used: Vec<_> = used.filter_map(|(c, log)| Some((c, (*log)?))).collect();
-    let (columns, boundary) = (run.columns(), program.boundary(&run.shown));
+    let (columns, boundary) = (run.columns(), program.boundary(run, &run.shown));
     [false, true].map(|hiding| {
         let system = System::new(used.clone(), 1, hiding, 1);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
