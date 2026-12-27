@@ -182,15 +182,21 @@ A module's number has 5 bits, in a word of 64 that is full:
 | 1 | whether it is a program's frame |
 | 5 | module |
 
-**Proposal: 13 bits each for the owner and the memory, and 7 for the module.** That gives room for about 126 libraries, and still for 8,192 owners, where a job may have 4,096 processes. Threads count as owners, too, so a run with thousands of both would be refused.
+That leaves 30 for libraries, and 15 in a run that has programs with exceptions and programs without, since each library then counts twice. The runtime lets a process load 1,024. Our estimate, still to be counted, is about 20 for numpy and
+over 100 for SciPy.
 
-Before it is built, find out how many libraries the usual programs load: `import` of numpy, SciPy, pandas and matplotlib, alone and together. If one of them needs more than 126, the split is another. The word for an entry in a function table has the module's number, too, and has to have room for 7 bits.
+**Proposal: 12 bits each for the owner and the memory, and 9 for the module.** That gives room for 510 modules, which is as many as a run can know today (`MOST_MODULES`). The price is that a run has fewer than 4,096 processes and threads
+together, where a job may have 4,096 processes. A run with more is refused by name.
+
+Before it is built, count what the usual programs load: `import` of numpy, SciPy, pandas and matplotlib, alone and together. If 126 are enough, 13 bits each and 7 for the module cost nothing in processes. The word for an entry in a function
+table has the module's number, too, and needs room for as many bits.
 
 **Done when**
 
 - [ ] A run that loads CPython and numpy's three modules has a folded proof, which the pinned checker accepts within 96 MiB.
-- [ ] A run with 31 libraries has a proof, and one with more than the new limit is refused by name.
+- [ ] A run with 31 libraries has a proof, also beside a program of the other kind, and one with more than the new limit is refused by name.
 - [ ] Every size still has an error of at most 2^-100 for each step (`tests/limits.rs`).
+- [ ] A program of full size whose libraries share C++ exceptions has a proof. Until now only small test programs have one.
 
 ## 5. One Rust version of the passes
 
