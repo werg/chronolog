@@ -59,7 +59,7 @@ fn asked(max_fuel: u64) -> Question {
     Question {
         max_fuel,
         max_memory: 1 << 20,
-        environment: statement::environment(0, "", "/", &variables).unwrap(),
+        environment: statement::environment(0, "", &variables).unwrap(),
         ..Default::default()
     }
 }
