@@ -1,0 +1,63 @@
+# Proofs of WebAssembly as WebAssembly (prototype)
+
+Status: a prototype in `proofs/wasm-native`. **Nothing in Chronolog accepts its proofs.** Proofs that a log takes are those of [WASI_PROCESS_PROOFS.md](WASI_PROCESS_PROOFS.md).
+
+Today a run is proved by an interpreter (or a translated program) that itself runs on a RISC-V machine. Every WebAssembly instruction then costs many instructions of that machine. Here the instructions of WebAssembly are what is proved. The proof uses hashes and binary fields only, so a quantum computer doesn't break it.
+
+## What a proof says
+
+For a program, given in the open, and a sealed journal (`chronolog-wasi-process-sealed/v1`): the program has a run whose journal is this one. Arguments, input, both outputs, exit code, fuel and limits are bound to the journal and stay hidden. The rules are those of the reference (`proofs/wasi/core`, `proofs/wasi/compiler`), fuel and depth of calls included, and the journal is the same, byte by byte. `sealed.rs` proves and verifies.
+
+`lower::lower` alone gives a proof of less, for tests and measurements: there are arguments and an input with which the program shows this output, exit code and fuel. Nothing ties them down, and the list of arguments may be one that no caller can give.
+
+What has no proof yet is refused, and never proved differently: runs that trap or run out of fuel, floating point, vectors, `memory.init`, and every call but `args_sizes_get`, `args_get`, `fd_read` from standard input, `fd_write` to the two outputs, and `proc_exit`. Some rare uses of those calls are refused too: more than 16 buffers, buffers that lie over the list that names them, more output than is kept.
+
+Still missing before it can stand where the others do:
+
+- **The program.** The verifier reads all of it, though the journal hides its name. For a program that nobody sees, its lines have to be committed to, and shown to be those of the module.
+- **Runs with a drive, executables other than the program itself, or proofs inside of them** aren't sealed here.
+- **What hiding leaves open.** A hiding proof still tells roughly how often each kind of instruction ran: the size of each table, up to a power of two.
+- **Size.** About 1 MB, and no proof of proofs.
+- **A review.** The argument between the chips and the joint opening are our own (below).
+
+## How it works
+
+`lower.rs` turns the register code of `chronolog-wasm-compiler` into lines for a machine: copies and constants go away, a comparison becomes a part of its branch. A line names its three slots, its constants and the line that comes next, so jumps cost nothing.
+
+`machine.rs` has a chip for each kind of line, beside the executor that fills its rows. A chip is a table of 64-bit words with constraints (`&`, addition by its carries, multiplication; shifts and exclusive or are free), proved with [Binius64](https://github.com/binius-zk/binius64). Upstream doesn't constrain what goes between chips, so `bus.rs` does:
+
+- All tables are committed first. Then random numbers are drawn, every message becomes one number, and two products (of all that is sent, and of all that is taken) must be equal.
+- **Memory.** Slots, globals, linear memory, input and output are cells of one memory. An access takes the cell's last value and time and puts new ones; a time must be earlier than the access. Each cell is opened and closed once: the cells of a space form a chain in rising order between ends that the verifier gives. This is also the check of bounds. Memory that was added knows since when it is there.
+- **The journal.** Where the program ends, a second module begins (`seal/`, built into `seal.wasm`): the reference's own code that makes a journal, as WebAssembly in the same machine. It has a memory, a table and frames of its own, costs no fuel, and reads what the machine kept of the run. It checks that the arguments are a list as a caller gives it, that the run stayed within its limits, and that its outputs are text. Only the journal is shown. The machine has one instruction more for it: a block of SHA-256.
+- **Opening.** Every chip ends in claims on its table. A sumcheck over the seven coordinates within a field element brings all of them together, so one opening serves them all (`opening.rs`).
+- **Hiding.** The prover hides each number that it says under a random one, the tables are masked, and a small proof (Iron Spartan, of Binius64) shows that the check would accept what is hidden. What
+  follows from the program and from what is shown is computed outside of that proof, so it doesn't grow with the program.
+- **Fuel** is a line's cost times how often it was read, added up over the program and not over the steps.
+- **Depth** is where a frame lies: one that is too deep lies outside of the space of slots.
+
+## Checks
+
+`cargo test --release` in `proofs/wasm-native`. A proof takes 1 to 3 GB of memory, so the tests run one after the other:
+
+- `tests/reference.rs`: every integer instruction with awkward operands, memory at every offset and size, growth, tables, branches and calls, and two of the sealed programs give the same output, exit code and fuel as the reference interpreter, and have a proof that holds. What traps there has none here.
+- `tests/sealed.rs`: journals equal those of the reference, also with refused input, with just enough fuel and in too little memory. A proof holds for its journal and for no other. A list of arguments that nobody can give has no proof.
+- `tests/cheats.rs`, `tests/bus.rs`: rows that a prover could make up, open and hiding.
+
+An independent reading of the code (2026-12-27) and our own found seven ways to prove something false, all closed: a cell with two histories, the end of a space used as a cell, random numbers that didn't depend on what is claimed, impossible lists of arguments, calls without a memory, a table's segment that reaches into the next table, and calls known only by half of their name. Each has a test, but for the last, which the compiler refuses before. The wrapper that hides and the rounds of SHA-256 weren't part of that reading.
+
+## Measured
+
+On a laptop (i7-1360P, 6 to 8 threads) that was busy with other work, 2026-12-27. Times on it vary by a factor of two or more.
+
+| Run | Fuel | Proof | Prove | Verify | Size |
+| --- | --- | --- | --- | --- | --- |
+| `filter-count` | 5,035 | open | 0.18 s | 20 ms | 584 KB |
+| | | hiding | 0.35 s | 37 ms | 803 KB |
+| | | hiding, with the sealed journal | 2.4 s | 0.30 s | 1.05 MB |
+| `private-notes` (spends a private note) | 590,983 | open | 1.5 s | 20 ms | 833 KB |
+| | | hiding | 3.3 s | 82 ms | 1.09 MB |
+| | | hiding, with the sealed journal | 4.1 s | 0.35 s | 1.10 MB |
+
+RISC Zero took 50 minutes for its proof of `filter-count`, on another machine and with other limits: its verifier doesn't need the program, and its proof is folded into 225 KB.
+
+The journal costs about 2 s whatever the program, most of it for the 45,000 lines of the module that makes it.

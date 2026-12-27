@@ -1,0 +1,10 @@
+[package]
+name = "sha2"
+version = "0.10.9"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "SHA-256 by the machine's own instruction, under the name of the crate that it stands for"
+
+[dependencies]
+digest = { version = "0.10.7", default-features = false }

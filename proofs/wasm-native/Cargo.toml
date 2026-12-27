@@ -1,0 +1,45 @@
+[package]
+name = "chronolog-wasm-native"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Prototype: proves WebAssembly runs as WebAssembly, on word-level chips over binary fields (docs/WASM_NATIVE_PROOFS.md)"
+
+[workspace]
+
+[dependencies]
+binius-alloc = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-core = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-field = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-hash = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-hash-prover = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-iop = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-iop-prover = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-ip = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-ip-prover = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-m4-prover = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-m4-verifier = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-math = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-prover = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-spartan-frontend = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-spartan-prover = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-spartan-verifier = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-transcript = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-utils = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+binius-verifier = { git = "https://github.com/binius-zk/binius64", rev = "bd4114b" }
+chronolog-wasi-proof-core = { path = "../wasi/core" }
+chronolog-wasm-compiler = { path = "../wasi/compiler" }
+rand = { version = "0.10.1", features = ["thread_rng"] }
+rayon = "1.10"
+sha2 = "0.11.0"
+
+[dev-dependencies]
+serde_json = "1"
+wat = "1"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+debug = 1

@@ -1,0 +1,272 @@
+//! Runs that never happened, by whoever may choose every row freely: none has a proof.
+
+use chronolog_wasm_native::chip::Chip;
+use chronolog_wasm_native::machine::{Class, Inst, Program, Run, Shown, Space, chips};
+use chronolog_wasm_native::system::System;
+use rand::rng;
+
+/// Inputs of a row of `cells`.
+const CELL: usize = 9;
+
+fn inst(class: Class, a: u32, d: u32, b: u32, next: u32, c: [u64; 3]) -> Inst {
+    Inst {
+        class,
+        a,
+        d,
+        b,
+        next,
+        c,
+        fuel: 1,
+    }
+}
+fn program(lines: Vec<Inst>, memory_pages: u32) -> Program {
+    Program {
+        lines,
+        stacks: vec![(0, 8192)],
+        memory_pages,
+        max_pages: memory_pages,
+        ..Default::default()
+    }
+}
+fn used(run: &Run) -> Vec<(Chip, usize)> {
+    chips()
+        .into_iter()
+        .zip(&run.logs)
+        .filter_map(|(c, log)| Some((c, (*log)?)))
+        .collect()
+}
+fn holds(program: &Program, run: &Run, shown: &Shown) -> bool {
+    let boundary = program.boundary(shown);
+    let holds = |hiding| {
+        let system = System::new(used(run), 1, hiding);
+        let proof = system.prove(&[], &boundary, &run.columns(), rng());
+        system.verify(&[], &boundary, &proof).is_ok()
+    };
+    let open = holds(false);
+    // With hiding nobody gets a proof out of the honest prover if there is none
+    assert_eq!(
+        open,
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| holds(true))).unwrap_or(false)
+    );
+    open
+}
+/// Shows slot 1 under key 0.
+fn five() -> Program {
+    program(
+        vec![
+            inst(Class::Li, 0, 1, 0, 1, [5, 0, 0]),
+            inst(Class::Show, 0, 0, 1, 2, [0; 3]),
+            inst(Class::Halt, 0, 0, 0, 3, [0; 3]),
+        ],
+        0,
+    )
+}
+/// Shows the first word of the memory.
+fn first_word(pages: u32) -> Program {
+    let load = inst(Class::Load, 0, 1, 7, 1, [Space::Memory.base(), u64::MAX, 0]);
+    program(
+        vec![
+            load,
+            inst(Class::Show, 0, 0, 1, 2, [0; 3]),
+            inst(Class::Halt, 0, 0, 0, 3, [0; 3]),
+        ],
+        pages,
+    )
+}
+
+#[test]
+fn an_honest_run_holds_and_shows_only_what_it_did() {
+    let (p, run) = (five(), five().run(&[], 10).unwrap());
+    assert_eq!(
+        run.shown,
+        Shown {
+            fuel: 3,
+            values: vec![(0, 5)]
+        }
+    );
+    assert!(holds(&p, &run, &run.shown));
+    assert!(!holds(
+        &p,
+        &run,
+        &Shown {
+            fuel: 2,
+            ..run.shown.clone()
+        }
+    ));
+    assert!(!holds(
+        &p,
+        &run,
+        &Shown {
+            values: vec![(0, 4)],
+            ..run.shown.clone()
+        }
+    ));
+    assert!(!holds(
+        &p,
+        &run,
+        &Shown {
+            values: vec![],
+            ..run.shown.clone()
+        }
+    ));
+}
+
+#[test]
+fn a_cell_has_one_history() {
+    let (p, mut run) = (five(), five().run(&[], 10).unwrap());
+    // What is shown comes from a second slot 1, in which nothing was ever written
+    let show = run.rows_of("show");
+    let n = show.len();
+    let time = show[3] + 1;
+    let written = std::mem::replace(&mut show[n - 1], 0);
+    show[n - 2] = 0;
+    // on, used, image, cell, cell before, first, last, last time, whether the one before was used
+    let cells = run.rows_of("cells");
+    let at = cells.chunks(CELL).position(|r| r[6] == 5).unwrap() * CELL;
+    cells[at + 7] = written;
+    let cell = cells[at + 3];
+    // Outside of the chain, or in it as the one after itself
+    let mut others = vec![];
+    for on in [0, 1] {
+        let mut other = run.clone();
+        other
+            .rows_of("cells")
+            .extend([on, 1, 0, cell, cell, 0, 0, time, 1]);
+        others.push(other);
+    }
+    for run in others {
+        assert!(!holds(
+            &p,
+            &run,
+            &Shown {
+                values: vec![(0, 0)],
+                ..run.shown.clone()
+            }
+        ));
+    }
+}
+
+#[test]
+fn the_end_of_a_space_is_not_a_cell_of_it() {
+    assert!(first_word(0).run(&[], 10).is_err());
+    let mut run = first_word(1).run(&[], 10).unwrap();
+    assert!(holds(&first_word(1), &run, &run.shown));
+    // The chain of a memory without cells ends where the first one would be
+    let end = Space::Memory.base() / 8 + 8192;
+    let cells = run.rows_of("cells");
+    let at = cells.chunks(CELL).position(|r| r[3] == end).unwrap();
+    cells.drain(at * CELL..(at + 1) * CELL);
+    let grown = run.rows_of("grown cells");
+    let first = grown[2] - 8192;
+    (grown[2], grown[3]) = (first, first - 1);
+    let shown = run.shown.clone();
+    assert!(!holds(&first_word(0), &run, &shown));
+}
+
+/// Whoever knows the random numbers can look for another output that they fit to, so they have to depend on all that is claimed.
+#[test]
+fn what_is_drawn_depends_on_what_is_shown() {
+    let (p, run) = (five(), five().run(&[], 10).unwrap());
+    let system = System::new(used(&run), 1, false);
+    let prove = |shown: &Shown| system.prove(&[], &p.boundary(shown), &run.columns(), rng());
+    let proof = prove(&run.shown);
+    assert!(proof == prove(&run.shown));
+    assert!(
+        proof
+            != prove(&Shown {
+                values: vec![(0, 6)],
+                ..run.shown.clone()
+            })
+    );
+}
+
+/// Two hiding proofs of one run have nothing in common but their size.
+#[test]
+fn a_hiding_proof_is_another_one_each_time() {
+    let (p, run) = (five(), five().run(&[], 10).unwrap());
+    let system = System::new(used(&run), 1, true);
+    let [a, b] =
+        [(); 2].map(|()| system.prove(&[], &p.boundary(&run.shown), &run.columns(), rng()));
+    assert_eq!(a.len(), b.len());
+    let same = a
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<8>().0)
+        .filter(|(x, y)| x == y && **x != [0; 8])
+        .count();
+    assert!(same < a.len() / 8 / 100, "{same} of {}", a.len() / 8);
+}
+
+/// Hashes one block, which holds "abc" and its end, and shows the state.
+#[test]
+fn a_block_is_hashed_and_not_otherwise() {
+    let base = Space::Memory.base() + 128;
+    let mut block = [0u8; 64];
+    block[..4].copy_from_slice(b"abc\x80");
+    block[63] = 24;
+    let first = [
+        0x6a09e667u64,
+        0xbb67ae85,
+        0x3c6ef372,
+        0xa54ff53a,
+        0x510e527f,
+        0x9b05688c,
+        0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut image: Vec<(u64, u64)> = first
+        .chunks(2)
+        .enumerate()
+        .map(|(i, w)| (base / 8 + i as u64, w[0] | w[1] << 32))
+        .collect();
+    image.extend(
+        block
+            .chunks(8)
+            .enumerate()
+            .map(|(i, b)| {
+                (
+                    base / 8 + 4 + i as u64,
+                    u64::from_le_bytes(b.try_into().unwrap()),
+                )
+            })
+            .filter(|(_, v)| *v != 0),
+    );
+    let mut lines = vec![
+        inst(Class::Li, 0, 1, 0, 1, [base, 0, 0]),
+        inst(Class::Sha, 1, 0, 0, 2, [0; 3]),
+    ];
+    for i in 0..4 {
+        let at = lines.len() as u32;
+        lines.push(inst(Class::Li, 0, 2, 0, at + 1, [i, 0, 0]));
+        lines.push(inst(Class::Load, 1, 3, 7, at + 2, [8 * i, u64::MAX, 0]));
+        lines.push(inst(Class::Show, 2, 0, 3, at + 3, [0; 3]));
+    }
+    lines.push(inst(Class::Halt, 0, 0, 0, 0, [0; 3]));
+    let p = Program {
+        image,
+        ..program(lines, 1)
+    };
+    let mut run = p.run(&[], 100).unwrap();
+    let state: Vec<u32> = run
+        .shown
+        .values
+        .iter()
+        .flat_map(|(_, v)| [*v as u32, (*v >> 32) as u32])
+        .collect();
+    assert_eq!(
+        state,
+        [
+            0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c, 0xb410ff61,
+            0xf20015ad
+        ]
+    );
+    let shown = run.shown.clone();
+    for (chip, table) in used(&run).iter().zip(run.columns()) {
+        chip.0.check(&table).unwrap();
+    }
+    assert!(holds(&p, &run, &shown));
+    // Another state to begin with, though the memory has this one
+    run.rows_of("sha256")[8 + 16] ^= 1;
+    assert!(!holds(&p, &run, &shown));
+}

@@ -1,0 +1,13 @@
+pub mod arith;
+pub mod bus;
+pub mod chip;
+pub mod lower;
+pub mod machine;
+pub mod opening;
+pub mod sealed;
+pub mod system;
+
+/// Why a proof doesn't hold.
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+/// Claims that are still to be shown, and what is known to all and still to be computed.
+type Outcome<A, B> = Result<(A, B), Error>;

@@ -1,0 +1,554 @@
+//! The bus: all tuples that chips pushed are the tuples that chips pulled, as multisets.
+//!
+//! After the witness is committed the verifier draws `beta` and `gamma`, a tuple becomes `beta + tag*gamma_0 + sum gamma_j*word_j` in GF(2^128), and a GKR argument shows both grand products.
+//! Products and not sums of inverses: in a field of characteristic two a sum counts multiplicities only modulo two.
+//!
+//! All tuple columns of a side lie in one multilinear, the longest first, and what is left over is one. The argument ends in one evaluation of each side at a common point. Its low coordinates are a
+//! point over a chip's rows, so per chip one fold of the committed table over its rows and one small sumcheck lead to an evaluation of what was committed.
+
+use binius_alloc::{Allocator, VecLike};
+use binius_field::{Field, PackedField, WideMul, field::FieldOps};
+use binius_ip::{MultilinearEvalClaim, channel::IPVerifierChannel, prodcheck};
+use binius_ip_prover::{
+    channel::IPProverChannel,
+    prodcheck::{BatchProveOutput, ProdcheckProver, batch_prove},
+};
+use binius_math::{FieldBuffer, multilinear::eq::eq_ind_partial_eval_scalars};
+use binius_verifier::config::B128;
+use rayon::prelude::*;
+
+use crate::chip::{Chip, Columns, Flush};
+
+use crate::{Error, Outcome};
+
+/// What is on the bus and in no chip: tuples that the verifier knows.
+#[derive(Clone, Debug, Default)]
+pub struct Boundary {
+    pub push: Vec<(u64, Vec<u64>)>,
+    pub pull: Vec<(u64, Vec<u64>)>,
+}
+
+#[inline]
+fn elem(w: u64) -> B128 {
+    B128::new(w as u128)
+}
+
+/// Where every flush of every chip lies: `at[side][chip][i]` for its i-th flush of that side.
+struct Stack {
+    log_len: usize,
+    at: [Vec<Vec<usize>>; 2],
+    /// How many tuples each side has, those without a tag included.
+    tuples: [usize; 2],
+}
+
+impl Stack {
+    fn new(chips: &[(&Chip, usize)]) -> Self {
+        let mut order: Vec<usize> = (0..chips.len()).collect();
+        order.sort_by_key(|i| std::cmp::Reverse(chips[*i].1));
+        let mut tuples: Vec<usize> = vec![];
+        let at = [true, false].map(|push| {
+            let mut next = 0;
+            let mut at = vec![vec![]; chips.len()];
+            for &i in &order {
+                for _ in side(chips[i].0, push) {
+                    at[i].push(next);
+                    next += 1 << chips[i].1;
+                }
+            }
+            tuples.push(next);
+            at
+        });
+        Self {
+            log_len: tuples[0].max(tuples[1]).max(2).next_power_of_two().ilog2() as usize,
+            at,
+            tuples: [tuples[0], tuples[1]],
+        }
+    }
+}
+
+fn side(chip: &Chip, push: bool) -> impl Iterator<Item = &Flush> {
+    chip.flushes.iter().filter(move |f| f.push == push)
+}
+
+/// Only the chips decide how many numbers are drawn.
+fn n_gammas(chips: &[(&Chip, usize)]) -> usize {
+    1 + chips
+        .iter()
+        .flat_map(|(c, _)| &c.flushes)
+        .map(|f| f.words.len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Which bits of the committed words a claim adds up, and with what weight: `weights[word * 64 + bit]`. Also what doesn't depend on the witness.
+fn weights(chip: &Chip, scales: &[Vec<B128>; 2], gammas: &[B128]) -> (Vec<B128>, B128) {
+    let mut out = vec![B128::ZERO; (chip.n_words() * 64).next_power_of_two().max(128)];
+    let mut fixed = B128::ZERO;
+    for (push, scales) in [true, false].into_iter().zip(scales) {
+        for (f, scale) in side(chip, push).zip(scales) {
+            for (j, l) in std::iter::once(&f.on).chain(&f.words).enumerate() {
+                let by = *scale * gammas[j] * if j == 0 { elem(f.tag) } else { B128::ONE };
+                fixed += by * elem(l.constant);
+                for t in &l.terms {
+                    // Where each bit of the word goes to, found by shifting it.
+                    for bit in 0..64 {
+                        let moved = t.shifts[1]
+                            .apply(t.shifts[0].apply(binius_core::Word(1 << bit)))
+                            .0;
+                        if moved != 0 {
+                            out[t.word as usize * 64 + bit] += by * elem(moved);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (out, fixed)
+}
+
+/// `eq` of an aligned block's index and the high coordinates.
+fn block_eq<E: FieldOps>(at: usize, log_block: usize, point: &[E]) -> E {
+    (log_block..point.len())
+        .map(|k| {
+            if at >> k & 1 == 1 {
+                point[k].clone()
+            } else {
+                E::one() - point[k].clone()
+            }
+        })
+        .product()
+}
+
+fn boundary_products(boundary: &Boundary, beta: &B128, gammas: &[B128]) -> [B128; 2] {
+    [&boundary.push, &boundary.pull].map(|side| {
+        side.iter()
+            .map(|(tag, words)| {
+                *beta
+                    + gammas[0] * elem(*tag)
+                    + words
+                        .iter()
+                        .zip(&gammas[1..])
+                        .map(|(w, g)| *g * elem(*w))
+                        .sum::<B128>()
+            })
+            .product()
+    })
+}
+
+fn power<E: FieldOps>(base: &E, n: usize) -> E {
+    let mut out = E::one();
+    for bit in (0..usize::BITS - n.leading_zeros()).rev() {
+        out = out.clone() * out;
+        if n >> bit & 1 == 1 {
+            out *= base.clone();
+        }
+    }
+    out
+}
+
+/// The weight of every flush of a chip in the claims on both sides.
+fn scales(
+    stack: &Stack,
+    chip: usize,
+    log_rows: usize,
+    point: &[B128],
+    lambda: B128,
+) -> [Vec<B128>; 2] {
+    [B128::ONE, lambda]
+        .into_iter()
+        .enumerate()
+        .map(|(s, by)| {
+            stack.at[s][chip]
+                .iter()
+                .map(|at| block_eq(*at, log_rows, point) * by)
+                .collect()
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("two sides")
+}
+
+/// What both sides' products are multiplied with: the tuples of the boundary, and those that one side lacks. A tuple of zeros is worth `beta`. Rows that say nothing push and pull such tuples, not
+/// equally many of both.
+fn known_products(boundary: &Boundary, stack: &Stack, beta: B128, gammas: &[B128]) -> [B128; 2] {
+    let [push, pull] = boundary_products(boundary, &beta, gammas);
+    let [pushed, pulled] = [
+        stack.tuples[0] + boundary.push.len(),
+        stack.tuples[1] + boundary.pull.len(),
+    ];
+    [
+        push * power(&beta, pulled.saturating_sub(pushed)),
+        pull * power(&beta, pushed.saturating_sub(pulled)),
+    ]
+}
+
+/// What the claim at the point is made of beside the witness: the tuples' beta, constants, and the ones that no tuple covers.
+fn known_rest(
+    scales: &[[Vec<B128>; 2]],
+    fixed: impl Iterator<Item = B128>,
+    beta: B128,
+    lambda: B128,
+) -> B128 {
+    B128::ONE
+        + lambda
+        + scales
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|s| *s * (beta - B128::ONE))
+            .sum::<B128>()
+        + fixed.sum::<B128>()
+}
+
+/// Values that follow from the program, what a run shows, and the random numbers. The prover says them in the open, and the verifier computes them outside of the argument: what proves a proof (for
+/// hiding) then doesn't grow with the program.
+#[must_use]
+pub struct Known<E> {
+    pub drawn: Vec<E>,
+    pub claimed: Vec<E>,
+}
+
+impl Known<B128> {
+    pub fn check(&self, chips: &[(&Chip, usize)], boundary: &Boundary) -> Result<(), Error> {
+        let stack = Stack::new(chips);
+        if boundary
+            .push
+            .iter()
+            .chain(&boundary.pull)
+            .any(|(_, words)| words.len() >= n_gammas(chips))
+        {
+            return Err("a tuple that no chip could take".into());
+        }
+        let mut drawn = self.drawn.as_slice();
+        let mut take = |n: usize| {
+            let (a, b) = drawn.split_at(n);
+            drawn = b;
+            a
+        };
+        let beta = take(1)[0];
+        let gammas = take(n_gammas(chips));
+        let point = take(stack.log_len);
+        let lambda = take(1)[0];
+        let scales: Vec<_> = chips
+            .iter()
+            .enumerate()
+            .map(|(i, (_, n))| scales(&stack, i, *n, point, lambda))
+            .collect();
+        let weights: Vec<_> = chips
+            .iter()
+            .zip(&scales)
+            .map(|((c, _), s)| weights(c, s, gammas))
+            .collect();
+        let mut values = known_products(boundary, &stack, beta, gammas).to_vec();
+        values.push(known_rest(
+            &scales,
+            weights.iter().map(|w| w.1),
+            beta,
+            lambda,
+        ));
+        for (w, _) in &weights {
+            let eq = eq_ind_partial_eval_scalars(take(w.len().ilog2() as usize));
+            values.push(w.iter().zip(eq).map(|(w, e)| *w * e).sum());
+        }
+        if values == self.claimed {
+            Ok(())
+        } else {
+            Err("the proof is not about this program and this output".into())
+        }
+    }
+}
+
+/// A claim on a chip's committed table: its value at `[bit(6) | row | word]`.
+pub struct Claim<E> {
+    pub chip: usize,
+    pub point: Vec<E>,
+    pub value: E,
+}
+
+pub fn prove<P, A, C>(
+    chips: &[(&Chip, usize)],
+    columns: &[&Columns],
+    boundary: &Boundary,
+    channel: &mut C,
+    alloc: &A,
+) -> Vec<Claim<B128>>
+where
+    P: PackedField<Scalar = B128> + WideMul,
+    <P as WideMul>::Output: Send,
+    A: Allocator,
+    C: IPProverChannel<B128>,
+{
+    let beta = channel.sample();
+    let gammas = channel.sample_many(n_gammas(chips));
+    let stack = Stack::new(chips);
+
+    let provers_and_products = [true, false].map(|push| {
+        let mut leaves = alloc.alloc::<P>(1 << stack.log_len.saturating_sub(P::LOG_WIDTH));
+        leaves.resize(1 << stack.log_len.saturating_sub(P::LOG_WIDTH), P::one());
+        for (i, (chip, log_rows)) in chips.iter().enumerate() {
+            assert!(
+                *log_rows >= P::LOG_WIDTH,
+                "a chip has at least as many rows as fit a vector"
+            );
+            for (f, at) in side(chip, push).zip(&stack.at[!push as usize][i]) {
+                fingerprints(
+                    f,
+                    columns[i],
+                    beta,
+                    &gammas,
+                    &mut leaves[at >> P::LOG_WIDTH..(at + (1 << log_rows)) >> P::LOG_WIDTH],
+                );
+            }
+        }
+        let (prover, product) = ProdcheckProver::new(
+            stack.log_len,
+            alloc,
+            FieldBuffer::new(stack.log_len, leaves),
+        );
+        (prover, product.get(0))
+    });
+    let [(push, product_push), (pull, product_pull)] = provers_and_products;
+    known_products(boundary, &stack, beta, &gammas)
+        .into_iter()
+        .for_each(|v| channel.send_public_claim(v));
+    channel.send_many(&[product_push, product_pull]);
+    let selector = channel.sample();
+    let BatchProveOutput { eval_point, evals } = batch_prove(
+        vec![push, pull],
+        vec![product_push, product_pull],
+        vec![selector],
+        vec![],
+        channel,
+    );
+    let point = &eval_point[1..];
+    channel.send_many(&evals);
+    let lambda = channel.sample();
+
+    let scales: Vec<_> = chips
+        .iter()
+        .enumerate()
+        .map(|(i, (_, n))| scales(&stack, i, *n, point, lambda))
+        .collect();
+    // One claim per chip on what its tuples add up to at the point
+    let folded: Vec<_> = chips
+        .par_iter()
+        .enumerate()
+        .map(|(i, (chip, log_rows))| {
+            let (weights, fixed) = weights(chip, &scales[i], &gammas);
+            let mut bits = fold_rows(columns[i], &point[..*log_rows]);
+            bits.resize(weights.len(), B128::ZERO);
+            (weights, bits, fixed)
+        })
+        .collect();
+    channel.send_public_claim(known_rest(
+        &scales,
+        folded.iter().map(|f| f.2),
+        beta,
+        lambda,
+    ));
+    for (weights, bits, _) in &folded {
+        channel.send_one(weights.iter().zip(bits).map(|(w, b)| *w * *b).sum());
+    }
+    folded
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mut weights, mut bits, _))| {
+            let mut challenges = vec![];
+            // Low variables first
+            while bits.len() > 1 {
+                let (mut one, mut infinity) = (B128::ZERO, B128::ZERO);
+                for (w, b) in weights
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(bits.as_chunks::<2>().0)
+                {
+                    one += w[1] * b[1];
+                    infinity += (w[0] + w[1]) * (b[0] + b[1]);
+                }
+                channel.send_many(&[one, infinity]);
+                let r = channel.sample();
+                for v in [&mut weights, &mut bits] {
+                    for k in 0..v.len() / 2 {
+                        v[k] = v[2 * k] + r * (v[2 * k] + v[2 * k + 1]);
+                    }
+                    v.truncate(v.len() / 2);
+                }
+                challenges.push(r);
+            }
+            channel.send_one(bits[0]);
+            channel.send_public_claim(weights[0]);
+            Claim {
+                chip: i,
+                point: [&challenges[..6], &point[..chips[i].1], &challenges[6..]].concat(),
+                value: bits[0],
+            }
+        })
+        .collect()
+}
+
+/// Whoever calls it has to check what is `Known` too.
+pub fn verify<C>(
+    chips: &[(&Chip, usize)],
+    channel: &mut C,
+) -> Outcome<Vec<Claim<C::Elem>>, Known<C::Elem>>
+where
+    C: IPVerifierChannel<B128>,
+    C::Elem: FieldOps<Scalar = B128> + From<B128>,
+{
+    let beta = channel.sample();
+    let gammas = channel.sample_many(n_gammas(chips));
+    let stack = Stack::new(chips);
+
+    let known_push = channel.recv_public_claim()?;
+    let known_pull = channel.recv_public_claim()?;
+    let [product_push, product_pull] = channel.recv_array()?;
+    channel.assert_zero(
+        product_push.clone() * known_push.clone() - product_pull.clone() * known_pull.clone(),
+    )?;
+    let selector = channel.sample();
+    let mix = |a: C::Elem, b: C::Elem, r: &C::Elem| a.clone() + r.clone() * (a + b);
+    let claim = MultilinearEvalClaim {
+        eval: mix(product_push, product_pull, &selector),
+        point: vec![selector],
+    };
+    let MultilinearEvalClaim { eval, point } =
+        prodcheck::verify::<B128, _>(stack.log_len, claim, channel)?;
+    let [eval_push, eval_pull] = channel.recv_array()?;
+    channel.assert_zero(eval - mix(eval_push.clone(), eval_pull.clone(), &point[0]))?;
+    let point = &point[1..];
+    let lambda = channel.sample();
+
+    let rest = channel.recv_public_claim()?;
+    let sums = channel.recv_many(chips.len())?;
+    channel.assert_zero(
+        eval_push + lambda.clone() * eval_pull
+            - rest.clone()
+            - sums.iter().cloned().sum::<C::Elem>(),
+    )?;
+
+    let mut claims = vec![];
+    let mut known = Known {
+        drawn: [&[beta], &gammas[..], point, &[lambda]].concat(),
+        claimed: vec![known_push, known_pull, rest],
+    };
+    for (i, mut sum) in sums.into_iter().enumerate() {
+        let mut challenges = vec![];
+        for _ in 0..(chips[i].0.n_words() * 64)
+            .next_power_of_two()
+            .max(128)
+            .ilog2()
+        {
+            let [one, infinity] = channel.recv_array()?;
+            let r = channel.sample();
+            // The value at 0 is what the sum leaves for it
+            let zero = sum - one.clone();
+            sum = zero.clone()
+                + r.clone() * (one - zero)
+                + infinity * r.clone() * (r.clone() - C::Elem::one());
+            challenges.push(r);
+        }
+        let value = channel.recv_one()?;
+        let weight = channel.recv_public_claim()?;
+        channel.assert_zero(sum - weight.clone() * value.clone())?;
+        known.drawn.extend_from_slice(&challenges);
+        known.claimed.push(weight);
+        claims.push(Claim {
+            chip: i,
+            point: [&challenges[..6], &point[..chips[i].1], &challenges[6..]].concat(),
+            value,
+        });
+    }
+    Ok((claims, known))
+}
+
+/// The leaves of one tuple column.
+fn fingerprints<P>(f: &Flush, columns: &Columns, beta: B128, gammas: &[B128], out: &mut [P])
+where
+    P: PackedField<Scalar = B128> + WideMul,
+{
+    const TILE: usize = 256;
+    let by: Vec<P> = gammas
+        .iter()
+        .enumerate()
+        .map(|(j, g)| P::broadcast(if j == 0 { *g * elem(f.tag) } else { *g }))
+        .collect();
+    let beta = P::broadcast(beta);
+    out.par_chunks_mut(TILE >> P::LOG_WIDTH)
+        .enumerate()
+        .for_each(|(tile, out)| {
+            let n = out.len() << P::LOG_WIDTH;
+            let mut words = [0u64; TILE];
+            let mut sums: [<P as WideMul>::Output; TILE] =
+                std::array::from_fn(|_| Default::default());
+            for (l, g) in std::iter::once(&f.on).chain(&f.words).zip(&by) {
+                columns.eval_into(l, tile * TILE, &mut words[..n]);
+                for (s, w) in sums.iter_mut().zip(words[..n].chunks(P::WIDTH)) {
+                    *s += P::wide_mul(P::from_fn(|i| elem(w[i])), *g);
+                }
+            }
+            for (o, s) in out.iter_mut().zip(sums) {
+                *o = beta + P::reduce(s);
+            }
+        });
+}
+
+/// Every bit of every column, summed over the rows with the weights `eq(point, row)`.
+fn fold_rows(columns: &Columns, point: &[B128]) -> Vec<B128> {
+    // The weights are a product of those over 128 rows and those over blocks of them, so the subset sums of the first are made once.
+    let low = eq_ind_partial_eval_scalars(&point[..point.len().min(7)]);
+    let high = eq_ind_partial_eval_scalars(&point[point.len().min(7)..]);
+    let tables: Vec<[B128; 256]> = low
+        .chunks(8)
+        .map(|w| {
+            let mut t = [B128::ZERO; 256];
+            for s in 1..256usize {
+                let bit = s.trailing_zeros() as usize;
+                t[s] = t[s & (s - 1)] + w.get(bit).copied().unwrap_or(B128::ZERO);
+            }
+            t
+        })
+        .collect();
+    columns
+        .words
+        .par_chunks(1 << columns.log_rows)
+        .flat_map_iter(|column| {
+            let mut total = [B128::ZERO; 64];
+            for (block, h) in column.chunks(low.len()).zip(&high) {
+                let mut sum = [B128::ZERO; 64];
+                for (rows, t) in block.chunks(8).zip(&tables) {
+                    let mut m = [0u64; 8];
+                    m[..rows.len()].copy_from_slice(rows);
+                    if m == [0; 8] {
+                        continue;
+                    }
+                    // Byte k of `m` belongs to bits 8k..8k+8: each such square of 8 by 8 bits is turned
+                    for k in 0..8 {
+                        let mut x = 0u64;
+                        for (r, w) in m.iter().enumerate() {
+                            x |= (w >> (8 * k) & 0xff) << (8 * r);
+                        }
+                        let x = transpose8(x);
+                        for b in 0..8 {
+                            sum[8 * k + b] += t[(x >> (8 * b) & 0xff) as usize];
+                        }
+                    }
+                }
+                for (t, s) in total.iter_mut().zip(sum) {
+                    *t += s * *h;
+                }
+            }
+            total
+        })
+        .collect()
+}
+
+#[inline]
+fn transpose8(mut x: u64) -> u64 {
+    let t = (x ^ (x >> 7)) & 0x00aa_00aa_00aa_00aa;
+    x ^= t ^ (t << 7);
+    let t = (x ^ (x >> 14)) & 0x0000_cccc_0000_cccc;
+    x ^= t ^ (t << 14);
+    let t = (x ^ (x >> 28)) & 0x0000_0000_f0f0_f0f0;
+    x ^ t ^ (t << 28)
+}
