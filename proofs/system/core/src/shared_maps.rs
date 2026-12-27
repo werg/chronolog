@@ -65,14 +65,13 @@ pub fn whole_blocks(bytes: u64) -> u64 {
 }
 
 /// Find 4 KiB blocks in `slice` (which stands at `offset` inside `content`) that differ from `content`.
-pub fn diff_blocks(content: &[u8], offset: u64, slice: &[u8]) -> Vec<(usize, usize)> {
+pub fn diff_blocks(content: &[u8], slice: &[u8]) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let off = offset as usize;
-    let shown = slice.len().min(content.len().saturating_sub(off));
+    let shown = slice.len().min(content.len());
     let mut pos = 0;
     while pos < shown {
         let end = (pos + MAP_BLOCK as usize).min(shown);
-        if slice[pos..end] != content[off + pos..off + end] {
+        if slice[pos..end] != content[pos..end] {
             if let Some(last) = ranges.last_mut() {
                 if last.1 == pos {
                     last.1 = end;

@@ -15,6 +15,7 @@
 //! sockets, `map_shared`, `poll_oneoff`, spawning a CAS program by reference, and JSON numbers that are
 //! not safe integers.
 
+use crate::content::Content;
 use crate::json::{decode_utf8, js_cmp, Json, ParseError};
 use crate::schedule::{PROCESS_PIPE_ATOMIC, PROCESS_PIPE_CAPACITY, Blocked, End as PipeSide, FutexWord, Pick, PipeEnd, ProcessEnd, ProcessSchedule};
 use crate::shared_maps::{self, ProcessMaps, SharedMap, SharedTarget};
@@ -22,7 +23,6 @@ use crate::sockets::{self, Passed, Endpoint, EndpointKind, Net};
 use crate::vfs::{self, NodeKind, Stat, Vfs};
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
-use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -57,6 +57,7 @@ const ERRNO_INVAL: u32 = 28;
 const ERRNO_ISCONN: u32 = 30;
 const ERRNO_MFILE: u32 = 33;
 const ERRNO_MSGSIZE: u32 = 35;
+const ERRNO_NOEXEC: u32 = 45;
 const ERRNO_NOENT: u32 = 44;
 const ERRNO_NOMEM: u32 = 48;
 const ERRNO_NOSPC: u32 = 51;
@@ -268,7 +269,7 @@ pub struct OpenFd {
     write_only: bool,
     append: bool,
     offset: i64,
-    data: Rc<Vec<u8>>,
+    data: Content,
     /// A drive file as the run found it, which no write has changed yet: `PagedFile`'s base.
     base: bool,
     package_dir: Option<Vec<vfs::DirItem>>,
@@ -280,7 +281,7 @@ pub struct OpenFd {
 
 impl OpenFd {
     fn new(kind: FdKind, path: &str, writable: bool, append: bool, data: Vec<u8>) -> OpenFd {
-        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: Rc::new(data), base: false, package_dir: None, file: 0, detached: false }
+        OpenFd { refs: 1, kind, path: String::from(path), writable, write_only: false, append, offset: 0, data: data.into(), base: false, package_dir: None, file: 0, detached: false }
     }
     /// The root directory, which a program has open at 3 when it starts.
     fn root() -> OpenFd {
@@ -291,7 +292,7 @@ impl OpenFd {
         self.refs > 0 && self.kind == FdKind::File && !self.detached && self.path == path
     }
     fn size(&self) -> u64 {
-        self.data.len() as u64
+        self.data.len()
     }
 }
 
@@ -597,13 +598,13 @@ impl Shared {
         }
         self.charge_host(inst, st.size as u64)?;
         if let Some(d) = self.descs.iter().find(|d| d.opens(&path)) {
-            return Ok(Ok(Some(d.data.as_ref().clone())));
+            return Ok(Ok(Some(d.data.whole()?)));
         }
-        if let Some(bytes) = self.vfs.open_committed(&path)? {
-            return Ok(Ok(Some(bytes)));
+        if let Some(file) = self.vfs.open_stored(&path)? {
+            return Ok(Ok(Some(file.whole()?)));
         }
         let (overlay, _) = self.vfs.read_overlay(&path);
-        Ok(Ok(Some(overlay.as_ref().clone())))
+        Ok(Ok(Some(overlay.whole()?)))
     }
     /// `chargeHost(bytes, items)`: a call, the bytes it moves and the list it walks.
     fn charge_call(&mut self, inst: &mut dyn Instance, bytes: u64, items: u64) -> Result<(), Stop> {
@@ -903,10 +904,21 @@ impl Shared {
         self.all_maps.get(&pid).map_or(FutexWord::Local(at), |pm| pm.word(at))
     }
 
-    fn target_bytes(&self, target: SharedTarget) -> &[u8] {
+    fn target_len(&self, target: SharedTarget) -> usize {
         match target {
-            SharedTarget::File { desc, .. } => &self.descs[desc].data,
-            SharedTarget::Anon(idx) => &self.anon_buffers[idx],
+            SharedTarget::File { desc, .. } => self.descs[desc].size() as usize,
+            SharedTarget::Anon(idx) => self.anon_buffers[idx].len(),
+        }
+    }
+    /// What a mapped file or buffer has at `from`, all of which must be there.
+    fn target_part(&self, target: SharedTarget, from: usize, len: usize) -> Result<Vec<u8>, Stop> {
+        match target {
+            SharedTarget::File { desc, .. } => {
+                let mut out = alloc::vec![0; len];
+                self.descs[desc].data.read(from as u64, &mut out)?;
+                Ok(out)
+            }
+            SharedTarget::Anon(idx) => Ok(self.anon_buffers[idx][from..from + len].to_vec()),
         }
     }
 
@@ -936,10 +948,8 @@ impl Shared {
             self.charge_host(inst, to - from)?;
             let at = (u64::from(addr) + (from - offset)) as usize;
             let len = (to - from) as usize;
-            let content = self.target_bytes(target);
-            let from_u = from as usize;
-            let there = len.min(content.len().saturating_sub(from_u));
-            let slice = if there > 0 { content[from_u..from_u + there].to_vec() } else { Vec::new() };
+            let there = len.min(self.target_len(target).saturating_sub(from as usize));
+            let slice = if there > 0 { self.target_part(target, from as usize, there)? } else { Vec::new() };
             let mem = inst.memory();
             if there > 0 {
                 mem[at..at + there].copy_from_slice(&slice);
@@ -965,7 +975,7 @@ impl Shared {
                         continue;
                     }
                 }
-                let content_len = self.target_bytes(m.target).len();
+                let content_len = self.target_len(m.target);
                 let shown = (m.len as usize).min(content_len.saturating_sub(m.offset as usize));
                 if shown > 0 {
                     out.push((m.clone(), shown));
@@ -984,8 +994,8 @@ impl Shared {
             for (m, shown) in &written {
                 let start = m.addr as usize;
                 let slice = &mem[start..start + *shown];
-                let content = self.target_bytes(m.target);
-                for (from, to) in shared_maps::diff_blocks(content, m.offset, slice) {
+                let content = self.target_part(m.target, m.offset as usize, *shown)?;
+                for (from, to) in shared_maps::diff_blocks(&content, slice) {
                     changes.push((m.clone(), from, to, slice[from..to].to_vec()));
                 }
             }
@@ -1697,31 +1707,32 @@ impl Process {
         sh.unlock_path(self.table.net, path);
     }
 
-    /// Change the content of the file and of all who have it open.
-    fn mutate_file(sh: &mut Shared, index: usize, f: impl FnOnce(&mut Vec<u8>)) {
+    /// Change the content of the file and of all who have it open: `keep` bytes of it stay at most.
+    fn mutate_file(sh: &mut Shared, index: usize, keep: u64, f: impl FnOnce(&mut Vec<u8>)) -> Result<(), Stop> {
         let path = sh.descs[index].path.clone();
         let sharers = Self::sharers(sh, index);
         // The others and the overlay hold the same bytes. They let go of them, so that the change
         // does not copy the whole file.
         for &i in &sharers {
-            sh.descs[i].data = Rc::default();
+            sh.descs[i].data = Content::default();
         }
         if let (false, Some((ns_tmp, sub))) = (sh.descs[index].detached, overlay_slot(&path)) {
             let map = if ns_tmp { &mut sh.vfs.tmp_nodes } else { &mut sh.vfs.mnt_overlay };
             if let Some(node) = map.get_mut(&sub) {
-                if Rc::ptr_eq(&node.bytes, &sh.descs[index].data) {
-                    node.bytes = Rc::new(Vec::new());
+                if node.bytes.shares(&sh.descs[index].data) {
+                    node.bytes = Content::default();
                 }
             }
         }
         let d = &mut sh.descs[index];
-        f(Rc::make_mut(&mut d.data));
+        f(d.data.to_change(keep)?);
         d.base = false;
         let data = d.data.clone();
         for i in sharers {
             sh.descs[i].data = data.clone();
             sh.descs[i].base = false;
         }
+        Ok(())
     }
 
     /// The file `fd` when the program may change it, or the error for that.
@@ -1763,7 +1774,7 @@ impl Process {
         sh.charge_host(inst, bytes + stays)?;
         sh.vfs.held += stays + if size < sh.descs[index].size() { PAGE } else { 0 };
         if changed {
-            Self::mutate_file(sh, index, |data| change(inst.memory(), data));
+            Self::mutate_file(sh, index, size, |data| change(inst.memory(), data))?;
         }
         sh.sync_vfs_clock();
         let OpenFd { path, data, base, detached, .. } = &sh.descs[index];
@@ -2660,7 +2671,7 @@ impl Process {
                     return Ok(ERRNO_EXIST);
                 }
                 sh.sync_vfs_clock();
-                sh.vfs.write_file_shared(&full, Rc::default(), false, Some(vfs::MODE_FIFO | i64::from(u(3))))
+                sh.vfs.write_file_shared(&full, Content::default(), false, Some(vfs::MODE_FIFO | i64::from(u(3))))
             }
             ("wasi_ext", "fifo_opened") => {
                 sh.charge_host(inst, 0)?;
@@ -2777,8 +2788,8 @@ impl Process {
             let mem = inst.memory();
             for part in parts {
                 let d = &mut sh.descs[i];
-                let (from, len) = (d.offset as usize, part.len());
-                mem[part].copy_from_slice(&d.data[from..from + len]);
+                let (from, len) = (d.offset as u64, part.len());
+                d.data.read(from, &mut mem[part])?;
                 d.offset += len as i64;
             }
             set_u32(mem, u64::from(nread), total as u32)?;
@@ -3016,11 +3027,8 @@ impl Process {
         let (data, base) = match shared {
             _ if trunc => Default::default(),
             Some(i) => (sh.descs[i].data.clone(), sh.descs[i].base),
-            None => match sh.vfs.open_committed(&full)? {
-                Some(bytes) => {
-                    sh.vfs.held += bytes.len() as u64;
-                    (Rc::new(bytes), true)
-                }
+            None => match sh.vfs.open_stored(&full)? {
+                Some(file) => (file, true),
                 None => sh.vfs.read_overlay(&full),
             },
         };
@@ -4464,7 +4472,10 @@ impl Process {
             let Some(pkg) = sh.package_ref(name).map(String::from) else {
                 return Ok(ERRNO_NOENT);
             };
-            let exe = sh.resolve(&pkg, name)?;
+            let exe = match sh.resolve(&pkg, name) {
+                Err(_) if sh.vfs.packages.only_files(name)? => return Ok(ERRNO_NOEXEC),
+                exe => exe?,
+            };
             let launch = Launch {
                 args: args.clone(),
                 env: merge_env(&sh.executables[exe].env, env.as_deref().unwrap_or(&self.env)),

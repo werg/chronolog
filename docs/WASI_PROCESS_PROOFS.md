@@ -72,7 +72,7 @@ staged commands and writes, which the reducer applies as it does for an executed
 journal its proof must commit, the observed read set and the witness the guest opens
 (`chronolog-wasi-proof-input/v4`, which every prover reads with `chronolog_wasi_proof_core::request`):
 - the committed drive entries and listings the run observed;
-- every Merkle page-file node of the files it opened;
+- the nodes of the store that it opened, of the drive's files in pages and of its packages;
 - the recorded log and SQL answers;
 - the account lookups.
 
@@ -495,6 +495,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 
 ## What is not covered
 
+- **Files of packages.** The guests of RISC Zero and SP1 prove no run that reads one under `/pkg`, `/bin` or `/usr`. The Wasm-native
+  system does ([proofs/system](../proofs/system/README.md)), but for packages in an unusual form (`package_form`, `package_both`).
 - **Imports outside the profile:** CAS reads (`cas_get`, `cas_put`), `deflate_raw` and
   `inflate_raw`, `zk_verify` of a proof that doesn't hold, spawning a program by CAS reference, and non-integer JSON numbers in topic answers. A program may import
   them: the guest refuses the run once one is called.
