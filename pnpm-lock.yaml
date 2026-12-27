@@ -203,6 +203,9 @@ importers:
       '@chronolog/records':
         specifier: workspace:*
         version: link:../records
+      '@chronolog/state-tree':
+        specifier: workspace:*
+        version: link:../state-tree
       '@jitl/quickjs-ng-wasmfile-release-sync':
         specifier: 0.32.0
         version: 0.32.0

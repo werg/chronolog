@@ -47,6 +47,7 @@
     "@chronolog/prolly": "workspace:*",
     "@chronolog/protocol": "workspace:*",
     "@chronolog/records": "workspace:*",
+    "@chronolog/state-tree": "workspace:*",
     "@jitl/quickjs-ng-wasmfile-release-sync": "0.32.0",
     "binaryen": "123.0.0",
     "quickjs-emscripten-core": "0.32.0"

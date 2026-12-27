@@ -30,6 +30,9 @@ of its own (written `K_…`), so no node can pass for one of another use. Any BL
 
 **A map** places an entry by the hash of its key, one bit a level.
 - A key is hashed with its kind (text, bytes, whole number), so `1` and `"1"` are two keys.
+- **The key of an amount** has a kind of its own (4) before that, and the key of a map of amounts another (5). Under the one stands only a whole number that isn't below zero, under the other only a map with such
+  keys. An amount is a path's last step, and from the first map of amounts on there are no other keys on the way. So a path says by itself whether it leads to an amount, or can have some below it. In an entry
+  such a step is the list `[4, key]` or `[5, key]`. A value that is written as a whole has none in it: each amount is written by itself.
 - A part of the tree with exactly one entry *is* that leaf; an empty part is a constant. So the shape depends only
   on the content, never on the order of changes.
 - A path has about log2(n) + 1.3 steps of 32 bytes: under 1 KB among a million entries (computed). A key is
@@ -59,11 +62,10 @@ ones would have two roots.
   moves all items behind it.
 
 **The topics of a [batch program](BATCH_PROGRAMS.md)** stand under a member of their own, `tree`, each by the root of its own tree. The others stand under `topic`, and no topic
-under both. What a program failed to put into a topic stands under `waiting`, by topic, in the order of the log; a topic for which nothing waits is not there.
+under both.
 
 - The digest of the member `tree` is the root of a tree that has these topics and nothing else. So a path through all topics of a program needs nothing of the rest of the domain.
 - Nobody but the program's module looks into such a topic. Only the module knows which content its rows name; a value that looks like the name of content is none by itself.
-- What waits is part of the state: two domains that differ in nothing else have two roots.
 - When a topic goes over from one kind of program to the other, one step takes it out of the one member and puts it into the other.
 
 **The authority state** is a tree of the same kind. Its registers stand in maps and lists. Beside them the

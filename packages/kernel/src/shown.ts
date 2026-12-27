@@ -2,7 +2,7 @@
  * The parts `shown/<n>` of an entry: rows of another log's state, whose word that is, and their proof (docs/SHOWN.md). What stands in them is for whoever checks
  * them (`@chronolog/state-tree/shown`); here is only their form and how much there may be.
  */
-import { bytesToHex, isStep, type Path, type StepName } from '@chronolog/canonical'
+import { areSteps, bytesToHex, type Path, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { isDigest, signersOfWord, type EntryPart } from './entry.js'
 
@@ -43,7 +43,7 @@ export const MAX_SHOWN = 16
 export const MAX_SHOWN_ROWS = 64
 export const MAX_SHOWN_BYTES = 384 * 1024
 
-export const isPath = (v: unknown): v is Path => Array.isArray(v) && v.length > 0 && v.length <= 256 && v.every(isStep)
+export const isPath = (v: unknown): v is Path => Array.isArray(v) && v.length > 0 && v.length <= 256 && areSteps(v)
 const isSource = (v: unknown): v is SourceOf => Array.isArray(v) && v.length === 2 && isDigest(v[0]) && typeof v[1] === 'string' && v[1].length > 0
 export const isSelfSource = (v: unknown): v is SelfSource => Array.isArray(v) && v.length === 2 && v[0] === 'self' && typeof v[1] === 'string' && v[1].length > 0
 export const isZkShownProof = (v: unknown): v is ZkShownProof =>

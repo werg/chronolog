@@ -1,5 +1,5 @@
 import { written } from '../../peer-session/src/entries.fixture.js'
-import { DomainFoldEngine, ProgramRejectedError, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, TopicTree, type TreeMerged, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
+import { DomainFoldEngine, ProgramRejectedError, encodeKernelCbor, decodeKernelCbor, FoldInterruptedError, type AuthorityOracle, type BatchCommandBound, type BatchDomainProgram, type FoldedFact, type FoldRow, TopicTree, type TreeState, type EntryDraft, type LogEntry } from '@chronolog/kernel'
 import { bytesToHex, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
 import { createLogIdentity } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest'
 /** All a domain holds, as one digest, whatever this device finds its trees by. */
 const digestOf = (e: DomainFoldEngine): string => {
   const { trees, ...rest } = e.exportState()
-  return bytesToHex(sha256Sync(encodeKernelCbor({ ...rest, trees: trees?.map(([t, state, waiting]) => [t, state?.root ?? null, waiting]) ?? [] })))
+  return bytesToHex(sha256Sync(encodeKernelCbor({ ...rest, trees: trees?.map(([t, state]) => [t, state?.root ?? null]) ?? [] })))
 }
 
 const LOG_ID = 'a9'.repeat(32), LEDGER = 'b9'.repeat(32), OTHER = 'c9'.repeat(32), FEES = 'account/fees'
@@ -31,8 +31,6 @@ const usesOf = (s: Step): BatchCommandBound['uses'] => {
     : s.do === 'match' ? [{ name: s.from, how: 'write' }, { name: s.like, how: 'read' }, { name: FEES, how: 'add' }] : [{ name: s.object, how: 'write' }, { name: s.by, how: 'write' }, { name: FEES, how: 'add' }]
   return uses.filter((u, i) => uses.findIndex(v => v.name === u.name) === i)
 }
-/** What the program fails to put into a topic, whatever is there. */
-const STUCK = 13
 /** The rules, over numbers by topic: used by the ledger in maps with all of them, by the program with those it was given. */
 function judge(s: Step, get: (t: string) => number, write: (t: string, n: number) => void, add: (t: string, n: number) => void): string {
   const payer = s.do === 'pay' || s.do === 'match' ? s.from : s.by
@@ -51,7 +49,7 @@ interface Entry { readonly fact: LogEntry; readonly id: string; readonly step: S
 
 /** The ledger in plain maps. */
 function ledger(entries: readonly Entry[], begin: ReadonlyMap<string, number>) {
-  const held = new Map(begin), last = new Map<string, string>(), waiting: Record<string, number[]> = {}
+  const held = new Map(begin), last = new Map<string, string>()
   const outcome = new Map<string, string>(), read = new Map<string, string>(), counted = new Map<string, string>()
   for (const { fact, id, step, assumes, once } of entries) {
     const request = `${fact.by} ${once}`, earlier = once === undefined ? undefined : counted.get(request)
@@ -59,13 +57,13 @@ function ledger(entries: readonly Entry[], begin: ReadonlyMap<string, number>) {
     const uses = usesOf(step), first = uses[0]!.name
     const saw = uses.filter(u => u.how !== 'add').map(u => held.get(u.name) ?? 0)
     if (assumes !== undefined && (last.get(first) ?? null) !== assumes) { outcome.set(id, `ASSUMPTION_FAILED:${first}`); read.set(id, 'refused'); continue }
-    const code = judge(step, t => held.get(t) ?? 0, (t, n) => { held.set(t, n) }, (t, n) => { if (n === STUCK) (waiting[t] ??= []).push(n); else held.set(t, (held.get(t) ?? 0) + n) })
+    const code = judge(step, t => held.get(t) ?? 0, (t, n) => { held.set(t, n) }, (t, n) => { held.set(t, (held.get(t) ?? 0) + n) })
     outcome.set(id, code)
     read.set(id, JSON.stringify(saw))
     if (code === 'accepted' && once !== undefined) counted.set(request, id)
     if (code === 'accepted') for (const u of uses) if (u.how === 'write') last.set(u.name, id)
   }
-  return { held: Object.fromEntries([...held].filter(([, n]) => n !== 0).sort(([a], [b]) => a < b ? -1 : 1)), last: Object.fromEntries([...last].sort(([a], [b]) => a < b ? -1 : 1)), waiting, outcome, read }
+  return { held: Object.fromEntries([...held].filter(([, n]) => n !== 0).sort(([a], [b]) => a < b ? -1 : 1)), last: Object.fromEntries([...last].sort(([a], [b]) => a < b ? -1 : 1)), outcome, read }
 }
 
 /** A device's program: its states are numbers in a store of nodes by hash. */
@@ -101,22 +99,20 @@ class Program implements BatchDomainProgram {
       if (this.random() < 0.2) await new Promise(resolve => setTimeout(resolve, 1))
       if (this.faults > 0 && this.random() < 0.3) { this.faults--; throw new FoldInterruptedError({ reason: 'missing-content', missing: ['d'.repeat(64)] }) }
       this.ran.push(entry.id)
-      const step = decodeKernelCbor(input) as Step, wrote = new Set<string>(), adds: [string, Uint8Array][] = [], waiting: [string, Uint8Array][] = []
+      const step = decodeKernelCbor(input) as Step, wrote = new Set<string>(), adds: [string, Uint8Array][] = []
       const get = (t: string) => { if (!now.has(t)) throw new Error(`not given: ${t}`); return now.get(t)! }
       const code = judge(step, get, (t, n) => { now.set(t, n); wrote.add(t) }, (t, n) => {
         if (n === 0) return
-        const add = [t, encodeKernelCbor(n)] as [string, Uint8Array]
-        adds.push(add)
-        if (now.has(t)) { if (n === STUCK) waiting.push(add); else now.set(t, now.get(t)! + n) }
+        adds.push([t, encodeKernelCbor(n)])
+        if (now.has(t)) now.set(t, now.get(t)! + n)
       })
-      done({ code, stage: 'rules', fuel: 5, answer: new Uint8Array(), states: [...wrote].map(t => [t, this.tree(now.get(t)!)] as const), adds, waiting })
+      done({ code, stage: 'rules', fuel: 5, answer: new Uint8Array(), states: [...wrote].map(t => [t, this.tree(now.get(t)!)] as const), adds })
     }
   }
-  async merge(_topic: string, state: TreeState | null, adds: readonly Uint8Array[]): Promise<TreeMerged> {
+  async merge(_topic: string, state: TreeState | null, adds: readonly Uint8Array[]): Promise<TreeState | null> {
     this.merges++
     await Promise.resolve()
-    const all = adds.map(add => decodeKernelCbor(add) as number)
-    return { state: this.tree(all.reduce((n, add) => add === STUCK ? n : n + add, this.#read(state))), waiting: all.flatMap((n, i) => n === STUCK ? [i] : []) }
+    return this.tree(adds.reduce((n, add) => n + (decodeKernelCbor(add) as number), this.#read(state)))
   }
 }
 
@@ -151,12 +147,11 @@ function entryOf(random: () => number, at: number, before: readonly Entry[]): En
   return { fact, id: fact.id, step, at, assumes, once }
 }
 const held = async (e: DomainFoldEngine, program: Program) => Object.fromEntries((await e.batchTopics()).filter(([, tree]) => tree.state !== null).map(([t, tree]) => [t, program.number(tree.state)]))
-const waits = async (e: DomainFoldEngine) => Object.fromEntries((await e.batchTopics()).filter(([, tree]) => tree.waiting.length > 0).map(([t, tree]) => [t, tree.waiting.map(add => decodeKernelCbor(add))]))
 const row = (entry: LogEntry, folded?: FoldedFact, committed?: (f: FoldedFact) => void): FoldRow => ({ entry, authority: oracle, authorityPosition: entry.head.at!, ...(folded ? { folded } : {}), ...(committed ? { committed } : {}) })
 
 describe('a program over several topics', () => {
   it('folds as the entries one by one, whatever arrives late or goes, and runs again only who read something else', async () => {
-    let left = 0, again = 0, needless = 0, possible = 0, waited = 0, counted = 0
+    let left = 0, again = 0, needless = 0, possible = 0, counted = 0
     for (let seed = 1; seed <= 80; seed++) {
       const random = mulberry(seed)
       let entries: Entry[] = []
@@ -183,10 +178,7 @@ describe('a program over several topics', () => {
         const now = ledger(entries, begin)
         const { e, ran, outcomes } = await fold(entries)
         expect(await held(e, program), where).toEqual(now.held)
-        // Each once and in the order of the log, whenever and with whatever else it was merged
-        expect(await waits(e), where).toEqual(now.waiting)
         counted += outcomes.filter(o => o.reason?.startsWith('operation:counted') === true).length
-        waited += Object.values(now.waiting).filter(w => w.length > 1).length
         expect(Object.fromEntries([...e.foldHeads().topics].sort(([a], [b]) => a < b ? -1 : 1)), where).toEqual(now.last)
         expect(outcomes.map(o => o.reason ?? o.status), where).toEqual(entries.map(x => now.outcome.get(x.id)))
         const must = entries.filter(x => was.read.get(x.id) !== now.read.get(x.id) && now.read.get(x.id) !== 'refused').map(x => x.id)
@@ -202,7 +194,7 @@ describe('a program over several topics', () => {
       }
     }
     // Most stay, hardly one runs that reads the same (another way to the same sum shows only once it is merged), and some refused ones become possible
-    expect([left > 2 * again, needless < again / 20, possible > 20, waited > 20, counted > 100], JSON.stringify({ left, again, needless, possible, waited, counted })).toEqual([true, true, true, true, true])
+    expect([left > 2 * again, needless < again / 20, possible > 20, counted > 100], JSON.stringify({ left, again, needless, possible, counted })).toEqual([true, true, true, true])
   }, 240_000)
 
   it('runs all commands that wait in one call, those that share topics too, and merges what was added once', async () => {
@@ -376,19 +368,6 @@ describe('a program over several topics', () => {
     expect(before.e.getTopicState('object/1')).toEqual(e.getTopicState('object/1'))
   })
 
-  it('tells two topics apart that differ only in what waits, and gives none of it to the program again', async () => {
-    const { e, program } = device(() => 0.5)
-    await e.fold([row(factOf(1000, { do: 'pay', from: 'account/1', to: 'account/new', amount: STUCK }))])
-    expect([await held(e, program), await waits(e)]).toEqual([{ 'account/1': 6, 'account/2': 20, 'account/3': 20, 'account/4': 20, 'account/5': 20, [FEES]: 1 }, { 'account/new': [STUCK] }])
-    const add = encodeKernelCbor(STUCK), one = new TopicTree(null, [add])
-    expect([one.empty, one.same(new TopicTree(null)), one.same(new TopicTree(null, [encodeKernelCbor(STUCK)])), one.same(new TopicTree(null, [add, add]))]).toEqual([false, false, true, false])
-    // The next one is merged by itself
-    const given: number[] = [], merge = program.merge.bind(program)
-    program.merge = (t, state, adds) => { if (t === 'account/new') given.push(adds.length); return merge(t, state, adds) }
-    await e.fold([row(factOf(1001, { do: 'pay', from: 'account/2', to: 'account/new', amount: 2 }))])
-    expect([(await held(e, program))['account/new'], await waits(e), given]).toEqual([2, { 'account/new': [STUCK] }, [1]])
-  })
-
   it('goes on from an exported state', async () => {
     const random = mulberry(9), { e, program } = device(random), entries: Entry[] = []
     for (let i = 0; i < 20; i++) entries.push(entryOf(random, 1000 + i, entries))
@@ -398,7 +377,7 @@ describe('a program over several topics', () => {
     for (const [hash, n] of program.nodes) next.program.nodes.set(hash, n)
     next.e.importState(e.exportState())
     for (const one of [e, next.e]) { await one.fold(entries.slice(12).map(x => row(x.fact))); await one.mergeAdds() }
-    expect([await held(next.e, next.program), await waits(next.e)]).toEqual([ledger(entries, begin).held, ledger(entries, begin).waiting])
+    expect(await held(next.e, next.program)).toEqual(ledger(entries, begin).held)
     expect(digestOf(next.e)).toBe(digestOf(e))
   })
 })

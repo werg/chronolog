@@ -4,8 +4,9 @@
     "rust/batch-fixture/Cargo.toml",
     "rust/batch-fixture/src/cbor.rs",
     "rust/batch-fixture/src/lib.rs",
-    "rust/batch-fixture/src/tree.rs"
+    "rust/batch-fixture/src/room.rs",
+    "rust/batch-fixture/src/words.rs"
   ],
-  "sourceSha256": "75ae6e5a4ea313325fbc6d492315c7e68d78b81f111abee61491714e18edc067",
-  "wasmSha256": "89ff35f6cd5caa746a51311d5c1ed0cecf8f73933f1f4c1b0096859f8796b6b4"
+  "sourceSha256": "6a7d31ec387ad353d4a4f6e404644b0fa25e7c7a2f071ab3b03f275b844724b5",
+  "wasmSha256": "f1e2868e33a9216cda767e70bb83f8f1a60653f04ef62a4fb1e7a87237c95138"
 }

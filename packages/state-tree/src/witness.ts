@@ -3,7 +3,7 @@
  * domain-separated digests of a seat's `subject` and `handle` slots. Every session needs it; what
  * proofs in zero knowledge take from a witness is in `seats-witness.ts`.
  */
-import { blake3Key, blake3Keyed, blake3Sync, concatBytes, equalBytes, utf8, type Blake3Key, type Path, type Step } from '@chronolog/canonical'
+import { blake3Key, blake3Keyed, blake3Sync, concatBytes, equalBytes, stepBytes, utf8, type Blake3Key, type Path, type Step } from '@chronolog/canonical'
 
 const SUBJECT_PREFIX = /* @__PURE__ */ utf8('chronolog/seat-subject/v1\0')
 const HANDLE_PREFIX = /* @__PURE__ */ utf8('chronolog/seat-handle/v1\0')
@@ -45,15 +45,8 @@ export function emptyAt(level: number): Uint8Array {
   return emptyLevels[level]!
 }
 
-/** Encode a single state-tree path step (`string`, `Uint8Array`, or integer `number`), matching `rust/core/tree/src/layout.rs`. */
-export function encodeStepBytes(step: Step): Uint8Array {
-  if (typeof step === 'string') return concatBytes(new Uint8Array([1]), utf8(step))
-  if (step instanceof Uint8Array) return concatBytes(new Uint8Array([2]), step)
-  const out = new Uint8Array(9)
-  out[0] = 3
-  new DataView(out.buffer).setBigInt64(1, BigInt(step), true)
-  return out
-}
+/** Encode a single state-tree path step, matching `rust/core/tree/src/layout.rs`. */
+export const encodeStepBytes = (step: Step): Uint8Array => stepBytes(step)
 
 /** Canonical 32-byte map key place hash (`K_key(encodeStepBytes(step))`). */
 export function placeOfStep(step: Step): Uint8Array {

@@ -89,8 +89,9 @@ export function recordDigest(bytes: Uint8Array): Digest {
   return hashBytes(USES.record, bytes)
 }
 
-/** One step of a path: a member of a map (text, bytes or a whole number), or an item of a list (a whole number). */
-export type Step = string | number | bigint | Uint8Array
+export type PlainStep = string | number | bigint | Uint8Array
+/** One step of a path: a member of a map (text, bytes or a whole number), or an item of a list (a whole number); 4 before the key of an amount, 5 before that of a map of amounts. */
+export type Step = PlainStep | readonly [kind: 4 | 5, key: PlainStep]
 /** A path is a list of steps. Nothing here splits a string, so a step may hold any character. */
 export type Path = readonly Step[]
 
@@ -99,6 +100,11 @@ export type Path = readonly Step[]
  * little-endian. So `1` and `'1'` are two keys. Anything else is refused, also a list or an object from a payload.
  */
 export function keyBytes(step: Step): Uint8Array {
+  if (typeof step === 'object' && step !== null && !(step instanceof Uint8Array)) {
+    const [kind, key] = Array.isArray(step) && step.length === 2 ? step as readonly unknown[] : []
+    if (kind !== 4 && kind !== 5 || Array.isArray(key)) throw new Error('STATE_TREE_KEY: an amount has a kind and a key')
+    return tagged(kind, keyBytes(key as PlainStep))
+  }
   if (typeof step === 'string') {
     // UTF-8 would write every lone surrogate as the same character, and two keys would share one place
     if (/\p{Surrogate}/u.test(step)) throw new Error('STATE_TREE_KEY: a key is not well-formed text')

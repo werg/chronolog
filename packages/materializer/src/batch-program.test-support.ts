@@ -1,15 +1,14 @@
 /** The batch program of the tests (rust/batch-fixture), what one can ask it, and a store that notices what is missing. Runs in Node and in browsers. */
-import { bytesToHex, encodeCanonicalCbor, hexToBytes, principalIdSync, sha256Sync, type CborValue } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, encodeCanonicalCbor, hexToBytes, principalIdSync, sha256Sync, type CborValue } from '@chronolog/canonical'
 import { computeCasHash, type CasNode } from '@chronolog/records'
 import {
   loadBatchProgram, type BatchBound, type BatchContext, type BatchFact, type BatchHost, type BatchKey, type BatchLimits, type BatchNode, type BatchProgram, type BatchRefused, type BatchResult,
   type BatchRun, type BatchState, type BatchTopic,
 } from './batch-program.js'
-import { partName } from './batch-nodes.js'
 import { MissingContentNodesError } from './sandbox-errors.js'
 import type { StatePart } from './state-node.js'
 
-export const LIMITS: BatchLimits = { maxGuard: 2 ** 33, memoryBytes: 32 * 1024 * 1024, judgeFuel: 4_000_000 }
+export const LIMITS: BatchLimits = { maxGuard: 2 ** 33, memoryBytes: 32 * 1024 * 1024, judgeFuel: 200_000 }
 export const MODULE = 'a1'.repeat(32)
 
 const NONE = new Uint8Array(0)
@@ -31,11 +30,12 @@ export const chase = (name: Uint8Array): Uint8Array => of('chase', name)
 export const signed = (by: Uint8Array, message: Uint8Array, signature: Uint8Array, row?: string): Uint8Array => of('signed', by, message, signature, ...(row === undefined ? [] : [key(row)]))
 /** The same, and `bound` keeps quiet about `by`. */
 export const unnamed = (by: Uint8Array, message: Uint8Array, signature: Uint8Array, row?: string): Uint8Array => of('unnamed', by, message, signature, ...(row === undefined ? [] : [key(row)]))
-/** Ask `program`, or without `gives` by its hash alone. */
-export const asking = (program: Uint8Array, message: Uint8Array, instructions: number, gives = true, hash = computeCasHash(program)): Uint8Array =>
-  of('ask', hexToBytes(hash), message, BigInt(instructions), gives ? program : NONE)
+/** Ask `program`, whose bytes are in the fact. */
+export const asking = (program: Uint8Array, message: Uint8Array, instructions: number): Uint8Array => of('ask', hexToBytes(computeCasHash(program)), message, BigInt(instructions), program)
 /** `signers`: whose signatures the step holds, as `bound` says it then. */
 export const judged = (module: Uint8Array, message: Uint8Array, row?: string, ...signers: readonly Uint8Array[]): Uint8Array => of('judge', module, message, ...(row === undefined ? [] : [key(row), ...signers]))
+/** Leave a row in a topic that the fact only adds to. */
+export const offer = (name: string, value: string): Uint8Array => of('offer', key(name), key(value))
 /** Accepted up to this time. */
 export const until = (ms: number): Uint8Array => of('until', BigInt(ms))
 /** Like `pay`, without looking at what the other has. */
@@ -43,12 +43,16 @@ export const give = (from: string, to: string, amount: number): Uint8Array => of
 /** An entry of its own, and its seal. */
 export const own = (by: Uint8Array, datedMs: number, after: Uint8Array = NONE): Uint8Array => of('own', by, BigInt(datedMs), after)
 export const seal = (signer: Uint8Array, signature: Uint8Array): Uint8Array<ArrayBuffer> => new Uint8Array(of(signer, signature))
-/** Work of about a thousand instructions a unit, of which it admits to `says` units of fuel at 2,000 each. */
-export const spin = (says: number, units: number): Uint8Array => of('spin', BigInt(says), BigInt(units))
+/** Work of about a thousand instructions a unit, for which it may take `says` units of fuel. `row`: one that it reads before it is done, and writes. */
+export const spin = (says: number, units: number, row?: string): Uint8Array => of('spin', BigInt(says), BigInt(units), ...(row === undefined ? [] : [0n, key(row)]))
+/** Tries to tell how often its program was called before, in memory that it had, and in so many pages more. It reads `row` after that. */
+export const keep = (pages: number, row?: string): Uint8Array => of('keep', BigInt(pages), 0n, 0n, ...(row === undefined ? [] : [key(row)]))
+/** Adds to an amount that stays at `most` or below. `anyway`: without looking whether there is room. */
+export const cap = (name: string, most: number | bigint, amount: number | bigint, anyway = false): Uint8Array => of('cap', key(name), anyway ? (1n << 256n) - 1n : BigInt(most) - BigInt(amount), BigInt(amount))
 /** So many steps through 64 MiB in an order that no cache foresees. */
 export const walk = (says: number, steps: number): Uint8Array => of('walk', BigInt(says), BigInt(steps))
-/** `row`: one it names, so that its instance is handed nodes. */
-export const bad = (when: 'bound' | 'read' | 'more' | 'judge' | 'done', what: string, n = 0, row?: string): Uint8Array =>
+/** `late`: after it has read and written `row`. */
+export const bad = (when: 'bound' | 'run' | 'late', what: string, n = 0, row?: string): Uint8Array =>
   of('bad', when, what, BigInt(n), ...(row === undefined ? [] : [key(row)]))
 
 const filled = (byte: number): Uint8Array => new Uint8Array(32).fill(byte)
@@ -84,6 +88,20 @@ export const amount = (n: number): Uint8Array => {
 }
 export const genesis = (rows: readonly (readonly [Uint8Array, Uint8Array])[]): Uint8Array => encodeCanonicalCbor(rows.map(r => [...r]))
 export const people = (count: number, each = 1_000): Uint8Array => genesis(Array.from({ length: count }, (_, i) => [key(`p${i}`), amount(each)]))
+
+/** Rows that are no amounts. */
+export const rows = (count: number): Uint8Array => genesis(Array.from({ length: count }, (_, i) => [key(`n${i}`), key('row')]))
+/** The program `wasm` with other tables of amounts: its own, and one of the program before it from which it moves all. */
+export function withTables(wasm: Uint8Array, own: string, moves = ''): Uint8Array {
+  const name = (of: string): Uint8Array => key(of.padEnd(8)), was = concatBytes(name('money'), name('')), out = wasm.slice()
+  const all = [...out.keys()].filter(i => was.every((byte, n) => out[i + n] === byte)), at = all[0]
+  if (at === undefined || all.length > 1) throw new Error(`the tables stand in ${all.length} places`)
+  out.set(concatBytes(name(own), name(moves)), at)
+  return out
+}
+
+/** What a node is called where it was made. */
+export const partName = (topic: string, { hash, level, near }: StatePart): string => `${topic} ${hash} ${level} ${near}`
 
 /** Content by hash. What it is given has to be whole: every link leads to something that is here. */
 export class Store implements BatchHost {
@@ -144,6 +162,9 @@ export function taken<T extends object>(result: T | BatchRefused): T {
   return result
 }
 
+/** What a run adds to an amount, as `merge` takes it. */
+export const added = (name: string, n: number | bigint): Uint8Array => concatBytes(Uint8Array.of(2, 0, 0, 0, 7, 0, 0, 0, 5, 1), key('money'), Uint8Array.of(name.length + 2, 0, 0, 0, 4, 2), key(name), encodeCanonicalCbor(BigInt(n)))
+
 /** The states of all topics that have anything in them. */
 export type World = ReadonlyMap<string, BatchState>
 export const topsOf = (world: World): string[] => [...world.values()].map(s => s.top.hash)
@@ -165,20 +186,20 @@ export interface Ran extends BatchResult {
   readonly names: readonly string[]
   readonly bounds: readonly (BatchBound | null)[]
 }
-export type Options = Setting & Partial<Pick<BatchRun, 'sinceMs' | 'alone' | 'each' | 'trace' | 'neighbours'>> & {
+export type Options = Setting & Partial<Pick<BatchRun, 'sinceMs' | 'each' | 'trace' | 'neighbours'>> & {
   /** Do not give the topics that are only added to. */
   readonly unseen?: boolean
 }
 /** Run facts with the topics that they say they use. Nothing of it is kept in the store. */
 /** What whoever folds does for a batch: `bound`, and `run` with the topics it names. */
 export function calls(program: BatchProgram, world: World, facts: readonly BatchFact[], store: BatchHost, options: Options = PUBLIC): Pick<Ran, 'names' | 'bounds'> & { readonly result: BatchResult } {
-  const { sinceMs = 0, alone, each, trace, neighbours, unseen, ...setting } = options
+  const { sinceMs = 0, each, trace, neighbours, unseen, ...setting } = options
   const bounds = program.bound(setting, facts)
   const names = new Map<string, boolean>()
   for (const { name, how } of bounds.flatMap(b => b?.uses ?? [])) names.set(name, (names.get(name) ?? true) && how === 'add')
   const topics = [...names].map(([name, added]) => added && unseen === true ? { name, state: 'unseen' as const } : topicOf(setting, world, name))
   const call: BatchRun = {
-    topics, sinceMs, facts, bounds, ...(alone === undefined ? {} : { alone }), ...(each === undefined ? {} : { each }), ...(trace === undefined ? {} : { trace }), ...(neighbours === undefined ? {} : { neighbours }),
+    topics, sinceMs, facts, bounds, ...(each === undefined ? {} : { each }), ...(trace === undefined ? {} : { trace }), ...(neighbours === undefined ? {} : { neighbours }),
   }
   return { names: topics.map(t => t.name), bounds, result: program.run(setting, call, store) }
 }

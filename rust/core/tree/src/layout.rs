@@ -92,14 +92,32 @@ pub fn rows_root(rows: Vec<Digest>) -> Digest {
 }
 
 /// One step of a path as bytes: its kind (1 text, 2 bytes, 3 whole number), then UTF-8, the bytes, or eight bytes
-/// little-endian. So `1` and `"1"` are two keys, and nothing ever splits a string into steps.
+/// little-endian. So `1` and `"1"` are two keys, and nothing ever splits a string into steps. `AMOUNT` or `AMOUNTS` before one of these makes other keys of them.
 pub fn step_ok(step: &[u8]) -> bool {
     match step.split_first() {
         Some((1, text)) => core::str::from_utf8(text).is_ok(),
         Some((2, _)) => true,
         Some((3, number)) => number.len() == 8,
+        Some((&(AMOUNT | AMOUNTS), key)) => matches!(key.first(), Some(1..=3)) && step_ok(key),
         _ => false,
     }
+}
+
+/// The key of an amount: only a whole number that isn't below zero stands under it. So who adds to it needn't look what is there.
+pub const AMOUNT: u8 = 4;
+/// The key of a map with nothing in it but amounts and more such maps. So the names alone say of every place whether there are amounts below it.
+pub const AMOUNTS: u8 = 5;
+
+/// Whether these are the steps of a path. An amount is its last step, and from the first map of amounts on there are no others on the way.
+pub fn path_ok(path: &[Vec<u8>]) -> bool {
+    let kind = |step: &Vec<u8>| step.first().copied().unwrap_or(0);
+    path.iter().all(|step| step_ok(step))
+        && path.windows(2).all(|two| match kind(&two[0]) {
+            AMOUNT => false,
+            AMOUNTS => kind(&two[1]) >= AMOUNT,
+            _ => kind(&two[1]) != AMOUNT,
+        })
+        && path.first().is_none_or(|first| kind(first) != AMOUNT)
 }
 
 pub fn text(step: &str) -> Vec<u8> {

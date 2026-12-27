@@ -6,7 +6,7 @@
  * there and tries again (`FoldInterruptedError`). The program learns nothing of it.
  */
 import { bytesToHex, concatBytes, hexToBytes, isTemplate, isTopicName, sha256Sync, templateOf } from '@chronolog/canonical'
-import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TopicTree, type TreeMerged, type TreeState } from '@chronolog/kernel'
+import { FoldInterruptedError, type BatchCommand, type BatchCommandBound, type BatchCommandDone, type BatchDomainProgram, type TopicTree, type TreeState } from '@chronolog/kernel'
 import type { StatePart } from '@chronolog/materializer'
 import type * as BatchHostModule from '@chronolog/materializer/batch-program'
 import type { BatchAdopted, BatchBefore, BatchBound, BatchChanges, BatchContext, BatchFact, BatchHost, BatchLimits, BatchPlace, BatchProgram, BatchRefused, BatchResult, BatchState, BatchTopic } from '@chronolog/materializer/batch-program'
@@ -28,8 +28,7 @@ function configOf({ config }: BindRegister): { readonly program: Uint8Array; rea
   if (below !== undefined && (typeof below !== 'string' || !isTopicName(below) || isTemplate(below))) return null
   if (typeof program !== 'string' || !/^(?:[0-9a-f]{2})*$/u.test(program) || limits === null || typeof limits !== 'object') return null
   const { maxGuard, memoryBytes, judgeFuel } = limits, whole = (n: unknown, most: number): boolean => Number.isSafeInteger(n) && (n as number) > 0 && (n as number) <= most
-  // Memory is 4 GiB at most, and one fact alone may take twice as much as a batch
-  if (!whole(maxGuard, 2 ** 40) || !whole(memoryBytes, 2 ** 31 - PAGE) || memoryBytes % PAGE !== 0 || !whole(judgeFuel, 2 ** 40)) return null
+  if (!whole(maxGuard, 2 ** 40) || !whole(memoryBytes, 2 ** 32 - PAGE) || memoryBytes % PAGE !== 0 || !whole(judgeFuel, 2 ** 40)) return null
   return { program: hexToBytes(program), limits: { maxGuard, memoryBytes, judgeFuel } }
 }
 
@@ -240,14 +239,20 @@ export class BatchBinding implements BatchDomainProgram {
     return of === undefined || was === null ? null : { module: of, config: was.program }
   }
 
-  /** Whether it can go on from what `binding` bound: with its topics as they are, or once `adopt` has converted each. */
-  async follows(binding: BindRegister): Promise<'same' | 'converts' | BatchRefused> {
+  /** The names of the program's tables of amounts, or null if it can't run. */
+  async amounts(): Promise<readonly string[] | null> {
+    await this.ready()
+    return this.#now()?.program.about.amounts ?? null
+  }
+  /** Whether it can go on from what `held` bound: with its topics as they are, or once `adopt` has converted each. */
+  async follows(held: BatchBinding): Promise<'same' | 'converts' | BatchRefused> {
+    const { binding } = held, amounts = await held.amounts()
     await this.ready()
     const ready = this.#now(), before = this.#before(binding)
-    if (ready === null || before === null) return { refused: 'module' }
+    if (ready === null || before === null || amounts === null) return { refused: 'module' }
     // Its topics would have other names from now on
     if (prefixOf(binding.config) !== this.#below) return { refused: 'below' }
-    try { return ready.program.follows(ready.context, before) } catch (error) { throw this.#fault(error) }
+    try { return ready.program.follows(ready.context, before, amounts) } catch (error) { throw this.#fault(error) }
   }
 
   /** The state of `topic` as this program keeps it, from this place of the log on. */
@@ -273,7 +278,7 @@ export class BatchBinding implements BatchDomainProgram {
     const ready = this.#now()
     let fault: string | null = null
     try {
-      ready?.program.bound(ready.context, [{ payload, seal: NOTHING }], (reason, detail) => { if (reason !== 'work' && reason !== 'memory') fault = `${reason}: ${detail}` })
+      ready?.program.bound(ready.context, [{ payload, seal: NOTHING }], (reason, detail) => { if (reason !== 'work') fault = `${reason}: ${detail}` })
     } catch (error) {
       if (!(error instanceof ready!.host.BatchFaultError)) throw error
       // Its config is none it takes: nobody's payload has a bound
@@ -345,7 +350,6 @@ export class BatchBinding implements BatchDomainProgram {
           code, stage, fuel, answer,
           states: result.each![i]!.map(({ topic, state: s }) => [names[topic]!, made(s)] as const),
           adds: result.adds[i]!.map(({ topic, add }) => [names[topic]!, withEpoch(keys, add)] as const),
-          waiting: result.waiting.filter(w => w.fact === i).map(({ topic, add }) => [names[topic]!, withEpoch(keys, add)] as const),
         })
       })
       at += result.outcomes.length
@@ -360,22 +364,19 @@ export class BatchBinding implements BatchDomainProgram {
     return this.#access.declared(this.#domain, ids, placeMs)
   }
 
-  /** `atMs`: put all of it in as of this place of the log, whenever it was added. */
-  async merge(topic: string, state: TreeState | null, adds: readonly Uint8Array[], atMs?: number): Promise<TreeMerged> {
-    const ready = this.#now(), waiting: number[] = [], isPrivate = this.#access.keys(this.#domain) !== null
+  async merge(topic: string, state: TreeState | null, adds: readonly Uint8Array[]): Promise<TreeState | null> {
+    const ready = this.#now(), isPrivate = this.#access.keys(this.#domain) !== null
     if (ready === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_UNRUNNABLE:${this.hash}` })
-    const now = atMs === undefined ? null : this.#keysAt(atMs)
     for (let at = 0; at < adds.length;) {
-      const keys = !isPrivate ? null : now ?? this.#access.keys(this.#domain, epochIn(adds[at]!))
-      let end = keys === null || now !== null ? adds.length : at + 1
+      const keys = !isPrivate ? null : this.#access.keys(this.#domain, epochIn(adds[at]!))
+      let end = keys === null ? adds.length : at + 1
       while (end < adds.length && epochIn(adds[end]!) === keys!.epoch) end++
       const some = adds.slice(at, end).map(add => isPrivate ? add.subarray(EPOCH) : add), before = state
       const merged = await this.#call(ready, call => ready.program.merge(this.#writing(ready, keys), this.#topic(topic, before, keys), some, call))
       state = merged.state === null ? null : this.#access.topics(this.#domain).made(merged.nodes, keys?.epoch)(merged.state)
-      for (const i of merged.waiting) waiting.push(at + i)
       at = end
     }
-    return { state, waiting }
+    return state
   }
 
   // ---- as a session asks it ----

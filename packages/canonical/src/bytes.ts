@@ -49,7 +49,8 @@ export function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
 
 /** `concatBytes` of a list of any length: an engine takes only so many arguments in a call, each another number. */
 export function joinBytes(parts: readonly Uint8Array[]): Uint8Array {
-  const size = parts.reduce((sum, part) => sum + part.length, 0)
+  let size = 0
+  for (const part of parts) size += part.length
   const result = new Uint8Array(size)
   let offset = 0
   for (const part of parts) {
