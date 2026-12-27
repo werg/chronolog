@@ -5,10 +5,15 @@ pub const FRAME: u64 = 4096;
 pub const RETURN: u32 = 4095;
 pub const SLOTS: u64 = 1 << 60;
 pub const GLOBALS: u64 = 2 << 60;
-/// Where nothing is: no proof goes on from there.
-pub const NOWHERE: u32 = 0xff_ffff;
-/// Lines and globals of a program begin here if another module closes its runs. That one begins at 0.
-pub const GUEST_LINES: u32 = 1 << 20;
+/// A line is known by its number in its module, in so many bits, and above them by the number of the module among those of a run. Lines only say the first, so they are the same wherever a module stands; a row
+/// goes on in the module that it is in. Only [`Class::Settle`] and [`Class::Go`] go to another one.
+pub const LINE_BITS: u32 = 24;
+pub const LINE_MASK: u64 = (1 << LINE_BITS) - 1;
+/// Where nothing is, in any module: no proof goes on from there.
+pub const NOWHERE: u32 = LINE_MASK as u32;
+/// Of a program whose runs another module closes, which is the first one.
+pub const GUEST_LINES: u64 = 1 << LINE_BITS;
+/// Globals of a program begin here if another module closes its runs. That one begins at 0.
 pub const GUEST_GLOBALS: u32 = 1024;
 /// How many it can have.
 pub const GUEST_ROOM: u32 = 1 << 20;
@@ -41,7 +46,7 @@ pub const FUEL_BIT: u32 = 33;
 /// What a line can cost by itself. One that costs more has a [`Class::Look`] before it.
 pub const LINE_FUEL: u64 = 15;
 
-/// How a run ended that did not exit, and the line where that is written down: each has three, after those by which a program begins and exits. Rows of the machine lead there, so these places are the same for
+/// How a run ended that did not exit, and the line where that is written down: each has three, after those by which a program begins and exits. Rows of the machine lead there, so these places are the same in
 /// all programs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -55,7 +60,7 @@ pub enum Ended {
 impl Ended {
     pub const ALL: [Self; 3] = [Self::Trapped, Self::TooDeep, Self::Stopped];
     pub const fn line(self) -> u32 {
-        GUEST_LINES + 5 + 3 * (self as u32 - 1)
+        5 + 3 * (self as u32 - 1)
     }
 }
 /// Frames of the module that closes a run come first.
@@ -190,9 +195,9 @@ impl Inst {
         let to = (self.b as u64) << 24 | (self.next as u64) << 36;
         self.a as u64 | (self.d as u64) << 12 | to | self.fuel << 60
     }
-    pub fn tuple(&self, line: u32, reads: u64) -> Vec<u64> {
+    pub fn tuple(&self, line: u64, reads: u64) -> Vec<u64> {
         vec![
-            line as u64,
+            line,
             self.class as u64,
             self.fields(),
             self.c[0],
@@ -278,7 +283,6 @@ pub mod floats {
 #[derive(Clone, Debug, Default)]
 pub struct Unit {
     pub lines: Vec<Inst>,
-    pub first_line: u32,
     /// Where its frames can be, from and to: what lies further is too deep.
     pub stack: (u64, u64),
     /// Those of its memory, from the first number that the machine doesn't have for itself on, and after them those of its owner.
@@ -306,6 +310,10 @@ pub const HEADER: usize = 8;
 pub const LINE: usize = 5;
 
 impl Unit {
+    /// Where its lines begin in a run.
+    pub fn first_line(&self) -> u64 {
+        ((self.who & OWNER_MASK) >> OWNER) << LINE_BITS
+    }
     /// Where its first cell of memory is.
     pub fn first_cell(&self) -> u64 {
         match (self.system, self.own) {

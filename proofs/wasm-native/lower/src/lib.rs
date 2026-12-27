@@ -1819,7 +1819,6 @@ fn join(
 struct Out {
     /// From how many slots on the values of a function share them.
     room: Reg,
-    first: u32,
     lines: Vec<Inst>,
     missing: Vec<(u32, String)>,
     /// The index of the first function of the program, if its traps have a proof.
@@ -1836,7 +1835,7 @@ const UNPLACED: u32 = 1 << 31;
 
 impl Out {
     fn here(&self) -> u32 {
-        self.first + self.lines.len() as u32
+        self.lines.len() as u32
     }
     fn put(&mut self, class: Class, a: Reg, d: Reg, b: Reg, c: [u64; 3]) {
         let more = [Class::Look, Class::Pay, Class::Settle, Class::Halt].contains(&class);
@@ -2393,13 +2392,12 @@ pub fn unit_with(m: &CompiledModule, role: Role, room: u32) -> Result<Unit, Stri
 pub struct At {
     /// The owner and the memory that have what it begins with.
     pub number: u64,
-    pub line: u32,
     /// So many entries of tables come before its own.
     pub entries: u64,
 }
 impl Default for At {
     fn default() -> Self {
-        Self { number: 1, line: GUEST_LINES, entries: 0 }
+        Self { number: 1, entries: 0 }
     }
 }
 /// The word of a frame of a program, without its place.
@@ -2479,8 +2477,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         }
     }
     // How it begins, how it ends, then the ends of a program that don't exit, imports, and functions
-    // Rows of the machine lead to the ends that the first program has, whichever runs
-    let ends = if guest && at.line == GUEST_LINES { 3 } else { 0 };
+    let ends = if guest { 3 } else { 0 };
     let landing = (role == Role::System) as usize;
     let before = 2 + ends + landing;
     let mut l = Lower {
@@ -2587,7 +2584,6 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
 
     let steps: Vec<u64> = all.iter().map(|f| f.step).collect();
     let mut out = Out {
-        first: if guest { at.line } else { 0 },
         traps: guest.then_some(l.funcs),
         room,
         ..Default::default()
@@ -2599,7 +2595,7 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
     for (line, f) in calls {
         out.lines[line].next = entries[f];
     }
-    assert_eq!(entries[0], out.first, "a program begins at its first line");
+    assert_eq!(entries[0], 0, "a program begins at its first line");
     if ends > 0 {
         let lines = Ended::ALL.map(Ended::line);
         assert_eq!(entries[2..5], lines, "rows of the machine lead there");
@@ -2680,12 +2676,8 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
         }
     }
     // Every number of a line has one meaning
-    let (lines, most_globals) = match role {
-        Role::Closing | Role::System => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
-        // Lines that rows of the machine lead to belong to a program whose runs are closed
-        Role::Open => (GUEST_LINES as usize, GUEST_GLOBALS as usize),
-        Role::Guest | Role::Run => (NOWHERE as usize - out.missing.len(), GUEST_ROOM as usize),
-    };
+    let lines = NOWHERE as usize - out.missing.len();
+    let most_globals = if guest { GUEST_ROOM } else { GUEST_GLOBALS } as usize;
     if out.here() as usize >= lines || globals.len() + FIRST_GLOBAL as usize > most_globals {
         return Err(format!(
             "a program with too many lines or globals: {} and {}",
@@ -2706,7 +2698,6 @@ fn placed(m: &CompiledModule, role: Role, room: u32, at: At) -> Result<Unit, Str
     };
     Ok(Unit {
         lines: out.lines,
-        first_line: out.first,
         stack,
         globals,
         of_memory,

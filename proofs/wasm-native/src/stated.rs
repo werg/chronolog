@@ -21,7 +21,7 @@ use crate::{
     chip::Chip,
     record::Num,
     lower::{self, At, Role},
-    machine::{self, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, NOWHERE, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
+    machine::{self, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, log_committed, time},
     wide::{Pinned, Root},
@@ -118,23 +118,17 @@ pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     let mut facts = Words::default();
     facts.word(all.len() as u64 + 1);
     let guest = known(module, Some(At::default()), &mut facts)?;
-    // The first one's lines have to be there for any other to begin, and where they all end is the room for the next
     let mut units: Vec<Unit> = vec![];
     for one in all {
-        let last = units.last().or(guest.as_ref());
-        let at = last.map(|u| At {
+        // Its number is its place among those that have lines
+        let at = guest.as_ref().map(|_| At {
             number: units.len() as u64 + 2,
-            line: u.first_line + u.lines.len() as u32,
             entries: guest.iter().chain(&units).map(|u| u.table_len).sum(),
         });
         units.extend(known(one, at, &mut facts)?);
     }
-    // Lines that aren't there have numbers too, from above, and none of them may be one that another program has
-    let all = || guest.iter().chain(&units);
-    let end = all().map(|u| u.first_line as usize + u.lines.len()).max().unwrap_or(0);
-    let missing = all().map(|u| u.missing.len()).max().unwrap_or(0);
-    if end + missing + 1 >= NOWHERE as usize {
-        return Err("programs with too many lines".into());
+    if units.len() as u64 + 2 >= lower::program::LAST_NUMBERS[0] {
+        return Err("too many programs".into());
     }
     let first_cell = Space::Facts.first_cell();
     let cells = (first_cell..).zip(facts.0).filter(|(_, v)| *v != 0);
@@ -197,7 +191,7 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     let pages = memory.map_or([0; 2], |m| [m.initial_pages, m.max_pages]);
     facts.0.extend(pages.map(u64::from));
     let begins = unit.as_ref();
-    let begins = begins.map_or([0; 2], |u| [u.first_line as u64, u.first_frame()]);
+    let begins = begins.map_or([0; 2], |u| [u.first_line(), u.first_frame()]);
     facts.0.extend(begins);
     // What libraries would share of it: nothing, or a table and how long it is
     facts.word(header.linker_table.map_or(0, |n| 1 + n as u64));

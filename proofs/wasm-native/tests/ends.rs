@@ -614,7 +614,7 @@ fn a_run_ends_only_as_the_program_does() {
     // The row of a trap for an access that lies within the memory, in a run where all else is as if it had trapped: only that row's own condition isn't met
     let further = |which: &dyn Fn(u64) -> bool| {
         change(&within, &|u| {
-            let lines = (u.first_line as u64..).zip(&mut u.lines);
+            let lines = (u.first_line()..).zip(&mut u.lines);
             let loads = lines.filter(|(line, i)| i.class == Class::Load && which(*line));
             loads.for_each(|(_, i)| i.c[0] += 1)
         })

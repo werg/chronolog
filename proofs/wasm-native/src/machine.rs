@@ -111,7 +111,11 @@ impl Cpu {
         &from(64 - PROGRAM.ilog2() as usize) ^ &from(64 - MEMORY as usize)
     }
     fn next(&self) -> Lin {
-        self.fields.bits(36, 24)
+        self.here(&self.fields.bits(36, LINE_BITS as usize))
+    }
+    /// The line with this number in the module that the row is in.
+    fn here(&self, line: &Lin) -> Lin {
+        &module_of(&self.pc) ^ line
     }
     fn access(&mut self, cell: Lin, old: &Lin, new: &Lin) {
         // Times are multiples of `TICK`, so the accesses of a row have times of their own
@@ -170,7 +174,8 @@ impl Cpu {
     }
     /// The program is over here, though it didn't exit.
     fn ends(self, how: Ended) -> Chip {
-        let (next, frame) = (when(&self.on, how.line() as u64), self.frame.clone());
+        let next = self.here(&when(&self.on, how.line() as u64));
+        let frame = self.frame.clone();
         self.go(next, frame)
     }
     fn on(self) -> Chip {
@@ -187,6 +192,11 @@ impl Cpu {
         self.write(self.slot(1), v);
         self.on()
     }
+}
+
+/// Where the lines of the module begin that this one is of.
+fn module_of(pc: &Lin) -> Lin {
+    pc.shr(LINE_BITS as usize).shl(LINE_BITS as usize)
 }
 
 /// `x`, moved by `step << i` for every bit `i` of `by` that is set.
@@ -386,7 +396,7 @@ fn chip(class: Class) -> Chip {
                 (m.next(), m.k[1].clone())
             } else {
                 let v = m.a();
-                (v.bits(0, 24), v.shr(40))
+                (m.here(&v.bits(0, LINE_BITS as usize)), v.shr(40))
             };
             let frame = m.c.add(&m.frame, &step);
             let back = m.k[0].clone();
@@ -400,7 +410,8 @@ fn chip(class: Class) -> Chip {
             let mut m = Cpu::new(class, "return", 1);
             let back = m.a();
             let frame = m.c.add(&m.frame, &m.k[0]);
-            m.go(back.bits(0, 24), frame)
+            let next = m.here(&back.bits(0, LINE_BITS as usize));
+            m.go(next, frame)
         }
         Show => {
             let mut m = Cpu::new(class, "show", 0);
@@ -487,8 +498,8 @@ fn chip(class: Class) -> Chip {
             for (i, v) in left.iter().enumerate() {
                 m.write(Lin::constant(SLOTS | i as u64), v);
             }
-            let next = m.next();
-            m.go(next, zero)
+            // To the first line of all: what the line says is left out, and the module that it is in too
+            m.go(zero.clone(), zero)
         }
         Halt => {
             let mut m = Cpu::new(class, "halt", 0);
@@ -802,8 +813,9 @@ fn stopped() -> Chip {
     c.assert_zero(&on.shr(1));
     c.assert_eq(&frame.bits(PROGRAM.ilog2() as usize, 1), &on);
     let later = c.add(&time, &on.shl(TICK.ilog2() as usize));
+    let module = module_of(&pc);
     c.flush(false, tag::STATE, &on, vec![pc, frame.clone(), time]);
-    let next = when(&on, Ended::Stopped.line() as u64);
+    let next = &module ^ &when(&on, Ended::Stopped.line() as u64);
     c.flush(true, tag::STATE, &on, vec![next, frame, later]);
     c
 }
@@ -971,7 +983,7 @@ pub struct KnownLines {
     pub log_rows: usize,
     pub pins: Vec<u64>,
     /// The first line and how many there are, of each module.
-    units: Vec<(u32, usize)>,
+    units: Vec<(u64, usize)>,
     per_row: usize,
 }
 impl KnownLines {
@@ -984,8 +996,8 @@ impl KnownLines {
         let mut words: Vec<u64> = vec![];
         let mut units = vec![];
         for unit in program.known() {
-            units.push((unit.first_line, unit.lines.len()));
-            for (line, i) in (unit.first_line..).zip(&unit.lines) {
+            units.push((unit.first_line(), unit.lines.len()));
+            for (line, i) in (unit.first_line()..).zip(&unit.lines) {
                 words.extend(&i.tuple(line, 0)[..6]);
             }
         }
@@ -1011,7 +1023,7 @@ impl KnownLines {
         for row in lines.chunks(8).filter(|row| shard == 0 && row[0] == 1) {
             let mut before = 0;
             for (first, n) in &self.units {
-                let at = (row[1] as usize).wrapping_sub(*first as usize);
+                let at = (row[1].wrapping_sub(*first)) as usize;
                 if at < *n {
                     let at = before + at;
                     read[at / self.per_row] |= 1 << (at % self.per_row);
@@ -1047,7 +1059,7 @@ fn hidden_lines() -> Chip {
         c.flush(true, tag::IMAGE, &on, vec![at, w.clone()]);
     }
     let [fields, class, k0, k1, k2] = words;
-    let line = c.add(&n, &when(&on, GUEST_LINES as u64));
+    let line = c.add(&n, &when(&on, GUEST_LINES));
     let next = c.add(&n, &on);
     c.flush(false, tag::FILE, &on, vec![n]);
     c.flush(true, tag::FILE, &on, vec![next]);
@@ -1496,16 +1508,16 @@ impl Runs for Program {
         let known: Vec<&Unit> = self.known().collect();
         let closed = self.hidden || self.guest.is_some();
         let (line, frame) = if let Some(line) = self.first.system {
-            (line, self.first.first_frame())
+            (line as u64, self.first.first_frame())
         } else if closed {
             (GUEST_LINES, ALONE | GUEST_STACK.0)
         } else {
-            (self.first.first_line, self.first.first_frame())
+            (self.first.first_line(), self.first.first_frame())
         };
-        b.push.push((tag::STATE, vec![line as u64, frame, START]));
+        b.push.push((tag::STATE, vec![line, frame, START]));
         b.pull.push((tag::END, vec![]));
         for unit in known.iter().filter(|_| !self.pinned) {
-            for (line, i) in (unit.first_line..).zip(&unit.lines) {
+            for (line, i) in (unit.first_line()..).zip(&unit.lines) {
                 b.push.push((tag::ROM, i.tuple(line, 0)));
                 b.pull.push((tag::ROM, i.tuple(line, TAKEN)));
             }
@@ -1595,7 +1607,7 @@ impl Passes for Program {
         let system = self.first.system.is_some();
         let mut unit = if system { 0 } else { units.len() - 1 };
         let begin = units[unit];
-        let line = begin.system.unwrap_or(begin.first_line);
+        let line = begin.system.map_or(begin.first_line(), u64::from);
         let (mut pc, mut frame, mut now, mut steps) = (line, begin.first_frame(), START, 0u64);
         // Whether the program was stopped for what it cost
         let mut stopped = false;
@@ -1621,25 +1633,16 @@ impl Passes for Program {
                 };
                 if (now >> FUEL_BIT).saturating_add(calls) > most {
                     stopped = true;
-                    rows[STOPPED].extend([1, pc as u64, frame, now]);
-                    (pc, now) = (Ended::Stopped.line(), now + TICK);
+                    rows[STOPPED].extend([1, pc, frame, now]);
+                    (pc, now) = (pc & !LINE_MASK | Ended::Stopped.line() as u64, now + TICK);
                 }
             }
-            let within = |u: usize| pc.wrapping_sub(units[u].first_line) as usize;
-            if units[unit].lines.get(within(unit)).is_none() {
-                if pc == 0 {
-                    // The program has settled
-                    (unit, stopped) = (0, false);
-                } else if pc >= GUEST_LINES {
-                    let has = |u: &&Unit| u.lines.get(pc.wrapping_sub(u.first_line) as usize).is_some();
-                    unit = units.iter().position(has).unwrap_or(unit);
-                }
-            }
-            let Some(i) = units[unit].lines.get(within(unit)) else {
+            let line = (pc & LINE_MASK) as usize;
+            let Some(i) = units[unit].lines.get(line) else {
                 let why = units[unit]
                     .missing
                     .iter()
-                    .find(|(at, _)| *at == pc)
+                    .find(|(at, _)| *at as usize == line)
                     .map_or("a trap", |(_, why)| why);
                 return Err(Stop::Trap(why.into()));
             };
@@ -1647,14 +1650,14 @@ impl Passes for Program {
                 return Err(Stop::OutOfSteps);
             }
             steps += 1;
-            let line = within(unit);
             let seen = reads[unit][line];
             reads[unit][line] += 1;
             let mut later = now + TICK + (i.fuel << FUEL_BIT);
-            let head = [1, pc as u64, frame, now, i.fields(), seen];
+            let head = [1, pc, frame, now, i.fields(), seen];
             let slot = |n: u32| SLOTS | frame & SLOT_MASK | n as u64;
             let [k0, k1, k2] = i.c;
             let mut next = i.next;
+            let module = pc & !LINE_MASK;
             let mut next_frame = frame;
             macro_rules! row { ($chip:expr, $($part:expr),*) => { let r = &mut rows[$chip]; r.extend(head); $(r.extend($part);)* }; }
             let class = i.class as usize;
@@ -1666,9 +1669,9 @@ impl Passes for Program {
                 let frames = i.fields() >> DEEPER.start & ((1 << DEEPER.len()) - 1);
                 if place(frame) + frames * FRAME >= GUEST_STACK.1 {
                     let r = &mut rows[TOO_DEEP];
-                    r.extend([1, pc as u64, frame, now, i.fields(), seen, k0, k1]);
+                    r.extend([1, pc, frame, now, i.fields(), seen, k0, k1]);
                     r.extend(kinds.map(u64::from));
-                    (pc, now) = (Ended::TooDeep.line(), later);
+                    (pc, now) = (module | Ended::TooDeep.line() as u64, later);
                     continue;
                 }
             }
@@ -1838,7 +1841,7 @@ impl Passes for Program {
                 }
                 Class::Ret => {
                     let a = m.read(slot(i.a), now);
-                    next = a[0] as u32;
+                    next = a[0] as u32 & LINE_MASK as u32;
                     next_frame = frame.wrapping_add(k0);
                     row!(class, [k0], a);
                 }
@@ -1932,11 +1935,12 @@ impl Passes for Program {
                     let a = m.read(slot(i.a), now);
                     let b = m.read(slot(i.b), now + 1);
                     row!(class, a, b);
-                    next = a[0] as u32;
-                    next_frame = b[0];
-                    if a[0] >> 24 != 0 {
+                    (pc, frame, now) = (a[0], b[0], later);
+                    unit = (pc >> LINE_BITS) as usize;
+                    if unit >= units.len() {
                         return Err(Stop::Trap("a line that there isn't".into()));
                     }
+                    continue;
                 }
                 Class::Claim => {
                     let (a, b) = (m.read(slot(i.a), now), m.read(slot(i.b), now + 1));
@@ -1955,10 +1959,12 @@ impl Passes for Program {
                 }
                 Class::Settle => {
                     row!(class, [0u64; 0]);
-                    for (k, v) in (0..).zip([now, pc as u64, frame]) {
+                    for (k, v) in (0..).zip([now, pc, frame]) {
                         rows[class].extend(m.write(SLOTS | k, now + k, v));
                     }
-                    next_frame = 0;
+                    // Whoever closes the run goes on
+                    (pc, frame, now, unit, stopped) = (0, 0, later, 0, false);
+                    continue;
                 }
                 Class::Halt => {
                     row!(class, [0u64; 0]);
@@ -1980,7 +1986,7 @@ impl Passes for Program {
                     if beyond && i.fields() >> mark & 1 == 1 {
                         let pages = m.read(pages_at | frame & MEMORY_MASK, now + 1);
                         row!(FAULT, i.c, [store as u64], a, pages);
-                        (pc, now) = (Ended::Trapped.line(), later);
+                        (pc, now) = (module | Ended::Trapped.line() as u64, later);
                         continue;
                     }
                     if beyond || at >> 56 == Space::OwnMemory as u64 && at + last >= own_end << 3 {
@@ -2016,12 +2022,12 @@ impl Passes for Program {
                     }
                 }
             }
-            (pc, frame, now) = (next, next_frame, later);
+            (pc, frame, now) = (module | next as u64, next_frame, later);
         }
 
         for (k, (unit, reads)) in units.iter().zip(&reads).enumerate() {
             let hidden = self.hidden && k == 1;
-            for (line, (i, reads)) in (unit.first_line..).zip(unit.lines.iter().zip(reads)) {
+            for (line, (i, reads)) in (unit.first_line()..).zip(unit.lines.iter().zip(reads)) {
                 // Where the verifier gives the lines it takes all of them
                 if *reads > 0 || !(self.pinned || hidden) {
                     rows[LINES].push(1);

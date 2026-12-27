@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use chronolog_wasi_proof_core::{cas::blob_dag_hash, content::CasNode, request, statement::Invocation};
-use chronolog_wasm_compiler::exec;
+use chronolog_wasm_compiler::{TargetArch, compile_module, exec};
 use chronolog_wasm_native::{
     bus::leftovers,
     lower,
@@ -121,9 +121,8 @@ fn a_call_is_answered_by_the_system() {
     let at = lines.iter().position(which).unwrap();
     assert_eq!(lines[at + 2].class, Class::Settle);
     assert_eq!(lines[at + 3].class, Class::Get);
-    let first = honest.guest.as_ref().unwrap().first_line;
     let li = |u: &mut Unit, at: usize, k: u64| {
-        let (d, next) = (u.lines[at].d, first + at as u32 + 1);
+        let (d, next) = (u.lines[at].d, at as u32 + 1);
         u.lines[at].class = Class::Li;
         (u.lines[at].a, u.lines[at].b, u.lines[at].d) = (0, 0, d);
         (u.lines[at].c, u.lines[at].next) = ([k, 0, 0], next);
@@ -181,7 +180,7 @@ fn lines_of_a_program_name_only_what_is_its_own() {
         let program = stated::process(module, &[]).unwrap();
         let u = program.guest.as_ref().unwrap();
         // The last one goes on by what it reads
-        let own = |line: u32| (u.first_line..=u.first_line + u.lines.len() as u32).contains(&line);
+        let own = |line: u32| (0..=u.lines.len() as u32).contains(&line);
         // Behind the last way to the system
         let functions = u.lines.iter().rposition(|i| i.class == Class::Settle).unwrap() + 3;
         for (n, i) in u.lines.iter().enumerate() {
@@ -503,6 +502,20 @@ fn a_proof_in_a_run_is_for_who_folds_it() {
     let none = |of: Invocation, module: &[u8]| stated::run_process(&self::program(module, &of), module, of, MOST).is_err();
     assert!(none(Invocation { by: [0; 32], ..of() }, &module));
     assert!(none(of(), &journal(64)));
+}
+
+/// A module's lines are the same wherever it stands among those of a run, so one table of them serves every run that may start it.
+#[test]
+fn lines_say_nothing_of_their_modules_place() {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../wasi/fixtures");
+    for name in ["tool", "filter"] {
+        let module = std::fs::read(here.join(format!("{name}.wasm"))).unwrap();
+        let module = compile_module(&module, 1 << 32, true, TargetArch::PortableIr).unwrap();
+        let [first, other] = [1, 77].map(|number| lower::beside(&module, lower::At { number, entries: 0 }).unwrap());
+        assert_eq!(first.lines, other.lines, "{name}");
+        assert_ne!(first.first_line(), other.first_line());
+        assert_ne!(first.first_frame(), other.first_frame());
+    }
 }
 
 /// Calls go as deep as the rules let them. From the last frame of all a call of the system has no proof, since it takes a frame itself here. One frame less and one more are as in the reference.
