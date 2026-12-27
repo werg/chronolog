@@ -1,0 +1,21 @@
+[package]
+name = "chronolog-file-view"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "What a process sees of the files: the one table by which every host of WASI processes, and a proof of a run, takes a name to a place (docs/WASI_PROCESSES.md)"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+# The calls of a JavaScript host (packages/materializer/src/file-view.ts)
+wasm = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

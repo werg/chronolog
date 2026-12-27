@@ -916,6 +916,27 @@ it past that answers `NOSPC` and writes nothing. A process whose environment nam
 `HOME=/tmp`, so a program that keeps files under `~` (IPython's profile directory, pip's cache)
 finds a writable home that never reaches the drive.
 
+### What a process sees of the files
+
+A process of a resident job can have a **view**: a table from names to places (`rust/file-view`, called by
+`packages/materializer/src/file-view.ts`). A name is a path as the process says it, a place where the job has it:
+on the drive, in `/pkg`, `/dev`, `/tmp`, or in a private file system of the view. `..` and symbolic links are followed
+by name, and only the result is looked up, so neither they nor a call that a program makes itself lead to a place that the table
+has no name for. It is not there (`NOENT`), and never in the step's reads. No process has a view yet but in
+tests: the calls that mount (`unshare`, `mount`, `chroot`) are still to come. Without one, paths, answers and fuel are as they were.
+
+- A new table is made of what the old one has, so it only narrows. Forked and started processes and `proc_exec` have the same view, and so
+  has a restored checkpoint: the job's host state has `views`, and each process the number of its own.
+- Where a mount is read-only, whatever would change something by that name is `ROFS`: opening to write, creating, truncating,
+  `path_create_directory`, `path_symlink`, `path_mkfifo`, removing, a rename from or to it, times and modes. `EXIST` and
+  `NOENT` come first. Times and modes by a descriptor are `ROFS` unless the file has another name in the view that may be
+  written. Stat calls show no write bits. Devices and FIFOs can be written.
+- What is mounted, and a directory above it, is not removed or renamed (`BUSY`).
+- An open file stays open. An open directory is a place: paths from it are looked up by the name that the view has for it.
+- A private file system is kept beside `/tmp` in the checkpoint (paths `tmpfsN/...`), counts toward the same limit,
+  and goes when the last process that sees it ends.
+- `vfsAllow` is a table too, of the whole job: `/mnt` is closed but for its paths. What a process sees has to be in both.
+
 ### Renaming and removing directories in a resident process
 
 A resident process renames (`path_rename`) and removes empty directories (`path_remove_directory`)
