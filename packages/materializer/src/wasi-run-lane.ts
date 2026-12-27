@@ -16,6 +16,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { casTransferBatches, type BytesStoreEntry, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { fromWireError, parseCasStoreKey, toWireError, type ReducerWorkerEndpoint, type WireError } from './reducer-host.js'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor, WasiProcV3Reads } from './wasi-proc-v3.js'
+import type { WasmNativeProved } from './wasm-native-prover.js'
 
 /** One run: what `executeWasiProcV3` takes, less what stays on the session's thread. */
 export interface WasiRunJob {
@@ -35,6 +36,8 @@ export interface WasiRunResult { readonly output: JsonValue; readonly reads: Was
 export interface WasiRunLane {
   /** Run `job` where `signal` stops it: it rejects with the signal's reason, at once, on abort. */
   run(job: WasiRunJob, signal: AbortSignal): Promise<WasiRunResult>
+  /** The Wasm-native proof that `asked` (`wasmNativeAsk`) is for, on a worker of its own: one after another, since each may take gigabytes. An abort ends it at once. */
+  prove(asked: Uint8Array, signal: AbortSignal): Promise<WasmNativeProved>
   /** Pre-spawn the idle worker so the first run does not pay worker boot/module-load latency. */
   warm?(): void | Promise<void>
   /** Terminate only the idle worker (reclaims Wasm/cache RAM without disturbing active runs). */
@@ -50,6 +53,7 @@ export interface WasiRunLaneOptions {
 
 export type ToRunWorker =
   | { readonly t: 'run'; readonly job: Omit<WasiRunJob, 'cas' | 'queryTopic'>; readonly queries: boolean; readonly storeId: number; readonly sweepEpoch: bigint }
+  | { readonly t: 'prove'; readonly asked: Uint8Array }
   | { readonly t: 'cas'; readonly rid: number; readonly values: readonly (Uint8Array | null)[] }
   | { readonly t: 'answer'; readonly rid: number; readonly answer?: unknown; readonly error?: WireError }
 
@@ -58,6 +62,7 @@ export type FromRunWorker =
   | { readonly t: 'get'; readonly rid: number; readonly keys: readonly string[] }
   | { readonly t: 'query'; readonly rid: number; readonly topic: string; readonly query: JsonValue }
   | { readonly t: 'done'; readonly writes: readonly BytesStoreEntry[]; readonly value?: WasiRunResult; readonly error?: WireError }
+  | { readonly t: 'proved'; readonly value?: WasmNativeProved; readonly error?: WireError }
 
 const DEFAULT_RUN_LANE_IDLE_MS = 45_000
 
@@ -153,7 +158,38 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: W
       scheduleIdleEvict()
     } else end(worker)
   }
+  let proving: Promise<unknown> = Promise.resolve()
+  const prove = (asked: Uint8Array, signal: AbortSignal): Promise<WasmNativeProved> => {
+    signal.throwIfAborted()
+    // Never the idle worker: what a proof took of memory goes with its worker
+    const worker = start()
+    worker.endpoint.setBusy?.(true)
+    return new Promise<WasmNativeProved>((resolve, reject) => {
+      const settle = (outcome: () => void): void => {
+        if (worker.dead && worker.fail === null) return
+        worker.fail = null
+        signal.removeEventListener('abort', onAbort)
+        end(worker)
+        outcome()
+      }
+      const fail = (error: unknown): void => { settle(() => { reject(error) }) }
+      const onAbort = (): void => { fail(signal.reason) }
+      signal.addEventListener('abort', onAbort, { once: true })
+      worker.fail = fail
+      worker.serve = message => {
+        if (message.t !== 'proved') return
+        if (message.value !== undefined) settle(() => { resolve(message.value!) })
+        else fail(fromWireError(message.error ?? { kind: 'error', name: 'Error', message: 'WASI_RUN_LANE_FAILED' }))
+      }
+      worker.ready.then(() => { if (worker.fail !== null) worker.endpoint.postMessage({ t: 'prove', asked } satisfies ToRunWorker) }).catch(fail)
+    })
+  }
   return {
+    prove(asked, signal) {
+      const next = proving.then(() => prove(asked, signal))
+      proving = next.catch(() => undefined)
+      return next
+    },
     run(job, signal) {
       signal.throwIfAborted()
       const { cas, queryTopic, ...rest } = job

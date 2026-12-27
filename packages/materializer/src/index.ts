@@ -17,6 +17,7 @@ export { putWasiProcV3Derivation, type WasiProcV3Run } from './wasi-proc-v3-deri
 export * from './wasi-process-proof.js'
 export * from './wasm-compile-budget.js'
 export * from './wasi-process-proof-artifact.js'
+export * from './wasm-native-prover.js'
 export * from './derive-bridge.js'
 export * from './derivation-table.js'
 export * from './derivation-job.js'
