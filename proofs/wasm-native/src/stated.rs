@@ -5,13 +5,14 @@
 //! the other is shown by a [`Translation`], which is proved once for each program and holds for all of its runs.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    rc::Rc,
     sync::{Arc, Mutex, OnceLock},
 };
 
 use chronolog_run_statement::{Digest, limits};
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, host, statement::Invocation};
-use chronolog_wasm_compiler::{CompiledModule, TargetArch, compile_module};
+use chronolog_wasi_proof_core::{admission, cas::blob_dag_hash, content::{CasNode, Content, Nodes, Stored}, dylink::{self, SideModule}, host, statement::Invocation};
+use chronolog_wasm_compiler::{CompiledModule, TargetArch, compile_module, frontend::{NoLibrary, compile_library}};
 use rand::CryptoRng;
 use sha2::{Digest as _, Sha256};
 
@@ -20,7 +21,7 @@ use crate::{
     bus::{Boundary, Tuples},
     chip::Chip,
     record::Num,
-    lower::{self, At, Role},
+    lower::{self, Link, Links, Role, program::{FACTS_CELLS, LINE_MASK, MEMORY_MASK, MOST_MODULES, OWNER_MASK, THREAD_START}},
     machine::{self, BLIND, COMMITMENT, HIDDEN, KnownLines, LINES, MOST_STEPS, OPEN, Passes, Program, Run, Runs, START, Space, Stop, TICK, Unit, chips, steps},
     sizes::{CLASSES, Kind, Sizes, class_for, of_class},
     system::{Packed, Soundness, System, has_places, log_committed, pin, time},
@@ -110,35 +111,72 @@ pub fn program(module: &[u8]) -> Result<Program, Error> {
     })
 }
 
-/// A program that all may know, with the system: its runs may use whatever the reference has for them. `others`: the modules that the run may start.
+/// Whether a module says that it is there to be loaded by others: its first section is a custom one with that name, whatever else is in it.
+fn is_library(module: &[u8]) -> bool {
+    let Some(section) = module.strip_prefix(b"\0asm\x01\0\0\0\0") else { return false };
+    let size = section.iter().take(5).position(|b| *b < 128);
+    size.is_some_and(|last| section[last + 1..].starts_with(b"\x08dylink.0"))
+}
+
+/// Whether a program has the global that the rules give one with exceptions.
+fn says_exceptions(module: &[u8]) -> bool {
+    let name = dylink::WASM_EXCEPTION_GLOBAL.as_bytes();
+    let exports = dylink::read_sections(module).ok().and_then(|all| all.into_iter().find(|s| s.id == 7));
+    exports.is_some_and(|s| s.body.windows(name.len()).any(|w| w == name))
+}
+
+/// The modules that a run may start or load: what it can execute, and the libraries among the files that it is given.
+pub fn modules(of: &Invocation) -> Vec<Vec<u8>> {
+    let mut all: Vec<Vec<u8>> = of.executables.iter().map(|e| e.module.clone()).collect();
+    let mut nodes = Nodes::default();
+    of.drive.nodes.iter().for_each(|(hash, node)| nodes.insert(*hash, CasNode { bytes: node.bytes.clone(), links: node.links.clone() }));
+    let nodes = Rc::new(nodes);
+    let pages = |hash: &[u8; 32]| {
+        let name: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        Stored::pages(&nodes, &format!("cas:sha256-{name}"), None).ok()
+    };
+    let is_file = |hash: &[u8; 32]| pages(hash).is_some() || Stored::blob(&nodes, *hash).is_ok();
+    // The first part of a file looks like a file of its own
+    let parts: HashSet<[u8; 32]> = nodes.iter().filter(|(hash, n)| !n.links.is_empty() && is_file(hash)).flat_map(|(_, n)| n.links.clone()).collect();
+    for (hash, _) in nodes.iter() {
+        let blob = Stored::blob(&nodes, *hash).ok().filter(|_| !parts.contains(hash));
+        for file in [blob, pages(hash)].into_iter().flatten() {
+            // Whatever can't be read is no library either
+            let file = Content::from(file);
+            if file.start(32).is_ok_and(|start| is_library(&start)) && let Ok(whole) = file.whole() {
+                all.push(whole);
+            }
+        }
+    }
+    all
+}
+
+/// A program that all may know, with the system: its runs may use whatever the reference has for them. `others`: the modules that the run may start, or load as libraries.
 pub fn process(module: &[u8], others: &[&[u8]]) -> Result<Program, Error> {
     static ONCE: OnceLock<Unit> = OnceLock::new();
     let first = ONCE.get_or_init(|| unit(SYSTEM, Role::System).expect("a module of our own"));
     let mut all: Vec<&[u8]> = others.iter().copied().filter(|m| *m != module).collect();
-    all.sort_unstable();
+    // Libraries first: there are fewer numbers for them. Their lines hang on how the programs of the run say that they threw
+    all.sort_by_cached_key(|m| (!is_library(m), blob_dag_hash(m)));
     all.dedup();
-    let mut facts = Words::default();
-    facts.word(all.len() as u64 + 1);
-    let guest = known(module, Some(Place::At(At::default())), &mut facts)?;
-    // The first one's lines have to be there for any other to begin, and where they all end is the room for the next
-    let mut units: Vec<Unit> = vec![];
-    for one in all {
-        // Its number is its place among those that have lines
-        let at = guest.as_ref().map(|_| At {
-            number: units.len() as u64 + 2,
-            entries: guest.iter().chain(&units).map(|u| u.table_len).sum(),
-        });
-        units.extend(known(one, at.map(Place::At), &mut facts)?);
-    }
-    if units.len() as u64 + 2 >= lower::program::LAST_NUMBERS[0] {
+    if all.len() >= MOST_MODULES {
         return Err("too many programs".into());
+    }
+    let exceptions = all.iter().chain([&module]).any(|m| !is_library(m) && says_exceptions(m));
+    let mut facts = Facts::of(all.len() + 1);
+    let guest = facts.say(module, Some(Place::Beside(1)), false)?;
+    let mut units: Vec<Unit> = vec![];
+    for (n, one) in all.into_iter().enumerate() {
+        // Its number is its place, whether or not it has lines
+        let at = guest.as_ref().map(|_| Place::Beside(n as u64 + 2));
+        units.extend(facts.say(one, at, exceptions)?);
     }
     Ok(Program {
         first: first.clone(),
         guest,
         others: units,
         hidden: false,
-        facts: facts.cells(),
+        facts: facts.cells,
         pinned: true,
     })
 }
@@ -148,28 +186,45 @@ pub(crate) fn of_slices(module: &[u8]) -> Result<Program, Error> {
     let first = ONCE.get_or_init(|| unit(SLICES, Role::System).expect("a module of our own"));
     let stops = lower::stops::stops(module)?;
     let runs = |m: &CompiledModule| lower::slices::unit_of_slices(m, &stops);
-    let mut facts = Words::default();
-    facts.word(1);
-    let guest = known(module, Some(Place::InSlices(&runs)), &mut facts)?;
+    let mut facts = Facts::of(1);
+    let guest = facts.say(module, Some(Place::InSlices(&runs)), false)?;
     Ok(Program {
         first: first.clone(),
         guest: Some(guest.ok_or("a program that doesn't begin has no slices")?),
         others: vec![],
         hidden: false,
-        facts: facts.cells(),
+        facts: facts.cells,
         pinned: true,
     })
+}
+
+/// The first cells of [`Space::Facts`]: how many modules there are, and then room of the same size for each.
+struct Facts {
+    cells: Vec<(u64, u64)>,
+    said: u64,
+}
+impl Facts {
+    fn of(modules: usize) -> Self {
+        Self { cells: vec![(Space::Facts.first_cell(), modules as u64)], said: 0 }
+    }
+    /// Says what [`known`] does of the next one.
+    fn say(&mut self, module: &[u8], runs: Option<Place>, exceptions: bool) -> Result<Option<Unit>, Error> {
+        let mut words = Words::default();
+        let unit = known(module, runs, exceptions, &mut words)?;
+        if words.0.len() as u64 > FACTS_CELLS {
+            return Err("a module with too many names".into());
+        }
+        self.said += 1;
+        let first = Space::Facts.first_cell() + FACTS_CELLS * self.said;
+        self.cells.extend((first..).zip(words.0).filter(|(_, v)| *v != 0));
+        Ok(unit)
+    }
 }
 
 /// Words, and texts by their length that fill whole words.
 #[derive(Default)]
 struct Words(Vec<u64>);
 impl Words {
-    /// As the first cells of [`Space::Facts`].
-    fn cells(self) -> Vec<(u64, u64)> {
-        let all = (Space::Facts.first_cell()..).zip(self.0);
-        all.filter(|(_, v)| *v != 0).collect()
-    }
     fn word(&mut self, word: u64) {
         self.0.push(word);
     }
@@ -180,37 +235,86 @@ impl Words {
             u64::from_le_bytes(word)
         }));
     }
+    fn text(&mut self, text: &str) {
+        self.word(text.len() as u64);
+        self.bytes(text.as_bytes());
+    }
+    /// How many there are, five words for each, in the order of the names, and then these: with their first letters on top, so that whole words compare as the names do.
+    fn exports(&mut self, all: &[Link]) {
+        self.word(all.len() as u64);
+        let mut names: Vec<u64> = vec![];
+        for link in all {
+            self.0.extend([names.len() as u64, link.name.len() as u64, link.what.code(), link.value]);
+            self.word(link.entry.map_or(0, |at| at as u64 + 1));
+            names.extend(link.name.as_bytes().chunks(8).map(|c| {
+                let mut word = [0; 8];
+                word[..c.len()].copy_from_slice(c);
+                u64::from_be_bytes(word)
+            }));
+        }
+        self.word(names.len() as u64);
+        self.0.extend(names);
+    }
 }
+
+impl Words {
+    /// `why`: what the runtime says if it refuses the library after it has found all names, or nothing.
+    fn library(&mut self, side: &SideModule, links: &Links, why: &str) {
+        self.word(LIBRARY | (links.exceptions as u64) << 2);
+        self.text(why);
+        self.exports(&links.exports);
+        self.word(links.setup as u64);
+        self.0.extend([side.dylink.mem_size, side.dylink.mem_align, side.dylink.table_size, side.dylink.table_align].map(u64::from));
+        self.word(side.dylink.needed.len() as u64);
+        side.dylink.needed.iter().for_each(|name| self.text(name));
+        self.word(side.data.len() as u64);
+        side.data.iter().for_each(|d| self.0.extend([d.offset as u64, d.bytes.len() as u64]));
+        self.word(links.wanted.len() as u64);
+        for want in &links.wanted {
+            let from = ["env", "GOT.mem", "GOT.func"].iter().position(|m| *m == want.module);
+            self.0.extend([from.expect("a library has no others") as u64, want.what.code()]);
+            self.text(&want.name);
+        }
+    }
+}
+/// What stands before the names of a module that is a library, among other bits.
+const LIBRARY: u64 = 1 << 8;
 
 /// What makes the lines of a program that runs in slices.
 type Lines<'a> = &'a dyn Fn(&CompiledModule) -> Result<Unit, String>;
 /// Where a program's lines are, and who makes them if it isn't [`lower::beside`].
 #[derive(Clone, Copy)]
 enum Place<'a> {
-    At(At),
+    /// Beside the system, with this number.
+    Beside(u64),
     InSlices(Lines<'a>),
 }
 /// Says what the system has to know of a module (`Facts::known` in `seal/system`). Its lines are there if there is a place for them.
-fn known(module: &[u8], runs: Option<Place>, facts: &mut Words) -> Result<Option<Unit>, Error> {
+fn known(module: &[u8], runs: Option<Place>, exceptions: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
     facts.bytes(&blob_dag_hash(module));
-    let compiled = |child| compile_module(module, ALL_MEMORY, child, TargetArch::PortableIr);
-    let (root, child) = match (compiled(false), compiled(true)) {
-        (Ok(root), Ok(child)) => (root, child),
-        (Err(host::Stop::ModuleRejected), _) => {
-            facts.0.extend([0; 7]);
-            return Ok(None);
+    if is_library(module) {
+        // Nothing of it as a program, and that it is none
+        facts.0.extend([1 << 9, 0, 0, 0, 0, 0, 0, 0]);
+        return library(module, runs, exceptions, facts);
+    }
+    // As one that another program starts. The first of a run is the same but for its turns: if it can't start others, the rules have no place in it where it would make way, and nobody is there to make way for
+    let compiled = match compile_module(module, ALL_MEMORY, true, TargetArch::PortableIr) {
+        Ok(compiled) => compiled,
+        Err(host::Stop::ModuleRejected) => {
+            facts.0.extend([0; 8]);
+            return library(module, runs, exceptions, facts);
         }
-        (Err(e), _) | (_, Err(e)) => return Err(format!("not a module by the rules: {e:?}").into()),
+        Err(e) => return Err(format!("not a module by the rules: {e:?}").into()),
     };
-    let header = &root.header;
+    let whole_as_first = admission::asks(module, admission::is_dynamic_main(module), false).is_none();
+    let header = &compiled.header;
     let begins = header.segments_fit && header.start_func.is_some();
     let unit = match runs.filter(|_| begins) {
         None => None,
-        Some(Place::InSlices(lines)) => Some(lines(&root)?),
-        // Only a program that somebody started has others beside it from its first line on, and asks for them
-        Some(Place::At(at)) => match lower::beside(if at.number == 1 { &root } else { &child }, at) {
+        Some(Place::InSlices(lines)) => Some(lines(&compiled)?),
+        Some(Place::Beside(number)) => match lower::beside(&compiled, number) {
             // One that has no proof may stand in the list. The system has nothing to begin it with then, so a run that does start it has none
-            Err(_) if at.number > 1 => None,
+            Err(_) if number > 1 => None,
             unit => Some(unit?),
         },
     };
@@ -218,32 +322,74 @@ fn known(module: &[u8], runs: Option<Place>, facts: &mut Words) -> Result<Option
         true,
         header.segments_fit,
         header.start_func.is_some(),
+        whole_as_first,
         header.whole,
-        child.header.whole,
         header.has_memory_export,
         header.has_memory,
         unit.is_some(),
+        compiled.exports.iter().any(|e| e.function && e.name == THREAD_START),
     ];
     let flags = (0..).zip(flags).map(|(i, flag)| (flag as u64) << i);
     facts.word(flags.sum());
-    let memory = root.memory.as_ref();
+    let memory = compiled.memory.as_ref();
     let pages = memory.map_or([0; 2], |m| [m.initial_pages, m.max_pages]);
     facts.0.extend(pages.map(u64::from));
-    let begins = unit.as_ref();
-    let begins = begins.map_or([0; 2], |u| [u.first_line(), u.first_frame()]);
-    facts.0.extend(begins);
+    // Without its number, which is its place: the first line, the first frame and where a thread begins
+    let unit_or = |of: fn(&Unit) -> u64| unit.as_ref().map_or(0, of);
+    facts.word(unit_or(|u| u.first_line() & LINE_MASK));
+    facts.word(unit_or(|u| u.first_frame() & !(OWNER_MASK | MEMORY_MASK)));
+    facts.word(unit_or(|u| u.thread.unwrap_or(0) as u64));
     // What libraries would share of it: nothing, or a table and how long it is
     facts.word(header.linker_table.map_or(0, |n| 1 + n as u64));
-    facts.word(root.imports.len() as u64);
-    for (i, kind) in root.imports.iter().zip(&root.func_type_indices) {
-        for text in [&i.module, &i.name] {
-            facts.word(text.len() as u64);
-            facts.bytes(text.as_bytes());
-        }
-        facts.word(root.types[*kind as usize].params.len() as u64);
+    facts.word(compiled.imports.len() as u64);
+    for (i, kind) in compiled.imports.iter().zip(&compiled.func_type_indices) {
+        facts.text(&i.module);
+        facts.text(&i.name);
+        facts.word(compiled.types[*kind as usize].params.len() as u64);
     }
+    let mut about = Words::default();
+    about.word(match unit.as_ref().and_then(|u| u.links.as_ref()) {
+        Some(links) => 1 | (links.deep as u64) << 1 | (links.exceptions as u64) << 2,
+        None => 0,
+    });
+    about.text(&dylink::parse_side_module(module).err().unwrap_or_default());
+    if let Some(links) = unit.as_ref().and_then(|u| u.links.as_ref()) {
+        about.exports(&links.exports);
+    }
+    facts.word(8 * about.0.len() as u64);
+    facts.0.extend(about.0);
     Ok(unit)
 }
+
+/// Says what the linker has to know of a module that is no program (`Linkable` in `seal/system`).
+fn library(module: &[u8], runs: Option<Place>, exceptions: bool, facts: &mut Words) -> Result<Option<Unit>, Error> {
+    let number = runs.and_then(|place| match place {
+        Place::Beside(number) => Some(number),
+        Place::InSlices(_) => None,
+    });
+    let mut about = Words::default();
+    let mut unit = None;
+    match compile_library(module, ALL_MEMORY, exceptions, TargetArch::PortableIr) {
+        Err(NoLibrary::Refused(why)) => {
+            about.word(0);
+            about.text(&why);
+        }
+        // Runs that load it have no proof, and others do
+        Err(NoLibrary::Unlike(_)) => about.word(LIBRARY << 1),
+        Err(NoLibrary::Unbuilt(side, why)) => about.library(&side, &lower::of_refused(&side, exceptions), &why),
+        Ok(lib) => match number.map(|number| lower::library(&lib, number)) {
+            None | Some(Err(_)) => about.word(LIBRARY << 1),
+            Some(Ok(of)) => {
+                about.library(&lib.side, of.links.as_ref().expect("a library is there to be linked"), "");
+                unit = Some(of);
+            }
+        },
+    }
+    facts.word(8 * about.0.len() as u64);
+    facts.0.extend(about.0);
+    Ok(unit)
+}
+
 
 /// The run of a [`process`] that `of` asks for, and its name.
 pub fn run_process(

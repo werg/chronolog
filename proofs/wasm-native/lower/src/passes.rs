@@ -66,7 +66,7 @@ fn stays_the_same(mut f: Fun, inputs: &[[u64; 3]]) -> Result<(), String> {
                 f.clone()
             }
             "trim" | "trim again" => {
-                let live = live.get_or_insert_with(|| f.live());
+                let live = live.get_or_insert_with(|| f.live().expect("a small function"));
                 f.trim(live);
                 f.clone()
             }

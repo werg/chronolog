@@ -376,9 +376,12 @@ fn chip(class: Class) -> Chip {
             m.d(&(&b ^ &change))
         }
         Put | Get => {
-            // Constants: a cell, and all ones if the frame is added to it
+            // Constants: a cell, and what of the frame's word is added to it. The five bits on top of that word say here which module the line is in, for globals that a library has beside the program's
             let mut m = Cpu::new(class, if class == Put { "put" } else { "get" }, 2);
-            let base = m.c.and(&m.frame, &m.k[1]);
+            let word = &m.frame ^ &m.pc.shr(LINE_BITS as usize).shl(MODULE as usize);
+            let word = m.c.and(&word, &m.k[1]);
+            let module = word.shr(MODULE as usize);
+            let base = &word ^ &(&module.shl(MODULE as usize) ^ &module.shl(MODULE_GLOBALS as usize));
             let far = m.c.add(&base, &m.k[0]);
             if class == Put {
                 let a = m.a();
@@ -401,22 +404,26 @@ fn chip(class: Class) -> Chip {
                 (m.next(), m.k[1].clone())
             } else {
                 let v = m.a();
-                (m.here(&v.bits(0, LINE_BITS as usize)), v.shr(40))
+                // It may be in another module: line(24) | nothing(16) | module(12) | frame(12)
+                // The module's bits are moved to where they belong with what is below them, and that is taken off again: a word has two shifts at most
+                let below = LINE_BITS as usize;
+                let module = &v.shl(12).shr(64 - below - 12) ^ &v.shl(64 - ENTRY_MODULE as usize).shr(64 - below);
+                let line = &v.bits(0, below) ^ &module;
+                (line, v.shr(FRAME.ilog2() as usize + ENTRY_MODULE as usize).shl(FRAME.ilog2() as usize))
             };
             let frame = m.c.add(&m.frame, &step);
-            let back = m.k[0].clone();
+            let back = m.here(&m.k[0]);
             // A step changes nothing above the place, so what doesn't say where a slot is comes from the caller's frame
             let above = &m.frame ^ &m.frame.bits(0, MEMORY as usize);
             m.write(&(&frame ^ &above) ^ (SLOTS | RETURN as u64), &back);
             m.go(next, frame)
         }
         Ret => {
-            // Constant: how far the frame before is
+            // Constant: how far the frame before is. Where to is what the line of the call wrote, and nothing else writes there
             let mut m = Cpu::new(class, "return", 1);
             let back = m.a();
             let frame = m.c.add(&m.frame, &m.k[0]);
-            let next = m.here(&back.bits(0, LINE_BITS as usize));
-            m.go(next, frame)
+            m.go(back, frame)
         }
         Show => {
             let mut m = Cpu::new(class, "show", 0);
@@ -1147,8 +1154,10 @@ fn hidden_ends() -> Chip {
         let up = c.word(&up);
         chain_end(&mut c, up.shr(3).shl(3));
     }
-    let end = c.add(&table, &when(&on, Space::Table.first_cell()));
-    chain_end(&mut c, end);
+    for half in [0, WHERE_CELLS] {
+        let end = c.add(&table, &when(&on, tables_of(ALONE) + half));
+        chain_end(&mut c, end);
+    }
     let memory = |pages: &Lin| pages.shl(13);
     let first = when(&on, memory_of(ALONE));
     let end = c.add(&memory(&pages), &first);
@@ -1394,7 +1403,7 @@ const SNAPS_BYTES: usize = 1 << 28;
 struct Snap {
     piece: usize,
     point: Point,
-    lineage: [u64; 4],
+    lineage: [u64; REGIONS.len()],
     over: Vec<usize>,
     /// How much there was of what only grows: blocks, births, begun cells, pages, rows of births and of rests, shown values.
     lens: [usize; 7],
@@ -1528,7 +1537,7 @@ struct Machine {
     born: std::collections::HashMap<u64, u64>,
     births: Vec<Birth>,
     /// The region of each kind that was born last.
-    lineage: [u64; 4],
+    lineage: [u64; REGIONS.len()],
     /// Which birth a region has, by its number.
     birth_of: std::collections::HashMap<u64, usize>,
     /// Cells that began with what another one had, by which birth, and when.
@@ -1982,6 +1991,11 @@ impl Pieces for Program {
         let State { m, reads, born, bears, rests, shown, claims, point } = state;
         let Point { mut unit, mut pc, mut frame, mut now, mut before, mut steps, mut stopped, mut ended, mut turns } = *point;
         let max_steps = steps.saturating_add(n);
+        // Whose line this is. A module without lines has a number too
+        let unit_of = |pc: u64| {
+            let at = units.iter().position(|u| u.first_line() == pc & !LINE_MASK);
+            at.ok_or_else(|| Stop::Trap("a line that there isn't".into()))
+        };
         while !ended && steps < max_steps {
             if now < std::mem::replace(&mut before, now) {
                 return Err(Stop::Trap("more fuel than there is room for".into()));
@@ -2016,7 +2030,7 @@ impl Pieces for Program {
             let slot = |n: u32| SLOTS | frame & SLOT_MASK | n as u64;
             let [k0, k1, k2] = i.c;
             let mut next = i.next;
-            let module = pc & !LINE_MASK;
+            let mut module = pc & !LINE_MASK;
             let mut next_frame = frame;
             macro_rules! row { ($chip:expr, $($part:expr),*) => { let r = &mut rows[$chip]; r.extend(head); $(r.extend($part);)* }; }
             let class = i.class as usize;
@@ -2171,7 +2185,8 @@ impl Pieces for Program {
                     row!(class, [k0], a, b, w, d);
                 }
                 Class::Put | Class::Get => {
-                    let far = k0.wrapping_add(frame & k1);
+                    let of_module = (k1 >> MODULE & pc >> LINE_BITS) << MODULE_GLOBALS;
+                    let far = k0.wrapping_add((frame & k1) ^ of_module);
                     if i.class == Class::Put {
                         let a = m.read(slot(i.a), now);
                         let d = m.write(far, now + 1, a[0]);
@@ -2190,8 +2205,9 @@ impl Pieces for Program {
                     } else {
                         let a = m.read(slot(i.a), now);
                         t += 1;
-                        next = a[0] as u32 & 0xff_ffff;
-                        next_frame += a[0] >> 40;
+                        next = a[0] as u32 & LINE_MASK as u32;
+                        module = (a[0] >> ENTRY_MODULE & 0xfff) << LINE_BITS;
+                        next_frame += a[0] >> ENTRY_MODULE & !(FRAME - 1);
                         row!(class, [k0], a);
                     }
                     let (from, to) = units[unit].stack;
@@ -2199,11 +2215,12 @@ impl Pieces for Program {
                         return Err(Stop::Trap("too many calls in each other".into()));
                     }
                     let back = SLOTS | next_frame & SLOT_MASK | RETURN as u64;
-                    rows[class].extend(m.write(back, t, k0));
+                    rows[class].extend(m.write(back, t, pc & !LINE_MASK | k0));
                 }
                 Class::Ret => {
                     let a = m.read(slot(i.a), now);
                     next = a[0] as u32 & LINE_MASK as u32;
+                    module = a[0] & !LINE_MASK;
                     next_frame = frame.wrapping_add(k0);
                     row!(class, [k0], a);
                 }
@@ -2298,10 +2315,8 @@ impl Pieces for Program {
                     let b = m.read(slot(i.b), now + 1);
                     row!(class, a, b);
                     (pc, frame, now) = (a[0], b[0], later);
-                    unit = (pc >> LINE_BITS) as usize;
-                    if unit >= units.len() {
-                        return Err(Stop::Trap("a line that there isn't".into()));
-                    }
+                    // A module without lines has a number too
+                    unit = unit_of(pc)?;
                     continue;
                 }
                 Class::Claim => {
@@ -2347,7 +2362,7 @@ impl Pieces for Program {
                     let last = if store { k2 } else { i.b as u64 };
                     let pages = m.cell(pages_at | frame & MEMORY_MASK).value;
                     let size = (pages << 16) + (Space::Memory.base() | 1 << WINDOW);
-                    let beyond = at >> 56 == Space::Memory as u64 && at + (last & 7) >= size;
+                    let beyond = at >> TABLES == (Space::Memory.base() | 1 << WINDOW) >> TABLES && at + (last & 7) >= size;
                     let whose = (at >> WINDOW & 1) * ((frame & MEMORY_MASK) >> MEMORY);
                     let at = at ^ whose << (WINDOW + 1);
                     let (cell, shift) = (at >> 3, (at & 7) as u32 * 8);
@@ -2391,6 +2406,10 @@ impl Pieces for Program {
                         }
                     }
                 }
+            }
+            // A call or a return may have gone to another module
+            if module != pc & !LINE_MASK {
+                unit = unit_of(module)?;
             }
             (pc, frame, now) = (module | next as u64, next_frame, later);
         }
@@ -2582,7 +2601,7 @@ trait Spaces {
     fn has_memory(&self) -> bool;
     fn memory(&self) -> Span;
     fn spaces(&self) -> Vec<Span>;
-    fn lineages(&self) -> [[u64; 2]; 4];
+    fn lineages(&self) -> [[u64; 2]; REGIONS.len()];
 }
 impl Spaces for Program {
     /// Whether there is a program, and not only what closes runs.
@@ -2609,7 +2628,7 @@ impl Spaces for Program {
 
     /// The regions of each kind between which all births lie: the last one that has something at first, and the last of all, which the system bears when there will be no more. As those of one kind all lie before
     /// those of the next, no line goes from one kind to another: as many end before a gap as have begun there.
-    fn lineages(&self) -> [[u64; 2]; 4] {
+    fn lineages(&self) -> [[u64; 2]; REGIONS.len()] {
         let numbers = self.known().map(|u| (u.who & OWNER_MASK) >> OWNER);
         let least = numbers.max().unwrap_or(0).max(1);
         REGIONS.map(|(first, bit)| [least, NUMBERS - 1].map(|n| first ^ n << bit))
@@ -2637,36 +2656,48 @@ impl Spaces for Program {
         if first.own {
             let pages = first.memory_pages as u64;
             span(first.first_cell(), pages * 8192, false);
-            span(Space::OwnTable.first_cell(), first.table_len, false);
-            span(Space::Facts.first_cell(), 1 << 20, false);
-            span(Space::Border.first_cell(), 1 << 6, false);
+            for half in [0, WHERE_CELLS] {
+                span(Space::OwnTable.first_cell() + half, first.table_len, false);
+            }
+            span(Space::Facts.first_cell(), FACTS_CELLS * (MOST_MODULES as u64 + 1), false);
+            span(Space::Border.first_cell(), 1 << 20, false);
             span(Space::Request.first_cell(), most, false);
             // Those of a program, though there may be none. Its slots end where no slot can be, at the next owner's
             let (from, _) = GUEST_STACK;
             let owner = ALONE & OWNER_MASK;
             span(SLOTS + owner + from, (1 << PLACE) - from, false);
-            for whose in [0, owner, ALONE & MEMORY_MASK] {
-                let at = GLOBALS + whose + GUEST_GLOBALS as u64;
-                span(at, GUEST_ROOM as u64, false);
+            for (whose, room) in [(0, GUEST_ROOM as u64), (owner, OWNER_ROOM), (ALONE & MEMORY_MASK, GUEST_ROOM as u64)] {
+                span(GLOBALS + whose + GUEST_GLOBALS as u64, room, false);
             }
         }
         if self.has_memory() {
             let guest = self.guest.as_ref().or(Some(first).filter(|u| !u.own));
             let [pages, table] = guest.map_or([0; 2], |u| [u.memory_pages as u64, u.table_len]);
-            let at = memory_of(guest.map_or(ALONE, |u| u.who));
-            span(at, pages * 8192, self.hidden);
+            let who = guest.map_or(ALONE, |u| u.who);
+            span(memory_of(who), pages * 8192, self.hidden);
+            let links = |u: &Unit| u.links.is_some();
+            for half in [0, WHERE_CELLS] {
+                span(tables_of(who) + half, table, self.hidden);
+                if guest.is_some_and(links) {
+                    span(tables_of(who) + half + LINKED, LINKED_ROOM, false);
+                }
+            }
             let sites = Space::Sites.first_cell();
             if guest.is_some_and(|u| u.image.iter().any(|(at, _)| *at >= sites)) {
                 span(sites, chronolog_wasm_lower::slices::sites::ALL, false);
             }
-            let others = || self.others.iter();
-            span(Space::Table.first_cell(), table + others().map(|u| u.table_len).sum::<u64>(), self.hidden);
-            for u in others() {
+            for u in &self.others {
                 span(SLOTS + (u.who & OWNER_MASK) + GUEST_STACK.0, (1 << PLACE) - GUEST_STACK.0, false);
-                for whose in [OWNER_MASK, MEMORY_MASK] {
-                    span(GLOBALS + (u.who & whose) + GUEST_GLOBALS as u64, GUEST_ROOM as u64, false);
+                for (whose, room) in [(OWNER_MASK, OWNER_ROOM), (MEMORY_MASK, GUEST_ROOM as u64)] {
+                    span(GLOBALS + (u.who & whose) + GUEST_GLOBALS as u64, room, false);
                 }
                 span(memory_of(u.who), u.memory_pages as u64 * 8192, false);
+                for half in [0, WHERE_CELLS] {
+                    span(tables_of(u.who) + half, u.table_len, false);
+                    if links(u) {
+                        span(tables_of(u.who) + half + LINKED, LINKED_ROOM, false);
+                    }
+                }
             }
             if self.hidden {
                 let words = self

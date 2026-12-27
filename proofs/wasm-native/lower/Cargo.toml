@@ -7,6 +7,7 @@ publish = false
 description = "From a WebAssembly module to the program that chronolog-wasm-native proves runs of. It also runs as WebAssembly, so that it can be proved itself"
 
 [dependencies]
+chronolog-wasi-proof-core = { path = "../../system/core" }
 chronolog-wasm-compiler = { path = "../../system/compiler" }
 wasmparser = { version = "0.228.0", default-features = false, features = ["validate", "features", "simd"] }
 

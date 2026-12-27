@@ -14207,6 +14207,84 @@
   "hidden": "6b142569ec76e3290f0cf6b4d4ce31882e0b4875f8b8a8bb9be8f3410a1a2dc9"
  },
  {
+  "name": "posix-loads-none",
+  "scenario": {
+   "module": "posix-v1/loads-none.wasm",
+   "args": [
+    "prog"
+   ],
+   "cwd": "/tmp",
+   "env": {},
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "processes": "posix-processes-v1"
+  },
+  "input": {
+   "format": "chronolog-wasi-proof-input/v4",
+   "module": "base64:AGFzbQEAAAABFwRgA39/fwF/YAR/f39/AX9gAX8AYAAAAjkCA2Vudg9kbF9wYXJhbV9jb3VudHMAABZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxCGZkX3dyaXRlAAEDAwICAwQEAXAABwUEAQEBAQYGAX4BQgALB0EEBm1lbW9yeQIAGV9faW5kaXJlY3RfZnVuY3Rpb25fdGFibGUBAAZfc3RhcnQAAw9fX2Nocm9ub2xvZ19leG4DAAkHAQBBAwsBAgqgAQJUAQF+QYAEQTAgAEHkAG5qOgAAQYEEQTAgAEEKbkEKcGo6AABBggRBMCAAQQpwajoAAEGDBEEgOgAAQQBBgAQ2AgBBBEEENgIAQQFBAEEBQQgQARoLSQEBfkECQQJB5AAQABACQeQALQAAEAJB5QAtAAAQAkHmAC0AABACQQBBf0H6/wMQABACQQBBf0H5/wMQABACQQlBAUEAEAAQAgs=",
+   "args": [
+    "prog"
+   ],
+   "env": {},
+   "cwd": "/tmp",
+   "stdinBase64": "",
+   "timeMs": 1765584000000,
+   "intentId": "4242424242424242424242424242424242424242424242424242424242424242",
+   "maxFuel": 50000000,
+   "maxMemoryBytes": 16777216,
+   "saltHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "placeHex": "",
+   "byHex": "0000000000000000000000000000000000000000000000000000000000000000",
+   "packageInodes": false,
+   "queriesLog": false,
+   "packages": {},
+   "executables": [
+    {
+     "package": "cas:sha256-1d42b5dc2a020f19c9fe3b1877ef05edc6eb07e25057f180b8e9b4ed1775f430",
+     "bin": "prog",
+     "module": "base64:AGFzbQEAAAABFwRgA39/fwF/YAR/f39/AX9gAX8AYAAAAjkCA2Vudg9kbF9wYXJhbV9jb3VudHMAABZ3YXNpX3NuYXBzaG90X3ByZXZpZXcxCGZkX3dyaXRlAAEDAwICAwQEAXAABwUEAQEBAQYGAX4BQgALB0EEBm1lbW9yeQIAGV9faW5kaXJlY3RfZnVuY3Rpb25fdGFibGUBAAZfc3RhcnQAAw9fX2Nocm9ub2xvZ19leG4DAAkHAQBBAwsBAgqgAQJUAQF+QYAEQTAgAEHkAG5qOgAAQYEEQTAgAEEKbkEKcGo6AABBggRBMCAAQQpwajoAAEGDBEEgOgAAQQBBgAQ2AgBBBEEENgIAQQFBAEEBQQgQARoLSQEBfkECQQJB5AAQABACQeQALQAAEAJB5QAtAAAQAkHmAC0AABACQQBBf0H6/wMQABACQQBBf0H5/wMQABACQQlBAUEAEAAQAgs=",
+     "env": {}
+    }
+   ],
+   "processes": "posix-processes-v1",
+   "writes": [],
+   "drive": {
+    "mounted": false,
+    "entries": {},
+    "dirs": {},
+    "nodes": []
+   },
+   "answers": [],
+   "users": []
+  },
+  "journal": "da2458c45a9206245c5d7480ea3b11dc0861a523be8f366f93bf63410acb4cd9",
+  "leaves": [
+   "6a3e5cb2eb21f7148b2237cab8bdee5a1841414308041bd34a458020aa29da2e",
+   "bb30a2d3d2098c537a1cc17decb3b17dc9836067fa025d7fbe14cffa42de63a3",
+   "cafb09732380cb016820a5b8d9224a5d55be70d42c3c73597956e0fb63dc957e",
+   "9fac278bcaf1a1f450daceaec5c16d60cf0f49b2b0a4fbe72adccbbd42e9cdcf",
+   "dd968e8435b5459ba17ba9bc26d3b570425bacde9be09bff22c4455c3a71a5af",
+   "56b4386f511573f6edc1c41ee1932a7f11edc82177a554202aed5363a291d80f",
+   "b80a6224f702b30dfcbeecd9c2af9cb2688a3ab660db03cc4649445f2524fe47",
+   "d76bd907b4b25869d3558cc547cba16321100ed3997ad60240196d8bae6e02da",
+   "a7fd17cba4e6353164752c4d55e8c23dc3800c3fb076563c1fef49680867506e",
+   "c72ae19acd889282fc258f3ecdc3e57fd97bc6b89ce3043a4953c764f164e567",
+   "92f4f4bf4630a2f8987f84cbb805ae823ce868e79e7452218a292258ad8f22f0",
+   "9abe97db15677bf4dc46e2184241af99c22b8ef99c57206cf00193fd833abeeb",
+   "1c7a3332c929847d38170a0644a5b02c9d99e88087c3e3090e89ca2f8b9abf73",
+   "96729b87c94860a1e625e9a54ba55db9bc36dc16bd416056e95d61f82d036390",
+   "93fbb65c8a885039039b5c43a52d757f4f65daa952233d2bbda290abe7d9dddc",
+   "dfd77ec57ab613fc8f2c353117ca9900618c2035f24dd8e864d36116a229835e"
+  ],
+  "hidden": "09084dea2c913a8b50bffe1a563112a5251a4803185127f7cf30fc76b37191e2",
+  "output": {
+   "exitCode": 0,
+   "stdout": "005 255 255 000 000 007 000 "
+  }
+ },
+ {
   "name": "libraries-called",
   "scenario": {
    "module": "posix-v1/libraries.wasm",
