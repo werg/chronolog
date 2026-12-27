@@ -277,6 +277,8 @@ export async function verifyWasiProcessProof(cas: ContentAddressedStore, proof: 
   const { profile } = proof.proof, fuel = options.fuel ?? new FuelMeter(8_000_000)
   const { run, open } = await shownRun(cas, proof.runRef, fuel)
   if (open.place === undefined || !equal(open.place, options.place ?? new Uint8Array())) throw new Error('WASI_PROCESS_PLACE_MISMATCH')
+  // A name that no run has, or one without its bytes, would compare nothing
+  if (options.expect !== undefined && !Object.entries(options.expect).every(([field, bytes]) => (RUN_FIELDS as readonly string[]).includes(field) && bytes instanceof Uint8Array)) throw new Error('WASI_PROCESS_EXPECT_INVALID')
   if (options.expect !== undefined && !has(run, options.expect)) throw new Error('WASI_PROCESS_RUN_MISMATCH')
   if (proof.by !== undefined && (profile !== 'risc0-wasi/v1' || proof.by !== WASI_PROCESS_REFERENCE_IMAGE_ID)) throw new Error('WASI_PROCESS_REFERENCE_MISMATCH')
   const image = await trustedImage(cas, proof.proof, run, options, fuel)
