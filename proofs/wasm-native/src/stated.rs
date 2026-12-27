@@ -10,7 +10,7 @@ use std::{
 };
 
 use chronolog_run_statement::{Digest, limits};
-use chronolog_wasi_proof_core::{cas::blob_dag_hash, host, statement::Invocation};
+use chronolog_wasi_proof_core::{admission, cas::blob_dag_hash, host, statement::Invocation};
 use chronolog_wasm_compiler::{TargetArch, compile_module};
 use rand::CryptoRng;
 use sha2::{Digest as _, Sha256};
@@ -161,19 +161,19 @@ impl Words {
 /// Says what the system has to know of a module (`Facts::known` in `seal/system`). Its lines are there if there is a place for them.
 fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit>, Error> {
     facts.bytes(&blob_dag_hash(module));
-    let compiled = |child| compile_module(module, ALL_MEMORY, child, TargetArch::PortableIr);
-    let (root, child) = match (compiled(false), compiled(true)) {
-        (Ok(root), Ok(child)) => (root, child),
-        (Err(host::Stop::ModuleRejected), _) => {
+    // As one that another program starts. The first of a run is the same but for its turns: if it can't start others, the rules have no place in it where it would make way, and nobody is there to make way for
+    let compiled = match compile_module(module, ALL_MEMORY, true, TargetArch::PortableIr) {
+        Ok(compiled) => compiled,
+        Err(host::Stop::ModuleRejected) => {
             facts.0.extend([0; 7]);
             return Ok(None);
         }
-        (Err(e), _) | (_, Err(e)) => return Err(format!("not a module by the rules: {e:?}").into()),
+        Err(e) => return Err(format!("not a module by the rules: {e:?}").into()),
     };
-    let header = &root.header;
+    let whole_as_first = admission::asks(module, admission::is_dynamic_main(module), false).is_none();
+    let header = &compiled.header;
     let begins = header.segments_fit && header.start_func.is_some();
-    // Only a program that somebody started has others beside it from its first line on, and asks for them
-    let begun = |at: At| (at.number, lower::beside(if at.number == 1 { &root } else { &child }, at));
+    let begun = |at: At| (at.number, lower::beside(&compiled, at));
     let unit = match at.filter(|_| begins).map(begun) {
         // One that has no proof may stand in the list. The system has nothing to begin it with then, so a run that does start it has none
         Some((2.., Err(_))) => None,
@@ -183,15 +183,15 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
         true,
         header.segments_fit,
         header.start_func.is_some(),
+        whole_as_first,
         header.whole,
-        child.header.whole,
         header.has_memory_export,
         header.has_memory,
         unit.is_some(),
     ];
     let flags = (0..).zip(flags).map(|(i, flag)| (flag as u64) << i);
     facts.word(flags.sum());
-    let memory = root.memory.as_ref();
+    let memory = compiled.memory.as_ref();
     let pages = memory.map_or([0; 2], |m| [m.initial_pages, m.max_pages]);
     facts.0.extend(pages.map(u64::from));
     let begins = unit.as_ref();
@@ -199,13 +199,13 @@ fn known(module: &[u8], at: Option<At>, facts: &mut Words) -> Result<Option<Unit
     facts.0.extend(begins);
     // What libraries would share of it: nothing, or a table and how long it is
     facts.word(header.linker_table.map_or(0, |n| 1 + n as u64));
-    facts.word(root.imports.len() as u64);
-    for (i, kind) in root.imports.iter().zip(&root.func_type_indices) {
+    facts.word(compiled.imports.len() as u64);
+    for (i, kind) in compiled.imports.iter().zip(&compiled.func_type_indices) {
         for text in [&i.module, &i.name] {
             facts.word(text.len() as u64);
             facts.bytes(text.as_bytes());
         }
-        facts.word(root.types[*kind as usize].params.len() as u64);
+        facts.word(compiled.types[*kind as usize].params.len() as u64);
     }
     Ok(unit)
 }
