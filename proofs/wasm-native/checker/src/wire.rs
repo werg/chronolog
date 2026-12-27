@@ -20,6 +20,8 @@ const NONE: u8 = u8::MAX;
 pub enum With {
     Names = 0,
     System = 1,
+    /// One slice of a job (docs/WASM_NATIVE_JOBS.md). The numbers in between are other forms of proofs.
+    Slice = 6,
 }
 
 pub fn write(with: With, shards: &Shards) -> Vec<u8> {
@@ -92,6 +94,7 @@ pub fn read(bytes: &[u8]) -> Option<Read> {
     let with = match with {
         0 => With::Names,
         1 => With::System,
+        6 => With::Slice,
         _ => return None,
     };
     let sizes = match kind {

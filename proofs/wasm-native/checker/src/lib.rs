@@ -30,13 +30,15 @@ pub fn holds(proof: &[u8], run: &[u8], by: By) -> bool {
         return false;
     }
     match wire::read(proof) {
-        Some(Read::Shards(With::Names, shards)) => shards_hold(shards, run, by),
+        Some(Read::Shards(With::Names, shards)) => shards_hold(Beside::Nothing, shards, run, by),
+        // A slice's name has rules of its own, so none is taken for a whole run
+        Some(Read::Shards(With::Slice, shards)) if matches!(by, By::Module(_)) => shards_hold(Beside::Slices, shards, run, by),
         Some(Read::Folded(What::Run, proof)) => folded_holds(&proof, run, by),
         _ => false,
     }
 }
 
-fn shards_hold(shards: Shards, run: [u8; 32], by: By) -> bool {
+fn shards_hold(beside: Beside, shards: Shards, run: [u8; 32], by: By) -> bool {
     let hidden = match by {
         By::Module(_) => None,
         By::Hidden(program) => Some(program),
@@ -48,8 +50,8 @@ fn shards_hold(shards: Shards, run: [u8; 32], by: By) -> bool {
     };
     match by {
         // Of our own modules there are only constants here, so all that is lowered is the caller's
-        By::Module(module) => stated::rooted(Beside::Nothing, module)
-            .is_ok_and(|root| stated::verify_by(&stated::checked_by(Beside::Nothing, &[root]), &proof).is_ok()),
+        By::Module(module) => stated::rooted(beside, module)
+            .is_ok_and(|root| stated::verify_by(&stated::checked_by(beside, &[root]), &proof).is_ok()),
         By::Hidden(program) => stated::verify_hidden(&program, &proof).is_ok(),
     }
 }
